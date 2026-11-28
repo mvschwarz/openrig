@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { execSync } from "node:child_process";
@@ -17,6 +17,8 @@ import {
 import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheckFailure, probeTmuxCapture, probeTmuxControl } from "../tmux-health.js";
 import { parse as parseYaml } from "yaml";
 import { compareSpecToLive, topologyFromRigSpec, topologyFromLiveLogicalIds } from "@openrig/daemon/spec-conformance";
+import { findRig, loginShellPath } from "@openrig/daemon/rig-lookup";
+import { shellQuote } from "../cross-host-executor.js";
 import { classifyNodeVersion } from "../node-support.js";
 import { checkProviderReadiness } from "../provider-auth.js";
 import { getOpenRigHome, readOpenRigUrl } from "../openrig-compat.js";
@@ -59,6 +61,17 @@ export interface DoctorDeps {
   specPath?: string;
   /** Live seat ids (`<pod>.<member>`) for the spec's rig; null when the topology cannot be read. */
   fetchLiveLogicalIds?: (rigName: string) => Promise<string[] | null>;
+  /** Where `rig` resolves, read with the openrig plugin's own lookup (#4064). Default: that lookup, with the login shell
+   *  run through `exec`, and the real file system's realpath. */
+  rigLookup?: RigLookup;
+}
+
+export interface RigLookup {
+  /** OPENRIG_RIG_BIN when it names a `rig` that runs, else the first `rig` on PATH that runs; null when there's none. */
+  findRig: (opts: { env: NodeJS.ProcessEnv }) => string | null;
+  /** The PATH a login shell of this user gets; null when none answers. */
+  loginShellPath: (opts: { env: NodeJS.ProcessEnv }) => string | null;
+  realpath: (file: string) => string;
 }
 
 const DEFAULT_PORT = 7433;
@@ -298,6 +311,9 @@ export function runDoctorChecks(deps: DoctorDeps, providerChecks: DoctorCheck[] 
     reason: writableCheck.reason,
     fix: writableCheck.fix,
   });
+
+  // `rig` where an app started outside a terminal looks it up: a warning at most.
+  checks.push(buildRigLoginShellCheck(deps));
 
   // 7. Port availability (async) — daemon already running on that port counts as OK.
   // OPR.0.4.7 slice-05 item-4b: resolve the daemon host+port ONCE from config and use
@@ -598,6 +614,96 @@ function buildCmuxDaemonWarning(deps: DoctorDeps, platform: NodeJS.Platform): Do
     reason: "The cmux control probe failed in the daemon, although it succeeded in this shell.",
     fix: "Check that cmux is running and allows this user to control it, then rerun `rig doctor` to re-probe. If it still fails, inspect the daemon log with `rig daemon logs`.",
   };
+}
+
+/** The plugin's lookup (#4064), with its login shell run through doctor's `exec`, so a test's runner stays in charge. */
+function defaultRigLookup(deps: DoctorDeps): RigLookup {
+  // `exec` runs with this process's environment, so the PATH the login shell starts from goes on the command line.
+  const spawnSync = (file: string, args: string[], options: { env?: NodeJS.ProcessEnv; timeout: number }) => {
+    const argv = [...(options.env?.PATH !== undefined ? ["env", `PATH=${options.env.PATH}`] : []), file, ...args];
+    try {
+      return { status: 0, stdout: deps.exec(argv.map(shellQuote).join(" "), { timeoutMs: options.timeout }) };
+    } catch (error) {
+      return { status: 1, stdout: "", error };
+    }
+  };
+  return {
+    findRig: ({ env }) => findRig({ env }),
+    loginShellPath: ({ env }) => loginShellPath({ env, spawnSync }),
+    realpath: (file) => realpathSync(file),
+  };
+}
+
+/** The PATH an app started outside a terminal begins with, before its login shell's profile: launchd's default for a Mac's
+ *  apps, and the usual system default elsewhere. */
+function appStartPath(platform: NodeJS.Platform): string {
+  return platform === "darwin" ? "/usr/bin:/bin:/usr/sbin:/sbin" : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+}
+
+/** The line that puts `dir` on a login shell's PATH: zsh reads ~/.zprofile in a login shell and ~/.zshrc only in an
+ *  interactive one; a login bash reads the first of ~/.bash_profile, ~/.bash_login and ~/.profile, never ~/.bashrc; fish
+ *  reads config.fish in every shell. */
+function loginPathLine(shell: string, dir: string): string {
+  if (shell === "zsh") return `in ~/.zprofile: export PATH="${dir}:$PATH"`;
+  if (shell === "bash") return `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${dir}:$PATH"`;
+  if (shell === "fish") return `in ~/.config/fish/config.fish: fish_add_path ${dir}`;
+  return `in ~/.profile: export PATH="${dir}:$PATH"`;
+}
+
+/** The @openrig/cli package a file belongs to, found by walking up from it; null when there's none to read. */
+function openrigCliPackage(start: string, readFile: DoctorDeps["readFile"]): string | null {
+  let dir = start;
+  for (let i = 0; i < 8; i++) {
+    try {
+      if ((JSON.parse(readFile(path.join(dir, "package.json")) ?? "null") as { name?: unknown } | null)?.name === "@openrig/cli") return dir;
+    } catch { /* not a package here */ }
+    const up = path.dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+  return null;
+}
+
+/** `rig` where an app started outside a terminal looks it up. Claude Desktop's Code tab, or any app that runs the openrig
+ *  plugin, finds `rig` the way the plugin does (#4064): OPENRIG_RIG_BIN or PATH in the app's own environment, then a
+ *  login shell's PATH. This terminal can find `rig` while a login shell doesn't, so the check reads the login shell, with
+ *  the plugin's own lookup. A warning at most: it reads, never rewrites a profile, and never fails doctor or setup. It
+ *  checks the lookup, not an app itself. */
+function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
+  const name = "rig_login_shell";
+  const env = deps.env ?? process.env;
+  const lookup = deps.rigLookup ?? defaultRigLookup(deps);
+  const shell = path.basename(String(env.SHELL || "/bin/sh"));
+  // An app's login shell starts from the app's own PATH, not this terminal's; a login profile usually adds to the PATH it
+  // starts with, so starting from this terminal's would find whatever this terminal finds.
+  const loginPath = lookup.loginShellPath({ env: { ...env, PATH: appStartPath(deps.platform ?? process.platform) } });
+  if (loginPath === null) {
+    return { name, status: "skipped", message: `Couldn't read a login shell's PATH (${shell} -l), so where apps find rig wasn't checked.` };
+  }
+  const atLogin = lookup.findRig({ env: { PATH: loginPath } });
+  const here = lookup.findRig({ env: { PATH: String(env.PATH ?? "") } });
+  const verify = `Check with: ${shell} -lc 'command -v rig'.`;
+  if (atLogin) {
+    const own = openrigCliPackage(deps.baseDir, deps.readFile);
+    let theirs: string | null = null;
+    try { theirs = openrigCliPackage(path.dirname(lookup.realpath(atLogin)), deps.readFile); } catch { /* can't tell */ }
+    if (own && theirs && own !== theirs) {
+      return { name, status: "warn",
+        message: `A login shell (${shell} -l) finds a different rig, ${atLogin} (from ${theirs}), from the one running now (${own}). Apps that look rig up through a login shell, such as Claude Desktop's Code tab, run that one.`,
+        fix: `Put the folder that holds this rig first on PATH ${loginPathLine(shell, here ? path.dirname(here) : "<the folder that holds rig>")}, or set OPENRIG_RIG_BIN to ${here ?? "the full path of rig"} in the environment the app starts with; then restart the app. ${verify}` };
+    }
+    return { name, status: "pass",
+      message: `A login shell (${shell} -l) finds rig at ${atLogin}, so apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, find it too. This checks the lookup, not an app itself.` };
+  }
+  const configured = env.OPENRIG_RIG_BIN ? lookup.findRig({ env: { OPENRIG_RIG_BIN: env.OPENRIG_RIG_BIN, PATH: "" } }) : null;
+  if (configured) {
+    return { name, status: "pass",
+      message: `A login shell (${shell} -l) doesn't find rig, but OPENRIG_RIG_BIN names a working rig (${configured}): an app finds it when it starts with OPENRIG_RIG_BIN in its own environment, not only in this shell. This checks the lookup, not an app itself.` };
+  }
+  const dir = here ? path.dirname(here) : "<the folder that holds rig: the bin inside the one `npm prefix -g` prints>";
+  return { name, status: "warn",
+    message: `${here ? `rig runs in this shell (${here}), but a login shell (${shell} -l) doesn't find it` : `Neither this shell's PATH nor a login shell's (${shell} -l) has rig`}. Apps that look rig up through a login shell, such as Claude Desktop's Code tab, won't find it, so the team's questions won't come into those conversations by themselves.`,
+    fix: `Put rig's folder on PATH ${loginPathLine(shell, dir)}, then restart the app; or set OPENRIG_RIG_BIN to ${here ?? "the full path of rig"} in the environment the app starts with. ${verify}` };
 }
 
 /** The standalone doctor's command runner. A command with `timeoutMs` is bounded (the tmux capture probe passes one); others

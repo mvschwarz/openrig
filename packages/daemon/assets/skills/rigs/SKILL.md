@@ -130,9 +130,12 @@ person needs in their project or home folder and name that path.
   dialog, give it a dialog of its own and list installing it first, since a dialog marks its first option; the person
   can still say no.
   **Before you offer it, check that `rig` resolves:** `command -v rig`. The plugin's hooks and its MCP server run the
-  `rig` on PATH, else the project's own `node_modules/.bin/rig`. If OpenRig is installed only inside the project
-  (`command -v rig` prints nothing), say in the offer that the plugin finds it only in sessions started in this project,
-  or first recommend an install every session finds (the global install above).
+  `rig` on PATH, else the project's own `node_modules/.bin/rig`, else the first on a login shell's PATH. If OpenRig is
+  installed only inside the project (`command -v rig` prints nothing), say in the offer that the plugin finds it only in
+  sessions started in this project, or first recommend an install every session finds (the global install above).
+  Your shell isn't an app's: an app started outside a terminal, such as Claude Desktop's Code tab, finds `rig` through a
+  login shell. `rig doctor`'s `rig_login_shell` row checks that lookup (setup's end lists it when it warns); when it warns,
+  give the person its Fix before the offer.
   Bundled, it reads as skippable, and the person can't tell what they'd lose. Before running anything, tell the person in
   plain words:
   - **What it adds:** when I hand the team work, its questions come into this conversation without you telling me to
