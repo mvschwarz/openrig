@@ -247,6 +247,20 @@ describe("mission execution story — readable rows over the shipped projections
     expect(page.filter((line) => line.action?.type === "execution-open" && (line.action as { key: string }).key.startsWith("slice:")).length).toBe(20);
   });
 
+  // #4117 (reported by adam-nectar): a slice whose builder was working while one of its rows waited (a PR parked on its merge)
+  // read "blocked", no card said what it waited on, and the header counted 0 working.
+  it("a working builder with a waiting row reads as working, the header counts it, and each card says what it waits on", () => {
+    const execution = executionFixture();
+    const sequencing = execution.q2_sequencing as Array<Record<string, unknown>>;
+    sequencing[0]!["blocked_on_rows"] = [{ qitem_id: "qitem-pr", blocked_on: "external:pr-merge:45751" }];
+    sequencing[2]!["blocked_on_rows"] = [{ qitem_id: "qitem-3", blocked_on: "OPR.0.5.8.1" }];
+    const body = text(executionContentLines(execution, executionScopes(), [], null, 160));
+    expect(body).toContain("PROGRESS  0/4 outcomes complete · 1 working · 3 waiting");
+    expect(body).toContain("working · waits on external:pr");
+    expect(body).toContain("blocked · waits on OPR.0.5.8");
+    expect(body).toContain("needs input: permission");
+  });
+
   it("shows each slice once, in wave order, as ordinary words with real assignment, evidence, proof, and next", () => {
     const lines = executionContentLines(executionFixture(), executionScopes(), [], null, 160);
     const body = text(lines);
