@@ -194,7 +194,7 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
   if (checked.ref) {
     report.tokenApplied = fallback.length === 0;
     report.next = report.tokenApplied
-      ? `After the seat completes a turn with a tool call, its /status shows the auth method it uses: the token (CLAUDE_CODE_OAUTH_TOKEN), with no account email. "${account}" is your label for it; Claude doesn't name the account.`
+      ? `After the seat completes a turn with a tool call, its /status shows the auth method it uses: the token (CLAUDE_CODE_OAUTH_TOKEN). "${account}" is your label for it: Claude doesn't report which account a token belongs to (claude auth status says only that a token is set).`
       : `Fix the token file, then relaunch the seat (or switch it again); until then its /status shows the login it uses instead.`;
     return { outcome: "rebind_in_progress", seat: report, message: report.tokenApplied
       ? `Relaunched ${input.seat} in its own pane on its own token ("${account}"), resuming its conversation. Work in flight when it stopped didn't carry over.`
