@@ -96,15 +96,19 @@ export interface RunProgramIo {
  * error thrown inside an action, so a human run would otherwise be SILENT).
  * Returns true when it handled `e`. A bad/slow response is NEVER rendered with
  * daemon-not-running language — the request was delivered; the outcome is unknown.
+ * JSON also carries a stable `code` and the `outcome` (#4101), so a script can tell a daemon that didn't answer in
+ * time from one it couldn't reach, and neither from an empty result; the prose and the exit status are unchanged.
  */
 export function renderDaemonTransportError(
   e: unknown,
   io: { out: (l: string) => void; err: (l: string) => void; json: boolean },
 ): boolean {
-  let parts: { fact: string; consequence: string; action: string; causeCode?: string } | undefined;
+  let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
   // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
   if (e instanceof DaemonResponseError) {
     parts = {
+      code: "daemon_bad_response",
+      outcome: "unknown",
       fact: e.message,
       consequence: "The command's outcome is UNKNOWN — it may or may not have been applied.",
       action:
@@ -112,6 +116,8 @@ export function renderDaemonTransportError(
     };
   } else if (e instanceof DaemonTimeoutError) {
     parts = {
+      code: "daemon_timeout",
+      outcome: "unknown",
       fact: e.message,
       consequence: "The command's outcome is UNKNOWN — the daemon did not answer in time.",
       action:
@@ -126,6 +132,8 @@ export function renderDaemonTransportError(
     // #275: a connection this machine blocked (EPERM/EACCES) is not a stopped daemon.
     const blocked = isBlockedConnectionCode(e.causeCode) ? blockedConnectionGuidance(e.causeCode) : undefined;
     parts = {
+      code: blocked ? "daemon_connection_blocked" : unknownWrite ? "daemon_connection_lost" : "daemon_unreachable",
+      outcome: unknownWrite ? "unknown" : "not_delivered",
       fact: e.message,
       consequence: blocked ? `${delivery} ${blocked.consequence}` : delivery,
       action: blocked
@@ -138,7 +146,7 @@ export function renderDaemonTransportError(
   }
   if (!parts) return false;
   if (io.json) {
-    io.out(JSON.stringify({ error: parts }));
+    io.out(JSON.stringify({ ok: false, error: parts }));
   } else {
     io.err(parts.fact);
     io.err(`  ${parts.consequence}`);

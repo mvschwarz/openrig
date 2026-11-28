@@ -1173,6 +1173,15 @@ facts it needs.
   `rig daemon start` then refuses with `Daemon startup is already reserved`, which
   is that start, not a failure to retry. Don't use a short `/healthz` timeout of
   your own as a death check: a busy daemon can take longer to answer.
+- **A `--json` command that got no usable answer says which failure it was.** It
+  exits 1 and prints `{"ok":false,"error":{"code":…,"outcome":…}}` in place of its
+  result. The codes:
+  - `daemon_timeout`: no answer in time, outcome `unknown`;
+  - `daemon_unreachable`: no connection, outcome `not_delivered`;
+  - `daemon_connection_lost` or `daemon_bad_response`: outcome `unknown`;
+  - `daemon_connection_blocked`: this machine refused the connection.
+
+  Branch on `code`. A missing result is not an empty fleet, and a timeout isn't proof the daemon is down.
 - **Restart after the process has exited.** After `rig daemon stop` or a SIGTERM,
   wait until the PID is gone and the port refuses connections, not for a fixed
   delay. The shutdown budget is 10 seconds, and `rig daemon stop` waits 12.
