@@ -43,6 +43,11 @@ install OpenRig, open the OpenRig view and pass your goal to OpenRig's operator.
 when you added the skill, type `/reload-skills` first, or start
 a new session: a session doesn't see a skills folder created after it started.
 
+**Agents: if you ran that command yourself, in the session that's running now,** your skill tool may not list the
+skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the command just wrote (it prints the
+folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
+install, the OpenRig view and the handoff to the operator, so adding it isn't the last setup step: it's the first.
+
 You need Node.js 22 or 24 (22 on Apple silicon), tmux, macOS or Linux (WSL2 on Windows), and Claude Code or Codex
 signed in. One provider is enough to start.
 

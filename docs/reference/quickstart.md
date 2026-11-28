@@ -30,6 +30,11 @@ in Codex, or `/skill:rigs` in OMP (after `/reload-plugins` if OMP was already op
 If Claude Code was already running when you added the skill, type `/reload-skills` first, or start a new
 session: a session doesn't see a skills folder created after it started.
 
+**Agents: if you ran that command yourself, in the session that's running now,** your skill tool may not list the
+skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the command just wrote (it prints the
+folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
+install, the OpenRig view and the handoff to the operator, so adding it isn't the last setup step: it's the first.
+
 The skill has your agent work through the steps below in order. It says what it will run and change before it runs
 it, and it asks before installing anything on your system. It finishes when you're talking to the operator.
 

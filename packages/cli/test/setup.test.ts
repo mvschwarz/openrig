@@ -371,6 +371,16 @@ describe("rig setup", () => {
     expect(out).not.toContain("rig workflow list");
   });
 
+  it("ends on the installing agent's path, not the manual one, since an agent can read only setup's end (0.7.26 re-walk)", () => {
+    const lines = goldenPathNextSteps();
+    const out = lines.join("\n");
+    // A C4 leg's agent ran `rig setup | tail -40`, followed the manual path's rig send, and lost the return route.
+    expect(out).toMatch(/Manual path \(without the operator\)[^\n]*no return route/);
+    expect(lines.slice(-2).join(" ")).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
+    expect(lines.slice(-2).join(" ")).toContain("read its SKILL.md with your file-read tool");
+    expect(out.indexOf("Installing agent: steps 1-5")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
+  });
+
   it("fails setup honestly when tmux is installed but the default control socket is unhealthy", async () => {
     const deps = makeDeps({
       exec: (cmd: string) => {
