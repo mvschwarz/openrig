@@ -1015,3 +1015,96 @@ describe("#161 tmux control mode", () => {
     expect(await controlCheck(older)).toMatchObject({ status: "skipped", message: expect.stringContaining("didn't say") });
   });
 });
+
+// An app started outside a terminal (Claude Desktop's Code tab, say) finds `rig` the way the openrig plugin does: its own
+// environment's OPENRIG_RIG_BIN and PATH, then a login shell's PATH. A delivered install had `rig`'s folder on this
+// terminal's PATH only, so the Code tab never heard the team. Doctor (and setup, which runs doctor's checks) says so.
+describe("rig_login_shell: does a login shell find rig, where apps look it up", () => {
+  const NPM_BIN = "/home/sam/.npm-global/bin";
+  const RIG = `${NPM_BIN}/rig`;
+  // The plugin's lookup, faked: OPENRIG_RIG_BIN when it runs, else the first `rig` on PATH that runs.
+  const lookup = (opts: { login: string | null; rigs: string[]; realpath?: Record<string, string> }) => ({
+    findRig: ({ env }: { env: NodeJS.ProcessEnv }) => {
+      if (env.OPENRIG_RIG_BIN && opts.rigs.includes(env.OPENRIG_RIG_BIN)) return env.OPENRIG_RIG_BIN;
+      return String(env.PATH ?? "").split(":").filter(Boolean).map((dir) => `${dir}/rig`).find((file) => opts.rigs.includes(file)) ?? null;
+    },
+    loginShellPath: () => opts.login,
+    realpath: (p: string) => opts.realpath?.[p] ?? p,
+  });
+  const check = (overrides: Partial<DoctorDeps>) =>
+    runDoctorChecks(makeDeps({ env: { SHELL: "/bin/zsh", HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, ...overrides }))
+      .checks.find((c) => c.name === "rig_login_shell");
+
+  it("rig runs in this shell but a login shell doesn't find it: a warning, never a failure, with the zsh login-file line, the restart and OPENRIG_RIG_BIN", () => {
+    const row = check({ rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
+    expect(row).toMatchObject({ status: "warn" });
+    expect(row?.message).toContain(`rig runs in this shell (${RIG}), but a login shell (zsh -l) doesn't find it`);
+    expect(row?.message).toContain("Claude Desktop's Code tab");
+    expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${NPM_BIN}:$PATH"`);
+    expect(row?.fix).toContain("then restart the app");
+    expect(row?.fix).toContain(`or set OPENRIG_RIG_BIN to ${RIG} in the environment the app starts with`);
+    expect(row?.fix).toContain("zsh -lc 'command -v rig'");
+  });
+
+  it.each([
+    ["/bin/bash", `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${NPM_BIN}:$PATH"`, "bash -lc 'command -v rig'"],
+    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path ${NPM_BIN}`, "fish -lc 'command -v rig'"],
+    ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "ksh -lc 'command -v rig'"],
+  ])("%s gets its own login-file line", (shell, line, verify) => {
+    const row = check({ env: { SHELL: shell, HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
+    expect(row?.status).toBe("warn");
+    expect(row?.fix).toContain(line);
+    expect(row?.fix).toContain(verify);
+  });
+
+  it("a login shell finds this rig: it passes, says where, and says it checks the lookup, not an app", () => {
+    const row = check({ rigLookup: lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }) });
+    expect(row).toMatchObject({ status: "pass" });
+    expect(row?.message).toContain(`A login shell (zsh -l) finds rig at ${RIG}`);
+    expect(row?.message).toContain("This checks the lookup, not an app itself.");
+    expect(row?.fix).toBeUndefined();
+  });
+
+  it("an OPENRIG_RIG_BIN that runs is honoured, with what an app needs for it", () => {
+    const bin = "/opt/openrig/bin/rig";
+    const row = check({ env: { SHELL: "/bin/zsh", HOME: "/home/sam", PATH: "/usr/bin:/bin", OPENRIG_RIG_BIN: bin }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [bin] }) });
+    expect(row).toMatchObject({ status: "pass" });
+    expect(row?.message).toContain(`OPENRIG_RIG_BIN names a working rig (${bin})`);
+    expect(row?.message).toContain("an app finds it when it starts with OPENRIG_RIG_BIN in its own environment, not only in this shell");
+  });
+
+  it("a login shell that finds a different OpenRig install: a warning naming both", () => {
+    const old = "/usr/local/bin/rig";
+    const row = check({
+      baseDir: "/home/sam/.npm-global/lib/node_modules/@openrig/cli/dist/commands",
+      readFile: (p) => p.endsWith("/@openrig/cli/package.json") ? '{"name":"@openrig/cli"}' : null,
+      rigLookup: lookup({ login: "/usr/local/bin:/usr/bin:/bin", rigs: [RIG, old], realpath: {
+        [old]: "/usr/local/lib/node_modules/@openrig/cli/dist/bin-wrapper.js",
+        [RIG]: "/home/sam/.npm-global/lib/node_modules/@openrig/cli/dist/bin-wrapper.js",
+      } }),
+    });
+    expect(row).toMatchObject({ status: "warn" });
+    expect(row?.message).toContain(`A login shell (zsh -l) finds a different rig, ${old} (from /usr/local/lib/node_modules/@openrig/cli), from the one running now (/home/sam/.npm-global/lib/node_modules/@openrig/cli)`);
+  });
+
+  it("the login shell starts from an app's PATH, not this terminal's, so this terminal's rig can't make it pass", () => {
+    const seen: Array<string | undefined> = [];
+    const base = lookup({ login: "/usr/bin:/bin", rigs: [RIG] });
+    const row = check({ platform: "darwin", rigLookup: { ...base, loginShellPath: ({ env }) => { seen.push(env.PATH); return "/usr/bin:/bin"; } } });
+    expect(seen).toEqual(["/usr/bin:/bin:/usr/sbin:/sbin"]);
+    expect(row?.status).toBe("warn");
+  });
+
+  it("no login shell answers: skipped, saying it wasn't checked", () => {
+    expect(check({ rigLookup: lookup({ login: null, rigs: [RIG] }) })).toMatchObject({ status: "skipped", message: expect.stringContaining("Couldn't read a login shell's PATH (zsh -l)") });
+  });
+
+  it("by default it reads the login shell through doctor's own command runner, so a test's runner stays in charge", () => {
+    const seen: string[] = [];
+    const row = check({ exec: (cmd: string) => { seen.push(cmd); return ""; } });
+    expect(row?.status).toBe("skipped");
+    const probe = seen.find((cmd) => cmd.includes("-lc") && cmd.includes("__OPENRIG_LOGIN_PATH__"));
+    // The login shell starts from an app's PATH (darwin here), set on the command line since the runner keeps this environment.
+    expect(probe?.startsWith("'env' 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' '/bin/zsh' '-lc'")).toBe(true);
+  });
+});
