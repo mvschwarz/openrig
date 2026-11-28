@@ -331,6 +331,7 @@ describe("the seat-pool executor's composition (#3395)", () => {
     const custody = vi.spyOn(deps.tmuxAdapter.deliveryGuard!, "custody");
     const seatState = vi.spyOn(deps.seatActivityService!, "getSeatState").mockReturnValue(null);
     const cycle = vi.spyOn(executor as SeatPoolExecutor, "cycle").mockResolvedValue({ action: "skip", reason: "seat_pool_report" });
+    const restoring = vi.spyOn(deps.restoreOrchestrator, "restoreInProgress").mockReturnValue(true);
     try {
       // the queue: the move, with its compare-and-set and wake, and a refusal kept with the queue's code
       expect(await executorDeps.queue.moveRow({ qitemId: "q-pin", from: "a@pin-pool", to: "b@pin-pool", reason: "r" })).toEqual({ ok: true });
@@ -359,6 +360,9 @@ describe("the seat-pool executor's composition (#3395)", () => {
         observedAt: new Date(Date.now() + 1000).toISOString(),
       });
       expect(executorDeps.confirmedStopped(execNode.id)).toBe(true);
+      // the restore orchestrator: whether a whole-rig restore of the rig runs
+      expect(executorDeps.restoreInProgress?.(rig.id)).toBe(true);
+      expect(restoring).toHaveBeenCalledWith(rig.id);
       // the events: the rig's rig.stopped is the hold
       const stopped = deps.eventBus.emit({ type: "rig.stopped", rigId: rig.id });
       expect(readSeatPoolHold(executorDeps.db, rig.id).stoppedSeq).toBe(stopped.seq);
@@ -367,7 +371,7 @@ describe("the seat-pool executor's composition (#3395)", () => {
       expect(cycle).toHaveBeenCalledWith({ jobId: "j", context: {} });
     } finally {
       route.mockRestore(); obligations.mockRestore(); list.mockRestore(); held.mockRestore();
-      custody.mockRestore(); seatState.mockRestore(); cycle.mockRestore();
+      custody.mockRestore(); seatState.mockRestore(); cycle.mockRestore(); restoring.mockRestore();
     }
   });
 });

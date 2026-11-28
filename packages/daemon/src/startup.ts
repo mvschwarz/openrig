@@ -2659,6 +2659,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       seatState: (nodeId) => seatActivityService.getSeatState(nodeId),
       custody: (nodeIds, fn) => deliveryGuard.custody(nodeIds, fn),
       now: () => new Date(),
+      restoreInProgress: (rigId) => restoreOrchestrator.restoreInProgress(rigId),
       drain: {
         lifecycle: (nodeIds, fn) => deliveryGuard.lifecycle(nodeIds, fn),
         // The refresh rig down runs before its snapshot, for the session the drain stops.

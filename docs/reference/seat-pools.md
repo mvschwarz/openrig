@@ -111,7 +111,8 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
     above. What settles this way is reported with the evaluation's other settlements, and kept in the job's history;
     an add it settles `not_running` drains its slot (see the cooldown below);
   - a drain step newer than the plan's read, as an add that settles `not_running` here or while the moves await
-    starts, holds that evaluation inside the `cooldown_s` after it: its drains (read before the moves) and its add
+    starts, or a compensating stop confirmed after `rig down` that makes its slot `drained` (see "An attempt that
+    settles running after `rig down`" below), holds that evaluation inside the `cooldown_s` after it: its drains (read before the moves) and its add
     (read again right before it), comebacks included (`add.skipped: cooldown`), wait, except under `drain: true`;
     rows still move;
   - while an add that settled `not_running` keeps its slot `drained` with its reuse hold, no new number is taken: an
@@ -327,8 +328,8 @@ The slot reports the stop under `stop`, with `cause: rig_down` and the `seq` of 
 
 | `stop.result` | When | The slot |
 | --- | --- | --- |
-| `stopped` | The stop succeeded: the session is marked stopped on purpose. | `drained` and eligible, with no hold, as a drain's confirmed stop leaves it: it takes no room, so after `rig up` the pool gets back to its `min` (a comeback of this slot, or a new number), once the cooldown since the stop has passed. |
-| `absent` | The stop found the session absent in tmux (`session_not_live`, or a `keep_alive` seat already down, `already_down`): a confirmed absence, not a stop; the pool does not say what ended it. | `drained` and eligible, with no hold, as for `stopped`. |
+| `stopped` | The stop succeeded: the session is marked stopped on purpose. | `drained` and eligible, with no hold, as a drain's confirmed stop leaves it: it takes no room, so after `rig up` the pool gets back to its `min` (a comeback of this slot, or a new number), once the cooldown since the stop has passed. While a `rig up` of the rig runs in the daemon, or once the node has a session newer than the attempt's, the slot stays `live` with no hold instead: that restore read the slot `live` when it started and may relaunch the node, which then runs as any `live` agent. |
+| `absent` | The stop found the session absent in tmux (`session_not_live`, or a `keep_alive` seat already down, `already_down`): a confirmed absence, not a stop; the pool does not say what ended it. | As for `stopped`. |
 | `changed_owner` | The node's latest session is no longer the attempt's (`selection_changed` with no partial effect): nothing is stopped, and the newer session keeps running. | `live` and held (`changed_owner`), measured from the attempt's own session, so the newer session is a later change, read as any held slot once the down's hold ends. |
 | `unconfirmed` | Anything else, with the real code and message (for example `stop_uncertain`, or `selection_changed` while the attempt's session is still the node's latest). | `live` and held (`compensating_stop`): it takes room, receives no row, and is kept across daemon restarts. Every evaluation of the active job stops the same session again, while the pool is held too, until the stop is confirmed (`stopped`) or tmux confirms the session absent (`absent`, never `stopped`). |
 
