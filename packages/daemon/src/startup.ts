@@ -145,6 +145,7 @@ import { SlowOpRecorder, type SlowOperationInstrumentation } from "./domain/slow
 import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
 import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
+import { issuedConversationTeaching } from "./domain/gateway/destination-resolver.js";
 import { describeDefaultReceiver, permissionDeciderFor } from "./domain/default-receiver.js";
 import { createWorkflowFrontierPredicate } from "./domain/workflow-frontier-guard.js";
 import { InboxHandler } from "./domain/inbox-handler.js";
@@ -524,6 +525,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // a valid queue reader even when it has no pane or wake trigger.
       if (queueRepoInstance.isHostedMember(sessionRef)) {
         return status("hosted", `${sessionRef} is a hosted member; it reads the queue when its owner starts a session. No pane is required. Send work as a queue item.`);
+      }
+      // An address issued to a person's own conversation (queue create --return-route auto) is right, not a missing seat:
+      // that conversation reads its queue. Said as the resolver says it, with no successor notice (it isn't a seat).
+      if (queueRepoInstance.isIssuedConversation(sessionRef)) {
+        return { code: "destination_status" as const, status: "conversation" as const, destinationSession: sessionRef,
+          availableDestinations: [] as string[],
+          message: `${issuedConversationTeaching(sessionRef)} A direct send can't reach a conversation; send work there as a queue item.` };
       }
       const humans = loadHumanRegistry();
       if (humans.ok && resolveRegisteredHumanAddress(sessionRef, humans.entities)) return null;
