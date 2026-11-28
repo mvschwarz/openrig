@@ -117,6 +117,21 @@ function spellings(value: string): string[] {
  * Arbitrary operator-selected sources keep their ordinary permission checks. */
 export function withManagedRestoreReads(args: string[], context: RestoreReadContext): string[] {
   if (!context.openrigHome) return args;
+  const at = args.indexOf("--settings");
+  const settings = at < 0 ? {} : JSON.parse(args[at + 1]!);
+  const permissions = settings.permissions ?? {};
+  const allow = [...new Set([...(permissions.allow ?? []), ...managedRestoreReadRules(context)])];
+  const value = JSON.stringify({ ...settings, permissions: { ...permissions, allow } });
+  return at < 0 ? [...args, "--settings", value]
+    : [...args.slice(0, at + 1), value, ...args.slice(at + 2)];
+}
+
+/** OpenRig's own Read grants for a managed restore, as permission rules: the files the restore reads and this conversation's
+ *  packet files. A launch merges them into its one settings value (above). A continuation, which keeps the running Claude's
+ *  own arguments, adds them with --allowedTools instead (resumedClaudeArguments), so a seat whose Claude started before a
+ *  grant existed gets it too. None without an OpenRig home. */
+export function managedRestoreReadRules(context: RestoreReadContext): string[] {
+  if (!context.openrigHome) return [];
   const seat = context.session.replace(/[^a-zA-Z0-9_.@-]/g, "_");
   const extra = postCompactExtraSetting(context.extraInstructionFile);
   const files = [
@@ -149,11 +164,5 @@ export function withManagedRestoreReads(args: string[], context: RestoreReadCont
       }
     }
   }
-  const at = args.indexOf("--settings");
-  const settings = at < 0 ? {} : JSON.parse(args[at + 1]!);
-  const permissions = settings.permissions ?? {};
-  const allow = [...new Set([...(permissions.allow ?? []), ...files.map(file => `Read(/${file})`)])];
-  const value = JSON.stringify({ ...settings, permissions: { ...permissions, allow } });
-  return at < 0 ? [...args, "--settings", value]
-    : [...args.slice(0, at + 1), value, ...args.slice(at + 2)];
+  return [...new Set(files.map(file => `Read(/${file})`))];
 }
