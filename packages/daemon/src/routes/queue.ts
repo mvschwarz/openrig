@@ -2005,7 +2005,7 @@ export function queueRoutes(): Hono {
   app.get("/:qitemId/transitions", (c) => {
     const qitemId = c.req.param("qitemId");
     const repo = getRepo(c);
-    if (!repo.getById(qitemId)) return c.json({ error: "qitem_not_found" }, 404);
+    if (!repo.getById(qitemId, { waiting: false })) return c.json({ error: "qitem_not_found" }, 404);
     return c.json(repo.listTransitions(qitemId));
   });
 
