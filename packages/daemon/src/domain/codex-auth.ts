@@ -404,7 +404,7 @@ export type AuthSignOutResult =
       /** Absent target only: saved profiles left in the home, not checked, since there was no login to compare them with. */
       savedProfiles?: number;
       /** Entries kept because whose login they hold couldn't be checked: not a plain file, unreadable, not a login, or a
-       *  login in the same workspace with no person to compare. */
+       *  login without the person or workspace needed to tell it apart. */
       unchecked: string[];
       note: string;
     }
@@ -432,35 +432,44 @@ function readLoginFile(p: string): { bytes: Buffer; dev: number; ino: number } |
  *  id_token's auth claims as Codex reads them (chatgpt_user_id, else user_id; null when the record has none or the token
  *  doesn't decode). null for an API-key login, undefined when it cannot identify a login. In memory only; never returned
  *  or printed. */
-function loginIdentity(bytes: Buffer): { workspace: string; person: string | null } | null | undefined {
+function loginIdentity(bytes: Buffer): { workspace: string | null; person: string | null } | null | undefined {
   try {
-    const login = JSON.parse(bytes.toString("utf8")) as { tokens?: { account_id?: unknown; id_token?: unknown }; OPENAI_API_KEY?: unknown } | null;
-    const workspace = login?.tokens?.account_id;
-    if (typeof workspace === "string" && workspace.length > 0) return { workspace, person: tokenPerson(login?.tokens?.id_token) };
-    return typeof login?.OPENAI_API_KEY === "string" && login.OPENAI_API_KEY.length > 0 ? null : undefined;
+    const login = JSON.parse(bytes.toString("utf8")) as {
+      tokens?: { account_id?: unknown; id_token?: unknown; access_token?: unknown; refresh_token?: unknown }; OPENAI_API_KEY?: unknown } | null;
+    const tokens = login?.tokens;
+    const claims = tokenAuthClaims(tokens?.id_token);
+    // Codex fills account_id from the id_token's chatgpt_account_id at login, and may store it as null.
+    const workspace = nonEmpty(tokens?.account_id) ?? nonEmpty(claims?.chatgpt_account_id);
+    const person = nonEmpty(typeof claims?.chatgpt_user_id === "string" ? claims.chatgpt_user_id : claims?.user_id);
+    if (workspace !== null || [tokens?.id_token, tokens?.access_token, tokens?.refresh_token].some((t) => nonEmpty(t) !== null)) return { workspace, person };
+    return nonEmpty(login?.OPENAI_API_KEY) !== null ? null : undefined;
   } catch { return undefined; }
 }
 
-function tokenPerson(idToken: unknown): string | null {
+function nonEmpty(v: unknown): string | null {
+  return typeof v === "string" && v.length > 0 ? v : null;
+}
+
+/** The id_token payload's "https://api.openai.com/auth" claims; null when it doesn't decode as Codex decodes it. */
+function tokenAuthClaims(idToken: unknown): { chatgpt_user_id?: unknown; user_id?: unknown; chatgpt_account_id?: unknown } | null {
   const parts = typeof idToken === "string" ? idToken.split(".") : [];
   if (parts.length !== 3 || parts.some((p) => p.length === 0)) return null;
   try {
     const payload = Buffer.from(parts[1]!, "base64url");
     // Buffer's decoder is forgiving; Codex requires canonical URL_SAFE_NO_PAD.
     if (payload.toString("base64url") !== parts[1]) return null;
-    const auth = (JSON.parse(payload.toString("utf8")) as Record<string, unknown> | null)?.["https://api.openai.com/auth"] as
-      { chatgpt_user_id?: unknown; user_id?: unknown } | undefined;
-    const person = typeof auth?.chatgpt_user_id === "string" ? auth.chatgpt_user_id : auth?.user_id;
-    return typeof person === "string" && person.length > 0 ? person : null;
+    const auth = (JSON.parse(payload.toString("utf8")) as Record<string, unknown> | null)?.["https://api.openai.com/auth"];
+    return auth && typeof auth === "object" ? auth as { chatgpt_user_id?: unknown; user_id?: unknown; chatgpt_account_id?: unknown } : null;
   } catch { return null; }
 }
 
 /** Sign out one login from one Codex home: remove the active auth.json and every saved profile holding the same login,
  *  whatever saved it (rig auth save, a provider switch's before-switch copy, or a sign-in page's account pool). The login
  *  is the named profile's, or the active auth.json's when none is named. Same login means the same person in the same
- *  ChatGPT workspace, so a refreshed copy counts and a colleague's login in that workspace stays. When either side has no
- *  person to compare, only the selected file and byte-identical copies go, and other logins in that workspace stay as
- *  unchecked. A login with no workspace (an API key) matches only byte-identical copies. Other logins, other homes and
+ *  ChatGPT workspace (tokens.account_id, else the id_token's chatgpt_account_id, as Codex fills it), so a refreshed copy
+ *  counts and a colleague's login in that workspace stays. When a person or workspace needed to tell two logins apart is
+ *  missing, only the selected file and byte-identical copies go, and the logins it can't tell apart stay as unchecked. An
+ *  API-key login matches only byte-identical copies. Other logins, other homes and
  *  anything not read as a login stay. Anything unchecked or not removed makes the outcome incomplete. Nothing is
  *  revoked at the provider (SIGN_OUT_NOTE). A sign-in page keeping its own account pool in this store should match by
  *  the same rule; change them together. */
@@ -500,9 +509,13 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
       const held = loginIdentity(copy.bytes);
       let same: boolean, unclassified = held === undefined;
       if (id === null) same = copy.bytes.equals(target);
-      else if (!held || held.workspace !== id.workspace) same = false;
-      else if (id.person !== null && held.person !== null) same = held.person === id.person;
-      else { same = copy.bytes.equals(target); unclassified = !same; }   // no person to compare: identical copies only
+      else if (!held) same = false;
+      // Another login: a known workspace or a known person differs.
+      else if ((id.workspace !== null && held.workspace !== null && held.workspace !== id.workspace)
+        || (id.person !== null && held.person !== null && held.person !== id.person)) same = false;
+      // The same login: the same known workspace and the same known person.
+      else if (id.workspace !== null && held.workspace !== null && id.person !== null && held.person !== null) same = true;
+      else { same = copy.bytes.equals(target); unclassified = !same; }   // not enough to tell: identical copies only
       if (copy !== read) copy.bytes.fill(0);
       if (!same) {
         if (unclassified) result.unchecked.push(c.label);

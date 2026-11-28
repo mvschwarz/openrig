@@ -335,4 +335,32 @@ describe("the same login is the same person in the same workspace", () => {
     expect(fs.existsSync(profile(paths, "ambiguous"))).toBe(true);
     expect(r.out).not.toContain(SENTINEL);
   });
+
+  // Codex stores account_id as null when the login's id_token had no chatgpt_account_id; it is still a ChatGPT login.
+  const nullWorkspace = (idToken: string) => JSON.stringify({ auth_mode: "chatgpt",
+    tokens: { id_token: idToken, access_token: `${SENTINEL}-access-n`, refresh_token: `${SENTINEL}-refresh-n`, account_id: null } });
+
+  it("a login stored with account_id null takes its workspace from the id_token's chatgpt_account_id, as Codex fills it", async () => {
+    write(paths.activeAuth, nullWorkspace(person("acct-T", "person-1")));
+    write(profile(paths, "me-pool"), login("acct-T", "r2", person("acct-T", "person-1")));
+    write(profile(paths, "colleague"), login("acct-T", "r5", person("acct-T", "person-2")));
+    const r = await run(["--json"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: "signed_out", removedActive: true, removedProfiles: ["me-pool"], keptProfiles: 5, unchecked: [] });
+    expect(names(paths)).toContain("colleague.json");
+  });
+
+  it("a login with no workspace anywhere: the selected file and its identical copy go, the logins it can't tell apart are named, incomplete", async () => {
+    const noWorkspace = nullWorkspace(jwt({ "https://api.openai.com/auth": { chatgpt_user_id: "person-1" } }));
+    write(paths.activeAuth, noWorkspace);
+    write(profile(paths, "same-bytes"), noWorkspace);
+    write(profile(paths, "me-in-a-workspace"), login("acct-T", "r2", person("acct-T", "person-1")));   // the same person, workspace unknown
+    write(profile(paths, "colleague"), login("acct-T", "r5", person("acct-T", "person-2")));          // another person: another login
+    const r = await run(["--json"]);
+    expect(r.exitCode).toBe(1);
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: "incomplete", removedActive: true, removedProfiles: ["same-bytes"],
+      unchecked: ["auth-profiles/me-in-a-workspace.json"], keptProfiles: 5 });
+    expect(names(paths)).toEqual(expect.arrayContaining(["colleague.json", "me-in-a-workspace.json"]));
+    expect(r.out).not.toContain(SENTINEL);
+  });
 });

@@ -138,9 +138,9 @@ profile store. The same login means the same person in the same ChatGPT workspac
 colleague's login in a shared workspace stays. An API-key login matches only identical copies. Other logins and other
 homes stay, and other locations in the home aren't scanned.
 
-Files it can't check are kept and named: links, unreadable files, files that aren't a login, and logins in the same
-workspace with no person to compare. If any are left, or a copy couldn't be removed, it reports the sign-out as
-incomplete and exits 1. Run again, it reports that the profile (or active login) it was given is gone.
+Files it can't check are kept and named: links, unreadable files, files that aren't a login, and logins it can't tell
+apart from this one because a person or workspace is missing. If any are left, or a copy couldn't be removed, it reports
+the sign-out as incomplete and exits 1. Run again, it reports that the profile (or active login) it was given is gone.
 
 It doesn't revoke the login at OpenAI. Native Codex logout, this local cleanup and revocation at the provider are separate
 operations. Codex sessions already running keep their login until restarted, and a login kept in the OS keyring isn't in
