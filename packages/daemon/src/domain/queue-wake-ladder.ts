@@ -1948,7 +1948,7 @@ async function advancePromptRefusals(
       if (current?.state === "blocked" && current.episode === observed?.episode && current.prompt === observed?.prompt
         && await wakeOwnerForNewPrompt(deps, row, dest, group.permissionHook, attemptWake,
           routed && resolution.kind === "route" ? { route: resolution.route, anchors: resolution.anchors } : null) === "deferred") {
-        continue; // the drain holds the owner: no membership update, so the next tick tries this prompt again
+        continue; // delivery is still owed: no membership update, so the next tick tries this prompt again
       }
     }
     // An owner-held alert first keyed by its occupant alone records the first prompt whose start reads, with no wake and
@@ -2082,15 +2082,15 @@ async function wakeOwnerForNewPrompt(deps: WakeLadderDeps, row: QueueItem, dest:
       `Seat ${dest} is waiting at a new permission prompt; no input was sent`, () => deps.queueRepo.deliveryDrains.holds(dest),
       { key, route: route.route, anchors: route.anchors });
     if (result.decision === "deferred:rig_delivery_drain") return "deferred";
-    // Only a relay actually made marks the prompt handled; otherwise the owner's wake below stays its route, as before.
-    if (result.dispatched) {
+    // The engine already tried its fallback. With no accepted delivery, keep the occurrence owed, as operatorRung does:
+    // the alert's owner can be a sessionless carrier, so falling through would mark an unheard prompt handled forever.
+    if (!result.dispatched) return "deferred";
     const relayed = [...(row.tags ?? []), key];
     deps.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(relayed), row.qitemId);
     row.tags = relayed;
     appendMarker(deps.queueRepo, row, `${PROMPT_NEW_NOTE}; relayed to ${local} decision=${result.decision}`
       + (result.notificationKey ? ` notification_key=${result.notificationKey}` : ""), true);
     return "recorded";
-    }
   }
   const owner = row.destinationSession;
   const notWoken = owner === dest ? "it is the prompted seat" : knownPerson(deps, owner) ? "it is a person"

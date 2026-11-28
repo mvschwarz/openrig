@@ -1105,3 +1105,44 @@ it("a seat that just handed its routed work on: its next prompt reaches that wor
     expect(handedOnRoutedRow(f.db, f.name)).toBeNull();
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+it.each(["pending", "owner-held"])("a failed new-prompt relay stays owed and retries once on a %s alert", async hold => {
+  const { f, repo, lead, read, woken, later, alerts, newPromptNotes } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  const home = mkdtempSync(join(tmpdir(), "retry-routed-prompt-"));
+  const engine = makeOperatorDeliveryEngine({ home, queueRepo: repo, registry: { loadHumanRegistry: () => ({ ok: true, entities: [] }) },
+    dispatch: () => { throw new Error("no gateway dispatch expected"); } });
+  const tick = () => runWakeLadderTick({ db: f.db, queueRepo: repo, now: f.clock.value, log: () => {}, deliveryEngine: engine,
+    resolveOrchestrator: () => lead, readPermissionPrompts: read, retryIntervalSeconds: 1,
+    readPromptState: dest => dest === f.name ? "blocked" : "unknown", readPromptKind: dest => dest === f.name ? "permission" : "unknown",
+    attemptWake: async (_id, target) => { woken.push(target); return "verified"; } });
+  const relays = () => repo.list({ destinationSession: "front@kernel", limit: 100 }).filter(r => r.tags?.includes("return-route-relay"));
+  try {
+    await later(0, "Notification", "permission_prompt");
+    await tick();
+    expect(relays()).toHaveLength(1);
+    const alert = alerts()[0]!;
+    if (hold === "owner-held") await repo.update({ qitemId: alert.qitemId, actorSession: alert.destinationSession,
+      state: "blocked", blockedOn: "external:person-answer", transitionNote: "Person is answering this prompt" });
+    const create = repo.create.bind(repo);
+    let failed = false;
+    const spy = vi.spyOn(repo, "create").mockImplementation(async input => {
+      if (!failed && input.tags?.includes("return-route-relay")) { failed = true; throw new Error("transient relay write failure"); }
+      return create(input);
+    });
+    await later(14_000, "Notification", "permission_prompt");
+    await tick();
+    expect(failed).toBe(true);
+    expect(relays().filter(r => r.state === "pending")).toHaveLength(0);
+    expect.soft(newPromptNotes(alert.qitemId)).toHaveLength(0);
+    await tick();
+    await tick();
+    expect(relays()).toHaveLength(2);
+    expect(relays().filter(r => r.state === "pending")).toHaveLength(1);
+    expect(newPromptNotes(alert.qitemId)).toHaveLength(1);
+    expect(newPromptNotes(alert.qitemId)[0]!.transitionNote).toContain("relayed to front@kernel");
+    spy.mockRestore();
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
