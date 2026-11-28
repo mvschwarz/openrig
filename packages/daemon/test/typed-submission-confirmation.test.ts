@@ -47,6 +47,8 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const state = { composer: draft, lost, pastes: 0, label: "" };
     const submitted: string[] = [];
     const calls: string[] = [];
+    // What happens at the seat meanwhile: a caller giving up, or a person at its terminal.
+    const at: { capture?: (lines: number | undefined) => void; enter?: () => void } = {};
     // Claude 2.1.330 draws a multi-line paste as `[Pasted text #N +M lines]`, M the paste's newline count.
     const drawn = () => state.label || state.composer;
     const tmux = {
@@ -68,6 +70,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
       sendKeys: vi.fn(async (_target: string, keys: string[]) => {
         expect(keys).toEqual(["Enter"]);
         calls.push("enter");
+        at.enter?.();
         if (otherHook) hook("Notification");
         if (state.lost > 0) { state.lost--; return { ok: true as const }; }
         if (state.composer) {
@@ -78,7 +81,10 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
         return { ok: true as const };
       }),
       // The box row is row 2, with the cursor after what it draws, as the draft reader reads a Claude frame.
-      capturePaneContent: vi.fn(async () => `● Previous turn\n${"─".repeat(40)}\n❯ ${drawn()}\n${"─".repeat(40)}\n  ⏵⏵ accept edits on (shift+tab to cycle)\n`),
+      capturePaneContent: vi.fn(async (_target: string, lines?: number) => {
+        at.capture?.(lines);
+        return `● Previous turn\n${"─".repeat(40)}\n❯ ${drawn()}\n${"─".repeat(40)}\n  ⏵⏵ accept edits on (shift+tab to cycle)\n`;
+      }),
       getPaneCursorPosition: async () => ({ x: 2 + drawn().length, y: 2, width: 100000, height: 60 }),
     } as unknown as TmuxAdapter;
     // One transport, as the daemon has: what it remembers of its own leftover lasts from one send to the next.
@@ -86,12 +92,17 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const slept: number[] = [];
     const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, sleep: async (ms) => { slept.push(ms); },
       deliverOverDraft: () => setting.deliver ?? true });
-    return { transport, setting, tmux, submitted, calls, state, hook, slept: () => slept.reduce((a, b) => a + b, 0) };
+    return { transport, setting, tmux, submitted, calls, state, hook, at, slept: () => slept.reduce((a, b) => a + b, 0) };
   }
   const send = (s: ReturnType<typeof seat>, text: string, opts?: SendOpts, deliverOverDraft?: () => boolean) => {
     s.setting.deliver = deliverOverDraft?.();
     return s.transport.send(SEAT, text, opts);
   };
+  // This frame's footer reads idle, so a leftover is found by the input-box reader. Some frames read as a draft at the
+  // prompt instead, the readiness check's own path for submitting a leftover first; this makes the next sends read so.
+  const draftAtPrompt = (s: ReturnType<typeof seat>) => vi.spyOn(s.transport as never as { classifySendReadiness: () => Promise<unknown> },
+    "classifySendReadiness").mockResolvedValue({ state: "needs_input", reason: "prompt_draft", evidenceSource: "pane_heuristic",
+      sampledAt: new Date().toISOString(), evidence: "a draft at the prompt", fallback: true });
 
   it("a lost Enter on OpenRig's collapsed paste gets one more Enter, and Claude's report confirms it", async () => {
     const s = seat({ lost: 1 });
@@ -230,6 +241,72 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(third).toMatchObject({ ok: true, submission: "reported", ownPasteSubmitted: true });
     expect(s.submitted).toEqual([ENVELOPE, "Reply with RECOVERED."]);
     expect(s.state.pastes).toBe(2);
+  });
+
+  it("a send that preserves the input box never submits OpenRig's leftover: it refuses before any key, as before, and the leftover stays OpenRig's", async () => {
+    const s = seat({ lost: 3 });
+    expect(await send(s, ENVELOPE)).toMatchObject({ submission: "unconfirmed" });
+    const readiness = draftAtPrompt(s);
+    const held = await send(s, "Managed input.", { preserveInput: true });
+    expect(s.calls.slice(4)).toEqual([]);
+    expect(s.submitted).toEqual([]);
+    expect(held).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+    expect(await send(s, "Reply with AFTER.")).toMatchObject({ ok: true, ownPasteSubmitted: true });
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with AFTER."]);
+    readiness.mockRestore();
+  });
+
+  for (const path of ["the input-box read", "the readiness check"] as const) {
+    it(`a caller that cancels while OpenRig reads its leftover (${path}) gets no Enter on it: the send ends cancelled, and the leftover stays OpenRig's`, async () => {
+      const s = seat({ lost: 3 });
+      await send(s, ENVELOPE);
+      const readiness = path === "the readiness check" ? draftAtPrompt(s) : null;
+      const caller = new AbortController();
+      s.at.capture = (lines) => { if (lines === 200) caller.abort(); };
+      const cancelled = await send(s, "Reply with LATER.", { signal: caller.signal });
+      expect(s.calls.slice(4)).toEqual([]);
+      expect(cancelled).toMatchObject({ ok: false, reason: "caller_cancelled", sent: false, inputPhase: "not_reached" });
+      s.at.capture = undefined;
+      readiness?.mockRestore();
+      expect(await send(s, "Reply with AFTER.")).toMatchObject({ ok: true, ownPasteSubmitted: true });
+      expect(s.submitted).toEqual([ENVELOPE, "Reply with AFTER."]);
+    });
+  }
+
+  it("a caller that cancels just after OpenRig's leftover went in is told so: this message isn't typed, and the result says the earlier one was submitted", async () => {
+    const s = seat({ lost: 3 });
+    await send(s, ENVELOPE);
+    const caller = new AbortController();
+    s.at.enter = () => caller.abort();
+    const cancelled = await send(s, "Reply with LATER.", { signal: caller.signal });
+    expect(s.calls.slice(4)).toEqual(["enter"]);
+    expect(s.submitted).toEqual([ENVELOPE]);
+    expect(cancelled).toMatchObject({ ok: false, reason: "caller_cancelled", sent: false, ownPasteSubmitted: true });
+    expect(cancelled.error).toContain("OpenRig had already submitted its own earlier message");
+    expect(cancelled.error).not.toContain("Nothing was typed");
+  });
+
+  it("OpenRig's own text drawn in full, with a terminal client active since the paste, isn't taken for OpenRig's: no more Enter", async () => {
+    const s = seat({ lost: 1, otherHook: true, clientActivity: () => Date.now() + 5_000 });
+    const result = await send(s, "hello there");
+    expect(s.calls).toEqual(["paste:hello there", "enter"]);
+    expect(result).toMatchObject({ ok: true, submission: "unconfirmed", outcome: "rendered-unconfirmed" });
+    expect(result.warning).toContain("its input box shows something other than this message");
+  });
+
+  it("a person's edit that only changes spaces is never pressed for them, though it reads the same without spaces", async () => {
+    let active: number | null = null;
+    const s = seat({ lost: 1, otherHook: true, clientActivity: () => active });
+    s.at.enter = () => {
+      if (s.state.composer !== "Use account A B") return;
+      s.state.composer = "Use account AB";
+      active = Date.now() + 5_000;
+    };
+    const result = await send(s, "Use account A B");
+    expect(s.calls).toEqual(["paste:Use account A B", "enter"]);
+    expect(s.submitted).toEqual([]);
+    expect(s.state.composer).toBe("Use account AB");
+    expect(result).toMatchObject({ ok: true, submission: "unconfirmed" });
   });
 
 });
