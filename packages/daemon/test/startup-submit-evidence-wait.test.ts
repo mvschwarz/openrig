@@ -136,6 +136,22 @@ describe("a fresh Claude start's first send waits for Claude's own report", () =
     expect(f.enters()).toBe(1);
   });
 
+  it("a fault setting up the watch keeps the single look: the prompt is still submitted, never left between paste and Enter", async () => {
+    const f = fixture({});
+    const tenure = f.registry.currentOccupantTenure.bind(f.registry);
+    let faulted = false;
+    vi.spyOn(f.registry, "currentOccupantTenure").mockImplementation((nodeId: string) => {
+      if (!faulted && f.tmux.sendText.mock.calls.length > 0) { faulted = true; throw new Error("fixture ledger fault"); }
+      return tenure(nodeId);
+    });
+    const result = await f.start();
+    expect(faulted).toBe(true);
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(f.enters()).toBe(1);
+    expect(f.unsent()).toBe("");
+    expect(waits(f.sleep)).toBe(0);   // no watch, so no wait: today's single look
+  });
+
   it("an Enter exception releases the observer", async () => {
     const f = fixture({});
     const before = f.eventBus.subscriberCount;
