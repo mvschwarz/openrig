@@ -296,8 +296,8 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
     return { f, stdout, warnings: f.managed.tokenLaunchWarnings("node", prepared.seatToken!), record: prepared.seatToken!.record!, tokenFile };
   };
 
-  it("a resume reads its token step's record: a newline-only file and one gone at start are not applied, with the reason", async () => {
-    for (const contents of ["\n\n", null]) {
+  it("a resume reports actual fallback for empty, newline-only and missing-at-start files", async () => {
+    for (const contents of ["", "\n\n", null]) {
       const { f, stdout, warnings, tokenFile } = await resumeWith(contents);
       expect(JSON.parse(stdout)).toEqual({ TOKEN: "absent" });
       expect(warnings).toEqual([expect.stringContaining(`subscription token (work) wasn't applied: ${tokenFile} couldn't be read or was empty when Claude started`)]);
@@ -305,6 +305,71 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
       expect(warnings[0]).toContain("whatever credential it would otherwise receive");
       expect(f.events).toEqual([expect.objectContaining({ type: "seat.claude_token_not_applied", label: "work" })]);
     }
+  });
+
+
+  it.each([
+    ["managed", "empty"], ["managed", "missing"], ["classic", "empty"], ["classic", "missing"],
+  ])("%s resume reports the actual step when an initially %s file is repaired before launch", async (shape, initial) => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-token-repaired-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "token");
+    if (initial === "empty") writeFileSync(tokenFile, "", { mode: 0o600 });
+    const f = fixture({ label: "work", tokenFile });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const prepared = shape === "managed"
+      ? await f.managed.prepare({ nodeId: "node", session: "seat@rig", pane: "%1", recordToken: true }, "auto")
+      : undefined;
+    const token = prepared?.seatToken ?? f.managed.seatTokenLaunch("node", { recordFor: "seat@rig" })!;
+    writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const command = prepared ? prepared.command([]) : `${token.step} && ${shellQuote(path.join(f.root, "bin", "claude"))}`;
+    expect(JSON.parse((await f.run(command)).stdout)).toEqual({ TOKEN: SYNTHETIC });
+    const warnings = [...(prepared?.warnings ?? token.warnings), ...f.managed.tokenLaunchWarnings("node", token)];
+    expect(warnings).toEqual([]);
+    expect(f.events).toEqual([]);
+    expect(token.record).toBeDefined();
+    expect(existsSync(token.record!.file)).toBe(false);
+  });
+
+  it("a failed record write leaves the real launch running and its token result unknown", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-token-unwritten-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const f = fixture({ label: "work", tokenFile });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const prepared = await f.managed.prepare({ nodeId: "node", session: "seat@rig", pane: "%1", recordToken: true }, "auto");
+    rmSync(prepared.seatToken!.record!.dir, { recursive: true });
+    expect(JSON.parse((await f.run(prepared.command([]))).stdout)).toEqual({ TOKEN: SYNTHETIC });
+    const warnings = f.managed.tokenLaunchWarnings("node", prepared.seatToken!);
+    expect(warnings).toHaveLength(1);
+    expect(warnings.every(isClaudeSeatTokenUnknown)).toBe(true);
+  });
+
+  it("overlapping attempts keep their own results, and a repeated or stale read stays unknown", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-token-attempts-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const f = fixture({ label: "work", tokenFile });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const first = f.managed.seatTokenLaunch("node", { recordFor: "seat@rig" })!;
+    const second = f.managed.seatTokenLaunch("node", { recordFor: "seat@rig" })!;
+    const run = (step: string) => f.run(`${step} && ${shellQuote(path.join(f.root, "bin", "claude"))}`);
+    expect(first.record!.attempt).not.toBe(second.record!.attempt);
+    expect(JSON.parse((await run(first.step)).stdout)).toEqual({ TOKEN: SYNTHETIC });
+    writeFileSync(tokenFile, "\n\n");
+    expect(JSON.parse((await run(second.step)).stdout)).toEqual({ TOKEN: "absent" });
+    const fallback = f.managed.tokenLaunchWarnings("node", second);
+    expect(fallback).toHaveLength(1);
+    expect(fallback.every(isClaudeSeatTokenFallback)).toBe(true);
+    expect(f.managed.tokenLaunchWarnings("node", first)).toEqual([]);
+    const repeated = f.managed.tokenLaunchWarnings("node", first);
+    expect(repeated).toHaveLength(1);
+    expect(repeated.every(isClaudeSeatTokenUnknown)).toBe(true);
+    const third = f.managed.seatTokenLaunch("node", { recordFor: "seat@rig" })!;
+    writeFileSync(third.record!.file, JSON.stringify({ format: 1, attempt: first.record!.attempt, claudeToken: "applied" }));
+    const stale = f.managed.tokenLaunchWarnings("node", third);
+    expect(stale).toHaveLength(1);
+    expect(stale.every(isClaudeSeatTokenUnknown)).toBe(true);
   });
 
   it("a resume whose token step applied the file reports nothing, and its record is removed once read", async () => {

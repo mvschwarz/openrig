@@ -166,13 +166,13 @@ export class ClaudeManagedLaunch {
       }
     }
     let record: LaunchAttempt | undefined, recordProblem: string | undefined;
-    // A file the check already found won't apply is reported as not applied, so that launch keeps no record.
-    if (opts.recordFor !== undefined && ref.kind !== "api-key" && !problem) {
+    // A resume reports what its step actually did. Even a file unavailable now may be repaired before launch.
+    if (opts.recordFor !== undefined && ref.kind !== "api-key") {
       try { record = newLaunchAttempt(opts.recordFor, this.launchResultRoot ?? launchResultRoot()); }
       catch (error) { recordProblem = `its launch record couldn't be made (${(error as Error).message})`; }
     }
     return { ref, step: claudeSeatTokenStep(ref, shellQuote, { removeOnFailure: opts.removeOnFailure, required, ...(record ? { record } : {}) }),
-      warnings: Object.freeze(problem ? [required ? "The selected account token is unusable; no agent will start."
+      warnings: Object.freeze(problem && opts.recordFor === undefined ? [required ? "The selected account token is unusable; no agent will start."
         : this.tokenNotApplied(nodeId, ref, problem)] : []), ...(record ? { record } : {}), ...(recordProblem ? { recordProblem } : {}) };
   }
 
