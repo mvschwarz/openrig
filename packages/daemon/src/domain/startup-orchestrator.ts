@@ -23,6 +23,7 @@ import { readSeatClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.js";
 import { RigRepository } from "./rig-repository.js";
 import { SessionTransport, inspectStartupStagedText } from "./session-transport.js";
+import { occupantRuntimeHookRecorded } from "./agent-activity-store.js";
 import { settleOwnStartupPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
@@ -1635,9 +1636,9 @@ export class StartupOrchestrator {
     }
   }
 
-  /** This session's own UserPromptSubmit hook, as Claude reports it once it takes a prompt. `hooked` says whether any of
-   *  its hooks has arrived since listening began: with none, an empty input box can't be told apart this way, and keeps
-   *  the reading it had. Observation only. */
+  /** This session's own UserPromptSubmit hook, as Claude reports it once it takes a prompt. `hooked` says whether this
+   *  occupant's hooks have reported at all, before or since listening began: with none, an empty input box can't be told
+   *  apart this way, and keeps the reading it had. Observation only. */
   private watchPromptSubmit(nodeId: string, sessionName: string): { readonly hooked: boolean; readonly submitted: boolean; wait(ms: number): Promise<boolean>; stop(): void } {
     const generation = this.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid;
     let submitted = false;
@@ -1651,6 +1652,10 @@ export class StartupOrchestrator {
       hooked = true;
       if (event.activity.rawEvent === "UserPromptSubmit") submitted = true;
     });
+    // A hook this occupant reported before listening began (its SessionStart can land before our Enter) still shows its
+    // hooks run. It never counts as the report that it took this prompt.
+    if (generation && occupantRuntimeHookRecorded(this.db, nodeId,
+      (reported) => reported === generation || this.sessionRegistry.isOccupantContinuedByAdoption(nodeId, reported))) hooked = true;
     const sleep = this.sleep;
     return {
       get hooked() { return hooked; },

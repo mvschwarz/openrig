@@ -195,6 +195,38 @@ describe("a fresh Claude start's first send waits for Claude's own report", () =
     expect(f.tmux.capturePaneContent).toHaveBeenCalledTimes(2);
   });
 
+  // CodeRabbit on #4096: Claude's SessionStart can land before startup starts listening for this send's report.
+  const recordedBeforeListening = (f: ReturnType<typeof fixture>, generation: string) =>
+    new AgentActivityStore({ db: f.db, eventBus: f.eventBus })
+      .recordHookEvent({ runtime: "claude-code", sessionName: "worker@obs1", hookEvent: "SessionStart", generation });
+
+  it("this occupant's SessionStart, reported before listening began, still shows its hooks run: an unreported empty box is unverified", async () => {
+    const f = fixture({ sessionStart: false, reports: false });
+    recordedBeforeListening(f, f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid);
+    const result = await f.start() as { submission?: { status: string; reasons: string[] } };
+    expect(result.submission).toMatchObject({ status: "unverified" });
+    expect(result.submission!.reasons.join(" ")).toContain("Claude did not report taking the prompt");
+    expect(f.enters()).toBe(1);
+  });
+
+  it("the same after a guarded retry: an earlier SessionStart and no report make it unverified", async () => {
+    const f = fixture({ sessionStart: false, reports: false, drawsAtCapture: 2 });
+    recordedBeforeListening(f, f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid);
+    const result = await f.start() as { submission?: { status: string; reasons: string[] } };
+    expect(result.submission).toMatchObject({ status: "unverified" });
+    expect(result.submission!.reasons.join(" ")).toContain("after the guarded retry");
+    expect(f.enters()).toBe(2);
+  });
+
+  it("a previous occupant's stored SessionStart doesn't count as this occupant's hooks", async () => {
+    const f = fixture({ sessionStart: false, reports: false });
+    const prior = f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid;
+    f.registry.mintOccupantTenure(f.node.id, "fresh");
+    recordedBeforeListening(f, prior);
+    const result = await f.start();
+    expect((result as { submission?: unknown }).submission).toBeUndefined();   // the reading a seat with silent hooks keeps
+  });
+
   it("a seat without the hooks keeps today's single look (the remaining limit)", async () => {
     const f = fixture({ hooks: false, drawsAtCapture: 2 });
     const result = await f.start();

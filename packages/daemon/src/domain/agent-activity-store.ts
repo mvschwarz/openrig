@@ -769,6 +769,18 @@ export class AgentActivityStore {
  *  an OMP runner signal, and a hook claiming OMP on another runtime's seat must not escalate it. OpenRig's hosted
  *  Pi-protocol runner raises it too for a `protocol: pi-rpc` fork (`piRpc`, its launch record), when the fork reports
  *  no session file; a preset's own runner (`runner: true`) only records it (harness-runner-contract). */
+/** Whether this occupant's runtime hooks have already reported, read from the node's newest stored activity. Only a hook
+ *  stamped with a generation `fromThisOccupant` accepts counts: an unstamped one can't be told from a previous
+ *  occupant's. */
+export function occupantRuntimeHookRecorded(db: Database.Database, nodeId: string, fromThisOccupant: (generation: string) => boolean): boolean {
+  const rows = db.prepare(`SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT ?`)
+    .all(nodeId, SOURCE_ORDER_WINDOW) as EventPayloadRow[];
+  return rows.some((row) => {
+    const activity = parseActivityPayload(row.payload)?.activity;
+    return activity?.evidenceSource === "runtime_hook" && typeof activity.generation === "string" && fromThisOccupant(activity.generation);
+  });
+}
+
 export function hookEventState(rawEvent: string | null | undefined, rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false, piRpc = false): AgentActivity["state"] {
   if (rawEvent === "UserPromptSubmit" || rawEvent === "PreToolUse" || rawEvent === "active") return "running";
   // A community preset's own hook script posts PostToolUse as a working beat (`activity_hooks`). No built-in hook
