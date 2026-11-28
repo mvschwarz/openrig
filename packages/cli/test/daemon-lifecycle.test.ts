@@ -1702,6 +1702,10 @@ describe("startDaemon env sanitization", () => {
 });
 
 describe("buildDaemonEnv", () => {
+  it("tells the child this launcher publishes daemon.json, so the daemon doesn't publish its own (#4101)", () => {
+    expect(buildDaemonEnv({}, { port: 7433, db: "/tmp/test.db" })["OPENRIG_DAEMON_STATE_BY_LAUNCHER"]).toBe("1");
+  });
+
   it("preserves only CODEX_HOME because it is topology/config-root state", () => {
     const result = buildDaemonEnv({
       CODEX_HOME: "/Users/tester/.codex-custom",

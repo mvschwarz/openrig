@@ -1150,15 +1150,115 @@ same). **r** reads actual state again; **d** expands details.
 
 ## Run the daemon under a supervisor
 
-A supervisor such as launchd or systemd keeps the daemon running. These are the
-facts it needs.
+A supervisor such as systemd or launchd keeps the daemon running. It runs the
+daemon entry itself, in the foreground, as in the samples below. Both expect the
+process they start to keep running, while `rig daemon start` returns once the
+daemon is ready and leaves it detached. These are the facts a supervisor needs.
 
-- **Start it through the CLI** (`rig daemon start`), not by running the daemon
-  entry directly: the start reservation, the port checks and the readiness check
-  of the child run only in the CLI's start. `rig daemon start` returns once the
-  daemon is ready and leaves it running detached, so watch the daemon's PID or
-  `rig status --json`, not the exit of that command.
-- **Give the start time.** `rig daemon start` waits up to
+- **The daemon records itself.** Run as the entry with no `rig daemon start`
+  around it, the daemon checks the port of every listener it opens (the Tailscale
+  and guest activity listeners too) before it opens its database. Once every
+  listener is up, it writes `daemon.json`, as `rig daemon start` does for the
+  daemon it starts. So `rig status`, `rig daemon stop` and `rig crash-cart` read a
+  supervised daemon as they read any other. After a clean stop, it removes that
+  record if it still matches its own publication. After a failed shutdown the
+  record stays, as `rig daemon stop` keeps it, so `rig status` still reads it.
+- **Don't also run `rig daemon start` against a supervised daemon.** While the
+  supervised daemon runs, `rig daemon start` stops with `Daemon already running`.
+  A daemon it starts while the supervised one is down holds the port, so the
+  supervisor's next start exits 69 (below). Restart through the supervisor:
+  `systemctl --user restart openrig-daemon`, or
+  `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`.
+- **Give the daemon its environment in the unit.** As the entry, it reads
+  `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
+  `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
+  `db.path` from the config file, so set them when yours differ. A supervisor
+  starts it with a minimal `PATH`. Give it one with `node`, `tmux`, `rig` and
+  your agents' CLIs, since seats start from the daemon's environment and `rig`
+  runs with the `node` it finds there. For a global npm install, `rig` is in
+  `$(npm prefix -g)/bin`.
+- **Keep seats running across a daemon restart.** The daemon's own stop leaves
+  the tmux server and its seats running. systemd's default,
+  `KillMode=control-group`, kills every process the unit started when the unit
+  stops or its daemon crashes, seats included. So the sample sets
+  `KillMode=process`. systemd calls that "not recommended", because what it leaves
+  running is outside its management: end seats with `rig down` before you stop the
+  unit, when you mean to end them. The launchd sample sets `AbandonProcessGroup`
+  for the same reason.
+- **Restart on a failure, not on exit 69 or a clean stop.** A daemon whose port
+  another process holds, on any of its listeners, writes one
+  `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line and exits 69,
+  before it opens its database. One whose listener
+  can't bind for another reason writes the same line and exits 69 too. That needs
+  a look before another start, so the systemd sample sets
+  `RestartPreventExitStatus=69`. `rig daemon stop` or a
+  SIGTERM ends with a clean exit 0, which `Restart=on-failure` doesn't restart.
+  launchd has no exit-status exception: with `KeepAlive` → `SuccessfulExit` false,
+  it starts a daemon that exited 69 again after `ThrottleInterval` (10 seconds by
+  default). Each try on a held port stops at that check, before the database
+  opens. Unload the job
+  (`launchctl bootout gui/$(id -u)/local.openrig.daemon`) while you find what
+  holds the port.
+
+A systemd user unit, `~/.config/systemd/user/openrig-daemon.service`. `ExecStart`
+names your `node` (`command -v node`) and the daemon entry inside the installed
+CLI, `$(npm root -g)/@openrig/cli/daemon/dist/index.js` for a global npm install.
+
+```ini
+[Unit]
+Description=OpenRig daemon
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/node /usr/lib/node_modules/@openrig/cli/daemon/dist/index.js
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartPreventExitStatus=69
+KillMode=process
+StandardOutput=append:%h/.openrig/daemon.log
+StandardError=append:%h/.openrig/daemon.log
+
+[Install]
+WantedBy=default.target
+```
+
+Enable it with `systemctl --user enable --now openrig-daemon`. Run
+`loginctl enable-linger "$USER"` once, so it keeps running while you aren't
+logged in. The log's folder must exist first (`mkdir -p ~/.openrig`): systemd
+can't open a file in a missing folder, so the start fails with status 209 and
+`Restart=on-failure` repeats it. `Type=exec` reports the unit started once the
+daemon process runs, not once it answers: `rig status --json` says when it's up.
+
+A launchd agent, `~/Library/LaunchAgents/local.openrig.daemon.plist`, loaded with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`.
+launchd doesn't expand `~`, so write the paths out:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.openrig.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/opt/homebrew/lib/node_modules/@openrig/cli/daemon/dist/index.js</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>/Users/you/.openrig/daemon.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.openrig/daemon.log</string>
+</dict>
+</plist>
+```
+
+For anything that watches the daemon, and for a script that starts it with
+`rig daemon start`:
+
+- **Give `rig daemon start` time.** It waits up to
   `daemon.start_readiness_wait_seconds` (default 180) for its child. Allow the
   supervisor's own timeout for that command at least that wait plus 19 seconds.
   When the wait runs out and the child is still alive, the start ends pending: the
