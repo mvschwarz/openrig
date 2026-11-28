@@ -753,8 +753,10 @@ The label and the absolute path are stored on the seat when the rig is created, 
 --to-account <label> --token-file <path>` stores them. Its launches run the same token step, which reads the file as
 Claude starts; a launch path that can't run it (a pane shell other than a POSIX one, for example) starts without it and
 warns. The file's contents never pass through OpenRig: validation doesn't read it, and they don't reach the spec, the
-seat's record or the launch command. A missing, empty or unreadable file doesn't refuse the spec; the seat starts on its
-config dir's stored login (or a token the daemon gives every seat) and says so. A launch also warns when a setting Claude
+seat's record or the launch command. A missing, empty or unreadable file doesn't refuse the spec; the seat starts on
+whatever credential it would otherwise receive (its config dir's stored login, a token the daemon gives every seat, or one
+in the seat's `env:`) and says so. A resume reports what the token step did as Claude started, and says when it can't tell.
+A launch also warns when a setting Claude
 Code ranks above the token would be used instead: an `apiKeyHelper`, or an outranking `env` entry in the user, project
 or local settings. Managed settings aren't inspected. `rig export` writes the seat's current reference, except for a seat
 with an account home or an API-key selection (select those again after import), so a later switch shows there, and `rig provider switch --stored-login` removes it. Only
@@ -842,9 +844,11 @@ refuses to launch if it cannot read the saved selection or the shell cannot enfo
 selection and existing subscription-login switches keep their behavior. A Claude seat using account-home mode must
 use that mode for later account changes too.
 
-User-managed provider settings can still affect authentication. After a real tool turn, check which account and billing
-identity the runtime used. Do not print tokens or the process environment. The configured home alone cannot verify the
-running account.
+User-managed provider settings can still affect authentication. After a real tool turn, check what the runtime used. For
+a login stored in the seat's home (`/login`), the seat's own `/status` shows the account that login saved. For a token
+login, Claude doesn't report which account the token belongs to (`claude auth status` says only that a token is set):
+OpenRig shows your label for it and whether the token was applied, and the account behind it is unverified. Do not print
+tokens or the process environment. The configured home alone cannot verify the running account.
 
 Before downgrading to a version without account-home switching, stop the managed seats. Select their accounts using
 that version's supported setup before resuming. Older versions ignore the saved selection and may launch with inherited

@@ -1640,6 +1640,89 @@ edges: []
     db.close();
   });
 
+  it("a member's own compaction_strategy and mechanic survive rig export: the re-imported seat resolves the same continuity", async () => {
+    const { db, rigRepo, sessionRegistry, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    try {
+      const yaml = `
+version: "0.2"
+name: test-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: claude-code
+        cwd: .
+        compaction_strategy: apprentice-handover
+        mechanic: ops-mech@mech-rig
+    edges: []
+edges: []
+`;
+      const continuity = { ok: true, compactionStrategy: "apprentice-handover", mechanic: "ops-mech@mech-rig" };
+      const original = await inst.instantiate(yaml, RIG_ROOT);
+      expect(original.ok, JSON.stringify(original)).toBe(true);
+      if (!original.ok) return;
+      const originalNode = rigRepo.getRig(original.result.rigId)!.nodes[0]!.id;
+      expect(await inst.seatContinuityPolicy(original.result.rigId, originalNode)).toMatchObject(continuity);
+
+      const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+      const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(original.result.rigId) as RigSpec;
+      const imported = await inst.instantiate(RigSpecCodec.serialize({ ...exported, name: "test-rig-imported" }), RIG_ROOT);
+      expect(imported.ok, JSON.stringify(imported)).toBe(true);
+      if (!imported.ok) return;
+      const importedNode = rigRepo.getRig(imported.result.rigId)!.nodes[0]!.id;
+      expect(await inst.seatContinuityPolicy(imported.result.rigId, importedNode)).toMatchObject(continuity);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a pod's cold_start opt-in survives rig export for its seats, and a seat added later without it stays out", async () => {
+    const { db, rigRepo, sessionRegistry, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    // A seat cold-starts on its recipe's member cold_start, else on its recipe's pod cold_start.
+    const optedIn = (rigId: string) => Object.fromEntries(rigRepo.getRig(rigId)!.nodes.map((node) => {
+      const pod = rigRepo.getNodeLaunchRecipe(node.id)?.rigSpec.pods.find((p) => p.id === "dev");
+      const member = pod?.members.find((m) => m.id === node.logicalId.split(".")[1]);
+      return [node.logicalId, (member?.coldStart ?? pod?.coldStart) === true];
+    }));
+    try {
+      const yaml = `
+version: "0.2"
+name: cold-rig
+pods:
+  - id: dev
+    label: Dev
+    cold_start: true
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: claude-code
+        cwd: .
+    edges: []
+edges: []
+`;
+      const original = await inst.instantiate(yaml, RIG_ROOT);
+      expect(original.ok, JSON.stringify(original)).toBe(true);
+      if (!original.ok) return;
+      const added = await inst.addMemberToPod(original.result.rigId, "dev",
+        { id: "extra", agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
+      expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
+      expect(optedIn(original.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+
+      const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+      const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(original.result.rigId) as RigSpec;
+      const imported = await inst.instantiate(RigSpecCodec.serialize({ ...exported, name: "cold-rig-imported" }), RIG_ROOT);
+      expect(imported.ok, JSON.stringify(imported)).toBe(true);
+      if (!imported.ok) return;
+      expect(optedIn(imported.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+    } finally {
+      db.close();
+    }
+  });
+
   it("#3579 R2: a seat that is not Claude is not resolved against its spec: no warning for a notice it never had", async () => {
     const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
     const files: Record<string, string> = { [agentPath]: agentYaml("impl") };

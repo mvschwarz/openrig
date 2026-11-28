@@ -1041,9 +1041,10 @@ first-run trust settings) into the seat's home.
 
 ### Move one Codex seat to another login
 
-For a Codex seat on Linux. The login must already be saved in the Codex home the seat runs on (`rig seat status <seat>`
-shows it). Other operating systems, and moving a seat to another home, aren't supported by this command yet: say so instead
-of improvising. A Claude seat moves differently; see the next section.
+For a Codex seat on Linux or macOS. The login must already be saved in the Codex home the seat runs on (`rig seat status
+<seat>` shows it), and the seat stays on that home. Other operating systems aren't supported by this command yet: say so
+instead of improvising. Moving a seat to another home is a different change (`--account-home <path>` starts a fresh
+successor there with a handover). A Claude seat moves differently; see the next section.
 
 1. **Save each login once, in that home:** `CODEX_HOME=<home> codex login` (the person signs in), then
    `CODEX_HOME=<home> rig auth save <name>`. `rig auth list --codex-home <home>` lists them.
@@ -1075,9 +1076,14 @@ the file's path and your label, never the token.
    resumes the seat's conversation, sets the reference, and relaunches the seat from that snapshot in its own pane: the pane
    and its scrollback stay, but work in flight when Claude ended doesn't carry over. Seats sharing the config dir keep their
    own login. `--stored-login` moves the seat back; if the seat still receives a `CLAUDE_CODE_OAUTH_TOKEN`, Claude uses that
-   instead of the stored login, and the report names it.
-4. **Confirm:** after the seat completes a real tool-using turn, its `/status` shows token auth, with no account email. The
-   label is yours, not an account Claude observed: say so. A token session can't use claude.ai connectors or Remote Control.
+   instead of the stored login. The report names one the switch's check finds (the daemon's environment, the seat's `env:` or
+   its settings files); one the pane shell exports isn't checked or named.
+4. **Confirm:** read the switch report first. When the launch couldn't apply the token file, it says the token didn't take
+   effect (`tokenApplied: false` in `--json`), and the seat runs on its stored login or a token the daemon gives every seat,
+   which may be another account: fix the file, then relaunch the seat or switch it again. After the seat completes a real
+   tool-using turn, its `/status` shows the auth method; a token from the daemon reads as token auth too, so `/status` alone
+   can't show that the selected file applied. Claude doesn't report which account a token belongs to (`claude auth status` says only that a token is set), so the label is yours, not
+   an account Claude observed: say so. A token session can't use claude.ai connectors or Remote Control.
    The token is in Claude's environment, so the tools, hooks and MCP servers it starts inherit it; don't have it print its
    environment. A relaunch that didn't resume reads unknown, with its recovery command; never run the switch again for it.
    `rig seat status <seat>` shows the reference, and says when its file won't apply at the next launch.

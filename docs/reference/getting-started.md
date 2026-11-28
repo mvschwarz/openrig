@@ -89,8 +89,13 @@ For a tarball or manual Node install on Linux, put its bin directory on PATH in
 in an interactive `~/.bashrc`. Bash reads the first of `~/.bash_profile`,
 `~/.bash_login` and `~/.profile`; if one of the first two exists, source `~/.profile`
 there. Other shells use their own login file (for example, zsh's `~/.zprofile`).
-Check `bash -lc 'command -v node rig'`: both paths must appear in the output.
-Use Codex's tool shell for this check if it differs from Bash.
+Check `env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -lc 'command -v node rig'`: both
+paths must appear in the output. It starts from the PATH an app starts with on Linux, so only your login file can add
+to it; a login shell started from this terminal would also find what this terminal's PATH already has. Use Codex's tool
+shell for this check if it differs from Bash. For `rig`, `rig doctor`'s `rig_login_shell` row below is the same check.
+`rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
+an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. A warning there gives the line for
+your shell and the `OPENRIG_RIG_BIN` alternative; restart the app after the change.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
@@ -193,15 +198,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.24/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.24/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.24/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.24` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.25` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -222,11 +227,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.24/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.25/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.24/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.25/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -1171,6 +1176,27 @@ facts it needs.
   `rig daemon start` then refuses with `Daemon startup is already reserved`, which
   is that start, not a failure to retry. Don't use a short `/healthz` timeout of
   your own as a death check: a busy daemon can take longer to answer.
+- **A `--json` command that got no usable answer says which failure it was.** It
+  exits 1 and prints `{"ok":false,"error":{"code":…,"outcome":…,"message":…}}` in
+  place of its result. When it sent its request and no usable answer came back:
+  - `daemon_timeout`: no answer in time, outcome `unknown`;
+  - `daemon_unreachable`: the connection was refused, outcome `not_delivered`;
+  - `daemon_connection_lost` or `daemon_bad_response`: outcome `unknown`;
+  - `daemon_connection_blocked`: this machine blocked the connection, outcome
+    `unknown`.
+
+  When the daemon is already known not to answer, the command stops before it
+  sends anything. `rig ps --json`, and the commands that already report that as
+  JSON (such as `rig archive --json`), print the same shape with outcome
+  `not_delivered`:
+  - `daemon_not_running`: stopped, or its record is stale;
+  - `daemon_starting`: a start is in progress and nothing listens yet;
+  - `daemon_connection_blocked`: this machine blocked the health check;
+  - `daemon_unreachable`: no connection.
+
+  Other commands print that check's message on stderr and exit 1, with nothing on
+  stdout. Branch on `code`, and on the exit status: a missing result is not an empty
+  fleet, and a timeout isn't proof the daemon is down.
 - **Restart after the process has exited.** After `rig daemon stop` or a SIGTERM,
   wait until the PID is gone and the port refuses connections, not for a fixed
   delay. The shutdown budget is 10 seconds, and `rig daemon stop` waits 12.

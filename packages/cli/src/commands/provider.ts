@@ -27,7 +27,7 @@ export const USAGE_ACROSS_HOSTS_REFRESH_TIMEOUT_MS = 75_000;
 type Peer = { logicalId: string; sessionName: string | null; home?: "same" | "different" | "unknown"; effect: string; step?: string };
 type SeatView = { home?: string; activity?: string; peers: Peer[] };
 type SwitchReport = { credentialKind?: "api-key"; home?: string; account: string; tokenFile?: string; conversation?: string | null; loginChanged: boolean; undo: string | null; peers: Peer[];
-  restart?: { recoveryCommand?: string; remainingStep?: string }; next?: string; warnings?: string[]; tokenApplied?: boolean; effort?: string };
+  restart?: { recoveryCommand?: string; remainingStep?: string }; next?: string; warnings?: string[]; tokenApplied?: boolean | null; effort?: string };
 
 const VALID_ACCOUNT_PROVIDERS: readonly string[] = ["claude", "codex"];
 
@@ -681,8 +681,10 @@ Seats sharing the config dir keep their own login: Claude Code reads the token f
 save it. That environment is Claude's, so the tools, hooks and MCP servers it starts inherit the token, and one that prints its
 environment writes it into the transcript. A token-authenticated seat can make model requests but can't use claude.ai
 connectors or Remote Control; its local MCP servers still work. --stored-login moves it back to the config dir's stored login;
-a CLAUDE_CODE_OAUTH_TOKEN the seat still receives outranks that login, and the report says which token it will use. Claude's
-/status shows token auth with no account email, so the label is yours, not an observed account.
+a CLAUDE_CODE_OAUTH_TOKEN the seat still receives outranks that login. The report names one the switch's check finds (the
+daemon's environment, the seat's env: or its settings files); one the pane shell exports isn't checked or named. Claude
+doesn't report which account a token belongs to (claude auth status says only that a token is set), so the label is yours,
+not an observed account.
 For Claude API billing use --to-account <label> --api-key-file <absolute path to a 0600 file>. The key reaches only the
 resumed child's environment, never command arguments. API credentials fail closed if their file is unavailable. Existing
 model, permissions, config home and conversation are retained; in-flight work is interrupted. Claude may require native
@@ -828,7 +830,8 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
           }
         } else if (seat) {
           console.log(`Claude ${seat.credentialKind === "api-key" ? "API key" : "token"}: ${seat.tokenFile ? `"${seat.account}", read from ${seat.tokenFile}` : "the config dir's stored login"}${seat.loginChanged
-            ? seat.tokenApplied === false ? " (reference saved; the token didn't take effect)" : " (set)" : ""}`);
+            ? seat.tokenApplied === false ? " (reference saved; the token didn't take effect)"
+              : seat.tokenApplied === null ? " (reference saved; whether the token took effect is unknown)" : " (set)" : ""}`);
           for (const warning of seat.warnings ?? []) console.log(`warning: ${warning}`);
           if (seat.effort) console.log(`effort: ${seat.effort}`);
           if (seat.conversation) console.log(`conversation: ${seat.conversation}`);

@@ -935,8 +935,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // The compaction settings a managed restore reads, at each launch, so the launch grants those files too (#1940).
   const restoreReadPolicy = () => {
     try {
-      const policy = new ContextPackSettingsStore().resolveClaudeCompactionPolicy();
-      return { extraInstructionFile: policy.messageFilePath || null, preparationRoot: policy.preparationRoot || null };
+      const settings = new ContextPackSettingsStore();
+      const policy = settings.resolveClaudeCompactionPolicy();
+      // The work and topology trees whose chain files the restore reads.
+      const root = (key: "workspace.root" | "topology.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
+      return { extraInstructionFile: policy.messageFilePath || null, preparationRoot: policy.preparationRoot || null,
+        workspaceRoot: root("workspace.root"), topologyRoot: root("topology.root") };
     } catch { return null; }
   };
   const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,

@@ -113,6 +113,10 @@
       "types": "./dist/conversation-key-surface.d.ts",
       "import": "./dist/conversation-key-surface.js"
     },
+    "./rig-lookup": {
+      "types": "./dist/rig-lookup-surface.d.ts",
+      "import": "./dist/rig-lookup-surface.js"
+    },
     "./herdr-live-workspace": {
       "types": "./dist/herdr-live-workspace-surface.d.ts",
       "import": "./dist/herdr-live-workspace-surface.js"
@@ -136,7 +140,8 @@
     "string-width": "^8.3.0",
     "tar": "^7.5.21",
     "ulid": "^2.3.0",
-    "yaml": "^2.8.3"
+    "yaml": "^2.8.3",
+    "zod": "^4.3.6"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
