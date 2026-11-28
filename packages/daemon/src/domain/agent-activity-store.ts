@@ -768,6 +768,7 @@ export class AgentActivityStore {
  *  stamped with a generation `fromThisOccupant` accepts counts: an unstamped one can't be told from a previous
  *  occupant's. The source-ordering window doesn't apply: later historical hooks must not hide this occupant's report. */
 export function occupantRuntimeHookRecorded(db: Database.Database, nodeId: string, fromThisOccupant: (generation: string) => boolean): boolean {
+  // SQLite streams DISTINCT generations in seq order through the existing node/type/seq index, so a match can stop early.
   const rows = db.prepare(`SELECT DISTINCT json_extract(payload, '$.activity.generation') AS generation
     FROM events WHERE node_id = ? AND type = 'agent.activity'
       AND json_valid(payload) AND json_extract(payload, '$.activity.evidenceSource') = 'runtime_hook'

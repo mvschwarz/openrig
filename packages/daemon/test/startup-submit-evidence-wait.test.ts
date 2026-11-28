@@ -9,6 +9,7 @@ import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js"
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 import { AgentActivityStore, occupantRuntimeHookRecorded } from "../src/domain/agent-activity-store.js";
+import * as activityStore from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { StartupOrchestrator, type StartupInput } from "../src/domain/startup-orchestrator.js";
 import { STARTUP_SUBMIT_EVIDENCE_WAIT_MS } from "../src/domain/startup-submission-evidence.js";
@@ -172,12 +173,29 @@ describe("a fresh Claude start's first send waits for Claude's own report", () =
   });
 
   it("a prompt Claude reports taking is confirmed at once, with no extra wait or look", async () => {
+    const storedRead = vi.spyOn(activityStore, "occupantRuntimeHookRecorded");
     const f = fixture({});
     const result = await f.start();
     expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
     expect((result as { submission?: unknown }).submission).toBeUndefined();
     expect(waits(f.sleep)).toBe(0);
     expect(f.tmux.capturePaneContent).toHaveBeenCalledTimes(1);
+    expect(storedRead).not.toHaveBeenCalled();
+  });
+
+  it("a report arriving in the wait confirms the prompt without reading retained hooks", async () => {
+    const storedRead = vi.spyOn(activityStore, "occupantRuntimeHookRecorded");
+    const f = fixture({ sessionStart: false, reports: false });
+    const store = new AgentActivityStore({ db: f.db, eventBus: f.eventBus });
+    const generation = f.registry.currentOccupantTenure(f.node.id)!.generationUuid;
+    f.sleep.mockImplementation(async ms => {
+      if (ms === 100) store.recordHookEvent({ runtime: "claude-code", sessionName: "worker@obs1", hookEvent: "UserPromptSubmit", generation });
+    });
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect((result as { submission?: unknown }).submission).toBeUndefined();
+    expect(waits(f.sleep)).toBe(1);
+    expect(storedRead).not.toHaveBeenCalled();
   });
 
   it("an empty box without Claude's report, from a seat whose hooks run, makes ready say the submission is unverified", async () => {
@@ -201,12 +219,14 @@ describe("a fresh Claude start's first send waits for Claude's own report", () =
       .recordHookEvent({ runtime: "claude-code", sessionName: "worker@obs1", hookEvent: "SessionStart", generation });
 
   it("this occupant's SessionStart, reported before listening began, still shows its hooks run: an unreported empty box is unverified", async () => {
+    const storedRead = vi.spyOn(activityStore, "occupantRuntimeHookRecorded");
     const f = fixture({ sessionStart: false, reports: false });
     recordedBeforeListening(f, f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid);
     const result = await f.start() as { submission?: { status: string; reasons: string[] } };
     expect(result.submission).toMatchObject({ status: "unverified" });
     expect(result.submission!.reasons.join(" ")).toContain("Claude did not report taking the prompt");
     expect(f.enters()).toBe(1);
+    expect(storedRead).toHaveBeenCalledTimes(1);
   });
 
   it("the same after a guarded retry: an earlier SessionStart and no report make it unverified", async () => {

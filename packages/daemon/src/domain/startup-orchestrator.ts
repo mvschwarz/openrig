@@ -1569,7 +1569,7 @@ export class StartupOrchestrator {
         if (!later?.trim()) { record(later); return unverified("Startup submission capture is unavailable after waiting for Claude to report the prompt.", UNCONFIRMED_UNOBSERVABLE); }
         pane = later;
         before = inspectStartupStagedText(later, text, input.adapter.runtime);
-        if (before === "clear" && promptSubmit.hooked && !promptSubmit.submitted) {
+        if (before === "clear" && !promptSubmit.submitted && promptSubmit.hooked) {
           record(later);
           return unverified("Startup submission is unverified: Claude did not report taking the prompt, though its input box reads empty.", UNCONFIRMED_NOT_REPORTED);
         }
@@ -1652,13 +1652,14 @@ export class StartupOrchestrator {
       hooked = true;
       if (event.activity.rawEvent === "UserPromptSubmit") submitted = true;
     });
-    // A hook this occupant reported before listening began (its SessionStart can land before our Enter) still shows its
-    // hooks run. It never counts as the report that it took this prompt.
-    if (generation && occupantRuntimeHookRecorded(this.db, nodeId,
-      (reported) => reported === generation || this.sessionRegistry.isOccupantContinuedByAdoption(nodeId, reported))) hooked = true;
+    // Consult retained hooks only when a decision needs them and no live hook has answered. A stored hook shows this
+    // occupant's hooks run; it never says it took this prompt. Avoid scanning old history on the ordinary reported start.
+    let checked: boolean | undefined;
+    const recorded = () => !!generation && occupantRuntimeHookRecorded(this.db, nodeId,
+      (reported) => reported === generation || this.sessionRegistry.isOccupantContinuedByAdoption(nodeId, reported));
     const sleep = this.sleep;
     return {
-      get hooked() { return hooked; },
+      get hooked() { return hooked || (checked ??= recorded()); },
       get submitted() { return submitted; },
       async wait(ms: number) {
         for (let waited = 0; !submitted && waited < ms; waited += 100) await sleep(100);
