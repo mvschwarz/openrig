@@ -216,8 +216,15 @@ function readOnly(tokens, prefix, prefixLength) {
   const args = tokens.slice(prefixLength);
   if (!args.every(t => t.literal)) return false;
   const end = args.findIndex(t => t.value === "--");
-  return (end === -1 ? args : args.slice(0, end)).some((t, i, scan) => t.value === form.read
-    && (i === 0 || !scan[i - 1].value.startsWith("-") || [form.read, ...form.flags].includes(scan[i - 1].value)));
+  const scan = end === -1 ? args : args.slice(0, end);
+  for (let i = 0; i < scan.length; i++) {
+    const value = scan[i].value;
+    if (value === form.read) return true;
+    // A joined value is already consumed. A declared boolean consumes nothing;
+    // other options take the next word, even when that word looks like a flag.
+    if (value.startsWith("-") && !value.includes("=") && !form.flags.includes(value)) i++;
+  }
+  return false;
 }
 
 function decide(command, policy, depth = 0) {

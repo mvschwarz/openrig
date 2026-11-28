@@ -1,0 +1,50 @@
+import { expect, it } from "vitest";
+import { createRequire } from "node:module";
+import type { Command } from "commander";
+import { createProgram } from "../src/index.js";
+const require = createRequire(import.meta.url);
+const { decide } = require("../../daemon/assets/claude-team-permissions.cjs");
+const p = require("../../daemon/assets/claude-permission-policies.cjs");
+const policy = { allow: p.TEAM_CLAUDE_ALLOW, ask: p.TEAM_CLAUDE_ASK };
+async function parse(command: string) {
+  const program = createProgram();
+  let called = false, options: Record<string, unknown> = {};
+  const inert = (cmd: Command) => {
+    cmd.exitOverride().configureOutput({ writeOut: () => {}, writeErr: () => {} });
+    cmd.action((...args: unknown[]) => { called = true; options = (args.at(-1) as Command).opts(); });
+    for (const child of cmd.commands) inert(child);
+  };
+  inert(program);
+  await program.parseAsync(command.split(" "), { from: "user" });
+  expect(called).toBe(true);
+  return options;
+}
+it.each([
+  ["seat handover fixture@demo --reason --dry-run", false],
+  ["seat restart fixture@demo --keep-conversation --reason --plan", false],
+  ["up fixture.yaml --name --plan", false],
+  ["seat handover fixture@demo --reason=qa --dry-run", true],
+  ["seat handover fixture@demo --reason --source --dry-run", true],
+  ["seat restart fixture@demo --keep-conversation --reason=qa --plan", true],
+  ["up fixture.yaml --name=qa --plan", true],
+] as const)("read flag agrees with real inert CLI dispatch: %s", async (command, read) => {
+  const options = await parse(command);
+  expect(!!(options.plan || options.dryRun)).toBe(read);
+  expect(decide("rig " + command, policy)).toBe(read ? "allow" : "ask");
+});
+
+it.each([
+  ["up", "fixture.yaml", "--plan"], ["launch", "fixture", "--plan"], ["bootstrap", "fixture.yaml", "--plan"],
+  ["bundle install", "fixture.rigbundle", "--plan"], ["handover", "fixture@demo", "--dry-run"],
+  ["seat handover", "fixture@demo", "--dry-run"], ["seat launch", "fixture@demo --fresh", "--plan"],
+  ["seat restart", "fixture@demo --keep-conversation", "--plan"], ["setup", "", "--dry-run"], ["compact", "fixture@demo", "--state"],
+])("a declared %s boolean does not consume the following read flag", async (prefix, target, readFlag) => {
+  let cmd = createProgram();
+  for (const part of prefix.split(" ")) cmd = cmd.commands.find(c => c.name() === part)!;
+  for (const option of cmd.options.filter(o => !o.required && !o.optional && o.long)) {
+    const command = [prefix, target, option.long, readFlag].filter(Boolean).join(" ");
+    const options = await parse(command);
+    expect(!!(options.plan || options.dryRun || options.state), command).toBe(true);
+    expect(decide("rig " + command, policy), command).toBe("allow");
+  }
+});

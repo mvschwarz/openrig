@@ -259,8 +259,15 @@ it("both Claude launch paths grant the configured extra file and the chain files
   const custom = path.join(f.root, "elsewhere", "team-restore.md");
   const workspaceRoot = path.join(f.root, "workspace"), topologyRoot = path.join(f.root, "topology");
   const restoreReadPolicy = () => ({ extraInstructionFile: custom, preparationRoot: null, workspaceRoot, topologyRoot });
-  const expected = [`Read(/${spellings(path.dirname(custom))[0]}/team-restore.md)`, `Read(/${spellings(workspaceRoot)[0]}/SPEC.md)`,
-    `Read(/${spellings(topologyRoot)[0]}/rigs/rig/seats/owner/LEARNED.md)`];
+  // Use real directory links even on Linux, so both launch paths must carry both spellings.
+  for (const alias of [workspaceRoot, topologyRoot]) {
+    mkdirSync(`${alias}-real`);
+    symlinkSync(`${alias}-real`, alias);
+    expect(spellings(alias)).toHaveLength(2);
+  }
+  const expected = [...spellings(path.dirname(custom)).map(dir => `Read(/${dir}/team-restore.md)`),
+    ...spellings(workspaceRoot).map(dir => `Read(/${dir}/SPEC.md)`),
+    ...spellings(topologyRoot).map(dir => `Read(/${dir}/rigs/rig/seats/owner/LEARNED.md)`)];
   const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, restoreReadPolicy,
     fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
   vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
