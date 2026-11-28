@@ -139,6 +139,26 @@ describe("transport outcomes when no response confirmed delivery", () => {
     expect(human.err).not.toContain("not delivered");
   });
 
+  it("a read that loses its connection keeps outcome unknown, but isn't told to reconcile a write it never made", async () => {
+    const lost = new DaemonConnectionError("Request to http://127.0.0.1:7433/api/ps failed: socket hang up", "ECONNRESET");
+    const { out } = await ps(lost);
+    const { error } = JSON.parse(out);
+    expect(error).toMatchObject({ code: "daemon_connection_lost", outcome: "unknown" });
+    expect(error.action).not.toMatch(/recovery ID|write/i);
+    expect(error.action).toContain("check the command's effect before repeating it");
+    expect(error.consequence).toMatch(/outcome is UNKNOWN/);
+    expect(error.consequence).not.toMatch(/write/i);
+    // A write that annotated its outcome keeps the recovery-ID instruction.
+    const write = new DaemonConnectionError("Request to http://127.0.0.1:7433/api/send failed: socket hang up", "ECONNRESET");
+    write.writeOutcome = "unknown";
+    const lines: string[] = [];
+    renderDaemonTransportError(write, { out: (l) => lines.push(l), err: () => undefined, json: true });
+    const annotated = JSON.parse(lines.join("")).error;
+    expect(annotated).toMatchObject({ code: "daemon_connection_lost", outcome: "unknown" });
+    expect(annotated.action).toContain("Reconcile using the recovery ID before any retry.");
+    expect(annotated.consequence).toContain("whether the write was applied");
+  });
+
   it("does not call a POST not_delivered when the server consumed it then closed before headers", async () => {
     let applied = 0;
     const server = createServer((request) => {

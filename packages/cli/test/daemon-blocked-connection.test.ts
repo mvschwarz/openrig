@@ -225,9 +225,10 @@ describe("status probe keeps the cause; the precheck guard agrees with the trans
     vi.stubEnv("CODEX_SANDBOX_NETWORK_DISABLED", "1");
     const guard = statusGuardMessage({ state: "unverified", probeErrorCode: "EPERM" } as DaemonStatus);
     const transport = JSON.parse(render(await connectionError("EPERM"), true).out).error;
-    expect(transport.action).toBe(`${guard.action} Reconcile using the recovery ID before any retry. A lost connection does not prove the write failed.`);
+    // No write annotated its outcome, so there's no recovery ID to reconcile: the effect is checked instead.
+    expect(transport.action).toBe(`${guard.action} Then check the command's effect before repeating it; a read is safe to repeat.`);
     expect(transport.outcome).toBe("unknown");
-    const shared = transport.consequence.replace(/^The command's outcome is UNKNOWN — no usable response confirmed whether the write was applied\. /, "");
+    const shared = transport.consequence.replace(/^The command's outcome is UNKNOWN — the connection was lost before a usable response, so the request may have reached the daemon\. /, "");
     expect(guard.consequence.endsWith(shared)).toBe(true);
     expect(guard.action).toMatch(/#275|help\.md/);
   });

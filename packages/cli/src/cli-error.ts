@@ -125,11 +125,17 @@ export function renderDaemonTransportError(
     };
   } else if (e instanceof DaemonConnectionError) {
     // A lost response does not prove nondelivery, even when a command did not annotate its write.
-    const unknownOutcome = e.writeOutcome === "unknown" || requestMayHaveArrived(e);
-    const reconcile = "Reconcile using the recovery ID before any retry. A lost connection does not prove the write failed.";
-    const delivery = unknownOutcome
+    const write = e.writeOutcome === "unknown";
+    const unknownOutcome = write || requestMayHaveArrived(e);
+    // Only a write that annotated its outcome has a recovery ID to reconcile; any other request is checked by its effect.
+    const reconcile = write
+      ? "Reconcile using the recovery ID before any retry. A lost connection does not prove the write failed."
+      : "Then check the command's effect before repeating it; a read is safe to repeat.";
+    const delivery = write
       ? "The command's outcome is UNKNOWN — no usable response confirmed whether the write was applied."
-      : "The command was not delivered.";
+      : unknownOutcome
+        ? "The command's outcome is UNKNOWN — the connection was lost before a usable response, so the request may have reached the daemon."
+        : "The command was not delivered.";
     // #275: a connection this machine blocked (EPERM/EACCES) is not a stopped daemon.
     const blocked = isBlockedConnectionCode(e.causeCode) ? blockedConnectionGuidance(e.causeCode) : undefined;
     parts = {
