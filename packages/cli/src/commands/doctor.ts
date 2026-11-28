@@ -810,7 +810,7 @@ export async function readLiveLogicalIds(base: string, rigName: string, ownerCli
 export function doctorCommand(depsOverride?: DoctorDeps): Command {
   const cmd = new Command("doctor")
     .description("Check installation, provider authentication, writable paths, port/daemon and conditional cmux control")
-    .addHelpText("after", "\nWith --spec, compares declared and live topology. This is not an end-to-end readiness check.\nReports Claude and Codex authentication using setup's checks, including configured Codex credential variables. No agent task or provider request is tested.\nInspect your team with rig ps --nodes --rig <rig> and rig capture <seat> --lines 30.");
+    .addHelpText("after", "\nWith --spec, compares declared and live topology. This is not an end-to-end readiness check.\nReports Claude and Codex authentication using setup's checks, including configured Codex credential variables. No agent task or provider request is tested.\nAlso checks that apps started outside a terminal, such as a desktop app, can find rig the way the openrig plugin looks it up (rig_login_shell); a warning gives the line for your shell profile and never fails doctor.\nInspect your team with rig ps --nodes --rig <rig> and rig capture <seat> --lines 30.");
 
   cmd
     .option("--json", "JSON output for agents")

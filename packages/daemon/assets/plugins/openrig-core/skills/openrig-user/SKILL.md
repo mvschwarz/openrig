@@ -1015,6 +1015,7 @@ rig auth list --runtime codex            # saved profiles
 rig auth save <profile> --runtime codex  # snapshot the auth FILE (mode-guarded), never echoes contents
 rig auth switch <profile> --runtime codex
 rig auth validate <profile> --runtime codex
+rig auth sign-out --runtime codex [--profile <p>] [--codex-home <home>]  # remove one login's local files from one home; revokes nothing at OpenAI
 rig auth seats … --runtime codex         # seat -> profile registry (metadata only; NOT proof of a live account)
 ```
 
