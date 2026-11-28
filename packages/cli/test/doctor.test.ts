@@ -1087,6 +1087,39 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.message).toContain(`A login shell (zsh -l) finds a different rig, ${old} (from /usr/local/lib/node_modules/@openrig/cli), from the one running now (/home/sam/.npm-global/lib/node_modules/@openrig/cli)`);
   });
 
+  it.each([null, "/usr/local/bin:/usr/bin:/bin", `${NPM_BIN}:/usr/bin:/bin`])(
+    "a working explicit executable takes precedence even when the login path is %s", (login) => {
+      const bin = "/opt/chosen rig/bin/rig";
+      const base = lookup({ login, rigs: [bin, RIG, "/usr/local/bin/rig"] });
+      const loginProbe = vi.fn(base.loginShellPath);
+      const row = check({ env: { SHELL: "/bin/zsh", PATH: `${NPM_BIN}:/usr/bin:/bin`, OPENRIG_RIG_BIN: bin },
+        rigLookup: { ...base, loginShellPath: loginProbe } });
+      expect(row).toMatchObject({ status: "pass" });
+      expect(row?.message).toContain(`OPENRIG_RIG_BIN names a working rig (${bin})`);
+      expect(row?.message).toContain("in its own environment");
+      expect(loginProbe).not.toHaveBeenCalled();
+    });
+
+  it("an unusable explicit executable still checks the login path", () => {
+    const row = check({ env: { SHELL: "/bin/zsh", PATH: `${NPM_BIN}:/usr/bin:/bin`, OPENRIG_RIG_BIN: "/missing/rig" },
+      rigLookup: lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }) });
+    expect(row).toMatchObject({ status: "pass", message: expect.stringContaining(`finds rig at ${RIG}`) });
+  });
+
+  it("quotes a fish repair path containing spaces", () => {
+    const dir = "/home/sam/My Tools/bin";
+    const row = check({ env: { SHELL: "/usr/bin/fish", PATH: `${dir}:/usr/bin:/bin` },
+      rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [`${dir}/rig`] }) });
+    expect(row?.fix).toContain(`fish_add_path '${dir}'`);
+  });
+
+  it.each(["zsh", "bash"])("the %s repair preserves literal dollar and backtick characters in the directory", (shell) => {
+    const dir = '/home/sam/Tools $v `literal` "quoted"/bin';
+    const row = check({ env: { SHELL: `/bin/${shell}`, PATH: `${dir}:/usr/bin:/bin` },
+      rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [`${dir}/rig`] }) });
+    expect(row?.fix).toContain('export PATH="/home/sam/Tools \\$v \\`literal\\` \\"quoted\\"/bin:$PATH"');
+  });
+
   it("the login shell starts from an app's PATH, not this terminal's, so this terminal's rig can't make it pass", () => {
     const seen: Array<string | undefined> = [];
     const base = lookup({ login: "/usr/bin:/bin", rigs: [RIG] });
