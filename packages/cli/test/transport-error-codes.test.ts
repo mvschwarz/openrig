@@ -1,11 +1,12 @@
 // #4101 part 2: a script reading `rig ps --json` got the same exit 1 and only prose (fact, consequence, action) whether
 // the daemon was slow, unreachable or answered badly, so a monitor counted "no rigs" when the daemon simply didn't answer
 // in time. The JSON error now carries a stable code and what is known about the outcome. The prose, the exit status and
-// the human output stay as they were, and a timeout is never called a stopped daemon.
+// the human output describe the same outcome, and a timeout is never called a stopped daemon.
 import { describe, expect, it, vi } from "vitest";
 import { createProgram } from "../src/index.js";
-import { runProgram } from "../src/cli-error.js";
-import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
+import { runProgram, renderDaemonTransportError } from "../src/cli-error.js";
+import { createServer } from "node:http";
+import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
 import { STATE_FILE, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 
 function lifecycleDeps(): LifecycleDeps {
@@ -60,5 +61,48 @@ describe("#4101: a --json daemon transport failure says which kind it is", () =>
     expect(human.err).toMatch(/the daemon did not answer in time/);
     expect(human.err).toMatch(/This is a slow response, not a stopped daemon\./);
     expect(human.err).not.toMatch(/daemon_timeout/);
+  });
+});
+
+describe("transport outcomes when no response confirmed delivery", () => {
+  it.each([
+    ["ECONNRESET", "daemon_connection_lost"],
+    ["UND_ERR_SOCKET", "daemon_connection_lost"],
+    ["EHOSTUNREACH", "daemon_connection_lost"],
+    [undefined, "daemon_connection_lost"],
+    ["EPERM", "daemon_connection_blocked"],
+  ])("%s preserves unknown without a write-specific annotation", async (causeCode, code) => {
+    const result = await ps(new DaemonConnectionError("connection lost", causeCode));
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.out)).toMatchObject({ ok: false, error: { code, outcome: "unknown" } });
+    expect(result.out).not.toContain("not delivered");
+    const human = await ps(new DaemonConnectionError("connection lost", causeCode), false);
+    expect(human.exitCode).toBe(1);
+    expect(human.out).toBe("");
+    expect(human.err).toContain("outcome is UNKNOWN");
+    expect(human.err).not.toContain("not delivered");
+  });
+
+  it("does not call a POST not_delivered when the server consumed it then closed before headers", async () => {
+    let applied = 0;
+    const server = createServer((request) => {
+      request.resume();
+      request.on("end", () => { applied++; request.socket.destroy(); });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address() as { port: number };
+      let failure: unknown;
+      try { await new DaemonClient(`http://127.0.0.1:${address.port}`).post("/applied", { value: 1 }); }
+      catch (error) { failure = error; }
+      expect(applied).toBe(1);
+      expect(failure).toBeInstanceOf(DaemonConnectionError);
+      const lines: string[] = [];
+      expect(renderDaemonTransportError(failure, { out: line => lines.push(line), err: () => undefined, json: true })).toBe(true);
+      expect(JSON.parse(lines.join(""))).toMatchObject({ ok: false, error: { code: "daemon_connection_lost", outcome: "unknown" } });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   });
 });

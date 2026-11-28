@@ -94,7 +94,7 @@ describe("#4101 runner receipts read through an index (migration 203)", () => {
     expect(indexed[3]).toEqual({ receipts: [], run1: [], recovery: [], guard: [false, false] });
   });
 
-  it("a malformed guard_delivery row neither stops the migration nor a later write, and the runner reads skip it", () => {
+  it("malformed rows do not stop migration or writes, but runner reads report unavailable custody", () => {
     const db = createDb();
     dbs.push(db);
     migrate(db, ALL_MIGRATIONS.filter((m) => m.name !== outboxRunnerReceiptsIndexSchema.name));
@@ -105,8 +105,44 @@ describe("#4101 runner receipts read through an index (migration 203)", () => {
     expect(() => migrate(db, ALL_MIGRATIONS)).not.toThrow();
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(INDEX)).toBeTruthy();
     expect(() => db.prepare("UPDATE outbox_entries SET guard_delivery='{still not json' WHERE outbox_id='bad-1'").run()).not.toThrow();
-    expect(outbox.runnerReceipts("node-a", "run-1").map((r) => r.requestId)).toEqual(["ok-1"]);
-    expect(outbox.runnerRecovery("node-a").map((r) => r.requestId)).toEqual(["ok-1"]);
-    expect(outbox.hasRunnerReconciliation("node-a", "run-1")).toBe(false);
+    for (const read of [
+      () => outbox.runnerReceipts("node-a", "run-1"),
+      () => outbox.runnerReceipts("node-a"),
+      () => outbox.runnerRecovery("node-a"),
+      () => outbox.hasRunnerReconciliation("node-a", "run-1"),
+      () => outbox.replaceRunnerRun("node-a", "run-2"),
+    ]) expect(read).toThrow(/bad-1/);
+  });
+});
+
+describe("malformed native custody is never an empty run", () => {
+  it("checks malformed entries through their partial index, without scanning the valid outbox", () => {
+    const db = schema(true);
+    seed(db);
+    expect(plan(db, "SELECT outbox_id FROM outbox_entries WHERE guard_delivery IS NOT NULL AND NOT json_valid(guard_delivery) LIMIT 1"))
+      .toContain("USING INDEX idx_outbox_entries_malformed_receipts");
+  });
+
+  it("cannot allocate a damaged receipt's sequence to a distinct, already-bound input", () => {
+    const db = schema(true);
+    const outbox = new OutboxHandler(db);
+    const first = outbox.admitRunner(admission("first", "node-a", "run-1"));
+    const saved = JSON.stringify({ runner: { ...first, reconciliation: "receiver_state_lost" } });
+    db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id='first'").run("{broken");
+    const second = admission("second", "node-a", "run-1");
+    outbox.bindInputRoute(second, "native");
+    try {
+      outbox.admitRunner(second);
+      expect.unreachable("damaged custody must not allocate another sequence 1");
+    } catch (error) {
+      expect(error).toMatchObject({ code: "runner_receipt_unavailable", message: expect.stringContaining("first") });
+    }
+    expect(outbox.runnerReceipt("second")).toBeNull();
+    expect(() => outbox.hasRunnerReconciliation("node-a", "run-1")).toThrow(/first/);
+    expect(() => outbox.runnerRecovery("node-a")).toThrow(/first/);
+    db.prepare("UPDATE outbox_entries SET guard_delivery=? WHERE outbox_id='first'").run(saved);
+    expect(outbox.hasRunnerReconciliation("node-a", "run-1")).toBe(true);
+    expect(outbox.runnerRecovery("node-a").map(r => r.requestId)).toEqual(["first"]);
+    expect(outbox.admitRunner(second).sequence).toBe(2);
   });
 });

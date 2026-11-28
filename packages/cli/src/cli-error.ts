@@ -12,7 +12,7 @@
 // One class-fix at the entry, not per-command patches.
 import type { Command } from "commander";
 import { InvalidArgumentError } from "commander";
-import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "./client.js";
+import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
 
@@ -124,21 +124,22 @@ export function renderDaemonTransportError(
         "Check the command's effect before any retry, then inspect daemon load with 'rig status' and the daemon logs if it remains slow. This is a slow response, not a stopped daemon.",
     };
   } else if (e instanceof DaemonConnectionError) {
-    const unknownWrite = e.writeOutcome === "unknown";
+    // A lost response does not prove nondelivery, even when a command did not annotate its write.
+    const unknownOutcome = e.writeOutcome === "unknown" || requestMayHaveArrived(e);
     const reconcile = "Reconcile using the recovery ID before any retry. A lost connection does not prove the write failed.";
-    const delivery = unknownWrite
+    const delivery = unknownOutcome
       ? "The command's outcome is UNKNOWN — no usable response confirmed whether the write was applied."
       : "The command was not delivered.";
     // #275: a connection this machine blocked (EPERM/EACCES) is not a stopped daemon.
     const blocked = isBlockedConnectionCode(e.causeCode) ? blockedConnectionGuidance(e.causeCode) : undefined;
     parts = {
-      code: blocked ? "daemon_connection_blocked" : unknownWrite ? "daemon_connection_lost" : "daemon_unreachable",
-      outcome: unknownWrite ? "unknown" : "not_delivered",
+      code: blocked ? "daemon_connection_blocked" : unknownOutcome ? "daemon_connection_lost" : "daemon_unreachable",
+      outcome: unknownOutcome ? "unknown" : "not_delivered",
       fact: e.message,
       consequence: blocked ? `${delivery} ${blocked.consequence}` : delivery,
       action: blocked
-        ? (unknownWrite ? `${blocked.action} ${reconcile}` : blocked.action)
-        : unknownWrite
+        ? (unknownOutcome ? `${blocked.action} ${reconcile}` : blocked.action)
+        : unknownOutcome
           ? `Check 'rig daemon status' on the affected host; if it is down, start it with 'rig daemon start'. ${reconcile}`
           : "Confirm the daemon is reachable with 'rig daemon status'; if it is down, start it with 'rig up' or 'rig daemon start'.",
       ...(e.causeCode ? { causeCode: e.causeCode } : {}),

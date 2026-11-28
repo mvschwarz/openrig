@@ -221,12 +221,13 @@ describe("status probe keeps the cause; the precheck guard agrees with the trans
     }
   });
 
-  it("the guard and the transport render give the same blocked guidance (both entry points agree)", async () => {
+  it("both entry points share blocked guidance, while a transport failure keeps the outcome unknown", async () => {
     vi.stubEnv("CODEX_SANDBOX_NETWORK_DISABLED", "1");
     const guard = statusGuardMessage({ state: "unverified", probeErrorCode: "EPERM" } as DaemonStatus);
     const transport = JSON.parse(render(await connectionError("EPERM"), true).out).error;
-    expect(guard.action).toBe(transport.action);
-    const shared = transport.consequence.replace(/^The command was not delivered\. /, "");
+    expect(transport.action).toBe(`${guard.action} Reconcile using the recovery ID before any retry. A lost connection does not prove the write failed.`);
+    expect(transport.outcome).toBe("unknown");
+    const shared = transport.consequence.replace(/^The command's outcome is UNKNOWN — no usable response confirmed whether the write was applied\. /, "");
     expect(guard.consequence.endsWith(shared)).toBe(true);
     expect(guard.action).toMatch(/#275|help\.md/);
   });
