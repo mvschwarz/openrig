@@ -8,6 +8,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { StartupOrchestrator, type StartupInput } from "../src/domain/startup-orchestrator.js";
 import { STARTUP_SUBMIT_EVIDENCE_WAIT_MS } from "../src/domain/startup-submission-evidence.js";
@@ -84,10 +85,78 @@ describe("a fresh Claude start's first send waits for Claude's own report", () =
       startupActions: [{ type: "send_text", builtin: "session_identity", value: "OpenRig session identity: worker@obs1", phase: "after_ready", appliesOn: ["fresh_start"], idempotent: true }],
       isRestore: false, ...overrides,
     });
-    return { start, tmux, sleep, submitted, composer: () => composer, unsent: () => composer || pending || "", enters: () => enters };
+    return { start, tmux, sleep, submitted, db, node, eventBus, registry, hook, setComposer: (text: string) => { composer = text; pending = null; }, composer: () => composer, unsent: () => composer || pending || "", enters: () => enters };
   }
 
   const waits = (sleep: ReturnType<typeof vi.fn>) => sleep.mock.calls.filter(([ms]) => ms === 100).length;
+
+  it("a delayed prior occupant report cannot confirm this occupant's undrawn prompt", async () => {
+    const f = fixture({ drawsAtCapture: 2 });
+    const prior = f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid;
+    f.registry.mintOccupantTenure(f.node.id, "fresh");
+    const store = new AgentActivityStore({ db: f.db, eventBus: f.eventBus });
+    let ticks = 0;
+    f.sleep.mockImplementation(async ms => {
+      if (ms === 100 && ++ticks === 1) store.recordHookEvent({ runtime: "claude-code", sessionName: "worker@obs1", hookEvent: "UserPromptSubmit", generation: prior });
+    });
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(f.unsent()).toBe("");
+    expect(f.submitted).toHaveLength(1);
+    expect(f.enters()).toBe(2);
+  });
+
+  it.each([false, true])("accepts the current process report after adoption=%s", async adopted => {
+    const f = fixture({ reports: false, sessionStart: false });
+    const generation = f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid;
+    if (adopted) f.registry.mintOccupantTenure(f.node.id, "adopt");
+    const store = new AgentActivityStore({ db: f.db, eventBus: f.eventBus });
+    f.sleep.mockImplementation(async ms => {
+      if (ms === 100) store.recordHookEvent({ runtime: "claude-code", sessionName: "worker@obs1", hookEvent: "UserPromptSubmit", generation });
+    });
+    const result = await f.start();
+    expect((result as { submission?: unknown }).submission).toBeUndefined();
+    expect(waits(f.sleep)).toBe(1);
+    expect(f.tmux.capturePaneContent).toHaveBeenCalledTimes(1);
+  });
+
+  it("a submit report arriving during the second capture confirms the prompt", async () => {
+    const f = fixture({ reports: false });
+    const capture = f.tmux.capturePaneContent.getMockImplementation()!;
+    let looks = 0;
+    f.tmux.capturePaneContent.mockImplementation(async (...args) => {
+      const result = await capture(...args);
+      if (++looks === 2) f.hook("UserPromptSubmit");
+      return result;
+    });
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect((result as { submission?: unknown }).submission).toBeUndefined();
+    expect(f.enters()).toBe(1);
+  });
+
+  it("an Enter exception releases the observer", async () => {
+    const f = fixture({});
+    const before = f.eventBus.subscriberCount;
+    f.tmux.sendKeys.mockRejectedValueOnce(new Error("fixture Enter failure"));
+    await f.start().catch(() => {});
+    expect(f.eventBus.subscriberCount).toBe(before);
+  });
+
+  it("a report while the guarded retry looks confirms without another Enter", async () => {
+    const f = fixture({ drawsAtCapture: 2 });
+    const capture = f.tmux.capturePaneContent.getMockImplementation()!;
+    let looks = 0;
+    f.tmux.capturePaneContent.mockImplementation(async (...args) => {
+      if (++looks === 3) { f.setComposer(""); f.hook("UserPromptSubmit"); }
+      return capture(...args);
+    });
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect((result as { submission?: unknown }).submission).toBeUndefined();
+    expect(f.enters()).toBe(1);
+    expect(f.tmux.sendText).toHaveBeenCalledTimes(1);
+  });
 
   it("the reported failure, repaired: an Enter lost before the paste drew is retried once the prompt shows, and ready follows Claude's report", async () => {
     const f = fixture({ drawsAtCapture: 2 });

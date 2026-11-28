@@ -1519,8 +1519,14 @@ export class StartupOrchestrator {
     // seat runs the activity hooks that make one. Listening starts before Enter, so the report can't be missed.
     const promptSubmit = input.adapter.runtime === "claude-code" && sendOrder === 1 && !input.isRestore
       && input.plan.entries.some((e) => e.category === "runtime_resource" && e.resourceType === "claude_activity_hooks")
-      ? this.watchPromptSubmit(tmuxSession) : null;
-    const submitResult = await this.tmuxAdapter.sendKeys(tmuxSession, ["Enter"]);
+      ? this.watchPromptSubmit(input.nodeId, tmuxSession) : null;
+    let submitResult: Awaited<ReturnType<TmuxAdapter["sendKeys"]>>;
+    try {
+      submitResult = await this.tmuxAdapter.sendKeys(tmuxSession, ["Enter"]);
+    } catch (error) {
+      promptSubmit?.stop();
+      throw error;
+    }
     if (!submitResult.ok) {
       promptSubmit?.stop();
       return { error: (submitResult as { message?: string }).message ?? "unknown" };
@@ -1559,7 +1565,7 @@ export class StartupOrchestrator {
         if (!later?.trim()) { record(later); return unverified("Startup submission capture is unavailable after waiting for Claude to report the prompt.", UNCONFIRMED_UNOBSERVABLE); }
         pane = later;
         before = inspectStartupStagedText(later, text, input.adapter.runtime);
-        if (before === "clear" && promptSubmit.hooked) {
+        if (before === "clear" && promptSubmit.hooked && !promptSubmit.submitted) {
           record(later);
           return unverified("Startup submission is unverified: Claude did not report taking the prompt, though its input box reads empty.", UNCONFIRMED_NOT_REPORTED);
         }
@@ -1611,7 +1617,7 @@ export class StartupOrchestrator {
           : "Startup submission is unverified after the guarded retry: the current composer is ambiguous.",
         UNCONFIRMED_UNCLEAR);
       }
-      if (!retry.ok) return unverified(`Guarded startup retry did not submit: ${retry.error ?? retry.reason}; matching staged text is no longer visible.`, UNCONFIRMED_RETRY_REFUSED);
+      if (!retry.ok && !promptSubmit?.submitted) return unverified(`Guarded startup retry did not submit: ${retry.error ?? retry.reason}; matching staged text is no longer visible.`, UNCONFIRMED_RETRY_REFUSED);
       if (promptSubmit && !await promptSubmit.wait(STARTUP_SUBMIT_EVIDENCE_WAIT_MS) && promptSubmit.hooked) {
         return unverified("Startup submission is unverified after the guarded retry: Claude did not report taking the prompt, though its input box reads empty.", UNCONFIRMED_NOT_REPORTED);
       }
@@ -1629,17 +1635,23 @@ export class StartupOrchestrator {
   /** This session's own UserPromptSubmit hook, as Claude reports it once it takes a prompt. `hooked` says whether any of
    *  its hooks has arrived since listening began: with none, an empty input box can't be told apart this way, and keeps
    *  the reading it had. Observation only. */
-  private watchPromptSubmit(sessionName: string): { readonly hooked: boolean; wait(ms: number): Promise<boolean>; stop(): void } {
+  private watchPromptSubmit(nodeId: string, sessionName: string): { readonly hooked: boolean; readonly submitted: boolean; wait(ms: number): Promise<boolean>; stop(): void } {
+    const generation = this.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid;
     let submitted = false;
     let hooked = false;
     const stop = this.eventBus.subscribe((event) => {
       if (event.type !== "agent.activity" || event.sessionName !== sessionName || event.activity.evidenceSource !== "runtime_hook") return;
+      // Historical hooks are retained on the bus. A same-name relaunch must not use a prior occupant's report;
+      // preserve legacy hooks and the same process continued by adoption, as the activity route does.
+      if (generation && event.activity.generation && event.activity.generation !== generation
+        && !this.sessionRegistry.isOccupantContinuedByAdoption(nodeId, event.activity.generation)) return;
       hooked = true;
       if (event.activity.rawEvent === "UserPromptSubmit") submitted = true;
     });
     const sleep = this.sleep;
     return {
       get hooked() { return hooked; },
+      get submitted() { return submitted; },
       async wait(ms: number) {
         for (let waited = 0; !submitted && waited < ms; waited += 100) await sleep(100);
         return submitted;
