@@ -301,6 +301,18 @@ configurations, as below; do not take the pin from a cached page summary.
    Their own agent's mode isn't the team's; existing user and project rules
    can still affect the seats. Their yes starts the team; it isn't a yes to
    later prompts.
+   - **A Codex seat with network off can't use `rig` in its sandbox.** `rig`
+     reaches OpenRig over 127.0.0.1, so in a seat whose `codex_permissions`
+     turn network off, every queue read, claim, question and handoff waits
+     at its own approval prompt in that seat's terminal. `rig up --plan`
+     warns about such a seat. Don't plan network off just to keep the team
+     to the project folder: limiting writes does that, and network off is
+     a separate choice. Before their yes, say what network off costs and
+     give the choices: network on with writes limited to the project;
+     network off plus the project-only `rig` rule from
+     `applying-a-permission-policy`'s Codex rules, so `rig` runs without
+     asking; or network off as is, answering each `rig` prompt in the
+     seat's terminal or through you.
    - **A permission choice already made** (in the handoff or to you: fewer
      prompts for this project, a mode, a rule, or keep prompts on): use it,
      and don't ask again, when it covers the commands this goal will repeat

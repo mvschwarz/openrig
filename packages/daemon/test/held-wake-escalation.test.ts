@@ -4,7 +4,9 @@
 // Harness adapted from review50-r2's PR #1001 review (real hook route, SQLite store, activity service, transport,
 // parked-owner policy, queue and ladder; only terminal I/O and the final orchestrator delivery are inert).
 import { it, expect, vi, afterEach } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -24,6 +26,7 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, REFUSED_PREFIX } from "../src/domain/policies/parked-owner-consumer.js";
 import { runWakeLadderTick, makePermissionPromptReader, makePromptStateReader, classifyPromptAfterRefusal, queueRecoveryOwnsWake } from "../src/domain/queue-wake-ladder.js";
 import { startWakeLadderScheduler } from "../src/index.js";
+import { makeOperatorDeliveryEngine } from "../src/domain/gateway/operator-delivery-engine.js";
 
 const databases: Database.Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -1028,4 +1031,47 @@ it("a rung delivered on native input whose markers were lost: once a new prompt 
   expect(inputs.size).toBe(2);
   await tick();
   expect(inputs.size).toBe(2);
+});
+
+// The 0.7.26 re-walk's Codex starter (leg B): work handed over with a return route, and its seat asked one approval after
+// another. The first reached the person's conversation; each later one went to the alert's owner, which for routed work is
+// no one with a session, so nobody heard of it for about an hour.
+it("work with a return route: each new prompt reaches the route as its own task, once, and the earlier unclaimed task closes", async () => {
+  const { f, repo, lead, read, woken, later, alerts, newPromptNotes } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  const home = mkdtempSync(join(tmpdir(), "routed-prompts-"));
+  const engine = makeOperatorDeliveryEngine({ home, queueRepo: repo, registry: { loadHumanRegistry: () => ({ ok: true, entities: [] }) },
+    dispatch: () => { throw new Error("no gateway dispatch expected"); } });
+  // As the production readers see it: the seat waits at a permission prompt.
+  const tick = () => runWakeLadderTick({ db: f.db, queueRepo: repo, now: f.clock.value, log: () => {}, deliveryEngine: engine,
+    resolveOrchestrator: () => lead, readPermissionPrompts: read, retryIntervalSeconds: 1,
+    readPromptState: dest => (dest === f.name ? "blocked" : "unknown"), readPromptKind: dest => (dest === f.name ? "permission" : "unknown"),
+    attemptWake: async (_id, target) => { woken.push(target); return "verified"; } });
+  const relays = () => repo.list({ destinationSession: "front@kernel", limit: 100 }).filter(r => r.tags?.includes("return-route-relay"));
+  try {
+    await later(0, "Notification", "permission_prompt");
+    await tick();
+    expect(relays()).toHaveLength(1);
+    const first = relays()[0]!;
+    // Answered, and the seat meets its next prompt about 14 s later, before any tick reads it clear.
+    await later(14_000, "Notification", "permission_prompt");
+    await tick();
+    await tick();
+    const id = alerts()[0]!.qitemId;
+    expect(newPromptNotes(id)).toHaveLength(1);
+    expect(newPromptNotes(id)[0]!.transitionNote).toContain("relayed to front@kernel");
+    const open = relays().filter(r => r.state === "pending");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.qitemId).not.toBe(first.qitemId);
+    expect(open[0]!.body).toContain(`rig capture '${f.name}'`);
+    expect(repo.getById(first.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(woken).not.toContain(lead);
+    // The same prompt on later ticks adds nothing.
+    await tick();
+    await tick();
+    expect(relays()).toHaveLength(2);
+    expect(newPromptNotes(id)).toHaveLength(1);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

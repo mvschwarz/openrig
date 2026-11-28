@@ -1945,7 +1945,8 @@ async function advancePromptRefusals(
       if (current?.state !== "clear" && !(current?.state === "blocked" && current.prompt)) continue;
       const observed = permissionObservations.get(dest);
       if (current?.state === "blocked" && current.episode === observed?.episode && current.prompt === observed?.prompt
-        && await wakeOwnerForNewPrompt(deps, row, dest, group.permissionHook, attemptWake) === "deferred") {
+        && await wakeOwnerForNewPrompt(deps, row, dest, group.permissionHook, attemptWake,
+          routed && resolution.kind === "route" ? { route: resolution.route, anchors: resolution.anchors } : null) === "deferred") {
         continue; // the drain holds the owner: no membership update, so the next tick tries this prompt again
       }
     }
@@ -2066,7 +2067,27 @@ async function advancePromptRefusals(
  *  in one transition either way. The key on the alert marks the prompt handled. A person, the prompted seat or an address
  *  with no session here isn't woken; this adds no notice to a person. */
 async function wakeOwnerForNewPrompt(deps: WakeLadderDeps, row: QueueItem, dest: string, key: string,
-  attemptWake: (qitemId: string, target: string, occurrence?: string) => Promise<string>): Promise<"deferred" | "recorded"> {
+  attemptWake: (qitemId: string, target: string, occurrence?: string) => Promise<string>,
+  route: { route: string; anchors: string[] } | null = null): Promise<"deferred" | "recorded"> {
+  // Work handed over with a return route on this host: the person who chose that route answers its seat's prompts, so each
+  // new prompt reaches them as its own relay task there, once (the 0.7.26 re-walk's Codex seat asked one approval after
+  // another, and only the first reached the person). The owner isn't woken for it, as the first prompt's route didn't. The
+  // route is the one the seat's current routed work resolves to, not work that has since left the alert.
+  const local = route ? routeOnThisHost(route.route) : null;
+  if (route && local && deps.deliveryEngine) {
+    // The seat moved on, so the earlier prompt's task, if nobody picked it up, closes first: one live task per prompt.
+    await supersedeRelays(deps, row.qitemId, `${dest} moved on to a new prompt`);
+    const result = await deps.deliveryEngine.dispatchEscalation(row,
+      `Seat ${dest} is waiting at a new permission prompt; no input was sent`, () => deps.queueRepo.deliveryDrains.holds(dest),
+      { key, route: route.route, anchors: route.anchors });
+    if (result.decision === "deferred:rig_delivery_drain") return "deferred";
+    const relayed = [...(row.tags ?? []), key];
+    deps.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(relayed), row.qitemId);
+    row.tags = relayed;
+    appendMarker(deps.queueRepo, row, `${PROMPT_NEW_NOTE}; relayed to ${local} decision=${result.decision}`
+      + (result.notificationKey ? ` notification_key=${result.notificationKey}` : ""), true);
+    return "recorded";
+  }
   const owner = row.destinationSession;
   const notWoken = owner === dest ? "it is the prompted seat" : knownPerson(deps, owner) ? "it is a person"
     : !deps.db.prepare("SELECT 1 FROM sessions WHERE session_name = ? LIMIT 1").get(owner) ? "it has no session on this host" : null;
