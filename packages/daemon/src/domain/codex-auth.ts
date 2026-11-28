@@ -480,18 +480,27 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
     outcome: "signed_out" as "signed_out" | "incomplete", removedActive: false, removedProfiles: [] as string[], notRemoved: [] as string[],
     keptProfiles: 0, unchecked: [] as string[], note: SIGN_OUT_NOTE };
   const targetLabel = profile === undefined ? "auth.json" : `auth-profiles/${profile}.json`;
-  const uncheckedTarget = (label = targetLabel): AuthSignOutResult => ({ ...result, target: "unchecked", outcome: "incomplete", unchecked: [label] });
+  const uncheckedTarget = (label = targetLabel): AuthSignOutResult => ({ ...result, target: "unchecked", outcome: "incomplete",
+    unchecked: [...new Set([...result.unchecked, label])] });
   // A profile folder that is a link, or resolves outside the home, is never listed or read through: it is named unchecked.
-  const profileDir = lstatSafe(paths.profileDir);
-  const profileDirUnchecked = profileDir !== null && (profileDir.isSymbolicLink() || !realDirContained(paths.profileDir, paths.codexHome));
-  if (profileDirUnchecked) {
-    if (profile !== undefined) return uncheckedTarget("auth-profiles/");
-    result.unchecked.push("auth-profiles/");
-  }
+  // Recheck at each use: the folder can change after the selected or a candidate file was read.
+  // Once observed unchecked, leave it alone for the rest of this operation and name it only once.
+  let uncheckedProfiles = false;
+  const profileDirUnchecked = (): boolean => {
+    if (!uncheckedProfiles) {
+      const dir = lstatSafe(paths.profileDir);
+      if (dir !== null && (dir.isSymbolicLink() || !realDirContained(paths.profileDir, paths.codexHome))) {
+        uncheckedProfiles = true;
+        result.unchecked.push("auth-profiles/");
+      }
+    }
+    return uncheckedProfiles;
+  };
+  if (profileDirUnchecked() && profile !== undefined) return uncheckedTarget("auth-profiles/");
   try { fs.lstatSync(targetPath); } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" || code === "ENOTDIR"
-      ? { ...result, target: "absent", outcome: "absent", ...(profileDirUnchecked ? {} : { savedProfiles: authList(paths).length }) } : uncheckedTarget();
+      ? { ...result, target: "absent", outcome: "absent", ...(profileDirUnchecked() ? {} : { savedProfiles: authList(paths).length }) } : uncheckedTarget();
   }
   const read = readLoginFile(targetPath);
   if (read === null) return uncheckedTarget();
@@ -499,7 +508,7 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   if (id === undefined) { target.fill(0); return uncheckedTarget(); }
   const candidates: Array<{ file: string; name: string | null; label: string }> = [];
   if (lstatSafe(paths.activeAuth) !== null) candidates.push({ file: paths.activeAuth, name: null, label: "auth.json" });
-  if (!profileDirUnchecked) try {
+  if (!profileDirUnchecked()) try {
     for (const n of fs.readdirSync(paths.profileDir).filter((f) => f.endsWith(".json")).sort()) {
       candidates.push({ file: path.join(paths.profileDir, n), name: n.slice(0, -".json".length), label: `auth-profiles/${n}` });
     }
@@ -509,13 +518,21 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
   // The selected file was already read. Use the listed name that is that same file (another spelling of it on a
   // case-insensitive volume), or keep its identity even if it disappeared from the listing.
   const selected = candidates.find((c) => c.file === targetPath)
-    ?? candidates.find((c) => { const st = lstatSafe(c.file); return st !== null && st.dev === read.dev && st.ino === read.ino; });
+    ?? candidates.find((c) => {
+      if (c.name !== null && profileDirUnchecked()) return false;
+      const st = lstatSafe(c.file); return st !== null && st.dev === read.dev && st.ino === read.ino;
+    });
   if (!selected) candidates.push({ file: targetPath, name: profile ?? null, label: targetLabel });
   const selectedFile = selected?.file ?? targetPath;
   try {
     for (const c of candidates) {
+      if (c.name !== null && profileDirUnchecked()) continue;
       const copy: ReturnType<typeof readLoginFile> = c.file === selectedFile ? read : readLoginFile(c.file);
       if (copy === null) { result.unchecked.push(c.label); continue; }
+      if (c.name !== null && profileDirUnchecked()) {
+        if (copy !== read) copy.bytes.fill(0);
+        continue;
+      }
       const held = loginIdentity(copy.bytes);
       let same: boolean, unclassified = held === undefined;
       if (id === null) same = copy.bytes.equals(target);
@@ -535,6 +552,7 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
       // Remove the file that was read: one swapped in since (another inode) is left alone and named.
       const now = lstatSafe(c.file);
       if (now === null || !now.isFile() || now.nlink !== 1 || now.dev !== copy.dev || now.ino !== copy.ino) { result.notRemoved.push(c.label); continue; }
+      if (c.name !== null && profileDirUnchecked()) continue;
       try { fs.unlinkSync(c.file); } catch { result.notRemoved.push(c.label); continue; }
       if (c.name === null) result.removedActive = true; else result.removedProfiles.push(c.name);
     }

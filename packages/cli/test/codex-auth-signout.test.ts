@@ -375,6 +375,57 @@ describe("the same login is the same person in the same workspace", () => {
 });
 
 describe("the profile folder and the selected file, by what they are on disk", () => {
+  it("names both the unchecked profile folder and an active file it cannot read", async () => {
+    const elsewhere = path.join(paths.codexHome, "moved-profiles");
+    fs.renameSync(paths.profileDir, elsewhere);
+    fs.symlinkSync(elsewhere, paths.profileDir);
+    fs.symlinkSync(profile(other, "codex-aaaaaaaaaaaa"), paths.activeAuth);
+    const r = await run(["--json"]);
+    expect(r.exitCode).toBe(1);
+    expect(JSON.parse(r.out)).toMatchObject({ target: "unchecked", outcome: "incomplete", removedActive: false,
+      removedProfiles: [], unchecked: ["auth-profiles/", "auth.json"] });
+    expect(fs.lstatSync(paths.activeAuth).isSymbolicLink()).toBe(true);
+    expect(fs.readdirSync(elsewhere)).toHaveLength(4);
+    expect(r.out).not.toContain(SENTINEL);
+  });
+
+  for (const location of ["inside", "outside"] as const) for (const timing of ["active read", "selected read", "candidate read"] as const) {
+    it(`keeps a profile folder changed to an ${location} link after the ${timing}`, async () => {
+      write(paths.activeAuth, login("acct-A", "r9"));
+      const elsewhere = path.join(location === "inside" ? paths.codexHome : root, "moved-profiles");
+      const kept = fs.readdirSync(paths.profileDir).sort();
+      const trigger = timing === "active read" ? paths.activeAuth
+        : profile(paths, timing === "selected read" ? "codex-aaaaaaaaaaaa" : "before-switch-20261128T075000.123Z");
+      const inode = fs.lstatSync(trigger).ino;
+      const read = fs.readFileSync;
+      let swapped = false;
+      const followed: string[] = [];
+      for (const name of ["readdirSync", "openSync", "unlinkSync"] as const) {
+        const original = fs[name] as unknown as (...args: unknown[]) => unknown;
+        vi.spyOn(fs, name).mockImplementation(((p: unknown, ...args: unknown[]) => {
+          if (swapped && (String(p) === paths.profileDir || String(p).startsWith(paths.profileDir + path.sep))) followed.push(name);
+          return original(p, ...args);
+        }) as never);
+      }
+      vi.spyOn(fs, "readFileSync").mockImplementation(((file: Parameters<typeof fs.readFileSync>[0], ...args: unknown[]) => {
+        const out = (read as Function)(file, ...args);
+        if (!swapped && typeof file === "number" && fs.fstatSync(file).ino === inode) {
+          fs.renameSync(paths.profileDir, elsewhere);
+          fs.symlinkSync(elsewhere, paths.profileDir);
+          swapped = true;
+        }
+        return out;
+      }) as typeof fs.readFileSync);
+      const r = await run([...(timing === "selected read" ? ["--profile", "codex-aaaaaaaaaaaa"] : []), "--json"]);
+      expect(swapped).toBe(true);
+      expect(followed).toEqual([]);
+      expect(r.exitCode).toBe(1);
+      expect(JSON.parse(r.out)).toMatchObject({ outcome: "incomplete", removedProfiles: [], unchecked: ["auth-profiles/"] });
+      expect(fs.readdirSync(elsewhere).sort()).toEqual(kept);
+      expect(r.out).not.toContain(SENTINEL);
+    });
+  }
+
   it("a profile folder linked to another folder inside the home is never read or removed through", async () => {
     const elsewhere = path.join(paths.codexHome, "elsewhere", "auth-profiles");
     fs.mkdirSync(path.dirname(elsewhere), { mode: 0o700 });
