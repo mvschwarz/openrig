@@ -1172,8 +1172,9 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
   `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
   `db.path` from the config file, so set them when yours differ. A supervisor
-  starts it with a minimal `PATH`. Give it the one where `tmux` and your agents'
-  CLIs are, since seats start from the daemon's environment.
+  starts it with a minimal `PATH`. Give it one with `tmux`, `rig` and your
+  agents' CLIs (for a global npm install, `rig` is in `$(npm prefix -g)/bin`),
+  since seats start from the daemon's environment.
 - **Keep seats running across a daemon restart.** The daemon's own stop leaves
   the tmux server and its seats running. systemd's default,
   `KillMode=control-group`, kills every process the unit started when the unit
