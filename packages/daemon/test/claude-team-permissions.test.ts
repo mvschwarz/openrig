@@ -149,6 +149,8 @@ describe("Claude team command permissions", () => {
     // The read flag as the value of an option before it: the option takes it, and the command acts.
     "rig seat launch example@demo --fresh --reason --plan", "rig seat restart example@demo --keep-conversation --reason --plan",
     "rig up spec.yaml --name --plan", "rig up spec.yaml --fresh --plan", "rig seat restart example@demo --keep-conversation --host --plan",
+    // A lone `-` is an operand, so it takes no value: the options after it take theirs, and the last takes the read flag.
+    "rig seat handover example@demo - --reason --reason --reason --dry-run", "rig seat handover - --reason --dry-run",
   ])("the form that acts still asks: %s", command => expect(decide(command, policy)).toBe("ask"));
   it("the ask list is exactly those 30", () => {
     expect([...TEAM_CLAUDE_ASK].sort()).toEqual([...STARTS_STOPS_OR_REMOVES, ...KEPT_FOR_A_PERSON].map(command => `Bash(rig ${command}:*)`).sort());

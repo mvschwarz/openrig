@@ -222,7 +222,8 @@ function readOnly(tokens, prefix, prefixLength) {
     if (value === form.read) return true;
     // A joined value is already consumed. A declared boolean consumes nothing;
     // other options take the next word, even when that word looks like a flag.
-    if (value.startsWith("-") && !value.includes("=") && !form.flags.includes(value)) i++;
+    // A lone `-` is an operand, as commander reads it (an option is longer than one character).
+    if (value.length > 1 && value.startsWith("-") && !value.includes("=") && !form.flags.includes(value)) i++;
   }
   return false;
 }

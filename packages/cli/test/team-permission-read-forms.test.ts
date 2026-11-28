@@ -27,6 +27,9 @@ it.each([
   ["seat handover fixture@demo --reason --source --dry-run", true],
   ["seat restart fixture@demo --keep-conversation --reason=qa --plan", true],
   ["up fixture.yaml --name=qa --plan", true],
+  // A lone `-` is an operand to commander, not an option, so it takes no value.
+  ["seat handover - --reason --dry-run", false],
+  ["seat handover - --reason --reason --dry-run", true],
 ] as const)("read flag agrees with real inert CLI dispatch: %s", async (command, read) => {
   const options = await parse(command);
   expect(!!(options.plan || options.dryRun)).toBe(read);
@@ -48,3 +51,13 @@ it.each([
     expect(decide("rig " + command, policy), command).toBe("allow");
   }
 });
+
+// The other direction: every option the table lists as value-free is one the command declares without a value. If one
+// later takes a value, it would take the read flag as that value and the command would act while the hook allows it.
+it.each(Object.entries(p.LIFECYCLE_READ_FLAGS) as Array<[string, { read: string; flags: string[] }]>)(
+  "every option listed for %s takes no value in the CLI", (prefix, form) => {
+    let cmd = createProgram();
+    for (const part of prefix.split(" ")) cmd = cmd.commands.find(c => c.name() === part)!;
+    const valueFree = cmd.options.filter(o => !o.required && !o.optional).map(o => o.long);
+    for (const flag of [form.read, ...form.flags]) expect(valueFree, `${prefix} ${flag}`).toContain(flag);
+  });
