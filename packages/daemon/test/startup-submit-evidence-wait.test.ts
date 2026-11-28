@@ -8,7 +8,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
-import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { AgentActivityStore, occupantRuntimeHookRecorded } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { StartupOrchestrator, type StartupInput } from "../src/domain/startup-orchestrator.js";
 import { STARTUP_SUBMIT_EVIDENCE_WAIT_MS } from "../src/domain/startup-submission-evidence.js";
@@ -225,6 +225,57 @@ describe("a fresh Claude start's first send waits for Claude's own report", () =
     recordedBeforeListening(f, prior);
     const result = await f.start();
     expect((result as { submission?: unknown }).submission).toBeUndefined();   // the reading a seat with silent hooks keeps
+  });
+
+  it("this occupant's stored hook is not lost behind a burst of delayed previous-occupant hooks", async () => {
+    const f = fixture({ sessionStart: false, reports: false });
+    const prior = f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid;
+    const current = f.registry.mintOccupantTenure(f.node.id, "fresh").generationUuid;
+    recordedBeforeListening(f, current);
+    const store = new AgentActivityStore({ db: f.db, eventBus: f.eventBus });
+    for (let i = 0; i < 200; i++) {
+      store.recordHookEvent({ runtime: "claude-code", sessionName: "worker@obs1", hookEvent: "Stop", generation: prior });
+    }
+    const result = await f.start() as { submission?: { status: string; reasons: string[] } };
+    expect(result.submission).toMatchObject({ status: "unverified" });
+    expect(result.submission!.reasons.join(" ")).toContain("Claude did not report taking the prompt");
+    expect(f.enters()).toBe(1);
+  });
+
+  it.each([
+    { kind: "adopted", rawEvent: "SessionStart", unverified: true },
+    { kind: "earlier submit", rawEvent: "UserPromptSubmit", unverified: true },
+    { kind: "unstamped", rawEvent: "SessionStart", unverified: false },
+  ])("a stored $kind hook identifies hook availability, never this prompt's submission", async ({ kind, rawEvent, unverified }) => {
+    const f = fixture({ sessionStart: false, reports: false });
+    const generation = f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid;
+    new AgentActivityStore({ db: f.db, eventBus: f.eventBus }).recordHookEvent({ runtime: "claude-code",
+      sessionName: "worker@obs1", hookEvent: rawEvent, ...(kind === "unstamped" ? {} : { generation }) });
+    if (kind === "adopted") {
+      // The same process's recorded hook can be older than its latest no-launch adoption.
+      f.db.prepare("UPDATE events SET created_at = datetime('now', '-10 minutes') WHERE node_id = ? AND type = 'agent.activity'").run(f.node.id);
+      f.registry.mintOccupantTenure(f.node.id, "adopt");
+    }
+    const result = await f.start() as { submission?: { status: string } };
+    if (unverified) expect(result.submission).toMatchObject({ status: "unverified" });
+    else expect(result.submission).toBeUndefined();
+    expect(f.enters()).toBe(1);
+  });
+
+  it("only a stamped runtime hook in this node's retained records establishes hook availability", () => {
+    const f = fixture({});
+    const append = f.db.prepare("INSERT INTO events (type, node_id, payload) VALUES ('agent.activity', ?, ?)");
+    for (const payload of ["{", "null", "{}",
+      JSON.stringify({ activity: { evidenceSource: "runtime_hook", generation: 42 } }),
+      JSON.stringify({ activity: { evidenceSource: "runtime_hook", generation: null } }),
+      JSON.stringify({ activity: { evidenceSource: "pane", generation: "current" } }),
+      JSON.stringify({ activity: { evidenceSource: "runtime_hook", generation: "old" } }),
+    ]) append.run(f.node.id, payload);
+    const current = JSON.stringify({ activity: { evidenceSource: "runtime_hook", generation: "current" } });
+    append.run("another-node", current);
+    expect(occupantRuntimeHookRecorded(f.db, f.node.id, (generation) => generation === "current")).toBe(false);
+    append.run(f.node.id, current);
+    expect(occupantRuntimeHookRecorded(f.db, f.node.id, (generation) => generation === "current")).toBe(true);
   });
 
   it("a seat without the hooks keeps today's single look (the remaining limit)", async () => {
