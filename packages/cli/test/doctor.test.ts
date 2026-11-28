@@ -1048,7 +1048,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
 
   it.each([
     ["/bin/bash", `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${NPM_BIN}:$PATH"`, "bash -lc 'command -v node rig'"],
-    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path --path ${NPM_BIN}`, "fish -lc 'command -v node rig'"],
+    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path --path --move ${NPM_BIN}`, "fish -lc 'command -v node rig'"],
     ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "ksh -lc 'command -v node rig'"],
   ])("%s gets its own login-file line", (shell, line, verify) => {
     const row = check({ env: { SHELL: shell, HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
@@ -1110,7 +1110,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     const dir = "/home/sam/My Tools/bin";
     const row = check({ env: { SHELL: "/usr/bin/fish", PATH: `${dir}:/usr/bin:/bin` },
       rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [`${dir}/rig`] }) });
-    expect(row?.fix).toContain(`fish_add_path --path '${dir}'`);
+    expect(row?.fix).toContain(`fish_add_path --path --move '${dir}'`);
   });
 
   it("the fish repair still finds rig on later logins when config.fish sets PATH", async (ctx) => {
@@ -1134,6 +1134,46 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
       for (let i = 0; i < 3; i++) {
         const result = spawnSync("fish", ["-lc", "command -v rig"], {
           env: { HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), PATH: process.env.PATH }, encoding: "utf8", timeout: 10_000,
+        });
+        expect(result.status, `login ${i}: ${result.stderr}`).toBe(0);
+        expect(result.stdout.trim()).toBe(path.join(dir, "rig"));
+      }
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it("the fish repair for a different install puts this rig first when the login PATH already holds its folder behind the other", async (ctx) => {
+    const { spawnSync } = await import("node:child_process");
+    const fish = spawnSync("sh", ["-c", "command -v fish"], { encoding: "utf8" }).stdout.trim();
+    if (!fish) { ctx.skip(); return; }
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const home = fs.mkdtempSync(path.join(tmpdir(), "openrig-fish-first-"));
+    try {
+      const other = path.join(home, "old", "bin");
+      const dir = path.join(home, "My Tools", "bin");
+      for (const d of [other, dir]) {
+        fs.mkdirSync(d, { recursive: true });
+        fs.writeFileSync(path.join(d, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      }
+      // The app's login PATH finds the other install first and holds this rig's folder after it.
+      const loginPath = `${other}:${dir}:/usr/bin:/bin`;
+      const row = check({ env: { SHELL: "/usr/bin/fish", HOME: home, PATH: `${dir}:/usr/bin:/bin` },
+        baseDir: "/new/lib/node_modules/@openrig/cli/dist/commands",
+        readFile: (p) => p.endsWith("/@openrig/cli/package.json") ? '{"name":"@openrig/cli"}' : null,
+        rigLookup: lookup({ login: loginPath, rigs: [path.join(other, "rig"), path.join(dir, "rig")], realpath: {
+          [path.join(other, "rig")]: "/old/lib/node_modules/@openrig/cli/dist/bin-wrapper.js",
+          [path.join(dir, "rig")]: "/new/lib/node_modules/@openrig/cli/dist/bin-wrapper.js",
+        } }) });
+      expect(row?.message).toContain("finds a different rig");
+      const repair = row?.fix?.match(/fish_add_path .*?(?=, or set OPENRIG_RIG_BIN)/)?.[0];
+      expect(repair).toBeDefined();
+      const config = path.join(home, ".config", "fish");
+      fs.mkdirSync(config, { recursive: true });
+      fs.writeFileSync(path.join(config, "config.fish"), `${repair}\n`);
+      for (let i = 0; i < 3; i++) {
+        const result = spawnSync(fish, ["-lc", "command -v rig"], {
+          env: { HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), PATH: loginPath }, encoding: "utf8", timeout: 10_000,
         });
         expect(result.status, `login ${i}: ${result.stderr}`).toBe(0);
         expect(result.stdout.trim()).toBe(path.join(dir, "rig"));
