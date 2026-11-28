@@ -75,7 +75,7 @@ import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 //
 // A new number reserves a new `<member>-s<n>` slot, issues it with an operation id, and, after the lease is released, adds
 // the member through the same converge path as `rig add`, from the model member as the export writes it (without
-// `pool`, `id`, `label`, `cwd` and `session_source`, and with `keep_alive: false`). Just before the issue, under the same
+// the keys in `NOT_INHERITED`, and with `keep_alive: false`). Just before the issue, under the same
 // lease, the cycle reads the stored block, the job and the holds again and plans again with the reservation counted: a
 // lower `max`, `drain: true`, any other change to the block, a hold or surplus that reaches the reservation cancels it
 // (`cancelled: not issued`), with no operation row and no call. The cycle does not wait for the launch: it reports the add
@@ -679,8 +679,10 @@ const COMEBACK_REFUSALS: ReadonlySet<string> = new Set([
   "snapshot_not_found", "snapshot_wrong_rig", "snapshot_unusable", "no_matching_nodes", "selection_changed",
 ]);
 /** The model member's keys an agent does not take: it gets its own id and folder, no pool, no conversation of the
- *  model's, and its own `keep_alive: false` (below). */
-const NOT_INHERITED = ["pool", "id", "label", "cwd", "session_source", "keep_alive"];
+ *  model's, and its own `keep_alive: false` (below). Nor does it take the model's continuity strategy, mechanic or
+ *  cold-start opt-in: its continuity comes from its own agent spec, and it isn't opted into cold start. */
+const NOT_INHERITED = ["pool", "id", "label", "cwd", "session_source", "keep_alive", "compaction_strategy", "mechanic",
+  "cold_start"];
 
 /** One add issued in a cycle, waiting for its call after the lease is released. */
 interface IssuedAdd {

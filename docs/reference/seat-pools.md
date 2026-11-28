@@ -72,10 +72,10 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
   `cooldown_s` after the latest drain. Each agent added first brings back the lowest-numbered eligible `drained` slot
   (see *Bringing a drained agent back*), and that counts as one add; only when no eligible slot is left is a new
   number taken. Each new agent is named `<member>-s<n>`, added the same way as `rig add`, and launched right away:
-  - it takes the model member's launch settings as the rig export writes them, without `pool`, `id`, `label`, `cwd`
-    and `session_source`, and its launch additions are copied from the model; it starts without the model's
-    conversation. Its member `startup` files resolve from the model's launch root, also when the rig export leaves
-    them out because that root is not the rig's stored root;
+  - it takes the model member's launch settings as the rig export writes them, without `pool`, `id`, `label`, `cwd`,
+    `session_source`, `compaction_strategy`, `mechanic` and `cold_start`, and its launch additions are copied from the
+    model; it starts without the model's conversation. Its member `startup` files resolve from the model's launch
+    root, also when the rig export leaves them out because that root is not the rig's stored root;
   - it is never kept alive, whatever the model or its agent spec says about `keep_alive`;
   - it works in the model's folder or, with `cwd_template`, in the template's folder with `{rig}` (the rig's name)
     and `{slot}` (the agent's member id, such as `impl-s1`) filled in; the daemon only creates that folder;
