@@ -1043,13 +1043,13 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${NPM_BIN}:$PATH"`);
     expect(row?.fix).toContain("then restart the app");
     expect(row?.fix).toContain(`or set OPENRIG_RIG_BIN to ${RIG} in the environment the app starts with`);
-    expect(row?.fix).toContain("zsh -lc 'command -v rig'");
+    expect(row?.fix).toContain("zsh -lc 'command -v node rig'");
   });
 
   it.each([
-    ["/bin/bash", `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${NPM_BIN}:$PATH"`, "bash -lc 'command -v rig'"],
-    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path ${NPM_BIN}`, "fish -lc 'command -v rig'"],
-    ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "ksh -lc 'command -v rig'"],
+    ["/bin/bash", `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${NPM_BIN}:$PATH"`, "bash -lc 'command -v node rig'"],
+    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path ${NPM_BIN}`, "fish -lc 'command -v node rig'"],
+    ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "ksh -lc 'command -v node rig'"],
   ])("%s gets its own login-file line", (shell, line, verify) => {
     const row = check({ env: { SHELL: shell, HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
     expect(row?.status).toBe("warn");
@@ -1126,6 +1126,42 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     const row = check({ platform: "darwin", rigLookup: { ...base, loginShellPath: ({ env }) => { seen.push(env.PATH); return "/usr/bin:/bin"; } } });
     expect(seen).toEqual(["/usr/bin:/bin:/usr/sbin:/sbin"]);
     expect(row?.status).toBe("warn");
+  });
+
+  // Found is not started: the npm `rig` runs on the `node` the login PATH gives it, as the plugin starts it. A login PATH
+  // with `rig`'s folder and no `node` (nvm loaded only in ~/.zshrc, say) passed the lookup while the app's rig couldn't start.
+  it("a login shell finds rig but it doesn't start there: a warning saying what failed, with node's repair line", () => {
+    const nvm = "/home/sam/.nvm/versions/node/v22.14.0/bin";
+    const row = check({ rigLookup: { ...lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }),
+      starts: () => ({ ok: false, detail: "/usr/bin/env: 'node': No such file or directory" }), nodeBin: () => `${nvm}/node` } });
+    expect(row).toMatchObject({ status: "warn" });
+    expect(row?.message).toContain(`A login shell (zsh -l) finds rig at ${RIG}, but it doesn't start with that shell's PATH (/usr/bin/env: 'node': No such file or directory)`);
+    expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${nvm}:$PATH"`);
+    expect(row?.fix).toContain("then restart the app");
+    expect(row?.fix).toContain("zsh -lc 'command -v node rig'");
+  });
+
+  it("the rig a login shell finds is started once, with that shell's PATH, before it passes", () => {
+    const login = `${NPM_BIN}:/usr/bin:/bin`;
+    const calls: Array<[string, string]> = [];
+    const row = check({ rigLookup: { ...lookup({ login, rigs: [RIG] }), starts: (file, { PATH }) => { calls.push([file, PATH]); return { ok: true }; } } });
+    expect(calls).toEqual([[RIG, login]]);
+    expect(row).toMatchObject({ status: "pass" });
+    expect(row?.message).toContain("and it starts with that shell's PATH");
+  });
+
+  it("by default it starts the found rig through doctor's runner, bounded at 10 s, and reads why from what it printed", () => {
+    const seen: Array<[string, number | undefined]> = [];
+    const row = check({
+      exec: (cmd: string, opts?: { timeoutMs?: number }) => {
+        seen.push([cmd, opts?.timeoutMs]);
+        if (cmd.includes("'--version'")) throw Object.assign(new Error("Command failed"), { status: 127, stderr: "/usr/bin/env: 'node': No such file or directory\n" });
+        return "";
+      },
+      rigLookup: lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }),
+    });
+    expect(seen).toContainEqual([`'env' 'PATH=${NPM_BIN}:/usr/bin:/bin' '${RIG}' '--version'`, 10_000]);
+    expect(row).toMatchObject({ status: "warn", message: expect.stringContaining("(/usr/bin/env: 'node': No such file or directory)") });
   });
 
   it("no login shell answers: skipped, saying it wasn't checked", () => {

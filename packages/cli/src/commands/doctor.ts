@@ -72,6 +72,29 @@ export interface RigLookup {
   /** The PATH a login shell of this user gets; null when none answers. */
   loginShellPath: (opts: { env: NodeJS.ProcessEnv }) => string | null;
   realpath: (file: string) => string;
+  /** Starts `file --version` with that PATH, as the plugin starts a login shell's `rig`; what failed when it doesn't.
+   *  Default: through doctor's `exec`, bounded at 10 s. */
+  starts?: (file: string, opts: { PATH: string }) => { ok: true } | { ok: false; detail: string };
+  /** The `node` this doctor runs on, named in the repair when a login PATH lacks one (default: process.execPath). */
+  nodeBin?: () => string;
+}
+
+const RIG_START_TIMEOUT_MS = 10_000;
+
+/** Starts `rig --version` with a login shell's PATH through doctor's runner: the npm `rig` runs on the `node` that PATH
+ *  gives it, so a `rig` the lookup finds can still fail to start. The first line it printed says why. */
+function startsThroughExec(deps: DoctorDeps): NonNullable<RigLookup["starts"]> {
+  return (file, { PATH }) => {
+    try {
+      deps.exec(["env", `PATH=${PATH}`, file, "--version"].map(shellQuote).join(" "), { timeoutMs: RIG_START_TIMEOUT_MS });
+      return { ok: true };
+    } catch (error) {
+      const e = error as { stderr?: unknown; code?: unknown; signal?: unknown };
+      if (e.code === "ETIMEDOUT" || (e.signal && !String(e.stderr ?? "").trim())) return { ok: false, detail: `it didn't answer within ${RIG_START_TIMEOUT_MS / 1000} s` };
+      const line = String(e.stderr ?? "").split("\n").map((row) => row.trim()).find(Boolean);
+      return { ok: false, detail: (line ?? "it exited with an error").slice(0, 200) };
+    }
+  };
 }
 
 const DEFAULT_PORT = 7433;
@@ -689,8 +712,16 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
   }
   const atLogin = lookup.findRig({ env: { PATH: loginPath } });
   const here = lookup.findRig({ env: { PATH: String(env.PATH ?? "") } });
-  const verify = `Check with: ${shell} -lc 'command -v rig'.`;
+  const nodeDir = path.dirname((lookup.nodeBin ?? (() => process.execPath))());
+  const verify = `Check with: ${shell} -lc 'command -v node rig' (both must print).`;
   if (atLogin) {
+    // Found is not started: the npm `rig` runs on the `node` the login PATH gives it, as the plugin runs it.
+    const started = (lookup.starts ?? startsThroughExec(deps))(atLogin, { PATH: loginPath });
+    if (!started.ok) {
+      return { name, status: "warn",
+        message: `A login shell (${shell} -l) finds rig at ${atLogin}, but it doesn't start with that shell's PATH (${started.detail}). Apps that look rig up through a login shell, such as Claude Desktop's Code tab, can't start it, so the team's questions won't come into those conversations by themselves.`,
+        fix: `rig runs on node, so the login PATH needs node too: put node's folder (this shell's node is in ${nodeDir}) on PATH ${loginPathLine(shell, nodeDir)}, then restart the app. ${verify}` };
+    }
     const own = openrigCliPackage(deps.baseDir, deps.readFile);
     let theirs: string | null = null;
     try { theirs = openrigCliPackage(path.dirname(lookup.realpath(atLogin)), deps.readFile); } catch { /* can't tell */ }
@@ -700,12 +731,12 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
         fix: `Put the folder that holds this rig first on PATH ${loginPathLine(shell, here ? path.dirname(here) : "<the folder that holds rig>")}, or set OPENRIG_RIG_BIN to ${here ? shellWord(here) : "the full path of rig"} in the environment the app starts with; then restart the app. ${verify}` };
     }
     return { name, status: "pass",
-      message: `A login shell (${shell} -l) finds rig at ${atLogin}, so apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, find it too. This checks the lookup, not an app itself.` };
+      message: `A login shell (${shell} -l) finds rig at ${atLogin}, and it starts with that shell's PATH, so apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, can start it too. This checks the lookup, not an app itself.` };
   }
   const dir = here ? path.dirname(here) : "<the folder that holds rig: the bin inside the one `npm prefix -g` prints>";
   return { name, status: "warn",
     message: `${here ? `rig runs in this shell (${here}), but a login shell (${shell} -l) doesn't find it` : `Neither this shell's PATH nor a login shell's (${shell} -l) has rig`}. Apps that look rig up through a login shell, such as Claude Desktop's Code tab, won't find it, so the team's questions won't come into those conversations by themselves.`,
-    fix: `Put rig's folder on PATH ${loginPathLine(shell, dir)}, then restart the app; or set OPENRIG_RIG_BIN to ${here ? shellWord(here) : "the full path of rig"} in the environment the app starts with. ${verify}` };
+    fix: `Put rig's folder on PATH ${loginPathLine(shell, dir)}${nodeDir !== dir ? `, and node's folder too if the login PATH lacks it (this shell's node is in ${nodeDir}), since rig runs on node` : ""}, then restart the app; or set OPENRIG_RIG_BIN to ${here ? shellWord(here) : "the full path of rig"} in the environment the app starts with. ${verify}` };
 }
 
 /** The standalone doctor's command runner. A command with `timeoutMs` is bounded (the tmux capture probe passes one); others
