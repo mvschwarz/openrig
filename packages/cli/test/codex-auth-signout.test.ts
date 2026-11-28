@@ -92,7 +92,7 @@ describe("authSignOut: the selected login's copies in auth.json and auth-profile
     expect(names(paths)).toContain("key-other.json");
   });
 
-  it("a linked or unreadable profile is kept and named, never followed; a linked profile folder is refused", () => {
+  it("a linked or unreadable profile is kept and named, never followed; a linked profile folder is named, never read through", () => {
     const outside = path.join(root, "outside.json"), linkedOnly = path.join(root, "linked-only.json");
     write(outside, login("acct-A", "r2"));
     write(linkedOnly, login("acct-A", "r2"));   // the symlink's own single-link file, so only the no-follow guard can stop it
@@ -110,7 +110,7 @@ describe("authSignOut: the selected login's copies in auth.json and auth-profile
     const linked = resolveCodexHome({ CODEX_HOME: path.join(root, "linked") });
     fs.mkdirSync(linked.codexHome);
     fs.symlinkSync(paths.profileDir, linked.profileDir);
-    expect(authSignOut(linked, "work")).toEqual({ ok: false, reason: "unsafe_path" });
+    expect(authSignOut(linked, "work")).toMatchObject({ ok: true, target: "unchecked", outcome: "incomplete", removedProfiles: [], unchecked: ["auth-profiles/"] });
     expect(names(paths)).toContain("work.json");
   });
 
@@ -371,5 +371,51 @@ describe("the same login is the same person in the same workspace", () => {
       unchecked: ["auth-profiles/me-in-a-workspace.json"], keptProfiles: 5 });
     expect(names(paths)).toEqual(expect.arrayContaining(["colleague.json", "me-in-a-workspace.json"]));
     expect(r.out).not.toContain(SENTINEL);
+  });
+});
+
+describe("the profile folder and the selected file, by what they are on disk", () => {
+  it("a profile folder linked to another folder inside the home is never read or removed through", async () => {
+    const elsewhere = path.join(paths.codexHome, "elsewhere", "auth-profiles");
+    fs.mkdirSync(path.dirname(elsewhere), { mode: 0o700 });
+    fs.renameSync(paths.profileDir, elsewhere);
+    fs.symlinkSync(elsewhere, paths.profileDir);
+    const kept = fs.readdirSync(elsewhere).sort();
+    write(paths.activeAuth, login("acct-A", "r9"));
+    const active = await run(["--json"]);   // the active login is still signed out; the linked folder is named
+    expect(active.exitCode).toBe(1);
+    expect(JSON.parse(active.out)).toMatchObject({ outcome: "incomplete", removedActive: true, removedProfiles: [], unchecked: ["auth-profiles/"] });
+    const named = await run(["--profile", "codex-aaaaaaaaaaaa", "--json"]);
+    expect(named.exitCode).toBe(1);
+    expect(JSON.parse(named.out)).toMatchObject({ target: "unchecked", outcome: "incomplete", removedProfiles: [], unchecked: ["auth-profiles/"] });
+    const again = await run([]);   // absent: no count read through the link either
+    expect(again.exitCode).toBeUndefined();
+    expect(again.out).toContain("signed_out: nothing (no active login in this home)");
+    expect(again.out).toContain("unchecked (kept; couldn't check whose login): auth-profiles/");
+    expect(again.out).not.toContain("saved_profiles");
+    expect(again.out).not.toContain("kept_profiles");
+    expect(fs.readdirSync(elsewhere).sort()).toEqual(kept);
+  });
+
+  it("another spelling of the selected profile that names the same file is checked once (a case-insensitive volume, simulated)", async () => {
+    const real = profile(paths, "codex-aaaaaaaaaaaa"), typed = path.join(paths.profileDir, "CODEX-AAAAAAAAAAAA.json");
+    const spelling = (p: unknown) => (String(p) === typed ? real : p);
+    for (const name of ["lstatSync", "openSync", "unlinkSync"] as const) {
+      const original = fs[name] as unknown as (...args: unknown[]) => unknown;
+      vi.spyOn(fs, name).mockImplementation(((p: unknown, ...args: unknown[]) => original(spelling(p), ...args)) as never);
+    }
+    const r = await run(["--profile", "CODEX-AAAAAAAAAAAA", "--json"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: "signed_out", removedProfiles: ["before-switch-20261128T075000.123Z", "codex-aaaaaaaaaaaa"], notRemoved: [] });
+  });
+
+  const caseInsensitive = (() => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexauth-case-"));
+    try { fs.writeFileSync(path.join(dir, "a"), ""); return fs.existsSync(path.join(dir, "A")); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  })();
+  it.skipIf(!caseInsensitive)("on a case-insensitive volume, --profile in another spelling signs out that file once", async () => {
+    const r = await run(["--profile", "CODEX-AAAAAAAAAAAA", "--json"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: "signed_out", removedProfiles: ["before-switch-20261128T075000.123Z", "codex-aaaaaaaaaaaa"], notRemoved: [] });
   });
 });

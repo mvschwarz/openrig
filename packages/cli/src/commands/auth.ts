@@ -164,7 +164,7 @@ active auth.json has gone, name one that's still there with --profile.`)
       console.log(`removed_profiles: ${r.removedProfiles.length ? r.removedProfiles.join(", ") : "none"}`);
       if (r.notRemoved.length) console.log(`not_removed: ${r.notRemoved.join(", ")}`);
       if (r.savedProfiles !== undefined) console.log(`saved_profiles: ${r.savedProfiles} (not checked; name one with --profile to sign out the login it holds)`);
-      else console.log(`kept_profiles: ${r.keptProfiles}`);
+      else if (r.target !== "absent") console.log(`kept_profiles: ${r.keptProfiles}`);
       if (r.unchecked.length) console.log(`unchecked (kept; couldn't check whose login): ${r.unchecked.join(", ")}`);
       console.log(`note: ${r.note}`);
       if (r.outcome === "incomplete") process.exitCode = 1;
