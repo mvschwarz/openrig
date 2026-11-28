@@ -89,8 +89,13 @@ For a tarball or manual Node install on Linux, put its bin directory on PATH in
 in an interactive `~/.bashrc`. Bash reads the first of `~/.bash_profile`,
 `~/.bash_login` and `~/.profile`; if one of the first two exists, source `~/.profile`
 there. Other shells use their own login file (for example, zsh's `~/.zprofile`).
-Check `bash -lc 'command -v node rig'`: both paths must appear in the output.
-Use Codex's tool shell for this check if it differs from Bash.
+Check `env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -lc 'command -v node rig'`: both
+paths must appear in the output. It starts from the PATH an app starts with on Linux, so only your login file can add
+to it; a login shell started from this terminal would also find what this terminal's PATH already has. Use Codex's tool
+shell for this check if it differs from Bash. For `rig`, `rig doctor`'s `rig_login_shell` row below is the same check.
+`rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
+an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. A warning there gives the line for
+your shell and the `OPENRIG_RIG_BIN` alternative; restart the app after the change.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
@@ -269,10 +274,16 @@ Setup also prints the one line OpenRig can add to each seat's `CLAUDE.md` or
 `AGENTS.md`, plus OpenRig's markers around it so it can be removed cleanly: the
 exact text it writes, which files it goes in, and what a no gives up. Show the person,
 ask, and save their answer with `rig setup --router-line yes` or
-`rig setup --router-line no`. No answer isn't a yes: with nothing saved and
+`rig setup --router-line no`. On its own, that saves only the answer and says so; no
+other setup step runs again. No answer isn't a yes: with nothing saved and
 nothing set in the environment, the line isn't added. The answer covers only
 that line, and so does what setup says a no gives up; setup's "OpenRig may
 modify" list names the other writes.
+
+When Tailscale is active on the machine and no daemon address is set, setup also
+says that the daemon's default bind adds this machine's Tailscale address, so your
+other OpenRig machines and the web UI can reach it, and how to keep it on this
+machine only: `rig config set daemon.host 127.0.0.1`. The default itself doesn't change.
 
 The block keeps `terminal.history_limit` rows of scrollback per pane (default
 10000). To keep more, run `rig config set terminal.history_limit 50000`, then
@@ -1178,8 +1189,10 @@ facts it needs.
 - **Don't let the supervisor clear `daemon-start.lock`.** A reservation from an
   earlier boot is archived by the next start, and so is one whose recorded launcher
   and child are both gone in the same pid namespace, unless `rig daemon stop`
-  retained it. Any other reservation stays; a person reads the start error, which
-  says what to inspect and when the reservation can be archived.
+  retained it. A start whose child became ready after its wait is finished by the
+  next `rig daemon start`, which retires that reservation itself. Any other
+  reservation stays; a person reads the start error, which says what to inspect and
+  when the reservation can be archived.
 
 ## Kernel framing (what `rig setup` does and does not do)
 
@@ -1562,6 +1575,24 @@ TUI's start, which allows its own call that wait plus the probe, cleanup and a m
 A running daemon isn't affected.
 When the wait runs out and the child is still alive, the start ends pending as before:
 the child is left running and the start reservation is kept, so inspect before retrying.
+Once that child is ready, run `rig daemon start` again: it finishes the pending start
+instead of starting another daemon. It checks that the reservation still names the child
+(the same boot and pid namespace, the start gone, the same process) and that the child
+passes the usual startup readiness, publishes `daemon.json` for it (or keeps a
+`daemon.json` that already describes it in full), and retires that start's reservation as
+`daemon-start.lock.finished-<inode>`. A `daemon.json` left by an earlier daemon that is no
+longer running (after a crash, for example) is replaced, as an ordinary start replaces it.
+The child keeps the settings it was launched with: this `rig daemon start` doesn't
+reconfigure its port, host or database.
+Readiness alone isn't always enough. A reservation written by an OpenRig before this
+change doesn't record the child's database, so the finish publishes only the database a
+`daemon.json` already names, or this start's own (`--db` or the configured path), and only
+while the child has that file open. On an OS that gives no boot ID (Windows), the
+reservation can't be matched to this boot, so the finish doesn't apply there.
+Its output reports the publication, the reservation and the readiness on separate lines.
+When publication succeeds but the reservation can't be archived, the output says
+`Reservation: kept` and why, the start doesn't fail, and the next `rig daemon start`
+retires it. When any check fails, it changes nothing and the start error says why.
 A wait shorter than the host needs only makes the start end pending sooner; it doesn't
 stop the child.
 Set the wait to what the host and its supervisor expect. A longer wait doesn't make a slow

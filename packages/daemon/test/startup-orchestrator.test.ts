@@ -169,6 +169,40 @@ describe("StartupOrchestrator", () => {
     };
   }
 
+  it("uses snapshot actions rather than newer live overrides on fresh-primed restore", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "snapshot text" });
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "newer text" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { snapshotStartupActions: true, startupActions: [old] }));
+    expect(result.ok).toBe(true);
+    const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
+    expect(sent).toContain("snapshot text");
+    expect(sent).not.toContain("newer text");
+  });
+
+  it("allows an empty replay plan even when a live override exists", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "original" });
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "new" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [] }));
+    expect(result.ok).toBe(true);
+    expect(result.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("stale")]));
+  });
+
+  it("starts with source text when an override overlaps resolved actions", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "original" });
+    const other = { ...old, value: "replacement" };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: other.value }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [old, other] }));
+    expect(result.ok).toBe(true);
+    expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("stale") ]));
+    expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(expect.arrayContaining(["original", "replacement"]));
+  });
+
   it.each([false, true])("revokes its exact run grant on later readiness failure, replacement=%s", async replace => {
     const seed = seedSession();
     db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(seed.nodeId);
@@ -1062,6 +1096,20 @@ describe("StartupOrchestrator", () => {
     expect(orch.canContinueStartup(seed.nodeId, "other-occupant")).toBe(false);
     eventBus.emit({ type: "node.startup_pending", rigId: seed.rigId, nodeId: seed.nodeId });
     expect(orch.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+  });
+
+  it.each([
+    ["alone", undefined],
+    ["beside this start's other notes", ["AGENTS.md is untracked"]],
+  ] as const)("keeps the launch notes of a launch kept for attention, such as rules not applied (%s)", async (_case, projected) => {
+    const seed = seedSession(); const orch = createOrchestrator();
+    const adapter = mockAdapter({
+      ...(projected ? { project: vi.fn(async () => ({ projected: ["core"], skipped: [], failed: [], warnings: [...projected] })) } : {}),
+      launchHarness: vi.fn(async () => ({ ok: false, recovery: "attention_required", error: "Hook review", warnings: ["the seat's recorded Claude rules were not applied to this relaunch"] })),
+    });
+    const result = await orch.startNode(makeInput(seed, { adapter }));
+    expect(result.startupStatus).toBe("attention_required");
+    expect(result.warnings).toEqual([...(projected ?? []), expect.stringMatching(/: the seat's recorded Claude rules were not applied to this relaunch$/)]);
   });
 
   it("records a role binding before launch succeeds and preserves it on exact resume", async () => {

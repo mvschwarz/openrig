@@ -180,6 +180,7 @@ import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
 import { makeSeatPoolExecutor, seatPoolQueueEffects } from "./domain/seat-pool-executor.js";
+import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
 import { SeatLifecycleService } from "./domain/seat-lifecycle-service.js";
 import { convergeOp } from "./domain/topology-converge.js";
 import { diagnoseRigParked } from "./domain/parked-query.js";
@@ -219,9 +220,7 @@ import {
 } from "./domain/mission-control/mission-control-fleet-cli-capability.js";
 import { MissionControlAuditBrowse } from "./domain/mission-control/audit-browse.js";
 import { MissionControlNotificationDispatcher } from "./domain/mission-control/notification-dispatcher.js";
-import { NtfyNotificationAdapter } from "./domain/mission-control/notification-adapter-ntfy.js";
-import { WebhookNotificationAdapter } from "./domain/mission-control/notification-adapter-webhook.js";
-import type { NotificationAdapter } from "./domain/mission-control/notification-adapter-types.js";
+import { notificationAdapterFromEnv } from "./domain/mission-control/notification-adapter-from-env.js";
 import { OPENRIG_HOME } from "./openrig-compat.js";
 import { homeIsolationAdvisory } from "./domain/home-isolation.js";
 import { materializeBuiltinPolicyReference } from "./domain/builtin-policy-reference.js";
@@ -771,7 +770,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // A held message whose last try met the person's recent typing, a drain or a restore is offered again from the same
   // per-tick sweep, even when the seat's state stays the same (#3991). No capture or delivery path of its own.
   attachDraftHeldReoffer(seatStructuralActivityService, queueRepoInstance, sessionName => currentSeatActivity(sessionName).activity?.state,
-    { onError: error => console.warn(`Draft-held message re-offer: ${error instanceof Error ? error.name : typeof error}`) });
+    { onError: error => console.warn(`Draft-held message re-offer: ${error instanceof Error ? error.name : typeof error}`),
+      quietUntil: sessionName => deliveryGuard.inputQuietUntil(sessionName) });
   eventBus.subscribe(event => { if (event.type === "agent.activity") retryPromptWakes(event.sessionName); });
   // #3315 — whether the daemon reaches its tmux server is state of its own (terminal-server-seats.ts): recorded once
   // per change, delivery to its seats held meanwhile, its return noticed by a read-only probe and owed work offered
@@ -1472,7 +1472,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     serviceOrchestrator, rigRepo,
     // A bundle's packs land in context.root before its seats launch; rescan
     // so the live library serves them on the first turn.
-    routeBundleContents: (bundlePath) => routeBundleContents(bundlePath, {
+    routeBundleContents: (bundlePath, opts) => routeBundleContents(bundlePath, {
+      ...opts,
       onContextPacksRouted: () => contextPackLibrary.scan(),
     }),
   });
@@ -1605,6 +1606,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const { CurrentModelReader } = await import("./domain/model-divergence/current-model-reader.js");
   const { ProcessCensus: ModelProcessCensus } = await import("./domain/process-census.js");
   const { CodexThreadIdResolver: ModelThreadResolver } = await import("./domain/codex-thread-id.js");
+  const { readThreadIdAcrossHomes } = await import("./domain/model-divergence/codex-thread-homes.js");
   const modelCensus = new ModelProcessCensus();
   const modelThreads = new ModelThreadResolver({ defaultHome: daemonHome, codexHome: configuredCodexHome });
   // A seat with its own CODEX_HOME logs its threads there. The read is gated by the process's identity, so after the
@@ -1622,14 +1624,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     native: {
       getPanePid: async (target) => tmuxAdapter.getPanePid ? tmuxAdapter.getPanePid(target) : null,
       listProcesses: () => modelCensus.list(),
-      readThreadIdByPid: async (pid, identity) => {
-        const resolvers = [modelThreads, ...declaredRuntimeHomes(db, "codex").filter(home => home !== configuredCodexHome).map(modelThreadsFor)];
-        for (const resolver of resolvers) {
-          const threadId = identity === undefined ? await resolver.resolveUngatedLegacy(pid) : await resolver.resolve(pid, identity);
-          if (threadId) return threadId;
-        }
-        return undefined;
-      },
+      readThreadIdByPid: async (pid, identity) => readThreadIdAcrossHomes(
+        [modelThreads, ...declaredRuntimeHomes(db, "codex").filter(home => home !== configuredCodexHome).map(modelThreadsFor)], pid, identity),
     },
     codexRollout: (threadId, sessionName, reporting) => reporting
       ? contextUsageStore.readCodexTranscriptPath(threadId)
@@ -2240,32 +2236,21 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
 
     deps.terminalBearerToken = terminalBearerToken;
 
-    // Notification dispatcher: chosen mechanism via env config.
-    // OPENRIG_NOTIFICATIONS_MECHANISM=ntfy|webhook|none (default none).
-    // OPENRIG_NOTIFICATIONS_TARGET=<topic url | webhook url>.
+    // Notification dispatcher: chosen mechanism via env config
+    // (notificationAdapterFromEnv: OPENRIG_NOTIFICATIONS_MECHANISM and
+    // OPENRIG_NOTIFICATIONS_TARGET).
     // OPENRIG_NOTIFICATIONS_INCLUDE_VERB_COMPLETION=1 to opt into the
     // verb-completion trigger (default off; only human-gate arrivals
     // trigger by default per planner brief).
     // No legacy alias for these env vars (new in Phase B).
-    const mechanism = process.env.OPENRIG_NOTIFICATIONS_MECHANISM ?? "none";
-    const target = process.env.OPENRIG_NOTIFICATIONS_TARGET ?? "";
     const missionControlBaseUrl =
       process.env.OPENRIG_MISSION_CONTROL_BASE_URL ??
       process.env.OPENRIG_URL ??
       process.env.RIGGED_URL;
     const includeVerbCompletion =
       process.env.OPENRIG_NOTIFICATIONS_INCLUDE_VERB_COMPLETION === "1";
-    if (mechanism !== "none" && target.length > 0) {
-      let adapter: NotificationAdapter;
-      if (mechanism === "ntfy") {
-        adapter = new NtfyNotificationAdapter({ topicUrl: target });
-      } else if (mechanism === "webhook") {
-        adapter = new WebhookNotificationAdapter({ endpointUrl: target });
-      } else {
-        throw new Error(
-          `OPENRIG_NOTIFICATIONS_MECHANISM='${mechanism}' is not recognized; supported: ntfy | webhook | none`,
-        );
-      }
+    const adapter = notificationAdapterFromEnv();
+    if (adapter) {
       if (adapter.disabled) {
         // Target URL failed validation; warning was logged and daemon starts with notifications disabled.
       } else {
@@ -2660,7 +2645,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // `auto-rehydrate` capture and the checked seat stop), the add: the model member as the export writes it, and the
     // member add of `rig add` (convergeOp over this daemon's instantiator), and the comeback: the snapshot selection for
     // a retained node and the restore orchestrator's launchSingleNode with that explicit snapshotId, this daemon's
-    // runtime adapters and the filesystem; it runs only through the policy.
+    // runtime adapters and the filesystem, and the dispatch guard's runner; it runs only through the policy.
     const seatPoolSlots = new SeatPoolSlotsRepository(db);
     const seatPoolStops = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter });
     const seatPoolExecutor = makeSeatPoolExecutor({
@@ -2700,6 +2685,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           fsOps: { exists: (path: string) => fs.existsSync(path) },
         }),
       },
+      // #4061: the block's `dispatch_guard`, run as an argv with a short timeout, once per planned move.
+      dispatchGuard: runSeatPoolDispatchGuard,
     });
     const seatPoolPolicy = makeSeatPoolPolicy({ cycle: (job) => seatPoolExecutor.cycle(job) });
     void seatPoolPolicy;
@@ -3342,7 +3329,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // OPR.0.5.6.1 — bind the delivery policies' late gateway ref.
   lateGatewayDispatch.fn = (op, ref, payload, opts) => gatewaySubsystem.dispatch(op, ref, payload, opts);
 
-  // `ui.enabled` (default off): the web UI pages and its terminal WebSocket. Read once at start.
+  // `ui.enabled` (default off): serve the web UI pages and assets. Read once at start.
   deps.webUiEnabled = opts?.webUiEnabled ?? new ContextPackSettingsStore().resolveOne("ui.enabled").value === true;
   // /api browser boundary: this machine's exact Tailscale MagicDNS name, looked up on demand.
   deps.selfNameDiscovery = () => discoverTailscaleSelfNames({ timeoutMs: 1500 });
