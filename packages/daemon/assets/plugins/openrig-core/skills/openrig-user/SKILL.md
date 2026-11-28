@@ -1079,8 +1079,11 @@ the file's path and your label, never the token.
    instead of the stored login. The report names one the switch's check finds (the daemon's environment, the seat's `env:` or
    its settings files); one the pane shell exports isn't checked or named.
 4. **Confirm:** read the switch report first. When the launch couldn't apply the token file, it says the token didn't take
-   effect (`tokenApplied: false` in `--json`), and the seat runs on its stored login or a token the daemon gives every seat,
-   which may be another account: fix the file, then relaunch the seat or switch it again. After the seat completes a real
+   effect (`tokenApplied: false` in `--json`), and the seat runs on whatever credential it would otherwise receive (its
+   stored login, a token the daemon gives every seat, or one in the seat's `env:`), which may be another account: fix the
+   file, then relaunch the seat or switch it again. When OpenRig couldn't tell whether the token took effect, the report
+   says so and why (`tokenApplied: null`). That doesn't mean the token failed: check the seat's pane (`rig capture <seat>`),
+   where OpenRig's notice says when it didn't take effect. After the seat completes a real
    tool-using turn, its `/status` shows the auth method; a token from the daemon reads as token auth too, so `/status` alone
    can't show that the selected file applied. Claude doesn't report which account a token belongs to (`claude auth status` says only that a token is set), so the label is yours, not
    an account Claude observed: say so. A token session can't use claude.ai connectors or Remote Control.
