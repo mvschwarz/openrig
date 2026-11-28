@@ -770,9 +770,10 @@ not have to tear one down to change it, and you rarely have to start from nothin
   servers, plugin servers included, on fresh, resume and fork launches.
 - **A new Claude member can name a prepared subscription token** with
   `claude_token: {label: name, file: /abs/token}` beside its `env.CLAUDE_CONFIG_DIR`; the seat stores
-  the file reference and reads it at launch. A missing/unreadable token uses the existing fallback
-  notice, so check the seat's `/status` shows the token in use. Claude doesn't report which account a
-  token belongs to, so the label is yours.
+  the file reference and reads it at launch. A missing/unreadable token gives the existing fallback
+  notice, and the seat starts on its stored login or a token the daemon gives every seat. That token
+  reads as token auth in `/status` too, so the notice, not `/status`, says whether the file applied.
+  Claude doesn't report which account a token belongs to, so the label is yours.
 - **`rig community-harness list`**: list installed community-harness presets and declared limits
   (not tested by OpenRig). A preset can declare how its app reports the conversation each launch
   made (`launch_result`), reopens one on resume (`resume`) or lets OpenRig name it
@@ -1859,8 +1860,8 @@ your circumstances is configuration, and the ones that are not, another agent ca
 - **Claude subscription/API-key switching resumes the same conversation and interrupts work:**
   `rig provider switch --seat <seat> --to-account api --api-key-file <abs>`; return with
   `--to-account plan --token-file <abs>`. The API-key path remains unqualified; check the resulting
-  conversation and the credential the seat's `/status` shows in use (for a token, Claude doesn't report
-  which account it belongs to). Do not combine API-key and account-home selectors.
+  conversation and whether the switch report says the file applied (`/status` shows only the auth
+  method, and for a token Claude doesn't report which account it belongs to). Do not combine API-key and account-home selectors.
 - **`rig provider status --refresh --provider claude --claude-token-file <absolute path>
   --credential-label <label>`** — read a labelled Claude token's usage on demand. Each refresh spends
   one model turn; status and the TUI show only the cached reading, and the label is yours, not an

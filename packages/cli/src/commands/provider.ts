@@ -681,7 +681,8 @@ Seats sharing the config dir keep their own login: Claude Code reads the token f
 save it. That environment is Claude's, so the tools, hooks and MCP servers it starts inherit the token, and one that prints its
 environment writes it into the transcript. A token-authenticated seat can make model requests but can't use claude.ai
 connectors or Remote Control; its local MCP servers still work. --stored-login moves it back to the config dir's stored login;
-a CLAUDE_CODE_OAUTH_TOKEN the seat still receives outranks that login, and the report says which token it will use. Claude
+a CLAUDE_CODE_OAUTH_TOKEN the seat still receives outranks that login. The report names one the switch's check finds (the
+daemon's environment, the seat's env: or its settings files); one the pane shell exports isn't checked or named. Claude
 doesn't report which account a token belongs to (claude auth status says only that a token is set), so the label is yours,
 not an observed account.
 For Claude API billing use --to-account <label> --api-key-file <absolute path to a 0600 file>. The key reaches only the
