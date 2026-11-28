@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { prepareHermeticEnv, type HermeticScaffold } from "./helpers/hermetic-env.js";
 import { findFreePort } from "./helpers/scenario-daemon.js";
 import { resolveDaemonDbPath } from "../src/daemon-db-path.js";
-import { listenerPortHeld, publishDaemonState, removeOwnDaemonState } from "../src/daemon-state-record.js";
+import { entryListenEndpoints, listenerPortHeld, listenerTally, publishDaemonState, removeOwnDaemonState } from "../src/daemon-state-record.js";
 
 // #4101: a supervisor (systemd, launchd) runs the daemon entry in the foreground. Such a daemon publishes its own
 // daemon.json, so rig status, rig daemon stop, crash-cart and the database-conflict check can see it, and it stops on a
@@ -104,6 +104,50 @@ describe("the daemon run as the entry (#4101)", () => {
     expect(existsSync(dbPathOf()), "the database was opened before the port check").toBe(false);
     expect(existsSync(join(scaffold!.openrigHome, "daemon.json"))).toBe(false);
   }, 120_000);
+
+  it("on a guest activity port another process holds, it exits 69 the same way, before it opens its database", async () => {
+    const port = await findFreePort();
+    const guestPort = await findFreePort();
+    const holder = createServer();
+    servers.push(holder);
+    await new Promise<void>((done) => holder.listen({ host: "127.0.0.1", port: guestPort }, () => done()));
+    const entry = runEntry(port, { OPENRIG_GUEST_ACTIVITY_PORT: String(guestPort) });
+    const { code } = await entry.exited;
+    expect(code, entry.output()).toBe(69);
+    expect(entry.output()).toMatch(new RegExp(`^OPENRIG_LISTEN_FAILED EADDRINUSE 127\\.0\\.0\\.1:${guestPort} Address already in use \\(EADDRINUSE\\) on OPENRIG_GUEST_ACTIVITY_PORT ${guestPort}`, "m"));
+    expect(existsSync(dbPathOf()), "the database was opened before the guest port check").toBe(false);
+    expect(existsSync(join(scaffold!.openrigHome, "daemon.json"))).toBe(false);
+  }, 120_000);
+});
+
+describe("the daemon entry's listeners (#4101)", () => {
+  it("checks every bind host at the daemon port, the Tailscale listener too, and the guest listener", () => {
+    expect(entryListenEndpoints(["127.0.0.1", "100.64.0.7"], 7433, { host: "127.0.0.1", port: 7434 })).toEqual([
+      { host: "127.0.0.1", port: 7433, guest: false },
+      { host: "100.64.0.7", port: 7433, guest: false },
+      { host: "127.0.0.1", port: 7434, guest: true },
+    ]);
+  });
+
+  it("has no daemon-port endpoint for port 0, which gives each listener an ephemeral port of its own", () => {
+    expect(entryListenEndpoints(["127.0.0.1", "100.64.0.7"], 0)).toEqual([]);
+    expect(entryListenEndpoints(["127.0.0.1"], 0, { host: "127.0.0.1", port: 7434 })).toEqual([{ host: "127.0.0.1", port: 7434, guest: true }]);
+  });
+
+  it("publishes the primary listener's port once every listener is up, whichever comes up last", () => {
+    const secondaryLast: number[] = [];
+    const up = listenerTally(["127.0.0.1", "100.64.0.7"], (port) => secondaryLast.push(port));
+    up("127.0.0.1", 41001);
+    expect(secondaryLast, "published before every listener was up").toEqual([]);
+    up("100.64.0.7", 41002);
+    expect(secondaryLast).toEqual([41001]);
+
+    const primaryLast: number[] = [];
+    const upAgain = listenerTally(["127.0.0.1", "100.64.0.7"], (port) => primaryLast.push(port));
+    upAgain("100.64.0.7", 41002);
+    upAgain("127.0.0.1", 41001);
+    expect(primaryLast).toEqual([41001]);
+  });
 });
 
 describe("publishDaemonState (#4101)", () => {

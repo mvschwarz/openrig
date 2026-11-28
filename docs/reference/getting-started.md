@@ -1156,7 +1156,8 @@ process they start to keep running, while `rig daemon start` returns once the
 daemon is ready and leaves it detached. These are the facts a supervisor needs.
 
 - **The daemon records itself.** Run as the entry with no `rig daemon start`
-  around it, the daemon checks its port before it opens its database. Once every
+  around it, the daemon checks the port of every listener it opens (the Tailscale
+  and guest activity listeners too) before it opens its database. Once every
   listener is up, it writes `daemon.json`, as `rig daemon start` does for the
   daemon it starts. So `rig status`, `rig daemon stop` and `rig crash-cart` read a
   supervised daemon as they read any other. After a clean stop, it removes that
@@ -1172,9 +1173,10 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
   `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
   `db.path` from the config file, so set them when yours differ. A supervisor
-  starts it with a minimal `PATH`. Give it one with `tmux`, `rig` and your
-  agents' CLIs (for a global npm install, `rig` is in `$(npm prefix -g)/bin`),
-  since seats start from the daemon's environment.
+  starts it with a minimal `PATH`. Give it one with `node`, `tmux`, `rig` and
+  your agents' CLIs, since seats start from the daemon's environment and `rig`
+  runs with the `node` it finds there. For a global npm install, `rig` is in
+  `$(npm prefix -g)/bin`.
 - **Keep seats running across a daemon restart.** The daemon's own stop leaves
   the tmux server and its seats running. systemd's default,
   `KillMode=control-group`, kills every process the unit started when the unit
@@ -1184,8 +1186,9 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   unit, when you mean to end them. The launchd sample sets `AbandonProcessGroup`
   for the same reason.
 - **Restart on a failure, not on exit 69 or a clean stop.** A daemon whose port
-  another process holds writes one `OPENRIG_LISTEN_FAILED <errno> <host:port>
-  <guidance>` line and exits 69, before it opens its database. One whose listener
+  another process holds, on any of its listeners, writes one
+  `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line and exits 69,
+  before it opens its database. One whose listener
   can't bind for another reason writes the same line and exits 69 too. That needs
   a look before another start, so the systemd sample sets
   `RestartPreventExitStatus=69`. `rig daemon stop` or a

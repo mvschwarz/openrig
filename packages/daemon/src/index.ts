@@ -6,7 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
 import { closeHttpServer, createDaemonShutdown, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, trackHttpServerResponses } from "./daemon-shutdown.js";
-import { listenerPortHeld, ownPidNamespace, publishDaemonState, removeOwnDaemonState } from "./daemon-state-record.js";
+import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace, publishDaemonState, removeOwnDaemonState } from "./daemon-state-record.js";
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
 import { resolveDaemonDbPath } from "./daemon-db-path.js";
@@ -400,12 +400,18 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     // Default path — the plan already computed loopback + tailscale-when-active.
     bindHosts = bindPlan.hosts;
   }
-  // A port another process holds ends this start here, as `rig daemon start` ends it before spawning: the same line
-  // and exit 69, so a supervisor doesn't restart into it, and no database is opened or seat started first.
-  if (options.asEntry && p !== 0 && await listenerPortHeld(bindHosts[0]!, p)) {
-    exitListenFailed("EADDRINUSE", bindHosts[0]!, p, occupiedPortGuidance(p));
+  const guestHost = process.env.OPENRIG_GUEST_ACTIVITY_HOST ?? "127.0.0.1";
+  // A port another process holds, on any listener this entry opens, ends this start here, as `rig daemon start` ends it
+  // before spawning: the same line and exit 69, so a supervisor doesn't restart into it, and no database is opened or
+  // seat started first.
+  if (options.asEntry) {
+    for (const endpoint of entryListenEndpoints(bindHosts, p, guestPort === undefined ? undefined : { host: guestHost, port: guestPort })) {
+      if (!(await listenerPortHeld(endpoint.host, endpoint.port))) continue;
+      exitListenFailed("EADDRINUSE", endpoint.host, endpoint.port, endpoint.guest
+        ? `Address already in use (EADDRINUSE) on OPENRIG_GUEST_ACTIVITY_PORT ${endpoint.port}. Inspect the listener, or set another port.`
+        : occupiedPortGuidance(endpoint.port));
+    }
   }
-  let listening = 0;
   const publishOwnState = (boundPort: number): void => {
     if (!options.asEntry || launcherPublishes) return;
     try {
@@ -430,6 +436,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       console.error(`[openrig] daemon.json not published: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
+  const listenerUp = listenerTally(bindHosts, publishOwnState);
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
@@ -457,7 +464,6 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   if (guestPort !== undefined) {
     const guest = createGuestActivityApp(deps);
     const endGuestBind = beginStartupPhase("bind", "guest");
-    const guestHost = process.env.OPENRIG_GUEST_ACTIVITY_HOST ?? "127.0.0.1";
     const guestServer = serve({ fetch: guest.fetch, port: guestPort, hostname: guestHost }, () => {
       recordStartupPhase(deps.slowOpRecorder, endGuestBind());
     });
@@ -471,7 +477,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     const srv = serve({ fetch: app.fetch, port: p, hostname: host }, (info) => {
       recordStartupPhase(deps.slowOpRecorder, endBind());
       console.log(`OpenRig daemon listening on http://${host}:${info.port}`);
-      if (++listening === bindHosts.length) publishOwnState(info.port);
+      listenerUp(host, info.port);
       if (!monitorsStarted) {
         monitorsStarted = true;
         contextMonitor.start();

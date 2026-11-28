@@ -26,6 +26,30 @@ export function listenerPortHeld(host: string, port: number): Promise<boolean> {
   });
 }
 
+export interface EntryListenEndpoint { host: string; port: number; guest: boolean }
+
+/** Every endpoint the daemon entry listens on, for its check before it opens its database: each bind host at the daemon
+ *  port (the default Tailscale listener too), and the guest activity listener when one is configured. Port 0 binds an
+ *  ephemeral port per listener, which nothing else can hold, so it has no daemon-port endpoint to check. */
+export function entryListenEndpoints(bindHosts: readonly string[], port: number, guest?: { host: string; port: number }): EntryListenEndpoint[] {
+  return [
+    ...(port === 0 ? [] : bindHosts.map((host) => ({ host, port, guest: false }))),
+    ...(guest ? [{ host: guest.host, port: guest.port, guest: true }] : []),
+  ];
+}
+
+/** Counts the daemon's listeners as each comes up, and once all are up calls `onAllUp` with the PRIMARY listener's
+ *  bound port. daemon.json names the primary host, and with port 0 each listener has an ephemeral port of its own, so
+ *  the record must carry the primary's port, not whichever listener came up last. */
+export function listenerTally(hosts: readonly string[], onAllUp: (primaryPort: number) => void): (host: string, boundPort: number) => void {
+  let up = 0;
+  let primaryPort: number | undefined;
+  return (host, boundPort) => {
+    if (host === hosts[0]) primaryPort = boundPort;
+    if (++up === hosts.length) onAllUp(primaryPort ?? boundPort);
+  };
+}
+
 /** This process's pid namespace on Linux, recorded as the CLI records the launching shell's; none elsewhere. */
 export function ownPidNamespace(): string | undefined {
   if (process.platform !== "linux") return undefined;
