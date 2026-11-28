@@ -670,8 +670,9 @@ function loginPathLine(shell: string, dir: string): string {
   const literalDir = dir.replace(/[\\$`\"]/g, "\\$&");
   if (shell === "zsh") return `in ~/.zprofile: export PATH="${literalDir}:$PATH"`;
   if (shell === "bash") return `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${literalDir}:$PATH"`;
-  // Apply to each shell's PATH even when config.fish resets it and fish_user_paths already contains the directory.
-  if (shell === "fish") return `in ~/.config/fish/config.fish: fish_add_path --path ${shellWord(dir)}`;
+  // Apply to each shell's PATH even when config.fish resets it and fish_user_paths already contains the directory, and
+  // move a directory PATH already holds to the front: without --move, fish_add_path leaves it where it is.
+  if (shell === "fish") return `in ~/.config/fish/config.fish: fish_add_path --path --move ${shellWord(dir)}`;
   return `in ~/.profile: export PATH="${literalDir}:$PATH"`;
 }
 
