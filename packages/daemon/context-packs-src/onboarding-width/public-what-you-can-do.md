@@ -1860,7 +1860,7 @@ your circumstances is configuration, and the ones that are not, another agent ca
   `rig seat restart` takes `--host <id>`.
 - **`rig provider account add|list|remove`** and **`rig provider assign <rig>`** (since 0.7.25) —
   name a Claude or Codex account by label, then move a whole rig's seats of one provider to it
-  through a plan you read first. `rig provider assign <rig> --provider claude|codex --account <label>`
+  through a plan you read first. `rig provider assign <rig> --provider <claude|codex> --account <label>`
   shows the plan and its digest (without both it refuses before planning), and the same command with
   `--apply --plan <digest>` carries it out one seat at a time, changing nothing unless the plan is
   still the one you reviewed.
