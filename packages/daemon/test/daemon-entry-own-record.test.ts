@@ -1,0 +1,145 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:net";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { prepareHermeticEnv, type HermeticScaffold } from "./helpers/hermetic-env.js";
+import { findFreePort } from "./helpers/scenario-daemon.js";
+import { resolveDaemonDbPath } from "../src/daemon-db-path.js";
+import { listenerPortHeld, publishDaemonState } from "../src/daemon-state-record.js";
+
+// #4101: a supervisor (systemd, launchd) runs the daemon entry in the foreground. Such a daemon publishes its own
+// daemon.json, so rig status, rig daemon stop, crash-cart and the database-conflict check can see it, and it stops on a
+// held port before it opens its database, with the exit status a supervisor is told not to restart.
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ENTRY = resolve(HERE, "../dist/index.js");
+
+interface Entry { child: ChildProcess; output: () => string; exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> }
+
+describe("the daemon run as the entry (#4101)", () => {
+  let scaffold: HermeticScaffold | undefined;
+  const children: ChildProcess[] = [];
+  const servers: Server[] = [];
+
+  afterEach(async () => {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    children.length = 0;
+    await Promise.all(servers.splice(0).map((server) => new Promise((done) => server.close(done))));
+    scaffold?.cleanup();
+    scaffold = undefined;
+  });
+
+  const runEntry = (port: number, extra: Record<string, string> = {}): Entry => {
+    scaffold ??= prepareHermeticEnv();
+    // Loopback only, so the test never binds another interface of the host.
+    const env = { ...scaffold.env, OPENRIG_PORT: String(port), OPENRIG_BIND_HOST: "127.0.0.1", OPENRIG_NO_KERNEL: "1", ...extra };
+    const child = spawn(process.execPath, [ENTRY], { env: env as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"] });
+    children.push(child);
+    let out = "";
+    child.stdout!.on("data", (chunk) => { out += chunk; });
+    child.stderr!.on("data", (chunk) => { out += chunk; });
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => child.once("exit", (code, signal) => done({ code, signal })));
+    return { child, output: () => out, exited };
+  };
+
+  const ready = async (entry: Entry, port: number): Promise<void> => {
+    const deadline = Date.now() + 90_000;
+    for (;;) {
+      if (entry.child.exitCode !== null) throw new Error(`the daemon exited ${entry.child.exitCode} before it answered:\n${entry.output()}`);
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(2_000) });
+        if (res.ok) return;
+      } catch { /* not listening yet */ }
+      if (Date.now() > deadline) throw new Error(`no /healthz answer in 90 s:\n${entry.output()}`);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  };
+
+  const dbPathOf = (): string => resolveDaemonDbPath(scaffold!.env.OPENRIG_DB, scaffold!.openrigHome);
+
+  it("with no launcher, it publishes daemon.json for itself once it listens, in the record rig daemon start writes", async () => {
+    const port = await findFreePort();
+    const entry = runEntry(port);
+    await ready(entry, port);
+    const record = JSON.parse(readFileSync(join(scaffold!.openrigHome, "daemon.json"), "utf8"));
+    expect(record).toMatchObject({ pid: entry.child.pid, port, host: "127.0.0.1", db: dbPathOf() });
+    expect(Number.isFinite(Date.parse(record.startedAt))).toBe(true);
+    if (process.platform === "linux") expect(record.pidNamespace).toBe(readlinkSync("/proc/self/ns/pid"));
+    entry.child.kill("SIGTERM");
+    expect((await entry.exited).code).toBe(0);
+  }, 120_000);
+
+  it("started by rig daemon start (its launcher's marker), it leaves daemon.json to that launcher", async () => {
+    const port = await findFreePort();
+    const entry = runEntry(port, { OPENRIG_DAEMON_STATE_BY_LAUNCHER: "1" });
+    await ready(entry, port);
+    expect(existsSync(join(scaffold!.openrigHome, "daemon.json"))).toBe(false);
+    entry.child.kill("SIGTERM");
+    expect((await entry.exited).code).toBe(0);
+  }, 120_000);
+
+  it("on a port another process holds, it exits 69 with the listen-failure line before it opens its database", async () => {
+    const port = await findFreePort();
+    const holder = createServer();
+    servers.push(holder);
+    await new Promise<void>((done) => holder.listen({ host: "127.0.0.1", port }, () => done()));
+    const entry = runEntry(port);
+    const { code } = await entry.exited;
+    expect(code, entry.output()).toBe(69);
+    expect(entry.output()).toMatch(new RegExp(`^OPENRIG_LISTEN_FAILED EADDRINUSE 127\\.0\\.0\\.1:${port} Address already in use`, "m"));
+    expect(existsSync(dbPathOf()), "the database was opened before the port check").toBe(false);
+    expect(existsSync(join(scaffold!.openrigHome, "daemon.json"))).toBe(false);
+  }, 120_000);
+});
+
+describe("publishDaemonState (#4101)", () => {
+  let scaffold: HermeticScaffold | undefined;
+  const children: ChildProcess[] = [];
+  afterEach(() => {
+    for (const child of children) child.kill("SIGKILL");
+    children.length = 0;
+    scaffold?.cleanup();
+    scaffold = undefined;
+  });
+  const home = (): string => (scaffold ??= prepareHermeticEnv()).openrigHome;
+  const record = (pid: number, port: number) => ({ pid, port, host: "127.0.0.1", db: "/state/openrig.sqlite", startedAt: new Date().toISOString() });
+  const goneProcess = (): number => spawnSync(process.execPath, ["-e", ""]).pid!;
+  const runningProcess = (): number => {
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    children.push(child);
+    return child.pid!;
+  };
+
+  it("replaces a record left by a process that is gone, and leaves no temporary file", () => {
+    const left = goneProcess();
+    writeFileSync(join(home(), "daemon.json"), JSON.stringify(record(left, 7433)));
+    expect(publishDaemonState(home(), record(process.pid, 7500))).toEqual({ published: true, replacedPid: left });
+    expect(JSON.parse(readFileSync(join(home(), "daemon.json"), "utf8"))).toMatchObject({ pid: process.pid, port: 7500 });
+    expect(readdirSync(home()).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("keeps a record naming another running process on another port, and says why", () => {
+    const other = runningProcess();
+    const before = JSON.stringify(record(other, 7433));
+    writeFileSync(join(home(), "daemon.json"), before);
+    const outcome = publishDaemonState(home(), record(process.pid, 7500));
+    expect(outcome).toEqual({ published: false, reason: `it names pid ${other} on port 7433, another process still running` });
+    expect(readFileSync(join(home(), "daemon.json"), "utf8")).toBe(before);
+  });
+
+  it("replaces a running process's record that names this daemon's own port, which this daemon holds", () => {
+    const other = runningProcess();
+    writeFileSync(join(home(), "daemon.json"), JSON.stringify(record(other, 7500)));
+    expect(publishDaemonState(home(), record(process.pid, 7500))).toEqual({ published: true, replacedPid: other });
+  });
+
+  it("listenerPortHeld reads a held port as held and a free one as free", async () => {
+    const port = await findFreePort();
+    expect(await listenerPortHeld("127.0.0.1", port)).toBe(false);
+    const holder = createServer();
+    await new Promise<void>((done) => holder.listen({ host: "127.0.0.1", port }, () => done()));
+    try { expect(await listenerPortHeld("127.0.0.1", port)).toBe(true); }
+    finally { await new Promise((done) => holder.close(done)); }
+  });
+});
