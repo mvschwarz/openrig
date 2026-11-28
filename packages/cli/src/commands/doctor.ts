@@ -89,9 +89,11 @@ function startsThroughExec(deps: DoctorDeps): NonNullable<RigLookup["starts"]> {
       deps.exec(["env", `PATH=${PATH}`, file, "--version"].map(shellQuote).join(" "), { timeoutMs: RIG_START_TIMEOUT_MS });
       return { ok: true };
     } catch (error) {
-      const e = error as { stderr?: unknown; code?: unknown; signal?: unknown };
+      const e = error as { stderr?: unknown; stdout?: unknown; code?: unknown; signal?: unknown };
       if (e.code === "ETIMEDOUT" || (e.signal && !String(e.stderr ?? "").trim())) return { ok: false, detail: `it didn't answer within ${RIG_START_TIMEOUT_MS / 1000} s` };
-      const line = String(e.stderr ?? "").split("\n").map((row) => row.trim()).find(Boolean);
+      // What it printed on stderr, else on stdout: a rig can say why it won't start on either.
+      const first = (out: unknown) => String(out ?? "").split("\n").map((row) => row.trim()).find(Boolean);
+      const line = first(e.stderr) ?? first(e.stdout);
       return { ok: false, detail: (line ?? "it exited with an error").slice(0, 200) };
     }
   };
@@ -704,7 +706,7 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
   const configured = env.OPENRIG_RIG_BIN ? lookup.findRig({ env: { OPENRIG_RIG_BIN: env.OPENRIG_RIG_BIN, PATH: "" } }) : null;
   if (configured) {
     return { name, status: "pass",
-      message: `OPENRIG_RIG_BIN names a working rig (${configured}), selected before PATH or a login shell: an app finds it when it starts with OPENRIG_RIG_BIN in its own environment, not only in this shell. This checks the lookup, not an app itself.` };
+      message: `OPENRIG_RIG_BIN names an executable rig (${configured}), selected before PATH or a login shell: an app finds it when it starts with OPENRIG_RIG_BIN in its own environment, not only in this shell. This checks the lookup, not an app itself.` };
   }
   // An app's login shell starts from the app's own PATH, not this terminal's; a login profile usually adds to the PATH it
   // starts with, so starting from this terminal's would find whatever this terminal finds.
@@ -715,7 +717,9 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
   const atLogin = lookup.findRig({ env: { PATH: loginPath } });
   const here = lookup.findRig({ env: { PATH: String(env.PATH ?? "") } });
   const nodeDir = path.dirname((lookup.nodeBin ?? (() => process.execPath))());
-  const verify = `Check with: ${shell} -lc 'command -v node rig' (both must print).`;
+  // A login shell run from this terminal inherits this terminal's PATH and can find rig before any repair; doctor starts
+  // the login shell from the app's PATH, so the check is this row itself.
+  const verify = "Check with: rig doctor (this row then reads OK).";
   if (atLogin) {
     // Found is not started: the npm `rig` runs on the `node` the login PATH gives it, as the plugin runs it.
     const started = (lookup.starts ?? startsThroughExec(deps))(atLogin, { PATH: loginPath });
@@ -728,9 +732,13 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
     let theirs: string | null = null;
     try { theirs = openrigCliPackage(path.dirname(lookup.realpath(atLogin)), deps.readFile); } catch { /* can't tell */ }
     if (own && theirs && own !== theirs) {
+      // Name this terminal's rig only when it's the install running now: `/opt/new/bin/rig doctor` run by its path, with
+      // the old install on this terminal's PATH too, would otherwise get the old one named.
+      let ran: string | null = null;
+      try { if (here && openrigCliPackage(path.dirname(lookup.realpath(here)), deps.readFile) === own) ran = here; } catch { /* can't tell */ }
       return { name, status: "warn",
         message: `A login shell (${shell} -l) finds a different rig, ${atLogin} (from ${theirs}), from the one running now (${own}). Apps that look rig up through a login shell, such as Claude Desktop's Code tab, run that one.`,
-        fix: `Put the folder that holds this rig first on PATH ${loginPathLine(shell, here ? path.dirname(here) : "<the folder that holds rig>")}, or set OPENRIG_RIG_BIN to ${here ? shellWord(here) : "the full path of rig"} in the environment the app starts with; then restart the app. ${verify}` };
+        fix: `Put the folder that holds this rig first on PATH ${loginPathLine(shell, ran ? path.dirname(ran) : "<the folder that holds the rig you just ran>")}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with; then restart the app. ${verify}` };
     }
     return { name, status: "pass",
       message: `A login shell (${shell} -l) finds rig at ${atLogin}, and it starts with that shell's PATH, so apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, can start it too. This checks the lookup, not an app itself.` };

@@ -1043,13 +1043,15 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${NPM_BIN}:$PATH"`);
     expect(row?.fix).toContain("then restart the app");
     expect(row?.fix).toContain(`or set OPENRIG_RIG_BIN to ${RIG} in the environment the app starts with`);
-    expect(row?.fix).toContain("zsh -lc 'command -v node rig'");
+    // The check starts from the app's PATH, as this row does: a login shell run from this terminal inherits rig's folder.
+    expect(row?.fix).toContain("Check with: rig doctor (this row then reads OK).");
+    expect(row?.fix).not.toContain("-lc 'command -v");
   });
 
   it.each([
-    ["/bin/bash", `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${NPM_BIN}:$PATH"`, "bash -lc 'command -v node rig'"],
-    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path --path --move ${NPM_BIN}`, "fish -lc 'command -v node rig'"],
-    ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "ksh -lc 'command -v node rig'"],
+    ["/bin/bash", `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${NPM_BIN}:$PATH"`, "Check with: rig doctor (this row then reads OK)."],
+    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path --path --move ${NPM_BIN}`, "Check with: rig doctor (this row then reads OK)."],
+    ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "Check with: rig doctor (this row then reads OK)."],
   ])("%s gets its own login-file line", (shell, line, verify) => {
     const row = check({ env: { SHELL: shell, HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
     expect(row?.status).toBe("warn");
@@ -1069,7 +1071,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     const bin = "/opt/openrig/bin/rig";
     const row = check({ env: { SHELL: "/bin/zsh", HOME: "/home/sam", PATH: "/usr/bin:/bin", OPENRIG_RIG_BIN: bin }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [bin] }) });
     expect(row).toMatchObject({ status: "pass" });
-    expect(row?.message).toContain(`OPENRIG_RIG_BIN names a working rig (${bin})`);
+    expect(row?.message).toContain(`OPENRIG_RIG_BIN names an executable rig (${bin})`);
     expect(row?.message).toContain("an app finds it when it starts with OPENRIG_RIG_BIN in its own environment, not only in this shell");
   });
 
@@ -1085,6 +1087,29 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     });
     expect(row).toMatchObject({ status: "warn" });
     expect(row?.message).toContain(`A login shell (zsh -l) finds a different rig, ${old} (from /usr/local/lib/node_modules/@openrig/cli), from the one running now (/home/sam/.npm-global/lib/node_modules/@openrig/cli)`);
+    // This terminal's rig is the running install, so the Fix names its folder.
+    expect(row?.fix).toContain(`Put the folder that holds this rig first on PATH in ~/.zprofile: export PATH="${NPM_BIN}:$PATH"`);
+    expect(row?.fix).toContain(`or set OPENRIG_RIG_BIN to ${RIG}`);
+  });
+
+  // `/opt/new/bin/rig doctor` run by its path, while this terminal's PATH and the login shell both find the old install:
+  // naming this terminal's rig would keep apps on the old one, so the Fix names the rig the person just ran instead.
+  it("a different install, when this terminal's rig isn't the running one: the Fix names the rig just run, not the terminal's", () => {
+    const old = "/usr/local/bin/rig";
+    const row = check({
+      env: { SHELL: "/bin/zsh", HOME: "/home/sam", PATH: "/usr/local/bin:/usr/bin:/bin" },
+      baseDir: "/opt/new/lib/node_modules/@openrig/cli/dist/commands",
+      readFile: (p) => p.endsWith("/@openrig/cli/package.json") ? '{"name":"@openrig/cli"}' : null,
+      rigLookup: lookup({ login: "/usr/local/bin:/usr/bin:/bin", rigs: [old], realpath: {
+        [old]: "/usr/local/lib/node_modules/@openrig/cli/dist/bin-wrapper.js",
+      } }),
+    });
+    expect(row).toMatchObject({ status: "warn" });
+    expect(row?.message).toContain("from the one running now (/opt/new/lib/node_modules/@openrig/cli)");
+    expect(row?.fix).toContain('export PATH="<the folder that holds the rig you just ran>:$PATH"');
+    expect(row?.fix).toContain("or set OPENRIG_RIG_BIN to the full path of the rig you just ran");
+    expect(row?.fix).not.toContain("/usr/local/bin:$PATH");
+    expect(row?.fix).not.toContain(`OPENRIG_RIG_BIN to ${old}`);
   });
 
   it.each([null, "/usr/local/bin:/usr/bin:/bin", `${NPM_BIN}:/usr/bin:/bin`])(
@@ -1095,7 +1120,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
       const row = check({ env: { SHELL: "/bin/zsh", PATH: `${NPM_BIN}:/usr/bin:/bin`, OPENRIG_RIG_BIN: bin },
         rigLookup: { ...base, loginShellPath: loginProbe } });
       expect(row).toMatchObject({ status: "pass" });
-      expect(row?.message).toContain(`OPENRIG_RIG_BIN names a working rig (${bin})`);
+      expect(row?.message).toContain(`OPENRIG_RIG_BIN names an executable rig (${bin})`);
       expect(row?.message).toContain("in its own environment");
       expect(loginProbe).not.toHaveBeenCalled();
     });
@@ -1206,7 +1231,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.message).toContain(`A login shell (zsh -l) finds rig at ${RIG}, but it doesn't start with that shell's PATH (/usr/bin/env: 'node': No such file or directory)`);
     expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${nvm}:$PATH"`);
     expect(row?.fix).toContain("then restart the app");
-    expect(row?.fix).toContain("zsh -lc 'command -v node rig'");
+    expect(row?.fix).toContain("Check with: rig doctor (this row then reads OK).");
   });
 
   it("the rig a login shell finds is started once, with that shell's PATH, before it passes", () => {
@@ -1230,6 +1255,17 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     });
     expect(seen).toContainEqual([`'env' 'PATH=${NPM_BIN}:/usr/bin:/bin' '${RIG}' '--version'`, 10_000]);
     expect(row).toMatchObject({ status: "warn", message: expect.stringContaining("(/usr/bin/env: 'node': No such file or directory)") });
+  });
+
+  it("a rig that fails to start and says why only on stdout: the warning quotes that line", () => {
+    const row = check({
+      exec: (cmd: string) => {
+        if (cmd.includes("'--version'")) throw Object.assign(new Error("Command failed"), { status: 1, stderr: "", stdout: "\nrig: this build needs Node 22 or newer\n" });
+        return "";
+      },
+      rigLookup: lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }),
+    });
+    expect(row).toMatchObject({ status: "warn", message: expect.stringContaining("(rig: this build needs Node 22 or newer)") });
   });
 
   it("no login shell answers: skipped, saying it wasn't checked", () => {

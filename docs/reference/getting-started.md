@@ -89,8 +89,10 @@ For a tarball or manual Node install on Linux, put its bin directory on PATH in
 in an interactive `~/.bashrc`. Bash reads the first of `~/.bash_profile`,
 `~/.bash_login` and `~/.profile`; if one of the first two exists, source `~/.profile`
 there. Other shells use their own login file (for example, zsh's `~/.zprofile`).
-Check `bash -lc 'command -v node rig'`: both paths must appear in the output.
-Use Codex's tool shell for this check if it differs from Bash.
+Check `env PATH=/usr/bin:/bin bash -lc 'command -v node rig'`: both paths must appear in the output.
+It starts from a bare PATH, as an app does, so only your login file can put them there; a login shell started from
+this terminal would also find what this terminal's PATH already has. Use Codex's tool shell for this check if it
+differs from Bash.
 `rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
 an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. A warning there gives the line for
 your shell and the `OPENRIG_RIG_BIN` alternative; restart the app after the change.
