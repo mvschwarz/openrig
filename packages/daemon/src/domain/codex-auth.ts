@@ -459,7 +459,8 @@ function tokenPerson(idToken: unknown): string | null {
  *  person to compare, only the selected file and byte-identical copies go, and other logins in that workspace stay as
  *  unchecked. A login with no workspace (an API key) matches only byte-identical copies. Other logins, other homes and
  *  anything not read as a login stay. Anything unchecked or not removed makes the outcome incomplete. Nothing is
- *  revoked at the provider (SIGN_OUT_NOTE). The same rule is in the Studio sign-in page's Sign out: change both together. */
+ *  revoked at the provider (SIGN_OUT_NOTE). A sign-in page keeping its own account pool in this store should match by
+ *  the same rule; change them together. */
 export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOutResult {
   if (profile !== undefined && !validateProfileName(profile)) return { ok: false, reason: "invalid_profile" };
   if (lstatSafe(paths.profileDir) !== null && !realDirContained(paths.profileDir, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
