@@ -247,6 +247,7 @@ export interface RiggedConfig {
     pickupStallThresholdMinutes: number;
     stuckSweepIntervalSeconds: number;
     stuckSweepUnclaimedAgeMinutes: number;
+    stuckSweepMaxRowsPerPass: number;
     wakeRetryIntervalSeconds: number;
     wakeRetryCap: number;
     wakeUnconfirmedWindowMinutes: number;
@@ -453,6 +454,7 @@ const DEFAULTS = {
     pickupStallThresholdMinutes: 3,
     stuckSweepIntervalSeconds: 300,
     stuckSweepUnclaimedAgeMinutes: 60,
+    stuckSweepMaxRowsPerPass: 200,
     wakeRetryIntervalSeconds: 300,
     wakeRetryCap: 3,
     wakeUnconfirmedWindowMinutes: 30,
@@ -628,6 +630,7 @@ export const VALID_KEYS = [
   // S02 — standing-stuck-sweep cadence + unclaimed-obligation age; same lockstep.
   "queue.stuck_sweep_interval_seconds",
   "queue.stuck_sweep_unclaimed_age_minutes",
+  "queue.stuck_sweep_max_rows_per_pass",
   // S01 — wake-or-escalate ladder: retry cadence + cap, F1 window, F2 swap grace.
   "queue.wake_retry_interval_seconds",
   "queue.wake_retry_cap",
@@ -764,6 +767,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "queue.pickup_stall_threshold_minutes": { primary: "OPENRIG_QUEUE_PICKUP_STALL_THRESHOLD_MINUTES" },
   "queue.stuck_sweep_interval_seconds": { primary: "OPENRIG_QUEUE_STUCK_SWEEP_INTERVAL_SECONDS" },
   "queue.stuck_sweep_unclaimed_age_minutes": { primary: "OPENRIG_QUEUE_STUCK_SWEEP_UNCLAIMED_AGE_MINUTES" },
+  "queue.stuck_sweep_max_rows_per_pass": { primary: "OPENRIG_QUEUE_STUCK_SWEEP_MAX_ROWS_PER_PASS" },
   "queue.wake_retry_interval_seconds": { primary: "OPENRIG_QUEUE_WAKE_RETRY_INTERVAL_SECONDS" },
   "queue.wake_retry_cap": { primary: "OPENRIG_QUEUE_WAKE_RETRY_CAP" },
   "queue.wake_unconfirmed_window_minutes": { primary: "OPENRIG_QUEUE_WAKE_UNCONFIRMED_WINDOW_MINUTES" },
@@ -885,6 +889,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "queue.pickup_stall_threshold_minutes": ["queue", "pickupStallThresholdMinutes"],
   "queue.stuck_sweep_interval_seconds": ["queue", "stuckSweepIntervalSeconds"],
   "queue.stuck_sweep_unclaimed_age_minutes": ["queue", "stuckSweepUnclaimedAgeMinutes"],
+  "queue.stuck_sweep_max_rows_per_pass": ["queue", "stuckSweepMaxRowsPerPass"],
   "queue.wake_retry_interval_seconds": ["queue", "wakeRetryIntervalSeconds"],
   "queue.wake_retry_cap": ["queue", "wakeRetryCap"],
   "queue.wake_unconfirmed_window_minutes": ["queue", "wakeUnconfirmedWindowMinutes"],
@@ -1064,6 +1069,14 @@ function positiveIntegerConstraint(key: string) {
   return (raw: string, coerced: string | number | boolean): void => {
     if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced <= 0) {
       throw new Error(`Invalid value for ${key}: must be a positive integer, got "${raw}"`);
+    }
+  };
+}
+
+function nonNegativeIntegerConstraint(key: string) {
+  return (raw: string, coerced: string | number | boolean): void => {
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof coerced !== "number" || !Number.isInteger(coerced) || coerced < 0) {
+      throw new Error(`Invalid value for ${key}: must be a non-negative integer, got "${raw}"`);
     }
   };
 }
@@ -1330,6 +1343,7 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "queue.pickup_stall_threshold_minutes": positiveIntegerConstraint("queue.pickup_stall_threshold_minutes"),
   "queue.stuck_sweep_interval_seconds": positiveIntegerConstraint("queue.stuck_sweep_interval_seconds"),
   "queue.stuck_sweep_unclaimed_age_minutes": positiveIntegerConstraint("queue.stuck_sweep_unclaimed_age_minutes"),
+  "queue.stuck_sweep_max_rows_per_pass": nonNegativeIntegerConstraint("queue.stuck_sweep_max_rows_per_pass"),
   // S01 — wake-or-escalate ladder knobs (same positive-integer contract).
   "queue.wake_retry_interval_seconds": positiveIntegerConstraint("queue.wake_retry_interval_seconds"),
   "queue.wake_retry_cap": positiveIntegerConstraint("queue.wake_retry_cap"),
@@ -1623,6 +1637,7 @@ export class ConfigStore {
         pickupStallThresholdMinutes: v("queue.pickup_stall_threshold_minutes") as number,
         stuckSweepIntervalSeconds: v("queue.stuck_sweep_interval_seconds") as number,
         stuckSweepUnclaimedAgeMinutes: v("queue.stuck_sweep_unclaimed_age_minutes") as number,
+        stuckSweepMaxRowsPerPass: v("queue.stuck_sweep_max_rows_per_pass") as number,
         wakeRetryIntervalSeconds: v("queue.wake_retry_interval_seconds") as number,
         wakeRetryCap: v("queue.wake_retry_cap") as number,
         wakeUnconfirmedWindowMinutes: v("queue.wake_unconfirmed_window_minutes") as number,

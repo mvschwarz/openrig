@@ -2144,10 +2144,11 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     expect(findings[0]!.body).toContain(`rig queue update ${row.qitemId} --note "custody-verified: ${missing} <how verified>"`);
   });
 
-  it("FOUNDER DEFAULTS: cadence 300s and unclaimed age 60min on the daemon config surface, twinned in the module constants", async () => {
+  it("FOUNDER DEFAULTS: cadence 300s, unclaimed age 60min, and maxRowsPerPass 200 on the daemon config surface, twinned in the module constants", async () => {
     const mod = await sweepMod();
     expect(mod.DEFAULT_STUCK_SWEEP_INTERVAL_SECONDS).toBe(300);
     expect(mod.DEFAULT_STUCK_SWEEP_UNCLAIMED_AGE_MINUTES).toBe(60);
+    expect(mod.DEFAULT_STUCK_SWEEP_MAX_ROWS_PER_PASS).toBe(200);
     const missingConfig = `/tmp/openrig-s02-missing-${process.pid}-${Date.now()}.json`;
     const store = new SettingsStore(missingConfig);
     expect(store.resolveOne("queue.stuck_sweep_interval_seconds" as never)).toMatchObject({
@@ -2156,6 +2157,10 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     });
     expect(store.resolveOne("queue.stuck_sweep_unclaimed_age_minutes" as never)).toMatchObject({
       value: 60,
+      source: "default",
+    });
+    expect(store.resolveOne("queue.stuck_sweep_max_rows_per_pass" as never)).toMatchObject({
+      value: 200,
       source: "default",
     });
   });
@@ -3311,5 +3316,102 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
     expect(finding!.body).toContain("human notice transport-failed");
     // Its own escalation hop is still available.
     expect(hasConsumedEscalationHop(db, finding!.qitemId)).toBe(false);
+  });
+});
+
+describe("#3635 maxRowsPerPass pass bounding", () => {
+  let db: Database.Database;
+  let bus: EventBus;
+  let repo: QueueRepository;
+
+  beforeEach(() => {
+    db = new Database(":memory:");
+    migrate(db, ALL_MIGRATIONS);
+    bus = new EventBus(db);
+    repo = new QueueRepository(db, bus, {
+      validateRig: () => true,
+      loadHumanRegistry: () => ({ ok: true, entities: [] }),
+    });
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function ageOverdue(qitemId: string, deadlineOffsetMinutes: number): void {
+    const deadline = new Date(Date.now() - deadlineOffsetMinutes * 60_000).toISOString();
+    const created = new Date(Date.now() - (deadlineOffsetMinutes + 30) * 60_000).toISOString();
+    db.prepare("UPDATE queue_items SET claimed_at = ?, closure_required_at = ?, ts_created = ? WHERE qitem_id = ?")
+      .run(created, deadline, created, qitemId);
+  }
+
+  it("bounds work oldest-first, sets outcome partial + candidatesDeferred, preserves deferred open findings, and lets maxRowsPerPass=0 run unbounded", async () => {
+    const mod = await import("../src/domain/queue-stuck-sweep.js");
+    const status = mod.createStuckSweepStatus();
+
+    const r1 = await repo.create({ sourceSession: "sender@r", destinationSession: "worker1@r", body: "oldest" });
+    const r2 = await repo.create({ sourceSession: "sender@r", destinationSession: "worker2@r", body: "middle" });
+    const r3 = await repo.create({ sourceSession: "sender@r", destinationSession: "worker3@r", body: "newest" });
+    for (const r of [r1, r2, r3]) repo.claim({ qitemId: r.qitemId, destinationSession: r.destinationSession });
+    ageOverdue(r1.qitemId, 180);
+    ageOverdue(r2.qitemId, 120);
+    ageOverdue(r3.qitemId, 60);
+
+    // Pre-existing open finding on the newest (will be deferred under cap=2) must NOT be falsely closed.
+    const preFinding = await repo.create({
+      sourceSession: "stuck-sweep@system",
+      destinationSession: "worker3@r",
+      body: "pre-existing finding for r3",
+      summary: "overdue",
+      tags: [mod.STUCK_SWEEP_FINDING_TAG, mod.findingDedupTag("overdue-claim", r3.qitemId)],
+    });
+
+    const capped = await mod.runStuckSweep({
+      db,
+      queueRepo: repo,
+      status,
+      resolveOrchestrator: () => null,
+      sessionConfirmedMissing: () => false,
+      unclaimedAgeMinutes: 60,
+      maxRowsPerPass: 2,
+      log: () => {},
+      isRegisteredHost: () => false,
+      resolveRecoveryAgentSeat: () => null,
+      resolveOperatorSeat: () => null,
+    });
+
+    expect(capped.outcome).toBe("partial");
+    expect(capped.deferredCount).toBe(1);
+    expect(status.snapshot()).toMatchObject({
+      lastOutcome: "partial",
+      candidatesDeferred: 1,
+    });
+
+    const createdTargets = capped.findings.filter((f) => f.action === "created").map((f) => f.qitemId);
+    expect(createdTargets).toEqual([r1.qitemId, r2.qitemId]);
+    expect(capped.findings.some((f) => f.qitemId === r3.qitemId)).toBe(false);
+    expect(repo.getById(preFinding.qitemId)?.state).toBe("pending");
+
+    // Second pass with maxRowsPerPass=0 handles all rows without deferral and clears candidatesDeferred.
+    const unbounded = await mod.runStuckSweep({
+      db,
+      queueRepo: repo,
+      status,
+      resolveOrchestrator: () => null,
+      sessionConfirmedMissing: () => false,
+      unclaimedAgeMinutes: 60,
+      maxRowsPerPass: 0,
+      log: () => {},
+      isRegisteredHost: () => false,
+      resolveRecoveryAgentSeat: () => null,
+      resolveOperatorSeat: () => null,
+    });
+
+    expect(unbounded.outcome).toBe("findings");
+    expect(unbounded.deferredCount).toBeUndefined();
+    expect(status.snapshot()).toMatchObject({
+      lastOutcome: "findings",
+      candidatesDeferred: 0,
+    });
   });
 });
