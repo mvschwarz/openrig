@@ -292,6 +292,27 @@ describe("Send CLI", () => {
     expect(result.stdout).toContain(`Notice: ${notice}`);
   });
 
+  it.each([
+    { submission: "unconfirmed", first: "Typed into dev-impl@my-rig, unconfirmed: OpenRig couldn't confirm the agent took it." },
+    { submission: "reported", first: "Sent to dev-impl@my-rig" },
+  ])("#14: a typed message whose daemon confirmation reads $submission prints that first, keeps the reason, and exits 0", async ({ submission, first }) => {
+    const warning = submission === "unconfirmed"
+      ? "OpenRig couldn't confirm 'dev-impl@my-rig' took this message: the message is still in its input box, unsent, after OpenRig pressed Enter on it 3 times. See it with: rig capture dev-impl@my-rig."
+      : undefined;
+    const post = vi.fn(async (path: string) => path === "/api/transport/send"
+      ? { status: 200, data: { ok: true, sessionName: "dev-impl@my-rig", submission, verified: submission === "reported",
+        outcome: submission === "reported" ? "delivered" : "rendered-unconfirmed", ...(warning ? { warning } : {}) } }
+      : { status: 404, data: {} });
+    const testDeps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient };
+    const result = await captureChannels(() => makeCmd(testDeps).parseAsync(["node", "rig", "send", "dev-impl@my-rig", "hello"]));
+    expect(result.stdout[0]).toBe(first);
+    if (warning) {
+      expect(result.stdout.join("\n")).not.toContain("Sent to");
+      expect(result.stdout).toContain(`Advisory: ${warning}`);
+    }
+    expect(result.exitCode ?? 0).toBe(0);
+  });
+
   it("a --host text send that fails with the usage-limit record (HTTP 502) prints the notice beside the failure", async () => {
     const seat = ["limited", "remote-rig"].join("@");
     const notice = "The seat was at its usage limit when this send started (OpenRig recorded it at 2026-11-19T19:40:00.000Z; it resets at 2026-11-19T23:00:00.000Z). The message reached its input, or may have; the agent isn't expected to read it before then.";

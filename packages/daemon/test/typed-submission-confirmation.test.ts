@@ -1,0 +1,215 @@
+// #14: a typed message to a Claude seat could read sent while its Enter never reached Claude, leaving OpenRig's paste in the
+// input box, where transport.draft_delivery refuse then took it for a person's draft and refused every later send. A send
+// now counts as taken on Claude's own UserPromptSubmit report (#4096's watch); without one, OpenRig's own text still in
+// the box gets the guarded Enter again, and the next send recognizes a leftover of its own and submits it first.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type Database from "better-sqlite3";
+import { createFullTestDb } from "./helpers/test-app.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { SessionTransport, type SendOpts } from "../src/domain/session-transport.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
+
+const SEAT = "dev-impl@my-rig";
+// A seven-line message in OpenRig's envelope, as the #14 reports sent: Claude draws it as one collapsed label.
+const ENVELOPE = ["From: dev-lead@my-rig", "To: dev-impl@my-rig", "---", "line one of the message", "line two", "line three",
+  "Reply with the single word DELTA.", "---", "↩ Reply: rig send dev-lead@my-rig \"...\""].join("\n");
+
+type Seat = {
+  runtime?: string;
+  /** How many of the next Enters tmux takes but Claude never gets (a lost Enter). */
+  lost?: number;
+  /** Claude reports UserPromptSubmit when it takes a prompt (OpenRig's activity hooks run). */
+  reports?: boolean;
+  /** Another of the seat's hooks arrives at each Enter, so its hooks are known to run. */
+  otherHook?: boolean;
+  /** A person's own text already in the input box. */
+  draft?: string;
+  /** When a writable tmux client was last active (epoch ms), or null when none is attached. */
+  clientActivity?: () => number | null;
+};
+
+describe("a typed message to a Claude seat counts as taken on Claude's own report (#14)", () => {
+  let db: Database.Database;
+  beforeEach(() => { db = createFullTestDb(); });
+  afterEach(() => { db.close(); });
+
+  function seat({ runtime = "claude-code", lost = 0, reports = true, otherHook = false, draft = "", clientActivity = () => null }: Seat = {}) {
+    const rigRepo = new RigRepository(db), sessionRegistry = new SessionRegistry(db), eventBus = new EventBus(db);
+    const rig = rigRepo.createRig("my-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { role: "worker", runtime });
+    const session = sessionRegistry.registerSession(node.id, SEAT);
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: SEAT });
+    const hook = (rawEvent: string) => eventBus.emit({ type: "agent.activity", rigId: rig.id, nodeId: node.id, sessionName: SEAT, runtime,
+      activity: { state: "running", reason: rawEvent, evidenceSource: "runtime_hook", sampledAt: new Date().toISOString(), eventAt: new Date().toISOString(), rawEvent } } as never);
+    const state = { composer: draft, lost, pastes: 0, label: "" };
+    const submitted: string[] = [];
+    const calls: string[] = [];
+    // Claude 2.1.330 draws a multi-line paste as `[Pasted text #N +M lines]`, M the paste's newline count.
+    const drawn = () => state.label || state.composer;
+    const tmux = {
+      hasSession: async () => true,
+      probeSession: async () => ({ state: "present" as const }),
+      listPanes: async () => [],
+      getPaneCommand: async () => null,
+      getPanePid: async () => null,
+      isPaneInMode: async () => false,
+      cancelPaneMode: async () => ({ ok: true as const }),
+      lastClientActivity: async () => clientActivity(),
+      sendText: vi.fn(async (_target: string, text: string) => {
+        calls.push(`paste:${text.split("\n")[0]}`);
+        state.composer += text;
+        state.pastes++;
+        state.label = text.includes("\n") && !draft ? `[Pasted text #${state.pastes} +${text.split("\n").length - 1} lines]` : "";
+        return { ok: true as const };
+      }),
+      sendKeys: vi.fn(async (_target: string, keys: string[]) => {
+        expect(keys).toEqual(["Enter"]);
+        calls.push("enter");
+        if (otherHook) hook("Notification");
+        if (state.lost > 0) { state.lost--; return { ok: true as const }; }
+        if (state.composer) {
+          submitted.push(state.composer);
+          state.composer = ""; state.label = "";
+          if (reports) hook("UserPromptSubmit");
+        }
+        return { ok: true as const };
+      }),
+      // The box row is row 2, with the cursor after what it draws, as the draft reader reads a Claude frame.
+      capturePaneContent: vi.fn(async () => `● Previous turn\n${"─".repeat(40)}\n❯ ${drawn()}\n${"─".repeat(40)}\n  ⏵⏵ accept edits on (shift+tab to cycle)\n`),
+      getPaneCursorPosition: async () => ({ x: 2 + drawn().length, y: 2, width: 100000, height: 60 }),
+    } as unknown as TmuxAdapter;
+    // One transport, as the daemon has: what it remembers of its own leftover lasts from one send to the next.
+    const setting: { deliver?: boolean } = {};
+    const slept: number[] = [];
+    const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux, eventBus, sleep: async (ms) => { slept.push(ms); },
+      deliverOverDraft: () => setting.deliver ?? true });
+    return { transport, setting, tmux, submitted, calls, state, hook, slept: () => slept.reduce((a, b) => a + b, 0) };
+  }
+  const send = (s: ReturnType<typeof seat>, text: string, opts?: SendOpts, deliverOverDraft?: () => boolean) => {
+    s.setting.deliver = deliverOverDraft?.();
+    return s.transport.send(SEAT, text, opts);
+  };
+
+  it("a lost Enter on OpenRig's collapsed paste gets one more Enter, and Claude's report confirms it", async () => {
+    const s = seat({ lost: 1 });
+    const result = await send(s, ENVELOPE);
+    expect(s.calls).toEqual(["paste:From: dev-lead@my-rig", "enter", "enter"]);
+    expect(s.submitted).toEqual([ENVELOPE]);
+    expect(result).toMatchObject({ ok: true, submission: "reported", verified: true, outcome: "delivered" });
+    expect(result.warning).toContain("The first Enter didn't reach 'dev-impl@my-rig'; OpenRig pressed Enter again on its own message, and Claude reported taking it.");
+  });
+
+  it("a lost Enter on a short message drawn in full gets the same one more Enter", async () => {
+    const s = seat({ lost: 1 });
+    const result = await send(s, "hello there");
+    expect(s.calls).toEqual(["paste:hello there", "enter", "enter"]);
+    expect(s.submitted).toEqual(["hello there"]);
+    expect(result).toMatchObject({ ok: true, submission: "reported" });
+  });
+
+  it("a message Claude takes at once is confirmed by its report alone: one Enter, and the box is never read for it", async () => {
+    const s = seat();
+    const result = await send(s, ENVELOPE);
+    expect(s.calls).toEqual(["paste:From: dev-lead@my-rig", "enter"]);
+    expect(result).toMatchObject({ ok: true, submission: "reported", verified: true, outcome: "delivered" });
+    expect(result.warning ?? "").not.toContain("Enter");
+    expect((s.tmux.capturePaneContent as ReturnType<typeof vi.fn>).mock.calls.filter(([, lines]) => lines === 200)).toHaveLength(0);
+  });
+
+  it("an Enter lost every time stops after two more, says the message is still in the box, and is never typed again", async () => {
+    const s = seat({ lost: 99 });
+    const result = await send(s, ENVELOPE);
+    expect(s.calls).toEqual(["paste:From: dev-lead@my-rig", "enter", "enter", "enter"]);
+    expect(result).toMatchObject({ ok: true, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed" });
+    expect(result.warning).toContain("OpenRig couldn't confirm 'dev-impl@my-rig' took this message: the message is still in its input box, unsent");
+    expect(result.warning).toContain("The next message OpenRig types to this seat submits it first");
+  });
+
+  it("under transport.draft_delivery refuse, the next send submits OpenRig's own leftover first, then delivers", async () => {
+    const s = seat({ lost: 3 });
+    const first = await send(s, ENVELOPE, undefined, () => false);
+    expect(first).toMatchObject({ submission: "unconfirmed" });
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => false);
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(s.calls.slice(4)).toEqual(["enter", "paste:Reply with the single word EPSILON.", "enter"]);
+    expect(second).toMatchObject({ ok: true, ownPasteSubmitted: true, submission: "reported" });
+    expect(second.warning).toContain("OpenRig first submitted its own earlier message");
+  });
+
+  it("in the default deliver mode, OpenRig's own leftover is submitted first rather than joined", async () => {
+    const s = seat({ lost: 3 });
+    await send(s, ENVELOPE, undefined, () => true);
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(second).toMatchObject({ ok: true, ownPasteSubmitted: true });
+    expect(second.warning ?? "").not.toContain("transport.draft_delivery is deliver");
+  });
+
+  it("a person's draft under refuse is still refused, with nothing typed, and the refusal says it may be OpenRig's message", async () => {
+    const s = seat({ draft: "I am still typing a message" });
+    const result = await send(s, "hello", undefined, () => false);
+    expect(result).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+    expect(result.error).toContain("is at an interactive prompt (prompt_draft)");
+    expect(result.error).toContain("If it's OpenRig's own earlier message");
+    expect(result.error).toContain("rig capture dev-impl@my-rig");
+    expect(s.calls).toEqual([]);
+  });
+
+  it("a collapsed label with a terminal client active since the paste isn't taken for OpenRig's: no more Enter", async () => {
+    const s = seat({ lost: 1, otherHook: true, clientActivity: () => Date.now() + 5_000 });
+    const result = await send(s, ENVELOPE);
+    expect(s.calls).toEqual(["paste:From: dev-lead@my-rig", "enter"]);
+    expect(result).toMatchObject({ ok: true, submission: "unconfirmed", outcome: "rendered-unconfirmed" });
+    expect(result.warning).toContain("its input box shows something other than this message");
+  });
+
+  it("a seat whose hooks report nothing still gets one more Enter on its staged text, and an empty box reads as before", async () => {
+    const lostOnce = seat({ lost: 1, reports: false });
+    const retried = await send(lostOnce, "hello there");
+    expect(lostOnce.calls).toEqual(["paste:hello there", "enter", "enter"]);
+    expect(retried.submission).toBeUndefined();
+    expect(retried.warning).toContain("its input box now reads empty");
+  });
+
+  it("an empty box on a hookless seat keeps today's result, after one short look and no wait for a report", async () => {
+    const s = seat({ reports: false });
+    const result = await send(s, "hello there");
+    expect(s.calls).toEqual(["paste:hello there", "enter"]);
+    expect(result).toMatchObject({ ok: true });
+    expect(result.submission).toBeUndefined();
+    expect(result.outcome).toBeUndefined();
+    // The send's own 200 ms before Enter, then the 200 ms look: never the report waits.
+    expect(s.slept()).toBeLessThanOrEqual(400);
+  });
+
+  it("a message Claude takes at once adds no wait to the send", async () => {
+    const s = seat();
+    await send(s, "hello there");
+    expect(s.slept()).toBeLessThanOrEqual(200);
+  });
+
+  it("an empty box with no report from a seat whose hooks run reads unconfirmed, with nothing sent again", async () => {
+    const s = seat({ reports: false, otherHook: true });
+    const result = await send(s, "hello there");
+    expect(s.calls).toEqual(["paste:hello there", "enter"]);
+    expect(result).toMatchObject({ ok: true, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed" });
+    expect(result.warning).toContain("its input box reads empty, but Claude didn't report taking it");
+  });
+
+  it("a verified send (a queue wake) confirmed by the report after one more Enter reads verified", async () => {
+    const s = seat({ lost: 1 });
+    const result = await send(s, ENVELOPE, { verify: true });
+    expect(s.calls.filter((call) => call === "enter")).toHaveLength(2);
+    expect(result).toMatchObject({ ok: true, verified: true, outcome: "delivered", submission: "reported" });
+  });
+
+  it("a Codex seat is unchanged: one Enter, no confirmation", async () => {
+    const s = seat({ runtime: "codex", lost: 1 });
+    const result = await send(s, "hello there");
+    expect(s.calls).toEqual(["paste:hello there", "enter"]);
+    expect(result.submission).toBeUndefined();
+  });
+});
