@@ -89,8 +89,13 @@ For a tarball or manual Node install on Linux, put its bin directory on PATH in
 in an interactive `~/.bashrc`. Bash reads the first of `~/.bash_profile`,
 `~/.bash_login` and `~/.profile`; if one of the first two exists, source `~/.profile`
 there. Other shells use their own login file (for example, zsh's `~/.zprofile`).
-Check `bash -lc 'command -v node rig'`: both paths must appear in the output.
-Use Codex's tool shell for this check if it differs from Bash.
+Check `env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -lc 'command -v node rig'`: both
+paths must appear in the output. It starts from the PATH an app starts with on Linux, so only your login file can add
+to it; a login shell started from this terminal would also find what this terminal's PATH already has. Use Codex's tool
+shell for this check if it differs from Bash. For `rig`, `rig doctor`'s `rig_login_shell` row below is the same check.
+`rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
+an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. A warning there gives the line for
+your shell and the `OPENRIG_RIG_BIN` alternative; restart the app after the change.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
@@ -269,10 +274,16 @@ Setup also prints the one line OpenRig can add to each seat's `CLAUDE.md` or
 `AGENTS.md`, plus OpenRig's markers around it so it can be removed cleanly: the
 exact text it writes, which files it goes in, and what a no gives up. Show the person,
 ask, and save their answer with `rig setup --router-line yes` or
-`rig setup --router-line no`. No answer isn't a yes: with nothing saved and
+`rig setup --router-line no`. On its own, that saves only the answer and says so; no
+other setup step runs again. No answer isn't a yes: with nothing saved and
 nothing set in the environment, the line isn't added. The answer covers only
 that line, and so does what setup says a no gives up; setup's "OpenRig may
 modify" list names the other writes.
+
+When Tailscale is active on the machine and no daemon address is set, setup also
+says that the daemon's default bind adds this machine's Tailscale address, so your
+other OpenRig machines and the web UI can reach it, and how to keep it on this
+machine only: `rig config set daemon.host 127.0.0.1`. The default itself doesn't change.
 
 The block keeps `terminal.history_limit` rows of scrollback per pane (default
 10000). To keep more, run `rig config set terminal.history_limit 50000`, then
