@@ -1769,9 +1769,10 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
    * attempt's own session, so a later change on the node classifies the newer one, which the pool never stops; anything
    * else keeps the hold, with the real code and message, and a later cycle stops it again. The stop and its record run
    * under the node's lifecycle lease, which a `rig up` takes for every node of the rig (only the replaced ones when it
-   * replaces daemon start's restore), so no `rig up` runs between them. A `restore.completed` after that down (checked
-   * before the stop, again when the lease is had or refused, and at the stop's final step) stops nothing: the hold
-   * goes, and the agent stays as any `live` one. A lease the guard refuses otherwise stops nothing and keeps the hold.
+   * replaces daemon start's restore), so no `rig up` that would launch that node runs between them. A
+   * `restore.completed` after that down (checked before the stop, again when the lease is had or refused, and at the
+   * stop's final step) stops nothing: the hold goes, and the agent stays as any `live` one. A lease the guard refuses
+   * otherwise stops nothing and keeps the hold.
    * The job not active: nothing is stopped yet.
    */
   const compensatingStop = async (request: SeatPoolCompensatingStopRequest): Promise<SeatPoolStopReport | null> => {
@@ -1799,12 +1800,14 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       const seatRef = agentNode(deps.db, request.nodeId)?.sessionName ?? null;
       if (seatRef === null) return unconfirmed("no_canonical_session", "the agent's node has no canonical session name; nothing was stopped");
       // The stop and its record under the node's lifecycle lease, the one a `rig up` takes for every node of the rig
-      // before it reads which pool agents are `drained`, and holds until it ends: no `rig up` runs between the stop and
-      // its record. One that held the lease first and completed stops nothing; one that ended without completing (for
-      // example refused with `rig_not_stopped`, the attempt's session still running) leaves the stop to be made. One
-      // issued once the stop returned waits for the lease and reads the slot as recorded; one issued while the stop
-      // runs is refused by the guard (`guard_target_changed`: the stop clears the node's binding) before any effect,
-      // and can be run again.
+      // before it reads which pool agents are `drained`, and holds until it ends: no `rig up` that would launch that
+      // node runs between the stop and its record. One that held the lease first and completed stops nothing; one that
+      // ended without completing (for example refused with `rig_not_stopped`, the attempt's session still running)
+      // leaves the stop to be made. A `rig up` issued once the stop returned waits for the lease, reads the slot
+      // `drained` and keeps the node down; one that read the node's target before a `stopped` result's kill cleared
+      // its binding is refused by the guard (`guard_target_changed`) before it restores anything and can be run again;
+      // any other (an `absent` result, or one that reaches the node after the kill) waits for the lease and reads the
+      // slot `drained`.
       try {
         return await effects.lifecycle([request.nodeId], async () => {
           // Again under the lease: the slot as the stop finds it, and a `rig up` that completed while the lease was

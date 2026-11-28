@@ -516,7 +516,7 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     expect(w.everyStopExpected()).toBe(true);
   });
 
-  it("A `rig up` issued while the compensating stop runs is refused by the guard (`guard_target_changed`: the stop cleared the node's binding) before any effect; the same `rig up` run again reads the slot `drained`, the stopped node stays down, and after the cooldown the pool is back at one agent.", async () => {
+  it("A `rig up` that read the node's target before the compensating stop's kill cleared its binding is refused by the guard (`guard_target_changed`) before it restores anything; the same `rig up` run again reads the slot `drained` and keeps the stopped node down (`keptDown`), and after the cooldown the pool is back at one agent.", async () => {
     const w = stopWorld();
     const m = await w.model({ max: 1, min: 1 });
     w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId));
@@ -540,15 +540,18 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     kill.resolve();
     expect((await upDone)?.code).toBe("guard_target_changed");
     await w.executor().idle();
-    // refused before any effect: no restore event, and the slot is `drained` as the pool recorded it
+    // refused before it restores anything: no restore event, and the slot is `drained` as the pool recorded it
     expect(w.events(m.rigId, "restore.started")).toEqual([]);
     expect(w.events(m.rigId, "restore.completed")).toEqual([]);
     expect(w.stopSeat).toHaveBeenCalledTimes(1);
     expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
     expect(w.runningAgents(m.rigId)).toBe(0);
+    expect(w.slotsOf(await w.notesOf(m.jobId))[0]!.stop).toMatchObject({ cause: "rig_down", result: "stopped" });
 
-    // the same `rig up` again: it completes, and the stopped node stays down
-    expect((await w.up(snapshotId!)).ok).toBe(true);
+    // the same `rig up` again: it completes, reads the slot `drained` and keeps the stopped node down
+    const again = await w.up(snapshotId!);
+    expect(again.ok).toBe(true);
+    expect((again as { result: { keptDown?: Array<{ logicalId: string }> } }).result.keptDown?.map((n) => n.logicalId)).toEqual(["dev.impl-s1"]);
     expect(w.latestOf(stopped.id)?.status).not.toBe("running");
     expect(w.runningAgents(m.rigId)).toBe(0);
     // after the cooldown the pool is back at its `min`, by a new number
