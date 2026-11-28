@@ -27,6 +27,7 @@ import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME,
 import { runWakeLadderTick, makePermissionPromptReader, makePromptStateReader, classifyPromptAfterRefusal, queueRecoveryOwnsWake } from "../src/domain/queue-wake-ladder.js";
 import { startWakeLadderScheduler } from "../src/index.js";
 import { makeOperatorDeliveryEngine } from "../src/domain/gateway/operator-delivery-engine.js";
+import { HANDED_ON_ROUTE_MINUTES, handedOnRoutedRow } from "../src/domain/return-route.js";
 
 const databases: Database.Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -1073,5 +1074,34 @@ it("work with a return route: each new prompt reaches the route as its own task,
     await tick();
     expect(relays()).toHaveLength(2);
     expect(newPromptNotes(id)).toHaveLength(1);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// The 0.7.26 C4-P walk (Eval finding 2): a seat raised a prompt four minutes after handing its routed row on, held no open
+// routed work, and the person heard nothing for 51 minutes. Its prompt now follows the route of the work it just handed on.
+it("a seat that just handed its routed work on: its next prompt reaches that work's route, and the lookup has a window", async () => {
+  const { f, repo, lead, read, woken, later } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  await repo.handoff({ qitemId: goal.qitemId, fromSession: f.name, toSession: lead, nudge: false });
+  expect(handedOnRoutedRow(f.db, f.name)).toMatchObject({ qitemId: goal.qitemId, route: "front@kernel", minutes: 0 });
+  expect(handedOnRoutedRow(f.db, f.name, Date.now() + (HANDED_ON_ROUTE_MINUTES + 1) * 60_000)).toBeNull();
+  const home = mkdtempSync(join(tmpdir(), "handed-on-prompt-"));
+  const engine = makeOperatorDeliveryEngine({ home, queueRepo: repo, registry: { loadHumanRegistry: () => ({ ok: true, entities: [] }) },
+    dispatch: () => { throw new Error("no gateway dispatch expected"); } });
+  const relays = () => repo.list({ destinationSession: "front@kernel", limit: 100 }).filter(r => r.tags?.includes("return-route-relay"));
+  try {
+    await later(0, "Notification", "permission_prompt");
+    await runWakeLadderTick({ db: f.db, queueRepo: repo, now: f.clock.value, log: () => {}, deliveryEngine: engine,
+      resolveOrchestrator: () => lead, readPermissionPrompts: read, retryIntervalSeconds: 1,
+      readPromptState: dest => (dest === f.name ? "blocked" : "unknown"), readPromptKind: dest => (dest === f.name ? "permission" : "unknown"),
+      attemptWake: async (_id, target) => { woken.push(target); return "verified"; } });
+    expect(relays()).toHaveLength(1);
+    expect(relays()[0]!.body).toContain(goal.qitemId);
+    // With open routed work at the seat again, the handed-on lookup gives way to it.
+    await repo.create({ sourceSession: "front-2@kernel", destinationSession: f.name, body: "more", nudge: false,
+      returnRoute: "front-2@kernel", returnRouteBasis: "issued-actor" });
+    expect(handedOnRoutedRow(f.db, f.name)).toBeNull();
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
