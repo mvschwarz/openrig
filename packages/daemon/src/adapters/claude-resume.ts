@@ -5,7 +5,7 @@ import { compactionPacketLaunchEnv, withManagedRestoreReads, type RestoreReadPol
 import { operationalLaunchArgs } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import { claudeMcpArgs, type ClaudeMcp } from "../domain/claude-mcp.js";
-import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
+import { claudeSeatTokenFallbackNotice, claudeSeatTokenUnknownNotice, isClaudeSeatTokenFallback } from "../domain/claude-seat-token.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import fs from "node:fs";
 import { throttledStatusLineForLaunch } from "../domain/claude-statusline-throttle.js";
@@ -131,14 +131,14 @@ export class ClaudeResumeAdapter {
         if (!nodeId || !this.options.claudeManagedLaunch) await unresolvedClaudePermissionModes();
         managed = await this.options.claudeManagedLaunch!.prepare({ nodeId: nodeId!, cwd, session: tmuxSessionName,
           ...(executable ? { executable } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}),
-          ...(occupantGeneration ? { generation: occupantGeneration } : {}),
+          ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true,
           ...(continuation?.configDir !== undefined ? { continuationConfigDir: continuation.configDir } : {}) }, selectedPermissionMode);
       } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
     }
     // A seat's own subscription token, as on a fresh launch (claude-code-adapter.ts).
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
     if (!managed && nodeId) {
-      try { seatToken = this.options.claudeManagedLaunch?.seatTokenLaunch?.(nodeId) ?? null; }
+      try { seatToken = this.options.claudeManagedLaunch?.seatTokenLaunch?.(nodeId, { recordFor: tmuxSessionName }) ?? null; }
       catch (error) { return { ok: false, code: "api_key_unavailable", message: (error as Error).message }; }
     }
     const requiresApiKey = seatToken?.ref.kind === "api-key";
@@ -239,6 +239,15 @@ export class ClaudeResumeAdapter {
       code: "attention_required",
       message: `Claude resume observation unavailable; launch retained: ${error instanceof Error ? error.message : String(error)}`,
     }));
+    // The command was sent and Claude resumed, or its launch is retained at a screen that needs attention: what the token step
+    // did, not what the earlier check expected, is what's reported (unknown when no usable record says, such as a step that
+    // hasn't run yet). A launch that already says the step couldn't run reports that alone.
+    const launchedToken = managed?.seatToken ?? seatToken;
+    const retained = !result.ok && result.code === "attention_required";
+    if ((result.ok || retained) && launchedToken && launchedToken.ref.kind !== "api-key" && !tokenWarnings.some(isClaudeSeatTokenFallback)) {
+      tokenWarnings.push(...(this.options.claudeManagedLaunch?.tokenLaunchWarnings?.(nodeId!, launchedToken)
+        ?? [claudeSeatTokenUnknownNotice(launchedToken.ref, "this launch can't read its token step's record")]));
+    }
     const warnings = result.ok ? [...tokenWarnings, ...(result.warnings ?? [])] : [];
     if (result.ok) return { ...result, appliedLaunch, ...(warnings.length ? { warnings } : {}) };
     // The launch is retained while it needs attention, so its notes still describe the process that runs.
