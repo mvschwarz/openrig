@@ -1792,7 +1792,7 @@ your circumstances is configuration, and the ones that are not, another agent ca
 - **A team Claude Code seat's permission prompt also goes to a person through OpenRig** (since
   0.7.24; `openrig-core` 0.1.40's `PermissionRequest` hook). For up to a day it's an ask
   (`qitem-runner-permission-…`) with the exact action, to the person chosen for the seat
-  (`rig seat set-permissions-to <seat> --to <person>`), else the conversation that handed the seat
+  (`rig seat set-permissions-to <seat> --to <person> --reason "…"`), else the conversation that handed the seat
   its work. They see it in the Feed and Steering, through their connector, or in their own
   conversation. Since 0.7.25 it never falls back to the default person: with neither, no one is
   asked, nothing is decided, and the prompt stays in the seat's terminal with its usual alert.
@@ -1808,7 +1808,7 @@ your circumstances is configuration, and the ones that are not, another agent ca
   answers in the terminal. Prompts that need the person's own input, such as `AskUserQuestion`, stay
   in the terminal. While the question is open, OpenRig holds its usual alert about the seat's
   waiting prompt; once it's decided, the seat's next prompt alerts as usual.
-  `rig seat set-permissions-to <seat> --deny` keeps a Claude Code seat's prompts in its terminal
+  `rig seat set-permissions-to <seat> --deny --reason "…"` keeps a Claude Code seat's prompts in its terminal
   only: on a Claude Code seat that stops the question and refuses nothing. Fixed in 0.7.25: a later
   question stays open when an earlier identical call finishes, and a receiving agent named in
   `agents.operator_session` settles the permission requests you answered without a terminal prompt
