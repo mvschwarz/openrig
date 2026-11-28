@@ -207,6 +207,17 @@ function helpOnly(tokens, prefixLength) {
     && args.slice(0, help).every(t => !t.value.startsWith("-"));
 }
 
+// A lifecycle command's read-only form (LIFECYCLE_READ_FLAGS): its read flag among literal arguments, before any `--`,
+// with no `--` before the subcommand. It only shows a plan or a state, so, like help, it doesn't ask.
+function readOnly(tokens, prefix, prefixLength) {
+  const flags = require("./claude-permission-policies.cjs").LIFECYCLE_READ_FLAGS[prefix.slice(1).join(" ")];
+  if (!flags || tokens.slice(1, prefixLength).some(t => t.value === "--")) return false;
+  const args = tokens.slice(prefixLength);
+  if (!args.every(t => t.literal)) return false;
+  const end = args.findIndex(t => t.value === "--");
+  return (end === -1 ? args : args.slice(0, end)).some(t => flags.includes(t.value));
+}
+
 function decide(command, policy, depth = 0) {
   if (depth > 4) return undefined;
   const { main, expanding } = splitHeredocs(command);
@@ -232,7 +243,7 @@ function decide(command, policy, depth = 0) {
       const tokens = normalize(command.slice(i));
       for (const prefix of asks) {
         const end = prefixEnd(tokens, prefix);
-        if (end !== undefined && !helpOnly(tokens, end)) return "ask";
+        if (end !== undefined && !helpOnly(tokens, end) && !readOnly(tokens, prefix, end)) return "ask";
       }
     }
   }

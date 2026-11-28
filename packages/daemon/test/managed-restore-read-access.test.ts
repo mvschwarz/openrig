@@ -76,8 +76,10 @@ it.each([
       `Read(/${home}/compaction/post-compact-extra/owner@rig.md)`,
       `Read(/${home}/compaction/post-compact-extra.md)`,
       `Read(/${home}/compaction/preparation/owner@rig/*/RESTORE-MAP.md)`,
+      `Read(/${home}/compaction/preparation/owner@rig/*/RESTORED-*.md)`,
     ]),
-    ...spellings(f.cwd).map(cwd => `Read(/${cwd}/.openrig/compaction/preparation/owner@rig/*/RESTORE-MAP.md)`),
+    ...spellings(f.cwd).flatMap(cwd => [`Read(/${cwd}/.openrig/compaction/preparation/owner@rig/*/RESTORE-MAP.md)`,
+      `Read(/${cwd}/.openrig/compaction/preparation/owner@rig/*/RESTORED-*.md)`]),
     ...spellings("/tmp/claude-compaction-restore").flatMap(packets =>
       ["restore-instructions.md", "restore-summary.json", "transcript.txt", "transcript-narrative.txt", "touched-files.md"]
         .map(file => `Read(/${packets}/${CHILD}-*/${file})`)),
@@ -166,6 +168,32 @@ it("grants the generic post-compact-extra.md and the configured extra file and p
 const ruleRegex = (rule: string) => new RegExp(`^${rule.slice("Read(/".length, -1).replace(/\\(.)|\*|([.+?^${}()|[\]])/g,
   (_m, lit, meta) => lit !== undefined ? lit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : meta !== undefined ? `\\${meta}` : "[^/]*")}$`);
 
+// The chain files the restore's own reading list names are read with no prompt too: the work chain's SPEC, NOTES and
+// PROGRESS, and the topology chain's LEARNED, plus this seat's recap, maps and RESTORED notes. A managed restore
+// stopped at the home's workspace/SPEC.md once role.md was granted. Only those names, in those places, and only this
+// seat's topology folder.
+it("grants the work and topology chain files a managed restore reads, and nothing beside them", async () => {
+  const { withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
+  const f = fixture();
+  const workspaceRoot = path.join(f.home, "workspace"), topologyRoot = path.join(f.home, "topology");
+  const allow = (JSON.parse(withManagedRestoreReads([], { openrigHome: f.home, session: "owner@rig", cwd: f.cwd, nativeSessionId: CHILD,
+    workspaceRoot, topologyRoot })[1]!).permissions.allow as string[]).filter(rule => rule.startsWith("Read(/"));
+  const granted = (file: string) => spellings(path.dirname(file)).every(dir => allow.some(rule => ruleRegex(rule).test(`${dir}/${path.basename(file)}`)));
+  const seatFolder = path.join(topologyRoot, "rigs", "rig", "seats", "owner");
+  for (const file of [
+    ...["SPEC.md", "NOTES.md", "PROGRESS.md"].flatMap(name => [path.join(workspaceRoot, name),
+      path.join(workspaceRoot, "missions", "release-1", name), path.join(workspaceRoot, "missions", "release-1", "slices", "01-a", name)]),
+    path.join(topologyRoot, "LEARNED.md"), path.join(topologyRoot, "rigs", "rig", "LEARNED.md"),
+    ...["LEARNED.md", "RECAP.md", "RESTORE-MAP-20261128-1200.md", "RESTORED-20261128-1210.md"].map(name => path.join(seatFolder, name)),
+    path.join(f.home, "compaction", "preparation", "owner@rig", "a1", "RESTORED-20261128-1210.md"),
+  ]) expect(granted(file), file).toBe(true);
+  for (const file of [
+    path.join(workspaceRoot, "missions", "release-1", "evidence.md"), path.join(workspaceRoot, "secrets.md"),
+    path.join(topologyRoot, "rigs", "rig", "seats", "other", "LEARNED.md"), path.join(topologyRoot, "rigs", "other", "LEARNED.md"),
+    path.join(seatFolder, "notes.md"),
+  ]) expect(granted(file), file).toBe(false);
+});
+
 it.each([
   { name: "default settings" },
   { name: "a configured extra file and preparation root", configured: true },
@@ -226,19 +254,22 @@ it("with no packet root set, the request and the grant name the OpenRig home's r
   expect(allow.some(rule => rule.includes(PARENT))).toBe(false);
 });
 
-it("both Claude launch paths grant the configured extra file the restore will name", async () => {
+it("both Claude launch paths grant the configured extra file and the chain files the restore will name", async () => {
   const f = fixture();
   const custom = path.join(f.root, "elsewhere", "team-restore.md");
-  const restoreReadPolicy = () => ({ extraInstructionFile: custom, preparationRoot: null });
+  const workspaceRoot = path.join(f.root, "workspace"), topologyRoot = path.join(f.root, "topology");
+  const restoreReadPolicy = () => ({ extraInstructionFile: custom, preparationRoot: null, workspaceRoot, topologyRoot });
+  const expected = [`Read(/${spellings(path.dirname(custom))[0]}/team-restore.md)`, `Read(/${spellings(workspaceRoot)[0]}/SPEC.md)`,
+    `Read(/${spellings(topologyRoot)[0]}/rigs/rig/seats/owner/LEARNED.md)`];
   const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, restoreReadPolicy,
     fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
   vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
   expect((await adapter.launchHarness(f.binding, { name: "owner@rig" })).ok).toBe(true);
-  expect(settings(f.commands.at(-1)!).permissions.allow).toContain(`Read(/${spellings(path.dirname(custom))[0]}/team-restore.md)`);
+  expect(settings(f.commands.at(-1)!).permissions.allow).toEqual(expect.arrayContaining(expected));
   const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, restoreReadPolicy });
   vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
   await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, undefined, "node", undefined, undefined, false, true);
-  expect(settings(f.commands.at(-1)!).permissions.allow).toContain(`Read(/${spellings(path.dirname(custom))[0]}/team-restore.md)`);
+  expect(settings(f.commands.at(-1)!).permissions.allow).toEqual(expect.arrayContaining(expected));
 });
 
 it.each([false, true])("legacy resume composes member deny rules with managed restore reads in one settings argument (explicit=%s)", async managed => {
