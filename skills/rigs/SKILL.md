@@ -430,8 +430,10 @@ commands; if the two ever differ, this step is right.
 
     It runs only `rig` and `sleep`, so it spends no model tokens while it waits, and it reads the same in bash and zsh.
     When it ends, claim each pending task at once (claiming isn't answering: it stays open until the person answers),
-    handle what's waiting (below), then start the wait again, so it ends only on new work. A harness with no background
-    wake (Codex, for one) keeps the check whenever the person talks to you.
+    handle what's waiting (below), then start the wait again, so it ends only on new work. Run one at a time: if the
+    one you started hasn't ended (you haven't been told it did), it's still waiting, because the hooks can bring a task
+    you claim before the wait's next check, so don't start another. Once the work you handed over is closed, stop it. A
+    harness with no background wake (Codex, for one) keeps the check whenever the person talks to you.
   - **When a question arrives at your address as a task,** list the pending work with
     `OPENRIG_SESSION_NAME=<address> rig queue list --owned --state pending,in-progress`. Read each in full
     (`rig queue show <id> --full`) and show the person the whole question in the team's words. Record only what they
@@ -439,9 +441,9 @@ commands; if the two ever differ, this step is right.
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
     keeping their words in single quotes and writing each `'` in them as `'\''`, so the shell runs and changes nothing in them.
     Add no label, quotation marks or notes of your own, and don't turn their words into a yes or a no: the agent that
-    asked decides what they mean. Then start the wait above again before you end your turn: the team's next question
-    comes as a new task, and nothing else tells you it arrived. Through the plugin's tools with no seat, close it the
-    same way, with `rig_queue_claim`
+    asked decides what they mean. Then, unless it's still running, start the wait above again before you end your turn:
+    the team's next question comes as a new task, and nothing else tells you it arrived. Through the plugin's tools
+    with no seat, close it the same way, with `rig_queue_claim`
     and then `rig_queue_update`: they act as the address OpenRig issued this conversation. Never answer a question
     task with `rig send` or `rig_send`: a message has no return address, so the work it starts loses your route, and its
     seats' prompts then reach no one. You speak as yourself, never as the person. If they aren't there to answer, leave
@@ -512,11 +514,11 @@ commands; if the two ever differ, this step is right.
   when you saw the prompt first: answer that ask, with
   `OPENRIG_SESSION_NAME=<address> rig seat decide-permission <ask> --option allow --relay --person-said '<their words>'`
   (or `--option deny`) for a plain yes or no, or the plugin's `rig_seat_decide_permission`, and as its text says for
-  words or a condition. Then start the background wait again before you end your turn (step 2), so the next prompt
-  reaches you. Before you decide one under a standing instruction of theirs ("don't ask me about test runs"),
-  read what the command touches, such as the files a test writes, and check it against what they asked to be asked
-  about: if it's on that list, ask them. A relay is recorded as relayed by you, and unconfirmed, since OpenRig doesn't
-  get it from them.
+  words or a condition. Then, unless it's still running, start the background wait again before you end your turn
+  (step 2), so the next prompt reaches you. Before you decide one under a standing instruction of theirs ("don't ask
+  me about test runs"), read what the command touches, such as the files a test writes, and check it against what they
+  asked to be asked about: if it's on that list, ask them. A relay is recorded as relayed by you, and unconfirmed,
+  since OpenRig doesn't get it from them.
   It takes their answer for as long as the prompt stays open. Don't type into the seat for it:
   that answers it in the terminal, ends the ask, and needs their exception for a terminal command. If the reply says it
   hasn't reached the prompt, the seat's hook stopped reading the ask: tell them, and answer that prompt in the seat like
