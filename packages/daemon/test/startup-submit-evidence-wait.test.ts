@@ -8,7 +8,8 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
-import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { AgentActivityStore, occupantRuntimeHookRecorded } from "../src/domain/agent-activity-store.js";
+import * as activityStore from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { StartupOrchestrator, type StartupInput } from "../src/domain/startup-orchestrator.js";
 import { STARTUP_SUBMIT_EVIDENCE_WAIT_MS } from "../src/domain/startup-submission-evidence.js";
@@ -135,6 +136,22 @@ describe("a fresh Claude start's first send waits for Claude's own report", () =
     expect(f.enters()).toBe(1);
   });
 
+  it("a fault setting up the watch keeps the single look: the prompt is still submitted, never left between paste and Enter", async () => {
+    const f = fixture({});
+    const tenure = f.registry.currentOccupantTenure.bind(f.registry);
+    let faulted = false;
+    vi.spyOn(f.registry, "currentOccupantTenure").mockImplementation((nodeId: string) => {
+      if (!faulted && f.tmux.sendText.mock.calls.length > 0) { faulted = true; throw new Error("fixture ledger fault"); }
+      return tenure(nodeId);
+    });
+    const result = await f.start();
+    expect(faulted).toBe(true);
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect(f.enters()).toBe(1);
+    expect(f.unsent()).toBe("");
+    expect(waits(f.sleep)).toBe(0);   // no watch, so no wait: today's single look
+  });
+
   it("an Enter exception releases the observer", async () => {
     const f = fixture({});
     const before = f.eventBus.subscriberCount;
@@ -172,12 +189,29 @@ describe("a fresh Claude start's first send waits for Claude's own report", () =
   });
 
   it("a prompt Claude reports taking is confirmed at once, with no extra wait or look", async () => {
+    const storedRead = vi.spyOn(activityStore, "occupantRuntimeHookRecorded");
     const f = fixture({});
     const result = await f.start();
     expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
     expect((result as { submission?: unknown }).submission).toBeUndefined();
     expect(waits(f.sleep)).toBe(0);
     expect(f.tmux.capturePaneContent).toHaveBeenCalledTimes(1);
+    expect(storedRead).not.toHaveBeenCalled();
+  });
+
+  it("a report arriving in the wait confirms the prompt without reading retained hooks", async () => {
+    const storedRead = vi.spyOn(activityStore, "occupantRuntimeHookRecorded");
+    const f = fixture({ sessionStart: false, reports: false });
+    const store = new AgentActivityStore({ db: f.db, eventBus: f.eventBus });
+    const generation = f.registry.currentOccupantTenure(f.node.id)!.generationUuid;
+    f.sleep.mockImplementation(async ms => {
+      if (ms === 100) store.recordHookEvent({ runtime: "claude-code", sessionName: "worker@obs1", hookEvent: "UserPromptSubmit", generation });
+    });
+    const result = await f.start();
+    expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+    expect((result as { submission?: unknown }).submission).toBeUndefined();
+    expect(waits(f.sleep)).toBe(1);
+    expect(storedRead).not.toHaveBeenCalled();
   });
 
   it("an empty box without Claude's report, from a seat whose hooks run, makes ready say the submission is unverified", async () => {
@@ -193,6 +227,91 @@ describe("a fresh Claude start's first send waits for Claude's own report", () =
     const result = await f.start();
     expect((result as { submission?: unknown }).submission).toBeUndefined();
     expect(f.tmux.capturePaneContent).toHaveBeenCalledTimes(2);
+  });
+
+  // CodeRabbit on #4096: Claude's SessionStart can land before startup starts listening for this send's report.
+  const recordedBeforeListening = (f: ReturnType<typeof fixture>, generation: string) =>
+    new AgentActivityStore({ db: f.db, eventBus: f.eventBus })
+      .recordHookEvent({ runtime: "claude-code", sessionName: "worker@obs1", hookEvent: "SessionStart", generation });
+
+  it("this occupant's SessionStart, reported before listening began, still shows its hooks run: an unreported empty box is unverified", async () => {
+    const storedRead = vi.spyOn(activityStore, "occupantRuntimeHookRecorded");
+    const f = fixture({ sessionStart: false, reports: false });
+    recordedBeforeListening(f, f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid);
+    const result = await f.start() as { submission?: { status: string; reasons: string[] } };
+    expect(result.submission).toMatchObject({ status: "unverified" });
+    expect(result.submission!.reasons.join(" ")).toContain("Claude did not report taking the prompt");
+    expect(f.enters()).toBe(1);
+    expect(storedRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("the same after a guarded retry: an earlier SessionStart and no report make it unverified", async () => {
+    const f = fixture({ sessionStart: false, reports: false, drawsAtCapture: 2 });
+    recordedBeforeListening(f, f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid);
+    const result = await f.start() as { submission?: { status: string; reasons: string[] } };
+    expect(result.submission).toMatchObject({ status: "unverified" });
+    expect(result.submission!.reasons.join(" ")).toContain("after the guarded retry");
+    expect(f.enters()).toBe(2);
+  });
+
+  it("a previous occupant's stored SessionStart doesn't count as this occupant's hooks", async () => {
+    const f = fixture({ sessionStart: false, reports: false });
+    const prior = f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid;
+    f.registry.mintOccupantTenure(f.node.id, "fresh");
+    recordedBeforeListening(f, prior);
+    const result = await f.start();
+    expect((result as { submission?: unknown }).submission).toBeUndefined();   // the reading a seat with silent hooks keeps
+  });
+
+  it("this occupant's stored hook is not lost behind a burst of delayed previous-occupant hooks", async () => {
+    const f = fixture({ sessionStart: false, reports: false });
+    const prior = f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid;
+    const current = f.registry.mintOccupantTenure(f.node.id, "fresh").generationUuid;
+    recordedBeforeListening(f, current);
+    const store = new AgentActivityStore({ db: f.db, eventBus: f.eventBus });
+    for (let i = 0; i < 200; i++) {
+      store.recordHookEvent({ runtime: "claude-code", sessionName: "worker@obs1", hookEvent: "Stop", generation: prior });
+    }
+    const result = await f.start() as { submission?: { status: string; reasons: string[] } };
+    expect(result.submission).toMatchObject({ status: "unverified" });
+    expect(result.submission!.reasons.join(" ")).toContain("Claude did not report taking the prompt");
+    expect(f.enters()).toBe(1);
+  });
+
+  it.each([
+    { kind: "adopted", rawEvent: "SessionStart", unverified: true },
+    { kind: "earlier submit", rawEvent: "UserPromptSubmit", unverified: true },
+    { kind: "unstamped", rawEvent: "SessionStart", unverified: false },
+  ])("a stored $kind hook identifies hook availability, never this prompt's submission", async ({ kind, rawEvent, unverified }) => {
+    const f = fixture({ sessionStart: false, reports: false });
+    const generation = f.registry.mintOccupantTenure(f.node.id, "initial").generationUuid;
+    new AgentActivityStore({ db: f.db, eventBus: f.eventBus }).recordHookEvent({ runtime: "claude-code",
+      sessionName: "worker@obs1", hookEvent: rawEvent, ...(kind === "unstamped" ? {} : { generation }) });
+    if (kind === "adopted") {
+      // The same process's recorded hook can be older than its latest no-launch adoption.
+      f.db.prepare("UPDATE events SET created_at = datetime('now', '-10 minutes') WHERE node_id = ? AND type = 'agent.activity'").run(f.node.id);
+      f.registry.mintOccupantTenure(f.node.id, "adopt");
+    }
+    const result = await f.start() as { submission?: { status: string } };
+    if (unverified) expect(result.submission).toMatchObject({ status: "unverified" });
+    else expect(result.submission).toBeUndefined();
+    expect(f.enters()).toBe(1);
+  });
+
+  it("only a stamped runtime hook in this node's retained records establishes hook availability", () => {
+    const f = fixture({});
+    const append = f.db.prepare("INSERT INTO events (type, node_id, payload) VALUES ('agent.activity', ?, ?)");
+    for (const payload of ["{", "null", "{}",
+      JSON.stringify({ activity: { evidenceSource: "runtime_hook", generation: 42 } }),
+      JSON.stringify({ activity: { evidenceSource: "runtime_hook", generation: null } }),
+      JSON.stringify({ activity: { evidenceSource: "pane", generation: "current" } }),
+      JSON.stringify({ activity: { evidenceSource: "runtime_hook", generation: "old" } }),
+    ]) append.run(f.node.id, payload);
+    const current = JSON.stringify({ activity: { evidenceSource: "runtime_hook", generation: "current" } });
+    append.run("another-node", current);
+    expect(occupantRuntimeHookRecorded(f.db, f.node.id, (generation) => generation === "current")).toBe(false);
+    append.run(f.node.id, current);
+    expect(occupantRuntimeHookRecorded(f.db, f.node.id, (generation) => generation === "current")).toBe(true);
   });
 
   it("a seat without the hooks keeps today's single look (the remaining limit)", async () => {

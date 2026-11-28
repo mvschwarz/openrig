@@ -23,6 +23,7 @@ import { readSeatClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.js";
 import { RigRepository } from "./rig-repository.js";
 import { SessionTransport, inspectStartupStagedText } from "./session-transport.js";
+import { occupantRuntimeHookRecorded } from "./agent-activity-store.js";
 import { settleOwnStartupPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
@@ -298,6 +299,9 @@ interface StartupOrchestratorDeps {
  * The caller creates session + binding first via NodeLauncher,
  * then calls startNode() with the full startup payload.
  */
+/** Claude's own report that it took a startup prompt, watched from just before its Enter (watchPromptSubmit). */
+type PromptSubmitWatch = { readonly hooked: boolean; readonly submitted: boolean; wait(ms: number): Promise<boolean>; stop(): void };
+
 export class StartupOrchestrator {
   readonly db: Database.Database;
   private sessionRegistry: SessionRegistry;
@@ -1520,9 +1524,12 @@ export class StartupOrchestrator {
     }
     // A fresh Claude's first send counts as submitted on Claude's own report (STARTUP_SUBMIT_EVIDENCE_WAIT_MS), when the
     // seat runs the activity hooks that make one. Listening starts before Enter, so the report can't be missed.
-    const promptSubmit = input.adapter.runtime === "claude-code" && sendOrder === 1 && !input.isRestore
-      && input.plan.entries.some((e) => e.category === "runtime_resource" && e.resourceType === "claude_activity_hooks")
-      ? this.watchPromptSubmit(input.nodeId, tmuxSession) : null;
+    // Watching is observation only: if it can't be set up, keep the single look rather than fail between paste and Enter.
+    let promptSubmit: PromptSubmitWatch | null = null;
+    if (input.adapter.runtime === "claude-code" && sendOrder === 1 && !input.isRestore
+      && input.plan.entries.some((e) => e.category === "runtime_resource" && e.resourceType === "claude_activity_hooks")) {
+      try { promptSubmit = this.watchPromptSubmit(input.nodeId, tmuxSession); } catch { /* the single look */ }
+    }
     let submitResult: Awaited<ReturnType<TmuxAdapter["sendKeys"]>>;
     try {
       submitResult = await this.tmuxAdapter.sendKeys(tmuxSession, ["Enter"]);
@@ -1568,7 +1575,7 @@ export class StartupOrchestrator {
         if (!later?.trim()) { record(later); return unverified("Startup submission capture is unavailable after waiting for Claude to report the prompt.", UNCONFIRMED_UNOBSERVABLE); }
         pane = later;
         before = inspectStartupStagedText(later, text, input.adapter.runtime);
-        if (before === "clear" && promptSubmit.hooked && !promptSubmit.submitted) {
+        if (before === "clear" && !promptSubmit.submitted && promptSubmit.hooked) {
           record(later);
           return unverified("Startup submission is unverified: Claude did not report taking the prompt, though its input box reads empty.", UNCONFIRMED_NOT_REPORTED);
         }
@@ -1635,10 +1642,10 @@ export class StartupOrchestrator {
     }
   }
 
-  /** This session's own UserPromptSubmit hook, as Claude reports it once it takes a prompt. `hooked` says whether any of
-   *  its hooks has arrived since listening began: with none, an empty input box can't be told apart this way, and keeps
-   *  the reading it had. Observation only. */
-  private watchPromptSubmit(nodeId: string, sessionName: string): { readonly hooked: boolean; readonly submitted: boolean; wait(ms: number): Promise<boolean>; stop(): void } {
+  /** This session's own UserPromptSubmit hook, as Claude reports it once it takes a prompt. `hooked` says whether this
+   *  occupant's hooks have reported at all, before or since listening began: with none, an empty input box can't be told
+   *  apart this way, and keeps the reading it had. Observation only. */
+  private watchPromptSubmit(nodeId: string, sessionName: string): PromptSubmitWatch {
     const generation = this.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid;
     let submitted = false;
     let hooked = false;
@@ -1651,9 +1658,14 @@ export class StartupOrchestrator {
       hooked = true;
       if (event.activity.rawEvent === "UserPromptSubmit") submitted = true;
     });
+    // Consult retained hooks only when a decision needs them and no live hook has answered. A stored hook shows this
+    // occupant's hooks run; it never says it took this prompt. Avoid scanning old history on the ordinary reported start.
+    let checked: boolean | undefined;
+    const recorded = () => !!generation && occupantRuntimeHookRecorded(this.db, nodeId,
+      (reported) => reported === generation || this.sessionRegistry.isOccupantContinuedByAdoption(nodeId, reported));
     const sleep = this.sleep;
     return {
-      get hooked() { return hooked; },
+      get hooked() { return hooked || (checked ??= recorded()); },
       get submitted() { return submitted; },
       async wait(ms: number) {
         for (let waited = 0; !submitted && waited < ms; waited += 100) await sleep(100);
