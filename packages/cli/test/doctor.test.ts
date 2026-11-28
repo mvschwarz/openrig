@@ -1048,7 +1048,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
 
   it.each([
     ["/bin/bash", `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${NPM_BIN}:$PATH"`, "bash -lc 'command -v node rig'"],
-    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path ${NPM_BIN}`, "fish -lc 'command -v node rig'"],
+    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path --path ${NPM_BIN}`, "fish -lc 'command -v node rig'"],
     ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "ksh -lc 'command -v node rig'"],
   ])("%s gets its own login-file line", (shell, line, verify) => {
     const row = check({ env: { SHELL: shell, HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
@@ -1110,7 +1110,35 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     const dir = "/home/sam/My Tools/bin";
     const row = check({ env: { SHELL: "/usr/bin/fish", PATH: `${dir}:/usr/bin:/bin` },
       rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [`${dir}/rig`] }) });
-    expect(row?.fix).toContain(`fish_add_path '${dir}'`);
+    expect(row?.fix).toContain(`fish_add_path --path '${dir}'`);
+  });
+
+  it("the fish repair still finds rig on later logins when config.fish sets PATH", async (ctx) => {
+    const { spawnSync } = await import("node:child_process");
+    if (spawnSync("fish", ["--version"]).status !== 0) { ctx.skip(); return; }
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const home = fs.mkdtempSync(path.join(tmpdir(), "openrig-fish-login-"));
+    try {
+      const dir = path.join(home, 'My Tools $v `literal` "quoted"', "bin");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const row = check({ env: { SHELL: "/usr/bin/fish", PATH: dir },
+        rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [path.join(dir, "rig")] }) });
+      const repair = row?.fix?.match(/fish_add_path .*?(?=, and node|, then restart)/)?.[0];
+      expect(repair).toBeDefined();
+      const config = path.join(home, ".config", "fish");
+      fs.mkdirSync(config, { recursive: true });
+      fs.writeFileSync(path.join(config, "config.fish"), `set -gx PATH /usr/bin /bin\n${repair}\n`);
+      for (let i = 0; i < 3; i++) {
+        const result = spawnSync("fish", ["-lc", "command -v rig"], {
+          env: { HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), PATH: process.env.PATH }, encoding: "utf8", timeout: 10_000,
+        });
+        expect(result.status, `login ${i}: ${result.stderr}`).toBe(0);
+        expect(result.stdout.trim()).toBe(path.join(dir, "rig"));
+      }
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 
   it.each(["zsh", "bash"])("the %s repair preserves literal dollar and backtick characters in the directory", (shell) => {
