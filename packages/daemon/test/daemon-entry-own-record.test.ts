@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { prepareHermeticEnv, type HermeticScaffold } from "./helpers/hermetic-env.js";
 import { findFreePort } from "./helpers/scenario-daemon.js";
 import { resolveDaemonDbPath } from "../src/daemon-db-path.js";
-import { listenerPortHeld, publishDaemonState } from "../src/daemon-state-record.js";
+import { listenerPortHeld, publishDaemonState, removeOwnDaemonState } from "../src/daemon-state-record.js";
 
 // #4101: a supervisor (systemd, launchd) runs the daemon entry in the foreground. Such a daemon publishes its own
 // daemon.json, so rig status, rig daemon stop, crash-cart and the database-conflict check can see it, and it stops on a
@@ -160,6 +160,30 @@ describe("publishDaemonState (#4101)", () => {
     const other = runningProcess();
     writeFileSync(join(home(), "daemon.json"), JSON.stringify(record(other, 7500)));
     expect(publishDaemonState(home(), record(process.pid, 7500))).toEqual({ published: true, replacedPid: other });
+  });
+
+  it("reads a record with no host as 127.0.0.1, as the CLI does, so a reused pid there doesn't block publication", () => {
+    const other = runningProcess();
+    const { host: _host, ...hostless } = record(other, 7500);
+    writeFileSync(join(home(), "daemon.json"), JSON.stringify(hostless));
+    expect(publishDaemonState(home(), record(process.pid, 7500))).toEqual({ published: true, replacedPid: other });
+  });
+
+  it("at exit, removes its own record only after a clean exit, and only while the bytes are still its own", () => {
+    const file = join(home(), "daemon.json");
+    const published = JSON.stringify(record(process.pid, 7500), null, 2);
+    writeFileSync(file, published);
+    // A failed or timed-out shutdown keeps the record, as rig daemon stop keeps a target's state until a clean receipt.
+    expect(removeOwnDaemonState(home(), published, 1)).toBe("kept");
+    expect(readFileSync(file, "utf8")).toBe(published);
+    const replacement = JSON.stringify({ ...JSON.parse(published), startedAt: "2000-01-01T00:00:00.000Z" }, null, 2);
+    writeFileSync(file, replacement);
+    expect(removeOwnDaemonState(home(), published, 0)).toBe("kept");
+    expect(readFileSync(file, "utf8")).toBe(replacement);
+    writeFileSync(file, published);
+    expect(removeOwnDaemonState(home(), published, 0)).toBe("removed");
+    expect(existsSync(file)).toBe(false);
+    expect(removeOwnDaemonState(home(), published, 0)).toBe("absent");
   });
 
   it("listenerPortHeld reads a held port as held and a free one as free", async () => {

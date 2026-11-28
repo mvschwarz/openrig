@@ -6,7 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
 import { closeHttpServer, createDaemonShutdown, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, trackHttpServerResponses } from "./daemon-shutdown.js";
-import { listenerPortHeld, ownPidNamespace, publishDaemonState } from "./daemon-state-record.js";
+import { listenerPortHeld, ownPidNamespace, publishDaemonState, removeOwnDaemonState } from "./daemon-state-record.js";
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
 import { resolveDaemonDbPath } from "./daemon-db-path.js";
@@ -416,17 +416,11 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       };
       const outcome = publishDaemonState(OPENRIG_HOME, record);
       if (outcome.published) {
-        // Only this entry's publication belongs to it. Leave a launcher's or a later daemon's record alone.
-        const file = path.join(OPENRIG_HOME, "daemon.json");
+        // Only this entry's publication belongs to it, and only a clean exit ends it (see removeOwnDaemonState).
         const published = JSON.stringify(record, null, 2);
-        process.once("exit", () => {
-          try {
-            if (fs.readFileSync(file, "utf8") === published) fs.unlinkSync(file);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-              console.error("[openrig] daemon.json cleanup failed:", error instanceof Error ? error.message : String(error));
-            }
-          }
+        process.once("exit", (code) => {
+          try { removeOwnDaemonState(OPENRIG_HOME, published, code); }
+          catch (error) { console.error("[openrig] daemon.json cleanup failed:", error instanceof Error ? error.message : String(error)); }
         });
       }
       console.log(outcome.published

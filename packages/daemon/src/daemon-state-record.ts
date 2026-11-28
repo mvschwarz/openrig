@@ -47,7 +47,8 @@ export function publishDaemonState(home: string, record: DaemonStateRecord): { p
   const sameNamespace = (existing?.pidNamespace ?? record.pidNamespace) === record.pidNamespace;
   const other = existing && Number.isSafeInteger(existing.pid) && existing.pid! > 0
     && (existing.pid !== record.pid || !sameNamespace) ? existing.pid! : undefined;
-  const ownsEndpoint = sameNamespace && existing?.host === record.host && existing?.port === record.port;
+  // A record with no host names the CLI's default, 127.0.0.1, as every reader of daemon.json takes it.
+  const ownsEndpoint = sameNamespace && (existing?.host ?? "127.0.0.1") === record.host && existing?.port === record.port;
   if (other !== undefined && !ownsEndpoint) {
     if (!sameNamespace || running(other)) {
       return { published: false, reason: `it names pid ${other} on port ${existing!.port}, another process still running` };
@@ -57,4 +58,20 @@ export function publishDaemonState(home: string, record: DaemonStateRecord): { p
   fs.writeFileSync(temp, JSON.stringify(record, null, 2));
   fs.renameSync(temp, file);
   return other === undefined ? { published: true } : { published: true, replacedPid: other };
+}
+
+/** At the entry's exit: removes `<home>/daemon.json` only after a clean exit (code 0, the shutdown's clean receipt), and
+ *  only while it still holds exactly the bytes this daemon published. After a failed or timed-out shutdown the record
+ *  stays, as `rig daemon stop` keeps a target's state until a matching clean receipt, so `rig status` still reads it. */
+export function removeOwnDaemonState(home: string, published: string, exitCode: number): "removed" | "kept" | "absent" {
+  if (exitCode !== 0) return "kept";
+  const file = path.join(home, "daemon.json");
+  try {
+    if (fs.readFileSync(file, "utf8") !== published) return "kept";
+    fs.unlinkSync(file);
+    return "removed";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    throw error;
+  }
 }

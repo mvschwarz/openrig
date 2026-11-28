@@ -1159,8 +1159,9 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   around it, the daemon checks its port before it opens its database. Once every
   listener is up, it writes `daemon.json`, as `rig daemon start` does for the
   daemon it starts. So `rig status`, `rig daemon stop` and `rig crash-cart` read a
-  supervised daemon as they read any other. On exit, it removes that record only
-  if it still matches its own publication.
+  supervised daemon as they read any other. After a clean stop, it removes that
+  record if it still matches its own publication. After a failed shutdown the
+  record stays, as `rig daemon stop` keeps it, so `rig status` still reads it.
 - **Don't also run `rig daemon start` against a supervised daemon.** While the
   supervised daemon runs, `rig daemon start` stops with `Daemon already running`.
   A daemon it starts while the supervised one is down holds the port, so the
