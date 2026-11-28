@@ -132,32 +132,42 @@ cross the connection.`)
     .option("--codex-home <dir>", "The Codex home to act on (default: CODEX_HOME, else ~/.codex)")
     .option("--json", "Print the result as JSON (names and counts only)")
     .addHelpText("after", `
-Removes the active auth.json and the readable, ordinary saved profiles (auth-profiles/*.json) holding the same ChatGPT
-account, whatever saved them: rig auth save, a provider switch's before-switch copy, or another application using that
-profile store. A refreshed copy of the login counts. Other logins, other homes and files it can't check as a login stay,
-and the ones it couldn't check are named. Other locations in the home aren't scanned. Run again, it reports that the
-profile (or active login) it was given is gone.
+Removes the active auth.json, if it holds that login, and the saved profiles (auth-profiles/*.json) holding the same
+login, whatever saved them: rig auth save, a provider switch's before-switch copy, or another application using that
+profile store. The same login means the same person in the same ChatGPT workspace, so a refreshed copy counts and a
+colleague's login in a shared workspace stays. An API-key login matches only identical copies. Other logins and other
+homes stay, and other locations in the home aren't scanned.
+
+Files it can't check are kept and named: links, unreadable files, files that aren't a login, and logins in the same
+workspace with no person to compare. If any are left, or a copy couldn't be removed, it reports the sign-out as
+incomplete and exits 1. Run again, it reports that the profile (or active login) it was given is gone.
 
 It doesn't revoke the login at OpenAI. Native Codex logout, this local cleanup and revocation at the provider are separate
-operations. To remove saved profiles after the active auth.json has gone, name one that's still there with --profile.`)
+operations. Codex sessions already running keep their login until restarted, and a login kept in the OS keyring isn't in
+these files. A sign-in, refresh or switch running at the same moment isn't covered. To remove saved profiles after the
+active auth.json has gone, name one that's still there with --profile.`)
     .action((opts: { runtime: string; profile?: string; codexHome?: string; json?: boolean }) => {
       if (!ensureRuntime(opts.runtime)) return;
       const r = authSignOut(paths(opts.codexHome), opts.profile);
       if (opts.json) {
         console.log(JSON.stringify(r));
-        if (!r.ok || r.notRemoved.length) process.exitCode = 1;
+        if (!r.ok || r.outcome === "incomplete") process.exitCode = 1;
         return;
       }
       if (!r.ok) return fail(r.reason);
       const which = opts.profile ? `the login saved in ${opts.profile}` : "the active login";
-      console.log(`signed_out: ${r.target === "absent" ? `nothing (${opts.profile ? `no profile named ${opts.profile}` : "no active login"} in this home)` : r.target === "unchecked" ? `nothing (${which} could not be checked)` : which}`);
+      console.log(r.target === "absent" ? `signed_out: nothing (${opts.profile ? `no profile named ${opts.profile}` : "no active login"} in this home)`
+        : r.target === "unchecked" ? `incomplete: nothing removed (${which} could not be checked)`
+        : r.outcome === "incomplete" ? `incomplete: ${which} (see ${[r.notRemoved.length ? "not_removed" : "", r.unchecked.length ? "unchecked" : ""].filter(Boolean).join(" and ")})`
+        : `signed_out: ${which}`);
       console.log(`removed_active: ${r.removedActive ? "yes" : "no"}`);
       console.log(`removed_profiles: ${r.removedProfiles.length ? r.removedProfiles.join(", ") : "none"}`);
       if (r.notRemoved.length) console.log(`not_removed: ${r.notRemoved.join(", ")}`);
-      console.log(`kept_profiles: ${r.keptProfiles}`);
-      if (r.unchecked.length) console.log(`unchecked (kept; not read as a login): ${r.unchecked.join(", ")}`);
+      if (r.savedProfiles !== undefined) console.log(`saved_profiles: ${r.savedProfiles} (not checked; name one with --profile to sign out the login it holds)`);
+      else console.log(`kept_profiles: ${r.keptProfiles}`);
+      if (r.unchecked.length) console.log(`unchecked (kept; couldn't check whose login): ${r.unchecked.join(", ")}`);
       console.log(`note: ${r.note}`);
-      if (r.notRemoved.length) process.exitCode = 1;
+      if (r.outcome === "incomplete") process.exitCode = 1;
     });
 
   withRuntime(auth.command("validate <profile>"))

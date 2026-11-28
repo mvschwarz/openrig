@@ -1,5 +1,6 @@
-// rig auth sign-out: every stored copy of one login leaves the Codex home; other logins, other homes and files it can't read
-// as a login stay; no token value reaches a result or output. Fake logins only.
+// rig auth sign-out: the selected login's matching copies in auth.json and auth-profiles/*.json leave the Codex home; other
+// people's and accounts' logins, other homes and files it can't check stay; anything unchecked or not removed reads
+// incomplete; no token value reaches a result or output. Fake logins only.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -9,9 +10,14 @@ import { authCommand } from "../src/commands/auth.js";
 import { resolveCodexHome, authSignOut, SIGN_OUT_NOTE } from "../src/lib/codex-auth.js";
 
 const SENTINEL = "SENTINEL_TOKEN_SIGNOUT_MUST_NEVER_APPEAR";
-/** A ChatGPT login as Codex writes auth.json: the account id, tokens (refresh variant r), last refresh. */
-const login = (account: string, r: string) => JSON.stringify({ auth_mode: "chatgpt", last_refresh: "2026-11-28T07:49:33Z",
-  tokens: { id_token: `${SENTINEL}.id.${r}`, access_token: `${SENTINEL}-access-${r}`, refresh_token: `${SENTINEL}-refresh-${r}`, account_id: account } });
+/** A JWT shaped as Codex keeps id_token in auth.json; only the payload's claims are fake-but-real JSON. */
+const jwt = (claims: unknown) => `${SENTINEL}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.${SENTINEL}-sig`;
+const person = (account: string, user: string) => jwt({ "https://api.openai.com/auth": { chatgpt_user_id: user, chatgpt_account_id: account } });
+/** A ChatGPT login as Codex writes auth.json: the workspace (account id), the person in its id_token, tokens (refresh
+ *  variant r), last refresh. One person per workspace unless named. */
+const login = (account: string, r: string, idToken = person(account, `user-${account}`)) => JSON.stringify({ auth_mode: "chatgpt",
+  last_refresh: "2026-11-28T07:49:33Z",
+  tokens: { id_token: idToken, access_token: `${SENTINEL}-access-${r}`, refresh_token: `${SENTINEL}-refresh-${r}`, account_id: account } });
 
 let root: string;
 let paths: ReturnType<typeof resolveCodexHome>;
@@ -43,14 +49,14 @@ async function run(args: string[]): Promise<{ out: string; exitCode: number | un
   } finally { console.log = log; console.error = err; process.exitCode = code; }
 }
 
-describe("authSignOut: every stored copy of one login, and nothing else", () => {
-  it("the reported failure, then the repair: with the active auth file removed, the saved copies stay; sign-out removes every copy of that login", () => {
+describe("authSignOut: the selected login's copies in auth.json and auth-profiles, and nothing else", () => {
+  it("the reported failure, then the repair: with the active auth file removed, the saved copies stay; sign-out removes the matching copies of that login", () => {
     write(paths.activeAuth, login("acct-A", "r2"));
     fs.rmSync(paths.activeAuth);   // the reported state after a logout: auth.json gone, the saved copies still there
     expect(names(paths)).toContain("codex-aaaaaaaaaaaa.json");
     const r = authSignOut(paths, "codex-aaaaaaaaaaaa");
-    expect(r).toEqual({ ok: true, target: "profile", removedActive: false, removedProfiles: ["before-switch-20261128T075000.123Z", "codex-aaaaaaaaaaaa"],
-      notRemoved: [], keptProfiles: 2, unchecked: [], note: SIGN_OUT_NOTE });
+    expect(r).toEqual({ ok: true, target: "profile", outcome: "signed_out", removedActive: false,
+      removedProfiles: ["before-switch-20261128T075000.123Z", "codex-aaaaaaaaaaaa"], notRemoved: [], keptProfiles: 2, unchecked: [], note: SIGN_OUT_NOTE });
     expect(names(paths)).toEqual(["codex-bbbbbbbbbbbb.json", "work.json"]);
     expect(names(other)).toEqual(["codex-aaaaaaaaaaaa.json"]);   // another home is never touched
     expect(JSON.stringify(r)).not.toContain(SENTINEL);
@@ -69,9 +75,10 @@ describe("authSignOut: every stored copy of one login, and nothing else", () => 
     expect(fs.existsSync(paths.activeAuth)).toBe(true);
   });
 
-  it("a repeated sign-out says nothing is left, and changes nothing", () => {
+  it("a repeated sign-out says nothing is left, and changes nothing; the saved profiles it didn't compare aren't called another login", () => {
     authSignOut(paths, "codex-aaaaaaaaaaaa");
-    expect(authSignOut(paths, "codex-aaaaaaaaaaaa")).toMatchObject({ ok: true, target: "absent", removedActive: false, removedProfiles: [], keptProfiles: 2 });
+    expect(authSignOut(paths, "codex-aaaaaaaaaaaa")).toMatchObject({ ok: true, target: "absent", outcome: "absent", removedActive: false,
+      removedProfiles: [], keptProfiles: 0, savedProfiles: 2 });
     expect(authSignOut(paths)).toMatchObject({ ok: true, target: "absent", removedProfiles: [] });
     expect(names(paths)).toEqual(["codex-bbbbbbbbbbbb.json", "work.json"]);
   });
@@ -86,16 +93,18 @@ describe("authSignOut: every stored copy of one login, and nothing else", () => 
   });
 
   it("a linked or unreadable profile is kept and named, never followed; a linked profile folder is refused", () => {
-    const outside = path.join(root, "outside.json");
+    const outside = path.join(root, "outside.json"), linkedOnly = path.join(root, "linked-only.json");
     write(outside, login("acct-A", "r2"));
-    fs.symlinkSync(outside, profile(paths, "codex-cccccccccccc"));
+    write(linkedOnly, login("acct-A", "r2"));   // the symlink's own single-link file, so only the no-follow guard can stop it
+    fs.symlinkSync(linkedOnly, profile(paths, "codex-cccccccccccc"));
     fs.linkSync(outside, profile(paths, "hardlinked"));
     write(profile(paths, "torn"), `{"tokens": {"refresh_token": "${SENTINEL}"`);
     const r = authSignOut(paths, "codex-aaaaaaaaaaaa");
-    expect(r).toMatchObject({ ok: true, removedProfiles: ["before-switch-20261128T075000.123Z", "codex-aaaaaaaaaaaa"],
+    expect(r).toMatchObject({ ok: true, outcome: "incomplete", removedProfiles: ["before-switch-20261128T075000.123Z", "codex-aaaaaaaaaaaa"],
       unchecked: ["auth-profiles/codex-cccccccccccc.json", "auth-profiles/hardlinked.json", "auth-profiles/torn.json"] });
     expect(fs.lstatSync(profile(paths, "codex-cccccccccccc")).isSymbolicLink()).toBe(true);
     expect(fs.readFileSync(outside, "utf8")).toContain("acct-A");
+    expect(fs.readFileSync(linkedOnly, "utf8")).toContain("acct-A");
     expect(JSON.stringify(r)).not.toContain(SENTINEL);
 
     const linked = resolveCodexHome({ CODEX_HOME: path.join(root, "linked") });
@@ -112,7 +121,8 @@ describe("authSignOut: every stored copy of one login, and nothing else", () => 
   it.skipIf(process.getuid?.() === 0)("names a copy it couldn't remove", () => {
     fs.chmodSync(paths.profileDir, 0o500);
     const r = authSignOut(paths, "codex-aaaaaaaaaaaa");
-    expect(r).toMatchObject({ ok: true, removedProfiles: [], notRemoved: ["auth-profiles/before-switch-20261128T075000.123Z.json", "auth-profiles/codex-aaaaaaaaaaaa.json"] });
+    expect(r).toMatchObject({ ok: true, outcome: "incomplete", removedProfiles: [],
+      notRemoved: ["auth-profiles/before-switch-20261128T075000.123Z.json", "auth-profiles/codex-aaaaaaaaaaaa.json"] });
   });
 });
 
@@ -125,16 +135,22 @@ describe("rig auth sign-out", () => {
     expect(first.out).toContain("kept_profiles: 2");
     expect(first.out).toContain("doesn't revoke the login at OpenAI");
     const again = await run(["--profile", "codex-aaaaaaaaaaaa"]);
+    expect(again.exitCode).toBeUndefined();
     expect(again.out).toContain("signed_out: nothing (no profile named codex-aaaaaaaaaaaa in this home)");
     expect(again.out).toContain("removed_profiles: none");
+    expect(again.out).toContain("saved_profiles: 2 (not checked; name one with --profile");
+    expect(again.out).not.toContain("kept_profiles");
     expect(`${first.out}${again.out}`).not.toContain(SENTINEL);
   });
 
   it("--json gives a program the same result: names and counts, never a token", async () => {
     const r = await run(["--profile", "codex-aaaaaaaaaaaa", "--json"]);
     expect(r.exitCode).toBeUndefined();
-    expect(JSON.parse(r.out)).toMatchObject({ ok: true, target: "profile", removedProfiles: ["before-switch-20261128T075000.123Z", "codex-aaaaaaaaaaaa"], keptProfiles: 2, notRemoved: [] });
-    expect(JSON.parse((await run(["--profile", "codex-aaaaaaaaaaaa", "--json"])).out)).toMatchObject({ ok: true, target: "absent", removedProfiles: [] });
+    expect(JSON.parse(r.out)).toMatchObject({ ok: true, target: "profile", outcome: "signed_out",
+      removedProfiles: ["before-switch-20261128T075000.123Z", "codex-aaaaaaaaaaaa"], keptProfiles: 2, notRemoved: [] });
+    const again = await run(["--profile", "codex-aaaaaaaaaaaa", "--json"]);
+    expect(again.exitCode).toBeUndefined();
+    expect(JSON.parse(again.out)).toMatchObject({ ok: true, target: "absent", outcome: "absent", removedProfiles: [], keptProfiles: 0, savedProfiles: 2 });
     expect(JSON.parse((await run(["--profile", "../x", "--json"])).out)).toEqual({ ok: false, reason: "invalid_profile" });
     expect(r.out).not.toContain(SENTINEL);
   });
@@ -143,6 +159,8 @@ describe("rig auth sign-out", () => {
     fs.chmodSync(paths.profileDir, 0o500);
     const r = await run(["--profile", "codex-aaaaaaaaaaaa"]);
     expect(r.exitCode).toBe(1);
+    expect(r.out).toContain("incomplete: the login saved in codex-aaaaaaaaaaaa (see not_removed)");
+    expect(r.out).not.toContain("signed_out:");
     expect(r.out).toContain("not_removed: auth-profiles/before-switch-20261128T075000.123Z.json, auth-profiles/codex-aaaaaaaaaaaa.json");
   });
 });
@@ -154,13 +172,13 @@ describe("sign-out reports files it cannot check without removing them", () => {
     const raw="{not complete JSON";
     write(file,raw);write(profile(paths,"same-torn"),raw);
     const r=await run([...(selected==="profile"?["--profile","torn"]:[]),"--json"]);
-    expect(r.exitCode).toBeUndefined();
-    expect(JSON.parse(r.out)).toMatchObject({target:"unchecked",removedActive:false,removedProfiles:[],unchecked:[selected==="active"?"auth.json":"auth-profiles/torn.json"]});
+    expect(r.exitCode).toBe(1);
+    expect(JSON.parse(r.out)).toMatchObject({target:"unchecked",outcome:"incomplete",removedActive:false,removedProfiles:[],unchecked:[selected==="active"?"auth.json":"auth-profiles/torn.json"]});
     expect(fs.readFileSync(file,"utf8")).toBe(raw);expect(fs.readFileSync(profile(paths,"same-torn"),"utf8")).toBe(raw);
   });
   it.each(["null", "{}", '{"tokens":{}}'])("does not interpret non-login JSON %s as an API-key login", raw=>{
     write(paths.activeAuth,raw);write(profile(paths,"not-login"),raw);
-    expect(authSignOut(paths)).toMatchObject({target:"unchecked",removedActive:false,removedProfiles:[],unchecked:["auth.json"]});
+    expect(authSignOut(paths)).toMatchObject({target:"unchecked",outcome:"incomplete",removedActive:false,removedProfiles:[],unchecked:["auth.json"]});
     expect(fs.existsSync(paths.activeAuth)).toBe(true);expect(fs.existsSync(profile(paths,"not-login"))).toBe(true);
   });
   for (const kind of ["symlink", "hardlink", "unreadable"]) it.skipIf(kind === "unreadable" && process.getuid?.() === 0)(`keeps and names a selected ${kind} without claiming sign-out`,async()=>{
@@ -170,16 +188,17 @@ describe("sign-out reports files it cannot check without removing them", () => {
     else if(kind==="hardlink")fs.linkSync(outside,selected);
     else {write(selected,login("acct-A","r9"));fs.chmodSync(selected,0);}
     const r=await run(["--profile","selected","--json"]);
-    expect(r.exitCode).toBeUndefined();
-    expect(JSON.parse(r.out)).toMatchObject({target:"unchecked",removedProfiles:[],unchecked:["auth-profiles/selected.json"]});
+    expect(r.exitCode).toBe(1);
+    expect(JSON.parse(r.out)).toMatchObject({target:"unchecked",outcome:"incomplete",removedProfiles:[],unchecked:["auth-profiles/selected.json"]});
     expect(fs.lstatSync(selected)).toBeTruthy();expect(fs.existsSync(outside)).toBe(true);
-    const text=await run(["--profile","selected"]);expect(text.out).toContain("could not be checked");
-    expect(text.out).not.toContain("signed_out: the login saved");
+    const text=await run(["--profile","selected"]);expect(text.exitCode).toBe(1);
+    expect(text.out).toContain("incomplete: nothing removed (the login saved in selected could not be checked)");
+    expect(text.out).not.toContain("signed_out:");
   });
   it.skipIf(process.getuid?.() === 0)("reports an unreadable profile directory while removing the checked active login",()=>{
     write(paths.activeAuth,login("acct-A","r9"));fs.chmodSync(paths.profileDir,0);
     const r=authSignOut(paths);
-    expect(r).toMatchObject({ok:true,removedActive:true,removedProfiles:[],unchecked:["auth-profiles/"]});
+    expect(r).toMatchObject({ok:true,outcome:"incomplete",removedActive:true,removedProfiles:[],unchecked:["auth-profiles/"]});
   });
   it("keeps a non-regular profile without waiting for a writer",()=>{
     write(paths.activeAuth,login("acct-A","r9"));
@@ -224,5 +243,72 @@ describe("sign-out reports files it cannot check without removing them", () => {
     const r=await run(["--profile","codex-aaaaaaaaaaaa","--json"]);
     const note=JSON.parse(r.out).note;
     expect(note).toContain("auth.json");expect(note).toContain("auth-profiles/*.json");expect(note).toContain("Other locations are not scanned");
+  });
+  it("never follows a profile link, even one that passes the first look", () => {
+    // The no-follow open is the guard behind the first lstat: make that lstat see a plain file where a link is.
+    const outside = path.join(root, "linked-only.json"), linked = profile(paths, "linked");
+    write(outside, login("acct-A", "r2"));
+    fs.symlinkSync(outside, linked);
+    const lstat = fs.lstatSync;
+    vi.spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
+      String(file) === linked ? lstat(outside) : (lstat as Function)(file, ...args)) as typeof fs.lstatSync);
+    const r = authSignOut(paths, "codex-aaaaaaaaaaaa");
+    expect(r).toMatchObject({ outcome: "incomplete", removedProfiles: ["before-switch-20261128T075000.123Z", "codex-aaaaaaaaaaaa"], unchecked: ["auth-profiles/linked.json"] });
+    expect(lstat(linked).isSymbolicLink()).toBe(true);
+  });
+});
+
+describe("the same login is the same person in the same workspace", () => {
+  it("signs out one person in a shared workspace: their refreshed copies go, a colleague's saved login stays", async () => {
+    write(paths.activeAuth, login("acct-T", "r9", person("acct-T", "person-1")));
+    write(profile(paths, "me-pool"), login("acct-T", "r2", person("acct-T", "person-1")));
+    write(profile(paths, "me-before-switch"), login("acct-T", "r1", person("acct-T", "person-1")));
+    write(profile(paths, "colleague"), login("acct-T", "r5", person("acct-T", "person-2")));
+    write(profile(other, "me-pool"), login("acct-T", "r2", person("acct-T", "person-1")));
+    const r = await run(["--json"]);
+    expect(r.exitCode).toBeUndefined();
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: "signed_out", removedActive: true, removedProfiles: ["me-before-switch", "me-pool"],
+      keptProfiles: 5, unchecked: [] });
+    expect(names(paths)).toContain("colleague.json");
+    expect(names(other)).toContain("me-pool.json");   // another home is never touched
+    expect(r.out).not.toContain(SENTINEL);
+    expect(r.out).not.toContain("person-");           // the person id is read, never printed
+  });
+
+  it("reads the person the way Codex does: chatgpt_user_id, else the older user_id claim", () => {
+    const older = (user: string) => jwt({ "https://api.openai.com/auth": { user_id: user, chatgpt_account_id: "acct-T" } });
+    write(profile(paths, "me-old"), login("acct-T", "r1", older("person-1")));
+    write(profile(paths, "me-new"), login("acct-T", "r2", person("acct-T", "person-1")));
+    write(profile(paths, "colleague-old"), login("acct-T", "r3", older("person-2")));
+    expect(authSignOut(paths, "me-old")).toMatchObject({ outcome: "signed_out", removedProfiles: ["me-new", "me-old"], keptProfiles: 5, unchecked: [] });
+    expect(names(paths)).toContain("colleague-old.json");
+  });
+
+  it("an older login with no person to compare: removes the selected file and its identical copy, keeps and names the rest of that workspace, exits 1", async () => {
+    const noPerson = login("acct-T", "r1", jwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-T" } }));
+    write(paths.activeAuth, noPerson);
+    write(profile(paths, "same-bytes"), noPerson);
+    write(profile(paths, "me-refreshed"), login("acct-T", "r2", person("acct-T", "person-1")));
+    write(profile(paths, "colleague"), login("acct-T", "r3", person("acct-T", "person-2")));
+    const r = await run(["--json"]);
+    expect(r.exitCode).toBe(1);
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: "incomplete", removedActive: true, removedProfiles: ["same-bytes"],
+      unchecked: ["auth-profiles/colleague.json", "auth-profiles/me-refreshed.json"], keptProfiles: 4, notRemoved: [] });
+    expect(names(paths)).toEqual(expect.arrayContaining(["colleague.json", "me-refreshed.json"]));
+  });
+
+  it("a same-workspace copy whose id_token doesn't decode is kept and named, and the sign-out reads incomplete", async () => {
+    write(paths.activeAuth, login("acct-T", "r9", person("acct-T", "person-1")));
+    write(profile(paths, "mine"), login("acct-T", "r5", person("acct-T", "person-1")));
+    write(profile(paths, "garbled"), login("acct-T", "r4", `${SENTINEL}.not-base64-json.${SENTINEL}`));
+    write(profile(paths, "two-part"), login("acct-T", "r6", `${SENTINEL}.${SENTINEL}`));
+    const r = await run([]);
+    expect(r.exitCode).toBe(1);
+    expect(r.out).toContain("incomplete: the active login (see unchecked)");
+    expect(r.out).toContain("removed_profiles: mine");
+    expect(r.out).toContain("unchecked (kept; couldn't check whose login): auth-profiles/garbled.json, auth-profiles/two-part.json");
+    expect(r.out).not.toContain("signed_out:");
+    expect(r.out).not.toContain(SENTINEL);
+    expect(names(paths)).toEqual(expect.arrayContaining(["garbled.json", "two-part.json"]));
   });
 });

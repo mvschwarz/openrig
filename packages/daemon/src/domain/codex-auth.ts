@@ -393,13 +393,18 @@ export type AuthSignOutResult =
       ok: true;
       /** "absent" when the selected file is gone; "unchecked" when its login could not be identified, so nothing was changed. */
       target: "profile" | "active" | "absent" | "unchecked";
+      /** "incomplete" when anything was left unchecked or not removed; "absent" when the selected file is gone. */
+      outcome: "signed_out" | "incomplete" | "absent";
       removedActive: boolean;
       removedProfiles: string[];
       /** Copies of the login that couldn't be removed (named by their place in the home). */
       notRemoved: string[];
-      /** Saved profiles kept because they hold another login. */
+      /** Saved profiles kept because they hold another login (another person, workspace or API key). */
       keptProfiles: number;
-      /** Entries that might hold a login but weren't read as one (not a plain file, unreadable, or not JSON): kept. */
+      /** Absent target only: saved profiles left in the home, not checked, since there was no login to compare them with. */
+      savedProfiles?: number;
+      /** Entries kept because whose login they hold couldn't be checked: not a plain file, unreadable, not a login, or a
+       *  login in the same workspace with no person to compare. */
       unchecked: string[];
       note: string;
     }
@@ -423,39 +428,56 @@ function readLoginFile(p: string): { bytes: Buffer; dev: number; ino: number } |
   } catch { return null; } finally { if (fd >= 0) try { fs.closeSync(fd); } catch { /* ignore */ } }
 }
 
-/** Which login a Codex auth file holds: its ChatGPT account (tokens.account_id); null for an API-key login, and
- *  undefined when it cannot identify a login. Read in memory only; never returned or printed. */
-function loginAccount(bytes: Buffer): string | null | undefined {
+/** Whose login a Codex auth file holds: the ChatGPT workspace (tokens.account_id) and the person in it, read from the
+ *  id_token's auth claims as Codex reads them (chatgpt_user_id, else user_id; null when the record has none or the token
+ *  doesn't decode). null for an API-key login, undefined when it cannot identify a login. In memory only; never returned
+ *  or printed. */
+function loginIdentity(bytes: Buffer): { workspace: string; person: string | null } | null | undefined {
   try {
-    const login = JSON.parse(bytes.toString("utf8")) as { tokens?: { account_id?: unknown }; OPENAI_API_KEY?: unknown } | null;
-    const account = login?.tokens?.account_id;
-    if (typeof account === "string" && account.length > 0) return account;
+    const login = JSON.parse(bytes.toString("utf8")) as { tokens?: { account_id?: unknown; id_token?: unknown }; OPENAI_API_KEY?: unknown } | null;
+    const workspace = login?.tokens?.account_id;
+    if (typeof workspace === "string" && workspace.length > 0) return { workspace, person: tokenPerson(login?.tokens?.id_token) };
     return typeof login?.OPENAI_API_KEY === "string" && login.OPENAI_API_KEY.length > 0 ? null : undefined;
   } catch { return undefined; }
 }
 
+function tokenPerson(idToken: unknown): string | null {
+  const parts = typeof idToken === "string" ? idToken.split(".") : [];
+  if (parts.length !== 3 || parts.some((p) => p.length === 0)) return null;
+  try {
+    const auth = (JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown> | null)?.["https://api.openai.com/auth"] as
+      { chatgpt_user_id?: unknown; user_id?: unknown } | undefined;
+    const person = typeof auth?.chatgpt_user_id === "string" ? auth.chatgpt_user_id : auth?.user_id;
+    return typeof person === "string" && person.length > 0 ? person : null;
+  } catch { return null; }
+}
+
 /** Sign out one login from one Codex home: remove the active auth.json and every saved profile holding the same login,
  *  whatever saved it (rig auth save, a provider switch's before-switch copy, or a sign-in page's account pool). The login
- *  is the named profile's, or the active auth.json's when none is named. Same login means the same ChatGPT account, so a
- *  refreshed copy counts; a login with no account (an API key) matches only byte-identical copies. Other logins, other
- *  homes and anything not read as a login stay. Nothing is revoked at the provider (SIGN_OUT_NOTE). */
+ *  is the named profile's, or the active auth.json's when none is named. Same login means the same person in the same
+ *  ChatGPT workspace, so a refreshed copy counts and a colleague's login in that workspace stays. When either side has no
+ *  person to compare, only the selected file and byte-identical copies go, and other logins in that workspace stay as
+ *  unchecked. A login with no workspace (an API key) matches only byte-identical copies. Other logins, other homes and
+ *  anything not read as a login stay. Anything unchecked or not removed makes the outcome incomplete. Nothing is
+ *  revoked at the provider (SIGN_OUT_NOTE). The same rule is in the Studio sign-in page's Sign out: change both together. */
 export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOutResult {
   if (profile !== undefined && !validateProfileName(profile)) return { ok: false, reason: "invalid_profile" };
   if (lstatSafe(paths.profileDir) !== null && !realDirContained(paths.profileDir, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
   const targetPath = profile === undefined ? paths.activeAuth : path.join(paths.profileDir, `${profile}.json`);
-  const result = { ok: true as const, target: (profile === undefined ? "active" : "profile") as "profile" | "active" | "absent",
-    removedActive: false, removedProfiles: [] as string[], notRemoved: [] as string[], keptProfiles: 0, unchecked: [] as string[], note: SIGN_OUT_NOTE };
+  const result = { ok: true as const, target: (profile === undefined ? "active" : "profile") as "profile" | "active",
+    outcome: "signed_out" as "signed_out" | "incomplete", removedActive: false, removedProfiles: [] as string[], notRemoved: [] as string[],
+    keptProfiles: 0, unchecked: [] as string[], note: SIGN_OUT_NOTE };
   const targetLabel = profile === undefined ? "auth.json" : `auth-profiles/${profile}.json`;
-  const uncheckedTarget = (): AuthSignOutResult => ({ ...result, target: "unchecked", unchecked: [targetLabel] });
+  const uncheckedTarget = (): AuthSignOutResult => ({ ...result, target: "unchecked", outcome: "incomplete", unchecked: [targetLabel] });
   try { fs.lstatSync(targetPath); } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" || code === "ENOTDIR"
-      ? { ...result, target: "absent", keptProfiles: authList(paths).length } : uncheckedTarget();
+      ? { ...result, target: "absent", outcome: "absent", savedProfiles: authList(paths).length } : uncheckedTarget();
   }
   const read = readLoginFile(targetPath);
   if (read === null) return uncheckedTarget();
-  const target = read.bytes, account = loginAccount(target);
-  if (account === undefined) { target.fill(0); return uncheckedTarget(); }
+  const target = read.bytes, id = loginIdentity(target);
+  if (id === undefined) { target.fill(0); return uncheckedTarget(); }
   const candidates: Array<{ file: string; name: string | null; label: string }> = [];
   if (lstatSafe(paths.activeAuth) !== null) candidates.push({ file: paths.activeAuth, name: null, label: "auth.json" });
   try {
@@ -471,11 +493,15 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
     for (const c of candidates) {
       const copy: ReturnType<typeof readLoginFile> = c.file === targetPath ? read : readLoginFile(c.file);
       if (copy === null) { result.unchecked.push(c.label); continue; }
-      const held = loginAccount(copy.bytes);
-      const same = account ? held === account : copy.bytes.equals(target);
+      const held = loginIdentity(copy.bytes);
+      let same: boolean, unclassified = held === undefined;
+      if (id === null) same = copy.bytes.equals(target);
+      else if (!held || held.workspace !== id.workspace) same = false;
+      else if (id.person !== null && held.person !== null) same = held.person === id.person;
+      else { same = copy.bytes.equals(target); unclassified = !same; }   // no person to compare: identical copies only
       if (copy !== read) copy.bytes.fill(0);
       if (!same) {
-        if (held === undefined) result.unchecked.push(c.label);
+        if (unclassified) result.unchecked.push(c.label);
         else if (c.name !== null) result.keptProfiles++;
         continue;
       }
@@ -486,6 +512,7 @@ export function authSignOut(paths: CodexAuthPaths, profile?: string): AuthSignOu
       if (c.name === null) result.removedActive = true; else result.removedProfiles.push(c.name);
     }
   } finally { target.fill(0); }
+  if (result.unchecked.length || result.notRemoved.length) result.outcome = "incomplete";
   return result;
 }
 
