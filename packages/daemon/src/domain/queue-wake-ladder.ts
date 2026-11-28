@@ -13,7 +13,7 @@ import type { OperatorDeliveryEngine } from "./gateway/operator-delivery-engine.
 import { openPromptRefusals, CLOSE_PREFIX, PARKED_OWNER_POLICY_NAME, REFUSED_PREFIX } from "./policies/parked-owner-consumer.js";
 import { findQueueRecovery, recoveryTag } from "./queue-recovery.js";
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
-import { PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
+import { HANDED_ON_ROUTE_MINUTES, handedOnRoutedRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
 import { isTypedGateBlocker } from "./queue-blocker.js";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
@@ -1718,7 +1718,8 @@ async function advancePromptRefusals(
     const key = `${PROMPT_EPISODE_TAG}${dest}|routed-work:${work.qitemId}|after:${clearedAlert(dest)?.qitemId ?? "start"}`;
     if (closedEpisode(key)) continue;
     const row = readCandidate(work.qitemId, dest);
-    if (!row || !["pending", "in-progress", "blocked"].includes(row.state) || deliveryHeld(deps.queueRepo, row)) continue;
+    if (!row || !(work.handedOn ? row.state === "handed-off" : ["pending", "in-progress", "blocked"].includes(row.state))
+      || deliveryHeld(deps.queueRepo, row)) continue;
     let group = groups.get(dest);
     if (!group) { group = { keys: [], rowKeys: new Map(), jobKeys: new Set(), rows: new Map(), jobs: new Map(), refusedAt: now.toISOString() }; groups.set(dest, group); }
     if (!group.keys.includes(key)) group.keys.push(key);
@@ -2113,13 +2114,13 @@ function firstOwnerWakeOwed(deps: WakeLadderDeps, row: QueueItem, toOperator: bo
 
 /** Open rows with a return route and the seat each is stuck on: its own holder, or for a blocked row the seat it's blocked on,
  *  directly or through a row that seat holds. */
-function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subject: string }> {
+function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subject: string; handedOn?: true }> {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'return_route'").get()) return [];
   const rows = db.prepare(`SELECT w.qitem_id, w.state, w.destination_session, w.blocked_on, b.destination_session AS blocker_owner, b.state AS blocker_state
       FROM queue_items w LEFT JOIN queue_items b ON b.qitem_id = w.blocked_on
      WHERE w.state IN ('pending','in-progress','blocked') AND w.return_route IS NOT NULL`)
     .all() as Array<{ qitem_id: string; state: string; destination_session: string; blocked_on: string | null; blocker_owner: string | null; blocker_state: string | null }>;
-  return rows.flatMap(row => {
+  const open: Array<{ qitemId: string; subject: string; handedOn?: true }> = rows.flatMap(row => {
     if (row.state !== "blocked") return [{ qitemId: row.qitem_id, subject: row.destination_session }];
     if (!row.blocked_on) return [];
     const subject = row.blocker_owner !== null
@@ -2127,6 +2128,15 @@ function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subje
       : !isTypedGateBlocker(row.blocked_on) && parseSessionName(row.blocked_on).kind === "canonical" ? row.blocked_on : null;
     return subject ? [{ qitemId: row.qitem_id, subject }] : [];
   });
+  // A seat that holds no open routed work but just handed some on: its prompt is about that work (handedOnRoutedRow).
+  const since = new Date(Date.now() - HANDED_ON_ROUTE_MINUTES * 60_000).toISOString();
+  const seats = db.prepare(`SELECT DISTINCT destination_session AS seat FROM queue_items WHERE state = 'handed-off'
+      AND return_route IS NOT NULL AND ts_updated >= ?`).all(since) as Array<{ seat: string }>;
+  const handedOn = seats.flatMap(({ seat }) => {
+    const row = handedOnRoutedRow(db, seat);
+    return row ? [{ qitemId: row.qitemId, subject: seat, handedOn: true as const }] : [];
+  });
+  return [...open, ...handedOn];
 }
 
 /** Relay tasks still open for a prompt alert whose prompt read clear: an answer for that prompt must not be sent. One no agent
