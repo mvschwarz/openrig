@@ -509,4 +509,43 @@ describe("#514 custody findings for a human decision", () => {
       expect(loads).toBe(2);
     });
   });
+
+  it("closes the human-registry memo when the pass ends so descendant work running afterward reads fresh (#3635)", async () => {
+    let loads = 0;
+    registeredHumans = [];
+    const scopedRepo = new QueueRepository(db, new EventBus(db), {
+      validateRig: () => true,
+      loadHumanRegistry: () => {
+        loads++;
+        return { ok: true, entities: registeredHumans };
+      },
+    });
+
+    let deferredDone!: () => void;
+    const deferredFinished = new Promise<void>((resolve) => {
+      deferredDone = resolve;
+    });
+    let observedAfterPass: string | null | undefined;
+    let loadsAfterPass = 0;
+
+    await scopedRepo.withMemoizedHumanRegistry(async () => {
+      // Prime the pass's memo with an empty registry.
+      expect(scopedRepo.reachablePerson("owner@external")).toBeNull();
+      expect(loads).toBe(1);
+
+      // Schedule detached descendant work inside the pass without exiting the ALS store; it runs after the pass settles.
+      setImmediate(() => {
+        observedAfterPass = scopedRepo.reachablePerson("owner@external");
+        loadsAfterPass = loads;
+        deferredDone();
+      });
+    });
+
+    // Update the registry as soon as the pass ends (before the deferred work executes).
+    registeredHumans = [owner];
+    await deferredFinished;
+
+    expect(loadsAfterPass).toBe(2);
+    expect(observedAfterPass).toBe("owner@external");
+  });
 });

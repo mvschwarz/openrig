@@ -1340,6 +1340,7 @@ export class QueueRepository {
   private readonly hasOwnerNotificationColumns: boolean;
   private readonly loadHumanRegistryFn: () => LoadResult;
   private readonly humanRegistryMemo = new AsyncLocalStorage<{
+    closed: boolean;
     loaded?: { ok: true; result: LoadResult } | { ok: false; error: unknown };
   }>();
   /** Registered shared channels (0.7.3): `<id>@external` participants whose rows post to their Slack channel. */
@@ -3597,7 +3598,7 @@ export class QueueRepository {
 
   private readHumanRegistry(): LoadResult {
     const store = this.humanRegistryMemo.getStore();
-    if (!store) return this.loadHumanRegistryFn();
+    if (!store || store.closed) return this.loadHumanRegistryFn();
     if (!store.loaded) {
       try {
         store.loaded = { ok: true, result: this.loadHumanRegistryFn() };
@@ -3610,9 +3611,12 @@ export class QueueRepository {
   }
 
   /** Run `fn` with the human registry read at most once on this repository for that async execution context. */
-  withMemoizedHumanRegistry<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.humanRegistryMemo.getStore()) return fn();
-    return this.humanRegistryMemo.run({}, fn);
+  async withMemoizedHumanRegistry<T>(fn: () => Promise<T>): Promise<T> {
+    const current = this.humanRegistryMemo.getStore();
+    if (current && !current.closed) return fn();
+    const store: { closed: boolean; loaded?: { ok: true; result: LoadResult } | { ok: false; error: unknown } } = { closed: false };
+    try { return await this.humanRegistryMemo.run(store, fn); }
+    finally { store.closed = true; }
   }
 
   /** A person by address or by the registry: a registered person may be addressed as their seat or an alias. */
