@@ -318,6 +318,29 @@ function claudeChannelsValueEnd(args: string[], index: number): number | null | 
   return end > index ? end : null;
 }
 
+// A launcher's restrictions, read the same way by both selectors: neither names a conversation. `--setting-sources`
+// takes one comma-separated list of Claude's three sources. `--disallowedTools` is variadic and takes every following
+// value up to the next option. Only bare tool names are read: `ps` drops argument boundaries, so text inside a rule such
+// as `Bash(...)` could pass for an identity option, and a rule stays no proof. Returns the index of the last value;
+// null when a value is missing or isn't one of these; undefined when the argument is neither option.
+const CLAUDE_SETTING_SOURCES = /^(?:user|project|local)(?:,(?:user|project|local))*$/;
+const CLAUDE_TOOL_NAMES = /^(?:[A-Za-z][A-Za-z0-9_-]*\*?(?:,|$))+$/;
+
+function claudeRestrictionValueEnd(args: string[], index: number): number | null | undefined {
+  const match = args[index]!.match(/^(--setting-sources|--disallowedTools|--disallowed-tools)(?:=(.*))?$/);
+  if (!match) return undefined;
+  const [, flag, inline] = match;
+  const valid = flag === "--setting-sources" ? CLAUDE_SETTING_SOURCES : CLAUDE_TOOL_NAMES;
+  if (inline !== undefined) return valid.test(inline) ? index : null;
+  if (flag === "--setting-sources") return valid.test(args[index + 1] ?? "") ? index + 1 : null;
+  let end = index;
+  while (end + 1 < args.length && !args[end + 1]!.startsWith("-")) {
+    if (!valid.test(args[end + 1]!)) return null;
+    end += 1;
+  }
+  return end > index ? end : null;
+}
+
 /** The conversation a parsed Claude argv names. A fork's --resume names its parent, so with
  *  --fork-session only the fork's own --session-id names it, and both must be present. Without
  *  --fork-session one identity names it and two prove nothing. undefined: no positive proof. */
@@ -378,6 +401,9 @@ function claudeArgvIds(args: string[]): { ids: ClaudeArgvIds; fork: boolean } | 
     const channelsEnd = claudeChannelsValueEnd(args, index);
     if (channelsEnd === null) return null;
     if (channelsEnd !== undefined) { index = channelsEnd; continue; }
+    const restrictionEnd = claudeRestrictionValueEnd(args, index);
+    if (restrictionEnd === null) return null;
+    if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }
     const identity = arg.match(/^--(session-id|resume)(?:=(.*))?$/);
     if (!identity) return null; // Unknown argv is not positive identity proof.
@@ -425,6 +451,9 @@ function claudeSessionIdentity(args: string[]): string | null | { unparsed: true
     const channelsEnd = claudeChannelsValueEnd(args, index);
     if (channelsEnd === null) return unparsed;
     if (channelsEnd !== undefined) { index = channelsEnd; continue; }
+    const restrictionEnd = claudeRestrictionValueEnd(args, index);
+    if (restrictionEnd === null) return unparsed;
+    if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }
     const identity = arg.match(/^--(session-id|resume)(?:=(.*))?$/);
     if (!identity) return unparsed; // Unknown argv is not positive identity proof.
