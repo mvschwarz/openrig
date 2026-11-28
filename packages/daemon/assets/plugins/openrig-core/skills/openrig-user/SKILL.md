@@ -1041,9 +1041,10 @@ first-run trust settings) into the seat's home.
 
 ### Move one Codex seat to another login
 
-For a Codex seat on Linux. The login must already be saved in the Codex home the seat runs on (`rig seat status <seat>`
-shows it). Other operating systems, and moving a seat to another home, aren't supported by this command yet: say so instead
-of improvising. A Claude seat moves differently; see the next section.
+For a Codex seat on Linux or macOS. The login must already be saved in the Codex home the seat runs on (`rig seat status
+<seat>` shows it), and the seat stays on that home. Other operating systems aren't supported by this command yet: say so
+instead of improvising. Moving a seat to another home is a different change (`--account-home <path>` starts a fresh
+successor there with a handover). A Claude seat moves differently; see the next section.
 
 1. **Save each login once, in that home:** `CODEX_HOME=<home> codex login` (the person signs in), then
    `CODEX_HOME=<home> rig auth save <name>`. `rig auth list --codex-home <home>` lists them.
