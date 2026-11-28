@@ -42,13 +42,18 @@ const TEAM_CLAUDE_ASK = [
 // permission requests a person answered, so seat decide-permission doesn't ask there. claude-team-permissions.cjs
 // reads the setting through the seat's own rig, and only when a command names decide-permission.
 const RECEIVING_AGENT_NO_ASK = ["Bash(rig seat decide-permission:*)"];
-// The read-only forms of asked lifecycle commands: with one of these flags the command shows a plan or a state, and
-// starts, stops, removes or replaces nothing and records no permission choice (each from the command's own help and
-// source), so it runs like --help. Every other form still asks. `destroy --state` destroys state, so it isn't one.
+// The read-only forms of asked lifecycle commands: with its `read` flag the command shows a plan or a state, and starts,
+// stops, removes or replaces nothing and records no permission choice (each from the command's own help and source), so
+// it runs like --help. Every other form still asks. `destroy --state` destroys state, so it isn't one. `flags` are that
+// command's options that take no value: right before the read flag, only one of these leaves it a flag; any other
+// option there could take it as its value (`--reason --plan`), and the command would act.
 const LIFECYCLE_READ_FLAGS = {
-  "up": ["--plan"], "launch": ["--plan"], "bootstrap": ["--plan"], "bundle install": ["--plan"], "handover": ["--dry-run"],
-  "seat launch": ["--plan"], "seat handover": ["--dry-run"], "seat restart": ["--plan"], "setup": ["--dry-run"],
-  "compact": ["--state"],
+  "up": { read: "--plan", flags: ["--json"] }, "launch": { read: "--plan", flags: ["--json"] },
+  "bootstrap": { read: "--plan", flags: ["--json"] }, "bundle install": { read: "--plan", flags: ["--json"] },
+  "handover": { read: "--dry-run", flags: ["--json"] }, "seat handover": { read: "--dry-run", flags: ["--json"] },
+  "seat launch": { read: "--plan", flags: ["--fresh", "--stop", "--json"] },
+  "seat restart": { read: "--plan", flags: ["--keep-conversation", "--json"] },
+  "setup": { read: "--dry-run", flags: ["--json"] }, "compact": { read: "--state", flags: ["--json"] },
 };
 
 module.exports = { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK, LIFECYCLE_READ_FLAGS };

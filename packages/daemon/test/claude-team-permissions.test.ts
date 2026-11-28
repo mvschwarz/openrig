@@ -137,13 +137,18 @@ describe("Claude team command permissions", () => {
   it.each([
     "rig compact main-p@s02 --state", "rig compact --state main-p@s02", "rig up spec.yaml --plan", "rig launch example --plan",
     "rig bootstrap spec.yaml --plan", "rig handover example --dry-run", "rig bundle install x.rigbundle --plan",
-    "rig seat launch example@demo --plan", "rig seat handover example@demo --dry-run", "rig seat restart example@demo --plan",
+    "rig seat launch example@demo --fresh --plan", "rig seat launch example@demo --fresh --stop --plan",
+    "rig seat handover example@demo --dry-run", "rig seat restart example@demo --keep-conversation --plan",
     "rig setup --dry-run", "rig --host remote compact example --state", "rig compact example --state --json",
+    "rig compact example --json --state", "rig seat launch example@demo --fresh --reason why --plan",
   ])("a read-only form doesn't ask: %s", command => expect(decide(command, policy)).toBe("allow"));
   it.each([
     "rig compact main-p@s02", "rig destroy --state", "rig compact example -- --state", "rig -- compact example --state",
     'rig compact "$SEAT" --state', "rig compact example --state && rig compact example", "rig up spec.yaml --plan; rig down example",
     "rig compact example --plan", "rig up spec.yaml --state", "rig compact example --state=x",
+    // The read flag as the value of an option before it: the option takes it, and the command acts.
+    "rig seat launch example@demo --fresh --reason --plan", "rig seat restart example@demo --keep-conversation --reason --plan",
+    "rig up spec.yaml --name --plan", "rig up spec.yaml --fresh --plan", "rig seat restart example@demo --keep-conversation --host --plan",
   ])("the form that acts still asks: %s", command => expect(decide(command, policy)).toBe("ask"));
   it("the ask list is exactly those 30", () => {
     expect([...TEAM_CLAUDE_ASK].sort()).toEqual([...STARTS_STOPS_OR_REMOVES, ...KEPT_FOR_A_PERSON].map(command => `Bash(rig ${command}:*)`).sort());

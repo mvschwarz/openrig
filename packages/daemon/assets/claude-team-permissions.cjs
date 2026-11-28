@@ -208,14 +208,16 @@ function helpOnly(tokens, prefixLength) {
 }
 
 // A lifecycle command's read-only form (LIFECYCLE_READ_FLAGS): its read flag among literal arguments, before any `--`,
-// with no `--` before the subcommand. It only shows a plan or a state, so, like help, it doesn't ask.
+// with no `--` before the subcommand, and not where an option before it could take it as a value. It only shows a plan
+// or a state, so, like help, it doesn't ask.
 function readOnly(tokens, prefix, prefixLength) {
-  const flags = require("./claude-permission-policies.cjs").LIFECYCLE_READ_FLAGS[prefix.slice(1).join(" ")];
-  if (!flags || tokens.slice(1, prefixLength).some(t => t.value === "--")) return false;
+  const form = require("./claude-permission-policies.cjs").LIFECYCLE_READ_FLAGS[prefix.slice(1).join(" ")];
+  if (!form || tokens.slice(1, prefixLength).some(t => t.value === "--")) return false;
   const args = tokens.slice(prefixLength);
   if (!args.every(t => t.literal)) return false;
   const end = args.findIndex(t => t.value === "--");
-  return (end === -1 ? args : args.slice(0, end)).some(t => flags.includes(t.value));
+  return (end === -1 ? args : args.slice(0, end)).some((t, i, scan) => t.value === form.read
+    && (i === 0 || !scan[i - 1].value.startsWith("-") || [form.read, ...form.flags].includes(scan[i - 1].value)));
 }
 
 function decide(command, policy, depth = 0) {
