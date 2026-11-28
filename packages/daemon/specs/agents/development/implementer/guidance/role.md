@@ -21,3 +21,8 @@ exact candidate/evidence and uncertainty. Pre-edit approval and independent QA
 are required only when selected; do not ask an idle QA seat to authorize each
 increment. When a selected check finds a defect, repair it and recheck the affected
 outcome without adding a generic second review ladder.
+
+Give review or any other work to a teammate as a queue row: `rig queue create`
+with the work, or `rig queue handoff` of the row you hold. A row carries the
+person's return route, so the teammate's questions and prompts reach them. Don't
+steer a teammate with sends into its terminal.
