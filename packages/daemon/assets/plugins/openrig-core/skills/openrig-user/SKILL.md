@@ -898,14 +898,15 @@ compatibility). A new `Delivery: <outcome>` line carries the named outcome
 above.
 
 A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's
-own report that it took the prompt (since 0.7.26; #14). The JSON result's `submission` says
-`reported` (with `verified: true`) or `unconfirmed` (with `outcome: "rendered-unconfirmed"` and
-the reason in `warning`). If the first Enter never reached Claude, OpenRig pressed Enter again on
+own report that it took the prompt (#14). The JSON result's `submission` says `reported` (with
+`verified: true`, except under `transport.verify_input_box` with `--verify`, whose own rule
+decides) or `unconfirmed` (with `outcome: "rendered-unconfirmed"` and the reason in `warning`). If the first Enter never reached Claude, OpenRig pressed Enter again on
 its own message, at most twice, and the warning says so. An unconfirmed plain send prints
 `Typed into <seat>, unconfirmed: OpenRig couldn't confirm the agent took it.` instead of
 `Sent to <seat>`, and still exits 0: the message may be there, so look with `rig capture` before
 any resend. `ownPasteSubmitted: true` means OpenRig first submitted its own earlier message that
-was still in that seat's input box. A seat whose hooks don't report has no `submission` field.
+was still in that seat's input box. A seat whose hooks don't report has no `submission` field,
+unless OpenRig's own text was still in its input box after the retries (then `unconfirmed`).
 
 Observed operator nuance for `--verify`:
 - `Sent to ...` + `Verified: yes` (`Delivery: delivered`) = strong positive delivery evidence.

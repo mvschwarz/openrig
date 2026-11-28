@@ -2280,7 +2280,9 @@ export interface SendResult {
   ownPasteSubmitted?: true;
   /** #14, a typed message to a Claude seat: `reported` when Claude reported taking it (after one more Enter on OpenRig's
    *  own text, if its first was lost; `warning` says so), `unconfirmed` when that isn't established (`warning` says why,
-   *  and whether the text is still in the input box). Absent where the seat's hooks aren't known to report. */
+   *  and whether the text is still in the input box). `reported` comes with `verified: true`, except on a `verify` send
+   *  under transport.verify_input_box, whose own rule decides. Absent where the seat's hooks aren't known to report,
+   *  unless OpenRig's own text was still in the input box after the retries (then `unconfirmed`). */
   submission?: "reported" | "unconfirmed";
   checkedIdentity?: ExpectedConversation;
   identityContract?: 1;
