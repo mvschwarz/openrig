@@ -26,5 +26,7 @@ Give review or any other work to a teammate as a queue row: `rig queue handoff`
 of the row you hold, which keeps its return route, or `rig queue create` with the
 work. A new row takes the route only when the rows you hold name one route;
 otherwise pass `--return-route <that address>` (`rig queue show <your row> --full`
-names it). Then the teammate's questions and prompts reach the person. Don't
+names it). A row with no return route ends with a reply paragraph naming the
+person's seat instead: copy that paragraph into the new row, as it asks. Then the
+teammate's questions and prompts reach the person. Don't
 steer a teammate with sends into its terminal.

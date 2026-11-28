@@ -38,7 +38,8 @@ behave; this skill is the loop around them.
   because your seat has no terminal and `rig send` can't reach it:
 
   > To ask me anything, create a queue item to `<your seat>` (`rig queue create --destination <your seat> ...`), then
-  > block this item on that new item's id (`rig queue block <this id> --on <question id>`), so my answer wakes you. I
+  > block this item on that new item's id (`rig queue block <this id> --on <question id>`), so my answer wakes you. If
+  > the block is refused because I've already answered, read my answer on that item and carry on. I
   > check it whenever the person talks to me. Don't ask in your own terminal: the person isn't there. A seat's
   > permission prompt in this work is their question too: send me its own text and choices, the seat, what it was
   > doing and any escalation's id, unless a question about that prompt is already open at my seat. Whoever sent the
@@ -60,7 +61,8 @@ behave; this skill is the loop around them.
   > Commit only as an author the person gave you, one they approved when you proposed it, or the one the repository
   > already has (`git config user.name` and `user.email`); if there's none, ask the person with a task to this item's
   > return route and block this item on it (`rig queue block <this id> --on <question id>`), so their answer wakes
-  > you, and never choose one without their say.
+  > you (if the block is refused because they've already answered, read their answer on that task and carry on), and
+  > never choose one without their say.
   > When you finish, send the result as a task to this item's return route (`rig queue show <this id>` names it):
   > `rig queue create --destination <that address> --summary "<the result in a line>" --body-file <file>`. Then
   > close this item with the result. A close by itself doesn't reach the person's chat, and the task does. If you

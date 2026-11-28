@@ -448,7 +448,8 @@ configurations, as below; do not take the pin from a cached page summary.
     with the prompt's own text and choices verbatim, the seat, what it was doing
     and the escalation's id, and block the escalation on it
     (`rig queue block <escalation id> --on <task id>`) so their answer wakes
-    you. Pass on their recorded words as below, starting the `--reason` with
+    you (if the block is refused because they've already answered, read their
+    answer on that task and carry on). Pass on their recorded words as below, starting the `--reason` with
     `task <id>:`, then close the escalation with the key you sent and what the
     seat did. Never leave it on the shared TUI or wait in this pane for someone
     who answers elsewhere. If you hold no route (no return address, nobody
