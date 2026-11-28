@@ -14,7 +14,7 @@ import { validateNativePermissionSelection } from "./native-permission-selection
 import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { NO_SESSION_BUS } from "./seat-runtime-dir.js";
 import { ACCOUNT_HOME_PROVIDER_ENV, seatAccountHome, effectiveRuntimeHome } from "./seat-runtime-home.js";
-import { claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, claudeSeatTokenOutrankedNotice, claudeSeatTokenStartProblem, claudeSeatTokenStep,
+import { claudeSeatTokenAbortedNotice, claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, claudeSeatTokenOutrankedNotice, claudeSeatTokenStartProblem, claudeSeatTokenStep,
   claudeSeatTokenUnknownNotice, readClaudeSeatTokenRecord, readClaudeSeatTokenRef, type ClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { launchResultRoot, newLaunchAttempt, type LaunchAttempt } from "./community-harness-launch-result.js";
 import { isolatedClaudeAccountProblem, OUTRANKING_TOKEN_ENV, projectRootForLocalSettings, settingsFileConflicts, type CredentialConflict, type CredentialPrecedence } from "./claude-credential-precedence.js";
@@ -188,6 +188,8 @@ export class ClaudeManagedLaunch {
     const read = readClaudeSeatTokenRecord(token.record, this.launchResultRoot ?? launchResultRoot());
     try { if (!("unknown" in read)) unlinkSync(token.record.file); } catch { /* a leftover record is harmless */ }
     if ("unknown" in read) return [claudeSeatTokenUnknownNotice(token.ref, read.unknown)];
+    // A required token that couldn't be read stopped the launch: no agent started, so nothing started without its token.
+    if ("aborted" in read) return [claudeSeatTokenAbortedNotice(token.ref)];
     return read.applied ? [] : [this.tokenNotApplied(nodeId, token.ref, claudeSeatTokenStartProblem(token.ref))];
   }
 

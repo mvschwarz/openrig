@@ -159,6 +159,25 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
     await expect(f.run(command)).rejects.toMatchObject({ code: 1, stdout: "" });
   });
 
+  it("a resume whose required account token can't be read reports that no agent started, not a fallback", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "selected-claude-plan-aborted-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "plan-token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const accountHome = path.join(root, "plan-home"); mkdirSync(accountHome);
+    const f = fixture(undefined, { CLAUDE_CODE_OAUTH_TOKEN: "unselected-fixture" });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const prepared = await f.managed.prepare({ nodeId: "node", session: "seat@rig", pane: "%1", accountHome,
+      accountToken: { label: "plan", tokenFile }, recordToken: true }, "auto");
+    rmSync(tokenFile);
+    // The required token stops the launch: Claude never runs.
+    await expect(f.run(prepared.command([]))).rejects.toMatchObject({ code: 1, stdout: "" });
+    const warnings = f.managed.tokenLaunchWarnings("node", prepared.seatToken!);
+    expect(warnings).toEqual([expect.stringContaining("selected account token (plan) couldn't be read or was empty when Claude was to start, so no agent started")]);
+    expect(warnings.some(isClaudeSeatTokenFallback)).toBe(false);
+    expect(warnings.some(isClaudeSeatTokenUnknown)).toBe(false);
+    expect(f.events).toEqual([]);
+    expect(existsSync(prepared.seatToken!.record!.file)).toBe(false);
+  });
+
   it("a later managed launch restores the stored account home and its setup-token reference", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "stored-claude-plan-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
     const tokenFile = path.join(root, "plan-token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });

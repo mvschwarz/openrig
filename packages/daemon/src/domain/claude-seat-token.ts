@@ -111,13 +111,21 @@ export function isClaudeSeatTokenUnknown(warning: string): boolean {
   return warning.includes("This seat's Claude subscription token (") && warning.includes("): OpenRig couldn't tell whether it was applied");
 }
 
-/** What the token step of one launch recorded as Claude started: applied, fell back, or unknown with why. */
-export function readClaudeSeatTokenRecord(attempt: LaunchAttempt, root?: string): { applied: boolean } | { unknown: string } {
+/** What a launch says when a selected account's required token couldn't be read as Claude was to start: no agent started. */
+export function claudeSeatTokenAbortedNotice(ref: ClaudeSeatTokenRef): string {
+  return `This seat's selected account token (${ref.label}) couldn't be read or was empty when Claude was to start, so no agent `
+    + "started. Fix the file, then start the seat again.";
+}
+
+/** What the token step of one launch recorded as Claude started: applied, fell back, aborted (a required token: no agent
+ *  started), or unknown with why. */
+export function readClaudeSeatTokenRecord(attempt: LaunchAttempt, root?: string): { applied: boolean } | { aborted: true } | { unknown: string } {
   const read = readLaunchRecord(attempt, root);
   if (!read.ok) return { unknown: read.reason };
   const outcome = read.record["claudeToken"];
   if (outcome === "applied") return { applied: true };
   if (outcome === "fallback") return { applied: false };
+  if (outcome === "aborted") return { aborted: true };
   return { unknown: `${attempt.file} names no claudeToken outcome` };
 }
 
@@ -142,13 +150,14 @@ export function claudeSeatTokenStep(ref: ClaudeSeatTokenRef, quote: (value: stri
   const notice = opts.required ? "OpenRig: the selected account's token could not be read; no agent started."
     : `OpenRig: ${claudeSeatTokenFallbackNotice(ref, claudeSeatTokenStartProblem(ref))}`;
   const restore = 'if [ -n "$__openrig_x" ]; then set -x; fi; unset __openrig_x; ';
-  const record = (outcome: "applied" | "fallback") => opts.record
+  // A required token (a selected account) that can't be read stops the launch: no agent starts, so it isn't a fallback.
+  const record = (outcome: "applied" | "fallback" | "aborted") => opts.record
     ? `{ printf '%s\\n' ${quote(JSON.stringify({ format: LAUNCH_RESULT_FORMAT, attempt: opts.record.attempt, claudeToken: outcome }))} >${quote(opts.record.file)}; } 2>/dev/null || :; `
     : "";
   return `{ case $- in *x*) __openrig_x=1; set +x;; *) __openrig_x=;; esac; `
     + `__openrig_token=$(/bin/cat -- ${quote(ref.tokenFile)} 2>/dev/null); if [ -n "$__openrig_token" ]; `
     + `then unset ${OUTRANKING_TOKEN_ENV.join(" ")}; CLAUDE_CODE_OAUTH_TOKEN=$__openrig_token; export CLAUDE_CODE_OAUTH_TOKEN; unset __openrig_token; ${record("applied")}${restore}`
-    + `else ${opts.removeOnFailure || opts.required ? "unset CLAUDE_CODE_OAUTH_TOKEN; " : ""}printf '%s\\n' ${quote(notice)} >&2; unset __openrig_token; ${record("fallback")}${restore}${opts.required ? "false;" : ""} fi; }`;
+    + `else ${opts.removeOnFailure || opts.required ? "unset CLAUDE_CODE_OAUTH_TOKEN; " : ""}printf '%s\\n' ${quote(notice)} >&2; unset __openrig_token; ${record(opts.required ? "aborted" : "fallback")}${restore}${opts.required ? "false;" : ""} fi; }`;
 
 }
 
