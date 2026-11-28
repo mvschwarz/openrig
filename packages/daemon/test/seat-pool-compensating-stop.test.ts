@@ -193,7 +193,7 @@ function stopWorld() {
   const latestOf = (nodeId: string) => db.prepare("SELECT id, session_name AS name, status FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
     .get(nodeId) as { id: string; name: string; status: string } | undefined;
   /** The pool's checked stop. `before` runs first; `result` gives a scripted refusal in place of the kill. */
-  const stopHooks: { before?: () => void | Promise<void>; result?: () => SeatPoolSeatStop | undefined; after?: () => void } = {};
+  const stopHooks: { before?: () => void | Promise<void>; result?: () => SeatPoolSeatStop | undefined; after?: () => void | Promise<void> } = {};
   const checkedStop = async (input: StopInput): Promise<SeatPoolSeatStop> => {
     await stopHooks.before?.();
     if (input.expected === undefined) return { ok: false, code: "invalid_stop_precondition", message: "no expected" };
@@ -209,9 +209,9 @@ function stopWorld() {
     return { ok: true };
   };
   /** The checked stop under the node's lifecycle lease, as SeatLifecycleService.stopSeat takes it (its caller's own lease
-   *  when it holds one). `after` runs once it returns, still under that lease. */
+   *  when it holds one). `after` runs once it returns, still under that lease, and the stop returns once it does. */
   const stopSeat = vi.fn(async (input: StopInput): Promise<SeatPoolSeatStop> => {
-    const run = async () => { const result = await checkedStop(input); stopHooks.after?.(); return result; };
+    const run = async () => { const result = await checkedStop(input); await stopHooks.after?.(); return result; };
     const guard = tmux.deliveryGuard;
     const nodeId = input.expected?.nodeId;
     return guard && nodeId && !guard.ownsLifecycle(nodeId) ? guard.lifecycle([nodeId], run) : run();
@@ -304,7 +304,7 @@ function stopWorld() {
   const launchOne = (rigId: string, logicalId: string, opts: ComebackLaunchOpts) =>
     restorer.launchSingleNode(rigId, logicalId, { ...opts, adapters: { "claude-code": claude } });
   return {
-    db, bus, rigRepo, slots, sessions, panes, tmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback, clock, snapshotRepo,
+    db, bus, rigRepo, slots, sessions, panes, tmux, upTmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback, clock, snapshotRepo,
     model, notesOf, slotsOf, nodeOf, events, down, up, launchOne, runningAgents, restart, composeComeback, sessionOf, latestOf, attemptResult, room, everyStopExpected,
     deps: () => proc.deps, executor: () => proc.executor,
   };
@@ -322,6 +322,40 @@ async function addSettlingAfterDown(w: ReturnType<typeof stopWorld>, m: { rigId:
   gate.resolve();
   await w.executor().idle();
   return { attemptId, seq, snapshotId: result.snapshotId };
+}
+
+/** The Variant's add (its node in the down's snapshot), settling running after `rig down` while the test holds the node's
+ *  lifecycle lease from outside the pool: the compensating stop waits for it. `meanwhile` runs while the pool waits,
+ *  then the lease is let go. */
+async function stopWaitingForLease(w: ReturnType<typeof stopWorld>, m: { rigId: string; nodeId: string; jobId: string },
+  meanwhile: (at: { nodeId: string; slotId: string; attemptId: string; seq: number }) => void) {
+  const launching = deferred();
+  const gate = deferred();
+  const settleAdd = deferred();
+  w.launchHarness.mockImplementationOnce(async () => { launching.resolve(); await gate.promise; return { ok: true as const, resumeToken: TOKEN, resumeType: "claude_id" }; });
+  let downDone: ReturnType<typeof w.down> | undefined;
+  w.hooks.afterAdd = async () => { await downDone; await settleAdd.promise; };
+  const issued = await w.notesOf(m.jobId);
+  const attemptId = (issued.add as { issued: Array<{ attempt: { id: string } }> }).issued[0]!.attempt.id;
+  await launching.promise;
+  const nodeId = w.nodeOf(m.rigId, "dev.impl-s1")!.id;
+  downDone = w.down(m.rigId);
+  await settle();
+  gate.resolve();
+  await downDone;
+  const seq = w.events(m.rigId, "rig.stopped").at(-1)!;
+  const inLease = deferred();
+  const release = deferred();
+  const held = w.tmux.deliveryGuard!.lifecycle([nodeId], async () => { inLease.resolve(); await release.promise; });
+  await inLease.promise;
+  settleAdd.resolve();
+  await settle();
+  expect(w.stopSeat).not.toHaveBeenCalled();
+  meanwhile({ nodeId, slotId: w.slots.forModel(m.nodeId)[0]!.slotId, attemptId, seq });
+  release.resolve();
+  await held;
+  await w.executor().idle();
+  return { nodeId, attemptId, seq };
 }
 
 describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () => {
@@ -440,7 +474,7 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     expect(w.everyStopExpected()).toBe(true);
   });
 
-  it("A `rig up` started right after the compensating stop waits for the node's lifecycle lease, which the pool holds until it records the stop: it reads the slot `drained`, and after the cooldown the pool is back at one agent.", async () => {
+  it("A `rig up` issued right after the compensating stop leaves the stopped slot `drained` (its node, created after the down, is not in the down's snapshot), and after the cooldown the pool is back at one agent.", async () => {
     const w = stopWorld();
     const m = await w.model({ max: 1, min: 1 });
     w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId));
@@ -451,17 +485,18 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     w.hooks.beforeAdd = () => gate.promise;
     await w.notesOf(m.jobId);
     const { snapshotId } = await w.down(m.rigId);
-    // a `rig up` issued as soon as the checked stop returns, while the pool still holds the node's lease
-    let upDone: ReturnType<typeof w.up> | undefined;
-    w.stopHooks.after = () => { upDone = w.up(snapshotId!); };
+    // a `rig up` issued from the test, outside the pool's lease, as soon as the checked stop returns
+    const stopReturned = deferred();
+    w.stopHooks.after = () => { stopReturned.resolve(); };
     gate.resolve();
+    await stopReturned.promise;
+    const upDone = w.up(snapshotId!);
     await w.executor().idle();
     expect(w.stopSeat).toHaveBeenCalledTimes(1);
-    expect(upDone).toBeDefined();
-    expect((await upDone!).ok).toBe(true);
+    expect((await upDone).ok).toBe(true);
     const stopped = w.nodeOf(m.rigId, "dev.impl-s1")!;
 
-    // the restore read the slot as the pool recorded it: `drained`, with no agent
+    // the slot stays `drained`, with no agent
     expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
     expect(w.runningAgents(m.rigId)).toBe(0);
     // after the cooldown the pool is back at its `min`, by a new number (no snapshot qualifies for the stopped node)
@@ -475,7 +510,7 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     expect(w.everyStopExpected()).toBe(true);
   });
 
-  it("With the node in the down's snapshot, a `rig up` started right after the compensating stop keeps that node down (`keptDown`), and after the cooldown the pool is back at one agent.", async () => {
+  it("With the node in the down's snapshot, a `rig up` issued once the compensating stop returned, before the pool records it, waits for the node's lifecycle lease: it reads the slot `drained` and keeps that node down (`keptDown`), and after the cooldown the pool is back at one agent.", async () => {
     const w = stopWorld();
     const m = await w.model({ max: 1, min: 1 });
     w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId));
@@ -487,24 +522,35 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     w.launchHarness.mockImplementationOnce(async () => { launching.resolve(); await gate.promise; return { ok: true as const, resumeToken: TOKEN, resumeType: "claude_id" }; });
     let downDone: ReturnType<typeof w.down> | undefined;
     w.hooks.afterAdd = async () => { await downDone; };
-    let upDone: ReturnType<typeof w.up> | undefined;
-    w.stopHooks.after = () => { upDone = downDone!.then(({ snapshotId }) => w.up(snapshotId!)); };
+    // the pool stays under the node's lease once the checked stop returns, until the test lets it record the stop
+    const stopReturned = deferred();
+    const record = deferred();
+    w.stopHooks.after = () => { stopReturned.resolve(); return record.promise; };
     await w.notesOf(m.jobId);
     await launching.promise;
     const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
     downDone = w.down(m.rigId);
     await settle();
     gate.resolve();
-    await downDone;
+    const { snapshotId } = await downDone;
+    const seq = w.events(m.rigId, "rig.stopped").at(-1)!;
+    await stopReturned.promise;
+    // a `rig up` issued from the test, outside the pool's lease, before the stop is recorded: it runs nothing yet
+    const upDone = w.up(snapshotId!);
+    await settle();
+    expect(w.events(m.rigId, "restore.started")).toEqual([]);
+    expect(w.slots.forModel(m.nodeId).map((s) => s.phase)).toEqual(["live"]);
+    record.resolve();
+    const up = await upDone;
     await w.executor().idle();
     expect(w.stopSeat).toHaveBeenCalledTimes(1);
-    expect(upDone).toBeDefined();
-    const up = await upDone!;
     expect(up.ok).toBe(true);
 
     // the restore read the slot `drained` and kept its node down
     expect((up as { result: { keptDown?: Array<{ logicalId: string }> } }).result.keptDown?.map((n) => n.logicalId)).toEqual(["dev.impl-s1"]);
     expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
+    // the stop as recorded: `absent`, the down having killed the session first
+    expect(w.slotsOf(await w.notesOf(m.jobId))[0]!.stop).toEqual({ cause: "rig_down", seq, result: "absent", code: "session_not_live", message: expect.stringContaining("is absent in tmux") });
     expect(w.runningAgents(m.rigId)).toBe(0);
     // after the cooldown the pool is back at its `min`, with one agent
     w.clock.now = new Date(Date.parse(w.slots.forModel(m.nodeId)[0]!.phaseChangedAt) + 60_000);
@@ -550,6 +596,85 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     await w.executor().idle();
     expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase])).toEqual([[1, "live"]]);
     expect(w.runningAgents(m.rigId)).toBe(1);
+  });
+
+  it("With the node in the down's snapshot, a `rig up` still in flight when the compensating stop asks for the node's lease relaunches the node first: the guard refuses the lease (its target changed), the pool sees the `rig up` completed and stops nothing, and one agent runs.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    // the Variant's add; its settlement waits for the test
+    const launching = deferred();
+    const gate = deferred();
+    const settleAdd = deferred();
+    w.launchHarness.mockImplementationOnce(async () => { launching.resolve(); await gate.promise; return { ok: true as const, resumeToken: TOKEN, resumeType: "claude_id" }; });
+    let downDone: ReturnType<typeof w.down> | undefined;
+    w.hooks.afterAdd = async () => { await downDone; await settleAdd.promise; };
+    const issued = await w.notesOf(m.jobId);
+    const attemptId = (issued.add as { issued: Array<{ attempt: { id: string } }> }).issued[0]!.attempt.id;
+    await launching.promise;
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    downDone = w.down(m.rigId);
+    await settle();
+    gate.resolve();
+    const { snapshotId } = await downDone;
+    // a `rig up` issued from the test holds the rig's lifecycle leases while it relaunches the node
+    const creating = deferred();
+    const created = deferred();
+    vi.mocked(w.upTmux.createSession).mockImplementationOnce(async () => { creating.resolve(); await created.promise; return { ok: true as const }; });
+    const upDone = w.up(snapshotId!);
+    await creating.promise;
+    // the add settles running after the down: its compensating stop asks for the node's lease while the `rig up` holds it
+    settleAdd.resolve();
+    await settle();
+    expect(w.events(m.rigId, "restore.completed")).toEqual([]);
+    created.resolve();
+    expect((await upDone).ok).toBe(true);
+    await w.executor().idle();
+
+    // nothing is stopped: the relaunched agent runs in slot 1, with no hold and no `stop`
+    expect(w.stopSeat).not.toHaveBeenCalled();
+    expect(w.latestOf(agent.id)).toMatchObject({ status: "running" });
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "live", null]]);
+    expect(w.slotsOf(await w.notesOf(m.jobId))).toEqual([{ slotNumber: 1, nodeId: agent.id, phase: "live", attempt: { id: attemptId, status: "running" } }]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+  });
+
+  it("Under the node's lease the pool reads the slot again: a stop another daemon process recorded while the pool waited for the lease is not made again.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    const other = { cause: "rig_down", result: "absent", code: "session_not_live", message: "recorded by another process" };
+    const { nodeId } = await stopWaitingForLease(w, m, ({ slotId, attemptId, seq }) => {
+      expect(w.slots.recordCompensatingStop({ slotId, attemptId, holdCode: "compensating_stop", hold: null, stop: { ...other, seq }, drainedAt: w.clock.now.toISOString() })).toBe(true);
+    });
+    expect(w.stopSeat).not.toHaveBeenCalled();
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.nodeId === nodeId, s.phase, s.reuseHold])).toEqual([[1, true, "drained", null]]);
+    expect(w.slotsOf(await w.notesOf(m.jobId))[0]!.stop).toMatchObject({ message: "recorded by another process" });
+  });
+
+  it("A `restore.completed` recorded while the pool waits for the node's lease (the guard's target unchanged) is read again under the lease: nothing is stopped, and the slot is `live` with no hold and no `stop`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    await stopWaitingForLease(w, m, () => {
+      w.bus.emit({ type: "restore.completed", rigId: m.rigId, snapshotId: "snap-up", result: { rigResult: "fully_restored", nodes: [] } } as unknown as Parameters<typeof w.bus.emit>[0]);
+    });
+    expect(w.stopSeat).not.toHaveBeenCalled();
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "live", null]]);
+    expect(w.slotsOf(await w.notesOf(m.jobId))[0]!.stop).toBeUndefined();
+  });
+
+  it("A lease the guard refuses (the node's target changed while the pool waited, with no `rig up`) stops nothing: the stop stays `unconfirmed` and held, with the guard's code, and a later cycle makes it.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    const { seq } = await stopWaitingForLease(w, m, ({ nodeId }) => {
+      // the node gets a pane binding it did not have: the guard's target is no longer the one the pool read
+      expect(w.db.prepare("INSERT INTO bindings (id, node_id, tmux_pane) VALUES ('binding-moved', ?, '%99')").run(nodeId).changes).toBe(1);
+    });
+    expect(w.stopSeat).not.toHaveBeenCalled();
+    const slot = w.slots.forModel(m.nodeId)[0]!;
+    expect([slot.phase, JSON.parse(slot.reuseHold!).code]).toEqual(["live", "compensating_stop"]);
+    expect(w.slotsOf(await w.notesOf(m.jobId))[0]!.stop).toMatchObject({ cause: "rig_down", seq, result: "unconfirmed", code: "guard_target_changed" });
+    await w.executor().idle();
+    expect(w.stopSeat).toHaveBeenCalledTimes(1);
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
   });
 
   it("A replacement between settle and stop gives `selection_changed`, the newer session keeps running, and the pool stops nothing.", async () => {

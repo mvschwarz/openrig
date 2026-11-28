@@ -316,9 +316,10 @@ attempt settles running and the rig's latest `rig.stopped` is newer than what th
 - an add whose call launched it and whose own session is marked stopped on purpose (`intentionally_stopped`, which any
   checked stop sets, the down's included; the pool reads only the mark, not who set it) settles running with that
   session, so the stop confirms the absence;
-- a `restore.completed` after that `rig.stopped`, read before the stop and again at its final step, stops nothing: the
-  hold goes, and the agent stays as any `live` one. An attempt whose result is unknown is not stopped; it is read again
-  as any unknown attempt;
+- a `restore.completed` after that `rig.stopped`, read before the stop, again once the node's lifecycle lease is had
+  or refused (a `rig up` that held it and relaunched the node changes the guard's target), and at the stop's final
+  step, stops nothing: the hold goes, and the agent stays as any `live` one. An attempt whose result is unknown is not
+  stopped; it is read again as any unknown attempt;
 - an attempt no process runs any more (its call cut off by a daemon restart) is read again only while the pool is not
   held, so it is never stopped this way: while the down's hold stands it stays as it is, and once a `rig up` completes
   that `rig up` ends the reason to stop it.
@@ -328,10 +329,10 @@ The slot reports the stop under `stop`, with `cause: rig_down` and the `seq` of 
 
 | `stop.result` | When | The slot |
 | --- | --- | --- |
-| `stopped` | The stop succeeded: the session is marked stopped on purpose. | `drained` and eligible, with no hold, as a drain's confirmed stop leaves it: it takes no room, so after `rig up` the pool gets back to its `min` (a comeback of this slot, or a new number), once the cooldown since the stop has passed. The stop and this record run under the node's lifecycle lease, which `rig up` takes for every node of the rig before it reads which pool agents are `drained`: a `rig up` that comes after keeps the node down. |
+| `stopped` | The stop succeeded: the session is marked stopped on purpose. | `drained` and eligible, with no hold, as a drain's confirmed stop leaves it: it takes no room, so after `rig up` the pool gets back to its `min` (a comeback of this slot, or a new number), once the cooldown since the stop has passed. The stop and this record run under the node's lifecycle lease, which `rig up` takes for every node it restores before it reads which pool agents are `drained`: a `rig up` that comes after keeps the node down. |
 | `absent` | The stop found the session absent in tmux (`session_not_live`, or a `keep_alive` seat already down, `already_down`): a confirmed absence, not a stop; the pool does not say what ended it. | As for `stopped`. |
 | `changed_owner` | The node's latest session is no longer the attempt's (`selection_changed` with no partial effect): nothing is stopped, and the newer session keeps running. | `live` and held (`changed_owner`), measured from the attempt's own session, so the newer session is a later change, read as any held slot once the down's hold ends. |
-| `unconfirmed` | Anything else, with the real code and message (for example `stop_uncertain`, or `selection_changed` while the attempt's session is still the node's latest). | `live` and held (`compensating_stop`): it takes room, receives no row, and is kept across daemon restarts. Every evaluation of the active job stops the same session again, while the pool is held too, until the stop is confirmed (`stopped`) or tmux confirms the session absent (`absent`, never `stopped`). |
+| `unconfirmed` | Anything else, with the real code and message (for example `stop_uncertain`, `selection_changed` while the attempt's session is still the node's latest, or the guard's code when it refuses the node's lifecycle lease with no `rig up` completed). | `live` and held (`compensating_stop`): it takes room, receives no row, and is kept across daemon restarts. Every evaluation of the active job stops the same session again, while the pool is held too, until the stop is confirmed (`stopped`) or tmux confirms the session absent (`absent`, never `stopped`). |
 
 ### The dispatch guard
 

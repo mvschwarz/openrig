@@ -597,9 +597,8 @@ function attemptView(slot: SeatPoolSlot, inFlightIds?: ReadonlySet<string>): Att
   const outcome = readAttemptOutcome(slot.attemptOutcome);
   const text = (key: string) => (typeof outcome[key] === "string" ? { [key]: outcome[key] as string } : {});
   // A `live` slot settled running after `rig down` with the pool's compensating stop on record (held while the stop is
-  // unconfirmed or `changed_owner`, or with no hold when it was confirmed while a restore ran): the attempt ran; what
-  // the stop did is reported in `stop`, not from the hold. A slot the confirmed stop made `drained` reads as running
-  // below.
+  // unconfirmed or `changed_owner`): the attempt ran; what the stop did is reported in `stop`, not from the hold. A slot
+  // the confirmed stop made `drained` reads as running below.
   if (slot.attemptState === "settled" && slot.phase === "live" && downStopOf(outcome) !== null) return { id: slot.attemptId, status: "running" };
   if (slot.attemptState === "settled" && slot.phase === "live" && slot.reuseHold !== null) {
     return heldLiveView(slot.attemptId, slotRecord(slot.reuseHold) ?? {});
@@ -1767,12 +1766,12 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
    * The compensating stop (L15): the attempt that settled running after `rig down` is stopped through the checked stop,
    * with `expected` equal to its own session, never without it. `stopped` and `absent` leave the slot `drained` with no
    * hold (eligible for a comeback, and no longer taking room under `max`); `changed_owner` holds it measured from the
-   * attempt's own session, so
-   * a later change on the node classifies the newer one, which the pool never stops; anything else keeps the hold, with
-   * the real code and message, and a later cycle stops it again. The stop and its record run under the node's lifecycle
-   * lease, which `rig up` takes for every node of the rig, so no `rig up` runs between them. A `restore.completed` after
-   * that down (checked before the stop, again under the lease and at the stop's final step) stops nothing: the hold
-   * goes, and the agent stays as any `live` one. The job not active: nothing is stopped yet.
+   * attempt's own session, so a later change on the node classifies the newer one, which the pool never stops; anything
+   * else keeps the hold, with the real code and message, and a later cycle stops it again. The stop and its record run
+   * under the node's lifecycle lease, which `rig up` takes for every node it restores, so no `rig up` runs between them.
+   * A `restore.completed` after that down (checked before the stop, again when the lease is had or refused, and at the
+   * stop's final step) stops nothing: the hold goes, and the agent stays as any `live` one. A lease the guard refuses
+   * otherwise stops nothing and keeps the hold. The job not active: nothing is stopped yet.
    */
   const compensatingStop = async (request: SeatPoolCompensatingStopRequest): Promise<SeatPoolStopReport | null> => {
     const down = { seq: request.seq };
@@ -1798,9 +1797,10 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       const effects = deps.drain;
       const seatRef = agentNode(deps.db, request.nodeId)?.sessionName ?? null;
       if (seatRef === null) return unconfirmed("no_canonical_session", "the agent's node has no canonical session name; nothing was stopped");
-      // The stop and its record under the node's lifecycle lease, the one `rig up` takes for every node of the rig
+      // The stop and its record under the node's lifecycle lease, the one `rig up` takes for every node it restores
       // before it reads which pool agents are `drained`, and holds until it ends: no `rig up` runs between the stop and
-      // its record. One that ran first completed (nothing is stopped); one that comes after reads the slot as recorded.
+      // its record. One that held the lease first and completed stops nothing; one refused (`rig_not_stopped`, the
+      // attempt's session still running) leaves the stop to be made; one that comes after reads the slot as recorded.
       try {
         return await effects.lifecycle([request.nodeId], async () => {
           // Again under the lease: the slot as the stop finds it, and a `rig up` that completed while the lease was
@@ -1845,9 +1845,12 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
           return record({ code: COMPENSATING_STOP, seq: request.seq }, kept) ? report : null;
         });
       } catch (error) {
-        // The guard refused the lease: nothing was stopped; the stop stays unconfirmed, made again by a later cycle.
-        if (error instanceof DeliveryGuardError) return unconfirmed(error.code, error.message);
-        throw error;
+        if (!(error instanceof DeliveryGuardError)) throw error;
+        // The guard refused the lease, and nothing was stopped. A `rig up` that held it and relaunched the node changes
+        // the guard's target: once it completed, no stop, and the agent stays. Otherwise the stop stays unconfirmed,
+        // made again by a later cycle.
+        if (restoredSince(deps.db, request.rigId, request.seq)) { record(null, null); return null; }
+        return unconfirmed(error.code, error.message);
       }
     } catch (error) {
       try {
