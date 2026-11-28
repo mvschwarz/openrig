@@ -13,7 +13,7 @@ import type { OperatorDeliveryEngine } from "./gateway/operator-delivery-engine.
 import { openPromptRefusals, CLOSE_PREFIX, PARKED_OWNER_POLICY_NAME, REFUSED_PREFIX } from "./policies/parked-owner-consumer.js";
 import { findQueueRecovery, recoveryTag } from "./queue-recovery.js";
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
-import { HANDED_ON_ROUTE_MINUTES, handedOnRoutedRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
+import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHandedOnRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
 import { isTypedGateBlocker } from "./queue-blocker.js";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
@@ -1718,7 +1718,7 @@ async function advancePromptRefusals(
     const key = `${PROMPT_EPISODE_TAG}${dest}|routed-work:${work.qitemId}|after:${clearedAlert(dest)?.qitemId ?? "start"}`;
     if (closedEpisode(key)) continue;
     const row = readCandidate(work.qitemId, dest);
-    if (!row || !(work.handedOn ? row.state === "handed-off" : ["pending", "in-progress", "blocked"].includes(row.state))
+    if (!row || !(work.handedOn ? isHandedOnRow(row) : ["pending", "in-progress", "blocked"].includes(row.state))
       || deliveryHeld(deps.queueRepo, row)) continue;
     let group = groups.get(dest);
     if (!group) { group = { keys: [], rowKeys: new Map(), jobKeys: new Set(), rows: new Map(), jobs: new Map(), refusedAt: now.toISOString() }; groups.set(dest, group); }
@@ -2133,7 +2133,7 @@ function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subje
   });
   // A seat that holds no open routed work but just handed some on: its prompt is about that work (handedOnRoutedRow).
   const since = new Date(Date.now() - HANDED_ON_ROUTE_MINUTES * 60_000).toISOString();
-  const seats = db.prepare(`SELECT DISTINCT destination_session AS seat FROM queue_items WHERE state = 'handed-off'
+  const seats = db.prepare(`SELECT DISTINCT destination_session AS seat FROM queue_items WHERE ${HANDED_ON_STATE_SQL}
       AND return_route IS NOT NULL AND ts_updated >= ?`).all(since) as Array<{ seat: string }>;
   const handedOn = seats.flatMap(({ seat }) => {
     const row = handedOnRoutedRow(db, seat);

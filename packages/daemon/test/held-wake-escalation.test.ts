@@ -1146,3 +1146,47 @@ it.each(["pending", "owner-held"])("a failed new-prompt relay stays owed and ret
     spy.mockRestore();
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+// W1: a seat's prompt is about the work in its hands. Work it claimed after handing routed work on, with a route or without,
+// takes over from the handed-on route; work it hasn't claimed yet doesn't. The window is exact, as the ladder's cutoff is.
+it("the handed-on route gives way to any work in progress, and its window is exact", async () => {
+  const { f, repo, lead } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  await repo.handoff({ qitemId: goal.qitemId, fromSession: f.name, toSession: lead, nudge: false });
+  const handedAt = Date.parse(repo.getById(goal.qitemId)!.tsUpdated);
+  const limitMs = HANDED_ON_ROUTE_MINUTES * 60_000;
+  expect(handedOnRoutedRow(f.db, f.name, handedAt + limitMs)).toMatchObject({ qitemId: goal.qitemId, minutes: HANDED_ON_ROUTE_MINUTES });
+  expect(handedOnRoutedRow(f.db, f.name, handedAt + limitMs + 30_000)).toBeNull();
+  const side = await repo.create({ sourceSession: lead, destinationSession: f.name, body: "an unrouted sub-task", nudge: false });
+  expect(repo.getById(side.qitemId)!.returnRoute ?? null).toBeNull();
+  expect(handedOnRoutedRow(f.db, f.name)).toMatchObject({ qitemId: goal.qitemId });
+  repo.claim({ qitemId: side.qitemId, destinationSession: f.name });
+  expect(handedOnRoutedRow(f.db, f.name)).toBeNull();
+});
+
+// A seat that hands its routed work on with handoff-and-complete closes it done with closure handed_off_to, keeping its route:
+// its next prompt reaches that work's route, as after a plain handoff.
+it("a seat that handed its routed work on with handoff-and-complete: its next prompt reaches that work's route", async () => {
+  const { f, repo, lead, read, woken, later } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  await repo.handoffAndComplete({ qitemId: goal.qitemId, fromSession: f.name, toSession: lead, nudge: false });
+  expect(repo.getById(goal.qitemId)).toMatchObject({ state: "done", closureReason: "handed_off_to" });
+  expect(handedOnRoutedRow(f.db, f.name)).toMatchObject({ qitemId: goal.qitemId, route: "front@kernel", minutes: 0 });
+  const home = mkdtempSync(join(tmpdir(), "handed-on-complete-prompt-"));
+  const engine = makeOperatorDeliveryEngine({ home, queueRepo: repo, registry: { loadHumanRegistry: () => ({ ok: true, entities: [] }) },
+    dispatch: () => { throw new Error("no gateway dispatch expected"); } });
+  const relays = () => repo.list({ destinationSession: "front@kernel", limit: 100 }).filter(r => r.tags?.includes("return-route-relay"));
+  try {
+    await later(0, "Notification", "permission_prompt");
+    await runWakeLadderTick({ db: f.db, queueRepo: repo, now: f.clock.value, log: () => {}, deliveryEngine: engine,
+      resolveOrchestrator: () => lead, readPermissionPrompts: read, retryIntervalSeconds: 1,
+      readPromptState: dest => (dest === f.name ? "blocked" : "unknown"), readPromptKind: dest => (dest === f.name ? "permission" : "unknown"),
+      attemptWake: async (_id, target) => { woken.push(target); return "verified"; } });
+    expect(relays()).toHaveLength(1);
+    expect(relays()[0]!.body).toContain(goal.qitemId);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
