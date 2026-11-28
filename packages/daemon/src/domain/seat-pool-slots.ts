@@ -195,10 +195,13 @@ export class SeatPoolSlotsRepository {
   /**
    * What a compensating stop returned, only while the slot is still `live` under the same settled attempt and held by
    * the compensating stop's own hold (`holdCode`): the hold given (null clears it), the `stop` key of the recorded outcome
-   * set (an object) or cleared (null), its other keys kept, and, with `result`, what a hold is measured from.
+   * set (an object) or cleared (null), its other keys kept, and, with `result`, what a hold is measured from. With
+   * `drainedAt` (a confirmed stop: nothing of the attempt runs) the slot becomes `drained` at that time, in the same
+   * write.
    */
   recordCompensatingStop(input: {
     slotId: string; attemptId: string; holdCode: string; hold: string | null; stop: Record<string, unknown> | null; result?: string;
+    drainedAt?: string;
   }): boolean {
     return this.db.transaction(() => {
       const row = this.db.prepare(
@@ -209,8 +212,11 @@ export class SeatPoolSlotsRepository {
       const kept = { ...readAttemptOutcome(row.attempt_outcome) };
       delete kept.stop;
       const next = input.stop === null ? kept : { ...kept, stop: input.stop };
-      this.db.prepare("UPDATE seat_pool_slots SET reuse_hold = ?, attempt_outcome = ?, attempt_result = COALESCE(?, attempt_result) WHERE slot_id = ?")
-        .run(input.hold, Object.keys(next).length > 0 ? JSON.stringify(next) : null, input.result ?? null, input.slotId);
+      this.db.prepare(
+        `UPDATE seat_pool_slots SET reuse_hold = ?, attempt_outcome = ?, attempt_result = COALESCE(?, attempt_result),
+           phase = COALESCE(?, phase), phase_changed_at = COALESCE(?, phase_changed_at) WHERE slot_id = ?`,
+      ).run(input.hold, Object.keys(next).length > 0 ? JSON.stringify(next) : null, input.result ?? null,
+        input.drainedAt !== undefined ? "drained" : null, input.drainedAt ?? null, input.slotId);
       return true;
     })();
   }

@@ -1762,18 +1762,20 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
 
   /**
    * The compensating stop (L15): the attempt that settled running after `rig down` is stopped through the checked stop,
-   * with `expected` equal to its own session, never without it. `stopped` and `absent` leave the slot `live` with no
-   * hold; `changed_owner` holds it measured from the attempt's own session, so a later change on the node classifies
-   * the newer one, which the pool never stops; anything else keeps the hold, with the real code and message, and a later
-   * cycle stops it again. A `restore.completed` after that down (checked before the stop and again at its final step)
-   * stops nothing: the hold goes, and the agent stays as any `live` one. The job not active: nothing is stopped yet.
+   * with `expected` equal to its own session, never without it. `stopped` and `absent` leave the slot `drained` with no
+   * hold (eligible for a comeback, and no longer taking room under `max`); `changed_owner` holds it measured from the
+   * attempt's own session, so a later change on the node classifies the newer one, which the pool never stops; anything
+   * else keeps the hold, with the real code and message, and a later cycle stops it again. A `restore.completed` after
+   * that down (checked before the stop and again at its final step) stops nothing: the hold goes, and the agent stays as
+   * any `live` one. The job not active: nothing is stopped yet.
    */
   const compensatingStop = async (request: SeatPoolCompensatingStopRequest): Promise<SeatPoolStopReport | null> => {
     const down = { seq: request.seq };
-    const record = (hold: Record<string, unknown> | null, stop: Record<string, unknown> | null, result?: string) =>
+    const record = (hold: Record<string, unknown> | null, stop: Record<string, unknown> | null, result?: string, drained = false) =>
       deps.slots.recordCompensatingStop({
         slotId: request.slotId, attemptId: request.attemptId, holdCode: COMPENSATING_STOP,
         hold: hold === null ? null : JSON.stringify(hold), stop, ...(result !== undefined ? { result } : {}),
+        ...(drained ? { drainedAt: at() } : {}),
       });
     const unconfirmed = (code: string, message: string): SeatPoolStopReport | null => {
       const report: SeatPoolStopReport = { cause: "rig_down", seq: request.seq, result: "unconfirmed", code, message };
@@ -1813,7 +1815,10 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       const report: SeatPoolStopReport = read.result === "changed_owner" && latestSession(deps.db, request.nodeId)?.id === request.sessionId
         ? { ...read, result: "unconfirmed" } : read;
       const kept = { ...report, ...(!stop.ok && stop.partialEffect === true ? { partialEffect: true } : {}), sessionId: request.sessionId, at: at() };
-      if (report.result === "stopped" || report.result === "absent") return record(null, kept) ? report : null;
+      // Confirmed: nothing of the attempt runs. The slot is `drained` with no hold, as the drain's confirmed stop
+      // leaves it: it no longer takes room, so after `rig up` the pool gets back to its `min` (a comeback or a new
+      // number).
+      if (report.result === "stopped" || report.result === "absent") return record(null, kept, undefined, true) ? report : null;
       if (report.result === "changed_owner") {
         // Measured from the attempt's own session: the newer one is a later change, read once the down's hold ends.
         const measured = heldSession(request.nodeId, sessionViewOf(deps.db, request.sessionId), rigEventSeq(deps.db, request.nodeId));

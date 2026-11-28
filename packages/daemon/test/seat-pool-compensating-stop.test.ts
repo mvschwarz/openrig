@@ -291,7 +291,7 @@ function stopWorld() {
   const launchOne = (rigId: string, logicalId: string, opts: ComebackLaunchOpts) =>
     restorer.launchSingleNode(rigId, logicalId, { ...opts, adapters: { "claude-code": claude } });
   return {
-    db, bus, rigRepo, slots, sessions, panes, tmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback,
+    db, bus, rigRepo, slots, sessions, panes, tmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback, clock, snapshotRepo,
     model, notesOf, slotsOf, nodeOf, events, down, up, launchOne, restart, composeComeback, sessionOf, latestOf, attemptResult, room, everyStopExpected,
     deps: () => proc.deps, executor: () => proc.executor,
   };
@@ -312,7 +312,7 @@ async function addSettlingAfterDown(w: ReturnType<typeof stopWorld>, m: { rigId:
 }
 
 describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () => {
-  it("An add held before its materialize, then `rig down`, then the add settling running: the pool's `stopSeat` carries `expected` equal to `attempt_result`, and the slot is `live`, stopped on purpose, reported as a successful stop that names the down.", async () => {
+  it("An add held before its materialize, then `rig down`, then the add settling running: the pool's `stopSeat` carries `expected` equal to `attempt_result`, and the slot is `drained`, its session stopped on purpose, reported as a successful stop that names the down.", async () => {
     const w = stopWorld();
     const m = await w.model({ max: 1, min: 1 });
     const { attemptId, seq } = await addSettlingAfterDown(w, m);
@@ -331,13 +331,52 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
       stop: { cause: "rig_down", seq, result: "stopped" },
     }]);
     expect(w.slotsOf(notes)).toEqual([{
-      slotNumber: 1, nodeId: agent.id, phase: "live", attempt: { id: attemptId, status: "running" },
+      slotNumber: 1, nodeId: agent.id, phase: "drained", attempt: { id: attemptId, status: "running" },
       stop: { cause: "rig_down", seq, result: "stopped" },
     }]);
     expect(w.everyStopExpected()).toBe(true);
   });
 
-  it("Variant with the node already created: the down waits for the launch's lease and kills the session first, the pool's stop gets `session_not_live`, and the slot stays `live`, its session stopped on purpose by the down, and is reported `absent`, not as a successful stop.", async () => {
+  it("A pool of one whose only agent's compensating stop is confirmed gets back to one agent after `rig up`: the stopped slot is `drained`, takes no room, and the pool starts an agent.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    // the comeback as the daemon composes it: the snapshot repository's selection and the restore's single-node launch
+    w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId));
+    w.comeback.launch.mockImplementation((rigId: string, logicalId: string, opts: ComebackLaunchOpts) => w.launchOne(rigId, logicalId, opts));
+    w.composeComeback();
+    const { attemptId, seq, snapshotId } = await addSettlingAfterDown(w, m);
+    const stopped = w.nodeOf(m.rigId, "dev.impl-s1")!;
+
+    // the stop is confirmed: nothing of the attempt runs, and the slot no longer takes room under `max`
+    expect(w.stopSeat).toHaveBeenCalledTimes(1);
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
+    expect(w.room(m.nodeId, 1)).toBe(1);
+    const held = await w.notesOf(m.jobId);
+    expect(w.slotsOf(held)).toEqual([{
+      slotNumber: 1, nodeId: stopped.id, phase: "drained", attempt: { id: attemptId, status: "running" },
+      stop: { cause: "rig_down", seq, result: "stopped" },
+    }]);
+
+    // `rig up` keeps the drained agent down; once the cooldown since the stop has passed, the pool is back at its `min`
+    const up = await w.up(snapshotId!);
+    expect(up.ok).toBe(true);
+    w.clock.now = new Date(w.clock.now.getTime() + 3_600_000);
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    const running = w.slots.forModel(m.nodeId)
+      .filter((s) => s.phase === "live" && s.nodeId !== null && w.latestOf(s.nodeId)?.status === "running");
+    expect(running).toHaveLength(1);
+    // here the way back is a new number: no snapshot qualifies for a comeback of the stopped node, so the add holds
+    // slot 1 (`no_qualifying_snapshot`) and starts slot 2
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.nodeId === stopped.id, s.reuseHold === null ? null : JSON.parse(s.reuseHold).code]))
+      .toEqual([[1, "drained", true, "no_qualifying_snapshot"], [2, "live", false, null]]);
+    expect((await w.notesOf(m.jobId)).held).toBeUndefined();
+    expect(w.everyStopExpected()).toBe(true);
+  });
+
+  it("Variant with the node already created: the down waits for the launch's lease and kills the session first, the pool's stop gets `session_not_live`, and the slot is `drained`, its session stopped on purpose by the down, and is reported `absent`, not as a successful stop.", async () => {
     const w = stopWorld();
     const m = await w.model({ max: 1, min: 1 });
     // the add's launch is held after its node is created, under the launch's lifecycle lease
@@ -367,7 +406,7 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     const notes = await w.notesOf(m.jobId);
     const stop = { cause: "rig_down", seq, result: "absent", code: "session_not_live", message: expect.stringContaining("is absent in tmux") };
     expect(notes.settled).toEqual([{ slotNumber: 1, logicalId: "dev.impl-s1", nodeId: agent.id, attempt: { id: attemptId, status: "running" }, stop }]);
-    expect(w.slotsOf(notes)).toEqual([{ slotNumber: 1, nodeId: agent.id, phase: "live", attempt: { id: attemptId, status: "running" }, stop }]);
+    expect(w.slotsOf(notes)).toEqual([{ slotNumber: 1, nodeId: agent.id, phase: "drained", attempt: { id: attemptId, status: "running" }, stop }]);
     expect(w.everyStopExpected()).toBe(true);
   });
 
@@ -587,7 +626,7 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     const notes = await w.notesOf(m.jobId);
     expect(w.stopSeat).toHaveBeenCalledTimes(2);
     expect(w.slotsOf(notes)).toEqual([{
-      slotNumber: 1, nodeId: agent.id, phase: "live", attempt: { id: attemptId, status: "running" },
+      slotNumber: 1, nodeId: agent.id, phase: "drained", attempt: { id: attemptId, status: "running" },
       stop: { cause: "rig_down", seq, result: "absent", code: "session_not_live", message: expect.stringContaining("is absent in tmux") },
     }]);
     expect(JSON.stringify(notes)).not.toContain("\"result\":\"stopped\"");
@@ -615,7 +654,7 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     expect(w.stopSeat.mock.calls[1]![0].expected).toEqual(own);
     expect(w.sessionOf(own.sessionId as string)).toMatchObject({ status: "exited", onPurpose: 1 });
     expect(w.slotsOf(await w.notesOf(m.jobId))).toEqual([{
-      slotNumber: 1, nodeId: agent.id, phase: "live", attempt: { id: attemptId, status: "running" },
+      slotNumber: 1, nodeId: agent.id, phase: "drained", attempt: { id: attemptId, status: "running" },
       stop: { cause: "rig_down", seq, result: "stopped" },
     }]);
     expect(w.everyStopExpected()).toBe(true);
@@ -702,7 +741,7 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     const notes = await w.notesOf(m.jobId);
     const stop = { cause: "rig_down", seq, result: "stopped" };
     expect(notes.settled).toEqual([{ slotNumber: 1, logicalId: "dev.impl-s1", nodeId: agent.id, attempt: { id: comebackId, status: "running" }, stop }]);
-    expect(w.slotsOf(notes)).toEqual([{ slotNumber: 1, nodeId: agent.id, phase: "live", attempt: { id: comebackId, status: "running" }, stop }]);
+    expect(w.slotsOf(notes)).toEqual([{ slotNumber: 1, nodeId: agent.id, phase: "drained", attempt: { id: comebackId, status: "running" }, stop }]);
     expect(w.everyStopExpected()).toBe(true);
   });
 
