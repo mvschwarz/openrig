@@ -1192,7 +1192,7 @@ Exit codes:
       }
 
       const status = await getDaemonStatus(deps.lifecycleDeps, { cleanupStaleState: opts.cleanup });
-      if (!daemonStatusGuard(status)) return;
+      if (!daemonStatusGuard(status, { json: opts.json })) return;
       // #3315: a seat listed as running sits on a tmux server the daemon cannot reach. Said once, on stderr, so the
       // listing (and its JSON on stdout) is unchanged and the reader still learns the seats can't be reached.
       const terminalsLine = terminalsDegradedLine(status.terminals);

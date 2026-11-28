@@ -147,7 +147,9 @@ export function renderDaemonTransportError(
   }
   if (!parts) return false;
   if (io.json) {
-    io.out(JSON.stringify({ ok: false, error: parts }));
+    // `message`, as in every other CLI error ({ ok, error: { code, message } }), so one reader covers them all.
+    const { code, outcome, ...rest } = parts;
+    io.out(JSON.stringify({ ok: false, error: { code, outcome, message: parts.fact, ...rest } }));
   } else {
     io.err(parts.fact);
     io.err(`  ${parts.consequence}`);

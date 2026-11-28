@@ -1174,14 +1174,26 @@ facts it needs.
   is that start, not a failure to retry. Don't use a short `/healthz` timeout of
   your own as a death check: a busy daemon can take longer to answer.
 - **A `--json` command that got no usable answer says which failure it was.** It
-  exits 1 and prints `{"ok":false,"error":{"code":…,"outcome":…}}` in place of its
-  result. The codes:
+  exits 1 and prints `{"ok":false,"error":{"code":…,"outcome":…,"message":…}}` in
+  place of its result. When it sent its request and no usable answer came back:
   - `daemon_timeout`: no answer in time, outcome `unknown`;
-  - `daemon_unreachable`: no connection, outcome `not_delivered`;
+  - `daemon_unreachable`: the connection was refused, outcome `not_delivered`;
   - `daemon_connection_lost` or `daemon_bad_response`: outcome `unknown`;
-  - `daemon_connection_blocked`: this machine refused the connection.
+  - `daemon_connection_blocked`: this machine blocked the connection, outcome
+    `unknown`.
 
-  Branch on `code`. A missing result is not an empty fleet, and a timeout isn't proof the daemon is down.
+  When the daemon is already known not to answer, the command stops before it
+  sends anything. `rig ps --json`, and the commands that already report that as
+  JSON (such as `rig archive --json`), print the same shape with outcome
+  `not_delivered`:
+  - `daemon_not_running`: stopped, or its record is stale;
+  - `daemon_starting`: a start is in progress and nothing listens yet;
+  - `daemon_connection_blocked`: this machine blocked the health check;
+  - `daemon_unreachable`: no connection.
+
+  Other commands print that check's message on stderr and exit 1, with nothing on
+  stdout. Branch on `code`, and on the exit status: a missing result is not an empty
+  fleet, and a timeout isn't proof the daemon is down.
 - **Restart after the process has exited.** After `rig daemon stop` or a SIGTERM,
   wait until the PID is gone and the port refuses connections, not for a fixed
   delay. The shutdown budget is 10 seconds, and `rig daemon stop` waits 12.
