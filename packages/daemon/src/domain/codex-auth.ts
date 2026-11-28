@@ -445,7 +445,10 @@ function tokenPerson(idToken: unknown): string | null {
   const parts = typeof idToken === "string" ? idToken.split(".") : [];
   if (parts.length !== 3 || parts.some((p) => p.length === 0)) return null;
   try {
-    const auth = (JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown> | null)?.["https://api.openai.com/auth"] as
+    const payload = Buffer.from(parts[1]!, "base64url");
+    // Buffer's decoder is forgiving; Codex requires canonical URL_SAFE_NO_PAD.
+    if (payload.toString("base64url") !== parts[1]) return null;
+    const auth = (JSON.parse(payload.toString("utf8")) as Record<string, unknown> | null)?.["https://api.openai.com/auth"] as
       { chatgpt_user_id?: unknown; user_id?: unknown } | undefined;
     const person = typeof auth?.chatgpt_user_id === "string" ? auth.chatgpt_user_id : auth?.user_id;
     return typeof person === "string" && person.length > 0 ? person : null;

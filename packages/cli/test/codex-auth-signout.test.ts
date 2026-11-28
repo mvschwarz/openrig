@@ -311,4 +311,28 @@ describe("the same login is the same person in the same workspace", () => {
     expect(r.out).not.toContain(SENTINEL);
     expect(names(paths)).toEqual(expect.arrayContaining(["garbled.json", "two-part.json"]));
   });
+
+  for (const damage of ["character", "padding", "trailing-bits", "length-one-mod-four"]) it.each(["selected", "candidate"])(`a base64url payload with ${damage} on the %s side is not treated as an identified person`, async (side) => {
+    const valid = person("acct-T", "person-1");
+    const parts = valid.split(".");
+    // Codex's URL_SAFE_NO_PAD rejects these. Buffer's forgiving decoder accepts the first three; the last is a control.
+    if (damage === "character") parts[1] = `!${parts[1]}`;
+    else if (damage === "padding") parts[1] += "=";
+    else if (damage === "length-one-mod-four") parts[1] += "A".repeat((5 - parts[1]!.length % 4) % 4);
+    else {
+      let raw = Buffer.from(parts[1]!, "base64url").toString("utf8");
+      while (Buffer.byteLength(raw) % 3 !== 1) raw += " ";
+      const encoded = Buffer.from(raw).toString("base64url");
+      const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+      parts[1] = encoded.slice(0, -1) + alphabet[alphabet.indexOf(encoded.at(-1)!) + 1];
+    }
+    const damaged = parts.join(".");
+    write(paths.activeAuth, login("acct-T", "r1", side === "selected" ? damaged : valid));
+    write(profile(paths, "ambiguous"), login("acct-T", "r2", side === "candidate" ? damaged : valid));
+    const r = await run(["--json"]);
+    expect(r.exitCode).toBe(1);
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: "incomplete", removedActive: true, removedProfiles: [], unchecked: ["auth-profiles/ambiguous.json"] });
+    expect(fs.existsSync(profile(paths, "ambiguous"))).toBe(true);
+    expect(r.out).not.toContain(SENTINEL);
+  });
 });
