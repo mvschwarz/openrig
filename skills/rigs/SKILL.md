@@ -432,8 +432,10 @@ commands; if the two ever differ, this step is right.
     When it ends, claim each pending task at once (claiming isn't answering: it stays open until the person answers),
     handle what's waiting (below), then start the wait again, so it ends only on new work. Run one at a time: if the
     one you started hasn't ended (you haven't been told it did), it's still waiting, because the hooks can bring a task
-    you claim before the wait's next check, so don't start another. Once the work you handed over is closed, stop it. A
-    harness with no background wake (Codex, for one) keeps the check whenever the person talks to you.
+    you claim before the wait's next check, so don't start another. If you can't tell whether one is still running (after
+    the conversation resumed in a new process, say), start one: a second wait costs one extra wake. Once the work you
+    handed over is closed, stop it. A harness with no background wake (Codex, for one) keeps the check whenever the person
+    talks to you.
   - **When a question arrives at your address as a task,** list the pending work with
     `OPENRIG_SESSION_NAME=<address> rig queue list --owned --state pending,in-progress`. Read each in full
     (`rig queue show <id> --full`) and show the person the whole question in the team's words. Record only what they
