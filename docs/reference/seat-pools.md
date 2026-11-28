@@ -306,8 +306,8 @@ work another seat already took in another system from going to a free agent. It 
   `--qitem=<id> --from=<session> --to=<session>` added after them: the row, where it waits (as stored) and the agent it
   would go to, in the `=` form, so a value that starts with `-` can't read as one of the command's own options. It gets
   no stdin and the daemon's environment without the credential keys it keeps out of every agent's tmux server (the
-  bearer, terminal, relay, hook and run grant tokens, the Slack connector's tokens, the notification target and the
-  hosts' `bearer_env` variables). The pool block, the guard's list included, is in the job's
+  bearer, terminal, relay, hook and run grant tokens, the Slack connector's tokens, the notification target and, while
+  `hosts.yaml` can be read, the hosts' `bearer_env` variables). The pool block, the guard's list included, is in the job's
   record that `rig watchdog status <job>` shows: never put a secret in it. A list item with a NUL byte can't be
   started, so every move is a guard error.
 - **When.** Once per planned move, under the model's custody lease, after the move's job and block checks (a block

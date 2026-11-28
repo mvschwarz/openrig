@@ -1088,10 +1088,12 @@ default applied; the remote host's rigs are shown).
 
 Exit codes:
   0  Success
-  1  Daemon not running (with --json, one coded error on stdout:
+  1  Local daemon not running (with --json, one coded error on stdout:
      {"ok":false,"error":{...}}), --rig names no rig (human output; --json keeps
      its empty result), or invalid --filter / --limit / --fields
-  2  Failed to fetch data from daemon`);
+  2  Failed to fetch data from daemon
+  3  --all-hosts / --hosts: a host failed; its entry in the output's hosts list
+     says why, and the other hosts' results still print`);
   const getDepsF = (): PsDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   cmd

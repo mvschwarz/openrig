@@ -421,7 +421,8 @@ describe("rig ps --host HTTP", () => {
     expect(out).toContain("Exit codes:");
     expect(out).toContain("--rig names no rig");
     // #4106: with --json, a daemon known not to answer is one coded error on stdout, not an empty result.
-    expect(out.replace(/\s+/g, " ")).toContain('Daemon not running (with --json, one coded error on stdout: {"ok":false,"error":{...}})');
+    expect(out.replace(/\s+/g, " ")).toContain('Local daemon not running (with --json, one coded error on stdout: {"ok":false,"error":{...}})');
+    expect(out.replace(/\s+/g, " ")).toContain("3 --all-hosts / --hosts: a host failed");
   });
 });
 
