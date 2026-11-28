@@ -249,21 +249,37 @@ Claude members can record tool rules independently, even when they share a proje
 ```yaml
 claude_permissions:
   allow: ["Bash(node lane-reader.mjs *)"]
+  ask: ["Bash(git push *)"]
   deny: ["Read(./private/**)"]
 ```
 
-This field accepts only `allow` and `deny` lists of native Claude rule strings. It is
-also supported on legacy flat Claude nodes. Other runtimes, `ask`, mode settings,
-arbitrary settings and parenthesized MCP rules are rejected. Shape validation does
-not establish support by every Claude version.
+This field accepts only `allow`, `ask` and `deny` lists of native Claude rule strings. It is
+also supported on legacy flat Claude nodes. `ask` goes into Claude's native `permissions.ask`:
+Claude checks deny rules, then ask rules, then allow rules, so a matching ask rule prompts even
+when an allow rule also matches. Which modes prompt for an ask rule, and which deny it, is
+Claude's behaviour; OpenRig records and sends the rules and doesn't verify the effect. An empty
+or absent `ask` is left out of the record, which keeps a seat without asks exactly as before.
+Other runtimes, mode settings, arbitrary settings and parenthesized MCP rules are rejected. Shape
+validation does not establish support by every Claude version.
+
+An OpenRig that reads seat rules but lacks `ask` support (such as 0.7.24) refuses to launch, fork
+or export a seat whose rules include `ask`, and refuses a spec that declares it, naming the key. An
+OpenRig from before seat rules doesn't refuse: it leaves the recorded rules out of its launches
+(see Downgrade below). Before downgrading, or before running
+such a seat from an older daemon on another machine, record its rules without `ask`:
+`rig seat set-permissions <seat> --rules <file without ask> --reason "<why>"`. The audit event
+keeps the earlier rules, asks included, so they can be recorded again after an upgrade.
 
 After composition, launches and resumes keep settings of at most 64 KiB inline, byte-identical.
 Larger JSON values go through Claude's native `--settings` file form: a content-addressed 0600
 file under OpenRig's seat-specific `state/claude-settings/` storage. OpenRig publishes the complete
 file atomically and prunes older files only when their bytes still match their digest. It keeps
 the current files and files named by captured live arguments. Continuations
-can rewrite OpenRig's own unchanged files to apply the selected auto-mode block; foreign files stay
-opaque. A failed write falls back inline with a warning naming the size and failure, never a size
+can rewrite OpenRig's own unchanged files to apply the selected auto-mode block. For a seat with
+recorded rules, cleared ones included, they also send its composed allow, ask and deny lists and the
+team or kernel default's permission hook in place of the running ones, and keep the running
+process's other permissions fields (such as `additionalDirectories`) and other hooks. Foreign files stay
+opaque, and a continuation that can't apply the rules says so. A failed write falls back inline with a warning naming the size and failure, never a size
 refusal. Rules are never truncated or dropped, and shared Claude settings are not changed.
 
 The initial spec records the rules on the stable seat. For an existing seat, put the
@@ -274,10 +290,12 @@ rig seat set-permissions dev-reader@team --rules member-rules.json --reason "Sel
 rig seat status dev-reader@team --json
 ```
 
-Choose either `--rules` or `--mode`, never both. Empty allow and deny lists clear the
+Choose either `--rules` or `--mode`, never both. Empty allow, ask and deny lists clear the
 seat's rules. Updating rules leaves the permission mode, running process and history
 unchanged; they apply at the next separately authorized managed launch or resume.
-Restore and same-seat handover read that same record. A fork copies the source's
+Restore and same-seat handover read that same record, and so does a same-conversation
+relaunch that keeps the running Claude's options, such as a provider switch: it sends the
+recorded rules instead of the permissions the running process started with. A fork copies the source's
 currently recorded rules independently, including retained-seat updates. Export
 contains the current record. An invalid or unreadable record refuses that seat's
 launch, fork or export with a repair message rather than silently omitting its denies.
@@ -833,9 +851,11 @@ refuses to launch if it cannot read the saved selection or the shell cannot enfo
 selection and existing subscription-login switches keep their behavior. A Claude seat using account-home mode must
 use that mode for later account changes too.
 
-User-managed provider settings can still affect authentication. After a real tool turn, check which account and billing
-identity the runtime used. Do not print tokens or the process environment. The configured home alone cannot verify the
-running account.
+User-managed provider settings can still affect authentication. After a real tool turn, check what the runtime used. For
+a login stored in the seat's home (`/login`), the seat's own `/status` shows the account that login saved. For a token
+login, Claude doesn't report which account the token belongs to (`claude auth status` says only that a token is set):
+OpenRig shows your label for it and whether the token was applied, and the account behind it is unverified. Do not print
+tokens or the process environment. The configured home alone cannot verify the running account.
 
 Before downgrading to a version without account-home switching, stop the managed seats. Select their accounts using
 that version's supported setup before resuming. Older versions ignore the saved selection and may launch with inherited
@@ -1109,7 +1129,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `codex_permissions` | mapping | no | — | Codex-only sandbox and approval envelope, emitted as explicit flags on every managed launch and resume; see [per-member Codex permissions](#per-member-codex-permissions). |
 | `claude_token` | mapping | no | — | Claude-only `{ label, file }`: the seat's own subscription token file, by absolute path, used from its first launch; see "A seat's own subscription token" under [launch environment](#launch-environment). |
 | `runtime` | string | yes | — | Agent runtime. Current supported values: `claude-code`, `codex`, `pi`, `omp`, `terminal`, `stub`. `stub` is a deterministic test harness, not an agent: a Node runner in the seat's tmux pane goes through the normal launch, skill projection, startup-file and readiness path, follows `<cwd>/.openrig/stub/script.json` when present, and calls no model. See "What a stub can and cannot prove" in `docs/as-built/test-layers.md`. |
-| `cwd` | string | yes | — | Working directory for the agent. A relative path resolves against the rig root (the directory containing the rig spec). If that path exists as written, it is used. Otherwise a leading `~` or `~/` expands to the home directory (`~user` does not) and `$VAR` / `${VAR}` expand from the daemon host's environment; a relative result still resolves against the rig root. A reference to an unset variable stays as written, so the cwd is that literal path and works only if it exists. Use `"."` for the rig root itself. Can be overridden at launch time with `rig up --cwd`. A cwd inside the OpenRig installation fails preflight unless `--cwd` is given. Editing this declaration does not update an existing seat; use [`rig seat set-cwd`](agent-startup-guide.md#change-an-existing-seats-working-directory) to save its future launch directory. |
+| `cwd` | string | yes | — | Working directory for the agent. `${project:<id>}/relative/path` (or `${project:<id>}` for its root) resolves against that named project in the workspace catalog, in any rig spec. A missing, ambiguous or malformed project reference reports a preflight error; register or correct the project, or supply `--cwd`. Bundles that carry the named project preview its destination and register it before launch ([member working directories in a carried project](rig-bundle.md#member-working-directories-in-a-carried-project)). A relative path resolves against the rig root (the directory containing the rig spec). If that path exists as written, it is used. Otherwise a leading `~` or `~/` expands to the home directory (`~user` does not) and `$VAR` / `${VAR}` expand from the daemon host's environment; a relative result still resolves against the rig root. A reference to an unset variable stays as written, so the cwd is that literal path and works only if it exists. Use `"."` for the rig root itself. Can be overridden at launch time with `rig up --cwd`. A cwd inside the OpenRig installation fails preflight unless `--cwd` is given. Editing this declaration does not update an existing seat; use [`rig seat set-cwd`](agent-startup-guide.md#change-an-existing-seats-working-directory) to save its future launch directory. |
 | `label` | string | no | — | Human-readable member name. Shown in UI when present. |
 | `model` | string | no | — | Model override. Runtime-specific (e.g., `claude-opus-4-6` for Claude Code). |
 | `effort` | string | no | — | Reasoning effort override, trimmed. Claude gets `--effort`, Codex `-c model_reasoning_effort=…`, Pi `--thinking` (see "Pi" below). A non-string value is ignored with an advisory. |
@@ -1663,6 +1683,7 @@ members:
       dispatch_tag: role:impl
       cwd_template: /work/{rig}/{slot}
       drain: false
+      dispatch_guard: [/usr/local/bin/pool-guard, --strict]
 ```
 
 Stored and validated; it has no runtime effect until the seat pool job is armed.
@@ -1677,6 +1698,7 @@ Stored and validated; it has no runtime effect until the seat pool job is armed.
 | `dispatch_tag` | non-empty string | none: every row to the model | Move only the model's rows that carry this tag. |
 | `cwd_template` | absolute path; only `{rig}` and `{slot}` | none: the model's folder | Each pool agent's working folder, with `{rig}` and `{slot}` filled in. `{slot}` is optional: without it the agents share one folder. |
 | `drain` | `true` or `false` | `false` | Empties the pool. |
+| `dispatch_guard` | non-empty list of non-empty strings; the first an absolute path | none: no guard | A command, with its own arguments, asked once per planned move; exit 75 vetoes that move. See [Seat pools: the dispatch guard](seat-pools.md#the-dispatch-guard). Never a shell string. |
 
 - **Validation:** whatever is wrong inside the block is an advisory, never a spec error, reported as
   `<pod>.<member> pool.<field>: <reason>; pool not used`: a wrong type, a value out of bounds, `max` below `min`, a
@@ -1686,6 +1708,8 @@ Stored and validated; it has no runtime effect until the seat pool job is armed.
   seat replaces a stored block whole, clears it with `pool: {}` and leaves it unchanged when the key is absent. A block
   that can't be used is stored as written (as JSON: a number JSON can't hold, such as `.inf` or `.nan`, is stored as
   `null`, still unusable), with its error, rather than clearing the one before; it is not a removal.
+  A `dispatch_guard` written as one string (`"/usr/local/bin/pool-guard --strict"`), an empty list, a list item that
+  isn't non-empty text, or a command that isn't an absolute path is an advisory like the others.
   A fresh launch of the seat from its recorded launch keeps the stored block.
 - **Export and bundles:** `rig spec export` leaves the pool's agents out and writes the model member with its block;
   an edge touching a pool agent is left out and named in a "Not carried" line. `rig bundle create` doesn't count pool

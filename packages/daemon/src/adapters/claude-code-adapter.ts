@@ -1,4 +1,4 @@
-import { continuationChoiceNotes, resumedClaudeArguments, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
 import { compactionPacketLaunchEnv, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
@@ -18,7 +18,7 @@ import type {
 } from "../domain/runtime-adapter.js";
 import { resolveConcreteHint } from "../domain/runtime-adapter.js";
 import type { ClaudeFragmentEntry, ProjectionPlan, ProjectionEntry } from "../domain/projection-planner.js";
-import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner } from "../domain/native-resume-probe.js";
+import { assessNativeResumeProbe, CLAUDE_PROCESS_ONLY_RESUME, claudeResumeSignInEvidence, claudeResumeSignInMessage, claudeTrustPromptDrawing, claudeTrustPromptFocus, hasClaudeDrawnInput, noConversationFoundOwner } from "../domain/native-resume-probe.js";
 import { resumeProbeEvidence } from "../domain/native-resume-probe-evidence.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
 import { subtreeNamesClaudeExecutable, claudeCommandSessionToken, listNativeProcesses, listNativeProcessesOrThrow, observeClaudeDelivery, observeClaudePaneProcess, observeClaudePaneRuntime, observeCodexPaneProcess, verifyClaudePaneProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
@@ -605,9 +605,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
     const generatedSessionId = opts.resumeToken ? null : this.sessionIdFactory();
     let launchArgs = permissionArgs(opts.resumeToken ?? generatedSessionId!);
-    let nativeArgs = resumedClaudeArguments(opts.resumeToken ? binding.claudeLaunch : undefined, ["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
-      ...(opts.resumeToken ? ["--resume", opts.resumeToken] : ["--session-id", generatedSessionId!]), "--name", opts.name], opts.resumeToken ?? generatedSessionId!, effort, posture, autoMode.block ?? null, settingsSeat);
+    // A seat that records Claude rules sends its composed rule lists and permission hook, not the running process's.
+    const continuation = opts.resumeToken ? binding.claudeLaunch : undefined;
+    const seatPolicy = binding.claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
+    let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
+      ...(opts.resumeToken ? ["--resume", opts.resumeToken] : ["--session-id", generatedSessionId!]), "--name", opts.name], opts.resumeToken ?? generatedSessionId!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy);
     const sentNative = !!managed || !!(opts.resumeToken && binding.claudeLaunch?.args && binding.claudeExecutable);
+    if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     // The packet variable follows the grant this launch sends: a continuation sends the running Claude's arguments.
     const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
       { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! });
@@ -653,7 +657,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const verification = await this.verifyResumeLaunch(binding, launchLine);
       // The process readiness pinned first, if it observed one: the caller records it, not a later read.
       const launchedProcess = launch.process ? { launchedProcess: { ...launch.process } } : {};
-      if (!verification.ok) return { ...verification, ...launchedProcess };
+      // A launch kept for attention still runs: its notes (such as rules not applied) go with that result too.
+      if (!verification.ok) return { ...verification, ...launchedProcess, ...(verification.recovery === "attention_required" ? launchNotes() : {}) };
       if (verification.warnings) tokenWarnings.push(...verification.warnings);
       return { ok: true, resumeToken: opts.resumeToken, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedProcess, ...launchedExecutable, ...launchNotes() };
     }
@@ -1060,17 +1065,22 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // A gate Claude draws once its process is up (workspace trust, project MCP approval) waits on a person, as the resume
     // adapter reads it. A different occupant keeps main's result, as below, and so does a shell that's provably back and
     // idle: the gate's text above it is what Claude left when it exited.
+    // A conversation that resumed to Claude's login refusal as its latest reply (login_required) waits the same way: Claude
+    // is up, and its person signs in. Its report names the refusal and leaves out the screen, whose refused turn may be the
+    // seat's startup text.
     let returned: boolean | undefined;
     const returnedToShell = async () => returned ??= await this.paneReturnedToShell(binding, finalCommand);
-    const gate = finalProbe.code === "trust_gate" || finalProbe.code === "mcp_gate";
+    const signIn = finalProbe.code === "login_required";
+    const gate = finalProbe.code === "trust_gate" || finalProbe.code === "mcp_gate" || signIn;
     if (finalProbe.status === "attention_required" || finalProbe.code === "claude_auto_identity_required"
       || (gate && !await returnedToShell() && await this.paneOccupant(binding, false) !== "another")) {
+      const evidence = signIn ? claudeResumeSignInEvidence(finalProbe) : finalContent.split("\n").slice(-12).join("\n");
       return {
         ok: false,
         probe: probeEvidence,
-        error: finalProbe.detail,
+        error: signIn ? claudeResumeSignInMessage(finalProbe) : finalProbe.detail,
         recovery: "attention_required",
-        evidence: finalContent.split("\n").slice(-12).join("\n"),
+        ...(evidence !== undefined ? { evidence } : {}),
       };
     }
 

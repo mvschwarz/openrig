@@ -25,6 +25,7 @@ import { CODEX_NETWORK_DEFAULT_OVERRIDE } from "./codex-network-default.js";
 import { CODEX_NON_LOGIN_SHELL_OVERRIDE } from "./native-resume-probe.js";
 import { launchDirEnv } from "./seat-launch-environment.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
+import { shellWords } from "../adapters/shell-quote.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -179,6 +180,8 @@ export interface InPlaceRestartReport {
 export interface AccountEvidence {
   verdict: "unverified";
   credentialStore: { value: string | null; state: "read" | "unset" | "unreadable"; detail: string };
+  /** `changedBeforeRestart` means the same in a plan and a result: auth.json changed after the running Codex started
+   *  (and, in a result, before its replacement started). null when the file or a start time can't be read. */
   authFile: { changedBeforeRestart: boolean | null; detail: string };
   startupGate: string | null;
   /** The native resume probe's code for that gate (for example `hook_trust_gate`), when the launch named one. */
@@ -848,7 +851,10 @@ export class CodexInPlaceRestart {
         : Number.isNaN(newStart)
           ? { changedBeforeRestart: Number.isNaN(oldStart) ? null : auth.mtimeMs > oldStart,
               detail: "Whether auth.json changed after the running Codex started (stat only; never read). A change is not proof of which account." }
-          : { changedBeforeRestart: auth.mtimeMs < newStart, detail: "auth.json was last modified before the replacement started (stat only; never read)." },
+          : { changedBeforeRestart: Number.isNaN(oldStart) ? null : auth.mtimeMs > oldStart && auth.mtimeMs < newStart,
+              detail: auth.mtimeMs < newStart
+                ? "Whether auth.json changed after the old Codex started and before its replacement started (stat only; never read). A change is not proof of which account."
+                : "auth.json changed at or after the replacement started, so whether the replacement read that change is unknown (stat only; never read)." },
       startupGate: null,
       startupGateKind: null,
       notVerified: NOT_VERIFIED,
@@ -1138,42 +1144,8 @@ function settingsDrift(running: EffectiveSettings, relaunch: EffectiveSettings):
   return differs;
 }
 
-/** Split a POSIX command line built with shellQuote (single quotes, double quotes, backslashes). */
-export function shellWords(command: string): string[] {
-  const words: string[] = [];
-  let current = "";
-  let has = false;
-  for (let i = 0; i < command.length; i += 1) {
-    const char = command[i]!;
-    if (char === "'") {
-      const end = command.indexOf("'", i + 1);
-      current += command.slice(i + 1, end < 0 ? command.length : end);
-      i = end < 0 ? command.length : end;
-      has = true;
-    } else if (char === '"') {
-      i += 1;
-      while (i < command.length && command[i] !== '"') {
-        if (command[i] === "\\" && i + 1 < command.length) i += 1;
-        current += command[i];
-        i += 1;
-      }
-      has = true;
-    } else if (char === "\\" && i + 1 < command.length) {
-      current += command[i + 1];
-      i += 1;
-      has = true;
-    } else if (/\s/.test(char)) {
-      if (has) words.push(current);
-      current = "";
-      has = false;
-    } else {
-      current += char;
-      has = true;
-    }
-  }
-  if (has) words.push(current);
-  return words;
-}
+// The command-line splitter lives beside shellQuote; re-exported here for this module's existing callers.
+export { shellWords };
 
 /** A NAME=value assignment in a launch wrapper (`env NAME=…` or `/usr/bin/env 'NAME=…'`), before the command. */
 function envAssignment(command: string, name: string): string | null {

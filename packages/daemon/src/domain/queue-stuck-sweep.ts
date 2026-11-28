@@ -630,7 +630,7 @@ function isRosterNotice(item: QueueItem): boolean {
 }
 
 /** Rows no finding is filed about: the sweep's own findings, which self-exclude by their stamp tag, and OpenRig's
- *  roster-ready notice, which is information about the team, not work. Its wake is still retried like any row's. */
+ *  roster-ready notice, which is information about the team, not work. Any already-owed wake keeps its recovery path. */
 function isSweepExempt(item: QueueItem): boolean {
   return isFindingRow(item) || isRosterNotice(item);
 }
@@ -1005,6 +1005,7 @@ function defaultIsQueueOnlySeat(db: Database.Database): (session: string) => boo
 }
 
 export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepResult> {
+  const run = async (): Promise<StuckSweepResult> => {
   const log = deps.log ?? ((line: string) => console.error(line));
   const status = deps.status;
   try {
@@ -2896,4 +2897,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     status?.record("failed", { error: message });
     return { outcome: "failed", findings: [], error: message };
   }
+  };
+  return typeof deps.queueRepo.withMemoizedHumanRegistry === "function"
+    ? deps.queueRepo.withMemoizedHumanRegistry(run)
+    : run();
 }
