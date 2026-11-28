@@ -239,10 +239,12 @@ export class ClaudeResumeAdapter {
       code: "attention_required",
       message: `Claude resume observation unavailable; launch retained: ${error instanceof Error ? error.message : String(error)}`,
     }));
-    // Claude has started, so the token step has run: what it did, not what the earlier check expected, is what's reported. A
-    // launch that already says the step couldn't run reports that alone.
+    // The command was sent and Claude resumed, or its launch is retained at a screen that needs attention: what the token step
+    // did, not what the earlier check expected, is what's reported (unknown when no usable record says, such as a step that
+    // hasn't run yet). A launch that already says the step couldn't run reports that alone.
     const launchedToken = managed?.seatToken ?? seatToken;
-    if (result.ok && launchedToken && launchedToken.ref.kind !== "api-key" && !tokenWarnings.some(isClaudeSeatTokenFallback)) {
+    const retained = !result.ok && result.code === "attention_required";
+    if ((result.ok || retained) && launchedToken && launchedToken.ref.kind !== "api-key" && !tokenWarnings.some(isClaudeSeatTokenFallback)) {
       tokenWarnings.push(...(this.options.claudeManagedLaunch?.tokenLaunchWarnings?.(nodeId!, launchedToken)
         ?? [claudeSeatTokenUnknownNotice(launchedToken.ref, "this launch can't read its token step's record")]));
     }

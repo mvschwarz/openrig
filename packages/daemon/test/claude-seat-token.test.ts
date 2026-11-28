@@ -416,6 +416,28 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
     expect(tokenLaunchWarnings).toHaveBeenCalledWith("node", token);
   });
 
+  it("a resume retained for attention after its command was sent reports what its token step recorded too", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-resume-retained-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const cli = path.join(root, "rig");
+    writeFileSync(cli, "#!/bin/sh\n", { mode: 0o700 });
+    const identity: Record<string, string> = { OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" };
+    // The launch is sent, then its observation fails: the launch is retained as attention_required.
+    const tmux = { getPaneCommand: vi.fn().mockResolvedValueOnce("claude.exe").mockResolvedValue("claude"),
+      capturePaneContent: async () => { throw new Error("fixture: the pane can't be read"); }, getPanePid: async () => null,
+      getSessionEnv: async (_session: string, key: string) => identity[key], sendShellCommand: vi.fn(async () => ({ ok: true as const })),
+      sendText: vi.fn(async () => ({ ok: true as const })), sendKeys: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+    const launch = new SeatLaunchEnvironment(tmux, { PATH: "/usr/bin:/bin", HOME: root, OPENRIG_HOME: path.join(root, "instance") }, root, cli);
+    const ref = { label: "work", tokenFile: "/fixture/work.token" };
+    const token = { step: fixtureStep, ref, warnings: [], record: { attempt: "a", dir: root, file: path.join(root, "a.json") } };
+    const fellBack = `This seat's Claude subscription token (work) wasn't applied: ${ref.tokenFile} couldn't be read or was empty when Claude started.`;
+    const tokenLaunchWarnings = vi.fn(() => [fellBack]);
+    const resume = new ClaudeResumeAdapter(tmux, { seatLaunchEnvironment: launch, pollMs: 1, maxWaitMs: 2, sleep: async () => {},
+      claudeManagedLaunch: { seatTokenLaunch: () => token, tokenLaunchWarnings } as never });
+    const result = await resume.resume("seat@rig", "claude_id", "conversation", root, undefined, undefined, undefined, "node");
+    expect(result).toMatchObject({ ok: false, code: "attention_required", warnings: [fellBack] });
+    expect(tokenLaunchWarnings).toHaveBeenCalledWith("node", token);
+  });
+
   const classicLaunch = (shell: string | null, identity: Record<string, string> = { OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" }, missingCli = false) => {
     const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-classic-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
     const cli = path.join(root, "rig");
