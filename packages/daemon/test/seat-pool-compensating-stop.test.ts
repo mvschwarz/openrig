@@ -192,7 +192,8 @@ function stopWorld() {
     .get(sessionId) as { id: string; name: string; status: string; onPurpose: number };
   const latestOf = (nodeId: string) => db.prepare("SELECT id, session_name AS name, status FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
     .get(nodeId) as { id: string; name: string; status: string } | undefined;
-  /** The pool's checked stop. `before` runs first; `result` gives a scripted refusal in place of the kill. */
+  /** The pool's checked stop. `before` runs first; `result` gives a scripted refusal in place of the kill. A kill clears the
+   *  node's binding and rebinds the lifecycle lease, as the real stop does. */
   const stopHooks: { before?: () => void | Promise<void>; result?: () => SeatPoolSeatStop | undefined; after?: () => void | Promise<void> } = {};
   const checkedStop = async (input: StopInput): Promise<SeatPoolSeatStop> => {
     await stopHooks.before?.();
@@ -206,6 +207,10 @@ function stopWorld() {
     if (scripted) return scripted;
     panes.delete(latest.name);
     db.prepare("UPDATE sessions SET status = 'exited', intentionally_stopped = 1 WHERE id = ?").run(latest.id);
+    // as the real stop (SeatLifecycleService.stopManagedTmuxSeat): the node's binding goes, and the stop's lifecycle
+    // lease takes the node's new target
+    sessions.clearBinding(input.expected.nodeId);
+    tmux.deliveryGuard?.rebindLifecycle(input.expected.nodeId);
     return { ok: true };
   };
   /** The checked stop under the node's lifecycle lease, as SeatLifecycleService.stopSeat takes it (its caller's own lease
@@ -496,10 +501,57 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     expect((await upDone).ok).toBe(true);
     const stopped = w.nodeOf(m.rigId, "dev.impl-s1")!;
 
-    // the slot stays `drained`, with no agent
+    // the slot stays `drained`, with no agent, and the stop is reported a successful one
     expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
+    expect(w.slotsOf(await w.notesOf(m.jobId))[0]!.stop).toMatchObject({ cause: "rig_down", result: "stopped" });
     expect(w.runningAgents(m.rigId)).toBe(0);
     // after the cooldown the pool is back at its `min`, by a new number (no snapshot qualifies for the stopped node)
+    w.clock.now = new Date(Date.parse(w.slots.forModel(m.nodeId)[0]!.phaseChangedAt) + 60_000);
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.nodeId === stopped.id])).toEqual([[1, "drained", true], [2, "live", false]]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+    expect(w.everyStopExpected()).toBe(true);
+  });
+
+  it("A `rig up` issued while the compensating stop runs is refused by the guard (`guard_target_changed`: the stop cleared the node's binding) before any effect; the same `rig up` run again reads the slot `drained`, the stopped node stays down, and after the cooldown the pool is back at one agent.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId));
+    w.comeback.launch.mockImplementation((rigId: string, logicalId: string, opts: ComebackLaunchOpts) => w.launchOne(rigId, logicalId, opts));
+    w.composeComeback();
+    // the C88 add, its node bound to a pane; the checked stop waits for the test before its kill
+    const gate = deferred();
+    w.hooks.beforeAdd = () => gate.promise;
+    await w.notesOf(m.jobId);
+    const { snapshotId } = await w.down(m.rigId);
+    const inStop = deferred();
+    const kill = deferred();
+    w.stopHooks.before = () => { inStop.resolve(); return kill.promise; };
+    gate.resolve();
+    await inStop.promise;
+    const stopped = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    expect(w.db.prepare("SELECT count(*) AS n FROM bindings WHERE node_id = ?").get(stopped.id)).toEqual({ n: 1 });
+    // a `rig up` issued from the test while the stop runs: it waits for the node's lease, its target read before the wait
+    const upDone = w.up(snapshotId!).then(() => null, (error: unknown) => error as { code?: string });
+    await settle();
+    kill.resolve();
+    expect((await upDone)?.code).toBe("guard_target_changed");
+    await w.executor().idle();
+    // refused before any effect: no restore event, and the slot is `drained` as the pool recorded it
+    expect(w.events(m.rigId, "restore.started")).toEqual([]);
+    expect(w.events(m.rigId, "restore.completed")).toEqual([]);
+    expect(w.stopSeat).toHaveBeenCalledTimes(1);
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(0);
+
+    // the same `rig up` again: it completes, and the stopped node stays down
+    expect((await w.up(snapshotId!)).ok).toBe(true);
+    expect(w.latestOf(stopped.id)?.status).not.toBe("running");
+    expect(w.runningAgents(m.rigId)).toBe(0);
+    // after the cooldown the pool is back at its `min`, by a new number
     w.clock.now = new Date(Date.parse(w.slots.forModel(m.nodeId)[0]!.phaseChangedAt) + 60_000);
     await w.notesOf(m.jobId);
     await w.executor().idle();
@@ -675,6 +727,8 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     await w.executor().idle();
     expect(w.stopSeat).toHaveBeenCalledTimes(1);
     expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
+    expect(w.slotsOf(await w.notesOf(m.jobId))[0]!.stop).toMatchObject({ cause: "rig_down", seq, result: "absent", code: "session_not_live" });
+    expect(w.everyStopExpected()).toBe(true);
   });
 
   it("A replacement between settle and stop gives `selection_changed`, the newer session keeps running, and the pool stops nothing.", async () => {
