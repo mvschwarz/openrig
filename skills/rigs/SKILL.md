@@ -131,7 +131,7 @@ person needs in their project or home folder and name that path.
   dialog, give it a dialog of its own and list installing it first, since a dialog marks its first option; the person
   can still say no.
   **Before you offer it, check that `rig` resolves:** `command -v rig`, and the `rig_login_shell` row of the `rig doctor`
-  you ran above. The plugin's hooks and its MCP server run a working `OPENRIG_RIG_BIN` first, else the `rig` on PATH, else
+  you ran above. The plugin's hooks and its MCP server run an executable `OPENRIG_RIG_BIN` first, else the `rig` on PATH, else
   the project's own `node_modules/.bin/rig`, else the first on a login shell's PATH. If OpenRig is installed only inside
   the project (`command -v rig` prints nothing, and that row says a login shell doesn't find it either), say in the offer
   that the plugin finds it only in sessions started in this project, or first recommend an install every session finds

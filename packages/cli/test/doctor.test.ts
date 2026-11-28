@@ -1044,14 +1044,14 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.fix).toContain("then restart the app");
     expect(row?.fix).toContain(`or set OPENRIG_RIG_BIN to ${RIG} in the environment the app starts with`);
     // The check starts from the app's PATH, as this row does: a login shell run from this terminal inherits rig's folder.
-    expect(row?.fix).toContain("Check with: rig doctor (this row then reads OK).");
+    expect(row?.fix).toContain("Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here).");
     expect(row?.fix).not.toContain("-lc 'command -v");
   });
 
   it.each([
-    ["/bin/bash", `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${NPM_BIN}:$PATH"`, "Check with: rig doctor (this row then reads OK)."],
-    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path --path --move ${NPM_BIN}`, "Check with: rig doctor (this row then reads OK)."],
-    ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "Check with: rig doctor (this row then reads OK)."],
+    ["/bin/bash", `in ~/.bash_profile (or ~/.profile when there's no ~/.bash_profile or ~/.bash_login): export PATH="${NPM_BIN}:$PATH"`, "Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here)."],
+    ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path --path --move ${NPM_BIN}`, "Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here)."],
+    ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here)."],
   ])("%s gets its own login-file line", (shell, line, verify) => {
     const row = check({ env: { SHELL: shell, HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
     expect(row?.status).toBe("warn");
@@ -1110,6 +1110,17 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.fix).toContain("or set OPENRIG_RIG_BIN to the full path of the rig you just ran");
     expect(row?.fix).not.toContain("/usr/local/bin:$PATH");
     expect(row?.fix).not.toContain(`OPENRIG_RIG_BIN to ${old}`);
+    // `rig doctor` here would run this terminal's old install, so the check names the rig just run.
+    expect(row?.fix).toContain("Check with: <the full path of the rig you just ran> doctor (after the PATH change");
+    expect(row?.fix).not.toContain("Check with: rig doctor");
+  });
+
+  it("rig on neither this shell's PATH nor a login shell's: the check runs the rig just run, since rig doctor isn't on this PATH yet", () => {
+    const row = check({ env: { SHELL: "/bin/zsh", HOME: "/home/sam", PATH: "/usr/bin:/bin" }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [] }) });
+    expect(row).toMatchObject({ status: "warn" });
+    expect(row?.message).toContain("Neither this shell's PATH nor a login shell's (zsh -l) has rig");
+    expect(row?.fix).toContain("Check with: <the full path of the rig you just ran> doctor (after the PATH change");
+    expect(row?.fix).not.toContain("Check with: rig doctor");
   });
 
   it.each([null, "/usr/local/bin:/usr/bin:/bin", `${NPM_BIN}:/usr/bin:/bin`])(
@@ -1231,7 +1242,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.message).toContain(`A login shell (zsh -l) finds rig at ${RIG}, but it doesn't start with that shell's PATH (/usr/bin/env: 'node': No such file or directory)`);
     expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${nvm}:$PATH"`);
     expect(row?.fix).toContain("then restart the app");
-    expect(row?.fix).toContain("Check with: rig doctor (this row then reads OK).");
+    expect(row?.fix).toContain("Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here).");
   });
 
   it("the rig a login shell finds is started once, with that shell's PATH, before it passes", () => {
