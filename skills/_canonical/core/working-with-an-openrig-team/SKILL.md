@@ -59,7 +59,8 @@ behave; this skill is the loop around them.
 
   > Commit only as an author the person gave you, one they approved when you proposed it, or the one the repository
   > already has (`git config user.name` and `user.email`); if there's none, ask the person with a task to this item's
-  > return route, and never choose one without their say.
+  > return route and block this item on it (`rig queue block <this id> --on <question id>`), so their answer wakes
+  > you, and never choose one without their say.
   > When you finish, send the result as a task to this item's return route (`rig queue show <this id>` names it):
   > `rig queue create --destination <that address> --summary "<the result in a line>" --body-file <file>`. Then
   > close this item with the result. A close by itself doesn't reach the person's chat, and the task does. If you

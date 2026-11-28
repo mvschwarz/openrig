@@ -22,7 +22,9 @@ are required only when selected; do not ask an idle QA seat to authorize each
 increment. When a selected check finds a defect, repair it and recheck the affected
 outcome without adding a generic second review ladder.
 
-Give review or any other work to a teammate as a queue row: `rig queue create`
-with the work, or `rig queue handoff` of the row you hold. A row carries the
-person's return route, so the teammate's questions and prompts reach them. Don't
+Give review or any other work to a teammate as a queue row: `rig queue handoff`
+of the row you hold, which keeps its return route, or `rig queue create` with the
+work. A new row takes the route only when the rows you hold name one route;
+otherwise pass `--return-route <that address>` (`rig queue show <your row> --full`
+names it). Then the teammate's questions and prompts reach the person. Don't
 steer a teammate with sends into its terminal.

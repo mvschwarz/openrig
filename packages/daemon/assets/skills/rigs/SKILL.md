@@ -25,8 +25,9 @@ if the person asks. Give what they want built to OpenRig's operator (step 2) ins
    tool, and not as the approval of an install command.
 3. Start OpenRig. If no one is registered, offer to register the person before the handoff (step 2).
 4. Hand the goal to the operator with a return route (step 2).
-5. Right after the handover, unless the plugin is active in this conversation, start the background wait in step 2,
-   and start it again each time it ends, once you've handled what it brought. Without the plugin or a running wait,
+5. Right after the handover, unless the plugin's hooks have already brought you a task in this conversation, start the
+   background wait in step 2, and start it again each time it ends, once you've handled what it brought. Without the
+   plugin or a running wait,
    nothing tells you the team asked: its questions wait until the person asks you. Don't say you'll notice the team's
    next task unless one of them is on.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3).
@@ -196,8 +197,10 @@ person needs in their project or home folder and name that path.
     Codex runs hooks outside its sandbox, so it asks the person to trust the plugin's two hooks (session start and end)
     before they run, and again after the plugin changes; untrusted, they don't run. They load when a Codex session
     starts, so they don't run in this conversation yet, and they wake only the conversation that handed the work over.
-    Offer the step that keeps this conversation: they exit Codex, run `codex resume --last` in this folder, and trust
-    the hooks when Codex asks. A new chat (`/new`) or a new session is a different conversation, which the hooks don't
+    Offer the step that keeps this conversation: they exit Codex, run `codex resume <id>` with this conversation's id,
+    and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
+    `--last` can pick a newer session. A new chat (`/new`) or a new session is a different conversation, which the
+    hooks don't
     wake for work handed over here. If they'd rather not, or they don't trust the hooks, say that the team's questions
     won't arrive here by themselves, and check at each turn (step 2); they can review the hooks later with `/hooks`,
     then resume. A team seat's own hook-review prompt is about that seat: their answer there doesn't change how the
@@ -405,9 +408,11 @@ commands; if the two ever differ, this step is right.
     this work again. If the outcome is unknown, repeat the same command with
     `--id` and the ID from its `Queue create request ID:` line, which it prints before it sends: the same task keeps the
     same address.
-  - **Get woken when a task arrives at your address:** this is how you learn the team asked. Skip it only where the
-    openrig plugin is active in this conversation (step 1: its tools are there, or in Codex its hooks were trusted when
-    this session started): its hooks bring the task by themselves, and this wait would wake you a second time for it.
+  - **Get woken when a task arrives at your address:** this is how you learn the team asked. Skip it only once the
+    openrig plugin's hooks have brought you a task in this conversation: they bring the next one by themselves, and
+    this wait would wake you a second time for it. The plugin's tools being there doesn't show its hooks run (a
+    `disableAllHooks` setting, or an organization's managed-hooks-only setting, keeps the tools and turns the hooks
+    off), so if you can't tell, start the wait: a second wake costs a turn, and no wake leaves the team waiting.
     Otherwise start it right after the handover, before you reply to the person; without it, the team's questions wait
     at your address until the person asks you. Use your shell tool's background option (in Claude Code versions that
     wake you when a background command ends), with your address in place of `<address>`:
@@ -425,8 +430,9 @@ commands; if the two ever differ, this step is right.
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
     keeping their words in single quotes and writing each `'` in them as `'\''`, so the shell runs and changes nothing in them.
     Add no label, quotation marks or notes of your own, and don't turn their words into a yes or a no: the agent that
-    asked decides what they mean. Then, unless the plugin is active here, start the wait above again before you end
-    your turn: the team's next question comes as a new task, and nothing else tells you it arrived. Through the plugin's tools with no seat, close it the same way, with `rig_queue_claim`
+    asked decides what they mean. Then, unless the plugin's hooks have brought you a task here, start the wait above
+    again before you end your turn: the team's next question comes as a new task, and nothing else tells you it
+    arrived. Through the plugin's tools with no seat, close it the same way, with `rig_queue_claim`
     and then `rig_queue_update`: they act as the address OpenRig issued this conversation. Never answer a question
     task with `rig send` or `rig_send`: a message has no return address, so the work it starts loses your route, and its
     seats' prompts then reach no one. You speak as yourself, never as the person. If they aren't there to answer, leave
@@ -497,8 +503,9 @@ commands; if the two ever differ, this step is right.
   when you saw the prompt first: answer that ask, with
   `OPENRIG_SESSION_NAME=<address> rig seat decide-permission <ask> --option allow --relay --person-said '<their words>'`
   (or `--option deny`) for a plain yes or no, or the plugin's `rig_seat_decide_permission`, and as its text says for
-  words or a condition. Then, unless the plugin is active here, start the background wait again before you end your
-  turn (step 2), so the next prompt reaches you. Before you decide one under a standing instruction of theirs ("don't ask me about test runs"),
+  words or a condition. Then, unless the plugin's hooks have brought you a task here, start the background wait again
+  before you end your turn (step 2), so the next prompt reaches you. Before you decide one under a standing
+  instruction of theirs ("don't ask me about test runs"),
   read what the command touches, such as the files a test writes, and check it against what they asked to be asked
   about: if it's on that list, ask them. A relay is recorded as relayed by you, and unconfirmed, since OpenRig doesn't
   get it from them.
