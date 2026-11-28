@@ -753,8 +753,10 @@ The label and the absolute path are stored on the seat when the rig is created, 
 --to-account <label> --token-file <path>` stores them. Its launches run the same token step, which reads the file as
 Claude starts; a launch path that can't run it (a pane shell other than a POSIX one, for example) starts without it and
 warns. The file's contents never pass through OpenRig: validation doesn't read it, and they don't reach the spec, the
-seat's record or the launch command. A missing, empty or unreadable file doesn't refuse the spec; the seat starts on its
-config dir's stored login (or a token the daemon gives every seat) and says so. A launch also warns when a setting Claude
+seat's record or the launch command. A missing, empty or unreadable file doesn't refuse the spec; the seat starts on
+whatever credential it would otherwise receive (its config dir's stored login, a token the daemon gives every seat, or one
+in the seat's `env:`) and says so. A resume reports what the token step did as Claude started, and says when it can't tell.
+A launch also warns when a setting Claude
 Code ranks above the token would be used instead: an `apiKeyHelper`, or an outranking `env` entry in the user, project
 or local settings. Managed settings aren't inspected. `rig export` writes the seat's current reference, except for a seat
 with an account home or an API-key selection (select those again after import), so a later switch shows there, and `rig provider switch --stored-login` removes it. Only

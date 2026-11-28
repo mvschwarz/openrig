@@ -75,6 +75,15 @@ export function recordsNoWakeRoute(recorded: string | null | undefined): boolean
   return !!recorded && (recorded.startsWith("unroutable:") || recorded.startsWith("awaiting-pickup:"));
 }
 
+/** What a sender is told about an address OpenRig issued to a person's own conversation: the address is right, and the
+ *  work waits there for that conversation to read it. Shared with the queue's destination status, so a create, a handoff
+ *  or a send to that address never reads it as a missing seat. */
+export function issuedConversationTeaching(destination: string): string {
+  return `awaiting-pickup: '${destination}' is an address OpenRig issued to a person's own conversation ` +
+    "(Claude Code or Codex, not a seat), so no wake is sent. The work waits there until that conversation reads it, through the " +
+    "openrig plugin's hooks or its own check; its claim is the only sign it was picked up.";
+}
+
 export function classifyDestination(destination: string, deps: ClassifyDeps): DestinationClass {
   const parsed = parseSessionName(destination);
   if (parsed.kind === "external") {
@@ -110,9 +119,7 @@ export function classifyDestination(destination: string, deps: ClassifyDeps): De
   if (deps.isIssuedConversation?.(destination)) {
     // The seat that sent the work reads this, and repeats it to the person: the address is right, and OpenRig can't see the
     // conversation's reads, so it says the work waits there, never that it was delivered or that it can't be.
-    return { class: "unroutable", teaching: `awaiting-pickup: '${destination}' is an address OpenRig issued to a person's own conversation ` +
-      "(Claude Code or Codex, not a seat), so no wake is sent. The work waits there until that conversation reads it, through the " +
-      "openrig plugin's hooks or its own check; its claim is the only sign it was picked up." };
+    return { class: "unroutable", teaching: issuedConversationTeaching(destination) };
   }
   if (deps.isExternalCliSeat?.(destination)) {
     // The address is right: the seat runs in someone else's program, which reads its own queue.

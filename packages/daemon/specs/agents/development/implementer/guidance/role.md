@@ -27,6 +27,8 @@ of the row you hold, which keeps its return route, or `rig queue create` with th
 work. A new row takes the route only when the rows you hold name one route;
 otherwise pass `--return-route <that address>` (`rig queue show <your row> --full`
 names it). A row with no return route ends with a reply paragraph naming the
-person's seat instead: copy that paragraph into the new row, as it asks. Then the
-teammate's questions and prompts reach the person. Don't
+person's seat instead: copy that paragraph into the new row, as it asks, and pass
+`--return-route <that seat>`. Without it, the new row takes the route of another row
+you hold, which can belong to someone else. Then the teammate's questions and
+prompts reach the person. Don't
 steer a teammate with sends into its terminal.

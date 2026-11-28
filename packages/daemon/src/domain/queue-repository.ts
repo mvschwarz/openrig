@@ -1270,7 +1270,8 @@ function isWakeTimeoutSignal(s: string | undefined): boolean {
 
 export interface QueueDestinationAdvisory {
   code: "unmatched_destination_seat" | "destination_status";
-  status?: "missing" | "archived" | "hosted" | "unknown";
+  /** `conversation`: an address OpenRig issued to a person's own conversation, which reads its queue; not a seat. */
+  status?: "missing" | "archived" | "hosted" | "conversation" | "unknown";
   destinationSession: string;
   availableDestinations: string[];
   message: string;

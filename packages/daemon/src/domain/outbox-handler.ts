@@ -125,6 +125,12 @@ export interface OutboxRecordInput {
   identityPrincipal?: string | null;
 }
 
+/** The runner queries' first WHERE term, byte-identical to the first term of idx_outbox_entries_runner_receipts'
+ *  (migration 203): SQLite uses a partial index only when the query repeats its terms, and the runner channel reads
+ *  these four times a second per connected runner (#4101). Malformed custody is reported separately through its own index
+ *  before any runner read can treat missing evidence as an empty run. */
+export const RUNNER_RECEIPT_ROWS = "json_valid(guard_delivery)";
+
 /** Native protocol custody and effects share the existing delivery receipt. */
 export interface RunnerReceipt {
   version: 1; requestId: string; nodeId: string; runId: string; sequence: number;
@@ -264,17 +270,29 @@ export class OutboxHandler {
     return receipt && receipt.requestId === saved.nativeRequestId && receipt.memberIds?.includes(id) ? receipt : null;
   }
 
+  /** Preserve the old malformed-JSON failure: absent custody must not become an empty run or a reused sequence.
+   * The partial index contains only malformed rows; a normal read does not scan the valid outbox. The damaged JSON
+   * cannot identify its node/run, so this remains global, as the previous json_extract failure was. */
+  private assertRunnerCustodyReadable(): void {
+    const bad = this.db.prepare(`SELECT outbox_id FROM outbox_entries
+      WHERE guard_delivery IS NOT NULL AND NOT json_valid(guard_delivery) LIMIT 1`).get() as { outbox_id: string } | undefined;
+    if (bad) throw new OutboxHandlerError("runner_receipt_unavailable",
+      `Malformed guard_delivery for outbox ${bad.outbox_id}; native custody is unavailable. Repair the retained receipt before retrying.`);
+  }
+
   runnerReceipts(nodeId: string, runId?: string): RunnerReceipt[] {
     if (!this.hasGuardDeliveryColumn) return [];
+    this.assertRunnerCustodyReadable();
     return (this.db.prepare(`SELECT guard_delivery FROM outbox_entries
-      WHERE json_extract(guard_delivery,'$.runner.nodeId')=? ${runId === undefined ? '' : "AND json_extract(guard_delivery,'$.runner.runId')=?"}
-      ORDER BY CAST(json_extract(guard_delivery,'$.runner.sequence') AS INTEGER)`).all(...(runId === undefined ? [nodeId] : [nodeId, runId])) as { guard_delivery: string }[])
+      WHERE ${RUNNER_RECEIPT_ROWS} AND json_extract(guard_delivery,'$.runner.nodeId')=? ${runId === undefined ? '' : "AND json_extract(guard_delivery,'$.runner.runId')=?"}
+      ORDER BY CAST(json_extract(guard_delivery,'$.runner.sequence') AS INTEGER), rowid`).all(...(runId === undefined ? [nodeId] : [nodeId, runId])) as { guard_delivery: string }[])
       .map(row => JSON.parse(row.guard_delivery).runner as RunnerReceipt);
   }
 
   /** Status-only metadata: SQLite filters JSON internally; prompt payloads never enter application memory. */
   runnerRecovery(nodeId: string): Record<string, unknown>[] {
     if (!this.hasGuardDeliveryColumn) return [];
+    this.assertRunnerCustodyReadable();
     const rows = this.db.prepare(`SELECT
       json_extract(guard_delivery,'$.runner.requestId') AS requestId,
       json_extract(guard_delivery,'$.runner.runId') AS runId,
@@ -295,7 +313,7 @@ export class OutboxHandler {
       CASE json_type(guard_delivery,'$.runner.result.confirmed') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false'
         ELSE json_quote(json_extract(guard_delivery,'$.runner.result.confirmed')) END AS confirmed,
       sender_session AS sender, destination_session AS destination
-      FROM outbox_entries WHERE json_extract(guard_delivery,'$.runner.nodeId')=? AND (
+      FROM outbox_entries WHERE ${RUNNER_RECEIPT_ROWS} AND json_extract(guard_delivery,'$.runner.nodeId')=? AND (
         COALESCE(json_extract(guard_delivery,'$.runner.reconciliation'),'') <> ''
         OR COALESCE(json_extract(guard_delivery,'$.runner.stage'),'') NOT IN ('completed','rejected')
         OR (json_extract(guard_delivery,'$.runner.kind')='cancel' AND json_extract(guard_delivery,'$.runner.result.outcome')='requested'
@@ -314,7 +332,8 @@ export class OutboxHandler {
   /** Run-local uncertainty guard; unlike recovery status, cancellation and historical runs do not block input. */
   hasRunnerReconciliation(nodeId: string, runId: string): boolean {
     if (!this.hasGuardDeliveryColumn) return false;
-    return !!this.db.prepare(`SELECT 1 FROM outbox_entries WHERE json_extract(guard_delivery,'$.runner.nodeId')=?
+    this.assertRunnerCustodyReadable();
+    return !!this.db.prepare(`SELECT 1 FROM outbox_entries WHERE ${RUNNER_RECEIPT_ROWS} AND json_extract(guard_delivery,'$.runner.nodeId')=?
       AND json_extract(guard_delivery,'$.runner.runId')=? AND json_extract(guard_delivery,'$.runner.kind') IS NOT 'cancel'
       AND COALESCE(json_extract(guard_delivery,'$.runner.reconciliation'),'') <> '' LIMIT 1`).get(nodeId, runId);
   }
@@ -411,9 +430,10 @@ export class OutboxHandler {
   /** Called only at a committed Core run cutover, never from an uncertain liveness read. */
   replaceRunnerRun(nodeId: string, currentRunId: string): void {
     if (!this.hasGuardDeliveryColumn) return;
+    this.assertRunnerCustodyReadable();
     this.db.transaction(() => {
       const runs = this.db.prepare(`SELECT DISTINCT json_extract(guard_delivery,'$.runner.runId') AS runId
-        FROM outbox_entries WHERE json_extract(guard_delivery,'$.runner.nodeId')=?
+        FROM outbox_entries WHERE ${RUNNER_RECEIPT_ROWS} AND json_extract(guard_delivery,'$.runner.nodeId')=?
         AND json_extract(guard_delivery,'$.runner.runId')<>?`).all(nodeId, currentRunId) as { runId: string }[];
       for (const { runId } of runs) for (const receipt of this.runnerReceipts(nodeId, runId)) {
         if (receipt.erasedAt || ["completed", "rejected"].includes(receipt.stage)

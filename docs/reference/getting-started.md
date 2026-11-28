@@ -198,15 +198,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.24/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.24/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.24/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.24` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.25` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -227,11 +227,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.24/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.25/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.24/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.25/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -1173,6 +1173,27 @@ facts it needs.
   `rig daemon start` then refuses with `Daemon startup is already reserved`, which
   is that start, not a failure to retry. Don't use a short `/healthz` timeout of
   your own as a death check: a busy daemon can take longer to answer.
+- **A `--json` command that got no usable answer says which failure it was.** It
+  exits 1 and prints `{"ok":false,"error":{"code":…,"outcome":…,"message":…}}` in
+  place of its result. When it sent its request and no usable answer came back:
+  - `daemon_timeout`: no answer in time, outcome `unknown`;
+  - `daemon_unreachable`: the connection was refused, outcome `not_delivered`;
+  - `daemon_connection_lost` or `daemon_bad_response`: outcome `unknown`;
+  - `daemon_connection_blocked`: this machine blocked the connection, outcome
+    `unknown`.
+
+  When the daemon is already known not to answer, the command stops before it
+  sends anything. `rig ps --json`, and the commands that already report that as
+  JSON (such as `rig archive --json`), print the same shape with outcome
+  `not_delivered`:
+  - `daemon_not_running`: stopped, or its record is stale;
+  - `daemon_starting`: a start is in progress and nothing listens yet;
+  - `daemon_connection_blocked`: this machine blocked the health check;
+  - `daemon_unreachable`: no connection.
+
+  Other commands print that check's message on stderr and exit 1, with nothing on
+  stdout. Branch on `code`, and on the exit status: a missing result is not an empty
+  fleet, and a timeout isn't proof the daemon is down.
 - **Restart after the process has exited.** After `rig daemon stop` or a SIGTERM,
   wait until the PID is gone and the port refuses connections, not for a fixed
   delay. The shutdown budget is 10 seconds, and `rig daemon stop` waits 12.
