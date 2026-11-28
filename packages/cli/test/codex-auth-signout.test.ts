@@ -350,6 +350,15 @@ describe("the same login is the same person in the same workspace", () => {
     expect(names(paths)).toContain("colleague.json");
   });
 
+  it("a copy of the same person with no workspace anywhere can't be told apart from a fully known login: kept, named, incomplete", () => {
+    write(paths.activeAuth, login("acct-T", "r9", person("acct-T", "person-1")));
+    write(profile(paths, "no-workspace"), nullWorkspace(jwt({ "https://api.openai.com/auth": { chatgpt_user_id: "person-1" } })));
+    // Neither "the same login" (removed) nor "another login" (kept with a complete result): it can't be told apart.
+    expect(authSignOut(paths)).toMatchObject({ outcome: "incomplete", removedActive: true, removedProfiles: [],
+      unchecked: ["auth-profiles/no-workspace.json"], keptProfiles: 4 });
+    expect(fs.existsSync(profile(paths, "no-workspace"))).toBe(true);
+  });
+
   it("a login with no workspace anywhere: the selected file and its identical copy go, the logins it can't tell apart are named, incomplete", async () => {
     const noWorkspace = nullWorkspace(jwt({ "https://api.openai.com/auth": { chatgpt_user_id: "person-1" } }));
     write(paths.activeAuth, noWorkspace);

@@ -428,10 +428,10 @@ function readLoginFile(p: string): { bytes: Buffer; dev: number; ino: number } |
   } catch { return null; } finally { if (fd >= 0) try { fs.closeSync(fd); } catch { /* ignore */ } }
 }
 
-/** Whose login a Codex auth file holds: the ChatGPT workspace (tokens.account_id) and the person in it, read from the
- *  id_token's auth claims as Codex reads them (chatgpt_user_id, else user_id; null when the record has none or the token
- *  doesn't decode). null for an API-key login, undefined when it cannot identify a login. In memory only; never returned
- *  or printed. */
+/** Whose login a Codex auth file holds: the ChatGPT workspace (tokens.account_id, else the id_token's chatgpt_account_id;
+ *  null when neither) and the person in it, read from the id_token's auth claims as Codex reads them (chatgpt_user_id,
+ *  else user_id; null when the record has none or the token doesn't decode). null for an API-key login, undefined when it
+ *  cannot identify a login. In memory only; never returned or printed. */
 function loginIdentity(bytes: Buffer): { workspace: string | null; person: string | null } | null | undefined {
   try {
     const login = JSON.parse(bytes.toString("utf8")) as {
