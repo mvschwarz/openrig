@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.7.24
+## Released in 0.7.25
 
-[0.7.24 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.24): OpenRig 0.7.24 is a patch for people who work with their team from their own Claude Code or Codex conversation. The team's questions can now come back to that conversation by themselves, and a team seat's Claude Code permission prompt can be answered from there. The TUI's Topology view opens on a busy daemon, and the notice a new agent gets when its team is recorded reads as information, not work. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
+[0.7.25 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.25): OpenRig 0.7.25 is a patch for people who work with their OpenRig team from a Claude Code or Codex conversation that is not an OpenRig seat. The team's questions reach that conversation more reliably, and results return automatically to Claude Code conversations using the OpenRig plugin. A message held while a person drafts in a seat is typed once their input is clear. Recovery also says more plainly what a seat needs. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
 
 ## How to help
 
@@ -34,8 +34,6 @@ tie. Feel free to coordinate on the issue first.
 
 ## Reliability and everyday use
 
-- **Draft-aware delivery** (#48): automated sends wait while someone is typing in a seat, or a seat can be set to
-  inbox-only.
 - **A host-aware resource budget for seats** (#80).
 - **Predictable `rig up` over a stopped rig with the same name.**
 - **Codex seats that leave a repository's tracked `AGENTS.md` alone** (related: #64).
