@@ -842,9 +842,11 @@ refuses to launch if it cannot read the saved selection or the shell cannot enfo
 selection and existing subscription-login switches keep their behavior. A Claude seat using account-home mode must
 use that mode for later account changes too.
 
-User-managed provider settings can still affect authentication. After a real tool turn, check which account and billing
-identity the runtime used. Do not print tokens or the process environment. The configured home alone cannot verify the
-running account.
+User-managed provider settings can still affect authentication. After a real tool turn, check what the runtime used. For
+a login stored in the seat's home (`/login`), the seat's own `/status` shows the account that login saved. For a token
+login, Claude doesn't report which account the token belongs to (`claude auth status` says only that a token is set):
+OpenRig shows your label for it and whether the token was applied, and the account behind it is unverified. Do not print
+tokens or the process environment. The configured home alone cannot verify the running account.
 
 Before downgrading to a version without account-home switching, stop the managed seats. Select their accounts using
 that version's supported setup before resuming. Older versions ignore the saved selection and may launch with inherited

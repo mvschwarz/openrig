@@ -771,7 +771,8 @@ not have to tear one down to change it, and you rarely have to start from nothin
 - **A new Claude member can name a prepared subscription token** with
   `claude_token: {label: name, file: /abs/token}` beside its `env.CLAUDE_CONFIG_DIR`; the seat stores
   the file reference and reads it at launch. A missing/unreadable token uses the existing fallback
-  notice, so verify the account actually used.
+  notice, so check the seat's `/status` shows the token in use. Claude doesn't report which account a
+  token belongs to, so the label is yours.
 - **`rig community-harness list`**: list installed community-harness presets and declared limits
   (not tested by OpenRig). A preset can declare how its app reports the conversation each launch
   made (`launch_result`), reopens one on resume (`resume`) or lets OpenRig name it
@@ -1857,8 +1858,9 @@ your circumstances is configuration, and the ones that are not, another agent ca
   another machine over SSH. See rig-spec's "Assigning an account to a whole rig".
 - **Claude subscription/API-key switching resumes the same conversation and interrupts work:**
   `rig provider switch --seat <seat> --to-account api --api-key-file <abs>`; return with
-  `--to-account plan --token-file <abs>`. The API-key path remains unqualified; verify the resulting
-  account and conversation. Do not combine API-key and account-home selectors.
+  `--to-account plan --token-file <abs>`. The API-key path remains unqualified; check the resulting
+  conversation and the credential the seat's `/status` shows in use (for a token, Claude doesn't report
+  which account it belongs to). Do not combine API-key and account-home selectors.
 - **`rig provider status --refresh --provider claude --claude-token-file <absolute path>
   --credential-label <label>`** — read a labelled Claude token's usage on demand. Each refresh spends
   one model turn; status and the TUI show only the cached reading, and the label is yours, not an

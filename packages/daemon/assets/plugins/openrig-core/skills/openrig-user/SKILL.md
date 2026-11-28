@@ -1076,8 +1076,9 @@ the file's path and your label, never the token.
    and its scrollback stay, but work in flight when Claude ended doesn't carry over. Seats sharing the config dir keep their
    own login. `--stored-login` moves the seat back; if the seat still receives a `CLAUDE_CODE_OAUTH_TOKEN`, Claude uses that
    instead of the stored login, and the report names it.
-4. **Confirm:** after the seat completes a real tool-using turn, its `/status` shows token auth, with no account email. The
-   label is yours, not an account Claude observed: say so. A token session can't use claude.ai connectors or Remote Control.
+4. **Confirm:** after the seat completes a real tool-using turn, its `/status` shows that it uses the token. Claude doesn't
+   report which account a token belongs to (`claude auth status` says only that a token is set), so the label is yours, not
+   an account Claude observed: say so. A token session can't use claude.ai connectors or Remote Control.
    The token is in Claude's environment, so the tools, hooks and MCP servers it starts inherit it; don't have it print its
    environment. A relaunch that didn't resume reads unknown, with its recovery command; never run the switch again for it.
    `rig seat status <seat>` shows the reference, and says when its file won't apply at the next launch.
