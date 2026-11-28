@@ -50,14 +50,16 @@ behave; this skill is the loop around them.
   > pick one choice (a condition the action doesn't plainly meet, say), ask me again before sending anything, and
   > never pick a "don't ask again" choice they didn't pick. Check the effect, and never send again while it's
   > unknown. If you hand this item on or give this work to another seat, copy this paragraph into the new item. Commit
-  > only as an author the person gave you or the repository already has (`git config user.name` and `user.email`); if
-  > it has none, ask me, and never make one up. When you finish, put the outcome in this item's resolution, with what
+  > only as an author the person gave you, one they approved when you proposed it, or the one the repository already
+  > has (`git config user.name` and `user.email`); if there's none, ask me, and never choose one without their say.
+  > When you finish, put the outcome in this item's resolution, with what
   > the latest review found, and any file in its evidence ref.
 - With an address of this chat's own (`returnRoute` in the result), with or without a seat, end the body with the result
   route instead:
 
-  > Commit only as an author the person gave you or the repository already has (`git config user.name` and
-  > `user.email`); if it has none, ask the person with a task to this item's return route, and never make one up.
+  > Commit only as an author the person gave you, one they approved when you proposed it, or the one the repository
+  > already has (`git config user.name` and `user.email`); if there's none, ask the person with a task to this item's
+  > return route, and never choose one without their say.
   > When you finish, send the result as a task to this item's return route (`rig queue show <this id>` names it):
   > `rig queue create --destination <that address> --summary "<the result in a line>" --body-file <file>`. Then
   > close this item with the result. A close by itself doesn't reach the person's chat, and the task does. If you

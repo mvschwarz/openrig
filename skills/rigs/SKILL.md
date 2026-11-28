@@ -31,6 +31,9 @@ if the person asks. Give what they want built to OpenRig's operator (step 2) ins
    next task unless one of them is on.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3).
 
+Read OpenRig's state with `rig` commands (`rig queue`, `rig ps`, `rig whoami`), never by opening its database file:
+that file is OpenRig's own, and its layout changes between versions.
+
 **The team's questions are the person's.** Hold to this from the first handoff, even if you read nothing else here:
 - **Ask before answering any prompt.** A seat's permission, trust or hook-review prompt is theirs to answer: show it
   to them and send only the choice they made. Approving a plan, a task or "go ahead" isn't an answer to the prompts
@@ -110,9 +113,8 @@ constraint to the operator.
 **Codex individual approvals:** explain before installation that even reads may ask repeatedly during setup and
 follow-up, separately from the team's permissions. Use plain, separate commands so each request is readable.
 The one optional six-command approval offer below still applies; don't enable general network access or broaden
-other permission settings to avoid prompts. Read OpenRig's state with `rig` commands (`rig queue`, `rig ps`,
-`rig whoami`), never by opening its database file: that file is OpenRig's own, and its layout changes between
-versions. If approvals for those reads are the problem, the six-command offer is the fix.
+other permission settings to avoid prompts. If approvals for `rig` reads are the problem, the six-command offer is the
+fix, not reading OpenRig's database file directly.
 
 When you give the person a file or a command to run in their own terminal, use a path that exists on their side. A
 file a sandboxed agent writes under `/tmp` may not exist in the person's terminal (seen with Codex), so put files the
@@ -383,9 +385,10 @@ commands; if the two ever differ, this step is right.
     > later prompt, even one like it, is a new question to me. Check the effect, and never send again while it's
     > unknown. To give this work to another seat, hand this item itself on (`rig queue handoff <this id> --to <seat>`), so
     > my return address goes with it, and don't close it as a duplicate of a new item. If you hand this item on or give
-    > this work to another seat, copy this paragraph into the new item. Commit only as an author the person gave you or
-    > the repository already has (`git config user.name` and `user.email`); if it has none, ask me, and never make one
-    > up. When you finish, send the result, with what the latest review found, as a task to my return address:
+    > this work to another seat, copy this paragraph into the new item. Commit only as an author the person gave you,
+    > one they approved when you proposed it, or the one the repository already has (`git config user.name` and
+    > `user.email`); if there's none, ask me, and never choose one without their say. When you finish, send the
+    > result, with what the latest review found, as a task to my return address:
     > `rig queue create --destination <that address> --summary "<the result in a line>" --body-file <file>`. Then
     > close this item with the result, and any file in its evidence ref. A close by itself doesn't reach the person,
     > and the task does.
