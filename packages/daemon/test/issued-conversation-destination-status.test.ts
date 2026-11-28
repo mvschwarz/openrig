@@ -32,10 +32,16 @@ describe("a person's issued conversation address in destination status", () => {
         availableDestinations: [], message: `${issuedConversationTeaching(issued)} A direct send can't reach a conversation; send work there as a queue item.` }]);
       expect(JSON.stringify(asked)).not.toContain("No live seat");
 
-      // A direct send is recorded, not delivered, and says why with the same status.
+      // A direct send is recorded in the sender's outbox, not delivered, and says why with the same status. The recorded
+      // success, not the 503 a failed record write gives, which also reads sent: false.
       const sent = await post("/api/transport/send", { session: issued, text: "hello" }, "operator-agent@kernel");
-      const sendBody = await sent.json() as { sent: boolean; destinationStatus?: { status?: string; message?: string } };
-      expect(sendBody.sent).toBe(false);
+      expect(sent.status).toBe(200);
+      const sendBody = await sent.json() as { outcome?: string; sent: boolean; persisted?: boolean; outboxIds?: string[];
+        destinationStatus?: { status?: string; message?: string } };
+      expect(sendBody).toMatchObject({ outcome: "recorded", sent: false, persisted: true });
+      expect(sendBody.outboxIds).toHaveLength(1);
+      expect(deps.outboxHandler.getById(sendBody.outboxIds![0]!)).toMatchObject({ senderSession: "operator-agent@kernel",
+        destinationSession: issued, body: "hello", deliveryState: "failed" });
       expect(sendBody.destinationStatus).toMatchObject({ status: "conversation" });
       expect(sendBody.destinationStatus?.message).not.toContain("No live seat");
 
