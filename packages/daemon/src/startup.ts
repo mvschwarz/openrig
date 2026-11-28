@@ -2800,13 +2800,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           },
           // Best-effort attempt reporting; actual prompt and failure recovery still use the existing ladder.
           rows: {
-            recoveryOwnsWake: (qitemId) => queueRecoveryOwnsWake(db, queueRepoInstance.getById(qitemId)),
+            recoveryOwnsWake: (qitemId) => queueRecoveryOwnsWake(db, queueRepoInstance.getById(qitemId, { waiting: false })),
             listTransitions: (qitemId: string) =>
               queueRepoInstance
                 .listTransitions(qitemId)
                 .map((t) => ({ ts: t.ts, transitionNote: t.transitionNote ?? null, actorSession: t.actorSession, state: t.state, transitionId: t.transitionId })),
             appendNote: (qitemId: string, note: string) => {
-              const row = queueRepoInstance.getById(qitemId);
+              const row = queueRepoInstance.getById(qitemId, { waiting: false });
               if (!row || !isBlockerLive(row.state)) return { ok: false };
               queueRepoInstance.update({
                 qitemId,
