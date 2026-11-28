@@ -312,7 +312,10 @@ configurations, as below; do not take the pin from a cached page summary.
      network off plus the project-only `rig` rule from
      `applying-a-permission-policy`'s Codex rules, so `rig` runs without
      asking; or network off as is, answering each `rig` prompt in the
-     seat's terminal or through you.
+     seat's terminal or through you. Say plainly what each costs: network
+     on isn't limited to 127.0.0.1, and an instruction not to push or
+     publish isn't a network control; the `rig` rule runs every `rig`
+     command outside the sandbox, not only the ones that reach OpenRig.
    - **A permission choice already made** (in the handoff or to you: fewer
      prompts for this project, a mode, a rule, or keep prompts on): use it,
      and don't ask again, when it covers the commands this goal will repeat

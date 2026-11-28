@@ -2077,17 +2077,20 @@ async function wakeOwnerForNewPrompt(deps: WakeLadderDeps, row: QueueItem, dest:
   const local = route ? routeOnThisHost(route.route) : null;
   if (route && local && deps.deliveryEngine) {
     // The seat moved on, so the earlier prompt's task, if nobody picked it up, closes first: one live task per prompt.
-    await supersedeRelays(deps, row.qitemId, `${dest} moved on to a new prompt`);
+    await supersedeRelays(deps, row.qitemId, `${dest} moved on to a new prompt`, key);
     const result = await deps.deliveryEngine.dispatchEscalation(row,
       `Seat ${dest} is waiting at a new permission prompt; no input was sent`, () => deps.queueRepo.deliveryDrains.holds(dest),
       { key, route: route.route, anchors: route.anchors });
     if (result.decision === "deferred:rig_delivery_drain") return "deferred";
+    // Only a relay actually made marks the prompt handled; otherwise the owner's wake below stays its route, as before.
+    if (result.dispatched) {
     const relayed = [...(row.tags ?? []), key];
     deps.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(relayed), row.qitemId);
     row.tags = relayed;
     appendMarker(deps.queueRepo, row, `${PROMPT_NEW_NOTE}; relayed to ${local} decision=${result.decision}`
       + (result.notificationKey ? ` notification_key=${result.notificationKey}` : ""), true);
     return "recorded";
+    }
   }
   const owner = row.destinationSession;
   const notWoken = owner === dest ? "it is the prompted seat" : knownPerson(deps, owner) ? "it is a person"
@@ -2142,7 +2145,7 @@ function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subje
 /** Relay tasks still open for a prompt alert whose prompt read clear: an answer for that prompt must not be sent. One no agent
  *  has picked up is closed as canceled, so it leaves the conversation's list; one an agent holds keeps its custody and gets the
  *  note. A relay that can't be updated is logged and left as it is; it never stops the prompt pass. */
-async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: string): Promise<void> {
+async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: string, keepOccurrence?: string): Promise<void> {
   const open = deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE state IN ('pending','in-progress','blocked')
       AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`).all(`${RELAY_FOR_PREFIX}${alertId}`) as Array<{ qitem_id: string }>;
   for (const { qitem_id } of open) {
@@ -2151,6 +2154,8 @@ async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: strin
       // Only the episode's own relay (its id, OpenRig as source, its tags); another row that carries the tag is left as it is.
       const key = relay?.tags?.find(t => t.startsWith(RELAY_KEY_PREFIX))?.slice(RELAY_KEY_PREFIX.length);
       if (!relay || !key || !isEpisodeRelay(relay, alertId, key, OPENRIG_SENDER)) continue;
+      // The current prompt's own relay stays: a repeat after an interrupted tick reuses it.
+      if (keepOccurrence && key.endsWith(`|${keepOccurrence}`)) continue;
       const note = `${RETURN_ROUTE_NOTE_PREFIX}superseded: ${why}, so don't send an answer for that prompt. A new prompt gets a new task.`;
       if (deps.queueRepo.listTransitions(qitem_id).some(t => t.transitionNote === note)) continue;
       if (relay.state === "pending") {
