@@ -163,7 +163,9 @@ unseen — which makes messages the one delivery channel that never gets skipped
   uncertain `/compact` write before sending restore input. Draft detection isn't complete.
   Since 0.7.25 a message held because a person was drafting in a seat's input is typed once the
   input is clear: once, in order behind earlier held messages from the same sender. A delivery
-  drain or a pending restore still holds it. A message only queued for the hook bridge survives a
+  drain or a pending restore still holds it, and so does a seat whose typing guard is no longer
+  draft-aware, or a message held for an earlier occupant: `rig seat held-messages <seat>` lists what
+  stays held. A message only queued for the hook bridge survives a
   daemon restart and is delivered once. One that the hook bridge handed back for typing can still
   read `sending` after a daemon crash; it's never sent again, so if it didn't arrive, check the seat
   with `rig capture <seat>` and send it again.
@@ -1858,7 +1860,8 @@ your circumstances is configuration, and the ones that are not, another agent ca
   `rig seat restart` takes `--host <id>`.
 - **`rig provider account add|list|remove`** and **`rig provider assign <rig>`** (since 0.7.25) —
   name a Claude or Codex account by label, then move a whole rig's seats of one provider to it
-  through a plan you read first. `rig provider assign <rig>` shows the plan and its digest, and
+  through a plan you read first. `rig provider assign <rig> --provider claude|codex --account <label>`
+  shows the plan and its digest (without both it refuses before planning), and the same command with
   `--apply --plan <digest>` carries it out one seat at a time, changing nothing unless the plan is
   still the one you reviewed.
 - **`rig provider accounts` / `bindings` / `signals` / `switch`** — which seats are bound to which
