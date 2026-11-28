@@ -68,6 +68,19 @@ describe("the daemon run as the entry (#4101)", () => {
     if (process.platform === "linux") expect(record.pidNamespace).toBe(readlinkSync("/proc/self/ns/pid"));
     entry.child.kill("SIGTERM");
     expect((await entry.exited).code).toBe(0);
+    expect(existsSync(join(scaffold!.openrigHome, "daemon.json")), "a cleanly stopped foreground daemon left its record").toBe(false);
+  }, 120_000);
+
+  it("on shutdown, preserves a record replaced after its publication", async () => {
+    const port = await findFreePort();
+    const entry = runEntry(port);
+    await ready(entry, port);
+    const file = join(scaffold!.openrigHome, "daemon.json");
+    const replacement = JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), startedAt: "2000-01-01T00:00:00.000Z" });
+    writeFileSync(file, replacement);
+    entry.child.kill("SIGTERM");
+    expect((await entry.exited).code).toBe(0);
+    expect(readFileSync(file, "utf8")).toBe(replacement);
   }, 120_000);
 
   it("started by rig daemon start (its launcher's marker), it leaves daemon.json to that launcher", async () => {
@@ -125,6 +138,21 @@ describe("publishDaemonState (#4101)", () => {
     writeFileSync(join(home(), "daemon.json"), before);
     const outcome = publishDaemonState(home(), record(process.pid, 7500));
     expect(outcome).toEqual({ published: false, reason: `it names pid ${other} on port 7433, another process still running` });
+    expect(readFileSync(join(home(), "daemon.json"), "utf8")).toBe(before);
+  });
+
+  it("keeps a live record on the same port at a different bind host", () => {
+    const other = runningProcess();
+    const before = JSON.stringify({ ...record(other, 7500), host: "127.0.0.2" });
+    writeFileSync(join(home(), "daemon.json"), before);
+    expect(publishDaemonState(home(), record(process.pid, 7500)).published).toBe(false);
+    expect(readFileSync(join(home(), "daemon.json"), "utf8")).toBe(before);
+  });
+
+  it("keeps the same numeric pid and endpoint recorded in another pid namespace", () => {
+    const before = JSON.stringify({ ...record(process.pid, 7500), pidNamespace: "pid:[other]" });
+    writeFileSync(join(home(), "daemon.json"), before);
+    expect(publishDaemonState(home(), { ...record(process.pid, 7500), pidNamespace: "pid:[ours]" }).published).toBe(false);
     expect(readFileSync(join(home(), "daemon.json"), "utf8")).toBe(before);
   });
 

@@ -410,10 +410,25 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
     if (!options.asEntry || launcherPublishes) return;
     try {
       const namespace = ownPidNamespace();
-      const outcome = publishDaemonState(OPENRIG_HOME, {
+      const record = {
         pid: process.pid, port: boundPort, host: explicitHost ?? "127.0.0.1", db: dbPath, startedAt: new Date().toISOString(),
         ...(namespace ? { pidNamespace: namespace } : {}),
-      });
+      };
+      const outcome = publishDaemonState(OPENRIG_HOME, record);
+      if (outcome.published) {
+        // Only this entry's publication belongs to it. Leave a launcher's or a later daemon's record alone.
+        const file = path.join(OPENRIG_HOME, "daemon.json");
+        const published = JSON.stringify(record, null, 2);
+        process.once("exit", () => {
+          try {
+            if (fs.readFileSync(file, "utf8") === published) fs.unlinkSync(file);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+              console.error("[openrig] daemon.json cleanup failed:", error instanceof Error ? error.message : String(error));
+            }
+          }
+        });
+      }
       console.log(outcome.published
         ? `[openrig] daemon.json published for pid ${process.pid} on port ${boundPort}${outcome.replacedPid !== undefined ? `, replacing one left by pid ${outcome.replacedPid}` : ""}.`
         : `[openrig] daemon.json not published: ${outcome.reason}. rig status and rig daemon stop read that record.`);

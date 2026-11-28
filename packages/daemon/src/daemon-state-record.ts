@@ -38,15 +38,17 @@ function running(pid: number): boolean {
 }
 
 /** Publishes `record` as `<home>/daemon.json` (a temporary file, then a rename). It replaces a record left by a
- *  process that is gone, or one naming this daemon's own port, which this daemon now holds. It keeps a record naming
- *  another running process on another port, a second daemon of this home, and says so. */
+ *  process that is gone, or one naming this daemon's own host and port in the same pid namespace, which this daemon now holds.
+ *  It keeps a record naming another running process at a different endpoint, and says so. */
 export function publishDaemonState(home: string, record: DaemonStateRecord): { published: true; replacedPid?: number } | { published: false; reason: string } {
   const file = path.join(home, "daemon.json");
   let existing: Partial<DaemonStateRecord> | undefined;
   try { existing = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<DaemonStateRecord>; } catch { /* none, or unreadable */ }
-  const other = existing && Number.isSafeInteger(existing.pid) && existing.pid! > 0 && existing.pid !== record.pid ? existing.pid! : undefined;
-  if (other !== undefined && existing!.port !== record.port) {
-    const sameNamespace = (existing!.pidNamespace ?? record.pidNamespace) === record.pidNamespace;
+  const sameNamespace = (existing?.pidNamespace ?? record.pidNamespace) === record.pidNamespace;
+  const other = existing && Number.isSafeInteger(existing.pid) && existing.pid! > 0
+    && (existing.pid !== record.pid || !sameNamespace) ? existing.pid! : undefined;
+  const ownsEndpoint = sameNamespace && existing?.host === record.host && existing?.port === record.port;
+  if (other !== undefined && !ownsEndpoint) {
     if (!sameNamespace || running(other)) {
       return { published: false, reason: `it names pid ${other} on port ${existing!.port}, another process still running` };
     }
