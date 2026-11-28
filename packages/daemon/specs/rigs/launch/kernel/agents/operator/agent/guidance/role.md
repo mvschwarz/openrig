@@ -301,7 +301,7 @@ configurations, as below; do not take the pin from a cached page summary.
    Their own agent's mode isn't the team's; existing user and project rules
    can still affect the seats. Their yes starts the team; it isn't a yes to
    later prompts.
-   - **A Codex seat with network off can't use `rig` in its sandbox.** `rig`
+   - **A Codex seat with network off can't reach OpenRig from its sandbox.** `rig`
      reaches OpenRig over 127.0.0.1, so in a seat whose `codex_permissions`
      turn network off, every queue read, claim, question and handoff waits
      at its own approval prompt in that seat's terminal. `rig up --plan`

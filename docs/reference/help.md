@@ -167,7 +167,7 @@ return route, each new permission prompt OpenRig's hooks report for that seat re
 task, even when the one before it was answered moments earlier; an earlier task nobody picked up closes. Approvals Codex
 queues from one parallel tool call share one prompt there, so the first of them reaches the conversation. Answer it in that
 seat's terminal, or through the conversation the task names. A Codex seat whose `codex_permissions` turn network off can't
-run `rig` inside its sandbox, so each `rig` call becomes one of these approvals.
+reach the local OpenRig daemon from its sandbox, so daemon-backed `rig` calls become these approvals.
 
 When a Claude seat's conversation is resumed and its latest reply is Claude's login refusal ("Not logged in · Please run
 /login"), the resume keeps the seat for its person and says so, not that the resume failed. Its conversation is kept, and
