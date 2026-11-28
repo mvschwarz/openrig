@@ -877,8 +877,9 @@ export function goldenPathNextSteps(): string[] {
     "     Do not replace a failed desktop action with commands for the person to copy or type",
     "  5. Installing agent: ask the person's goal and project folder, then hand them to the ready operator",
     "     Find operator.agent with rig ps --nodes --rig kernel --json; use its canonicalSessionName",
-    "     By default the person stays with you: hand the goal over as a queue task with a return route, so most of the team's questions come back to you (choice dialogs and other hosts keep their path), and the result is in the handed-over task's resolution",
+    "     By default the person stays with you: hand the goal over as a queue task with a return route, so most of the team's questions come back to you (choice dialogs and other hosts keep their path), and the team sends its result there as a task",
     "     rig queue create --destination <canonicalSessionName> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
+    "     Right after the handover, start the rigs skill's background wait (step 2), and keep it while the work is open, with the openrig plugin too, so the team's questions wake you",
     "     (--return-route self if this session joined); what the task carries: the rigs skill's \"If the person stays with you\"",
     "     Include any choice the person made that the operator must keep, such as a trust or hook-review prompt they declined",
     "     Only if the person chose to answer in the operator pane: rig send it the goal and folder, saying: This is the agent that installed OpenRig. The person will answer in your pane",
@@ -1036,11 +1037,13 @@ tmux scrollback:
       // the primary surface for the new-operator sequence (status/doctor only
       // HINT back to it; the durable reference is docs/reference/getting-started.md).
       // A failed doctor check also leaves setup not ready, so it's named below. So is the port check's warning, though setup
-      // stays ready: the configured port's daemon isn't confirmed as this user's, such as another user's daemon. Provider
+      // stays ready: the configured port's daemon isn't confirmed as this user's, such as another user's daemon. So is a login
+      // shell that doesn't find rig, where an app such as Claude Desktop's Code tab looks it up (a warning only). Provider
       // checks are the setup steps themselves, reused, so they aren't listed twice.
       const stepIds = new Set(result.steps.map(step => step.id));
+      const warnsAtSetup = new Set(["port", "rig_login_shell"]);
       const doctorAttention = result.verification?.checks.filter(check => !stepIds.has(check.name)
-        && (check.status === "fail" || (check.name === "port" && check.status === "warn"))) ?? [];
+        && (check.status === "fail" || (warnsAtSetup.has(check.name) && check.status === "warn"))) ?? [];
       const listChecks = () => {
         for (const check of doctorAttention) {
           console.log(`  ${check.name}: ${check.message}`);
