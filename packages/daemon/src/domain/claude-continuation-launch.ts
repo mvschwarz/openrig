@@ -221,7 +221,7 @@ export function sentClaudeAutoMode(args: string[], seat?: ClaudeSettingsSeat): C
  *  rule lists and permission hook, and the running process keeps everything else. Undefined (a seat without rules)
  *  leaves captured settings as they are. */
 export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefined, fallback: string[], conversation: string, effort?: string | null, posture?: string,
-  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy): string[] {
+  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy, restoreReads: readonly string[] = []): string[] {
   if (!launch?.args) return fallback;
   const ruled = policy === undefined ? [...launch.args] : withPermissions(launch.args, policy, seat) ?? [...launch.args];
   const args = autoMode === undefined ? ruled : withAutoMode(ruled, autoMode, seat) ?? ruled;
@@ -238,7 +238,10 @@ export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefi
     }
     args.push(...posture.split(" "));
   }
-  return [...args, "--resume", conversation];
+  // OpenRig's own Read grants (managedRestoreReadRules), which the captured settings can predate. Claude Code adds
+  // --allowedTools rules to the ones in --settings, whether inline or a file, where a second --settings would replace the
+  // first (2.1.330). The flag takes several values, so it goes just before --resume.
+  return [...args, ...(restoreReads.length ? ["--allowedTools", ...restoreReads] : []), "--resume", conversation];
 }
 
 export function continuationPermission(launch: ClaudeContinuationLaunch): string {

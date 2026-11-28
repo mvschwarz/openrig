@@ -85,3 +85,13 @@ it("names saved posture and model differences without changing the model", () =>
   ]);
   expect(continuationChoiceNotes({ args: [], warnings: [] }, "--permission-mode acceptEdits", "sonnet")).toContain("The running model (no --model flag) is kept instead of the saved model sonnet.");
 });
+
+it("adds OpenRig's own Read grants to a captured launch with --allowedTools, just before --resume", () => {
+  const launch = { args: ["--settings", "/my rules/settings.json", "--model", "opus"], warnings: [] };
+  expect(resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, ["Read(//a/SPEC.md)", "Read(//b/LEARNED.md)"]))
+    .toEqual(["--settings", "/my rules/settings.json", "--model", "opus", "--allowedTools", "Read(//a/SPEC.md)", "Read(//b/LEARNED.md)", "--resume", "same"]);
+  // No grants, no flag; and no capture keeps the generated arguments, which carry the grants in their own --settings.
+  expect(resumedClaudeArguments(launch, [], "same")).toEqual(["--settings", "/my rules/settings.json", "--model", "opus", "--resume", "same"]);
+  expect(resumedClaudeArguments({ warnings: [] }, ["--settings", "generated", "--resume", "same"], "same", undefined, undefined, undefined, undefined, undefined, ["Read(//a/SPEC.md)"]))
+    .toEqual(["--settings", "generated", "--resume", "same"]);
+});
