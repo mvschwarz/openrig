@@ -212,4 +212,24 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(s.calls).toEqual(["paste:hello there", "enter"]);
     expect(result.submission).toBeUndefined();
   });
+  it("a lost Enter while submitting OpenRig's leftover uses the same confirmation and bounded retries", async () => {
+    const s = seat({ lost: 4 });
+    expect(await send(s, ENVELOPE, undefined, () => false)).toMatchObject({ submission: "unconfirmed" });
+    const second = await send(s, "Reply with RECOVERY.", undefined, () => false);
+    expect(second).toMatchObject({ ok: true, submission: "reported", ownPasteSubmitted: true });
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with RECOVERY."]);
+    expect(s.state.pastes).toBe(2);
+  });
+
+  it("an unconfirmed recovery keeps OpenRig's leftover attributed for the following send", async () => {
+    const s = seat({ lost: 6 });
+    await send(s, ENVELOPE, undefined, () => false);
+    expect(await send(s, "Not yet typed.", undefined, () => false)).toMatchObject({ ok: false, sent: false });
+    expect(s.submitted).toEqual([]);
+    const third = await send(s, "Reply with RECOVERED.", undefined, () => false);
+    expect(third).toMatchObject({ ok: true, submission: "reported", ownPasteSubmitted: true });
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with RECOVERED."]);
+    expect(s.state.pastes).toBe(2);
+  });
+
 });

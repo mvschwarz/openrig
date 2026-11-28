@@ -3744,10 +3744,11 @@ export class SessionTransport {
       const nodeId = sessionMeta.nodeId;
       const left = runtime === "claude-code" && nodeId ? this.ownLeftovers.get(nodeId) : undefined;
       if (!nodeId || !left) return false;
+      const readOwn = async () => this.ownTypedText(sessionName, await this.runStage("session_transport.submit_confirm_capture",
+        () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)).catch(() => null),
+        left.text, left.pastedAt);
       const stillOwn = async () => {
-        const seen = await this.ownTypedText(sessionName, await this.runStage("session_transport.submit_confirm_capture",
-          () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)).catch(() => null),
-          left.text, left.pastedAt);
+        const seen = await readOwn();
         return seen === "full" || seen === "collapsed";
       };
       if (left.occupant !== this.currentOccupant(nodeId) || !await stillOwn()) { this.ownLeftovers.delete(nodeId); return false; }
@@ -3760,9 +3761,15 @@ export class SessionTransport {
           if (entered.changed) this.ownLeftovers.delete(nodeId);
           return false;
         }
+        // tmux accepting this Enter is no more proof than for the original send. Keep the leftover attributed until
+        // Claude takes it or its box is clear; another lost Enter must not turn our text into an unrecognised draft.
+        const submission = watch ? await this.confirmTypedSubmission({
+          sessionName, readTarget, text: left.text, pastedAt: left.pastedAt, watch, enter: guardedEnter,
+        }) : undefined;
+        if (!watch) await this.sleep(200);
+        if (submission?.state !== "reported" && await readOwn() !== "clear") return false;
         this.ownLeftovers.delete(nodeId);
         ownLeftoverSubmitted = true;
-        if (!watch || !await watch.wait(SUBMIT_REPORT_FIRST_LOOK_MS)) await this.sleep(200);
         return true;
       } finally {
         watch?.stop();
