@@ -5,7 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { endProbeGroupsOnStartupSignal, stopRuntimeProbes } from "./adapters/bounded-probe-exec.js";
-import { closeHttpServer, createDaemonShutdown, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SHUTDOWN_RECEIPT, occupiedPortGuidance, trackHttpServerResponses } from "./daemon-shutdown.js";
+import { closeHttpServer, createDaemonShutdown, DAEMON_LISTEN_FAILED_EXIT_CODE, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, trackHttpServerResponses } from "./daemon-shutdown.js";
+import { listenerPortHeld, ownPidNamespace, publishDaemonState } from "./daemon-state-record.js";
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
 import { resolveDaemonDbPath } from "./daemon-db-path.js";
@@ -309,20 +310,29 @@ async function isTrustedLocalOrTailnetBind(host: string): Promise<boolean> {
  *  code, without the shutdown, so it writes no shutdown receipt and records no stop. In a multi-bind, a listener
  *  that came up first may have started the monitors; the exit ends them, as the unhandled error did before. Once a
  *  listener is up, its later server errors keep their usual path. */
+function exitListenFailed(code: string, host: string, port: number, guidance: string): never {
+  const address = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+  // Synchronous: the process exits next, and a supervisor's stderr can be an asynchronous pipe.
+  try { fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`); } catch { /* the exit code still says it */ }
+  process.exit(DAEMON_LISTEN_FAILED_EXIT_CODE);
+}
+
 function exitOnListenFailure(server: ServerType, host: string, port: number, portHint: boolean): void {
   const onError = (error: NodeJS.ErrnoException): void => {
     const code = error.code ?? "UNKNOWN";
-    const address = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
-    const guidance = code === "EADDRINUSE" && portHint ? occupiedPortGuidance(port) : error.message;
-    // Synchronous: the process exits next, and a supervisor's stderr can be an asynchronous pipe.
-    try { fs.writeSync(2, `OPENRIG_LISTEN_FAILED ${code} ${address} ${guidance}\n`); } catch { /* the exit code still says it */ }
-    process.exit(DAEMON_LISTEN_FAILED_EXIT_CODE);
+    exitListenFailed(code, host, port, code === "EADDRINUSE" && portHint ? occupiedPortGuidance(port) : error.message);
   };
   server.once("error", onError);
   server.once("listening", () => server.off("error", onError));
 }
 
-export async function startServer(port?: number) {
+/** `asEntry`: this process is the daemon entry itself, run by `rig daemon start` or by a supervisor (#4101). It then
+ *  checks its port before it opens the database, and, unless its launcher publishes daemon.json, publishes its own
+ *  once every listener is up. A caller that imports startServer keeps its own record. */
+export async function startServer(port?: number, options: { asEntry?: boolean } = {}) {
+  const launcherPublishes = process.env[DAEMON_STATE_BY_LAUNCHER_ENV] === "1";
+  // Seats start from this daemon's environment; a daemon one of them runs must not read this launcher's marker.
+  delete process.env[DAEMON_STATE_BY_LAUNCHER_ENV];
   const p = port ?? parseInt(readOpenRigEnv("OPENRIG_PORT", "RIGGED_PORT") ?? "7433", 10);
   const guestPort = process.env.OPENRIG_GUEST_ACTIVITY_PORT ? Number(process.env.OPENRIG_GUEST_ACTIVITY_PORT) : undefined;
   if (guestPort !== undefined && (!Number.isInteger(guestPort) || guestPort < 1 || guestPort > 65535 || guestPort === p))
@@ -390,6 +400,27 @@ export async function startServer(port?: number) {
     // Default path — the plan already computed loopback + tailscale-when-active.
     bindHosts = bindPlan.hosts;
   }
+  // A port another process holds ends this start here, as `rig daemon start` ends it before spawning: the same line
+  // and exit 69, so a supervisor doesn't restart into it, and no database is opened or seat started first.
+  if (options.asEntry && p !== 0 && await listenerPortHeld(bindHosts[0]!, p)) {
+    exitListenFailed("EADDRINUSE", bindHosts[0]!, p, occupiedPortGuidance(p));
+  }
+  let listening = 0;
+  const publishOwnState = (boundPort: number): void => {
+    if (!options.asEntry || launcherPublishes) return;
+    try {
+      const namespace = ownPidNamespace();
+      const outcome = publishDaemonState(OPENRIG_HOME, {
+        pid: process.pid, port: boundPort, host: explicitHost ?? "127.0.0.1", db: dbPath, startedAt: new Date().toISOString(),
+        ...(namespace ? { pidNamespace: namespace } : {}),
+      });
+      console.log(outcome.published
+        ? `[openrig] daemon.json published for pid ${process.pid} on port ${boundPort}${outcome.replacedPid !== undefined ? `, replacing one left by pid ${outcome.replacedPid}` : ""}.`
+        : `[openrig] daemon.json not published: ${outcome.reason}. rig status and rig daemon stop read that record.`);
+    } catch (error) {
+      console.error(`[openrig] daemon.json not published: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
 
   // The fresh-DB Codex probe runs inside createDaemon, before the shutdown handlers below exist.
   const disarmStartupSignals = endProbeGroupsOnStartupSignal();
@@ -431,6 +462,7 @@ export async function startServer(port?: number) {
     const srv = serve({ fetch: app.fetch, port: p, hostname: host }, (info) => {
       recordStartupPhase(deps.slowOpRecorder, endBind());
       console.log(`OpenRig daemon listening on http://${host}:${info.port}`);
+      if (++listening === bindHosts.length) publishOwnState(info.port);
       if (!monitorsStarted) {
         monitorsStarted = true;
         contextMonitor.start();
@@ -567,5 +599,5 @@ if (isDirectRun) {
   // environment to every seat, so drop the launching session's identity.
   const removed = removeParentSessionEnv(process.env);
   if (removed.length) console.log(`[openrig] Seats will not inherit the launching session's ${removed.join(", ")}.`);
-  startServer();
+  startServer(undefined, { asEntry: true });
 }
