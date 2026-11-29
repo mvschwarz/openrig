@@ -278,7 +278,8 @@ export interface HermeticScaffold {
   env: Record<string, string | undefined>;
   /** Remove the scaffold root. Idempotent. */
   cleanup(): void;
-  /** A process may still be using the scaffold: every later cleanup() removes nothing and throws `cause`. */
+  /** A process may still be using the scaffold: every later cleanup() removes nothing and throws `cause`, and the
+   *  test setup leaves it in place when the worker exits. */
   retain(cause: unknown): void;
 }
 
@@ -455,7 +456,12 @@ exec tmux -S ${shellQuote(tmuxSocketPath)} "$@"
     tmuxTmpDir,
     tmuxSocketPath,
     env,
-    retain(cause) { cleanupFailure ??= { cause }; },
+    retain(cause) {
+      cleanupFailure ??= { cause };
+      // The shared test setup's exit cleanup leaves a folder with this marker in place.
+      try { writeFileSync(join(root, ".openrig-retained"), `${cause instanceof Error ? cause.message : cause}\n`); }
+      catch { /* the root is gone or unwritable: there is nothing more to keep */ }
+    },
     cleanup() {
       // A later call cannot bypass failed process settlement just because the socket is gone.
       if (cleanupFailure) throw cleanupFailure.cause;

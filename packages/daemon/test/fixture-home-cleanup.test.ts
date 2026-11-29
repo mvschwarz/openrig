@@ -132,6 +132,32 @@ describe("fixture homes are removed when the worker exits", () => {
     }
   });
 
+  // A vitest worker ends by exiting or by SIGTERM; a retained scaffold has to outlast both.
+  it.each(["exit", "SIGTERM"] as const)("keeps a retained scenario scaffold past the worker's %s, and removes the rest", async (end) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fixture-home-retain-"));
+    roots.push(tmp);
+    const child = spawn(process.execPath, [
+      "--import", createRequire(import.meta.url).resolve("tsx"),
+      path.join(import.meta.dirname, "fixtures/fixture-home-child.ts"), end === "exit" ? "exit" : "wait", "retain",
+    ], { stdio: ["ignore", "pipe", "inherit"], env: { PATH: process.env.PATH, TMPDIR: tmp } });
+    try {
+      let output = "";
+      child.stdout!.on("data", (chunk: Buffer) => {
+        output += String(chunk);
+        if (end === "SIGTERM" && output.includes("\n")) child.kill(end);
+      });
+      await new Promise((resolve) => child.once("close", resolve));
+      const { openrigHome, home, tmpdir, scratch, retained, released } = JSON.parse(output.trim().split("\n").pop()!);
+      expect(path.dirname(retained)).toBe(tmpdir);
+      expect(fs.readFileSync(path.join(retained, ".openrig-retained"), "utf-8")).toBe("daemon not confirmed stopped\n");
+      expect(fs.existsSync(path.join(retained, "openrig-home"))).toBe(true);
+      expect(fs.readdirSync(tmpdir)).toEqual([path.basename(retained)]);
+      for (const gone of [released, scratch, openrigHome, home]) expect(fs.existsSync(gone), gone).toBe(false);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  }, 65_000);
+
   it("leaves a fixture home it only reused, which belongs to whoever made it", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fixture-home-parent-"));
     roots.push(tmp);

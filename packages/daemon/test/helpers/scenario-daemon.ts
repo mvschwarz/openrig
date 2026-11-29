@@ -166,16 +166,23 @@ export async function spawnScenarioDaemon(
   // Release the scaffold and rethrow the failure that got us here, with anything left over noted on it.
   const abandon = (error: unknown, unconfirmed?: string): never => {
     let left: string | undefined;
+    let retain = unconfirmed !== undefined;
+    let cause = error;
     if (unconfirmed) {
-      // A caller that cleans up whenever it got no handle gets this same error back, and nothing is removed.
-      scaffold.retain(error);
-      left = `the daemon is not confirmed stopped (${unconfirmed}). Its records are under ${scaffold.root}, ` +
-        "which test setup may remove when the worker exits";
+      left = `the daemon is not confirmed stopped (${unconfirmed}). Its records are kept under ${scaffold.root}; ` +
+        "remove that folder once the process is gone";
     } else {
       try { scaffold.cleanup(); }
-      catch (cleanupError) { left = `scaffold cleanup failed: ${(cleanupError as Error).message}`; }
+      catch (cleanupError) {
+        retain = true;
+        cause = cleanupError;
+        left = `scaffold cleanup failed: ${(cleanupError as Error).message}`;
+      }
     }
     if (left && error instanceof Error) error.message += `\nAfter the failed start, ${left}.`;
+    // After the note, so the marker in a retained scaffold carries it. A caller that cleans up whenever it got no
+    // handle gets this same failure back, and nothing is removed.
+    if (retain) scaffold.retain(cause);
     throw error;
   };
 
