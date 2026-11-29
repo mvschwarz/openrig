@@ -290,8 +290,10 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
     when its latest session is marked stopped on purpose, as on main. `rig seat stop` and `rig down` mark it, and so do
     the pool's own stops, so a compensating stop that a daemon exit cut off before the pool recorded it, followed by a
     `rig up` that didn't relaunch the node, also leaves the slot `live`. The gone drain's own stop of an agent whose
-    tmux session was still there, cut off the same way, also leaves it `live`. A held `live` slot is not read this way:
-    only a later change on its node ends its hold (see *A held slot and a later change*).
+    tmux session was still there, cut off the same way, also leaves it `live`. A pool stop that fails before any effect
+    (nothing was detached or killed) puts its request back, even on a session that had already `exited`, so the next
+    evaluation tries again. A held `live` slot is not read this way: only a later change on its node ends its hold (see
+    *A held slot and a later change*).
   - *How to keep an agent down.* Stop it with `rig seat stop`: outside a drain its slot stays `live`, and the pool
     neither drains nor relaunches it (an agent relaunched by hand on a `drained` slot can still be brought back by that
     slot's comeback). An agent that exits on its own is drained and can be brought back or replaced; to keep the pool
