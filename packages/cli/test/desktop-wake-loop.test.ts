@@ -5,7 +5,7 @@ import { describe, it, type TestContext } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
 import { serve, type ServerType } from "@hono/node-server";
@@ -34,7 +34,25 @@ async function fixture(onTestFinished: TestContext["onTestFinished"]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wake-loop-"));
   let db: Database.Database | undefined;
   let server: ServerType | undefined;
+  // Loops still running, each the leader of its own process group, so `sh`, the `rig` it is polling with and `sleep`
+  // end together. A failed or timed-out test leaves one behind, and a stuck poll isn't bounded by MAX.
+  const running = new Map<ChildProcess, Promise<unknown>>();
   onTestFinished(async () => {
+    // Loops first. One that isn't confirmed stopped fails the test here and keeps the server, database and root.
+    for (const [child, closed] of running) {
+      let killError = "";
+      try { process.kill(-child.pid!, "SIGKILL"); } catch (error) { killError = ` (kill: ${(error as Error).message})`; }
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<"late">((resolve) => { timer = setTimeout(resolve, 5_000, "late"); });
+      const outcome = await Promise.race([closed, late]);
+      clearTimeout(timer);
+      if (outcome === "late") {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+        throw new Error(`wake loop ${child.pid} is not confirmed stopped${killError}; ${root} is kept`);
+      }
+    }
     try {
       if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
     } finally {
@@ -81,12 +99,17 @@ async function fixture(onTestFinished: TestContext["onTestFinished"]) {
     };
     if (seat) env.OPENRIG_SESSION_NAME = seat;
     const started = Date.now();
-    return new Promise<{ code: number | null; stdout: string; seconds: number }>((resolve) => {
-      const child = spawn("sh", ["-c", shippedLoop()], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("sh", ["-c", shippedLoop()], { env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const result = new Promise<{ code: number | null; stdout: string; seconds: number }>((resolve) => {
       let stdout = "";
       child.stdout.on("data", (chunk) => { stdout += String(chunk); });
-      child.on("close", (code) => resolve({ code, stdout, seconds: (Date.now() - started) / 1000 }));
+      child.on("close", (code) => {
+        running.delete(child);
+        resolve({ code, stdout, seconds: (Date.now() - started) / 1000 });
+      });
     });
+    running.set(child, result);
+    return result;
   }
 
   const assign = (destination: string) => queue.create({
