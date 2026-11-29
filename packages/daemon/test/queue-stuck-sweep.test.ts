@@ -3072,7 +3072,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
           .not.toMatch(/unclaimed|decision/i);
         expect.soft(view!.laterBackstop?.mechanism ?? "", `F2: ${phase} ${surface} has no later claim promise`).not.toMatch(/unclaimed|decision/i);
       }
-      expect(db.serialize()).toEqual(beforeRead);
+      expect(db.serialize().equals(beforeRead), `${phase}: reads must not change any database byte`).toBe(true);
       expect(shown).toMatchObject({ body: row.body, state: "pending", humanIntent: "update", claimedAt: null });
       expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId)).toEqual(stored);
       expect(await findingsFor(row.qitemId)).toEqual([]);

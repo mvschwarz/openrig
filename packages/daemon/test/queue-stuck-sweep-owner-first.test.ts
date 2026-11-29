@@ -75,8 +75,8 @@ describe("#331 stall findings reach a capable owner first", () => {
     expect(finding!.body).toContain("- messages held for it: 2 (rig seat held-messages worker@r)");
     expect(finding!.body).toContain("- context: 41% used, 59% remaining, sampled 2026-11-29T06:00:00.000Z from claude_statusline_json");
     expect(finding!.body).toContain(`You hold ${row.qitemId}, so this comes to you first.`);
-    expect(finding!.body).toContain(`still stuck 30 min after this finding was filed, the sweep hands this finding to orch@r, once.`);
-    expect(finding!.body).toContain(`If ${row.qitemId}'s work was folded into another row, close or hand off ${row.qitemId} itself`);
+    expect(finding!.body).toContain(`this finding moves once to orch@r`);
+    expect(finding!.body).toContain(`If you're still working on ${row.qitemId}, one note on that row answers this alert.`);
   });
 
   it("an unanswered finding moves once to the parent route after the bound, and never again", async () => {
@@ -119,24 +119,111 @@ describe("#331 stall findings reach a capable owner first", () => {
     expect(open(await findingsFor(row.qitemId))).toHaveLength(0);
   });
 
-  it("picking the finding up counts as an answer", async () => {
+  it("claiming a finding does not hide an unanswered task after the bound", async () => {
     const row = await stalledClaim();
     await sweep();
     const [finding] = await findingsFor(row.qitemId);
     repo.claim({ qitemId: finding!.qitemId, destinationSession: "worker@r" });
     ageFinding(finding!.qitemId, 31);
     await sweep();
-    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "in-progress", destinationSession: "worker@r" });
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "handed-off" });
+    expect(open(await findingsFor(row.qitemId))).toEqual([expect.objectContaining({ destinationSession: "orch@r", handedOffFrom: finding!.qitemId })]);
   });
 
   it("with no parent route, the finding stays with the owner past the bound, and says so", async () => {
     const row = await stalledClaim();
     await sweep({ resolveOrchestrator: () => null });
     const [finding] = await findingsFor(row.qitemId);
-    expect(finding!.body).toContain("No parent route is declared for worker@r, so this finding stays with you.");
+    expect(finding!.body).toContain("No other escalation recipient is available for worker@r, so this finding stays with you.");
     ageFinding(finding!.qitemId, 31);
     await sweep({ resolveOrchestrator: () => null });
     expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "pending", destinationSession: "worker@r" });
+  });
+
+  it.each(["stopped", "missing", "needs-input"])("a claimed finding moves immediately when its owner becomes %s", async (condition) => {
+    const row = await stalledClaim();
+    await sweep();
+    const [finding] = await findingsFor(row.qitemId);
+    repo.claim({ qitemId: finding!.qitemId, destinationSession: "worker@r" });
+    const classify = repo.classifyDestinationOf.bind(repo);
+    if (condition === "stopped") vi.spyOn(repo, "classifyDestinationOf").mockImplementation(((dest: string) =>
+      dest === "worker@r" ? { class: "unroutable", stopped: true, teaching: "stopped" } : classify(dest)) as never);
+    if (condition === "needs-input") activity.needsInput = { count: 1, reason: "permission_prompt" };
+    await sweep({ sessionConfirmedMissing: (s: string) => condition === "missing" && s === "worker@r" });
+    expect(repo.getById(finding!.qitemId)!.state).toBe("handed-off");
+    expect(open(await findingsFor(row.qitemId))).toEqual([expect.objectContaining({ destinationSession: "orch@r" })]);
+  });
+
+  it.each(["stalled", "overdue"])("a note between passes resets the unanswered interval for a %s claim", async (kind) => {
+    const row = await stalledClaim();
+    if (kind === "overdue") {
+      activity.activity = "working";
+      db.prepare("UPDATE queue_items SET closure_required_at = ? WHERE qitem_id = ?").run(minutesAgo(45), row.qitemId);
+    }
+    await sweep();
+    const [finding] = await findingsFor(row.qitemId);
+    ageFinding(finding!.qitemId, 31);
+    await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "answer: still investigating" });
+    // The normal five-minute sweep can miss the three-minute pickup grace.
+    const answer = repo.transitionLog.listForQitem(row.qitemId).at(-1)!;
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE transition_id = ?").run(minutesAgo(5), answer.transitionId);
+    await sweep();
+    expect(repo.getById(finding!.qitemId)).toMatchObject({ state: "pending", destinationSession: "worker@r" });
+    // A note does not cancel an overdue deadline, nor hide the next genuine silence.
+    ageFinding(finding!.qitemId, 65);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE transition_id = ?").run(minutesAgo(31), answer.transitionId);
+    await sweep();
+    expect(repo.getById(finding!.qitemId)!.state).toBe("handed-off");
+  });
+
+  it("a stopped owner without an orchestrator reaches the recovery agent even before any failed wake", async () => {
+    const row = await stalledClaim();
+    const classify = repo.classifyDestinationOf.bind(repo);
+    vi.spyOn(repo, "classifyDestinationOf").mockImplementation(((dest: string) =>
+      dest === "worker@r" ? { class: "unroutable", stopped: true, teaching: "stopped" } : classify(dest)) as never);
+    await sweep({ resolveOrchestrator: () => null, resolveRecoveryAgentSeat: () => "operator@r", sessionConfirmedMissing: () => false });
+    expect(open(await findingsFor(row.qitemId))).toEqual([expect.objectContaining({ destinationSession: "operator@r" })]);
+  });
+
+  it("an owner waiting on input without an orchestrator reaches the recovery agent", async () => {
+    const row = await stalledClaim();
+    activity.needsInput = { count: 1, reason: "permission_prompt" };
+    await sweep({ resolveOrchestrator: () => null, resolveRecoveryAgentSeat: () => "operator@r" });
+    expect(open(await findingsFor(row.qitemId))).toEqual([expect.objectContaining({ destinationSession: "operator@r" })]);
+  });
+
+  it("the unanswered interval and the one move survive repository restart", async () => {
+    const row = await stalledClaim();
+    await sweep();
+    const [finding] = await findingsFor(row.qitemId);
+    const restart = () => {
+      const bytes = db.serialize();
+      db.close();
+      db = new Database(bytes);
+      repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+      repo.attachOutbox(new OutboxHandler(db));
+      repo.attachActivityReader(() => ({ ...activity, decidedBy: "self-report" }) as never);
+    };
+    ageFinding(finding!.qitemId, 29);
+    restart();
+    await sweep();
+    expect(repo.getById(finding!.qitemId)!.state).toBe("pending");
+    ageFinding(finding!.qitemId, 31);
+    restart();
+    await sweep();
+    const [successor] = open(await findingsFor(row.qitemId));
+    expect(successor).toMatchObject({ destinationSession: "orch@r", handedOffFrom: finding!.qitemId });
+    ageFinding(successor!.qitemId, 120);
+    restart();
+    await sweep();
+    expect(open(await findingsFor(row.qitemId))).toEqual([expect.objectContaining({ qitemId: successor!.qitemId })]);
+  });
+
+  it("unknown activity still delivers; high context alone does not route the finding away", async () => {
+    repo.attachActivityReader(() => null);
+    const row = await stalledClaim();
+    await sweep({ seatEvidence: () => ({ ...evidence(), context: { ...evidence().context, usedPercentage: 99, remainingPercentage: 1 } }) });
+    expect(open(await findingsFor(row.qitemId))).toEqual([expect.objectContaining({ destinationSession: "worker@r" })]);
   });
 
   it("an owner waiting on a person can't act on a finding: its parent route gets it at once", async () => {
@@ -201,7 +288,7 @@ describe("#331 stall findings reach a capable owner first", () => {
   });
 
   it("an overdue claim's finding goes to its owner first too, and moves once when unanswered", async () => {
-    const row = await stalledClaim(10);
+    const row = await stalledClaim(60);
     db.prepare("UPDATE queue_items SET closure_required_at = ? WHERE qitem_id = ?").run(minutesAgo(5), row.qitemId);
     activity = { activity: "working", needsInput: { count: 0, reason: null } };
     await sweep();

@@ -195,13 +195,18 @@ Findings about a claim (`stalled-after-claim` and `overdue-claim`) go to the cla
 context. They go to the owner's orchestrator (its `delegates_to` parent, or its `escalates_to` route) at once when the
 owner is waiting on input, when it is a seat stopped on purpose, and when it is confirmed missing (past a missing
 orchestrator, to the operator agent, the operator seat, then the row's creator). The finding
-tells the owner to answer on the row itself and says who hears next. An owner's finding that is still unclaimed after
-the wake ladder's suppression window (30 min by default), on a row that is still stuck, is handed once to that
-orchestrator; with none it stays with the owner. Any queue change on the row answers it, since it moves the stall
-anchor and the sweep closes the finding. Working activity holds a claim off `stalled-after-claim` only up to
+tells the owner to answer on the task row itself and says who hears next. If the task remains unanswered for 30 min
+by default, its pending or claimed finding is handed once to that orchestrator; with none it stays with the owner.
+Claiming the finding alone does not answer the task. A meaningful queue change on the task restarts this answer window,
+including when it lands between sweep passes. A note does not change an accepted closure deadline: an overdue task
+still needs to be parked, handed off or closed. The finding closes when its underlying condition ends.
+The answer window uses the existing wake-retry suppression bound (the greater of 30 min or twice
+`queue.wake_retry_interval_seconds`), with no new setting.
+Working activity holds a claim off `stalled-after-claim` only up to
 `WORKING_ACTIVITY_CEILING_MINUTES` (`queue-pickup.ts`, the workflow deadline's 4 h fallback) from the claim's last
-meaningful change. Other repeated detections reuse the existing finding without changing its route; when the source
-condition resolves, the sweep closes its own finding.
+meaningful change. A still-working owner can answer with one note on the task.
+If work was folded into another row, the original still needs an explicit close or handoff; mentioning it elsewhere
+does not close it. Other repeated detections reuse the existing finding without changing its route.
 Previously, falling out of a reporting query could itself close a delivery or
 unclaimed finding. An unconfirmed retry, a fresh human-notification post window,
 an unreadable human registry or a larger reporting-age setting could therefore

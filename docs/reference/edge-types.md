@@ -45,7 +45,8 @@ All other edge kinds (`can_observe`, `collaborates_with`, `escalates_to`) do NOT
 `delegates_to` also names a seat's orchestrator for the queue: the source of the `delegates_to` edge into a seat. The
 wake ladder escalates an unacknowledged row to that orchestrator, and stuck-row findings and recovery go to it. A
 finding about a claimed row goes to the row's owner first, and to the orchestrator when the owner can't act on it
-(waiting on input, missing or stopped) or hasn't answered it within the wake ladder's suppression window. A seat
+(waiting on input, missing or stopped) or has left the task unanswered for 30 min by default (the greater of 30 min or twice
+`queue.wake_retry_interval_seconds`). Claiming the finding alone does not answer the task. A seat
 with no incoming `delegates_to` edge has no default orchestrator. A seat with several incoming `delegates_to` edges has
 no single orchestrator either: its recovery goes to its declared `escalates_to` destination, or keeps the existing
 fallback, and the recovery says the parents were ambiguous. `spawned_by` plays no part here.
