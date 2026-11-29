@@ -144,6 +144,8 @@ unseen — which makes messages the one delivery channel that never gets skipped
   can't be read, and so is one to a Claude seat whose hook just reported it running while its
   screen shows an MCP enablement menu, a question or a permission prompt: read it with
   `rig capture` and get the question answered instead of retrying.
+  Claude's `AskUserQuestion` dialog is the exception: a `rig send` while it's open can become its
+  answer, so capture the seat first.
   `--wait-for-idle N` waits before it takes the seat's delivery lease, so other sends and wakes to
   that seat aren't held behind it; N is a deadline from the start of the wait.
   Over `--host` to an http-registered host, a send that may have reached the remote reads

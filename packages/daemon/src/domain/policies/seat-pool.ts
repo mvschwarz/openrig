@@ -8,8 +8,8 @@
 // messages, the waiting rows) and applies the plan.
 //
 // The `seat-pool` watchdog policy, at the end of this file, is the job's side. It hands each evaluation to the
-// executor it is given, which reads the pool, applies the holds and moves waiting rows. The watchdog engine does not run
-// it until the activation change arms the job.
+// executor it is given, which reads the pool, applies the holds and moves waiting rows. The daemon hands it to the
+// watchdog engine only when the job is armed (see seat-pool-registration.ts).
 //
 // The rules are the agreed sizing for Piece 1:
 //   L (live)      agents in phase `live` whose session runs;

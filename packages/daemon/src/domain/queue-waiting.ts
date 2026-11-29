@@ -1,3 +1,4 @@
+import { SessionRegistry } from "./session-registry.js";
 import { resolveEscalationOwner, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { isTypedGateBlocker } from "./queue-blocker.js";
 import type Database from "better-sqlite3";
@@ -57,6 +58,19 @@ export function lastMeaningfulTransition(db: Database.Database, id: string): { i
     WHERE t.qitem_id = ? AND ${meaningfulTransitionPredicate(hasWakes)}
     ORDER BY t.transition_id DESC LIMIT 1`).get(id) as { transition_id: number; ts: string } | undefined;
   return row ? { id: row.transition_id, at: row.ts } : null;
+}
+
+/** When this session last read its own pending queue, as the list route records it (queue_inbox_checkins): availability,
+ *  never a receipt or pickup of any row. None recorded, or a record that can't be read, is null. */
+export function lastInboxCheckInAt(db: Database.Database, session: string): string | null {
+  try {
+    // The list route records its sender spelling, which can be a current alias of the row's destination. Use the same
+    // equivalence as QueueRepository.lastInboxCheckIn; a reused physical name must not lend another occupant its grace.
+    const names = [...new Set([session, ...new SessionRegistry(db).sessionAddresses(session)])];
+    const row = reusedStatement(db, `SELECT MAX(checked_at) AS at FROM queue_inbox_checkins WHERE session IN (${names.map(() => "?").join(",")})`)
+      .get(...names) as { at: string | null } | undefined;
+    return row?.at ?? null;
+  } catch { return null; }
 }
 
 /** lastMeaningfulTransition for many rows in one read: one indexed newest-first lookup per requested id.

@@ -96,6 +96,11 @@ describe("which Claude seats load the vendored plugin", () => {
       expect(vendoredCorePluginDir()).not.toContain(":");
       expect(deps.runtimeSessionEnv?.["claude-code"]).toBeUndefined();
       expect(deps.runtimeSessionEnv?.codex).toBeUndefined();
+      const scripts = join(vendoredCorePluginDir()!, "hooks", "scripts");
+      expect(require(join(scripts, "permission-answer.cjs")).WINDOW_SECONDS).toBe(86400);
+      expect(require(join(scripts, "permission-request-id.cjs")).permissionRequestId(
+        { nodeId: "node-1", generation: "gen-1" }, { nativeRef: "claude-session-1", requestId: "request-1" },
+      )).toBe("qitem-runner-permission-24f300c2040092ae72b93ca9");
     } finally {
       db.close();
     }
