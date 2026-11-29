@@ -341,6 +341,34 @@ function claudeRestrictionValueEnd(args: string[], index: number): number | null
   return end > index ? end : null;
 }
 
+// #4109: OpenRig's own restore Read grants, which a continuation adds as `--allowedTools` values just before `--resume`
+// (resumedClaudeArguments, from managedRestoreReadRules). Read the same way by both selectors; none names a conversation.
+// Only OpenRig's exact form is read: `Read(/` and an absolute path in OpenRig's escaping, where every `\ * ? [ ] ( ) ! { }`
+// of the path is backslash-escaped and only OpenRig's own `*` wildcards stay bare, closed by the first unescaped `)`.
+// `ps` drops argument boundaries, so a path with a space spans tokens; a token inside a grant that opens with `-` leaves
+// it unread, so no text there can pass for an identity option. Any other rule (Bash, relative, another tool, unescaped)
+// and a bare tool name stay no proof. Returns the index of the last value; null when a value is missing or isn't
+// OpenRig's form; undefined when the argument isn't `--allowedTools`.
+const OPENRIG_READ_GRANT = /^Read\(\/\/(?:\\[\\*?[\]()!{}]|[^\\?[\]()!{}])*\)$/;
+const closesGrant = (token: string): boolean => token.endsWith(")") && (token.slice(0, -1).match(/\\*$/)![0].length % 2 === 0);
+
+function claudeOwnReadGrantsEnd(args: string[], index: number): number | null | undefined {
+  const match = args[index]!.match(/^(?:--allowedTools|--allowed-tools)(?:=([\s\S]*))?$/);
+  if (!match) return undefined;
+  if (match[1] !== undefined) return OPENRIG_READ_GRANT.test(match[1]) ? index : null;
+  let end = index;
+  while (end + 1 < args.length && !args[end + 1]!.startsWith("-")) {
+    let last = end + 1;
+    while (!closesGrant(args[last]!)) {
+      last += 1;
+      if (last >= args.length || args[last]!.startsWith("-")) return null;
+    }
+    if (!OPENRIG_READ_GRANT.test(args.slice(end + 1, last + 1).join(" "))) return null;
+    end = last;
+  }
+  return end > index ? end : null;
+}
+
 /** The conversation a parsed Claude argv names. A fork's --resume names its parent, so with
  *  --fork-session only the fork's own --session-id names it, and both must be present. Without
  *  --fork-session one identity names it and two prove nothing. undefined: no positive proof. */
@@ -404,6 +432,9 @@ function claudeArgvIds(args: string[]): { ids: ClaudeArgvIds; fork: boolean } | 
     const restrictionEnd = claudeRestrictionValueEnd(args, index);
     if (restrictionEnd === null) return null;
     if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
+    const grantsEnd = claudeOwnReadGrantsEnd(args, index);
+    if (grantsEnd === null) return null;
+    if (grantsEnd !== undefined) { index = grantsEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }
     const identity = arg.match(/^--(session-id|resume)(?:=(.*))?$/);
     if (!identity) return null; // Unknown argv is not positive identity proof.
@@ -454,6 +485,9 @@ function claudeSessionIdentity(args: string[]): string | null | { unparsed: true
     const restrictionEnd = claudeRestrictionValueEnd(args, index);
     if (restrictionEnd === null) return unparsed;
     if (restrictionEnd !== undefined) { index = restrictionEnd; continue; }
+    const grantsEnd = claudeOwnReadGrantsEnd(args, index);
+    if (grantsEnd === null) return unparsed;
+    if (grantsEnd !== undefined) { index = grantsEnd; continue; }
     if (arg === "--fork-session") { fork = true; continue; }
     const identity = arg.match(/^--(session-id|resume)(?:=(.*))?$/);
     if (!identity) return unparsed; // Unknown argv is not positive identity proof.
