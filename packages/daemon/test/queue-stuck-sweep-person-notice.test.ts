@@ -42,11 +42,12 @@ describe("stuck sweep: a finding about a person's own row that comes back to the
       .run(new Date().toISOString(), result, row.qitemId);
     return row;
   }
-  /** A finding that comes back to the person as before: an ask, from the row's creator, that tells them what to do. */
+  /** A finding that comes back to the person as before: an ask (a decision), from the row's creator, that tells them what
+   *  to do. */
   const expectAsk = (finding: QueueItem, person: string) => {
     expect(finding.destinationSession).toBe(person);
     expect(finding.sourceSession).toBe(person);
-    expect(finding.humanIntent ?? null).toBeNull();
+    expect(finding.humanIntent).toBe("decision");
     expect(finding.body).not.toContain("This is a notice from OpenRig");
   };
   const findingFor = (row: QueueItem): QueueItem => {

@@ -55,6 +55,13 @@ export {
 
 export type HumanIntent = "decision" | "update";
 
+/** The intent a row addressed to a person carries when its creator chose none: `decision`, as every reader of a missing
+ *  intent already treats it (omission has always meant a decision), so the stored field says what the queue does. A row
+ *  for an agent carries none: intent means nothing there, and the create refuses one. */
+export function defaultHumanIntent(destination: string): HumanIntent | null {
+  return isHumanSeatSessionRef(destination) ? "decision" : null;
+}
+
 /** #48: where a page of owed sender notices ended, in the selector's order. */
 export interface OwedNoticeCursor { ts: string; rowid: number }
 
@@ -3510,7 +3517,7 @@ export class QueueRepository {
     this.persistEvidenceRef(id, input.evidenceRef ?? null, input.evidenceRefRoots);
     if (this.hasHumanIntentColumn) {
       this.db.prepare("UPDATE queue_items SET human_intent = ?, human_detail = ? WHERE qitem_id = ?")
-        .run(input.humanIntent ?? null, input.humanDetail ?? null, id);
+        .run(input.humanIntent ?? defaultHumanIntent(input.destinationSession), input.humanDetail ?? null, id);
     }
     const replyTo = input.replyTo
       ?? (input.inboundReplyTo != null && this.hasReplyToColumn && this.getById(input.inboundReplyTo) ? input.inboundReplyTo : null);
@@ -3794,6 +3801,7 @@ export class QueueRepository {
 
       this.persistSummary(newId, input.summary ?? null);
       this.persistEvidenceRef(newId, input.evidenceRef ?? null, input.evidenceRefRoots);
+      this.persistDefaultHumanIntent(newId, input.toSession);
       // The goal's return route goes with the work, as its body does.
       this.persistReturnRoute(newId, source.returnRoute ?? null, source.returnRouteBasis ?? null);
       this.persistMintingGeneration(newId, input.fromSession);
@@ -3981,6 +3989,7 @@ export class QueueRepository {
 
       this.persistSummary(newId, input.summary ?? null);
       this.persistEvidenceRef(newId, input.evidenceRef ?? null, input.evidenceRefRoots);
+      this.persistDefaultHumanIntent(newId, input.toSession);
       // The goal's return route goes with the work, as its body does.
       this.persistReturnRoute(newId, source.returnRoute ?? null, source.returnRouteBasis ?? null);
       this.persistMintingGeneration(newId, input.fromSession);
@@ -7460,6 +7469,13 @@ export class QueueRepository {
       current = current.handedOffFrom ? this.getById(current.handedOffFrom) : null;
     }
     return null;
+  }
+
+  /** A handoff's successor to a person is a new ask: it carries `decision`, as a create with no chosen intent does. */
+  private persistDefaultHumanIntent(qitemId: string, destination: string): void {
+    const intent = defaultHumanIntent(destination);
+    if (!this.hasHumanIntentColumn || !intent) return;
+    this.db.prepare("UPDATE queue_items SET human_intent = ? WHERE qitem_id = ? AND human_intent IS NULL").run(intent, qitemId);
   }
 
   private persistSummary(qitemId: string, summary: string | null): void {
