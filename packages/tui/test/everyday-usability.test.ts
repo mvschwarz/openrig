@@ -73,9 +73,10 @@ describe("registry-backed command completion", () => {
     const { snapshot, view } = fixture();
     const h = snapshot.hosts[0]!; const r = h.rigs[0]!;
     const a = r.pods[0]!.agents[0]!;
-    snapshot.hosts.push({ ...h, name: "second-host" });
+    snapshot.hosts.push({ ...h, name: "second-host", rigs: [{ ...r, pods: [{ ...r.pods[0]!, agents: [a] }] }] });
     const candidates = completeCommand("agent ", { snapshot, state: view.get() }).candidates;
     expect(candidates).not.toContain(a.name);
+    expect(candidates).toContain(r.pods[0]!.agents[1]!.name);
     for (const name of candidates) { view.dispatch(parseCommand(`agent ${name}`)); expect(view.get().lastError).toBeNull(); }
   });
   it("does not complete unavailable commands in recovery", () => {
