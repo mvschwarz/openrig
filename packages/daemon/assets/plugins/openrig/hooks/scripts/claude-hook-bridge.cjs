@@ -697,7 +697,8 @@ function codexStart({ input = {}, deps = {} } = {}) {
   const now = deps.now ?? Date.now;
   const ended = state.exists("stop.json");
   state.remove("stop.json");
-  const pointed = state.read("watcher-owner.json", {}).file;
+  const priorOwner = state.read("watcher-owner.json", {});
+  const pointed = priorOwner.file;
   const owner = typeof pointed === "string" ? pointed : "";
   const current = owner ? state.read(owner, {}) : {};
   // A restart may resume before the old watcher exits. Keep it only while it belongs to this server, and never after
@@ -712,19 +713,39 @@ function codexStart({ input = {}, deps = {} } = {}) {
   // Publish before spawn: a slow child's first write and a late launcher's return cannot displace a replacement.
   const watcherFile = `watcher-${randomUUID()}.json`;
   let published;
-  try { published = (deps.publish ?? state.publish)("watcher-owner.json", { file: watcherFile }); }
+  try { published = (deps.publish ?? state.publish)("watcher-owner.json", { file: watcherFile, pending: true, previous: owner }); }
   catch (error) { published = { ok: false, detail: oneLine(error?.message) }; }
   if (!published?.ok) state.log(`owner pointer not written: ${published?.detail ?? "unknown write failure"}`);
   // If publication failed, an unchanged predecessor is not proof that this new watcher was superseded.
   // A later distinct publication still supersedes it. Broken storage can leave overlapping helpers until then.
   const unpublishedOwner = published?.ok ? "" : owner;
   const spawn = deps.spawn ?? require("node:child_process").spawn;
-  const child = spawn(process.execPath, [__filename, "codex-watch", sessionId, typeof input.transcript_path === "string" ? input.transcript_path : "",
-    String(codex?.pid || 0), codex?.start ?? "", watcherFile, unpublishedOwner], { detached: true, stdio: "ignore", env, cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : undefined });
-  // Transitional signal for a pre-fix watcher. Modern children never consult this record.
-  state.write("watcher.json", { pid: child.pid, beat: now(), codexPid: codex?.pid || 0, codexPidStart: codex?.start ?? "" });
+  // Keep the predecessor serving until Node confirms the spawn. On error restore only this attempt's pointer:
+  // another SessionStart may already have published a newer owner.
+  const failed = (error) => {
+    if (published?.ok && state.read("watcher-owner.json", {}).file === watcherFile) {
+      if (owner) state.publish("watcher-owner.json", priorOwner);
+      else state.remove("watcher-owner.json");
+    }
+    state.log(`watcher spawn failed: ${oneLine(error?.message)}`);
+  };
+  let child;
+  try {
+    child = spawn(process.execPath, [__filename, "codex-watch", sessionId, typeof input.transcript_path === "string" ? input.transcript_path : "",
+      String(codex?.pid || 0), codex?.start ?? "", watcherFile, unpublishedOwner], { detached: true, stdio: "ignore", env, cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : undefined });
+  } catch (error) { failed(error); return 0; }
+  const spawned = () => {
+    if (published?.ok) {
+      if (state.read("watcher-owner.json", {}).file !== watcherFile) return;
+      state.publish("watcher-owner.json", { file: watcherFile });
+    }
+    // Transitional signal for a pre-fix watcher. Modern children never consult this record.
+    state.write("watcher.json", { pid: child.pid, beat: now(), codexPid: codex?.pid || 0, codexPidStart: codex?.start ?? "" });
+    state.log(`started watcher ${child.pid}`);
+  };
+  if (child.once) { child.once("error", failed); child.once("spawn", spawned); }
+  else spawned(); // Injected process doubles without events have already started.
   child.unref?.();
-  state.log(`started watcher ${child.pid}`);
   return 0;
 }
 
@@ -813,7 +834,10 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
   };
   let ownerWarning = false, heartbeatWarning = false;
   const owns = () => {
-    const owner = pointedFile();
+    const publication = state.read("watcher-owner.json", {});
+    const owner = typeof publication.file === "string" ? publication.file : "";
+    if (publication.pending && publication.previous === watcherFile
+      && (watcherFile || state.read("watcher.json", {}).pid === me)) return true;
     if (!watcherFile) return !owner && state.read("watcher.json", {}).pid === me;
     if (!owner || owner === unpublishedOwner) {
       if (!ownerWarning) state.log(!owner ? "owner pointer unavailable; keeping wake"
@@ -884,6 +908,7 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
       // shown once stored; after one fails, it and the rest come at a later tick.
       let queued = { ok: true, detail: "" };
       for (const batch of byteBatches(fresh, QUEUE_MESSAGE_MAX_BYTES - Buffer.byteLength(NO_RESUME_NOTICE))) {
+        if (!owns()) break;
         queued = queue(renderConversationTasks(batch), { tasks: true });
         if (!queued.ok) break;
         markShown(state, batch);

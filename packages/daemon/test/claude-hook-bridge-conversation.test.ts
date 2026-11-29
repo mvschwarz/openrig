@@ -4,6 +4,7 @@
 // another conversation's key, a running turn, a newer waiter and an already shown or closed task wake nothing. The `rig`
 // it runs is OPENRIG_RIG_BIN's, else the one on PATH, else the project's own install; with none, it says so once per session.
 import { createRequire } from "node:module";
+import { EventEmitter } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -847,6 +848,59 @@ describe("restart recovery:", () => {
       codexPidStart: child.args[5]!, watcherFile: child.args[6], unpublishedOwner: child.args[7], deps: { env: env(), pid: child.pid,
         ...clock(), rig: fakeRig().rig, alive: () => true, read: () => child.server, ...extra } });
   }
+  it("CR spawn error: the prior watcher serves while startup is pending and remains the owner on error", async () => {
+    const prior = started(77, oldServer);
+    const priorOwner = JSON.parse(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).file;
+    const failed = Object.assign(new EventEmitter(), { pid: undefined, unref() {} });
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => failed } });
+    const queued: string[] = [];
+    await watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig,
+      queue: (text: string) => { queued.push(text); return { ok: true }; },
+      sleep: async () => {
+        expect(() => failed.emit("error", new Error("fixture spawn failure"))).not.toThrow();
+        expect(JSON.parse(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).file).toBe(priorOwner);
+        bridge.codexEnd({ input: startInput, deps: { env: env() } });
+      } });
+    expect(queued).toHaveLength(1);
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("watcher spawn failed: fixture spawn failure");
+  });
+
+  it("CR spawn error: a failed older attempt never overwrites a newer owner", () => {
+    started(77, oldServer);
+    const failed = Object.assign(new EventEmitter(), { pid: undefined, unref() {} });
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => failed } });
+    started(99, newServer);
+    const owner = readFileSync(stateFile("watcher-owner.json", "codex"), "utf8");
+    expect(() => failed.emit("error", new Error("older failure"))).not.toThrow();
+    expect(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).toBe(owner);
+    expect(currentWatcher().pid).toBe(99);
+  });
+
+  it("CR spawn confirmation: a successful replacement commits ownership and an older confirmation cannot displace it", () => {
+    started(77, oldServer);
+    const child = Object.assign(new EventEmitter(), { pid: 88, unref() {} });
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => child } });
+    expect(JSON.parse(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).pending).toBe(true);
+    child.emit("spawn");
+    expect(JSON.parse(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).pending).toBeUndefined();
+    expect(JSON.parse(readFileSync(stateFile("watcher.json", "codex"), "utf8")).pid).toBe(88);
+    const late = Object.assign(new EventEmitter(), { pid: 89, unref() {} });
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: oldServer, alive: () => false, spawn: () => late } });
+    started(99, newServer);
+    const owner = readFileSync(stateFile("watcher-owner.json", "codex"), "utf8");
+    late.emit("spawn");
+    expect(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).toBe(owner);
+    expect(currentWatcher().pid).toBe(99);
+  });
+
+  it("CR spawn error: a synchronous spawn failure restores the prior owner", () => {
+    started(77, oldServer);
+    const owner = readFileSync(stateFile("watcher-owner.json", "codex"), "utf8");
+    expect(() => bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true,
+      spawn: () => { throw new Error("synchronous failure"); } } })).not.toThrow();
+    expect(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).toBe(owner);
+  });
+
   it("CR ownership: an old heartbeat cannot overwrite a replacement published during its process check", async () => {
     const old = started(77, oldServer);
     let replacement: ReturnType<typeof started> | undefined;
@@ -1021,6 +1075,25 @@ describe("a large backlog and a long-lived conversation", () => {
     }
     expect(idsIn(messages)).toEqual(pending.map((row) => row.qitemId));
     expect(JSON.parse(readFileSync(stateFile("shown.json", "codex"), "utf8"))).toEqual(pending.map((row) => row.qitemId));
+  });
+
+  it("CR batch ownership: a replacement gets later batches and already submitted tasks stay shown", async () => {
+    const pending = backlog();
+    const { rig } = fakeRig({ goals: [goal(codexKey)], pending });
+    const oldFile = "watcher-old-batch.json", newFile = "watcher-new-batch.json";
+    mkdirSync(dirname(stateFile("watcher-owner.json", "codex")), { recursive: true });
+    writeFileSync(stateFile("watcher-owner.json", "codex"), JSON.stringify({ file: oldFile }));
+    const old: string[] = [], replacement: string[] = [];
+    await bridge.codexWatch({ sessionId: SESSION, watcherFile: oldFile, deps: { env: env(), rig,
+      statSize: () => 10, pid: 77, ...clock(), queue: (text: string) => {
+        old.push(text); writeFileSync(stateFile("watcher-owner.json", "codex"), JSON.stringify({ file: newFile })); return { ok: true }; } } });
+    expect(old).toHaveLength(1);
+    expect(JSON.parse(readFileSync(stateFile("shown.json", "codex"), "utf8"))).toEqual(idsIn(old));
+    await bridge.codexWatch({ sessionId: SESSION, watcherFile: newFile, deps: { env: env(), rig,
+      statSize: () => 10, pid: 88, ...endAt(1), queue: (text: string) => { replacement.push(text); return { ok: true }; } } });
+    expect(replacement.length).toBeGreaterThan(0);
+    expect(idsIn([...old, ...replacement])).toEqual(pending.map(row => row.qitemId));
+    expect(JSON.parse(readFileSync(stateFile("shown.json", "codex"), "utf8"))).toEqual(pending.map(row => row.qitemId));
   });
 
   it("after a batch fails, queues the rest at the next tick: nothing lost, nothing queued twice, only what was stored marked shown", async () => {
