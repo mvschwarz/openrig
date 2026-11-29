@@ -1512,12 +1512,13 @@ describe("compaction preparation root", () => {
 describe("transport.retry_enabled normalization (#4169 review)", () => {
   it("reads a file-written string as its boolean meaning for resolveTransport", () => {
     for (const k of Object.keys(process.env)) if (k.startsWith("OPENRIG_TRANSPORT_RETRY")) delete process.env[k];
-    const dir = mkdtempSync(join("/tmp/opencode", "retry-enabled-"));
+    const dir = mkdtempSync(join(tmpdir(), "retry-enabled-"));
     const configPath = join(dir, "config.json");
     writeFileSync(configPath, JSON.stringify({ transport: { retryEnabled: "false" } }));
     expect(new ConfigStore(configPath).resolveTransport().retryEnabled).toBe(false);
 
     writeFileSync(configPath, JSON.stringify({ transport: { retryEnabled: "true" } }));
     expect(new ConfigStore(configPath).resolveTransport().retryEnabled).toBe(true);
+    rmSync(dir, { recursive: true, force: true });
   });
 });
