@@ -1185,7 +1185,15 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   `OPENRIG_AUTH_BEARER_TOKEN` and `OPENRIG_TERMINAL_BEARER_TOKEN` there too when
   you use them ([Bearer tokens](daemon-http-clients.md#bearer-tokens)), for
   example in a file the unit's `EnvironmentFile=` names, or in the launchd job's
-  `EnvironmentVariables`. A supervisor
+  `EnvironmentVariables`. systemd reads an environment file at each start, so a
+  restart picks up an edit to it. A change to the unit itself, such as a new
+  `EnvironmentFile=` line, needs `systemctl --user daemon-reload` before the
+  restart. launchd reads the plist only when it loads the job, and
+  `launchctl kickstart -k` restarts the job it already loaded, so after editing
+  the plist reload the job instead:
+  `launchctl bootout gui/$(id -u)/local.openrig.daemon`, then
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`
+  (the sample's `RunAtLoad` starts it). A supervisor
   starts it with a minimal `PATH`. Give it one with `node`, `tmux`, `rig` and
   your agents' CLIs, since seats start from the daemon's environment and `rig`
   runs with the `node` it finds there. For a global npm install, `rig` is in
