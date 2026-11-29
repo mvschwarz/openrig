@@ -3477,6 +3477,35 @@ profiles:
       }
     });
 
+    it("A seat-pool arm whose read of the rig's nodes fails is one launch warning, no node is armed, and the launch and the re-apply still return their result.", async () => {
+      const { db, rigRepo, inst, clearOccupancy, arm, seatPoolJobs } = armedPoolSetup();
+      try {
+        // only the read the seat-pool arm makes fails; every other read of the rig goes through
+        const getRig = rigRepo.getRig.bind(rigRepo);
+        const read = vi.spyOn(rigRepo, "getRig").mockImplementation((id: string) => {
+          if (new Error().stack?.includes("armSeatPools")) throw new Error("database is locked");
+          return getRig(id);
+        });
+        const up = await inst.instantiate(yamlSpec({ max: 3 }), RIG_ROOT);
+        expect(up, JSON.stringify(up)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        if (!up.ok) return;
+        const rigId = up.result.rigId;
+        const warning = `rig ${rigId}: seat-pool jobs not ensured: database is locked`;
+        expect(up.result.warnings?.filter((w) => w.includes("seat-pool"))).toEqual([warning]);
+
+        clearOccupancy(rigId);
+        const again = await inst.launchMaterialized(yamlSpec({ max: 3 }), RIG_ROOT, rigId);
+        expect(again, JSON.stringify(again)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        if (!again.ok) return;
+        expect(again.result.warnings?.filter((w) => w.includes("seat-pool"))).toEqual([warning]);
+        expect(arm).not.toHaveBeenCalled();
+        expect(seatPoolJobs()).toEqual([]);
+        read.mockRestore();
+      } finally {
+        db.close();
+      }
+    });
+
     it("A spec with no `pool` block loads as today, with no seat-pool job, no slot rows and no advisory.", async () => {
       const { db, rigRepo, inst, clearOccupancy, arm, reg, seatPoolJobs } = armedPoolSetup();
       try {

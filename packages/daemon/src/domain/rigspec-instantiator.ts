@@ -1072,12 +1072,19 @@ export class PodRigInstantiator {
   }
 
   /** #3395: the seat-pool arm for the rig's nodes (or the named ones), one node at a time, each in its own try/catch so
-   *  one node never stops the others or fails the launch; returns the launch warnings. */
+   *  one node never stops the others or fails the launch; returns the launch warnings. A failed read of the rig's nodes
+   *  is one warning, and no node is armed: it never fails the launch either. */
   private armSeatPools(rigId: string, logicalIds?: ReadonlySet<string>): string[] {
     const arm = this.deps.seatPoolArm;
     if (!arm) return [];
+    let nodes: ReadonlyArray<{ id: string; logicalId: string }>;
+    try {
+      nodes = this.deps.rigRepo.getRig(rigId)?.nodes ?? [];
+    } catch (error) {
+      return [`rig ${rigId}: seat-pool jobs not ensured: ${error instanceof Error ? error.message : String(error)}`];
+    }
     const warnings: string[] = [];
-    for (const node of this.deps.rigRepo.getRig(rigId)?.nodes ?? []) {
+    for (const node of nodes) {
       if (logicalIds && !logicalIds.has(node.logicalId)) continue;
       try {
         const warning = arm(node.id);

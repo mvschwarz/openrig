@@ -343,6 +343,12 @@ attempt settles running and the rig's latest `rig.stopped` is newer than what th
   held, so it is never stopped this way: while the down's hold stands it stays as it is, and once a `rig up` completes
   that `rig up` ends the reason to stop it.
 
+A `rig up` run straight after `rig down`, while such an attempt's own session still runs (before the pool's stop has
+stopped it, with that stop left `unconfirmed`, or for an attempt the pool does not stop, such as one reported
+`own_session_unknown`), can be refused with `rig_not_stopped`: the restore takes the
+lifecycle lease of the rig's nodes and refuses a rig with a live session. Running `rig down` again, which stops that
+session, then `rig up`, recovers.
+
 The slot reports the stop under `stop`, with `cause: rig_down` and the `seq` of that `rig.stopped`; the stop's result
 is never an `attempt.status`. The attempt is reported `running`, as any attempt that ran (a comeback with the
 `snapshotSelection` it was launched from), while the slot has no hold or the stop's own (`compensating_stop` or
