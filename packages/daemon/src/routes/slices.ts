@@ -246,7 +246,7 @@ export function slicesRoutes(): Hono {
     };
     // The membership batch is synchronous and request-local; finish it before yielding to other requests.
     if (slicesRoot === null) {
-      return c.json({ ...listing, primaryReadiness: { state: "unknown" as const } });
+      return c.json({ ...listing, primaryRootReadiness: { state: "unknown" as const } });
     }
     const readiness = await readProjectReadinessAsync(slicesRoot, readPolicy);
     return c.json({ ...listing, missions: { ...listing.missions, ...Object.fromEntries(readiness.missions.map(m => [m.name, {

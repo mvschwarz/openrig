@@ -3071,7 +3071,7 @@ describe("GET /api/slices observed queue counts", () => {
       }
     });
 
-    it("keeps slices from other ready roots and reports primaryReadiness unknown when primary root capture fails", async () => {
+    it("keeps slices from other ready roots and reports primaryRootReadiness unknown when primary root capture fails", async () => {
       const alphaExtra = path.join(root, "alpha-readiness-fallback-extra");
       const alphaSlicePath = path.join(alphaExtra, "shipping", "slices", "01-extra");
       write(path.join(alphaExtra, "shipping", "SPEC.md"), nodeBytes("M.EXTRA", "active", "Extra Mission"));
@@ -3080,14 +3080,14 @@ describe("GET /api/slices observed queue counts", () => {
       type PrimaryReadinessBody = {
         slices: Entry[];
         missions: Record<string, { authoredStatus?: string | null; readiness?: { historicalStatus?: string | null } }>;
-        primaryReadiness?: { state: string };
+        primaryRootReadiness?: { state: string };
       };
 
       // Case 1: primary root is missing at capture (ready additional root makes isReady() true),
       // then appears before the walk inside isReady(). Request 1 must return 200 with the other
-      // root's slices and primaryReadiness unknown without calling fs.readdirSync on the
+      // root's slices and primaryRootReadiness unknown without calling fs.readdirSync on the
       // uncaptured primary root; Request 2 captures the newly created primary root coherently
-      // with primaryReadiness omitted.
+      // with primaryRootReadiness omitted.
       const latePrimary = path.join(root, "late-primary-missions");
       expect(fs.existsSync(latePrimary)).toBe(false);
       const { app: missingApp, indexer: missingIndexer } = route("alpha", false, latePrimary, [alphaExtra]);
@@ -3109,7 +3109,7 @@ describe("GET /api/slices observed queue counts", () => {
         expect(first.status).toBe(200);
         const firstBody = await first.json() as PrimaryReadinessBody;
         expect(firstBody.slices.map((s) => s.name)).toEqual(["01-extra"]);
-        expect(firstBody.primaryReadiness).toEqual({ state: "unknown" });
+        expect(firstBody.primaryRootReadiness).toEqual({ state: "unknown" });
         expect(firstBody.missions["shipping"]?.authoredStatus).toBe("active");
         expect(firstBody.missions["late-mission"]).toBeUndefined();
         const readdirOnLatePrimary = vi.mocked(fs.readdirSync).mock.calls.filter(([p]) => String(p) === latePrimary);
@@ -3123,13 +3123,13 @@ describe("GET /api/slices observed queue counts", () => {
       const secondBody = await second.json() as PrimaryReadinessBody;
       expect(secondBody.slices.map((s) => s.name)).toContain("02-late");
       expect(secondBody.missions["late-mission"]?.readiness?.historicalStatus).toBe("active");
-      expect(Object.prototype.hasOwnProperty.call(secondBody, "primaryReadiness")).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(secondBody, "primaryRootReadiness")).toBe(false);
 
       // Case 2: primary `..` root is missing at capture and its symlink appears AFTER list()
       // (inside missionAuthoredStatuses, right before readinessRoot selection). Request 1 must
-      // return 200 with the other root's slices and primaryReadiness unknown with zero
+      // return 200 with the other root's slices and primaryRootReadiness unknown with zero
       // fs.readdirSync calls on the failed spelling, and Request 2 captures the new target cleanly
-      // with primaryReadiness omitted.
+      // with primaryRootReadiness omitted.
       const lateDotDotTarget = path.join(root, "late-dotdot-readiness-target");
       fs.mkdirSync(path.join(lateDotDotTarget, "sub"), { recursive: true });
       write(path.join(lateDotDotTarget, "missions", "dotdot-mission", "SPEC.md"), nodeBytes("M.DOTDOT", "active", "DotDot Mission"));
@@ -3159,7 +3159,7 @@ describe("GET /api/slices observed queue counts", () => {
         expect(firstDotDot.status).toBe(200);
         const firstDotDotBody = await firstDotDot.json() as PrimaryReadinessBody;
         expect(firstDotDotBody.slices.map((s) => s.name)).toEqual(["01-extra"]);
-        expect(firstDotDotBody.primaryReadiness).toEqual({ state: "unknown" });
+        expect(firstDotDotBody.primaryRootReadiness).toEqual({ state: "unknown" });
         expect(firstDotDotBody.missions["dotdot-mission"]).toBeUndefined();
         const readdirOnUnresolved = vi.mocked(fs.readdirSync).mock.calls.filter(([p]) => String(p) === unresolvedDotDotPrimary);
         expect(readdirOnUnresolved).toHaveLength(0);
@@ -3172,11 +3172,11 @@ describe("GET /api/slices observed queue counts", () => {
       const secondDotDotBody = await secondDotDot.json() as PrimaryReadinessBody;
       expect(secondDotDotBody.slices.map((s) => s.name)).toContain("03-dotdot");
       expect(secondDotDotBody.missions["dotdot-mission"]?.readiness?.historicalStatus).toBe("active");
-      expect(Object.prototype.hasOwnProperty.call(secondDotDotBody, "primaryReadiness")).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(secondDotDotBody, "primaryRootReadiness")).toBe(false);
 
       // Case 3: primary root capture fails with EACCES while ready additional root exists, and the
       // EACCES clears before readiness runs. Request 1 must return 200 with the other root's slices
-      // and primaryReadiness unknown without walking the primary root via fs.readdirSync.
+      // and primaryRootReadiness unknown without walking the primary root via fs.readdirSync.
       const unreadablePrimary = path.join(root, "unreadable-primary-missions");
       write(path.join(unreadablePrimary, "perm-mission", "SPEC.md"), nodeBytes("M.PERM", "active", "Perm Mission"));
       write(path.join(unreadablePrimary, "perm-mission", "mission.yaml"), "metadata:\n  id: M.PERM\n  status: active\n");
@@ -3198,7 +3198,7 @@ describe("GET /api/slices observed queue counts", () => {
         expect(unreadableRes.status).toBe(200);
         const unreadableBody = await unreadableRes.json() as PrimaryReadinessBody;
         expect(unreadableBody.slices.map((s) => s.name)).toEqual(["01-extra"]);
-        expect(unreadableBody.primaryReadiness).toEqual({ state: "unknown" });
+        expect(unreadableBody.primaryRootReadiness).toEqual({ state: "unknown" });
         expect(unreadableBody.missions["perm-mission"]).toBeUndefined();
         const readdirOnUnreadable = vi.mocked(fs.readdirSync).mock.calls.filter(([p]) => String(p) === unreadablePrimary);
         expect(readdirOnUnreadable).toHaveLength(0);
@@ -3207,7 +3207,7 @@ describe("GET /api/slices observed queue counts", () => {
       }
 
       // Case 4: primary root missing at capture and still missing at readiness time follows the
-      // same capture-failure rule (200 with other ready roots' slices and primaryReadiness unknown)
+      // same capture-failure rule (200 with other ready roots' slices and primaryRootReadiness unknown)
       // without invoking fs.readdirSync on the failed primary spelling.
       const stillMissingPrimary = path.join(root, "still-missing-primary-missions");
       expect(fs.existsSync(stillMissingPrimary)).toBe(false);
@@ -3217,7 +3217,7 @@ describe("GET /api/slices observed queue counts", () => {
       expect(stillMissingRes.status).toBe(200);
       const stillMissingBody = await stillMissingRes.json() as PrimaryReadinessBody;
       expect(stillMissingBody.slices.map((s) => s.name)).toEqual(["01-extra"]);
-      expect(stillMissingBody.primaryReadiness).toEqual({ state: "unknown" });
+      expect(stillMissingBody.primaryRootReadiness).toEqual({ state: "unknown" });
       const readdirOnStillMissing = vi.mocked(fs.readdirSync).mock.calls.filter(([p]) => String(p) === stillMissingPrimary);
       expect(readdirOnStillMissing).toHaveLength(0);
 
