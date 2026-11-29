@@ -133,6 +133,63 @@ describe("the hook bridge (slice 13)", () => {
     expect(events.at(-1)).toMatchObject({ type: "transport.hook_bridge_expired", armId });
   });
 
+  // #3270: a person's turn the bridge was holding isn't handed to typing when its waiter expires mid-turn. The turn's Stop
+  // arms a new waiter, which delivers at the boundary; the turn's bound still counts from its start.
+  it("holds a person's turn its waiter expired during until the turn's Stop re-arms, and delivers there, not typed", () => {
+    optIn();
+    const { armId } = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    bridge.turnStarted(nodeId);
+    queue("pending at expiry", "m1");
+    expect(bridge.poll(nodeId, armId)).toEqual({ action: "wait" });
+    now += 60_000;
+    bridge.expired(nodeId, session, armId);
+    now += HOOK_BRIDGE_LIVE_BOUND_MS * 3;
+    expect(bridge.live(nodeId)).toBe(true);
+    expect(bridge.dueForFallback()).toEqual([]);
+    const next = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    expect(bridge.poll(nodeId, next.armId)).toMatchObject({ action: "deliver" });
+    expect(events.some((e) => e.type === "transport.hook_bridge_fallback")).toBe(false);
+  });
+
+  it("with no Stop, types a person's turn its waiter expired during at the turn's bound, counted from the turn's start", () => {
+    optIn();
+    const { armId } = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    bridge.turnStarted(nodeId);
+    const turnStart = now;
+    queue("pending at expiry", "m1");
+    now += 10 * 60_000;
+    bridge.expired(nodeId, session, armId);
+    now = turnStart + HOOK_BRIDGE_TURN_BOUND_MS - 1;
+    expect(bridge.dueForFallback()).toEqual([]);
+    now = turnStart + HOOK_BRIDGE_TURN_BOUND_MS;
+    expect(bridge.live(nodeId)).toBe(false);
+    expect(bridge.dueForFallback()).toEqual([{ nodeId, outboxIds: ["m1"], reason: expect.stringMatching(/expired at .* no turn has re-armed it/) }]);
+  });
+
+  it("still types after the live bound when the waiter expired before the person's turn began, or the seat opted out", () => {
+    optIn();
+    const { armId } = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    bridge.expired(nodeId, session, armId);
+    now += 1000;
+    bridge.turnStarted(nodeId); // a turn that began after the expiry was never held by that waiter
+    expect(bridge.live(nodeId)).toBe(false);
+
+    const second = new Database(":memory:");
+    try {
+      migrate(second, ALL_MIGRATIONS);
+      const repo = new RigRepository(second);
+      const other = repo.addNode(repo.createRig("solo").id, "dev.solo", { runtime: "claude-code" }).id;
+      const outside = new HookBridge(second, { now: () => now, version: () => "2.1.322" });
+      outside.setPreference(other, true, "human@team", "wake at turn boundaries");
+      const arm = outside.arm({ nodeId: other, sessionName: "dev-solo@solo", generation: occupant, hookEvent: "Stop" });
+      outside.turnStarted(other);
+      outside.expired(other, "dev-solo@solo", arm.armId);
+      expect(outside.live(other)).toBe(true);
+      outside.setPreference(other, false, "human@team", "typed again");
+      expect(outside.live(other)).toBe(false);
+    } finally { second.close(); }
+  });
+
   it("marks a claimed batch indeterminate, never resent by the bridge, when its waiter is gone without an ack", () => {
     optIn();
     const { armId } = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
