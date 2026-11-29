@@ -1668,7 +1668,9 @@ export class ConfigStore {
       localUserGuard: v("transport.local_user_guard") === true,
       verifyInputBox: v("transport.verify_input_box") === true,
       draftDelivery: v("transport.draft_delivery") === "deliver" ? "deliver" : "refuse",
-      retryEnabled: v("transport.retry_enabled") === true,
+      // #4169 review: the daemon accepts boolean or "true"/"false" strings for this key;
+      // normalize here so a file-written string doesn't read as truthy-enabled.
+      retryEnabled: v("transport.retry_enabled") === true || v("transport.retry_enabled") === "true",
       retryBaseMs: Number(v("transport.retry_base_ms")),
       retryCapMs: Number(v("transport.retry_cap_ms")),
       retryAttempts: Number(v("transport.retry_attempts")),
