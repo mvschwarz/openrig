@@ -12,9 +12,9 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { createDaemon } from "../src/startup.js";
 import { selfRoutedConversationTeaching } from "../src/domain/gateway/destination-resolver.js";
-import { addHumanFragment } from "../src/domain/gateway/human-registry.js";
+import { addHumanFragment, humansDir } from "../src/domain/gateway/human-registry.js";
 import { OPENRIG_HOME } from "../src/openrig-compat.js";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const CONVERSATION = "desktop@client3";
@@ -92,6 +92,29 @@ describe("a self-routed conversation in the create receipt and destination statu
       rmSync(join(OPENRIG_HOME, "gateway"), { recursive: true, force: true });
     }
   });
+
+  it("with the human registry unreadable, an address that routed work to itself reads unknown, since it may be a person's alias", async () => {
+    const daemon = await createDaemon({ cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); }, tmuxExec: async () => "" });
+    const { app, deps } = daemon;
+    try {
+      deps.rigRepo.createRig("client3");
+      const goal = await app.request("/api/queue/create", { method: "POST",
+        headers: { "content-type": "application/json", "x-openrig-session": "sam@client3" },
+        body: JSON.stringify({ destinationSession: "dev-build@client3", body: "Goal: a wake test", summary: "the goal", nudge: false, returnRoute: "self" }) });
+      expect(goal.status).toBe(201);
+      // A fragment that can't be read leaves the registry unreadable (not "nobody registered").
+      mkdirSync(humansDir(OPENRIG_HOME), { recursive: true });
+      writeFileSync(join(humansDir(OPENRIG_HOME), "broken.yaml"), "entityId: [unclosed\n");
+      expect(deps.queueRepo.destinationAdvisory("sam@client3")).toMatchObject({ status: "unknown" });
+      // Readable again, with nobody registered: the conversation reading is back.
+      rmSync(join(OPENRIG_HOME, "gateway"), { recursive: true, force: true });
+      expect(deps.queueRepo.destinationAdvisory("sam@client3")).toMatchObject({ status: "conversation" });
+    } finally {
+      vi.restoreAllMocks(); daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop();
+      deps.seatActivityService?.stop(); daemon.db.close();
+      rmSync(join(OPENRIG_HOME, "gateway"), { recursive: true, force: true });
+    }
+  });
 });
 
 describe("what still reads as before", () => {
@@ -119,6 +142,23 @@ describe("what still reads as before", () => {
     await repo.create({ sourceSession: CONVERSATION, destinationSession: "lead@lead", body: "goal", nudge: false,
       returnRoute: CONVERSATION, returnRouteBasis: "caller" });
     expect(teachingOf(CONVERSATION)).toBe(selfRoutedConversationTeaching(CONVERSATION));
+  });
+
+  it("an address that names another host isn't this daemon's conversation, even with a route carried from there", async () => {
+    const remote = `${CONVERSATION}@host-b`;
+    const carried = await repo.create({ sourceSession: "lead@lead", destinationSession: "lead@lead", body: "carried", nudge: false });
+    db.prepare("UPDATE queue_items SET return_route = ?, return_route_basis = 'caller' WHERE qitem_id = ?").run(remote, carried.qitemId);
+    expect(repo.isSelfRoutedConversation(remote)).toBe(false);
+    expect(teachingOf(remote)).toMatch(/^unroutable: .*Fix the address/);
+  });
+
+  it("with no topology, a conversation that routed work to itself reads as one, and any other address fails open as before", async () => {
+    for (const table of ["bindings", "sessions", "nodes", "rigs"]) db.prepare(`DELETE FROM ${table}`).run();
+    expect(repo.classifyDestinationOf(CONVERSATION)).toMatchObject({ class: "pane-bound" });
+    await repo.create({ sourceSession: CONVERSATION, destinationSession: "lead@lead", body: "goal", nudge: false,
+      returnRoute: CONVERSATION, returnRouteBasis: "caller" });
+    expect(teachingOf(CONVERSATION)).toBe(selfRoutedConversationTeaching(CONVERSATION));
+    expect(repo.classifyDestinationOf("lead@lead")).toMatchObject({ class: "pane-bound" });
   });
 
   it("a route someone else named isn't the address naming itself", async () => {

@@ -542,6 +542,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // So is a conversation that named itself as its work's return route (a front-door conversation under the name its
       // person gave it). A known seat returned above, so a stopped seat never reaches here.
       if (queueRepoInstance.isSelfRoutedConversation(sessionRef)) {
+        // A person's alias or a hosted member can route work to itself too, so with either registry unread it's unknown.
+        if ((!humans.ok && humans.noHumans !== true) || rosterUnavailable()) return status("unknown", `${sessionRef}: destination status unknown; a destination registry is unavailable.`);
         return { code: "destination_status" as const, status: "conversation" as const, destinationSession: sessionRef,
           availableDestinations: [] as string[],
           message: `${selfRoutedConversationTeaching(sessionRef)} A direct send can't reach a conversation; send work there as a queue item.` };
