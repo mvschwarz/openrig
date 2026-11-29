@@ -33,11 +33,14 @@ describe("current session address read cost", () => {
     try {
       expect(resolveCurrentSessionAddress(db, "native-0@team")?.nodeId).toBe("n0");
       expect(getNodeInventory(db, "r").map(n => n.canonicalSessionName)).toContain("native-0@team");
+      // A derived alias has no exact match, so it also runs the alias read.
+      expect(resolveCurrentSessionAddress(db, "dev-worker0@team")?.sessionName).toBe("native-0@team");
     } finally { db.prepare = prepare; }
-    const address = sql.find(s => s.includes("AS senderAddress"))!;
-    const plan = db.prepare(`EXPLAIN QUERY PLAN ${address}`).all("native-0@team", "native-0@team") as { detail: string }[];
-    expect(plan.map(p => p.detail).join("\n")).toMatch(/SEARCH b USING INDEX idx_bindings_tmux_session/);
-    expect(plan.map(p => p.detail).join("\n")).not.toMatch(/SCAN s\b/);
+    const [exact, derived] = [...new Set(sql.filter(s => s.includes("AS senderAddress")))];
+    const plan = (text: string) => (db.prepare(`EXPLAIN QUERY PLAN ${text}`).all("native-0@team") as { detail: string }[]).map(p => p.detail).join("\n");
+    expect(plan(exact!)).toMatch(/SEARCH b USING INDEX idx_bindings_tmux_session/);
+    expect(plan(exact!)).not.toMatch(/SCAN s\b/);
+    expect(plan(derived!)).not.toMatch(/SCAN s\b/);
     const latest = db.prepare("EXPLAIN QUERY PLAN SELECT id FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").all("n0") as { detail: string }[];
     expect(latest.map(p => p.detail).join("\n")).not.toContain("TEMP B-TREE");
   });
