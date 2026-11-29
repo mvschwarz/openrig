@@ -1159,13 +1159,29 @@ export class WorkflowProjector {
     return { qitemId: createdException.qitemId, destinationSession: createdException.destinationSession, nudge: createdException.nudge };
   }
 
-  /** Owner and gate for each step about to be projected, resolved before anything is written. */
-  private planSuccessors(instance: WorkflowInstance, spec: WorkflowSpec, steps: WorkflowStepSpec[]): SuccessorPlan[] {
+  /** Owner and gate for each step about to be projected, resolved before anything is written. A gated step's owner is
+   *  its gate's destination, so an explicit owner applies only to the successors without a gate: with none, every gate
+   *  keeps its owner; with one, that step takes it; with more, the choice is ambiguous and nothing is written. */
+  private planSuccessors(instance: WorkflowInstance, spec: WorkflowSpec, steps: WorkflowStepSpec[], nextOwnerSession?: string): SuccessorPlan[] {
+    const eligible = steps.filter((step) => !step.gate);
+    if (nextOwnerSession && eligible.length > 1) {
+      throw new WorkflowProjectorError("next_owner_ambiguous",
+        `nextOwnerSession can't choose among the dependency successors it would apply to (${eligible.map((step) => step.id).join(", ")}); omit --next-owner to use each step's configured owner`,
+        { instanceId: instance.instanceId, stepIds: eligible.map((step) => step.id), nextOwnerSession });
+    }
     return steps.map((step) => {
       const gate = step.gate
         ? compileGate(spec, step, (session) => this.nodeRuntimeOf(session), roleResolutionContext(this.db, instance.boundRig, instance.boundPod))
         : null;
-      const owner = gate?.destinationSession ?? resolveDefaultOwner(spec, step, (session) => this.nodeRuntimeOf(session), roleResolutionContext(this.db, instance.boundRig, instance.boundPod));
+      let owner: string | null;
+      if (gate) {
+        owner = gate.destinationSession;
+      } else if (nextOwnerSession) {
+        reconcileExplicitOwnerHarness(step, nextOwnerSession, (session) => this.nodeRuntimeOf(session));
+        owner = nextOwnerSession;
+      } else {
+        owner = resolveDefaultOwner(spec, step, (session) => this.nodeRuntimeOf(session), roleResolutionContext(this.db, instance.boundRig, instance.boundPod));
+      }
       if (!owner) {
         throw new WorkflowProjectorError("next_owner_unresolved", `cannot resolve next owner for dependency step "${step.id}"`, { instanceId: instance.instanceId, stepId: step.id });
       }
@@ -1381,7 +1397,7 @@ export class WorkflowProjector {
     const createdPackets: ProjectedSuccessor[] = [];
     this.eventBus.withNotifyEnvelope((register) => {
       const addEvent = (event: PersistedEvent): void => { emitted.push(event); register(event); };
-      const ownerPlans = this.planSuccessors(instance, spec, nextSteps);
+      const ownerPlans = this.planSuccessors(instance, spec, nextSteps, input.nextOwnerSession);
 
       if (!alreadyClosed) {
         const closureOwner = ownerPlans.length === 1 ? ownerPlans[0]!.owner : null;

@@ -36,7 +36,9 @@ These aliases (including `human-<name>@host` and `human-<name>@kernel`) are not 
 `human@host` names no person: it asks no one, waits on Steering and in the Feed, and OpenRig reports it as undeliverable. To reply to a person, use
 their registered address:
 `rig queue create --destination <their address> --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`,
-substituting your summary, evidence path and reply. A reply destination doesn't identify
+substituting your summary, evidence path and reply. That's a reply that informs. To ask them to decide, use
+`--human-intent decision` instead, as a new item that names the one it follows (a decision keeps its own thread, so it
+takes no `--reply-to`). A reply destination doesn't identify
 who acted or determine who may answer an ask. Clients acting as a registered person name that person's
 `actorSession`; a seat identity header takes precedence. The terminal's primary-user authority records the unnamed
 `human@host` actor, not the person whose queue is being viewed.

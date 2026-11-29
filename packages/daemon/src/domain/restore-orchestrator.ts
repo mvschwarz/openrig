@@ -282,6 +282,8 @@ export interface RestoreOrchestratorDeps {
   transcriptStore?: TranscriptStore;
   serviceOrchestrator?: import("./service-orchestrator.js").ServiceOrchestrator;
   listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
+  /** The pool's already-issued calls after rig down, before restore takes lifecycle leases. No new stop is issued. */
+  awaitSeatPoolSettlements?: (rigId: string) => Promise<void>;
   /** Rebuild a deliberate fresh pod-aware launch from its persisted recipe (in `opts.cwdOverride` when this run has one).
    *  #3253: the restore passes "recovery", so a process limit that can't be applied doesn't stop the seat; the notice
    *  comes back in `processLimits`. */
@@ -358,6 +360,7 @@ export class RestoreOrchestrator {
   private getDesiredClaudeActivityHooks: RestoreOrchestratorDeps["getDesiredClaudeActivityHooks"];
   private appliedLaunchStore: AppliedLaunchObservationStore;
   private harnessNotStartedNotice: RestoreOrchestratorDeps["harnessNotStartedNotice"];
+  private awaitSeatPoolSettlements: RestoreOrchestratorDeps["awaitSeatPoolSettlements"];
 
   constructor(deps: RestoreOrchestratorDeps) {
     if (deps.db !== deps.rigRepo.db) {
@@ -383,6 +386,7 @@ export class RestoreOrchestrator {
     }
 
     this.db = deps.db;
+    this.awaitSeatPoolSettlements = deps.awaitSeatPoolSettlements;
     this.rigRepo = deps.rigRepo;
     this.sessionRegistry = deps.sessionRegistry;
     this.eventBus = deps.eventBus;
@@ -460,9 +464,19 @@ export class RestoreOrchestrator {
     }
 
     const rigId = snapshot.rigId;
-    const rig = this.rigRepo.getRig(rigId);
+    let rig = this.rigRepo.getRig(rigId);
     if (!rig) {
       return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
+    }
+    const guard = this.tmuxAdapter.deliveryGuard;
+    // #4095's late comeback stops its own session. Wait for that existing call before taking any lifecycle lease:
+    // its compensating stop needs the same lease. The recursive leased restore must not await it again.
+    const insideLease = guard && rig.nodes.some(node => guard.ownsCustody(node.id));
+    if (this.awaitSeatPoolSettlements && !insideLease) {
+      try { await this.awaitSeatPoolSettlements(rigId); }
+      catch (error) { console.warn("[restore] pool settlement wait failed; checking current sessions", error); }
+      rig = this.rigRepo.getRig(rigId);
+      if (!rig) return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
     }
     if (!opts?.automatic && !opts?.automaticReplacements) {
       const overrides = await automaticRestoreOverrides({ rigRepo: this.rigRepo, snapshotRepo: this.snapshotRepo }, rigId, opts);
@@ -482,7 +496,6 @@ export class RestoreOrchestrator {
         active.session.resumeToken = target.resumeToken;
       }
     }
-    const guard = this.tmuxAdapter.deliveryGuard;
     const guardedIds = rig.nodes.filter(node => !replacements.length || selectedIds.has(node.id)).map(node => node.id);
     if (guard && guardedIds.some(id => !guard.ownsLifecycle(id))) {
       return guard.lifecycle(guardedIds, () => this.restore(snapshotId, opts));

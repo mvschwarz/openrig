@@ -39,7 +39,10 @@
 //   6. A seat joined with `rig attach` as an external CLI stays unroutable too: it runs in someone else's program, so
 //      OpenRig can't type into it. Its teaching says the work waits for that program's own read, never to fix the address.
 //   7. A stopped topology seat stays queued with its recorded stop reason; an old stop never promises pickup.
-//   8. Anything else is unroutable, with teaching that names BOTH checks.
+//   8. A conversation that handed its work over here naming itself as the return route (basis `caller`), as a front-door
+//      conversation under the name its person gave it does, stays unroutable: nothing pushes work to it. Its teaching
+//      says the work waits for the conversation's own read, as an issued address's does. Checked after the stopped seat.
+//   9. Anything else is unroutable, with teaching that names BOTH checks.
 import { parseSessionName } from "../session-name.js";
 import { describeCheckIn, type MemberCheckIn } from "../connection-contract.js";
 import type { RosterWake } from "../rosters.js";
@@ -69,6 +72,8 @@ export interface ClassifyDeps {
   isExternalCliSeat?: (destination: string) => boolean;
   /** A confirmed stop of the latest topology session, and a wake attempt attributed to that exact stop, if recorded. */
   stoppedSeat?: (destination: string) => { reason: string | null; wakeOutcome: string | null } | null;
+  /** Whether this address handed work over here naming itself as the return route (issued-conversation-address.ts). */
+  isSelfRoutedConversation?: (destination: string) => boolean;
 }
 
 /** Whether a recorded wake result says no transport could take the wake: an address nothing holds (`unroutable:`), or a
@@ -85,6 +90,15 @@ export function issuedConversationTeaching(destination: string): string {
   return `awaiting-pickup: '${destination}' is an address OpenRig issued to a person's own conversation ` +
     "(Claude Code or Codex, not a seat), so no wake is sent. The work waits there until that conversation reads it, through the " +
     "openrig plugin's hooks or its own check; its claim is the only sign it was picked up.";
+}
+
+/** What a sender is told about a conversation that named itself as its work's return route, such as a front-door
+ *  conversation under the name its person gave it: the address is right, and the work waits there for that conversation
+ *  to read it. Shared with the queue's destination status, as the issued address's teaching is. */
+export function selfRoutedConversationTeaching(destination: string): string {
+  return `awaiting-pickup: '${destination}' is a conversation that named itself as its work's return route ` +
+    "(a person's own conversation under the name its person gave it, such as rig mcp serve --front-door; not a seat), so no " +
+    "wake is sent. The work waits there until that conversation reads its own queue; its claim is the only sign it was picked up.";
 }
 
 export function classifyDestination(destination: string, deps: ClassifyDeps): DestinationClass {
@@ -137,6 +151,10 @@ export function classifyDestination(destination: string, deps: ClassifyDeps): De
         "The work waits in its queue. " + (stopped.wakeOutcome
           ? `Last recorded wake attempt for this stop: ${stopped.wakeOutcome}. Pickup is not confirmed or promised.`
           : "Whether anything will start it is unknown; pickup is not promised.") };
+  }
+  if (deps.isSelfRoutedConversation?.(destination)) {
+    // The seat that sent the work reads this: the address is right, so it's never told to fix it or register a person.
+    return { class: "unroutable", teaching: selfRoutedConversationTeaching(destination) };
   }
   return {
     class: "unroutable",

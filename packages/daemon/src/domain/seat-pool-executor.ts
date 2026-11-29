@@ -289,8 +289,8 @@ export interface SeatPoolCompensatingStopRequest {
 export interface SeatPoolExecutor {
   /** One cycle of the job: read, hold, plan, move, drain, add. Never throws for a refused move or a custody refusal. */
   cycle(job: Pick<PolicyJob, "jobId" | "context">): Promise<PolicyEvaluation>;
-  /** Resolves once every add and comeback started so far has settled. */
-  idle(): Promise<void>;
+  /** A rig waits for its currently pending chains; without a rig, drain all calls until idle (tests/cleanup). */
+  idle(rigId?: string): Promise<void>;
   /** Brings one issued comeback back: launches the slot's own node through `launchSingleNode` with the snapshot the
    *  attempt was issued on, and settles the attempt on the slot row. The cycle calls it for each comeback it issued,
    *  after the custody lease is released; the model's next report says what settled. Never rejects. */
@@ -1120,8 +1120,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
   };
   const at = () => deps.now().toISOString();
 
-  /** The adds and comebacks started and not settled yet. */
-  const pending = new Set<Promise<void>>();
+  /** The existing calls not settled yet, with their rig so a restore waits only for its own. */
+  const pending = new Map<Promise<void>, string>();
   /** The attempt ids this process issued and whose call has not settled yet. An `issued` row that is not here is no
    *  process's any more: an add cut off by a daemon restart, or one whose result was unknown when its call returned. */
   const inFlightAttempts = new Set<string>();
@@ -1918,18 +1918,24 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
   };
 
   /** One call after another, each after the lease is released; the cycle does not wait for them. */
-  const startCalls = (calls: ReadonlyArray<() => Promise<void>>) => {
+  const startCalls = (rigId: string, calls: ReadonlyArray<() => Promise<void>>) => {
     if (calls.length === 0) return;
     const run = calls.reduce<Promise<void>>((previous, call) => previous.then(call), Promise.resolve());
-    pending.add(run);
+    pending.set(run, rigId);
     void run.finally(() => pending.delete(run));
   };
 
   const executor: SeatPoolExecutor = {
     comeback,
     compensatingStop,
-    async idle() {
-      while (pending.size > 0) await Promise.all([...pending]);
+    async idle(rigId) {
+      if (rigId === undefined) {
+        while (pending.size > 0) await Promise.all([...pending.keys()]);
+        return;
+      }
+      // A restore waits only for the chains already in flight. Later cycles may restart a leftover stop;
+      // following them until the pool is empty would turn an empty or retrying pool into an unbounded wait.
+      await Promise.all([...pending].filter(([, rig]) => rig === rigId).map(([call]) => call));
     },
     async cycle(job) {
       const active = () => deps.jobsRepo.getById(job.jobId)?.state === "active";
@@ -2425,7 +2431,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       }
       // The calls go out after the lease is released, whatever happened after their issue: the comebacks through the
       // executor's own `comeback`, then the new numbers.
-      startCalls([
+      startCalls(rigId, [
         ...toCompensate.map((request) => async () => { await compensatingStopCall(request); }),
         ...(comebackCall ? comebacks.map((request) => () => comebackCall(request)) : []),
         ...issued.map((add) => () => runAdd(modelNodeId, add)),

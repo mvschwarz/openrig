@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
@@ -28,6 +28,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { activityRoutes } from "../src/routes/activity.js";
+import { queueRoutes } from "../src/routes/queue.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
@@ -95,6 +96,7 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
   });
   app.route("/api/activity", activityRoutes);
   app.route("/api/mission-control", missionControlRoutes());
+  app.route("/api/queue", queueRoutes());
 
   const generation = () => sessions.currentOccupantTenure(node.id)!.generationUuid;
   const json = async (response: Response) => ({ status: response.status, body: await response.json() as Record<string, unknown> });
@@ -145,12 +147,15 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
     await new Promise((resolve) => setTimeout(resolve, 5));
     return item.qitemId;
   };
+  /** A seat's `rig queue create`, through the queue's create route as that seat. */
+  const createAs = (sender: string, body: Record<string, unknown>) => post("/api/queue/create", { nudge: false, ...body },
+    { "Content-Type": "application/json", "X-OpenRig-Session": sender });
   const notes = (qitemId: string) => queueRepo.listTransitions(qitemId).map((t) => t.transitionNote ?? "");
   const asks = () => queueRepo.list({ limit: 100 }).filter((row) => row.tags?.includes("runner-permission"));
   const rowsTo = (destination: string) => (db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE destination_session = ?").get(destination) as { n: number }).n;
   const permits = () => stream.list({ hintTag: "runner-permission-permit", limit: 100 });
   return { db, app, node, queueRepo, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
-    notes, asks, rowsTo, permits, relaunch: () => occupy("handover") };
+    createAs, notes, asks, rowsTo, permits, relaunch: () => occupy("handover") };
 }
 
 const askIdOf = (submitted: { body: Record<string, unknown> }) => String(submitted.body.askId);
@@ -424,6 +429,40 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.body).toContain("Never decide without their answer");
   });
 
+  // Slice 03: a person who already told their agent how to handle actions like this one isn't asked again for each prompt
+  // (in a 0.7.26 first-user session, four "stop asking" requests were followed by 13, 10, 6 and 1 prompts), and "stop asking" is read for what
+  // they mean: routine work they've allowed, a lasting setting (from the next launch), or pausing the work.
+  it("lets a standing instruction that covers the action decide it, and says what each meaning of 'stop asking' leads to", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    expect(ask.body).toContain("Ask your person, showing them the action above, unless they've already told you how to handle actions like it.");
+    expect(ask.body).toContain("If their earlier words clearly cover it, decide it under them without asking again (`--option allow`, or `--option deny` if their words say no)");
+    expect(ask.body).toContain(`--person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`);
+    expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
+    expect(ask.body).toContain("which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it");
+    expect(ask.body).toContain("or pausing or stopping the work (do that, rather than muting the prompts)");
+  });
+
+  // The person's words reach the decision as data. In double quotes, a backtick or $( in them would run as a command before
+  // rig records them, so the ask says so before its first command, and the quoting it names keeps them literal in a real shell.
+  it("tells the agent to pass the person's words without shell interpretation, before any command it shows", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    const rule = "**Their words go to OpenRig as data, never through the shell.** The openrig plugin's `rig_seat_decide_permission` tool takes them as they are.";
+    expect(ask.body).toContain(rule);
+    expect(ask.body).toContain("keep their words and your reason in single quotes, as below, and write each `'` inside them as `'\\''`.");
+    expect(ask.body.indexOf(rule)).toBeLessThan(ask.body.indexOf("--relay --person-said"));
+    expect(ask.body).not.toMatch(/--(person-said|reason) "/);
+    const words = "don't ask about `echo ran` or $(echo ran), and Bob's \"tests\" are fine";
+    const quoted = `'${words.split("'").join("'\\''")}'`;
+    expect(execFileSync("sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" })).toBe(words);
+    // The = form keeps the words attached to their option as one argument, whatever they begin with.
+    expect(ask.body).toContain("--relay --person-said='<their exact words>'");
+    expect(execFileSync("sh", ["-c", `printf '%s' --person-said='-n don'\\''t stop'`], { encoding: "utf8" })).toBe("--person-said=-n don't stop");
+  });
+
   // Root's F1: the conversation's agent relays its person's yes or no, which OpenRig didn't get from them. The answer takes
   // effect as before; the record says who relayed it and that it's unconfirmed, never the person's own answer.
   it("records a relayed yes or no as relayed by the conversation's agent, unconfirmed, and the hook's deny carries the words it reports", async () => {
@@ -454,6 +493,31 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.tags).toContain("permission-asked:return-route");
     expect(ask.body).toContain(`your conversation handed ${SEAT} the work it's running (${running}), and this address is that work's return route; `
       + "it holds open work from 2 conversations, and this one's is in progress");
+  });
+
+  // 0.7.26 C4 run2: the builder gave out the review as a new row naming its own address as the route, so all six of the
+  // reviewer's prompts were asked of the builder, a seat that never answered them. Given out without a route, the review
+  // keeps the goal's, and the reviewer's prompt asks the person's conversation. A seat naming itself keeps that choice,
+  // which may be the person's, and its create says whose route it isn't.
+  it("asks the person's conversation for a reviewer's prompt in work the builder gave out, unless the builder named itself", async () => {
+    const person = fixture({ owner: null });
+    const goal = await person.queueRepo.create({ sourceSession: ROUTE, destinationSession: DECIDER, body: "Build it, then have it reviewed",
+      returnRoute: ROUTE, returnRouteBasis: "issued", nudge: false });
+    person.queueRepo.update({ qitemId: goal.qitemId, actorSession: DECIDER, state: "in-progress" });
+    const review = await person.createAs(DECIDER, { destinationSession: SEAT, body: "Review the diff" });
+    expect(review.body).toMatchObject({ returnRoute: ROUTE, returnRouteBasis: "inherited" });
+    const asked = await person.submit();
+    expect(asked.body).toMatchObject({ ok: true, askedOf: ROUTE });
+    expect(person.queueRepo.getById(askIdOf(asked))!.tags).toContain("permission-asked:return-route");
+
+    const builder = fixture({ owner: null });
+    const held = await builder.queueRepo.create({ sourceSession: ROUTE, destinationSession: DECIDER, body: "Build it, then have it reviewed",
+      returnRoute: ROUTE, returnRouteBasis: "issued", nudge: false });
+    builder.queueRepo.update({ qitemId: held.qitemId, actorSession: DECIDER, state: "in-progress" });
+    const named = await builder.createAs(DECIDER, { destinationSession: SEAT, body: "Review the diff", returnRoute: DECIDER });
+    expect(named.body).toMatchObject({ returnRoute: DECIDER, returnRouteBasis: "named" });
+    expect(named.body.advisories).toContainEqual(expect.objectContaining({ code: "return_route_own_address" }));
+    expect((await builder.submit()).body).toMatchObject({ ok: true, askedOf: DECIDER });
   });
 
   it("takes the work in progress over newer work it hasn't started, else the newest open work", async () => {

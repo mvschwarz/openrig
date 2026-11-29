@@ -55,7 +55,7 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
       const out = wrapPaneEnvelope(sender, "driver@rig", body, { replyToQitem: "qitem-original" });
       expect(out).toContain(`From: ${sender}\nTo: driver@rig\n`);
       expect(out.split("\n---\n")[1]).toBe(body);
-      expect(out.split("\n").at(-1)).toBe(`↩ Reply if needed: rig queue create --destination ${sender} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`);
+      expect(out.split("\n").at(-1)).toBe(`↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination ${sender} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`);
       expect(out).not.toContain(`rig send ${sender}`);
       expect(out).not.toContain("--reply-to"); // Slack-thread guidance belongs to registered external addresses.
     },
@@ -68,7 +68,7 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
       const out = wrapPaneEnvelope(sender, "driver@receiver", body);
       expect(out).toContain("From: " + sender + "\nTo: driver@receiver\n");
       expect(out.split("\n---\n")[1]).toBe(body);
-      expect(out.split("\n").at(-1)).toBe("↩ Reply if needed: rig queue create --destination " + sender + ' --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify');
+      expect(out.split("\n").at(-1)).toBe("↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination " + sender + ' --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify');
     },
   );
 
@@ -99,7 +99,7 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
   // `daemon@kernel` or a `system:` actor.
   it("a person's message that names its row tells the agent how to answer in that Slack thread", () => {
     const out = wrapPaneEnvelope("alex@external", "driver@rig", "Queue handoff: qitem-1 - check your queue.", { replyToQitem: "qitem-1" });
-    expect(out.split("\n").at(-1)).toBe('↩ Reply if needed: rig queue create --destination alex@external --human-intent update --reply-to qitem-1 --summary "<one line>" --body "..." --verify');
+    expect(out.split("\n").at(-1)).toBe('↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination alex@external --human-intent update --reply-to qitem-1 --summary "<one line>" --body "..." --verify');
     expect(wrapPaneEnvelope("lead@rig", "driver@rig", "hi", { replyToQitem: "qitem-1" }).split("\n").at(-1)).toBe('↩ Reply: rig send lead@rig "..."');
   });
 
