@@ -24,6 +24,7 @@ import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { nativeAskHoldsPrompt } from "../src/domain/runner-permissions.js";
 
 const require = createRequire(import.meta.url);
@@ -1113,5 +1114,39 @@ describe("successive prompts for the same tool input", () => {
     // A later batch for the second call must not keep matching the first decision forever.
     await f.batch([{}]);
     expect((await f.read(second)).body.state).toBe("withdrawn");
+  });
+});
+
+describe("routed recovery prompt context", () => {
+  it.each([true, false])("routed recovery resolves its receiver's native prompt (has route=%s)", async (routed) => {
+    const f = fixture({ owner: null, people: [] });
+    const original = await f.queueRepo.create({ sourceSession: "requester@perm-rig", destinationSession: "reviewer@perm-rig",
+      body: "Re-check this work", nudge: false, ...(routed ? { returnRoute: ROUTE, returnRouteBasis: "issued-actor" } : {}) });
+    f.queueRepo.claim({ qitemId: original.qitemId, destinationSession: "reviewer@perm-rig" });
+    const past = new Date(Date.now() - 60 * 60_000).toISOString();
+    const before = new Date(Date.now() - 61 * 60_000).toISOString();
+    f.db.prepare("UPDATE queue_items SET claimed_at = ?, ts_created = ? WHERE qitem_id = ?").run(past, before, original.qitemId);
+    f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'").run(past, original.qitemId);
+    f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'created'").run(before, original.qitemId);
+    const result = await runStuckSweep({ db: f.db, queueRepo: f.queueRepo, status: createStuckSweepStatus(),
+      resolveOrchestrator: () => SEAT, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+      isRegisteredHost: () => false, unclaimedAgeMinutes: 60, log: () => {} });
+    expect(result.outcome, result.error).toBe("findings");
+    const finding = result.findings.find(row => row.qitemId === original.qitemId && row.action === "created");
+    expect(finding).toBeDefined();
+    const recovery = f.queueRepo.getById(finding!.findingQitemId)!;
+    expect(recovery.destinationSession).toBe(SEAT);
+    expect(f.db.prepare("SELECT qitem_id FROM queue_items WHERE destination_session = ?").all(SEAT))
+      .toEqual([{ qitem_id: recovery.qitemId }]); // Original work elsewhere cannot mask a missing recovery route.
+    f.queueRepo.claim({ qitemId: recovery.qitemId, destinationSession: SEAT });
+    const submitted = await f.submit();
+    if (routed) {
+      expect(submitted.body).toMatchObject({ askedOf: ROUTE });
+      expect(f.queueRepo.getById(askIdOf(submitted))).toMatchObject({ destinationSession: ROUTE, state: "pending" });
+      expect(f.queueRepo.getById(askIdOf(submitted))?.tags).toContain("permission-asked:return-route");
+    } else {
+      expect(submitted.body).toMatchObject({ ok: true, state: "not_asked" });
+      expect(f.asks()).toHaveLength(0);
+    }
   });
 });
