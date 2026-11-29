@@ -297,11 +297,12 @@ export interface SeatPoolExecutor {
   comeback(request: SeatPoolComebackRequest): Promise<void>;
   /** Stops one attempt that settled running after a `rig down` newer than what it was issued on, through the checked
    *  stop with `expected` equal to the attempt's own session (`attempt_result`), and records the result on the slot row:
-   *  `stopped` or `absent` (the slot `live`, not held), `changed_owner` (held, measured from the attempt's session, so a
-   *  later change classifies the newer one) or `unconfirmed` (held, with the real code and message, and stopped again by
-   *  a later cycle). A `restore.completed` after that down stops nothing and clears the hold. The add and the comeback
-   *  call it after settling, and each cycle calls it again for a stop left unconfirmed. Never rejects; null when it
-   *  recorded nothing (the slot moved on, or a restore ended the down). */
+   *  `stopped` or `absent` (the slot `drained`, with no hold: it no longer takes room under `max`), `changed_owner` (held,
+   *  measured from the attempt's session, so a later change classifies the newer one) or `unconfirmed` (held, with the
+   *  real code and message, and stopped again by a later cycle). A `restore.completed` after that down stops nothing and
+   *  clears the hold. The add and the comeback call it after settling, and a later cycle calls it again for a stop left
+   *  unconfirmed once it holds the model's custody lease (one that returns before taking it, or whose lease is refused,
+   *  does not). Never rejects; null when it recorded nothing (the slot moved on, or a restore ended the down). */
   compensatingStop(request: SeatPoolCompensatingStopRequest): Promise<SeatPoolStopReport | null>;
 }
 
@@ -2003,8 +2004,12 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       let addNotes: Record<string, unknown> | undefined;
       const issued: IssuedAdd[] = [];
       const comebacks: SeatPoolComebackRequest[] = [];
-      /** The compensating stops this cycle makes after the lease: those left unconfirmed (or cut off by a daemon exit), read
-       *  again whatever holds the pool. A leftover settled here never adds one: its read runs only while the pool is not held. */
+      /** The compensating stops this cycle makes after the lease: those left unconfirmed (or cut off by a daemon exit),
+       *  collected under the model's custody lease, while the rig's down holds the pool too. A cycle that returns before
+       *  it takes that lease (for example, a pool block unreadable when it starts, or a model node gone or with no canonical session),
+       *  or whose lease is refused, collects none; the next cycle that collects them makes the stop, or only clears the
+       *  hold if a `rig up` completed after the down meanwhile. A leftover settled here never adds one: its read runs only
+       *  while the pool is not held. */
       const toCompensate: SeatPoolCompensatingStopRequest[] = [];
       let thrown: unknown;
       try {
@@ -2026,8 +2031,9 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
             };
             return;
           }
-          // The block again first: one that became unreadable while the cycle waited for custody holds the leftovers too,
-          // and they stay as they are. A block stored again with another value, or removed, still lets them settle.
+          // The block again first: one that became unreadable while the cycle waited for custody holds the add and
+          // comeback leftovers below too, and they stay as they are; the compensating stops collected above still run
+          // after the lease. A block stored again with another value, or removed, still lets the leftovers settle.
           if (blockView(deps.rigRepo.getNodePool(modelNodeId)).block === "unusable") { blockChangedNow(); return; }
           // An add attempt no process runs any more (a reservation never issued, or an issued add not in flight in this
           // process: cut off by a daemon restart, or left unknown), settled from its row. One in flight here is left alone.

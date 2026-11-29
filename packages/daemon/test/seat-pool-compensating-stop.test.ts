@@ -180,7 +180,9 @@ function stopWorld() {
 
   /** The add's call: the real converge path, with a hook before it and one after it, before the executor reads it.
    *  `untold` drops the add's `onSessionRegistered`, as a launch that tells no session of its own. */
-  const hooks: { beforeAdd?: () => Promise<void>; afterAdd?: (result: ConvergeResult) => Promise<void> | void; untold?: boolean } = {};
+  const hooks: { beforeAdd?: () => Promise<void>; afterAdd?: (result: ConvergeResult) => Promise<void> | void; untold?: boolean;
+    /** Told the nodes each time the pool asks for a lifecycle lease through its effects. */
+    lifecycle?: (ids: readonly string[]) => void } = {};
   const converge = vi.fn<SeatPoolAddDeps["converge"]>(async (rigId, op, rigRoot, opts): Promise<ConvergeResult> => {
     await hooks.beforeAdd?.();
     const { onSessionRegistered: _told, ...untold } = opts;
@@ -243,7 +245,7 @@ function stopWorld() {
       custody: (ids, fn) => guard.custody(ids, fn),
       now: () => clock.now,
       drain: {
-        lifecycle: (ids, fn) => guard.lifecycle(ids, fn),
+        lifecycle: (ids, fn) => { hooks.lifecycle?.(ids); return guard.lifecycle(ids, fn); },
         refresh: async () => {},
         capture: (rigId) => ({ snapshotId: snapshotCapture.captureSnapshot(rigId, "auto-rehydrate").id }),
         stopSeat,
@@ -353,8 +355,15 @@ async function stopWaitingForLease(w: ReturnType<typeof stopWorld>, m: { rigId: 
   const release = deferred();
   const held = w.tmux.deliveryGuard!.lifecycle([nodeId], async () => { inLease.resolve(); await release.promise; });
   await inLease.promise;
+  // `meanwhile` runs once the pool has asked for the node's lease, so past the stop's first `restore.completed` check.
+  const asked = deferred();
+  w.hooks.lifecycle = (ids) => { if (ids.includes(nodeId)) asked.resolve(); };
   settleAdd.resolve();
-  await settle();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("the pool never asked for the node's lifecycle lease")), 2000);
+  });
+  try { await Promise.race([asked.promise, timedOut]); } finally { clearTimeout(timer); }
   expect(w.stopSeat).not.toHaveBeenCalled();
   meanwhile({ nodeId, slotId: w.slots.forModel(m.nodeId)[0]!.slotId, attemptId, seq });
   release.resolve();
