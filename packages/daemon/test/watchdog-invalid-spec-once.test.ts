@@ -133,6 +133,38 @@ describe("a watchdog job whose stored spec can't be used", () => {
     expect((await listed()).find((j) => j.jobId === bad.jobId)).not.toHaveProperty("invalid");
   });
 
+  // The repair the line names is the one the job supports: `update --spec` is refused for these, so it isn't offered.
+  it.each([
+    {
+      kind: "a daemon-owned job",
+      register: () => jobsRepo.register({ policy: "periodic-reminder", specYaml: "target: { session: owned@rig }\nmessage: ping\n",
+        targetSession: "owned@rig", intervalSeconds: 60, registeredBySession: "daemon@kernel" }),
+      repair: (id: string) => `The daemon owns this job, so it can't be edited; rig watchdog stop ${id} stops it.`,
+      refusal: "policy_not_updatable",
+    },
+    {
+      kind: "a context-usage-threshold job",
+      register: () => jobsRepo.register({ policy: "context-usage-threshold", specYaml: "message: compact now\n",
+        targetSession: "busy@rig", intervalSeconds: 60, registeredBySession: "ops@kernel", thresholdTokens: 100_000 }),
+      repair: (id: string) => `Its spec can't be replaced in place; stop it with rig watchdog stop ${id} and register it again with rig watchdog register.`,
+      refusal: "spec_not_updatable",
+    },
+  ])("for $kind, the line names the repair it supports, not update --spec", async ({ register: make, repair, refusal }) => {
+    const job = make();
+    store(job.jobId, "- not\n- a mapping\n");
+    const { passes } = setup();
+
+    await passes(2);
+
+    expect(errors).toHaveLength(1);
+    expect(String((errors[0] as Error).message)).toContain(repair(job.jobId));
+    expect(String((errors[0] as Error).message)).not.toContain("--spec");
+    // The route it doesn't name really is closed to this job.
+    let refused: unknown;
+    try { updateWatchdogJob(jobsRepo, job.jobId, { specYaml: "message: fixed\n" }); } catch (err) { refused = err; }
+    expect((refused as { code?: string } | undefined)?.code).toBe(refusal);
+  });
+
   it("any other evaluation error is still logged on each pass, as before", async () => {
     register("good@rig");
     const engine = new WatchdogPolicyEngine({

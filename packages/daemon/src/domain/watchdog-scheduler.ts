@@ -1,6 +1,7 @@
 import type { WatchdogJob, WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 import { watchdogSpecProblem, type ReminderPass, type WatchdogPolicyEngine } from "./watchdog-policy-engine.js";
 import { nextDueAt } from "./watchdog-due.js";
+import { watchdogSpecRepair } from "./watchdog-job-update.js";
 
 /** One turn of the event loop (setImmediate), not a microtask: queued I/O and timers run before the pass goes on. */
 export const yieldToLoop = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
@@ -167,13 +168,14 @@ export class WatchdogScheduler {
   }
 }
 
-/** The one report for a job whose stored spec can't be used: what's wrong, that it won't repeat, and how to fix it. */
+/** The one report for a job whose stored spec can't be used: what's wrong, that it won't repeat, and the repair that
+ *  job supports. */
 function invalidSpecReport(job: WatchdogJob, err: unknown): Error {
   const problem = watchdogSpecProblem(err)!;
   return Object.assign(new Error(
     `watchdog job ${job.jobId} (${job.policy}) can't be used: ${problem.code}${problem.field ? ` (${problem.field})` : ""}: ` +
     `${problem.message}. This is reported once for this spec, and rig watchdog list and status show it; the other jobs ` +
-    `keep running. Fix it with: rig watchdog update ${job.jobId} --spec <file>`,
+    `keep running. ${watchdogSpecRepair(job)}.`,
     { cause: err },
   ), { code: problem.code, jobId: job.jobId });
 }
