@@ -51,27 +51,34 @@ const endsWithin = (closed, ms) => new Promise((resolve) => {
 
 // A child whose fake leg ends by itself or on `releaseFile`. It stays in the test's process group, so interrupting the
 // run still reaches it and its descendants. Cleanup writes the release file and waits for the child's pipes to close,
-// which its descendants hold too. After `graceMs` it kills the child; if the pipes still don't close, it says so and
-// leaves the folders.
+// which its descendants hold too. After `graceMs` it kills the child. Unless the pipes are then seen to close, whatever
+// went wrong on the way, it says so and leaves the folders.
 export function ownChild(t, child, releaseFile, { graceMs = 40_000, killedMs = 5_000 } = {}) {
   const closed = new Promise((resolve) => child.on("close", resolve));
+  const errors = [];
+  // A failed spawn or a refused kill can arrive as an event; unheard, it would crash the test process.
+  child.on("error", (error) => errors.push(error));
   defer(t, async () => {
-    let releaseError;
     if (releaseFile) {
-      try { writeFileSync(releaseFile, "cleanup\n"); } catch (error) { releaseError = error; }
+      try { writeFileSync(releaseFile, "cleanup\n"); } catch (error) { errors.push(error); }
     }
-    if (!(await endsWithin(closed, graceMs))) {
-      child.kill("SIGKILL");
-      if (!(await endsWithin(closed, killedMs))) {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        const error = new Error(`child ${child.pid} or a descendant is not confirmed stopped; its test folders are kept` +
-          (releaseError ? ` (release not written: ${releaseError.message})` : ""));
-        error.keepFixtures = true;
-        throw error;
-      }
+    let ended = await endsWithin(closed, graceMs);
+    if (!ended) {
+      try { child.kill("SIGKILL"); } catch (error) { errors.push(error); }
+      ended = await endsWithin(closed, killedMs);
     }
-    if (releaseError) throw releaseError;
+    const why = errors.map((error) => error.message).join("; ");
+    if (ended) {
+      if (why) throw new Error(why);
+      return;
+    }
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
+    const error = new Error(`child ${child.pid} or a descendant is not confirmed stopped; its test folders are kept` +
+      (why ? ` (${why})` : ""));
+    error.keepFixtures = true;
+    throw error;
   });
   return closed;
 }
