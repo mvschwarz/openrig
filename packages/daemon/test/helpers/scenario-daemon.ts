@@ -74,31 +74,35 @@ export interface SpawnScenarioDaemonOptions {
 /**
  * Stop the daemon child a failed start left, when `rig daemon stop` couldn't: it acts only on a listener that answers
  * or times out, so a child that never listened stays. Signals only the child this scaffold's own start reservation
- * names, while its start token and pid namespace still match the recorded ones. Returns why it isn't confirmed gone,
- * or undefined once it is.
+ * names, and only while its start token and pid namespace still read as the recorded ones. The child is gone only on
+ * positive evidence: no such PID, or the PID now has another start token. A token that can't be read proves neither.
+ * Returns why the child isn't confirmed gone, or undefined once it is.
  */
 async function stopReservedChild(scaffold: HermeticScaffold): Promise<string | undefined> {
-  let child: { childPid?: number; startToken?: string; pidNamespace?: string } | undefined;
-  try {
-    child = readFileSync(join(scaffold.openrigHome, "daemon-start.lock"), "utf8").split("\n").filter(Boolean)
-      .map((line) => JSON.parse(line)).find((record) => record.childPid !== undefined);
-  } catch { /* no readable reservation */ }
-  const { childPid: pid, startToken, pidNamespace } = child ?? {};
-  if (!Number.isSafeInteger(pid) || pid! <= 1 || !startToken) return "no start reservation identifies its process; no signal sent";
+  const reservation = readFileSync(join(scaffold.openrigHome, "daemon-start.lock"), "utf8").split("\n").filter(Boolean)
+    .map((line) => JSON.parse(line)).find((record) => record.childPid !== undefined);
+  const { childPid: pid, startToken, pidNamespace } = reservation ?? {};
+  if (!Number.isSafeInteger(pid) || pid <= 1 || !startToken) return "no start reservation identifies its process; no signal sent";
   const ownNamespace = process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : "host";
   if (pidNamespace !== ownNamespace) return `PID ${pid} is numbered in another pid namespace; no signal sent`;
-  const running = () => processStartToken(pid!) === startToken;
-  // A token that differs or can't be read is no proof of identity: signal nothing.
-  if (!running()) {
-    try { process.kill(pid!, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return undefined; }
-    return `PID ${pid} isn't shown to be the reserved child; no signal sent`;
-  }
+  const absent = () => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  };
+  const isChild = () => processStartToken(pid) === startToken;
+  if (!isChild()) return absent() ? undefined : `PID ${pid} isn't shown to be the reserved child; no signal sent`;
+  const gone = () => {
+    if (absent()) return true;
+    const token = processStartToken(pid);
+    return token !== undefined && token !== startToken;
+  };
   for (const [signal, waitMs] of [["SIGTERM", DAEMON_STOP_WAIT_MS], ["SIGKILL", 5_000]] as const) {
-    if (!running()) return undefined;
-    try { process.kill(pid!, signal); } catch { /* confirmed below */ }
-    for (const deadline = Date.now() + waitMs; running() && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 50));
+    if (gone()) return undefined;
+    if (!isChild()) break; // unreadable now: nothing to signal on
+    try { process.kill(pid, signal); } catch { /* confirmed below */ }
+    for (const deadline = Date.now() + waitMs; !gone() && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 50));
   }
-  return running() ? `child PID ${pid} did not exit` : undefined;
+  return gone() ? undefined : `child PID ${pid} is not confirmed to have exited`;
 }
 
 /** Reserve an ephemeral free port on 127.0.0.1 (closed immediately; best-effort). */
@@ -152,7 +156,7 @@ export function runRig(
  * A failure returns no handle, so the scaffold is released here. After a failed
  * start that means first stopping what it left running: `rig daemon stop`, then the
  * reserved child itself (stopReservedChild). If a daemon can't be confirmed gone,
- * the scaffold is not removed here and the error says so.
+ * the scaffold is retained: nothing removes it through cleanup() and the error says so.
  */
 export async function spawnScenarioDaemon(
   scaffold: HermeticScaffold,
@@ -161,13 +165,17 @@ export async function spawnScenarioDaemon(
   const { rigBin, timeoutMs } = opts;
   // Release the scaffold and rethrow the failure that got us here, with anything left over noted on it.
   const abandon = (error: unknown, unconfirmed?: string): never => {
-    let left = unconfirmed && `the daemon is not confirmed stopped (${unconfirmed}). Its records are under ${scaffold.root}, ` +
-      "which test setup may remove when the worker exits";
-    if (!left) {
+    let left: string | undefined;
+    if (unconfirmed) {
+      // A caller that cleans up whenever it got no handle gets this same error back, and nothing is removed.
+      scaffold.retain(error);
+      left = `the daemon is not confirmed stopped (${unconfirmed}). Its records are under ${scaffold.root}, ` +
+        "which test setup may remove when the worker exits";
+    } else {
       try { scaffold.cleanup(); }
       catch (cleanupError) { left = `scaffold cleanup failed: ${(cleanupError as Error).message}`; }
     }
-    if (left) (error as Error).message += `\nAfter the failed start, ${left}.`;
+    if (left && error instanceof Error) error.message += `\nAfter the failed start, ${left}.`;
     throw error;
   };
 
@@ -227,7 +235,9 @@ export async function spawnScenarioDaemon(
     const recorded = (name: string) => existsSync(join(scaffold.openrigHome, name));
     let unconfirmed: string | undefined;
     if (recorded("daemon.json")) unconfirmed = "daemon.json still records it";
-    else if (recorded("daemon-start.lock")) unconfirmed = await stopReservedChild(scaffold);
+    else if (recorded("daemon-start.lock")) {
+      unconfirmed = await stopReservedChild(scaffold).catch((cause: Error) => `its identity couldn't be read: ${cause.message}`);
+    }
     return abandon(error, unconfirmed);
   }
 

@@ -278,6 +278,8 @@ export interface HermeticScaffold {
   env: Record<string, string | undefined>;
   /** Remove the scaffold root. Idempotent. */
   cleanup(): void;
+  /** A process may still be using the scaffold: every later cleanup() removes nothing and throws `cause`. */
+  retain(cause: unknown): void;
 }
 
 export interface PrepareHermeticEnvOptions {
@@ -453,6 +455,7 @@ exec tmux -S ${shellQuote(tmuxSocketPath)} "$@"
     tmuxTmpDir,
     tmuxSocketPath,
     env,
+    retain(cause) { cleanupFailure ??= { cause }; },
     cleanup() {
       // A later call cannot bypass failed process settlement just because the socket is gone.
       if (cleanupFailure) throw cleanupFailure.cause;
