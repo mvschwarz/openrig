@@ -145,7 +145,7 @@ import { SlowOpRecorder, type SlowOperationInstrumentation } from "./domain/slow
 import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
 import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
-import { issuedConversationTeaching } from "./domain/gateway/destination-resolver.js";
+import { issuedConversationTeaching, selfRoutedConversationTeaching } from "./domain/gateway/destination-resolver.js";
 import { describeDefaultReceiver, permissionDeciderFor } from "./domain/default-receiver.js";
 import { createWorkflowFrontierPredicate } from "./domain/workflow-frontier-guard.js";
 import { InboxHandler } from "./domain/inbox-handler.js";
@@ -473,6 +473,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     loadHumanRegistry: () => loadHumanRegistry(),
     db,
   });
+  // Absence is only positive when the hosted roster surface was readable. Shared with the queue's wake classification.
+  const rosterUnavailable = () => {
+    const root = new ContextPackSettingsStore().resolveOne("workspace.root").value;
+    if (typeof root !== "string" || !root) return true;
+    const folder = nodePath.join(root, "rosters");
+    try { fs.statSync(folder); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+    return readRosters(folder).warnings.length > 0;
+  };
   // Seat absence in positively known local topology is advice, never admission
   // authority. Keep every typed destination intact, including adopted aliases.
   const topologyDestinationAdvisory = (sessionRef: string): QueueDestinationAdvisory | null => {
@@ -491,15 +500,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       code: "destination_status" as const, status: value, destinationSession: sessionRef,
       availableDestinations: [] as string[], message,
     });
-    // Absence is only positive when the hosted roster surface was readable.
-    const rosterUnavailable = () => {
-      const root = new ContextPackSettingsStore().resolveOne("workspace.root").value;
-      if (typeof root !== "string" || !root) return true;
-      const folder = nodePath.join(root, "rosters");
-      try { fs.statSync(folder); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
-      return readRosters(folder).warnings.length > 0;
-    };
     try {
       // Physical spelling can belong to a different rig from its suffix (restore
       // preserves pinned names). Check registered and current binding names first.
@@ -527,6 +527,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       if (queueRepoInstance.isHostedMember(sessionRef)) {
         return status("hosted", `${sessionRef} is a hosted member; it reads the queue when its owner starts a session. No pane is required. Send work as a queue item.`);
       }
+      // A registered person's address, in any spelling the registry resolves, is the gateway's to deliver, as the resolver
+      // classifies it: read before the conversation readings, so a person whose alias once routed work to itself isn't
+      // told no wake is sent.
+      const humans = loadHumanRegistry();
+      if (humans.ok && resolveRegisteredHumanAddress(sessionRef, humans.entities)) return null;
       // An address issued to a person's own conversation (queue create --return-route auto) is right, not a missing seat:
       // that conversation reads its queue. Said as the resolver says it, with no successor notice (it isn't a seat).
       if (queueRepoInstance.isIssuedConversation(sessionRef)) {
@@ -534,8 +539,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           availableDestinations: [] as string[],
           message: `${issuedConversationTeaching(sessionRef)} A direct send can't reach a conversation; send work there as a queue item.` };
       }
-      const humans = loadHumanRegistry();
-      if (humans.ok && resolveRegisteredHumanAddress(sessionRef, humans.entities)) return null;
+      // So is a conversation that named itself as its work's return route (a front-door conversation under the name its
+      // person gave it). A known seat returned above, so a stopped seat never reaches here.
+      if (queueRepoInstance.isSelfRoutedConversation(sessionRef)) {
+        // A person's alias or a hosted member can route work to itself too, so with either registry unread it's unknown.
+        if ((!humans.ok && humans.noHumans !== true) || rosterUnavailable()) return status("unknown", `${sessionRef}: destination status unknown; a destination registry is unavailable.`);
+        return { code: "destination_status" as const, status: "conversation" as const, destinationSession: sessionRef,
+          availableDestinations: [] as string[],
+          message: `${selfRoutedConversationTeaching(sessionRef)} A direct send can't reach a conversation; send work there as a queue item.` };
+      }
       if (rigs.length === 0) {
         if ((!humans.ok && humans.noHumans !== true) || rosterUnavailable()) return status("unknown", `${sessionRef}: destination status unknown; a destination registry is unavailable.`);
         const archived = db.prepare(`SELECT archived_at FROM rigs WHERE name = ? AND archived_at IS NOT NULL
@@ -583,6 +595,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     validateRig: topologyValidateRig,
     canRecordDestination: makeQueueRecordingCheck(topologyValidateRig),
     destinationAdvisory: topologyDestinationAdvisory,
+    hostedRosterUnavailable: rosterUnavailable,
     // OPR.0.4.6.WF3 FR-6 — the frontier close-path guard's predicate,
     // INJECTED here (arch layering pin: the queue never imports the
     // workflow domain; startup wires them — the validateRig precedent).

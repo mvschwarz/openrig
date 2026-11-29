@@ -15,6 +15,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG, unclaimedBacklogTag } from "../src/domain/queue-stuck-sweep.js";
+import { selfRoutedConversationTeaching } from "../src/domain/gateway/destination-resolver.js";
 
 const SEAT = "dev-build@client3";
 const CONVERSATION = "desktop@client3";
@@ -109,7 +110,8 @@ describe("stuck sweep: a front-door conversation under the name its person gave 
   it("client 3's case: the seat's question waits for the conversation to read it, with no recovery to the seat and nothing typed", async () => {
     await handOver();
     const question = await ask();
-    expect(question.lastNudgeResult).toMatch(/^unroutable: /);
+    // Its wake record says the conversation reads its own queue, never to fix the address.
+    expect(question.lastNudgeResult).toBe(selfRoutedConversationTeaching(CONVERSATION));
     await sweep();
     expect(findings()).toEqual([]);
     expect(typed).toEqual([]);
