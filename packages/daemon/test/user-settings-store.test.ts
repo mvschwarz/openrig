@@ -113,6 +113,30 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(() => store.set("transport.retry_cap_ms", "120001")).toThrow(/1 and 120000/);
   });
 
+  it("rejects fractional and suffixed transport retry values, keeping the existing file", () => {
+    writeFileSync(configPath, JSON.stringify({ transport: { retryBaseMs: 400, retryCapMs: 120000, retryAttempts: 20 } }));
+    const store = new SettingsStore(configPath);
+    expect(() => store.set("transport.retry_base_ms", "1.5")).toThrow(/1 and 120000/);
+    expect(() => store.set("transport.retry_cap_ms", "1junk")).toThrow(/1 and 120000/);
+    expect(() => store.set("transport.retry_attempts", "3junk")).toThrow(/1 and 20/);
+    expect(store.resolveOne("transport.retry_base_ms")?.value).toBe(400);
+    expect(store.resolveOne("transport.retry_cap_ms")?.value).toBe(120000);
+    expect(store.resolveOne("transport.retry_attempts")?.value).toBe(20);
+  });
+
+  it("falls back to the file or default when an environment retry value is invalid", () => {
+    writeFileSync(configPath, JSON.stringify({ transport: { retryBaseMs: 400 } }));
+    process.env.OPENRIG_TRANSPORT_RETRY_BASE_MS = "1junk";
+    const store = new SettingsStore(configPath);
+    const baseResolved = store.resolveOne("transport.retry_base_ms");
+    expect(baseResolved.value).toBe(400);
+    expect(baseResolved.source === "file" || baseResolved.source === "default").toBe(true);
+    delete process.env.OPENRIG_TRANSPORT_RETRY_BASE_MS;
+    process.env.OPENRIG_TRANSPORT_RETRY_ATTEMPTS = "1junk";
+    expect(store.resolveOne("transport.retry_attempts")).toMatchObject({ value: 6, source: "default" });
+    delete process.env.OPENRIG_TRANSPORT_RETRY_ATTEMPTS;
+  });
+
   it("accepts in-range retry values at set()", () => {
     const store = new SettingsStore(configPath);
     store.set("transport.retry_attempts", "20");

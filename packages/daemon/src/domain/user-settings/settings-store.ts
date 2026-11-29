@@ -978,18 +978,18 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
       throw new Error("Expected a boolean for transport.retry_enabled.");
     }
   },
-  "transport.retry_base_ms": (_raw, value) => {
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 120000) {
+  "transport.retry_base_ms": (raw, value) => {
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 120000) {
       throw new Error("Expected an integer between 1 and 120000 for transport.retry_base_ms.");
     }
   },
-  "transport.retry_cap_ms": (_raw, value) => {
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 120000) {
+  "transport.retry_cap_ms": (raw, value) => {
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 120000) {
       throw new Error("Expected an integer between 1 and 120000 for transport.retry_cap_ms.");
     }
   },
-  "transport.retry_attempts": (_raw, value) => {
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 20) {
+  "transport.retry_attempts": (raw, value) => {
+    if (!/^\d+$/.test((raw ?? "").trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 20) {
       throw new Error("Expected an integer between 1 and 20 for transport.retry_attempts.");
     }
   },
