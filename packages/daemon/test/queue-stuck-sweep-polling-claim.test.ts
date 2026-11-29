@@ -14,6 +14,10 @@ import { queueRoutes } from "../src/routes/queue.js";
 import { WORKING_ACTIVITY_CEILING_MINUTES } from "../src/domain/queue-pickup.js";
 import { createStuckSweepStatus, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
 
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { ViewProjector } from "../src/domain/view-projector.js";
+import { buildExecutionView } from "../src/domain/execution-view.js";
+
 const MEMBER = "alex@hub";
 
 describe("stuck sweep: a claim held by a seat that picks up its work by polling", () => {
@@ -27,6 +31,7 @@ describe("stuck sweep: a claim held by a seat that picks up its work by polling"
     bus = new EventBus(db);
     repo = new QueueRepository(db, bus, {
       validateRig: () => true,
+      resolveSessionAddresses: name => new SessionRegistry(db).sessionAddresses(name),
       loadHumanRegistry: () => ({ ok: true, entities: [] }),
       isHostedMember: (d) => d === MEMBER,
       hostedWake: () => null,
@@ -68,6 +73,52 @@ describe("stuck sweep: a claim held by a seat that picks up its work by polling"
   }
   const stallFindings = (row: QueueItem): QueueItem[] => repo.list({ limit: 500 }).filter((i) => (i.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG)
     && (i.body ?? "").startsWith("STUCK SWEEP FINDING (stalled-after-claim)") && (i.body ?? "").includes(`row: ${row.qitemId}`));
+
+  it.each(["pickup", "execution-lane", "execution-park"].flatMap(surface => [false, true].map(reverse => ({surface, reverse}))))("alias check-in agrees at $surface (reverse=$reverse)", async ({surface, reverse}) => {
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-alex', 'rig-hub', 'alex', 'claude-code', '/tmp')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('sess-alex', 'node-alex', 'r01-alex', 'running', '2026-07-02 12:00:00')").run();
+    db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-alex', 'node-alex', 'tmux', 'r01-alex', '%2')").run();
+    expect(new SessionRegistry(db).sessionAddresses(MEMBER)).toContain("r01-alex");
+    const row = await claimedItem(10);
+    const destination = reverse ? "r01-alex" : MEMBER;
+    const sender = reverse ? MEMBER : "r01-alex";
+    db.prepare("UPDATE queue_items SET destination_session = ? WHERE qitem_id = ?").run(destination, row.qitemId);
+    repo.recordInboxCheckIn(destination, new Date(Date.now() - 20 * 60_000));
+    db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(["mission:alias-qa", "slice:01-check"]), row.qitemId);
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("eventBus" as never, bus as never);
+      c.set("queueRepo" as never, repo as never);
+      await next();
+    });
+    app.route("/api/queue", queueRoutes());
+    const response = await app.request(`/api/queue/list?as=${destination}&activeOnly=1&compact=1`, { headers: { "X-OpenRig-Session": sender } });
+    expect(response.status).toBe(200);
+    expect(repo.getById(row.qitemId)!.pickup).toMatchObject({ state: "working", grace: "polling-check-in" });
+    async function assertSurface(state: string) {
+      if (surface === "pickup") {
+        expect(new ViewProjector(db, bus).show("pickup").rows.find(r => r.qitem_id === row.qitemId)).toMatchObject({ pickup_state: state });
+      } else {
+        const doc = await buildExecutionView({db, slicesRoot: () => null}, {mission: "alias-qa"});
+        const rows = doc[surface === "execution-lane" ? "q1_lanes" : "q5_park"] as Record<string, unknown>[];
+        expect(rows.find(r => r.qitem_id === row.qitemId)).toMatchObject(surface === "execution-lane" ? {pickup: {state}} : {pickup_state: state});
+      }
+    }
+    await assertSurface("working");
+    db.prepare("UPDATE queue_inbox_checkins SET checked_at = ?").run(new Date(Date.now() - 20 * 60_000).toISOString());
+    expect(repo.getById(row.qitemId)!.pickup?.state).toBe("stalled-after-claim");
+    await assertSurface("stalled-after-claim");
+  });
+
+  it("fresh polling does not close an existing stall finding", async () => {
+    const row = await claimedItem(30);
+    await sweep();
+    const [finding] = stallFindings(row);
+    expect(finding).toBeDefined();
+    await connectorPass();
+    await sweep();
+    expect(repo.getById(finding!.qitemId)!.state).not.toMatch(/done|cancelled/);
+  });
 
   it("files no stall while the seat keeps checking in, and the row says why it reads working", async () => {
     const row = await claimedItem(10);

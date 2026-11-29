@@ -1,3 +1,4 @@
+import { SessionRegistry } from "./session-registry.js";
 import { resolveEscalationOwner, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { isTypedGateBlocker } from "./queue-blocker.js";
 import type Database from "better-sqlite3";
@@ -63,8 +64,12 @@ export function lastMeaningfulTransition(db: Database.Database, id: string): { i
  *  never a receipt or pickup of any row. None recorded, or a record that can't be read, is null. */
 export function lastInboxCheckInAt(db: Database.Database, session: string): string | null {
   try {
-    const row = reusedStatement(db, "SELECT checked_at FROM queue_inbox_checkins WHERE session = ?").get(session) as { checked_at: string } | undefined;
-    return row?.checked_at ?? null;
+    // The list route records its sender spelling, which can be a current alias of the row's destination. Use the same
+    // equivalence as QueueRepository.lastInboxCheckIn; a reused physical name must not lend another occupant its grace.
+    const names = [...new Set([session, ...new SessionRegistry(db).sessionAddresses(session)])];
+    const row = reusedStatement(db, `SELECT MAX(checked_at) AS at FROM queue_inbox_checkins WHERE session IN (${names.map(() => "?").join(",")})`)
+      .get(...names) as { at: string | null } | undefined;
+    return row?.at ?? null;
   } catch { return null; }
 }
 
