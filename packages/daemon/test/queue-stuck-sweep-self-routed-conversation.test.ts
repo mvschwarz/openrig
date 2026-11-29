@@ -1,4 +1,4 @@
-// Reading 13: a person's Claude Desktop conversation reaches its team through `rig mcp serve --front-door`, under the name
+// A person's Claude Desktop conversation reaches its team through `rig mcp serve --front-door`, under the name
 // its person gave it (OPENRIG_SESSION_NAME=desktop@client3), and hands its work over with `returnRoute: "self"`: the route
 // is recorded with basis `caller`. Its team seat's question to that address can't be pushed anywhere; the conversation
 // reads its own queue, as an issued address's conversation does (#3964). Before, the sweep filed an `undelivered-wake`
@@ -168,7 +168,8 @@ describe("stuck sweep: a stopped seat that once named itself as a route", () => 
     // Earlier, while it ran, the worker handed work on routed to itself.
     await repo.create({ sourceSession: "worker@team", destinationSession: "sender@team", body: "earlier", nudge: false,
       returnRoute: "worker@team", returnRouteBasis: "caller" });
-    expect(repo.isSelfRoutedConversation("worker@team")).toBe(true);
+    // A seat is never a conversation, whatever routes it once recorded.
+    expect(repo.isSelfRoutedConversation("worker@team")).toBe(false);
     const res = await routes(repo, bus, db).request("/api/queue/create", { method: "POST", headers: {
       "content-type": "application/json", "x-openrig-session": "sender@team",
     }, body: JSON.stringify({ qitemId: "qitem-stopped", destinationSession: "worker@team", body: "Please check the draft." }) });
@@ -179,5 +180,51 @@ describe("stuck sweep: a stopped seat that once named itself as a route", () => 
     expect(found).toHaveLength(1);
     expect(found[0]!.body).toContain("work is waiting for a stopped seat");
     db.close();
+  });
+});
+
+describe("stuck sweep: a hosted member or an attached seat that once named itself as a route", () => {
+  const HOSTED = "helper@hub";
+  const ATTACHED = "outside@hub";
+  let db: Database.Database;
+  let repo: QueueRepository;
+
+  beforeEach(() => {
+    db = new Database(":memory:");
+    migrate(db, ALL_MIGRATIONS);
+    const bus = new EventBus(db);
+    repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }),
+      isHostedMember: (d) => d === HOSTED, hostedWake: () => null, hostedMembers: () => [] });
+    repo.attachTransport({ send: async () => ({ ok: true, verified: true, sent: true, inputPhase: "written" }) } as never);
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-hub', 'hub')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-lead', 'rig-hub', 'lead', 'claude-code', '/tmp')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('sess-lead', 'node-lead', 'lead@hub', 'running', '2026-11-29 09:00:00')").run();
+    db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-lead', 'node-lead', 'tmux', 'lead@hub', '%1')").run();
+    // A seat joined with `rig attach` as an external CLI: a binding with no pane.
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-outside', 'rig-hub', 'outside', 'claude-code', '/tmp')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('sess-outside', 'node-outside', ?, 'running', '2026-11-29 09:00:00')").run(ATTACHED);
+    db.prepare("INSERT INTO bindings (id, node_id, attachment_type) VALUES ('bind-outside', 'node-outside', 'external_cli')").run();
+  });
+  afterEach(() => db.close());
+
+  it.each([
+    ["a hosted member", HOSTED, "check-ins:"],
+    ["an attached seat", ATTACHED, "a seat attached from an outside program"],
+  ])("%s keeps its own reading and its own notice", async (_label, address, ownText) => {
+    await repo.create({ sourceSession: address, destinationSession: "lead@hub", body: "earlier", nudge: false,
+      returnRoute: address, returnRouteBasis: "caller" });
+    expect(repo.isSelfRoutedConversation(address)).toBe(false);
+    for (const minutes of [61, 90]) {
+      const row = await repo.create({ sourceSession: "lead@hub", destinationSession: address, body: "work", summary: "work" });
+      const at = new Date(Date.now() - minutes * 60_000).toISOString();
+      db.prepare("UPDATE queue_items SET ts_created = ?, ts_updated = ? WHERE qitem_id = ?").run(at, at, row.qitemId);
+      db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ?").run(at, row.qitemId);
+    }
+    await runStuckSweep({ db, queueRepo: repo, status: createStuckSweepStatus(), unclaimedAgeMinutes: 60, log: () => {},
+      isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null });
+    const [notice, ...more] = repo.list({ limit: 500 }).filter((r) => (r.tags ?? []).includes(unclaimedBacklogTag(address)));
+    expect(more).toEqual([]);
+    expect(notice!.body).toContain(ownText);
+    expect(notice!.body).not.toContain("named itself");
   });
 });

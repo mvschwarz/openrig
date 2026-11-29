@@ -957,7 +957,7 @@ function polledBacklogText(member: string, rows: BacklogRow[], thresholdMinutes:
 /** The standing notice for a person's own conversation at the address OpenRig issued it (#3964). OpenRig doesn't see the
  *  conversation's reads, so it says only what OpenRig knows: nobody has claimed these rows. Built from the rows' fixed facts. */
 /** `attached`: a seat joined with `rig attach` as an external CLI, which reads its queue from the outside program it runs in.
- *  `named`: a conversation under the name its person gave it, which named itself as its work's return route (reading 13). */
+ *  `named`: a conversation under the name its person gave it, which named itself as its work's return route. */
 function conversationBacklogText(address: string, rows: BacklogRow[], thresholdMinutes: number, kind: "conversation" | "attached" | "named" = "conversation"): { summary: string; body: string } {
   const { sorted, listed, count } = backlogListing(rows);
   const attached = kind === "attached";
@@ -1233,7 +1233,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // A hosted member with no wake trigger picks up its work by reading the queue: nothing can push work to it, by design.
     // So does a person's own conversation at the address OpenRig issued it (#3964), through the openrig plugin's hooks or
     // its own check, and a seat joined with `rig attach` as an external CLI, through the outside program it runs in. So does
-    // a conversation under the name its person gave it (reading 13: `rig mcp serve --front-door` with
+    // a conversation under the name its person gave it (`rig mcp serve --front-door` with
     // OPENRIG_SESSION_NAME), which handed its work over naming itself as the return route; a stopped seat that once did so
     // is still a stopped seat. Their rows' unroutable wakes aren't failed deliveries, so they get no finding each; work left
     // unclaimed past the unclaimed age is listed in one standing notice per address instead. Refreshed after every yield or

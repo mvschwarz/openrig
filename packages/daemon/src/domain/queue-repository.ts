@@ -6899,9 +6899,22 @@ export class QueueRepository {
   }
 
   /** Whether this address handed work over here naming itself as the return route (basis `caller`), as a front-door
-   *  conversation under the name its person gave it does: it reads its own queue. An unreadable record reads false. */
+   *  conversation under the name its person gave it does: it reads its own queue. It's the leftover case: a hosted member,
+   *  an issued address, an attached seat or any other topology seat keeps its own reading even if it once routed work to
+   *  itself, so nothing calls a seat a conversation. An unreadable record reads false. */
   isSelfRoutedConversation(destination: string): boolean {
-    return this.hasReturnRouteColumn && isSelfRoutedAddress(this.db, destination);
+    return this.hasReturnRouteColumn && !this.isHostedMember(destination) && !this.isIssuedConversation(destination)
+      && !this.isExternalCliSeat(destination) && !this.isTopologySeat(destination) && isSelfRoutedAddress(this.db, destination);
+  }
+
+  /** Whether the address names a seat in an active rig: a session's name, or the canonical `<pod>-<member>@<rig>` of a node.
+   *  A topology that can't be read counts as a seat, so the address reads as it did. */
+  private isTopologySeat(destination: string): boolean {
+    try {
+      if (resolveSessionNodeId(this.db, destination)) return true;
+      return !!this.db.prepare(`SELECT 1 FROM nodes n JOIN rigs r ON r.id = n.rig_id
+        WHERE r.archived_at IS NULL AND (replace(n.logical_id, '.', '-') || '@' || r.name) = ? LIMIT 1`).get(destination);
+    } catch { return true; }
   }
 
   /** OPR.0.5.6.14 — terminal transport is a CAPABILITY, not topology presence.
