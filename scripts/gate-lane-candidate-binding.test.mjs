@@ -5,13 +5,12 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
-import { tmpdir } from "node:os";
+import { WAITING_LEG, ownChild, tempDir } from "./owned-test-fixtures.mjs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,8 +25,8 @@ function git(root, ...args) {
   return execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 }
 
-function makeRepo() {
-  const root = mkdtempSync(join(tmpdir(), "gate-candidate-"));
+function makeRepo(t) {
+  const root = tempDir(t, "gate-candidate-");
   write(join(root, ".gitignore"), "node_modules/\npackages/cli/daemon/\n");
   write(join(root, "tracked.txt"), "one\n");
   write(join(root, "packages/cli/index.js"), "export {};\n");
@@ -75,8 +74,8 @@ function assertCandidateRefusal(result, pattern) {
   assert.match(`${result.stdout}\n${result.stderr}`, pattern);
 }
 
-test("candidate binding: tracked dirt refuses before the first cleanup mutation", async () => {
-  const root = makeRepo();
+test("candidate binding: tracked dirt refuses before the first cleanup mutation", async (t) => {
+  const root = makeRepo(t);
   const sentinel = join(root, "packages/cli/daemon/sentinel.txt");
   write(sentinel, "must survive refusal\n");
   write(join(root, "tracked.txt"), "dirty\n");
@@ -85,14 +84,14 @@ test("candidate binding: tracked dirt refuses before the first cleanup mutation"
   assert.equal(existsSync(sentinel), true, "pre-mutation refusal preserves the stale-bundle sentinel");
 });
 
-test("candidate binding: a Git-visible untracked file refuses", async () => {
-  const root = makeRepo();
+test("candidate binding: a Git-visible untracked file refuses", async (t) => {
+  const root = makeRepo(t);
   write(join(root, "untracked.test.mjs"), "// visible\n");
   assertCandidateRefusal(await runGate(root), /candidate.*dirty|untracked/i);
 });
 
-test("candidate binding: same verdict basename at a different path is not excluded", async () => {
-  const root = makeRepo();
+test("candidate binding: same verdict basename at a different path is not excluded", async (t) => {
+  const root = makeRepo(t);
   write(join(root, "sub/dir/gate-lane-verdict.json"), "{}\n");
   assertCandidateRefusal(await runGate(root), /sub\/dir\/gate-lane-verdict\.json|candidate.*dirty/i);
 });
@@ -101,9 +100,9 @@ test("candidate binding: same verdict basename at a different path is not exclud
 // linked-worktree-pointer fixtures were unbuilt with the legs they pinned (founder ruling,
 // over-engineering audit — each required an adversary inside this trust domain). The plain
 // outside-the-worktree typo guard below is the one that stayed.
-test("candidate binding: a foreign verdict destination is refused without replacing owner data", async () => {
-  const root = makeRepo();
-  const foreignRoot = mkdtempSync(join(tmpdir(), "gate-foreign-owner-"));
+test("candidate binding: a foreign verdict destination is refused without replacing owner data", async (t) => {
+  const root = makeRepo(t);
+  const foreignRoot = tempDir(t, "gate-foreign-owner-");
   const verdictPath = join(foreignRoot, "owner.txt");
   const ownerData = "foreign owner data\n";
   write(verdictPath, ownerData);
@@ -114,8 +113,8 @@ test("candidate binding: a foreign verdict destination is refused without replac
   assert.equal(readFileSync(verdictPath, "utf8"), ownerData);
 });
 
-test("candidate binding: only the canonical verdict path may be present and the verdict binds HEAD", async () => {
-  const root = makeRepo();
+test("candidate binding: only the canonical verdict path may be present and the verdict binds HEAD", async (t) => {
+  const root = makeRepo(t);
   const verdictPath = join(root, "receipts/current-verdict.json");
   write(verdictPath, "{}\n");
   const head = git(root, "rev-parse", "HEAD");
@@ -126,11 +125,11 @@ test("candidate binding: only the canonical verdict path may be present and the 
   assert.equal(verdict.gate, "pass");
 });
 
-test("candidate binding: HEAD drift during the gate refuses before writing a verdict", async () => {
-  const root = makeRepo();
+test("candidate binding: HEAD drift during the gate refuses before writing a verdict", async (t) => {
+  const root = makeRepo(t);
   const verdictPath = join(root, "gate-lane-verdict.json");
-  const fakeBin = mkdtempSync(join(tmpdir(), "gate-fake-npm-"));
-  const marker = join(tmpdir(), `gate-drift-marker-${process.pid}-${Date.now()}`);
+  const fakeBin = tempDir(t, "gate-fake-npm-");
+  const marker = join(fakeBin, "marker");
   const fakeNpm = join(fakeBin, "npm");
   write(fakeNpm, `#!/bin/sh\n: > "$OPENRIG_TEST_MARKER"\nsleep 1\nexit 0\n`);
   chmodSync(fakeNpm, 0o755);
@@ -147,11 +146,11 @@ test("candidate binding: HEAD drift during the gate refuses before writing a ver
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const closed = ownChild(t, child); // the fake leg ends by itself
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk) => { stdout += chunk; });
   child.stderr.on("data", (chunk) => { stderr += chunk; });
-  const closed = new Promise((resolve) => child.on("close", resolve));
 
   const deadline = Date.now() + 5000;
   while (!existsSync(marker) && Date.now() < deadline) {
@@ -167,14 +166,14 @@ test("candidate binding: HEAD drift during the gate refuses before writing a ver
   assert.equal(existsSync(verdictPath), false, "a drifted run writes no verdict");
 });
 
-test("candidate binding: Git-visible input added during the gate refuses before writing a verdict", async () => {
-  const root = makeRepo();
+test("candidate binding: Git-visible input added during the gate refuses before writing a verdict", async (t) => {
+  const root = makeRepo(t);
   const verdictPath = join(root, "gate-lane-verdict.json");
-  const fakeBin = mkdtempSync(join(tmpdir(), "gate-fake-npm-"));
-  const marker = join(tmpdir(), `gate-dirty-marker-${process.pid}-${Date.now()}`);
-  const release = join(tmpdir(), `gate-dirty-release-${process.pid}-${Date.now()}`);
+  const fakeBin = tempDir(t, "gate-fake-npm-");
+  const marker = join(fakeBin, "marker");
+  const release = join(fakeBin, "release");
   const fakeNpm = join(fakeBin, "npm");
-  write(fakeNpm, `#!/bin/sh\n: > "$OPENRIG_TEST_MARKER"\nwhile [ ! -e "$OPENRIG_TEST_RELEASE" ]; do sleep 0.02; done\nexit 0\n`);
+  write(fakeNpm, WAITING_LEG);
   chmodSync(fakeNpm, 0o755);
   const port = await freePort();
 
@@ -190,11 +189,11 @@ test("candidate binding: Git-visible input added during the gate refuses before 
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const closed = ownChild(t, child, release);
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk) => { stdout += chunk; });
   child.stderr.on("data", (chunk) => { stderr += chunk; });
-  const closed = new Promise((resolve) => child.on("close", resolve));
 
   const deadline = Date.now() + 5000;
   while (!existsSync(marker) && Date.now() < deadline) {

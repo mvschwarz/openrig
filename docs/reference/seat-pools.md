@@ -4,21 +4,22 @@ A member with a `pool` block in its rig spec is the model of a seat pool: extra 
 `<member>-s<n>`. The block itself is described in [Rig spec: Seat pool](rig-spec.md#seat-pool-pool). This page
 describes the watchdog job that acts on it.
 
-## Status: the job is not armed yet
+## Status: the job is armed
 
-The daemon accepts `seat-pool` as a watchdog policy and has the code that registers the job, but nothing calls that
-code yet, and the watchdog engine does not run the policy:
+The daemon arms the `seat-pool` job when its pool executor has both the comeback and the compensating stop (the stop
+of an attempt that settles running after `rig down`), as every daemon that ships this page has:
 
-- launching a rig, re-applying a spec and starting the daemon register no `seat-pool` job;
-- a `seat-pool` job registered by hand (`rig watchdog register --policy seat-pool`) is marked `terminal` with
-  `unknown_policy:seat-pool` at its first evaluation, and that evaluation is recorded in the job's history; it does
-  not read the pool or touch its agents.
+- launching a rig, re-applying a spec and starting the daemon ensure the job of each model member;
+- the watchdog engine runs the policy, and a `seat-pool` job registered by hand (`rig watchdog register --policy
+  seat-pool`) is evaluated by it and counts as the job of the model its spec names.
 
-The job is armed by a later change. Until then a `pool` block is stored and validated, and nothing else happens.
+Without either of the two, no `seat-pool` job is registered: launch and re-apply return the warning
+`<pod>.<member>: seat pool not armed: <comeback | compensating stop> missing`, and daemon start logs
+`[seat-pool] seat pool not armed: … missing; no seat-pool job registered` when some member has a `pool` block.
 
 ## The job
 
-Once armed, the daemon keeps one `seat-pool` job for each model member with a usable `pool` block:
+The daemon keeps one `seat-pool` job for each model member with a usable `pool` block:
 
 - **Target:** the model member's canonical session (`<pod>-<member>@<rig>`), with no generation, registered by
   `daemon@kernel`. The member's other canonical session names in the same rig count as the same target.
@@ -27,24 +28,39 @@ Once armed, the daemon keeps one `seat-pool` job for each model member with a us
   replacement job finds the same agents.
 - **Interval:** 60 seconds.
 
-Each time the daemon ensures the job (on launch, on re-apply and at daemon start, once armed):
+Each time the daemon ensures the job (on launch, on re-apply and at daemon start):
 
 | The model's job | What happens |
 | --- | --- |
 | `active` | It gets the current block and keeps running. |
 | `stopped` | It gets the current block and stays stopped. The daemon never restarts a job an operator stopped. |
 | `terminal`, or none | One new job is registered. |
-| More than one `active` or `stopped`, or a row in an unknown state | Nothing is registered or retired, and the state is reported; at daemon start, as a warning that names the node and the job ids. |
+| More than one `active` or `stopped` | On launch and re-apply, nothing is registered or retired, and the launch warning names the job ids. At daemon start, one is kept (a `stopped` job wins and stays stopped; otherwise the newest `active` one) and the others are marked `terminal`, with a warning that names them all. |
+| A row in an unknown state | Nothing is registered or retired, and the state is reported: on launch and re-apply in a launch warning, at daemon start as a warning that names the job ids. |
+
+A job counts as the model's when its spec's `context.model_node_id` names the model node, under any target, which is
+how the job itself finds its model; a job registered by hand under another of the member's canonical names is the same
+model's job. A job whose model node is gone, is in an archived rig, or whose spec names none, is taken over through
+the member's canonical names, so a model deleted and created again under the same name gets its job back, now acting on
+the new node; so does a rig launched again from its spec after it stopped (`rig up <spec>` archives the stopped rig and
+creates new nodes). A job of another model in a rig that is not archived is never taken over: when it holds the member's
+own canonical session, or a name that also holds a job of this member, nothing is registered for the member, and the
+launch warning (or, at daemon start, the log) names that job and its model. Daemon start ensures the jobs of models in
+rigs that are not archived only.
 
 A member with no `pool` block never gets a job. A stored block that can't be read leaves the job as it is. At daemon
-start each model is ensured on its own, so one that fails is reported and the others still are.
+start each model is ensured on its own, so one that fails is reported and the others still are. A launch whose ensure
+fails still succeeds, with the failure as a launch warning; the next re-apply or daemon start ensures the job again.
+`rig add`, `rig grow` or `rig expand` with a member that has a `pool` block doesn't ensure its job, and neither do
+`rig import --materialize-only` nor the first start of a materialized member; the next re-apply or daemon start does.
 
 Stopping a `seat-pool` job (`rig watchdog stop`) is allowed while the pool has agents. The agents stay as plain
-members of the rig.
+members of the rig. A `rig watchdog register` of the same target doesn't replace a stopped `seat-pool` job: it adds a
+second row, which the next launch or re-apply reports and daemon start retires, as the stopped job wins.
 
 ## What the job does each time it runs
 
-Once armed, each evaluation of the job reads the pool afresh: the model's stored block, its slot rows, each pool
+Each evaluation of the job reads the pool afresh: the model's stored block, its slot rows, each pool
 agent's latest session, its activity, its open rows and its held messages, and the rows waiting for the model.
 It then moves waiting rows to free agents, and either adds agents or drains the free agents above what it wants (one
 plan never asks for both; an earlier drain's unconfirmed stop can still be tried again alongside an add). Under
@@ -326,6 +342,12 @@ attempt settles running and the rig's latest `rig.stopped` is newer than what th
 - an attempt no process runs any more (its call cut off by a daemon restart) is read again only while the pool is not
   held, so it is never stopped this way: while the down's hold stands it stays as it is, and once a `rig up` completes
   that `rig up` ends the reason to stop it.
+
+A `rig up` run straight after `rig down` waits for the pool's attempts already in flight to settle, including their
+compensating stops, before restore takes the lifecycle leases. It does not wait for later attempts or an empty pool.
+The wait does not turn an uncertain stop into a confirmed absence: an `unconfirmed` stop, an attempt reported
+`own_session_unknown`, or an owner still unknown after an exit can leave restore refused with `rig_not_stopped`.
+Inspect the reported stop result; another `rig down` can stop a remaining session before `rig up`.
 
 The slot reports the stop under `stop`, with `cause: rig_down` and the `seq` of that `rig.stopped`; the stop's result
 is never an `attempt.status`. The attempt is reported `running`, as any attempt that ran (a comeback with the
