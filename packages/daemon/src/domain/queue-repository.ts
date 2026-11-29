@@ -6837,6 +6837,7 @@ export class QueueRepository {
       isIssuedConversation: (dest) => this.isIssuedConversation(dest),
       isExternalCliSeat: (dest) => this.isExternalCliSeat(dest),
       stoppedSeat: (dest) => this.stoppedSeat(dest),
+      isSelfRoutedConversation: (dest) => this.isSelfRoutedConversation(dest),
     });
   }
 
@@ -6901,9 +6902,10 @@ export class QueueRepository {
   /** Whether this address handed work over here naming itself as the return route (basis `caller`), as a front-door
    *  conversation under the name its person gave it does: it reads its own queue. It's the leftover case: a hosted member,
    *  an issued address, an attached seat or any other topology seat keeps its own reading even if it once routed work to
-   *  itself, so nothing calls a seat a conversation. An unreadable record reads false. */
+   *  itself, so nothing calls a seat a conversation, and a person's address is the gateway's to classify. An unreadable
+   *  record reads false. */
   isSelfRoutedConversation(destination: string): boolean {
-    return this.hasReturnRouteColumn && !this.isHostedMember(destination) && !this.isIssuedConversation(destination)
+    return this.hasReturnRouteColumn && !isHumanSeatSessionRef(destination) && !this.isHostedMember(destination) && !this.isIssuedConversation(destination)
       && !this.isExternalCliSeat(destination) && !this.isTopologySeat(destination) && isSelfRoutedAddress(this.db, destination);
   }
 

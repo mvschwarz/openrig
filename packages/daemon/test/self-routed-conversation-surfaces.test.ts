@@ -1,0 +1,120 @@
+// A conversation that handed its work over naming itself as the return route (basis `caller`), as a front-door
+// conversation under the name its person gave it does, reads its own queue. The stuck sweep already treats it so (#4163).
+// The other two places a sender meets that address say so too: the wake record a create or handoff stores ("awaiting-pickup",
+// never "Fix the address, or register the human") and the destination status a create, handoff or send prints
+// ("conversation", never "No live seat by this name"). A route someone else named, a person's address and a stopped seat
+// read as they did.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
+import { migrate } from "../src/db/migrate.js";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { createDaemon } from "../src/startup.js";
+import { selfRoutedConversationTeaching } from "../src/domain/gateway/destination-resolver.js";
+
+const CONVERSATION = "desktop@client3";
+
+describe("a self-routed conversation in the create receipt and destination status", () => {
+  it("reads as a conversation that reads its own queue for a create, its wake record and a direct send; before it routes to itself, as before", async () => {
+    const daemon = await createDaemon({ cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); }, tmuxExec: async () => "" });
+    const { app, deps } = daemon;
+    const post = (path: string, body: Record<string, unknown>, sender?: string) => app.request(path, {
+      method: "POST", headers: { "content-type": "application/json", ...(sender ? { "x-openrig-session": sender } : {}) },
+      body: JSON.stringify(body),
+    });
+    try {
+      deps.rigRepo.createRig("client3");
+      // This daemon has no bound seat, so its wake path fails open to a terminal; the wake record is read where a seat is
+      // bound (queue-stuck-sweep-self-routed-conversation.test.ts, and the cases below). Here: the destination status.
+      // Before the conversation hands any work over as itself, a question to it reads as today.
+      const early = await post("/api/queue/create", { destinationSession: CONVERSATION, body: "Are you there?", summary: "early", nudge: false }, "dev-build@client3");
+      expect(JSON.stringify((await early.json() as { advisories?: unknown }).advisories)).toContain("No live seat");
+
+      // The front door hands its goal over as itself, routed to itself.
+      const goal = await post("/api/queue/create", { destinationSession: "dev-build@client3", body: "Goal: a wake test", summary: "the goal",
+        nudge: false, returnRoute: "self" }, CONVERSATION);
+      expect(goal.status).toBe(201);
+      expect(await goal.json()).toMatchObject({ returnRoute: CONVERSATION, returnRouteBasis: "caller" });
+
+      // The team seat's question: its wake record and its destination status say the conversation reads its own queue.
+      const ask = await post("/api/queue/create", { destinationSession: CONVERSATION, body: "Which name should the file use?",
+        summary: "a question", nudge: false }, "dev-build@client3");
+      const asked = await ask.json() as { advisories?: Array<Record<string, unknown>> };
+      expect(asked.advisories).toEqual([{ code: "destination_status", status: "conversation", destinationSession: CONVERSATION,
+        availableDestinations: [], message: `${selfRoutedConversationTeaching(CONVERSATION)} A direct send can't reach a conversation; send work there as a queue item.` }]);
+      expect(JSON.stringify(asked)).not.toMatch(/No live seat|Fix the address|register the human/);
+
+      // A direct send is recorded, not delivered, with the same status.
+      const sent = await post("/api/transport/send", { session: CONVERSATION, text: "hello" }, "dev-build@client3");
+      expect(sent.status).toBe(200);
+      const sendBody = await sent.json() as { sent: boolean; destinationStatus?: { status?: string; message?: string } };
+      expect(sendBody.sent).toBe(false);
+      expect(sendBody.destinationStatus).toMatchObject({ status: "conversation" });
+      expect(sendBody.destinationStatus?.message).not.toContain("No live seat");
+
+      // An unknown seat in the same rig still warns, unchanged.
+      expect(deps.queueRepo.destinationAdvisory("nobody@client3")).toMatchObject({ code: "unmatched_destination_seat", status: "missing" });
+    } finally {
+      vi.restoreAllMocks(); daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop();
+      deps.seatActivityService?.stop(); daemon.db.close();
+    }
+  });
+});
+
+describe("what still reads as before", () => {
+  let db: Database.Database;
+  let repo: QueueRepository;
+  beforeEach(() => {
+    db = new Database(":memory:");
+    migrate(db, ALL_MIGRATIONS);
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    // A bound seat, so an address with no binding classifies as it does on a daemon (an empty topology fails open).
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-lead', 'lead')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-lead', 'rig-lead', 'lead', 'claude-code', '/tmp')").run();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('sess-lead', 'node-lead', 'lead@lead', 'running', '2026-11-29 09:00:00')").run();
+    db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-lead', 'node-lead', 'tmux', 'lead@lead', '%1')").run();
+  });
+  afterEach(() => db.close());
+
+  const teachingOf = (address: string) => {
+    const cls = repo.classifyDestinationOf(address);
+    return cls.class === "unroutable" ? cls.teaching : cls.class;
+  };
+
+  it("a self-routed conversation's wake record says it reads its own queue; before it routes to itself, as today", async () => {
+    expect(teachingOf(CONVERSATION)).toMatch(/^unroutable: .*Fix the address/);
+    await repo.create({ sourceSession: CONVERSATION, destinationSession: "lead@lead", body: "goal", nudge: false,
+      returnRoute: CONVERSATION, returnRouteBasis: "caller" });
+    expect(teachingOf(CONVERSATION)).toBe(selfRoutedConversationTeaching(CONVERSATION));
+  });
+
+  it("a route someone else named isn't the address naming itself", async () => {
+    await repo.create({ sourceSession: "lead@team", destinationSession: "worker@team", body: "goal", nudge: false,
+      returnRoute: CONVERSATION, returnRouteBasis: "named" });
+    expect(repo.isSelfRoutedConversation(CONVERSATION)).toBe(false);
+    expect(teachingOf(CONVERSATION)).toMatch(/^unroutable: .*Fix the address/);
+  });
+
+  it("a person's address that once routed to itself is still the gateway's to classify", async () => {
+    await repo.create({ sourceSession: "human@kernel", destinationSession: "worker@team", body: "goal", nudge: false,
+      returnRoute: "human@kernel", returnRouteBasis: "caller" });
+    expect(repo.isSelfRoutedConversation("human@kernel")).toBe(false);
+    expect(teachingOf("human@kernel")).toMatch(/^unroutable: /);
+  });
+
+  it("a stopped seat that once routed to itself keeps its stopped-seat reading", async () => {
+    const bus = new EventBus(db);
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig', 'team')").run();
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('worker', 'rig', 'worker', 'claude-code', '/tmp')").run();
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status,intentionally_stopped,created_at) VALUES ('session-worker','worker','worker@team','exited',1,'2026-11-29T00:00:00Z')").run();
+    db.transaction(() => bus.persistWithinTransaction({ type: "session.stopped", rigId: "rig", nodeId: "worker", sessionName: "worker@team",
+      sessionId: "session-worker", reason: "idle_reap", operator: "daemon:seat-reaper" }))();
+    await repo.create({ sourceSession: "worker@team", destinationSession: "lead@team", body: "earlier", nudge: false,
+      returnRoute: "worker@team", returnRouteBasis: "caller" });
+    expect(repo.isSelfRoutedConversation("worker@team")).toBe(false);
+    const cls = repo.classifyDestinationOf("worker@team");
+    expect(cls).toMatchObject({ class: "unroutable", stopped: true });
+    expect(teachingOf("worker@team")).toContain("is a stopped seat (recorded reason: idle_reap)");
+  });
+});
