@@ -6911,7 +6911,7 @@ export class QueueRepository {
             AND b.tmux_session IS NOT NULL LIMIT 1`,
       ).get(dest)) return true;
       const at = dest.lastIndexOf("@");
-      if (at <= 0) return true; // non-canonical shapes stay on the legacy path
+      if (at <= 0) return this.stoppedSeat(dest) === null; // A confirmed stop without a binding is not legacy terminal evidence.
       const seat = dest.slice(0, at);
       const rig = dest.slice(at + 1);
       const composed = this.db.prepare(

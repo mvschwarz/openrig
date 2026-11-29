@@ -148,6 +148,51 @@ describe("a stopped seat is waiting, not a bad address", () => {
     expect(queue.getByIdOrThrow(row.qitemId)).toMatchObject({ state: "pending", destinationSession: DESTINATION });
   });
 
+  it.each([false, true])("the session-name alias with live terminal binding=%s reports the actual capability", async bound => {
+    const alias = "worker-terminal";
+    db.prepare("UPDATE nodes SET logical_id='work.agent' WHERE id='worker'").run();
+    db.prepare("UPDATE sessions SET session_name=? WHERE id='session-worker'").run(alias);
+    if (bound) db.prepare("INSERT INTO bindings (id,node_id,attachment_type,tmux_session,tmux_pane) VALUES ('binding-worker','worker','tmux',?,'%2')").run(alias);
+    wakeRecord("launching");
+    const row = await create(alias);
+    if (bound) {
+      expect(queue.classifyDestinationOf(alias)).toMatchObject({ class: "pane-bound" });
+      expect(sent).toEqual([alias]);
+    } else {
+      expect(row.lastNudgeResult).toContain(`awaiting-pickup: '${alias}' is a stopped seat (recorded reason: idle_reap)`);
+      expect(row.lastNudgeResult).toContain("Last recorded wake attempt for this stop: launching");
+      expect(row.lastNudgeResult).toContain("Pickup is not confirmed or promised");
+      expect(queue.classifyDestinationOf("work-agent@team")).toMatchObject({ class: "unroutable", stopped: true });
+      expect(sent).toEqual([]);
+    }
+    expect(queue.getByIdOrThrow(row.qitemId)).toMatchObject({ state: "pending", destinationSession: alias });
+  });
+
+  it.each([false, true])("an aged row with stopped=%s keeps the appropriate parent recovery", async stopped => {
+    const parent = "parent@team";
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('parent','rig','parent','claude-code','/tmp')").run();
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status) VALUES ('session-parent','parent',?,'running')").run(parent);
+    db.prepare("INSERT INTO bindings (id,node_id,attachment_type,tmux_session,tmux_pane) VALUES ('binding-parent','parent','tmux',?,'%2')").run(parent);
+    db.prepare("INSERT INTO edges (id,rig_id,source_id,target_id,kind) VALUES ('parent-worker','rig','parent','worker','delegates_to')").run();
+    if (stopped) wakeRecord("launching");
+    else {
+      db.prepare("UPDATE sessions SET status='running', intentionally_stopped=0 WHERE id='session-worker'").run();
+      db.prepare("INSERT INTO bindings (id,node_id,attachment_type,tmux_session,tmux_pane) VALUES ('binding-worker','worker','tmux',?,'%3')").run(DESTINATION);
+    }
+    const row = await create();
+    await sweep({ now: new Date(Date.now() + 61 * 60_000) });
+    const [finding, ...extra] = findings();
+    expect(extra).toEqual([]);
+    expect(finding).toMatchObject({ destinationSession: parent });
+    if (stopped) {
+      expect(finding!.body).toContain("STUCK SWEEP FINDING (undelivered-wake)");
+      expect(finding!.body).toContain("recorded reason: idle_reap");
+      expect(finding!.body).toContain("Last recorded wake attempt for this stop: launching");
+      expect(finding!.body).toContain("Pickup is not confirmed or promised");
+    } else expect(finding!.body).toContain("STUCK SWEEP FINDING (unclaimed-backlog)");
+    expect(queue.getByIdOrThrow(row.qitemId)).toMatchObject({ state: "pending", destinationSession: DESTINATION });
+  });
+
   it("a standby wake that actually failed still reports failure and gets recovery", async () => {
     queue.attachStandbyWake(destination => destination === DESTINATION ? Promise.resolve(false) : undefined);
     const row = await create();

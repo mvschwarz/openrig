@@ -1854,7 +1854,18 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       else unroutableGroups.set(groupKey, { source: candidate.row.sourceSession, destination: candidate.row.destinationSession, rows: [candidate] });
     };
     const unclaimedBacklog = new Map<string, Candidate[]>();
-    for (const c of [...new Map(candidates.map(c => [c.row.qitemId, c])).values()]) {
+    const consolidated = new Map<string, Candidate>();
+    for (const c of candidates) {
+      const previous = consolidated.get(c.row.qitemId);
+      if (previous?.kind === "undelivered-wake" && c.kind === "unclaimed-obligation"
+        && recordsNoWakeRoute(previous.row.lastNudgeResult)) {
+        const destination = deps.queueRepo.classifyDestinationOf(c.row.destinationSession);
+        // Keep the stop diagnosis when the same row also passes the age threshold.
+        if (destination.class === "unroutable" && destination.stopped) continue;
+      }
+      consolidated.set(c.row.qitemId, c);
+    }
+    for (const c of consolidated.values()) {
       if (dueToYield()) await yieldLoop();
       // #3315: a terminal server can be lost during the pass too, with no maintenance drain active.
       if (deps.queueRepo.deliveryDrains.anyHeld()
