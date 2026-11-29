@@ -28,7 +28,7 @@ describe("wrapPaneEnvelope — slice 23 envelope renderer (daemon-side)", () => 
     const out = wrapPaneEnvelope(sender, "worker@rig", body, { senderIssuedConversation: true, senderReachable });
     expect(out).toContain(`From: ${sender}\nTo: worker@rig\n`);
     expect(out.split("\n---\n")[1]).toBe(body);
-    expect(out.split("\n").at(-1)).toBe(`↩ Reply if needed: rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify; the person's conversation reads it when it next looks.`);
+    expect(out.split("\n").at(-1)).toBe(`↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify`);
     expect(out).not.toContain("has no session");
     expect(out).not.toContain("--human-intent");
   });

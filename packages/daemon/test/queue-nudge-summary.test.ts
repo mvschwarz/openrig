@@ -299,7 +299,7 @@ describe("queue wake nudge carries the stored summary", () => {
       await h.repo.handoff({ qitemId: row.qitemId, fromSession: sender, toSession: "reviewer@rig", body: "next" });
       await vi.waitFor(() => expect(h.calls).toHaveLength(2));
       for (const call of h.calls) {
-        expect(call.text.split("\n").at(-1)).toBe(`↩ Reply if needed: rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify; the person's conversation reads it when it next looks.`);
+        expect(call.text.split("\n").at(-1)).toBe(`↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify`);
         expect(call.text).not.toContain("has no session");
       }
     } finally { await settle(); h.db.close(); }

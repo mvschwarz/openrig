@@ -3209,7 +3209,7 @@ describe("SessionTransport", () => {
     const transport = createTransport(mockTmux({ sendText: async (_t, text) => { sent.push(text); return { ok: true }; } }));
     await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "status", { envelopeSender: sender });
     expect(sent).toHaveLength(1);
-    expect(sent[0]!.split("\n").at(-1)).toBe(`↩ Reply if needed: rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify; the person's conversation reads it when it next looks.`);
+    expect(sent[0]!.split("\n").at(-1)).toBe(`↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify`);
   });
 
 
