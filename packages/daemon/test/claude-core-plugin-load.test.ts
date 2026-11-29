@@ -705,7 +705,13 @@ describe("handover successor, on a real tmux server", () => {
     const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`)).trim();
     await tmux(`send-keys -t ${q(pane)} -l -- ${q(`env > ${q(file)}.part && mv ${q(file)}.part ${q(file)}`)}`);
     await tmux(`send-keys -t ${q(pane)} Enter`);
-    for (let i = 0; i < 50 && !existsSync(file); i++) await sleep(100);
+    // A successor pane's new shell can take seconds to start on a loaded runner: 5 s wasn't enough on macOS CI, where the
+    // file wasn't there yet and the read failed with ENOENT. Wait up to 20 s, and say what the pane shows if it never writes.
+    for (let i = 0; i < 200 && !existsSync(file); i++) await sleep(100);
+    if (!existsSync(file)) {
+      const screen = await tmux(`capture-pane -p -t ${q(pane)}`).catch((error: unknown) => `(capture failed: ${String(error)})`);
+      throw new Error(`pane ${pane} of ${seat} didn't write its environment within 20 s; it shows:\n${screen}`);
+    }
     const out: Record<string, string> = {};
     for (const line of readFileSync(file, "utf8").split("\n")) {
       const eq = line.indexOf("=");
