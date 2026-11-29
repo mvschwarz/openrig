@@ -13,6 +13,7 @@ function fixture(options: {
   selected?: string;
   missingLogin?: string[];
   missingCli?: string[];
+  brokenCli?: string[];
   config?: string;
   env?: NodeJS.ProcessEnv;
 } = {}): { setup: SetupDeps; doctor: DoctorDeps; commands: string[] } {
@@ -21,8 +22,9 @@ function fixture(options: {
   const exec = (command: string) => {
     commands.push(command);
     if (options.missingCli?.some((name) => command === `${name} --version` || command.startsWith("npm install"))) {
-      throw new Error("CLI unavailable");
+      throw Object.assign(new Error("CLI unavailable"), { status: 127 });
     }
+    if (options.brokenCli?.some(name => command === `${name} --version`)) throw Object.assign(new Error("version probe failed"), { status: 1 });
     if (options.missingLogin?.includes(command)) throw new Error("Not logged in");
     if (command === "tmux -V") return "tmux 3.4";
     if (command === "cmux capabilities --json") return '{"capabilities":[]}';
@@ -134,6 +136,14 @@ describe("setup and doctor provider facts", () => {
     expect(checks.find(check => check.name === `${available}_auth`)?.status).toBe("pass");
     expect(commands.filter(command => command === `${missing} --version`)).toHaveLength(1);
     expect(commands).not.toContain(missing === "claude" ? "claude auth status" : "codex login status");
+  });
+
+  it.each(["claude", "codex"])("does not skip a broken %s install when another runtime works", broken => {
+    const { doctor } = fixture({ brokenCli: [broken] });
+    const check = runDoctorChecks(doctor).checks.find(check => check.name === `${broken}_install`);
+    expect(check?.status).toBe("fail");
+    expect(check?.message).toContain("version");
+    expect(check?.fix).toContain("rig setup");
   });
 
   it.each(["claude", "codex"])("still fails when the selected %s CLI is missing", selected => {
