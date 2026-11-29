@@ -161,6 +161,19 @@ describe("what still reads as before", () => {
     expect(repo.classifyDestinationOf("lead@lead")).toMatchObject({ class: "pane-bound" });
   });
 
+  it("with no topology and the registry or rosters unread, a conversation that routed work to itself fails open to pane-bound, as before", async () => {
+    for (const table of ["bindings", "sessions", "nodes", "rigs"]) db.prepare(`DELETE FROM ${table}`).run();
+    await repo.create({ sourceSession: CONVERSATION, destinationSession: "lead@lead", body: "goal", nudge: false,
+      returnRoute: CONVERSATION, returnRouteBasis: "caller" });
+    const classOf = (opts: { loadHumanRegistry: () => { ok: true; entities: [] } | { ok: false; error: string }; hostedRosterUnavailable?: () => boolean }) =>
+      new QueueRepository(db, new EventBus(db), { validateRig: () => true, ...opts }).classifyDestinationOf(CONVERSATION);
+    // Not established either way, so the wake goes as it did before the conversation reading existed.
+    expect(classOf({ loadHumanRegistry: () => ({ ok: false, error: "registry unreadable" }) })).toMatchObject({ class: "pane-bound" });
+    expect(classOf({ loadHumanRegistry: () => ({ ok: true, entities: [] }), hostedRosterUnavailable: () => true })).toMatchObject({ class: "pane-bound" });
+    // Both read: the conversation reading on an empty topology stays.
+    expect(teachingOf(CONVERSATION)).toBe(selfRoutedConversationTeaching(CONVERSATION));
+  });
+
   it("with the human registry unreadable or the rosters unavailable, an alias that routed work to itself gets no conversation teaching", async () => {
     const repoWith = (opts: { loadHumanRegistry: () => { ok: true; entities: [] } | { ok: false; error: string; noHumans?: true }; hostedRosterUnavailable?: () => boolean }) =>
       new QueueRepository(db, new EventBus(db), { validateRig: () => true, ...opts });

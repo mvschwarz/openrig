@@ -6832,17 +6832,18 @@ export class QueueRepository {
     // registry or roster can't rule out. So it reads as that conversation only when both were read (nobody registered
     // counts as read); otherwise it reads as it did before that reading existed.
     const registriesRead = () => (loaded.ok || loaded.noHumans === true) && !this.hostedRosterUnreadable();
+    // The predicate's cheap exits and indexed row lookup first, so only an address that routed work to itself reads the rosters.
+    const selfRoutedConversation = (dest: string) => this.isSelfRoutedConversation(dest) && registriesRead();
     return classifyDestination(destinationSession, {
       entities: loaded.ok ? loaded.entities : null,
-      hasTerminalTransport: (dest) => this.hasTerminalTransport(dest),
+      hasTerminalTransport: (dest) => this.hasTerminalTransport(dest, selfRoutedConversation),
       hostedWake: (dest) => this.hostedWakeFn(dest),
       isHostedMember: (dest) => this.hostedMemberFn(dest),
       hostedCheckIn: (dest) => this.hostedMemberCheckIn(dest),
       isIssuedConversation: (dest) => this.isIssuedConversation(dest),
       isExternalCliSeat: (dest) => this.isExternalCliSeat(dest),
       stoppedSeat: (dest) => this.stoppedSeat(dest),
-      // The predicate's cheap exits and indexed row lookup first, so only an address that routed work to itself reads the rosters.
-      isSelfRoutedConversation: (dest) => this.isSelfRoutedConversation(dest) && registriesRead(),
+      isSelfRoutedConversation: selfRoutedConversation,
     });
   }
 
@@ -6936,13 +6937,14 @@ export class QueueRepository {
    *  node carries an explicit tmux binding. external_cli is paneless and must
    *  continue to the human-registry/gateway leg. FAIL-OPEN only where the DB
    *  cannot carry classification evidence (empty/partial bootstrap schemas). */
-  private hasTerminalTransport(dest: string): boolean {
+  private hasTerminalTransport(dest: string, selfRoutedConversation: (dest: string) => boolean): boolean {
     try {
       const anyTopology = this.db.prepare("SELECT 1 FROM sessions LIMIT 1").get()
         ?? this.db.prepare("SELECT 1 FROM nodes LIMIT 1").get();
       // With no topology there's no pane, so a row that records this address as a conversation routing to itself is the
-      // evidence the fail-open lacks: it reads as that conversation.
-      if (!anyTopology) return !this.isSelfRoutedConversation(dest);
+      // evidence the fail-open lacks: it reads as that conversation, under the classification's own gate. Otherwise it
+      // fails open.
+      if (!anyTopology) return !selfRoutedConversation(dest);
       if (this.db.prepare(
         `SELECT 1 FROM sessions s JOIN bindings b ON b.node_id = s.node_id
           WHERE s.session_name = ?
