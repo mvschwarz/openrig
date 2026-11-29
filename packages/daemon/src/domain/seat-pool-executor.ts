@@ -598,9 +598,13 @@ function attemptView(slot: SeatPoolSlot, inFlightIds?: ReadonlySet<string>): Att
   const outcome = readAttemptOutcome(slot.attemptOutcome);
   const text = (key: string) => (typeof outcome[key] === "string" ? { [key]: outcome[key] as string } : {});
   // A `live` slot settled running after `rig down` with the pool's compensating stop on record (held while the stop is
-  // unconfirmed or `changed_owner`): the attempt ran; what the stop did is reported in `stop`, not from the hold. A slot
-  // the confirmed stop made `drained` reads as running below.
-  if (slot.attemptState === "settled" && slot.phase === "live" && downStopOf(outcome) !== null) return { id: slot.attemptId, status: "running" };
+  // unconfirmed or `changed_owner`, or with no hold): the attempt ran; what the stop did is reported in `stop`, not from
+  // the hold. Any other hold (one a later change or a restore set on the slot since) is reported from that hold below. A
+  // slot the confirmed stop made `drained` reads as running below.
+  if (slot.attemptState === "settled" && slot.phase === "live" && downStopOf(outcome) !== null
+    && (slot.reuseHold === null || holdCode(slot) === COMPENSATING_STOP || holdCode(slot) === "changed_owner")) {
+    return { id: slot.attemptId, status: "running" };
+  }
   if (slot.attemptState === "settled" && slot.phase === "live" && slot.reuseHold !== null) {
     return heldLiveView(slot.attemptId, slotRecord(slot.reuseHold) ?? {});
   }
@@ -1776,7 +1780,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
    * `restore.completed` after that down (checked before the stop, again when the lease is had or refused, and at the
    * stop's final step) stops nothing: the hold goes, and the agent stays as any `live` one. A lease the guard refuses
    * otherwise stops nothing and keeps the hold.
-   * The job not active: nothing is stopped yet.
+   * The job not active (read before the stop, again under the lease, and at the stop's final step): nothing is stopped,
+   * and the stop stays `unconfirmed` and held; a later cycle of the active job makes it again, as any `unconfirmed` stop.
    */
   const compensatingStop = async (request: SeatPoolCompensatingStopRequest): Promise<SeatPoolStopReport | null> => {
     const down = { seq: request.seq };
@@ -1790,6 +1795,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       const report: SeatPoolStopReport = { cause: "rig_down", seq: request.seq, result: "unconfirmed", code, message };
       return record({ code: COMPENSATING_STOP, seq: request.seq }, { ...report, sessionId: request.sessionId, at: at() }) ? report : null;
     };
+    const jobActive = () => deps.jobsRepo.getById(request.jobId)?.state === "active";
     if (stopping.has(request.slotId)) return null;
     stopping.add(request.slotId);
     try {
@@ -1797,7 +1803,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       if (!slot || slot.attemptId !== request.attemptId || slot.phase !== "live" || holdCode(slot) !== COMPENSATING_STOP) return null;
       // A `rig up` that completed after the down: no stop, and the agent stays.
       if (restoredSince(deps.db, request.rigId, request.seq)) { record(null, null); return null; }
-      if (deps.jobsRepo.getById(request.jobId)?.state !== "active") return unconfirmed("job_stopped", JOB_STOPPED.message);
+      if (!jobActive()) return unconfirmed("job_stopped", JOB_STOPPED.message);
       if (!deps.drain) return unconfirmed("stop_not_composed", "the checked stop is not composed; nothing was stopped");
       const effects = deps.drain;
       const seatRef = agentNode(deps.db, request.nodeId)?.sessionName ?? null;
@@ -1818,6 +1824,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
           const held = deps.slots.get(request.slotId);
           if (!held || held.attemptId !== request.attemptId || held.phase !== "live" || holdCode(held) !== COMPENSATING_STOP) return null;
           if (restoredSince(deps.db, request.rigId, request.seq)) { record(null, null); return null; }
+          // The job again under the lease: one stopped while the lease was awaited stops nothing yet.
+          if (!jobActive()) return unconfirmed("job_stopped", JOB_STOPPED.message);
           const refused: { code: string | null } = { code: null };
           let stop: SeatPoolSeatStop;
           try {
@@ -1825,9 +1833,15 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               seatRef, reason: `seat pool ${request.jobId}: settled running after rig down (event ${request.seq})`,
               expected: { nodeId: request.nodeId, sessionId: request.sessionId },
               recheck: () => {
-                if (!restoredSince(deps.db, request.rigId, request.seq)) return null;
-                refused.code = "restored";
-                return { ok: false, code: "selection_changed", message: "The seat pool's compensating stop stops nothing: a rig up completed after the down." };
+                if (restoredSince(deps.db, request.rigId, request.seq)) {
+                  refused.code = "restored";
+                  return { ok: false, code: "selection_changed", message: "The seat pool's compensating stop stops nothing: a rig up completed after the down." };
+                }
+                if (!jobActive()) {
+                  refused.code = "job_stopped";
+                  return { ok: false, code: "selection_changed", message: "The seat pool's compensating stop stops nothing yet: the job is not active." };
+                }
+                return null;
               },
             });
           } catch (error) {
@@ -1835,7 +1849,9 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
           }
           // Refused at the stop's final step, before any effect, by a `rig up` that completed meanwhile: the agent
           // stays.
-          if (refused.code !== null && !stop.ok && stop.partialEffect !== true) { record(null, null); return null; }
+          if (refused.code === "restored" && !stop.ok && stop.partialEffect !== true) { record(null, null); return null; }
+          // Refused there because the job stopped meanwhile: nothing was stopped, and the stop stays to be made.
+          if (refused.code === "job_stopped" && !stop.ok && stop.partialEffect !== true) return unconfirmed("job_stopped", JOB_STOPPED.message);
           const read = seatPoolStopReport(stop, down);
           // `selection_changed` with no newer session (the seat could not be resolved, or the guard's target changed)
           // is no change of owner: the attempt's own session may still run, so the stop stays unconfirmed and is made

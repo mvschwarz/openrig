@@ -311,7 +311,7 @@ function stopWorld() {
   const launchOne = (rigId: string, logicalId: string, opts: ComebackLaunchOpts) =>
     restorer.launchSingleNode(rigId, logicalId, { ...opts, adapters: { "claude-code": claude } });
   return {
-    db, bus, rigRepo, slots, sessions, panes, tmux, upTmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback, clock, snapshotRepo,
+    db, bus, rigRepo, jobsRepo, slots, sessions, panes, tmux, upTmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback, clock, snapshotRepo,
     model, notesOf, slotsOf, nodeOf, events, down, up, launchOne, runningAgents, restart, composeComeback, sessionOf, latestOf, attemptResult, room, everyStopExpected,
     deps: () => proc.deps, executor: () => proc.executor,
   };
@@ -725,6 +725,34 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     expect(w.slotsOf(await w.notesOf(m.jobId))[0]!.stop).toBeUndefined();
   });
 
+  it("A job stopped while the pool waits for the node's lease is read again under the lease: nothing is stopped, and the stop stays `unconfirmed` and held, with `job_stopped`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    const { nodeId, seq } = await stopWaitingForLease(w, m, () => {
+      expect(w.jobsRepo.stop(m.jobId).state).toBe("stopped");
+    });
+    expect(w.stopSeat).not.toHaveBeenCalled();
+    const slot = w.slots.forModel(m.nodeId)[0]!;
+    expect(slot.nodeId).toBe(nodeId);
+    expect([slot.phase, JSON.parse(slot.reuseHold!).code]).toEqual(["live", "compensating_stop"]);
+    expect(JSON.parse(slot.attemptOutcome!).stop).toMatchObject({ cause: "rig_down", seq, result: "unconfirmed", code: "job_stopped" });
+  });
+
+  it("A job stopped once the checked stop runs is read again at its final step: nothing is killed, and the stop stays `unconfirmed` and held, with `job_stopped`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    w.stopHooks.before = () => { w.jobsRepo.stop(m.jobId); };
+    const { seq } = await addSettlingAfterDown(w, m);
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    expect(w.stopSeat).toHaveBeenCalledTimes(1);
+    expect(w.panes.has("dev-impl-s1@pool-rig")).toBe(true);
+    expect(w.latestOf(agent.id)).toMatchObject({ status: "running" });
+    const slot = w.slots.forModel(m.nodeId)[0]!;
+    expect([slot.phase, JSON.parse(slot.reuseHold!).code]).toEqual(["live", "compensating_stop"]);
+    expect(JSON.parse(slot.attemptOutcome!).stop).toMatchObject({ cause: "rig_down", seq, result: "unconfirmed", code: "job_stopped" });
+    expect(w.everyStopExpected()).toBe(true);
+  });
+
   it("A lease the guard refuses (the node's target changed while the pool waited, with no `rig up`) stops nothing: the stop stays `unconfirmed` and held, with the guard's code, and a later cycle makes it.", async () => {
     const w = stopWorld();
     const m = await w.model({ max: 1, min: 1 });
@@ -774,6 +802,54 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     expect(w.attemptResult(m.nodeId)).toMatchObject({ held: true, nodeId: agent.id, sessionId: own.sessionId });
     expect(w.stopSeat).toHaveBeenCalledTimes(1);
     expect(w.everyStopExpected()).toBe(true);
+  });
+
+  it("A `changed_owner` slot that a later change holds for attention reports that hold: its attempt is `attention_required`, not `running`, and the stop stays under `stop`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    let newer: string | undefined;
+    w.stopHooks.before = () => {
+      if (newer !== undefined) return;
+      const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+      const session = w.sessions.registerSession(agent.id, "dev-impl-s1@pool-rig");
+      w.sessions.updateStatus(session.id, "running");
+      newer = session.id;
+    };
+    const { attemptId, seq } = await addSettlingAfterDown(w, m);
+    expect(w.slots.forModel(m.nodeId).map((s) => JSON.parse(s.reuseHold!).code)).toEqual(["changed_owner"]);
+    // `rig up` completed (the down's hold ends), and the newer session now needs attention: a later change on the node
+    w.bus.emit({ type: "restore.completed", rigId: m.rigId, snapshotId: "snap-up", result: { rigResult: "fully_restored", nodes: [] } } as unknown as Parameters<typeof w.bus.emit>[0]);
+    w.db.prepare("UPDATE sessions SET startup_status = 'attention_required' WHERE id = ?").run(newer);
+    const slot = w.slotsOf(await w.notesOf(m.jobId))[0]!;
+    expect(slot).toMatchObject({
+      phase: "live", attempt: { id: attemptId, status: "attention_required" },
+      stop: { cause: "rig_down", seq, result: "changed_owner" },
+      reuseHold: { code: "attention_required", sessionId: newer },
+    });
+  });
+
+  it("A `changed_owner` slot whose newer session a later change reads ready has no hold: its attempt is reported `running`, and the stop stays under `stop`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    let newer: string | undefined;
+    w.stopHooks.before = () => {
+      if (newer !== undefined) return;
+      const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+      const session = w.sessions.registerSession(agent.id, "dev-impl-s1@pool-rig");
+      w.sessions.updateStatus(session.id, "running");
+      newer = session.id;
+    };
+    const { attemptId, seq } = await addSettlingAfterDown(w, m);
+    expect(w.slots.forModel(m.nodeId).map((s) => JSON.parse(s.reuseHold!).code)).toEqual(["changed_owner"]);
+    // `rig up` completed (the down's hold ends), and the newer session now reads ready: a later change on the node
+    w.bus.emit({ type: "restore.completed", rigId: m.rigId, snapshotId: "snap-up", result: { rigResult: "fully_restored", nodes: [] } } as unknown as Parameters<typeof w.bus.emit>[0]);
+    w.db.prepare("UPDATE sessions SET startup_status = 'ready' WHERE id = ?").run(newer);
+    const slot = w.slotsOf(await w.notesOf(m.jobId))[0]!;
+    expect(w.slots.forModel(m.nodeId)[0]!.reuseHold).toBeNull();
+    expect(slot).toEqual({
+      slotNumber: 1, nodeId: expect.any(String), phase: "live", attempt: { id: attemptId, status: "running" },
+      stop: { cause: "rig_down", seq, result: "changed_owner", code: "selection_changed", message: expect.any(String) },
+    });
   });
 
   it("A replacement between the add's launch and its settlement is not the attempt's session: the pool's stop carries the session the add's launch produced, gets `selection_changed`, and the newer session keeps running.", async () => {
