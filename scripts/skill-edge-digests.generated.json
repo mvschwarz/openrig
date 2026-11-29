@@ -7,7 +7,7 @@
     "canonical": {
       "core/agent-starters/SKILL.md": "8e8961f44fccb812f39e01174a331dab24f153ceaba91925f1e42371836cdec0",
       "core/agent-startup-and-context-ingestion/SKILL.md": "347f28a9567b4b8d8669aff6946229f53144e0c139aca2cbe77e0eb93a87f1b1",
-      "core/cross-host-rig-commands/SKILL.md": "3652051d355b4ff86269869dcdea02c48e5e0bb2de95dfe56c72166e72d7d630",
+      "core/cross-host-rig-commands/SKILL.md": "2d6ff1521091da0c0dcd9ee39072cb52d896b49cbee626789cb6dcbf01f7d93a",
       "core/human-in-the-loop/SKILL.md": "14cf0c4a0dc89179121465d4b8d81d40406427351adcdc34f875097d1e6e9ab2",
       "core/messaging-the-human/SKILL.md": "7eb801237a807457ef9c3fbd84142e05b839f1296d0a59404f2ab804aeddd162",
       "core/openrig-architect/SKILL.md": "affa65df8087efca711e429e36e8756c711419dccc801d26d9e51a746b56391d",
@@ -93,7 +93,7 @@
       "openrig-operating-model/templates/SOP.md": "1eaf0daf4f9bbf0715e6a5aaf0f29f030af5fe8b8a10232488ee97c507afa6dc",
       "openrig-operating-model/templates/SPEC.md": "f126536daa59cea3f1cfb0898d83c7cdf99f6392f6f155ea64fe55187dd0f5f1",
       "openrig-skills/SKILL.md": "6d7bf933ac40531f11757a31a93d26dcbda617f1b85f48a21865b3a5c5e2ddaa",
-      "openrig-user/SKILL.md": "924e1b6b9adec39a85e8afd426ed4d52ca0377231b2731a20b8bf746bb344cc0",
+      "openrig-user/SKILL.md": "ede957c6db284556940a3643bc74e9f96609c172e2e8d16fe0be655332d03869",
       "orienting-to-an-inherited-seat/CHANGELOG.md": "a91f117e88034d8bae9b723916235e858fbc151983cc7c32784f5d4ba186274a",
       "orienting-to-an-inherited-seat/SKILL.md": "278c554b3bb4c481f2928499f02442d947ffd4751d60f830610b652e24cb0468",
       "queue-handoff/SKILL.md": "ca16094ab4d7cc267a8005435b21b1bd8f50f35d097d6856f938e32594488e6b",
@@ -112,7 +112,7 @@
     "spec": {
       "core/agent-starters/SKILL.md": "8e8961f44fccb812f39e01174a331dab24f153ceaba91925f1e42371836cdec0",
       "core/agent-startup-and-context-ingestion/SKILL.md": "347f28a9567b4b8d8669aff6946229f53144e0c139aca2cbe77e0eb93a87f1b1",
-      "core/cross-host-rig-commands/SKILL.md": "3652051d355b4ff86269869dcdea02c48e5e0bb2de95dfe56c72166e72d7d630",
+      "core/cross-host-rig-commands/SKILL.md": "2d6ff1521091da0c0dcd9ee39072cb52d896b49cbee626789cb6dcbf01f7d93a",
       "core/human-in-the-loop/SKILL.md": "14cf0c4a0dc89179121465d4b8d81d40406427351adcdc34f875097d1e6e9ab2",
       "core/messaging-the-human/SKILL.md": "7eb801237a807457ef9c3fbd84142e05b839f1296d0a59404f2ab804aeddd162",
       "core/openrig-architect/SKILL.md": "affa65df8087efca711e429e36e8756c711419dccc801d26d9e51a746b56391d",

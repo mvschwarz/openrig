@@ -369,3 +369,45 @@ it("grants reads of packaged Markdown specs, including the role a restore map na
   expect(result.permissions.allow).not.toContain("Read");
   expect(result.permissions.allow.some((rule: string) => /^(Edit|Write)\(/.test(rule))).toBe(false);
 });
+
+/** The arguments a launch command passes to `claude`, in order. */
+function argvOf(command: string): string[] {
+  return execFileSync("/bin/sh", ["-c", `claude() { printf '%s\\0' "$@"; }; ${command}`], { encoding: "utf8" }).split("\0").slice(0, -1);
+}
+
+// A continuation keeps the running Claude's own arguments, so its captured --settings can predate a grant: a seat whose
+// Claude started before an upgrade. OpenRig's own Read grants then reach it with --allowedTools, which Claude Code adds to
+// the captured settings (a second --settings would replace them instead), whatever form those settings take.
+it.each([
+  { shape: "inline JSON settings", captured: ["--settings", JSON.stringify({ permissions: { allow: ["Read(./**)"] } })] },
+  { shape: "a settings file", captured: ["--settings", "/elsewhere/settings.json"] },
+  { shape: "no settings", captured: [] as string[] },
+  { shape: "inline JSON settings and recorded Claude rules", captured: ["--settings", JSON.stringify({ permissions: { allow: ["Read(./**)"] } })], rules: true },
+])("both Claude launch paths give a continuation with $shape OpenRig's own Read grants", async ({ captured, rules }) => {
+  const f = fixture(true);
+  const workspaceRoot = path.join(f.root, "workspace"), topologyRoot = path.join(f.root, "topology");
+  const restoreReadPolicy = () => ({ extraInstructionFile: null, preparationRoot: null, workspaceRoot, topologyRoot });
+  const claudePermissions = rules ? { allow: ["Bash(git status:*)"], deny: [] } : undefined;
+  const continuation = { args: [...captured, "--model", "opus"], warnings: [] };
+  const expected = [`Read(/${spellings(workspaceRoot)[0]}/SPEC.md)`, `Read(/${spellings(topologyRoot)[0]}/rigs/rig/seats/owner/LEARNED.md)`,
+    `Read(/${f.marker})`, ...bundledSpecReads];
+  const granted = (argv: string[]) => {
+    const at = argv.indexOf("--allowedTools"), end = argv.indexOf("--resume");
+    expect(at, argv.join(" ")).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(at);
+    expect(argv.slice(at + 1, end)).toEqual(expect.arrayContaining(expected));
+    expect(argv.slice(at + 1, end).every(rule => rule.startsWith("Read(/"))).toBe(true);
+    expect(argv.filter(arg => arg === "--settings")).toHaveLength(captured.length ? 1 : 0);
+  };
+  const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, restoreReadPolicy, claudeManagedLaunch: f.claudeManagedLaunch,
+    fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
+  vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
+  expect((await adapter.launchHarness({ ...f.binding, claudeExecutable: "/native/claude", claudeLaunch: continuation, ...(claudePermissions ? { claudePermissions } : {}) },
+    { name: "owner@rig", resumeToken: CHILD })).ok).toBe(true);
+  granted(argvOf(f.commands.at(-1)!));
+  const resume = new ClaudeResumeAdapter(f.tmux, { openrigHome: f.home, restoreReadPolicy, claudeManagedLaunch: f.claudeManagedLaunch });
+  vi.spyOn(resume as any, "verifyResume").mockResolvedValue({ ok: true });
+  await resume.resume("owner@rig", "claude_id", CHILD, f.cwd, "floor", undefined, "acceptEdits", "node", undefined, undefined, false, true, undefined,
+    undefined, claudePermissions, undefined, "/native/claude", undefined, undefined, continuation);
+  granted(argvOf(f.commands.at(-1)!));
+});

@@ -153,6 +153,35 @@ export function inheritedReturnRoute(db: Database.Database, holder: string, dest
   } catch { return null; }
 }
 
+/** How long after a seat hands its routed work on its prompts still go to that work's route. */
+export const HANDED_ON_ROUTE_MINUTES = 60;
+
+/** A row its seat handed on: by a handoff (`handed-off`), or by handoff-and-complete (`done` with closure handed_off_to). */
+export const HANDED_ON_STATE_SQL = "(state = 'handed-off' OR (state = 'done' AND closure_reason = 'handed_off_to'))";
+export function isHandedOnRow(row: { state: string; closureReason?: string | null }): boolean {
+  return row.state === "handed-off" || (row.state === "done" && row.closureReason === "handed_off_to");
+}
+
+/** The newest routed row a seat handed on within HANDED_ON_ROUTE_MINUTES, when it holds no open routed work and nothing in
+ *  progress: a seat that just handed its work on (a builder to its reviewer, say) still works for that conversation, and its
+ *  next prompt is about that work (in the 0.7.26 walk, one came 4 minutes after the handoff). A seat's prompt is about the work
+ *  in its hands, so work it has claimed since, with a route or without, takes over. The native ask and the prompt alert's
+ *  relay both read it. */
+export function handedOnRoutedRow(db: Database.Database, seat: string, nowMs = Date.now()): { qitemId: string; route: string; minutes: number } | null {
+  try {
+    if (db.prepare(`SELECT 1 FROM queue_items WHERE destination_session = ? AND (state = 'in-progress'
+        OR (state IN ('pending','blocked') AND return_route IS NOT NULL)) LIMIT 1`).get(seat)) return null;
+    const row = db.prepare(`SELECT qitem_id, return_route, ts_updated FROM queue_items WHERE destination_session = ?
+        AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL ORDER BY ts_updated DESC, rowid DESC LIMIT 1`).get(seat) as
+      { qitem_id: string; return_route: string; ts_updated: string } | undefined;
+    if (!row || routeOnThisHost(row.return_route) === seat) return null;
+    // The window is exact, as the wake ladder's cutoff is; only the reported minutes are rounded.
+    const elapsedMs = nowMs - Date.parse(row.ts_updated);
+    return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs <= HANDED_ON_ROUTE_MINUTES * 60_000
+      ? { qitemId: row.qitem_id, route: row.return_route, minutes: Math.floor(elapsedMs / 60_000) } : null;
+  } catch { return null; }
+}
+
 /** The open rows blocked on one row that carry a route: the work that waits on it. */
 const WAITERS_SQL = "SELECT qitem_id, return_route FROM queue_items WHERE blocked_on = ? AND state = 'blocked' AND return_route IS NOT NULL";
 
