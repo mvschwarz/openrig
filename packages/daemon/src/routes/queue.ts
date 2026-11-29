@@ -969,6 +969,7 @@ export function queueRoutes(): Hono {
         const inherited = inheritedReturnRoute(getRepo(c).db, sourceSession, body.destinationSession!);
         if (inherited) route = { address: inherited, basis: "inherited" };
       }
+      let created: boolean | undefined;
       const item = await getRepo(c).create({
         qitemId: createId,
         sourceSession,
@@ -991,7 +992,9 @@ export function queueRoutes(): Hono {
         nudge: (body as { nudge?: boolean }).nudge,
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
         ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
-      });
+      }, undefined, (value) => { created = value; });
+      // Response metadata only: CLI row JSON and same-id retry behavior stay unchanged.
+      if (created !== undefined) c.header("X-OpenRig-Queue-Created", created ? "1" : "0");
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, item.tags) : null;
       const advisories = [destinationAdvisory(c, item.destinationSession), sharedChannelAskAdvisory(item.destinationSession, body.humanIntent), scopeAdvisory,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
