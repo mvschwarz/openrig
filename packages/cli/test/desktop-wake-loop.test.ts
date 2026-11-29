@@ -45,10 +45,12 @@ const loops = new Map<ChildProcess, { root: string; closed: Promise<unknown> }>(
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 function killLoops() {
   for (const [child, { root }] of loops) {
-    try { process.kill(-child.pid!, "SIGKILL"); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") retain(root, `wake loop ${child.pid} not stopped: ${(error as Error).message}`);
-    }
+    // The shared setup's signal and exit cleanup runs immediately after this handler and cannot await a close.
+    // Keep the folder before signalling: a delivered SIGKILL is not a reaped group, and the worker is ending.
+    const why = `wake loop ${child.pid} retained: signal/exit cleanup cannot confirm its group closed`;
+    retain(root, why);
+    try { console.warn(why); } catch { /* the worker is ending */ }
+    try { process.kill(-child.pid!, "SIGKILL"); } catch { /* retained above; the marker is the recovery path */ }
   }
 }
 function onSignal(signal: NodeJS.Signals) {
@@ -134,15 +136,29 @@ async function fixture(onTestFinished: TestContext["onTestFinished"]) {
     if (seat) env.OPENRIG_SESSION_NAME = seat;
     const started = Date.now();
     const child = spawn("sh", ["-c", shippedLoop()], { env, stdio: ["ignore", "pipe", "pipe"], detached: true });
-    const result = new Promise<{ code: number | null; stdout: string; seconds: number }>((resolve) => {
-      let stdout = "";
-      child.stdout.on("data", (chunk) => { stdout += String(chunk); });
-      child.on("close", (code) => {
-        loops.delete(child);
-        resolve({ code, stdout, seconds: (Date.now() - started) / 1000 });
-      });
+    let spawned = false;
+    child.once("spawn", () => { spawned = true; });
+    let resolveClosed!: () => void;
+    const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
+    let resolveResult!: (value: { code: number | null; stdout: string; seconds: number }) => void;
+    let rejectResult!: (reason: unknown) => void;
+    const result = new Promise<{ code: number | null; stdout: string; seconds: number }>((resolve, reject) => {
+      resolveResult = resolve; rejectResult = reject;
     });
-    loops.set(child, { root, closed: result });
+    let stdout = "";
+    child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
+    // Node emits "close" after "error" too. A failed spawn has no pid and no process to own; a later error (for example
+    // a refused signal delivery) leaves a live group, so keep the entry and let cleanup kill and wait for the real close.
+    child.on("error", (error) => {
+      rejectResult(error);
+      if (!spawned && child.pid === undefined) loops.delete(child);
+    });
+    child.on("close", (code) => {
+      loops.delete(child);
+      resolveClosed();
+      resolveResult({ code, stdout, seconds: (Date.now() - started) / 1000 });
+    });
+    loops.set(child, { root, closed });
     return result;
   }
 
