@@ -121,7 +121,7 @@ describe("queue wake nudge carries the stored summary", () => {
     try {
       const row = await h.repo.create({ sourceSession: "alex@external", destinationSession: "dev@rig", body: "can you check the build?" });
       await vi.waitFor(() => expect(h.calls).toHaveLength(1));
-      expect(h.calls[0]!.text.split("\n").at(-1)).toBe(`↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, ${row.qitemId} named in the body): rig queue create --destination alex@external --human-intent update --reply-to ${row.qitemId} --summary "<one line>" --body "..." --verify`);
+      expect(h.calls[0]!.text.split("\n").at(-1)).toBe(`↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination alex@external --human-intent update --reply-to ${row.qitemId} --summary "<one line>" --body "..." --verify`);
     } finally { await settle(); h.db.close(); }
   });
 
@@ -144,12 +144,12 @@ describe("queue wake nudge carries the stored summary", () => {
       // A registered person keeps the reply hint.
       const registered = await h.repo.create({ sourceSession: "alex@external", destinationSession: "dev@rig", body: "hi" });
       await vi.waitFor(() => expect(h.calls).toHaveLength(2));
-      expect(h.calls[1]!.text.split("\n").at(-1)).toBe(`↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, ${registered.qitemId} named in the body): rig queue create --destination alex@external --human-intent update --reply-to ${registered.qitemId} --summary "<one line>" --body "..." --verify`);
+      expect(h.calls[1]!.text.split("\n").at(-1)).toBe(`↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination alex@external --human-intent update --reply-to ${registered.qitemId} --summary "<one line>" --body "..." --verify`);
     } finally { await settle(); h.db.close(); }
   });
 
   const replyHint = (to: string, qitemId: string) =>
-    `↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, ${qitemId} named in the body): rig queue create --destination ${to} --human-intent update --reply-to ${qitemId} --summary "<one line>" --body "..." --verify`;
+    `↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination ${to} --human-intent update --reply-to ${qitemId} --summary "<one line>" --body "..." --verify`;
 
   it("#3268: a registry that can't be read isn't proof of absence, so the sender keeps today's reply line", async () => {
     const broken = (): LoadResult => ({ ok: false, error: "registry projection HAND-EDITED" });

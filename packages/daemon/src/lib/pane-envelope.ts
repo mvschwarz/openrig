@@ -146,7 +146,7 @@ export function wrapPaneEnvelope(
     ? meta?.senderRegistered === false
       ? `↩ No reply route: ${senderLabel} isn't a registered person (rig gateway human list lists who's registered).`
       : meta?.replyToQitem
-        ? `↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, ${meta.replyToQitem} named in the body): rig queue create --destination ${senderLabel} --human-intent update --reply-to ${meta.replyToQitem} --summary "<one line>" --body "..." --verify`
+        ? `↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination ${senderLabel} --human-intent update --reply-to ${meta.replyToQitem} --summary "<one line>" --body "..." --verify`
         : `↩ Reply if needed: rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
     : meta?.senderIssuedConversation === true
       ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`

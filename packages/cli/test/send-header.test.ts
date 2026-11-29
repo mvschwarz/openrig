@@ -87,7 +87,7 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
 
   it("a person's message that names its row tells the agent how to answer in that Slack thread", () => {
     const out = wrapSendBody("alex@external", "driver@rig", "Queue handoff: qitem-1 - check your queue.", { replyToQitem: "qitem-1" });
-    expect(out.split("\n").at(-1)).toBe('↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, qitem-1 named in the body): rig queue create --destination alex@external --human-intent update --reply-to qitem-1 --summary "<one line>" --body "..." --verify');
+    expect(out.split("\n").at(-1)).toBe('↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination alex@external --human-intent update --reply-to qitem-1 --summary "<one line>" --body "..." --verify');
     expect(wrapSendBody("lead@rig", "driver@rig", "hi", { replyToQitem: "qitem-1" }).split("\n").at(-1)).toBe('↩ Reply: rig send lead@rig "..."');
   });
 
