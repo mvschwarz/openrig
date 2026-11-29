@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { CALLER_SHAPED, createMcpServer, dropUnfilledSeat, mintUnknownSender, FRONT_DOOR_WORKFLOW, FRONT_DOOR_WORKFLOW_VERSION, MEMBER_WORKFLOW, MEMBER_WORKFLOW_VERSION, PLAIN_WORDING, type McpAccess, type UnfilledSeat } from "../src/mcp-server.js";
+import { CALLER_SHAPED, createMcpServer, dropUnfilledSeat, mintUnknownSender, FRONT_DOOR_MUST_REACH, FRONT_DOOR_WORKFLOW, FRONT_DOOR_WORKFLOW_VERSION, MEMBER_WORKFLOW, MEMBER_WORKFLOW_VERSION, PLAIN_WORDING, type McpAccess, type UnfilledSeat } from "../src/mcp-server.js";
 import { DaemonClient, DaemonConnectionError, senderIdentityHeaders, type DaemonResponse } from "../src/client.js";
 import type { HostRegistryLoadResult } from "../src/host-registry.js";
 import type { HostBindingsFile } from "../src/host-bindings.js";
@@ -442,7 +442,13 @@ describe("MCP Server", () => {
       for (const gone of ["when they ask or come back", "by itself until then"]) expect(FRONT_DOOR_WORKFLOW).not.toContain(gone);
       // It hands the team the person's work, so which assistant they mean is theirs to say when several fit. Its list shows
       // team seats and connected assistants: only a running team seat picks a request up on its own.
-      expect(FRONT_DOOR_WORKFLOW).toContain(`${ASK_LISTED} ${ASK_RUNNING_PICKUP} ${ASK_CONNECTED_PICKUP} ${ASK_SENT_ANYWAY} ${ASK_GO_AHEAD} ${ASK_REMOVED_FACT}`);
+      // The front door says it in fewer words than an external connection does (it has to fit Claude Code's cut), with the same rules.
+      for (const part of ["Before sending to another assistant, list the team's members.",
+        "ask which, by their names from the list (like \"Sam's Claude\") or plain words from what it says (like \"the Claude chat agent\"), never an address, and never from your own history or memory",
+        "If the chosen one is detached or stopped, or a connected assistant with no check-in yet or overdue, say so and ask whether to send anyway.",
+        "If its person has left the team, don't send, even if your person insists: requests to it are closed unanswered",
+        "a running team seat, on its own; a connected assistant, as the list says (when its person asks it, or on its check-in schedule), or that's unknown, with no promised time; one sent to anyway, when it's back",
+        "If your person names one clearly, or says to send anyway to one that isn't connected, go ahead without asking again."]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
       expect(FRONT_DOOR_WORKFLOW).not.toContain("<name>");
       // An agent told to say the words are the person's wrapped them as `The person's answer: "…"`, so the stored answer wasn't what they typed.
       expect(FRONT_DOOR_WORKFLOW).not.toContain("saying they're the person's");
@@ -466,6 +472,41 @@ describe("MCP Server", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  // Clients cut a server's instructions without saying so: Claude Code shows the model the first 4,096 characters
+  // (code.claude.com/docs/en/mcp), Claude Desktop's Code tab 2,048 for a server the app passes in, and Codex lists the first
+  // line and asks that the first 512 characters stand alone. A line past a cut never reaches the person's agent; on main the
+  // front door was 5,731 characters, and its turn-start check, approvals line and wake guidance were all past Claude Code's.
+  it("keeps the front door's must-reach lines inside each client's cut, and the whole inside Claude Code's", async () => {
+    try {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "claude-app@my-rig");
+      await setup({}, { frontDoor: true });
+      const instructions = mcpClient.getInstructions() ?? "";
+      expect(instructions.length).toBeLessThanOrEqual(4096);
+      expect(instructions.split("\n")[0]!.length).toBeLessThanOrEqual(512);
+      for (const [text, within] of [
+        ["start each of your turns by listing your items (rig_queue_list with owned set)", 512],
+        ["tell them once that an approval that lasts for OpenRig's read tools", 2048],
+        ["Offer a wake only where their app has one", 2048],
+        ["Claude Desktop enables phone push for scheduled tasks by default, and the task's chat card cannot change it.", 2048],
+        ["Don't promise that a wake will reach them by itself: once they've chosen such an approval, say a run can, not that it will.", 2048],
+        ["exactly what the person typed in resolution, with no label, quotation marks or words of your own", 4096],
+        ["Never choose an answer for them unless they told you outright to decide that kind of question", 4096],
+      ] as const) {
+        const at = instructions.indexOf(text);
+        expect(at, text).toBeGreaterThanOrEqual(0);
+        expect(at + text.length, text).toBeLessThanOrEqual(within);
+      }
+      await cleanup();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("pins the front door's must-reach list to the lines the guard checks", () => {
+    expect(FRONT_DOOR_MUST_REACH.map((m) => m.within)).toEqual([512, 2048, 2048, 2048, 2048, 4096, 4096]);
+    for (const { text } of FRONT_DOOR_MUST_REACH) expect(FRONT_DOOR_WORKFLOW).toContain(text);
   });
 
   it("an empty or unfilled seat, as an app that doesn't fill in its settings passes it, is no seat: never the placeholder or an inherited seat", async () => {
