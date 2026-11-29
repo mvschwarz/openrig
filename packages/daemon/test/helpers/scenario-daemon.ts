@@ -117,6 +117,11 @@ export function runRig(
  * shipped `rig daemon start` waits for its own /healthz before returning, so a
  * zero exit means the daemon is accepting requests. Throws (fail-closed) if the
  * scaffold env still carries a foreign daemon target, or if start fails.
+ *
+ * A failed start returns no handle, so it releases the scaffold itself: it asks
+ * `rig daemon stop` to stop anything the start left running (which signals only a
+ * process it can identify as this home's daemon), and removes the scaffold once
+ * nothing records a daemon there. Otherwise the scaffold is kept and the error says so.
  */
 export async function spawnScenarioDaemon(
   scaffold: HermeticScaffold,
@@ -166,7 +171,20 @@ export async function spawnScenarioDaemon(
     await runRig(["daemon", "stop"], { ...scaffold.env, OPENRIG_URL: baseUrl }, rigBin, timeoutMs).catch(() => {});
   };
 
-  await startProc();
+  try {
+    await startProc();
+  } catch (error) {
+    // A pending start exits nonzero and leaves its child running, recorded in daemon-start.lock.
+    await killProc();
+    const records = ["daemon.json", "daemon-start.lock"].map((name) => join(scaffold.openrigHome, name)).filter((file) => existsSync(file));
+    let kept = records.length > 0 ? `a daemon may still be running (${records.join(", ")})` : undefined;
+    if (!kept) {
+      try { scaffold.cleanup(); }
+      catch (cleanupError) { kept = `cleanup failed: ${(cleanupError as Error).message}`; }
+    }
+    if (kept) (error as Error).message += `\nScenario scaffold kept at ${scaffold.root}: ${kept}.`;
+    throw error;
+  }
 
   const readEnv: Record<string, string | undefined> = { ...scaffold.env, OPENRIG_URL: baseUrl };
 
