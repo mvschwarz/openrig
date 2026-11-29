@@ -149,6 +149,13 @@ describe("named local time", () => {
     expect(resolveTimeZone("Mars/Olympus")).toMatchObject({ timeZone: "America/Los_Angeles", warning: expect.stringContaining("invalid") });
     expect(displayTime("2026-07-15T20:00:00Z", "Mars/Olympus")).toContain("fallback");
   });
+  it("refreshes the formatter and fallback notice when the requested zone changes", () => {
+    const stamp = "2026-01-15T20:00:00Z";
+    expect(displayTime(stamp, "UTC")).toBe("2026-01-15 20:00:00 UTC");
+    expect(displayTime(stamp, "Mars/Olympus")).toBe("2026-01-15 12:00:00 PST (timezone fallback)");
+    expect(displayTime(stamp)).toBe("2026-01-15 12:00:00 PST");
+    expect(displayTime(stamp, "UTC")).toBe("2026-01-15 20:00:00 UTC");
+  });
   it("uses the chosen zone in workflow, health and Recent", () => {
     const { snapshot } = fixture(); const ts = "2026-07-15T20:00:00Z";
     const view = createViewState({ instanceId: "z", timeZone: "Europe/London", getSnapshot: () => snapshot });
