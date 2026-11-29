@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
-import { isIssuedConversationAddress } from "./issued-conversation-address.js";
 import { CONVERSATION_KEY_TAG_PREFIX } from "../conversation-key-surface.js";
 
 /** How a row's return route was established:
@@ -142,17 +141,17 @@ export type RouteResolution =
  *  goal on. With work from several conversations, it's the route of the work in the seat's hands, its in-progress rows, when
  *  those are one conversation's: in-progress first, as runner-permissions.ts `seatReturnRoute`; unlike it, no newest-row
  *  guess, since this route is stored on the new row. Otherwise it's none, never a guess between conversations. As there, a
- *  route that is the seat's own address is never one (work it routed to itself and got back), except for a person's
- *  conversation, whose own address is the person's route. A row addressed to the route itself (a question to that
- *  conversation, on this host) gets none, so its own escalation can't relay back to it; a route naming another host is kept
- *  as stored, even when its address matches a local one. */
-export function inheritedReturnRoute(db: Database.Database, holder: string, destination: string): string | null {
+ *  route that is the seat's own address is never one (work it routed to itself and got back), except when the holder is a
+ *  person's conversation (`holderIsConversation`, the caller's reading from QueueRepository: an issued address, or a
+ *  self-routed conversation that is no seat), whose own address is the person's route. A row addressed to the route itself
+ *  (a question to that conversation, on this host) gets none, so its own escalation can't relay back to it; a route naming
+ *  another host is kept as stored, even when its address matches a local one. */
+export function inheritedReturnRoute(db: Database.Database, holder: string, destination: string, holderIsConversation: boolean): string | null {
   try {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'return_route'").get()) return null;
     const open = db.prepare(`SELECT DISTINCT return_route, state = 'in-progress' AS working FROM queue_items WHERE destination_session = ?
         AND state IN ('pending','in-progress','blocked') AND return_route IS NOT NULL`).all(holder) as Array<{ return_route: string; working: number }>;
-    const conversation = isIssuedConversationAddress(db, holder);
-    const rows = conversation ? open : open.filter((row) => routeOnThisHost(row.return_route) !== holder);
+    const rows = holderIsConversation ? open : open.filter((row) => routeOnThisHost(row.return_route) !== holder);
     const held = [...new Set(rows.map((row) => row.return_route))];
     const working = [...new Set(rows.filter((row) => row.working).map((row) => row.return_route))];
     const route = held.length === 1 ? held[0]! : working.length === 1 ? working[0]! : null;

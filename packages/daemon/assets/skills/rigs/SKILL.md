@@ -203,9 +203,10 @@ commands; if the two ever differ, this step is right.
     > `user.email`); if there's none, ask me, and never choose one without their say. When you finish, send the
     > result, with what the latest review found, as a task to my return address:
     > `rig queue create --destination <that address> --summary "<the result in a line>" --body-file <file>`. Then
-    > close this item with the result, and any file in its evidence ref. If another seat gave you this item for part of
-    > its work, hand it back to that seat with your result instead (`rig queue handoff <this id> --to <that seat>`): it
-    > sends me the goal's result. A close by itself doesn't reach the person, and the task does.
+    > close this item with the result, and any file in its evidence ref. A close by itself doesn't reach the person,
+    > and the task does. If another seat gave you this item for part of its work, don't send me a task or close it: hand
+    > it back to that seat with your result (`rig queue handoff <this id> --to <that seat>`), and it sends me the goal's
+    > result.
 
     Before that, if you haven't offered the openrig plugin in this conversation yet (step 1; for example because
     OpenRig was already installed), offer it now as step 1 says: it's still its first offer.
