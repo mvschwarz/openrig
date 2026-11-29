@@ -74,4 +74,64 @@ describe("a launcher's --setting-sources and --disallowedTools keep the named co
   it("takes no identity from inside a rule when the argv names none outside it", () => {
     expect(claudeCommandSessionToken(`claude --disallowedTools Bash(echo --resume ${token} *)`)).toBeFalsy();
   });
+
+  // Nothing else in this argv could refuse it: with a bare tool name in the rule's place, the conversation reads.
+  it("refuses rule text by the tool-name check alone", () => {
+    expect(claudeCommandSessionToken(`claude --disallowedTools Bash --resume ${token}`)).toBe(token);
+    expect(claudeCommandSessionToken(`claude --disallowedTools Bash(x) --resume ${token}`)).toBeNull();
+  });
+});
+
+// `ps` joins argv with spaces, so a reader sees one string for argument lists that Claude would tell apart.
+describe("what a flattened Claude command can and cannot distinguish", () => {
+  const flatten = (first: string[], second: string[]): string => {
+    expect(first).not.toEqual(second);
+    expect(first.join(" ")).toBe(second.join(" "));
+    return first.join(" ");
+  };
+
+  it("reads separate denied tools and one space-joined value alike", () => {
+    const command = flatten(
+      ["claude", "--disallowedTools", "Artifact", "SendFeedback", "--resume", token],
+      ["claude", "--disallowedTools", "Artifact SendFeedback", "--resume", token],
+    );
+    expect(claudeCommandSessionToken(command)).toBe(token);
+  });
+
+  // A limit, not a guarantee: the second list passes no --resume option, yet its text reads as one.
+  it.each([
+    ["a denied-tool value", "--disallowedTools", "Artifact"],
+    ["a --name value", "--name", "seat@rig"],
+  ])("cannot tell a real --resume from the same words inside %s", async (_name, flag, value) => {
+    const command = flatten(
+      ["claude", flag, value, "--resume", token],
+      ["claude", flag, `${value} --resume ${token}`],
+    );
+    expect(claudeCommandSessionToken(command)).toBe(token);
+    expect((await verifyClaudePaneProcess(input(command)))?.process.pid).toBe(12);
+
+    // What bounds the limit: the conversation read must still be the seat's own.
+    const foreign = command.replace(token, other);
+    expect(await verifyClaudePaneProcess(input(foreign))).toBeNull();
+    expect((await observeClaudeDelivery(input(foreign))).state).not.toBe("verified");
+  });
+
+  it("gives no proof when words inside a value add a second conversation to a real one", async () => {
+    const command = flatten(
+      ["claude", "--session-id", token, "--disallowedTools", "Artifact", "--resume", other],
+      ["claude", "--session-id", token, "--disallowedTools", `Artifact --resume ${other}`],
+    );
+    expect(await verifyClaudePaneProcess(input(command))).toBeNull();
+    expect((await observeClaudeDelivery(input(command))).state).not.toBe("verified");
+  });
+
+  it("leaves a parenthesised rule unread however its words were split", async () => {
+    const command = flatten(
+      ["claude", "--disallowedTools", `Bash(x) --resume ${token}`],
+      ["claude", "--disallowedTools", "Bash(x)", "--resume", token],
+    );
+    expect(claudeCommandSessionToken(command)).toBeNull();
+    expect(await verifyClaudePaneProcess(input(command))).toBeNull();
+    expect((await observeClaudeDelivery(input(command))).state).not.toBe("verified");
+  });
 });

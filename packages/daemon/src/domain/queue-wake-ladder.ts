@@ -13,7 +13,7 @@ import type { OperatorDeliveryEngine } from "./gateway/operator-delivery-engine.
 import { openPromptRefusals, CLOSE_PREFIX, PARKED_OWNER_POLICY_NAME, REFUSED_PREFIX } from "./policies/parked-owner-consumer.js";
 import { findQueueRecovery, recoveryTag } from "./queue-recovery.js";
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
-import { PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
+import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHandedOnRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
   promptKindFromReason, resolveEscalationReturnRoute, routeOnThisHost, type PromptKind } from "./return-route.js";
 import { isTypedGateBlocker } from "./queue-blocker.js";
 import { lastMeaningfulTransition, type WaitingView } from "./queue-waiting.js";
@@ -1718,7 +1718,8 @@ async function advancePromptRefusals(
     const key = `${PROMPT_EPISODE_TAG}${dest}|routed-work:${work.qitemId}|after:${clearedAlert(dest)?.qitemId ?? "start"}`;
     if (closedEpisode(key)) continue;
     const row = readCandidate(work.qitemId, dest);
-    if (!row || !["pending", "in-progress", "blocked"].includes(row.state) || deliveryHeld(deps.queueRepo, row)) continue;
+    if (!row || !(work.handedOn ? isHandedOnRow(row) : ["pending", "in-progress", "blocked"].includes(row.state))
+      || deliveryHeld(deps.queueRepo, row)) continue;
     let group = groups.get(dest);
     if (!group) { group = { keys: [], rowKeys: new Map(), jobKeys: new Set(), rows: new Map(), jobs: new Map(), refusedAt: now.toISOString() }; groups.set(dest, group); }
     if (!group.keys.includes(key)) group.keys.push(key);
@@ -1945,8 +1946,9 @@ async function advancePromptRefusals(
       if (current?.state !== "clear" && !(current?.state === "blocked" && current.prompt)) continue;
       const observed = permissionObservations.get(dest);
       if (current?.state === "blocked" && current.episode === observed?.episode && current.prompt === observed?.prompt
-        && await wakeOwnerForNewPrompt(deps, row, dest, group.permissionHook, attemptWake) === "deferred") {
-        continue; // the drain holds the owner: no membership update, so the next tick tries this prompt again
+        && await wakeOwnerForNewPrompt(deps, row, dest, group.permissionHook, attemptWake,
+          routed && resolution.kind === "route" ? { route: resolution.route, anchors: resolution.anchors } : null) === "deferred") {
+        continue; // delivery is still owed: no membership update, so the next tick tries this prompt again
       }
     }
     // An owner-held alert first keyed by its occupant alone records the first prompt whose start reads, with no wake and
@@ -2066,7 +2068,30 @@ async function advancePromptRefusals(
  *  in one transition either way. The key on the alert marks the prompt handled. A person, the prompted seat or an address
  *  with no session here isn't woken; this adds no notice to a person. */
 async function wakeOwnerForNewPrompt(deps: WakeLadderDeps, row: QueueItem, dest: string, key: string,
-  attemptWake: (qitemId: string, target: string, occurrence?: string) => Promise<string>): Promise<"deferred" | "recorded"> {
+  attemptWake: (qitemId: string, target: string, occurrence?: string) => Promise<string>,
+  route: { route: string; anchors: string[] } | null = null): Promise<"deferred" | "recorded"> {
+  // Work handed over with a return route on this host: the person who chose that route answers its seat's prompts, so each
+  // new prompt reaches them as its own relay task there, once (the 0.7.26 re-walk's Codex seat asked one approval after
+  // another, and only the first reached the person). The owner isn't woken for it, as the first prompt's route didn't. The
+  // route is the one the seat's current routed work resolves to, not work that has since left the alert.
+  const local = route ? routeOnThisHost(route.route) : null;
+  if (route && local && deps.deliveryEngine) {
+    // The seat moved on, so the earlier prompt's task, if nobody picked it up, closes first: one live task per prompt.
+    await supersedeRelays(deps, row.qitemId, `${dest} moved on to a new prompt`, key);
+    const result = await deps.deliveryEngine.dispatchEscalation(row,
+      `Seat ${dest} is waiting at a new permission prompt; no input was sent`, () => deps.queueRepo.deliveryDrains.holds(dest),
+      { key, route: route.route, anchors: route.anchors });
+    if (result.decision === "deferred:rig_delivery_drain") return "deferred";
+    // The engine already tried its fallback. With no accepted delivery, keep the occurrence owed, as operatorRung does:
+    // the alert's owner can be a sessionless carrier, so falling through would mark an unheard prompt handled forever.
+    if (!result.dispatched) return "deferred";
+    const relayed = [...(row.tags ?? []), key];
+    deps.db.prepare("UPDATE queue_items SET tags = ? WHERE qitem_id = ?").run(JSON.stringify(relayed), row.qitemId);
+    row.tags = relayed;
+    appendMarker(deps.queueRepo, row, `${PROMPT_NEW_NOTE}; relayed to ${local} decision=${result.decision}`
+      + (result.notificationKey ? ` notification_key=${result.notificationKey}` : ""), true);
+    return "recorded";
+  }
   const owner = row.destinationSession;
   const notWoken = owner === dest ? "it is the prompted seat" : knownPerson(deps, owner) ? "it is a person"
     : !deps.db.prepare("SELECT 1 FROM sessions WHERE session_name = ? LIMIT 1").get(owner) ? "it has no session on this host" : null;
@@ -2092,13 +2117,13 @@ function firstOwnerWakeOwed(deps: WakeLadderDeps, row: QueueItem, toOperator: bo
 
 /** Open rows with a return route and the seat each is stuck on: its own holder, or for a blocked row the seat it's blocked on,
  *  directly or through a row that seat holds. */
-function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subject: string }> {
+function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subject: string; handedOn?: true }> {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'return_route'").get()) return [];
   const rows = db.prepare(`SELECT w.qitem_id, w.state, w.destination_session, w.blocked_on, b.destination_session AS blocker_owner, b.state AS blocker_state
       FROM queue_items w LEFT JOIN queue_items b ON b.qitem_id = w.blocked_on
      WHERE w.state IN ('pending','in-progress','blocked') AND w.return_route IS NOT NULL`)
     .all() as Array<{ qitem_id: string; state: string; destination_session: string; blocked_on: string | null; blocker_owner: string | null; blocker_state: string | null }>;
-  return rows.flatMap(row => {
+  const open: Array<{ qitemId: string; subject: string; handedOn?: true }> = rows.flatMap(row => {
     if (row.state !== "blocked") return [{ qitemId: row.qitem_id, subject: row.destination_session }];
     if (!row.blocked_on) return [];
     const subject = row.blocker_owner !== null
@@ -2106,12 +2131,21 @@ function routedPromptWork(db: Database.Database): Array<{ qitemId: string; subje
       : !isTypedGateBlocker(row.blocked_on) && parseSessionName(row.blocked_on).kind === "canonical" ? row.blocked_on : null;
     return subject ? [{ qitemId: row.qitem_id, subject }] : [];
   });
+  // A seat that holds no open routed work but just handed some on: its prompt is about that work (handedOnRoutedRow).
+  const since = new Date(Date.now() - HANDED_ON_ROUTE_MINUTES * 60_000).toISOString();
+  const seats = db.prepare(`SELECT DISTINCT destination_session AS seat FROM queue_items WHERE ${HANDED_ON_STATE_SQL}
+      AND return_route IS NOT NULL AND ts_updated >= ?`).all(since) as Array<{ seat: string }>;
+  const handedOn = seats.flatMap(({ seat }) => {
+    const row = handedOnRoutedRow(db, seat);
+    return row ? [{ qitemId: row.qitemId, subject: seat, handedOn: true as const }] : [];
+  });
+  return [...open, ...handedOn];
 }
 
 /** Relay tasks still open for a prompt alert whose prompt read clear: an answer for that prompt must not be sent. One no agent
  *  has picked up is closed as canceled, so it leaves the conversation's list; one an agent holds keeps its custody and gets the
  *  note. A relay that can't be updated is logged and left as it is; it never stops the prompt pass. */
-async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: string): Promise<void> {
+async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: string, keepOccurrence?: string): Promise<void> {
   const open = deps.db.prepare(`SELECT qitem_id FROM queue_items WHERE state IN ('pending','in-progress','blocked')
       AND json_valid(tags) AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`).all(`${RELAY_FOR_PREFIX}${alertId}`) as Array<{ qitem_id: string }>;
   for (const { qitem_id } of open) {
@@ -2120,6 +2154,8 @@ async function supersedeRelays(deps: WakeLadderDeps, alertId: string, why: strin
       // Only the episode's own relay (its id, OpenRig as source, its tags); another row that carries the tag is left as it is.
       const key = relay?.tags?.find(t => t.startsWith(RELAY_KEY_PREFIX))?.slice(RELAY_KEY_PREFIX.length);
       if (!relay || !key || !isEpisodeRelay(relay, alertId, key, OPENRIG_SENDER)) continue;
+      // The current prompt's own relay stays: a repeat after an interrupted tick reuses it.
+      if (keepOccurrence && key.endsWith(`|${keepOccurrence}`)) continue;
       const note = `${RETURN_ROUTE_NOTE_PREFIX}superseded: ${why}, so don't send an answer for that prompt. A new prompt gets a new task.`;
       if (deps.queueRepo.listTransitions(qitem_id).some(t => t.transitionNote === note)) continue;
       if (relay.state === "pending") {
