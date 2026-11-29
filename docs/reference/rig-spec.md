@@ -1132,7 +1132,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `launch_wrapper` | string[] | no | — | Local `pi`, `codex`, `claude-code` and community-harness members; runner presets must declare wrapper support. Literal argument prefix applied to the native executable and its arguments on fresh launch, relaunch, rebuild, resume, fork, restore and handover; `[]` explicitly clears a stored wrapper when re-applying an authored spec, while omitting the key leaves an existing seat's stored choice unchanged. See [Launch wrapper](#launch-wrapper-runtime-pi-and-codex). |
 | `process_limits` | map | no | — | Linux/systemd hosts only, opt-in for this seat, each key on its own. `{ tasks_max: N }` (an integer from 1 to 4194304) and `{ memory_max: <size> }` (an integer number of bytes, or `<n>K`, `M`, `G` or `T`, base 1024; a whole number of MiB up to 2^53 − 2^20 bytes) put the seat's own processes in a systemd user scope of their own with `TasksMax=N` and `MemoryMax=<bytes>`; both keys together share that one scope. The other seats, the daemon and the terminal server stay outside it. Applies to the seat's new launches; a fresh launch the host can't cap is not started, and a recovery goes ahead with a warning. Any other key (a CPU limit) is refused. `{}` clears the stored limits when re-applying an authored spec, a mapping replaces them whole, and omitting the key leaves them unchanged. Valid on terminal members too. See [Process limits](#process-limits-linuxsystemd). |
 | `statusline_throttle` | integer | no | — | Claude members only, opt-in. Runs OpenRig's context collector from the status line at most once every N seconds (1 to 120); `0` clears a stored throttle when re-applying an authored spec, while omitting the key leaves it unchanged. Also settable with `rig seat set-statusline-throttle`. See [Status line throttle](#status-line-throttle-runtime-claude-code). |
-| `pool` | map | no | — | Makes this member the model of a seat pool: `{ max: N, … }`. Stored and validated; it has no runtime effect until the seat pool job is armed. Anything wrong inside the block is an advisory and the block is not used; the spec stays valid. `{}` clears a stored block when re-applying an authored spec, while omitting the key leaves it unchanged. A daemon from 0.7.18 or earlier refuses a spec with this key. See [Seat pool](#seat-pool-pool). |
+| `pool` | map | no | — | Makes this member the model of a seat pool: `{ max: N, … }`. Stored, validated, and acted on by the member's `seat-pool` watchdog job ([Seat pools](seat-pools.md)). Anything wrong inside the block is an advisory and the block is not used; the spec stays valid. `{}` clears a stored block when re-applying an authored spec, while omitting the key leaves it unchanged. A daemon from 0.7.18 or earlier refuses a spec with this key. See [Seat pool](#seat-pool-pool). |
 | `permission_policy` | string | no | — | Member-level permission policy; overrides the rig's. Not valid on terminal members. |
 | `env` | map | no | — | Launch environment for this seat, laid over the rig's `env`. Same rules as the rig-level field. Valid on terminal members too. See "Launch environment" below. |
 | `agent_file` | string | no | — | Claude members only. A Claude agent definition (a `.md` file with `name` in its frontmatter) for this seat. It's copied into the seat's own storage and launched as `--agent openrig:<name>`. A path beside the spec: no `..`, not absolute. |
@@ -1680,7 +1680,8 @@ members:
       dispatch_guard: [/usr/local/bin/pool-guard, --strict]
 ```
 
-Stored and validated; it has no runtime effect until the seat pool job is armed.
+Stored and validated on the model member's seat; the daemon keeps one `seat-pool` watchdog job for it, which moves the
+model's waiting rows to free pool agents, adds agents and drains idle ones. See [Seat pools](seat-pools.md).
 
 | Field | Type and bounds | Default | Meaning |
 |-------|-----------------|---------|---------|
@@ -1691,7 +1692,7 @@ Stored and validated; it has no runtime effect until the seat pool job is armed.
 | `cooldown_s` | whole number, 0 or more | `60` | The gap between two add or drain steps. |
 | `dispatch_tag` | non-empty string | none: every row to the model | Move only the model's rows that carry this tag. |
 | `cwd_template` | absolute path; only `{rig}` and `{slot}` | none: the model's folder | Each pool agent's working folder, with `{rig}` and `{slot}` filled in. `{slot}` is optional: without it the agents share one folder. |
-| `drain` | `true` or `false` | `false` | Empties the pool. |
+| `drain` | `true` or `false` | `false` | Empties the pool: each agent is drained once it is free and has sat idle `idle_grace_s`. See [Seat pools](seat-pools.md). |
 | `dispatch_guard` | non-empty list of non-empty strings; the first an absolute path | none: no guard | A command, with its own arguments, asked once per planned move; exit 75 vetoes that move. See [Seat pools: the dispatch guard](seat-pools.md#the-dispatch-guard). Never a shell string. |
 
 - **Validation:** whatever is wrong inside the block is an advisory, never a spec error, reported as

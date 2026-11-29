@@ -54,14 +54,20 @@ new chat in the same process (after `/clear`) still gets the earlier chat's task
   - **Not yet: Codex through the MCP server.** Codex may not give the server the session id the key comes from, so its
     handovers get no key and nothing wakes for them. In Codex, hand work over with `rig queue create --return-route auto`
     in the shell.
+  - **Not covered: Claude Desktop's own OpenRig entry, in its Code tab.** Claude Desktop starts the servers in its
+    `claude_desktop_config.json` in the Code tab as well as its chat, from the app itself. So if you added OpenRig there
+    for Desktop's chat, a Code tab chat has two OpenRig servers, that one and the plugin's. Desktop's can't name the
+    chat, so work handed over through it gets no key, and its questions come in only when your agent checks. When
+    Desktop's config has an OpenRig server, the hooks name both servers' tools to your agent on a chat's first prompt,
+    so it hands work over through the plugin's.
 - **What the hooks do:** they read only the addresses recorded under your chat's key, from OpenRig's own record, and
   check them for new tasks every 15 seconds: in Claude Code for up to two hours after each turn, in Codex while the
   session lasts. In Claude Code, a chat with no such address stops after its first read. In both, a read that fails (OpenRig
   restarting, say) is tried again after a longer wait each time, up to five minutes. In Claude Code, a new task wakes your agent between turns, not in the middle of one. In Codex, the
   hooks queue the task for the chat with `codex queue`, which starts a turn when the chat is idle. Each task names its
-  sender as OpenRig recorded it, so your agent can see it's from the team it handed work to.
+  sender as OpenRig recorded it, so your agent can see it's from the team it handed work to. On a chat's first prompt, the Claude Code hooks also read Claude Desktop's `claude_desktop_config.json`, once, and keep only the names of its entries that run `rig mcp serve`; no command, argument or environment value is kept or shown.
 - **What they don't do:** they type nothing into any terminal, and they change nothing in OpenRig: they run `node` and
-  `rig`. A chat that never handed work over this way has nothing to read, and they do nothing in OpenRig's own seats.
+  `rig`. A chat that never handed work over this way has nothing to read beyond that one read, and they do nothing in OpenRig's own seats.
 - **Which `rig`:** the hooks, and in Claude Code the MCP server, run the file `OPENRIG_RIG_BIN` names, else `rig` on your
   PATH, else the project's own `node_modules/.bin/rig` (in Claude Code, the session's project; in Codex, the session's
   folder), else the first `rig` on a login shell's PATH, run with that PATH. So an OpenRig installed inside one project is

@@ -10,3 +10,14 @@ export function isIssuedConversationAddress(db: Database.Database, address: stri
         LIMIT 1`).get(address);
   } catch { return false; }
 }
+
+/** Whether this address handed work over here naming itself as that work's return route (`--return-route self`, or the
+ *  MCP server's `returnRoute: "self"`; basis `caller`): a conversation under the name its person gave it, such as
+ *  `rig mcp serve --front-door` with `OPENRIG_SESSION_NAME`, which reads its own queue just as an issued address's
+ *  conversation does. A route someone else named, or one carried from another host, isn't. False when no row records it,
+ *  or the record can't be read. */
+export function isSelfRoutedAddress(db: Database.Database, address: string): boolean {
+  try {
+    return !!db.prepare(`SELECT 1 FROM queue_items WHERE return_route = ? AND return_route_basis = 'caller' LIMIT 1`).get(address);
+  } catch { return false; }
+}

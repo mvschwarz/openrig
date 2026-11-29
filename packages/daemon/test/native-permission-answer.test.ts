@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { execFileSync, spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1095,6 +1098,122 @@ describe("the real hook process against the real routes", () => {
     expect(hookLog(child.pid!)).toContain(failure === "refused" ? "the submit was refused (503)" : "the daemon didn't answer the submit");
   });
 
+  async function lostSubmit(f: ReturnType<typeof fixture>, loss: "drop" | "timeout" | "held-drop" | "absent" | "read-drop" | "read-500") {
+    let stored!: (id: string | null) => void, reading!: (path: string) => void, release!: () => void;
+    const persisted = new Promise<string | null>(resolve => { stored = resolve; });
+    const probe = new Promise<string>(resolve => { reading = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let submits = 0, withdrawals = 0;
+    // Existing interrupted-transport fixture pattern: run the real route, then destroy only its response's socket.
+    const server = createServer(async (request, response) => {
+      try {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(request.headers)) {
+          if (value !== undefined) headers.set(key, Array.isArray(value) ? value.join(", ") : value);
+        }
+        const path = new URL(request.url!, "http://localhost").pathname;
+        const submit = request.method === "POST" && path === "/api/activity/permission-requests";
+        if (submit) submits++;
+        if (submit && loss === "absent") { request.socket.destroy(); stored(null); return; }
+        if (path.endsWith("/withdraw")) withdrawals++;
+        if (request.method === "GET" && (loss === "read-drop" || loss === "read-500")) {
+          reading(request.url!);
+          if (loss === "read-drop") request.socket.destroy();
+          else { response.writeHead(500, { "content-type": "application/json" }); response.end(JSON.stringify({ ok: false })); }
+          return;
+        }
+        const answer = await f.app.fetch(new Request(`http://localhost${request.url}`, {
+          method: request.method, headers, ...(request.method === "GET" ? {} : { body: Buffer.concat(chunks).toString("utf8") }),
+        }));
+        if (submit) {
+          const id = (await answer.clone().json()).askId as string;
+          if (loss === "held-drop") { stored(id); await gate; }
+          if (loss !== "timeout") request.socket.destroy();
+          stored(id);
+          return; // timeout mode leaves the committed response unwritten until the hook's existing submit timeout.
+        }
+        if (request.method === "GET") reading(request.url!);
+        response.writeHead(answer.status, Object.fromEntries(answer.headers));
+        response.end(Buffer.from(await answer.arrayBuffer()));
+      } catch (error) { if (!response.destroyed) { response.writeHead(500); response.end(String(error)); } }
+    });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    cleanups.push(() => { release(); server.closeAllConnections(); return new Promise<void>(done => server.close(() => done())); });
+    return { port: (server.address() as AddressInfo).port, persisted, probe, release, submits: () => submits, withdrawals: () => withdrawals };
+  }
+
+  it.each(["drop", "timeout"] as const)("lost-response: an ended terminal prompt withdraws its committed ask after a %s", async loss => {
+    const f = fixture(), wire = await lostSubmit(f, loss);
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    expect(askId).toBeTruthy();
+    const probe = await Promise.race([wire.probe, run.then(() => null)]);
+    if (probe) expect(new URL(probe, "http://localhost").pathname).toBe(`/api/activity/permission-requests/${askId}`);
+    child.kill("SIGTERM");
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
+  });
+
+  it("lost-response: a terminal end during submit withdraws even when that response is then dropped", async () => {
+    const f = fixture(), wire = await lostSubmit(f, "held-drop");
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { wire.release(); if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    child.kill("SIGTERM");
+    await stoppedOrRecorded(child);
+    wire.release();
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
+  });
+
+  it("lost-response: the person's answer still reaches the live hook after its submit reply is lost", async () => {
+    const f = fixture(), wire = await lostSubmit(f, "drop");
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    await Promise.race([wire.probe, run]);
+    await f.answer(askId!, { optionId: "allow" });
+    const result = await run;
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } }));
+    expect((await f.read(askId!)).body).toMatchObject({ native: { taken: true } });
+    expect(wire.submits()).toBe(1);
+  });
+
+  it.each(["read-drop", "read-500"] as const)("confirm-withdraw: settles a committed ask when its confirming GET gets %s", async loss => {
+    const f = fixture(), wire = await lostSubmit(f, loss);
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    expect(askId).toBeTruthy();
+    await wire.probe;
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "exited" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
+  });
+
+  it("lost-response: an unreceived submit with no stored ask exits without creating or deciding anything", async () => {
+    const f = fixture(), wire = await lostSubmit(f, "absent");
+    const started = Date.now();
+    expect(await runHook(f, wire.port, {})).toEqual({ stdout: "", code: 0 });
+    expect(Date.now() - started).toBeLessThan(7500);
+    expect(f.asks()).toHaveLength(0);
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(0);
+  });
+
   it("withdraws its ask when the Claude Code that started it is gone without ending it", async () => {
     const f = fixture();
     const port = await served(f);
@@ -1247,8 +1366,11 @@ describe("routed recovery prompt context", () => {
     f.db.prepare("UPDATE queue_items SET claimed_at = ?, ts_created = ? WHERE qitem_id = ?").run(past, before, original.qitemId);
     f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'").run(past, original.qitemId);
     f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'created'").run(before, original.qitemId);
+    // A claim's finding goes to its owner first; an owner that can't act (here, confirmed missing) sends it to the
+    // orchestrator at once, so the recovery is SEAT's.
     const result = await runStuckSweep({ db: f.db, queueRepo: f.queueRepo, status: createStuckSweepStatus(),
       resolveOrchestrator: () => SEAT, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+      sessionConfirmedMissing: (session: string) => session === "reviewer@perm-rig",
       isRegisteredHost: () => false, unclaimedAgeMinutes: 60, log: () => {} });
     expect(result.outcome, result.error).toBe("findings");
     const finding = result.findings.find(row => row.qitemId === original.qitemId && row.action === "created");

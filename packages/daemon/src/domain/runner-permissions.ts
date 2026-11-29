@@ -15,6 +15,7 @@
 import type Database from "better-sqlite3";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { isHumanSeatSessionRef } from "./session-name.js";
 import { handedOnRoutedRow, routeOnThisHost } from "./return-route.js";
 import { redactTranscriptContent } from "./transcript-redaction.js";
@@ -24,6 +25,8 @@ import { MAX_OPTION_LABEL, MAX_QUESTION_TEXT } from "./human-questions.js";
 import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import type { EventBus } from "./event-bus.js";
 import type { StreamStore } from "./stream-store.js";
+
+const { permissionRequestId } = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/permission-request-id.cjs");
 
 export const RUNNER_PERMISSION_TAG = "runner-permission";
 /** The stream tag on OpenRig's record of each permit it decided by default. */
@@ -402,8 +405,7 @@ export class RunnerPermissions {
 
   /** One ask per live agent request: the same seat generation, conversation and request id always name the same ask. */
   static askIdFor(seat: RunnerPermissionSeat, request: Pick<RunnerPermissionRequest, "nativeRef" | "requestId">): string {
-    const key = JSON.stringify([seat.nodeId, seat.generation, request.nativeRef, request.requestId]);
-    return `qitem-runner-permission-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+    return permissionRequestId(seat, request);
   }
 
   async submit(seat: RunnerPermissionSeat, request: RunnerPermissionRequest): Promise<SubmitResult> {
