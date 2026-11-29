@@ -705,8 +705,6 @@ describe("seat-pool drain: the capture and the confirmed stop (#3395 Piece 1)", 
       expect(w.phases(m)).toEqual(["drained"]);
       expect(w.stopSeat).toHaveBeenCalledTimes(2);
       expect(w.stopSeat.mock.calls[1]![0]).toMatchObject({ seatRef: s1.session, expected: { nodeId: s1.nodeId, sessionId: session.id } });
-      // a planner drain's stop again carries no gone mark
-      expect(w.slots.stopOutcome(w.slots.forModel(m.nodeId)[0]!.slotId)?.["gone"]).toBeUndefined();
       // stopped again, never captured again
       expect(w.captures).toHaveLength(1);
     } finally {
@@ -1033,7 +1031,7 @@ describe("seat-pool: a live agent whose session ended outside the pool (#3395 Pi
     }
   });
 
-  it("In a pool that isn't draining, a `live` agent with no hold whose status is unknown is not confirmed gone: nothing is stopped, the slot stays `live` and keeps its room, and the evaluation reports it as `not_confirmed_gone`.", async () => {
+  it("In a pool that isn't draining, a `live` agent with no hold whose status is unknown is not confirmed gone: nothing is stopped, the slot stays `live` and keeps its room, and the evaluation reports it under `notConfirmedGone`.", async () => {
     const w = drainWorld();
     try {
       const m = w.model(ONE);
@@ -1042,7 +1040,8 @@ describe("seat-pool: a live agent whose session ended outside the pool (#3395 Pi
       w.sessions.updateStatus(w.latestOf(s1.nodeId)!.id, "unknown");
 
       const notes = await w.cycle(job.jobId);
-      expect(notes.drains).toEqual([{ slotNumber: 1, session: s1.session, phase: "live", outcome: "skipped", code: "not_confirmed_gone" }]);
+      expect(notes.notConfirmedGone).toEqual([{ slotNumber: 1, session: s1.session }]);
+      expect(notes.drains).toBeUndefined();
       expect(w.stopSeat).not.toHaveBeenCalled();
       expect(w.phases(m)).toEqual(["live"]);
       expect(roomOf(w, m)).toBe(0);
@@ -1062,6 +1061,7 @@ describe("seat-pool: a live agent whose session ended outside the pool (#3395 Pi
 
       const notes = await w.cycle(job.jobId);
       expect(notes.drains).toBeUndefined();
+      expect(notes.notConfirmedGone).toBeUndefined();
       expect(w.stopSeat).not.toHaveBeenCalled();
       expect(w.phases(m)).toEqual(["live"]);
       expect(w.queue.getById(q)).toMatchObject({ state: "pending", destinationSession: s1.session });
@@ -1070,7 +1070,7 @@ describe("seat-pool: a live agent whose session ended outside the pool (#3395 Pi
     }
   });
 
-  it("In a pool that isn't draining, a `live` agent with an unknown status and an open row is not reported as `not_confirmed_gone`: only an agent with no work is read for gone.", async () => {
+  it("In a pool that isn't draining, a `live` agent with an unknown status and an open row is not reported under `notConfirmedGone`: only an agent with no work is read for gone.", async () => {
     const w = drainWorld();
     try {
       const m = w.model(ONE);
@@ -1080,6 +1080,7 @@ describe("seat-pool: a live agent whose session ended outside the pool (#3395 Pi
       await w.row(s1.session);
 
       const notes = await w.cycle(job.jobId);
+      expect(notes.notConfirmedGone).toBeUndefined();
       expect(notes.drains).toBeUndefined();
       expect(w.stopSeat).not.toHaveBeenCalled();
       expect(w.phases(m)).toEqual(["live"]);
