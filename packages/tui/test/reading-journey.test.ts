@@ -89,6 +89,16 @@ describe("current-file reading through real routes and TUI state", () => {
     expect(draw().lines.join("\n")).toContain("read_unavailable");
     expect(draw().lines.join("\n")).not.toContain("CHANGED ON DISK");
   });
+  it("opens a bracketed Markdown destination with spaces and parentheses", async () => {
+    writeFileSync(join(root, "outline.md"), '[Minutes](<docs/Meeting notes (draft).md#decisions> "Read minutes")');
+    writeFileSync(join(root, "docs/Meeting notes (draft).md"), "# Minutes\n## Decisions\nShipped today.\n");
+    open({ root: "project", path: "outline.md" }); await refresh();
+    const link = draw().contentTargets.find(({ action }) => action.type === "file-open" && action.target.anchor === "decisions");
+    expect(link).toBeDefined();
+    view.dispatch(link!.action); await refresh();
+    expect(draw().lines.join("\n")).toContain("Shipped today.");
+  });
+
   it("resolves links from an internal symlink's actual source, never an unrelated root", async () => {
     open({ root: "project", path: "alias.md", anchor: "second-act" }); await refresh();
     const result = snap.fileRead!.result;
