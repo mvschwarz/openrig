@@ -716,12 +716,6 @@ function byteBatches(fresh, max) {
   return batches;
 }
 
-// SessionEnd's reason is only "other" in Codex 0.172.0, including a managed-server restart. Store this for the next
-// turn without --resume: an ordinary conversation exit must not be undone by the notice itself.
-const CODEX_WAKE_STOPPED = "OpenRig's automatic wake stopped for this chat because its Codex session ended. "
-  + "The team's questions and replies remain in OpenRig. Resume this chat with the openrig plugin enabled to start "
-  + "the wake again; until then, read them with: rig queue list. Tell the person in plain words.\n";
-
 /** The Codex watcher. Returns 0 when its session ended, its Codex process exited (or its pid now names a process that
  *  started at another time), a newer watcher replaced it, or its rollout went idle with no Codex process to observe. */
 async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, codexPidStart = "", deps = {} } = {}) {
@@ -737,14 +731,6 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
   const lookForRig = deps.rig !== undefined ? () => deps.rig : () => sessionRigReader(env, projectDir, deps.loginPath);
   let rig = lookForRig();
   const queue = deps.queue ?? codexQueuer(sessionId, state, { env, now });
-  const stopQueue = deps.stopQueue ?? ((text, options) => codexQueue(sessionId, text, { env, ...options }));
-  const stopped = (reason) => {
-    state.log(`stopped: ${reason}`);
-    const notice = stopQueue(CODEX_WAKE_STOPPED, { resume: false });
-    state.log(notice.ok ? "recovery notice stored for the next turn (not proof it was read)"
-      : `recovery notice could not be stored: ${notice.detail}`);
-    return 0;
-  };
   const statSize = deps.statSize ?? ((p) => fs.statSync(p).size);
   const me = deps.pid ?? process.pid;
   state.write("watcher.json", { pid: me, beat: now(), codexPid, codexPidStart });
@@ -764,10 +750,11 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
   const retryIn = () => Math.min(CONVERSATION_POLL_MS * 2 ** failures, RETRY_MAX_MS);
   for (;;) {
     if (state.read("watcher.json", {}).pid !== me) { state.log("superseded"); return 0; }
-    if (state.exists("stop.json")) return stopped("the session ended");
+    if (state.exists("stop.json")) { state.log("stopped: the session ended"); return 0; }
     // Read afresh each tick: a reader keeps the process table it read first.
     if (codexPid > 0 && !stillRunning(codexPid, codexPidStart, { read: deps.read ?? processReader(), isAlive: deps.alive ?? alive })) {
-      return stopped("the session's codex process ended");
+      state.log("stopped: the session's codex process ended");
+      return 0;
     }
     state.write("watcher.json", { pid: me, beat: now(), codexPid, codexPidStart });
     let current = null;
