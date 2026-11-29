@@ -115,6 +115,22 @@ describe("BundleAuditWriter + BundleAuditReader", () => {
     expect(fs._state.get(FIXTURE_PATH)?.startsWith("{")).toBe(true);
   });
 
+  it.each(["EACCES", "EPERM"])("still appends when the audit tail cannot be read (%s)", (code) => {
+    const fs = mockFs();
+    fs._state.set(FIXTURE_PATH, '{"incomplete":');
+    fs.endsWithNewline = () => { throw Object.assign(new Error("tail unreadable"), { code }); };
+    makeWriter(fs).append(record({ targetRigName: "next" }));
+    expect(makeReader(fs).list().map((r) => r.targetRigName)).toEqual(["next"]);
+  });
+
+  it("does not swallow other tail-read errors", () => {
+    const fs = mockFs();
+    fs._state.set(FIXTURE_PATH, "previous");
+    fs.endsWithNewline = () => { throw Object.assign(new Error("disk error"), { code: "EIO" }); };
+    expect(() => makeWriter(fs).append(record())).toThrow("disk error");
+    expect(fs._state.get(FIXTURE_PATH)).toBe("previous");
+  });
+
   // A5: list returns records in append order
   it("list returns records in append order (oldest first)", () => {
     const fs = mockFs();
