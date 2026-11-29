@@ -45,6 +45,7 @@ export interface BundleAuditRecord {
 /** Filesystem injection point — real impl wraps node:fs. Tests substitute in-memory. */
 export interface BundleAuditFsOps {
   appendFile: (path: string, content: string) => void;
+  endsWithNewline: (path: string) => boolean;
   readFile: (path: string) => string;
   exists: (path: string) => boolean;
   mkdirp: (path: string) => void;
@@ -73,7 +74,8 @@ export class BundleAuditWriter {
    */
   append(record: BundleAuditRecord): void {
     this.fs.mkdirp(nodePath.dirname(this.opts.auditPath));
-    const line = `${JSON.stringify(record)}\n`;
+    const separator = this.fs.exists(this.opts.auditPath) && !this.fs.endsWithNewline(this.opts.auditPath) ? "\n" : "";
+    const line = `${separator}${JSON.stringify(record)}\n`;
     this.fs.appendFile(this.opts.auditPath, line);
   }
 }

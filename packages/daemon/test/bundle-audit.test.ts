@@ -19,6 +19,7 @@ function mockFs(): BundleAuditFsOps & { _state: Map<string, string>; _mkdirpCall
     appendFile: (p: string, c: string) => {
       state.set(p, (state.get(p) ?? "") + c);
     },
+    endsWithNewline: (p: string) => !state.get(p)?.length || state.get(p)!.endsWith("\n"),
     readFile: (p: string) => state.get(p) ?? "",
     exists: (p: string) => state.has(p),
     mkdirp: (p: string) => {
@@ -94,6 +95,24 @@ describe("BundleAuditWriter + BundleAuditReader", () => {
     expect(lines[2]).toBe("");
     expect(JSON.parse(lines[0]!).targetRigName).toBe("rig-a");
     expect(JSON.parse(lines[1]!).targetRigName).toBe("rig-b");
+  });
+
+  it("preserves a new record after an unterminated audit tail", () => {
+    const fs = mockFs();
+    fs._state.set(FIXTURE_PATH, '{"incomplete":');
+    makeWriter(fs).append(record({ targetRigName: "next" }));
+    expect(makeReader(fs).list().map((r) => r.targetRigName)).toEqual(["next"]);
+    expect(fs._state.get(FIXTURE_PATH)).toContain('{"incomplete":\n');
+  });
+
+  it("separates a valid unterminated record and leaves an empty file unchanged", () => {
+    const fs = mockFs();
+    fs._state.set(FIXTURE_PATH, JSON.stringify(record({ targetRigName: "first" })));
+    makeWriter(fs).append(record({ targetRigName: "second" }));
+    expect(makeReader(fs).list().map((r) => r.targetRigName)).toEqual(["first", "second"]);
+    fs._state.set(FIXTURE_PATH, "");
+    makeWriter(fs).append(record());
+    expect(fs._state.get(FIXTURE_PATH)?.startsWith("{")).toBe(true);
   });
 
   // A5: list returns records in append order
