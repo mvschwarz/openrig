@@ -118,7 +118,7 @@ describe("ContextMonitor — Pi usage entries (context lane + burn series)", () 
     expect(store.readPiUsageAndNormalize(input)).toMatchObject({ availability: "known", sessionId: piSession });
   });
 
-
+  it("writes both the point-in-time row and the series sample on the normal tick", async () => {
     entry({ entryId: "e1", entryTimestamp: "2026-11-14T09:00:00.000Z", inputTokens: 1_000, outputTokens: 100, cacheReadTokens: 40_000 });
     await monitor.pollOnce();
 
