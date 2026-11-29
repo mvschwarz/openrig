@@ -740,6 +740,38 @@ describe("run-bound native channel custody", () => {
       await reader.cancel();
     } finally { vi.useRealTimers(); }
   });
+  // The keepalive waits for a drain to end, so it can't split a frame from its size line. Its timer fires here twice at
+  // grant rechecks while a frame is being written, and writes nothing. (Without the guard, both ticks write a comment.)
+  it("a keepalive tick while a frame is being written sends nothing", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const f = await fixture(); f.channel.post(f.grant.token, f.hello);
+      const response = await f.app.request("/api/activity/runner-channel", { headers: { authorization: `Bearer ${f.grant.token}` } });
+      expect(response.status).toBe(200);
+      const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let text = "";
+      const readUntil = async (probe: () => boolean) => {
+        while (!probe()) { const part = await reader.read(); if (part.done) break; text += part.value; }
+      };
+      const authenticate = f.channel.authenticate.bind(f.channel);
+      let armed = false, ticks = 0;
+      f.channel.authenticate = (token: string | undefined) => {
+        const grant = authenticate(token);
+        if (armed && ticks < 2) { ticks += 1; vi.advanceTimersByTime(RUNNER_STREAM_KEEPALIVE_MS); }
+        return grant;
+      };
+      armed = true;
+      f.admit("during-a-write");
+      vi.advanceTimersByTime(250);
+      await readUntil(() => text.includes("during-a-write"));
+      armed = false;
+      expect(ticks).toBe(2);
+      expect(text).not.toContain(": keepalive");
+      const frame = /: runner-frame-chars=(\d+)\nevent: request\ndata: ([^\n]*)\nid: \d+\n\n/.exec(text);
+      expect(frame?.[2]).toContain("during-a-write");
+      await reader.cancel();
+    } finally { vi.useRealTimers(); }
+  });
   it("pending withdrawal has no fifth outcome, late E preserves its withdrawal evidence and wrong-run preparation has no effects", async () => {
     const f = await fixture(); f.channel.post(f.grant.token, f.hello); cleanups.push(f.channel.connect(f.grant.token));
     const turn = { type: "turn", runId: "run-one", sequence: 1, nativeTurnId: "E", state: "opened", acceptedTurnIds: ["1"] };

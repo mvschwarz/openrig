@@ -265,7 +265,8 @@ activityRoutes.get("/runner-channel", c => {
       // An idle stream sends no bytes, so the runner's fetch would end it at its 300-second body timeout, and streams that
       // opened together would all reconnect together. A comment keeps it open. It's written only between drains, so it
       // never lands between a frame's size line and the frame.
-      const keepalive = setInterval(() => { if (!draining && !closed) void stream.write(": keepalive\n\n"); }, RUNNER_STREAM_KEEPALIVE_MS);
+      // A write to a stream the client just dropped can reject before onAbort runs; the keepalive is best effort.
+      const keepalive = setInterval(() => { if (!draining && !closed) void stream.write(": keepalive\n\n").catch(() => {}); }, RUNNER_STREAM_KEEPALIVE_MS);
       stream.onAbort(close);
       try { await drain(); await ended; }
       finally { clearInterval(timer); clearInterval(keepalive); unsubscribe(); disconnect(); await stream.close(); }

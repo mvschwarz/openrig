@@ -303,6 +303,9 @@ function writeLaunchRecord(fields) {
 }
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+// After a failed attempt, wait before dialling OpenRig again: 250 ms, doubling to 8 s, scaled by a random factor between
+// 0.5 and 1.5, so runners that failed together don't redial together.
+const redialDelayMs = (failures) => Math.round(Math.min(8_000, 250 * 2 ** Math.max(0, failures - 1)) * (0.5 + Math.random()));
 const say = (line) => process.stdout.write(`${line}\n`);
 const firstLine = (text) => {
   const lines = text.split("\n");
@@ -359,6 +362,7 @@ async function main() {
     return nativeTurnPosts;
   };
   const channelPost = async (body) => {
+    let failures = 0;
     while (!channelStop.signal.aborted) {
       const result = await callOpenRig("POST", "/api/activity/runner-channel", body, POST_TIMEOUT_MS);
       if (result.status >= 200 && result.status < 300) return true;
@@ -366,7 +370,7 @@ async function main() {
         if (permanentRunRefusal(result.status, result.body?.code)) quarantineManagedChannel();
         return false;
       }
-      await sleep(250);
+      await sleep(redialDelayMs(++failures));
     }
     return false;
   };
@@ -473,7 +477,7 @@ async function main() {
     await entry.acceptance;
   };
   const connectChannel = async () => {
-    let retained = false, cursor = 0;
+    let retained = false, cursor = 0, failures = 0;
     const endpoint = openrigEndpoint();
     if (!endpoint?.token.startsWith("oag_") || !env.OPENRIG_RUN_ID || !env.OPENRIG_ACTIVITY_HOOK_TOKEN) return;
     while (!channelStop.signal.aborted) {
@@ -495,6 +499,7 @@ async function main() {
         try {
           for (;;) {
             const part = await reader.read(); if (part.done) break;
+            failures = 0; // The stream delivers, so a later redial starts quick again.
             buffer += part.value.replace(/\r/g, "");
             let end;
             while ((end = buffer.indexOf("\n\n")) >= 0) {
@@ -511,7 +516,7 @@ async function main() {
           }
         } finally { await reader.cancel().catch(() => {}); }
       } catch { /* Reconnect with this process's retained map; never replay native operations. */ }
-      if (!channelStop.signal.aborted) await sleep(250);
+      if (!channelStop.signal.aborted) await sleep(redialDelayMs(++failures));
     }
   };
   const inflight = new Set();
