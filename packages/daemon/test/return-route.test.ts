@@ -345,6 +345,58 @@ describe("first-user return route", () => {
       expect(await give({ destinationSession: route, body: "a question for the person" })).not.toHaveProperty("returnRoute");
     });
 
+    const ownAddressNote = (work: unknown) => ((work as { advisories?: Array<{ code: string; message: string }> }).advisories ?? [])
+      .find((advisory) => advisory.code === "return_route_own_address");
+
+    // 0.7.26 C4 run2: the builder gave out the review naming its own address, to get the review back. All six of the
+    // reviewer's prompts then asked the builder, a seat that never answered them; the review came back by its handoff anyway.
+    // A seat naming itself may still be the person's choice, so the route stays as named, and the create says whose it isn't.
+    it("a seat naming its own address (by name or self) while it holds a person's work keeps it, and is told whose route it isn't", async () => {
+      await goalAt(operator, route);
+      for (const [returnRoute, basis] of [[operator, "named"], ["self", "caller"]] as const) {
+        const work = await give({ destinationSession: lead, body: "review the change", returnRoute });
+        expect(work).toMatchObject({ returnRoute: operator, returnRouteBasis: basis });
+        expect(ownAddressNote(work)?.message).toBe(`${operator} is your own address: this work's questions and its seat's prompts come to you, `
+          + `not to ${route}, the person's conversation whose work you hold. Unless they chose you for that, create it again without `
+          + `--return-route: it keeps ${route}, and its result still comes back to you when its seat hands it back.`);
+      }
+      // Created again without one, as the note says: the person's route.
+      expect(await give({ destinationSession: lead, body: "again, without a route" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+    });
+
+    it("says nothing when the seat holds no person's work, or the route is a conversation's own", async () => {
+      const alone = await give({ destinationSession: lead, body: "nothing held", returnRoute: "self" });
+      expect(alone).toMatchObject({ returnRoute: operator, returnRouteBasis: "caller" });
+      expect(ownAddressNote(alone)).toBeUndefined();
+      // Work routed to a seat, not to a person's conversation: no person's route is passed over.
+      const seatRouted = await repo.create({ sourceSession: reviewer, destinationSession: operator, body: "a seat's work", nudge: false,
+        returnRoute: reviewer, returnRouteBasis: "named" });
+      const named = await give({ destinationSession: lead, body: "x", returnRoute: operator });
+      expect(named).toMatchObject({ returnRoute: operator, returnRouteBasis: "named" });
+      expect(ownAddressNote(named)).toBeUndefined();
+      await repo.update({ qitemId: seatRouted.qitemId, actorSession: operator, state: "done", closureReason: "no-follow-on" });
+      // A person's conversation naming itself, even while it holds a row a seat routed to itself.
+      await goalAt(operator, route);
+      await repo.create({ sourceSession: lead, destinationSession: route, body: "a question from the builder", nudge: false,
+        returnRoute: lead, returnRouteBasis: "named" });
+      const own = await (await create({ destinationSession: lead, body: "more work", returnRoute: "self" }, route)).json();
+      expect(own).toMatchObject({ returnRoute: route, returnRouteBasis: "caller" });
+      expect(ownAddressNote(own)).toBeUndefined();
+    });
+
+    it("with work from two conversations, keeps the route of the work in the seat's hands, and none when both are in hand", async () => {
+      const second = issuedReturnAddress("qitem-goal-2");
+      await goalAt(operator, route);
+      const waiting = await repo.create({ sourceSession: second, destinationSession: operator, body: "the other goal", nudge: false,
+        returnRoute: second, returnRouteBasis: "issued-actor" });
+      expect(await give({ destinationSession: lead, body: "part of the goal in hand" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+      expect(ownAddressNote(await give({ destinationSession: lead, body: "naming itself", returnRoute: "self" }))?.message)
+        .toContain(`not to ${route}, the person's conversation whose work you hold`);
+      repo.claim({ qitemId: waiting.qitemId, destinationSession: operator });
+      expect(await give({ destinationSession: lead, body: "both in hand" })).not.toHaveProperty("returnRoute");
+      expect(ownAddressNote(await give({ destinationSession: lead, body: "both in hand, naming itself", returnRoute: "self" }))).toBeUndefined();
+    });
+
     it("keeps a route that names another host, even when its address matches the local destination's", async () => {
       setSelfHostId("host-b");
       const foreign = `${route}@host-a`;

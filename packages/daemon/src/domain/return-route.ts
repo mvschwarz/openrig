@@ -12,7 +12,7 @@ import { CONVERSATION_KEY_TAG_PREFIX } from "../conversation-key-surface.js";
  *  - `issued-actor`: OpenRig issued it for a caller with no identity, so it's also the row's declared source (claimed:v1);
  *  - `caller`: the caller's own identity (`self`);
  *  - `named`: an address the caller named;
- *  - `inherited`: the route of the one routed row the creating seat holds (`inheritedReturnRoute`). */
+ *  - `inherited`: the route of the routed work the creating seat holds (`inheritedReturnRoute`). */
 export type ReturnRouteBasis = "issued" | "issued-actor" | "caller" | "named" | "inherited";
 export const RETURN_ROUTE_BASES: readonly ReturnRouteBasis[] = ["issued", "issued-actor", "caller", "named", "inherited"];
 
@@ -78,6 +78,15 @@ export function isEpisodeRelay(row: { qitemId: string; sourceSession: string; ta
 }
 
 /** Said on a cross-host create or handoff whose return route couldn't go with it: the work goes, without the route. */
+/** A seat named its own address as a create's route while it holds a person's conversation's work. The route stays as
+ *  named, since that may be the person's choice; the create says whose it isn't (routes/queue.ts). */
+export const RETURN_ROUTE_OWN_ADDRESS = "return_route_own_address";
+export function ownAddressRouteMessage(own: string, personRoute: string): string {
+  return `${own} is your own address: this work's questions and its seat's prompts come to you, not to ${personRoute}, the `
+    + "person's conversation whose work you hold. Unless they chose you for that, create it again without --return-route: it keeps "
+    + `${personRoute}, and its result still comes back to you when its seat hands it back.`;
+}
+
 export const RETURN_ROUTE_NOT_CARRIED = "return_route_not_carried";
 export const RETURN_ROUTE_NOT_CARRIED_TAG = "return-route-not-carried";
 export function routeNotCarriedMessage(route: string): string {
@@ -127,18 +136,22 @@ export type RouteResolution =
   | { kind: "conflict"; routes: string[]; anchors: string[] }
   | { kind: "none" };
 
-/** The route for work a seat creates without naming one: the route of the one routed row it holds (open, addressed to it),
- *  so a goal's work keeps reaching the person's conversation when the seat gives it out as a new row rather than handing the
- *  goal on. Two distinct routes are a conflict and give none, as the resolver below treats them. A row addressed to the
- *  route itself (a question to that conversation, on this host) gets none, so its own escalation can't relay back to it; a
- *  route naming another host is kept as stored, even when its address matches a local one. */
+/** The route for work a seat creates without naming one: the route of the routed work it holds (open, addressed to it), so
+ *  a goal's work keeps reaching the person's conversation when the seat gives it out as a new row rather than handing the
+ *  goal on. With work from several conversations, it's the route of the work in the seat's hands, its in-progress rows, when
+ *  those are one conversation's: the rule a seat's native prompt follows too (runner-permissions.ts `seatReturnRoute`).
+ *  Otherwise it's none, never a guess between conversations. A row addressed to the route itself (a question to that
+ *  conversation, on this host) gets none, so its own escalation can't relay back to it; a route naming another host is kept
+ *  as stored, even when its address matches a local one. */
 export function inheritedReturnRoute(db: Database.Database, holder: string, destination: string): string | null {
   try {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'return_route'").get()) return null;
-    const routes = db.prepare(`SELECT DISTINCT return_route FROM queue_items WHERE destination_session = ?
-        AND state IN ('pending','in-progress','blocked') AND return_route IS NOT NULL`).all(holder) as Array<{ return_route: string }>;
-    if (routes.length !== 1) return null;
-    const route = routes[0]!.return_route;
+    const rows = db.prepare(`SELECT DISTINCT return_route, state = 'in-progress' AS working FROM queue_items WHERE destination_session = ?
+        AND state IN ('pending','in-progress','blocked') AND return_route IS NOT NULL`).all(holder) as Array<{ return_route: string; working: number }>;
+    const held = [...new Set(rows.map((row) => row.return_route))];
+    const working = [...new Set(rows.filter((row) => row.working).map((row) => row.return_route))];
+    const route = held.length === 1 ? held[0]! : working.length === 1 ? working[0]! : null;
+    if (route === null) return null;
     const local = routeOnThisHost(route);
     return local !== null && local === (routeOnThisHost(destination) ?? destination) ? null : route;
   } catch { return null; }
