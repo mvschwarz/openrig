@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { tempDir } from "./owned-test-fixtures.mjs";
 import { join } from "node:path";
 import { renderRefusal, runLegs, buildVerdict, runGate, observeForeignLoad, cleanStaleVendoredBundle } from "./gate-lane-run.mjs";
 
@@ -94,8 +94,8 @@ test("exclusion-ledger — empty seed stays STRICT; an active resident covering 
 // correctly flags an assembled-but-stale bundle, but the gate is not a package-time context. The runner
 // removes it at gate start so a leftover can never poison a run; real package-time assembly is still
 // guarded, and a fresh clone (no bundle) is a no-op.
-test("gate cleans a stale vendored daemon bundle at start so a desk leftover can't poison test:repo", () => {
-  const root = mkdtempSync(join(tmpdir(), "gate-vendored-"));
+test("gate cleans a stale vendored daemon bundle at start so a desk leftover can't poison test:repo", (t) => {
+  const root = tempDir(t, "gate-vendored-");
   const bundleDist = join(root, "packages", "cli", "daemon", "dist");
   mkdirSync(bundleDist, { recursive: true });
   writeFileSync(join(bundleDist, "index.js"), "// stale leftover from an old build:package assembly");
