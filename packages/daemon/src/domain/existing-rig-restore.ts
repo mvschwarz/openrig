@@ -230,14 +230,15 @@ function keptDownOf(outcome: ExistingRigRestoreOutcome): KeptDown[] {
   return outcome.ok && outcome.result.ok ? outcome.result.result.keptDown ?? [] : [];
 }
 
-/** Whether an agent the restore kept down is still what it kept down: still drained, its newest session the occupant the
- *  snapshot names, and its binding unchanged. A slot or session that can't be read reads false. */
-function keptDownStillHeld(db: Database.Database, node: Rig["nodes"][number], snapshot: Snapshot): boolean {
+/** The exact-occupant counterpart of `seatsHeldByAttempt`'s not-launched clause, which only requires the same
+ *  conversation: a kept-down agent must retain the captured session itself, its binding, and its drained slot.
+ *  `stopped-during-check` is refused by `held(false)`'s exited-session filter, not this identity check.
+ *  A slot or session that can't be read reads false. The statement is prepared once per join; every check reads anew. */
+function keptDownStillHeld(db: Database.Database, node: Rig["nodes"][number], snapshot: Snapshot, newestStatement: Database.Statement | null): boolean {
   try {
-    if (!new SeatPoolSlotsRepository(db).isDrainedPoolNode(node.id)) return false;
+    if (!newestStatement || !new SeatPoolSlotsRepository(db).isDrainedPoolNode(node.id)) return false;
     const target = resolveActiveSnapshotSession(snapshot.data, node.id);
-    const newest = db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
-      .get(node.id) as { id: string } | undefined;
+    const newest = newestStatement.get(node.id) as { id: string } | undefined;
     const saved = snapshot.data.nodes.find(saved => saved.id === node.id);
     return target.kind === "resolved" && newest?.id === target.session.id
       && (node.binding?.tmuxSession ?? null) === (saved?.binding?.tmuxSession ?? null);
@@ -252,7 +253,7 @@ async function keptDownTerminalAbsent(snapshot: Snapshot, nodeId: string, hasSes
 
 /** Launched terminals remain present; a pool agent this attempt kept down remains absent.
  *  The synchronous ownership checks on either side of this await validate the retained seats. */
-async function attemptTerminalsPresent(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore): Promise<boolean> {
+async function attemptTerminalsAsLeft(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore): Promise<boolean> {
   if (!attempt.hasSession) return true;
   for (const node of rig.nodes) {
     const sessionId = attempt.launched.get(node.id);
@@ -271,7 +272,7 @@ async function attemptTerminalsPresent(db: Database.Database, rig: Rig, snapshot
 /** Whether the finished attempt still owns its result: launched seats remain running and bound;
  *  only agents it explicitly kept down may remain unlaunched, with their original occupant and
  *  binding, still drained. Synchronous, so a caller can recheck after its last await. */
-function attemptStillRunning(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore): boolean {
+function attemptStillOwnsResult(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore, newestStatement: Database.Statement | null): boolean {
   const done = attempt.settled;
   if (!done?.ok || !done.result.ok || done.result.result.rigResult !== "fully_restored") return false;
   const result = done.result.result;
@@ -279,7 +280,7 @@ function attemptStillRunning(db: Database.Database, rig: Rig, snapshot: Snapshot
     const sessionId = attempt.launched.get(node.id);
     if (!sessionId) {
       return !!result.keptDown?.some(kept => kept.nodeId === node.id && kept.logicalId === node.logicalId)
-        && keptDownStillHeld(db, node, snapshot);
+        && keptDownStillHeld(db, node, snapshot, newestStatement);
     }
     const row = sessionId ? db.prepare(
       `SELECT s.status, s.session_name AS sessionName, b.tmux_session AS bound FROM sessions s
@@ -306,6 +307,10 @@ export async function joinAutomaticRestore(
   const attempt = automaticRestore(db, rigId);
   const snapshot = attempt?.snapshotId ? deps.snapshotRepo.getSnapshot(attempt.snapshotId) : null;
   if (!attempt || !snapshot) return null;
+  // Reuse the prepared statement, not its rows: ownership is read again after each awaited terminal check.
+  let newestStatement: Database.Statement | null = null;
+  try { newestStatement = db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1"); }
+  catch { /* The kept-down check reads false, as when its own prepare failed. */ }
   const rig = () => deps.rigRepo.getRig(rigId);
   const held = (running: boolean) => {
     const current = rig();
@@ -321,7 +326,7 @@ export async function joinAutomaticRestore(
       const current = rig();
       return !!current && kept.every(k => {
         const node = current.nodes.find(node => node.id === k.nodeId && node.logicalId === k.logicalId);
-        return !node || keptDownStillHeld(db, node, snapshot);
+        return !node || keptDownStillHeld(db, node, snapshot, newestStatement);
       });
     };
     if (!keptHeld()) return null;
@@ -332,11 +337,11 @@ export async function joinAutomaticRestore(
     return held(false) && keptHeld() ? outcome : null;
   }
   const current = rig();
-  if (!current || !held(false) || !attemptStillRunning(db, current, snapshot, attempt)) return null;
-  if (!(await attemptTerminalsPresent(db, current, snapshot, attempt))) return null;
+  if (!current || !held(false) || !attemptStillOwnsResult(db, current, snapshot, attempt, newestStatement)) return null;
+  if (!(await attemptTerminalsAsLeft(db, current, snapshot, attempt))) return null;
   // The terminal check awaited: a stop or another occupant may have come meanwhile.
   const after = rig();
-  return after && held(false) && attemptStillRunning(db, after, snapshot, attempt) ? attempt.settled : null;
+  return after && held(false) && attemptStillOwnsResult(db, after, snapshot, attempt, newestStatement) ? attempt.settled : null;
 }
 
 /** Restore an existing rig with no operator present (daemon start bringing back a lost kernel) and

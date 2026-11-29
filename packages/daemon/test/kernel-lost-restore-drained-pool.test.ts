@@ -145,8 +145,6 @@ describe("automatic kernel restore with a drained seat pool agent, and a manual 
     let tracker;
     try {
       tracker = await boot();
-      // eslint-disable-next-line no-console
-      console.log(`${mode}: kernelState after boot=${tracker.getStatus().kernelState}`);
       if (mode === "drained-stopped-boot") {
         // A seat stop's exited session makes the kernel "stopped": daemon start doesn't restore it at all.
         expect(tracker.getStatus().kernelState).toBe("skipped");
@@ -173,13 +171,6 @@ describe("automatic kernel restore with a drained seat pool agent, and a manual 
         expect(await automatic).toEqual({ errors: [] });
       }
       const body = await response.json();
-      // eslint-disable-next-line no-console
-      console.log(`${mode}: status=${response.status} body=${JSON.stringify(body)}`);
-      if (agentId) {
-        const done = db.prepare("SELECT payload FROM events WHERE type = 'restore.completed' ORDER BY seq").all() as Array<{ payload: string }>;
-        // eslint-disable-next-line no-console
-        console.log(`${mode}: restore.completed=${done.length} keptDown=${JSON.stringify(done.map(d => JSON.parse(d.payload).result?.keptDown))}`);
-      }
       const completed = db.prepare("SELECT payload FROM events WHERE type = 'restore.completed'").all() as Array<{ payload: string }>;
       expect(completed).toHaveLength(1);
       if (agentId) expect(JSON.parse(completed[0]!.payload).result.keptDown).toEqual([
