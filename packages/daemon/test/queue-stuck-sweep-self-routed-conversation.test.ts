@@ -78,6 +78,34 @@ describe("stuck sweep: a front-door conversation under the name its person gave 
     isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null });
   const findings = (): QueueItem[] => repo.list({ limit: 500 }).filter((r) => (r.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG));
 
+  it.each(["named", "carried"])("a %s route does not classify the local spelling as self-routed", async kind => {
+    await repo.create({sourceSession: SEAT, destinationSession: SEAT, body: "earlier", nudge: false,
+      returnRoute: kind === "named" ? CONVERSATION : CONVERSATION + "@remote-host",
+      returnRouteBasis: kind === "named" ? "named" : "caller"});
+    expect(repo.isSelfRoutedConversation(CONVERSATION)).toBe(false);
+    await ask();
+    await sweep();
+    expect(findings().map(f => f.body.split("\n")[0])).toEqual(["STUCK SWEEP FINDING (undelivered-wake)"]);
+  });
+
+  it("a former self-routed conversation that gains a pane uses the real wake route", async () => {
+    await handOver();
+    expect(repo.isIssuedConversation(CONVERSATION)).toBe(false);
+    const oldQuestion = await ask();
+    await sweep();
+    expect(findings()).toEqual([]);
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('node-desktop','rig-client3','desktop','claude-code','/tmp')").run();
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status,created_at) VALUES ('sess-desktop','node-desktop',?,'running','2026-11-29T00:00:00Z')").run(CONVERSATION);
+    db.prepare("INSERT INTO bindings (id,node_id,attachment_type,tmux_session,tmux_pane) VALUES ('bind-desktop','node-desktop','tmux',?,'%2')").run(CONVERSATION);
+    expect(repo.classifyDestinationOf(CONVERSATION).class).not.toBe("unroutable");
+    await sweep();
+    expect(typed).toContain(CONVERSATION);
+    expect(repo.getById(oldQuestion.qitemId)!.lastNudgeResult).not.toMatch(/^unroutable:/);
+    typed.length = 0;
+    await ask();
+    expect(typed).toContain(CONVERSATION);
+  });
+
   it("client 3's case: the seat's question waits for the conversation to read it, with no recovery to the seat and nothing typed", async () => {
     await handOver();
     const question = await ask();
