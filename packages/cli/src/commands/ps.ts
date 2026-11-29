@@ -1093,11 +1093,13 @@ Exit codes:
      its empty result), invalid --filter / --limit / --fields, or a --host
      request that failed (with --json, its error on stdout), apart from the
      case under 2
-  2  Failed to fetch data from daemon: the local one, or --nodes through an
-     HTTP --host
-  3  --all-hosts / --hosts: a host failed. With --json, its entry in the hosts
-     list says why; otherwise it prints [host=<id>] FAILED (<step>): <error>.
-     The other hosts' results still print`);
+  2  Failed to fetch the rig list from the daemon (the local one, or --nodes
+     through an HTTP --host), or the --resources measurements
+  3  A partial result; the rest still prints.
+     --nodes: a rig's seats couldn't be read. A warning on stderr names it, and
+     with --json the output is the envelope, whose skippedRigs lists it.
+     --all-hosts / --hosts: a host failed. With --json, its entry in the hosts
+     list says why; otherwise it prints [host=<id>] FAILED (<step>): <error>`);
   const getDepsF = (): PsDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
 
   cmd
@@ -1476,10 +1478,14 @@ async function handleNodes(
   // per-node pane-heuristic (freshest needs_input) at the fan-out's cost.
   const nodesQuery = opts.full ? "?full=true" : "";
   const allNodes: NodeEntry[] = [];
+  // A rig whose seats couldn't be read is a partial result, not an empty rig: it exits 3 (as a failed host does
+  // for --all-hosts) and --json names it, so a script doesn't read the rest as the whole fleet.
+  const skippedRigs: Array<{ rigId: string; rigName: string; error: string }> = [];
   for (const rig of effectiveRigs) {
     const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestHeaders ? { headers: requestHeaders } : undefined);
     if (nodesRes.status >= 400) {
       console.error(`Warning: failed to fetch nodes for rig "${rig.rigName ?? rig.name}" (HTTP ${nodesRes.status}). List rigs with: rig ps`);
+      skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: `HTTP ${nodesRes.status}` });
       continue;
     }
     const parentRigName = rig.rigName ?? rig.name;
@@ -1489,6 +1495,7 @@ async function handleNodes(
       rigName: n.rigName ?? parentRigName,
     })));
   }
+  if (skippedRigs.length > 0) process.exitCode = 3;
 
   let narrowed = allNodes;
   if (opts.rig) narrowed = narrowed.filter((n) => n.rigName === opts.rig);
@@ -1522,7 +1529,7 @@ async function handleNodes(
   if (opts.summary) {
     const summary = summarizeNodes(filtered);
     if (opts.json) {
-      console.log(JSON.stringify(summary));
+      console.log(JSON.stringify(skippedRigs.length > 0 ? { ...summary, skippedRigs } : summary));
     } else {
       console.log(`totalNodes: ${summary.totalNodes}`);
       console.log(`bySessionStatus: ${JSON.stringify(summary.bySessionStatus)}`);
@@ -1559,7 +1566,7 @@ async function handleNodes(
     : null;
 
   if (opts.json) {
-    if (useEnvelope || scope) {
+    if (useEnvelope || scope || skippedRigs.length > 0) {
       const envelope: Record<string, unknown> = {
         entries: projected,
         totalNodes: filtered.length,
@@ -1567,6 +1574,7 @@ async function handleNodes(
       };
       if (limitTruncated) envelope.hint = "rig ps --nodes --full --json";
       if (scope) envelope.scope = scope;
+      if (skippedRigs.length > 0) envelope.skippedRigs = skippedRigs;
       console.log(JSON.stringify(envelope));
     } else {
       console.log(JSON.stringify(projected));
