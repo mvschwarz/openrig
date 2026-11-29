@@ -3730,9 +3730,15 @@ export class SessionTransport {
         if (!await stillOwn()) return { ok: false, changed: true, detail: "its input box no longer shows only that message" };
         if (cancelled?.()) return { ok: false, detail: "the caller cancelled the send" };
         this.tmuxAdapter.deliveryGuard?.expectStagedInput(sessionName, staged);
+        // Read again in the adapter's last synchronous step before the key (and before its read-only fallback's paste),
+        // after its own awaited checks, as the submit-only path's beforeKey does: a cancel then writes nothing.
+        const last = (inner?: () => void) => cancelled ? () => {
+          inner?.();
+          if (cancelled()) throw new DeliveryGuardError(CALLER_CANCELLED, "caller cancelled before the key");
+        } : inner;
         const entered = await this.runStage("session_transport.submit_again", () => checkOriginal
-          ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], beforeOriginalInput, { beforeKeys: checkOriginal })
-          : opts?.beforeWrite ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], opts.beforeWrite) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"]),
+          ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], last(beforeOriginalInput), { beforeKeys: checkOriginal })
+          : opts?.beforeWrite ? this.tmuxAdapter.sendKeys(sessionName, ["Enter"], last(opts.beforeWrite)) : this.tmuxAdapter.sendKeys(sessionName, ["Enter"], last()),
         (result) => result.ok ? "ok" : "failed");
         return entered.ok ? { ok: true } : { ok: false, detail: entered.message ?? "Enter reported a failure" };
       } catch (error) {
@@ -3745,6 +3751,8 @@ export class SessionTransport {
     // left alone and the draft rules apply as before.
     // A caller that cancels before the leftover's Enter gets none: the leftover stays OpenRig's for a later send.
     let ownLeftoverSubmitted = false;
+    // Set once Enter went in on the leftover, confirmed or not, so a later cancellation doesn't say no input started.
+    let ownLeftoverPressed = false;
     const submitOwnLeftover = async (): Promise<boolean> => {
       const nodeId = sessionMeta.nodeId;
       const left = runtime === "claude-code" && nodeId ? this.ownLeftovers.get(nodeId) : undefined;
@@ -3762,15 +3770,19 @@ export class SessionTransport {
       try { watch = this.eventBus ? watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, nodeId, sessionName) : null; }
       catch { /* the box read below */ }
       try {
-        const entered = await guardedEnter(left.text, stillOwn, () => cancel?.aborted === true);
+        const cancelledNow = () => cancel?.aborted === true;
+        const entered = await guardedEnter(left.text, stillOwn, cancelledNow);
         if (!entered.ok) {
           if (entered.changed) this.ownLeftovers.delete(nodeId);
           return false;
         }
+        ownLeftoverPressed = true;
         // tmux accepting this Enter is no more proof than for the original send. Keep the leftover attributed until
         // Claude takes it or its box is clear; another lost Enter must not turn our text into an unrecognised draft.
+        // Its retries read the caller's cancellation too, so a cancel after this Enter presses no more.
         const submission = watch ? await this.confirmTypedSubmission({
-          sessionName, readTarget, text: left.text, pastedAt: left.pastedAt, watch, enter: guardedEnter,
+          sessionName, readTarget, text: left.text, pastedAt: left.pastedAt, watch,
+          enter: (staged, stillOwnText) => guardedEnter(staged, stillOwnText, cancelledNow),
         }) : undefined;
         if (!watch) await this.sleep(200);
         if (submission?.state !== "reported" && await readOwn() !== "clear") return false;
@@ -3781,9 +3793,12 @@ export class SessionTransport {
         watch?.stop();
       }
     };
-    // Cancelled after OpenRig's leftover went in: this message isn't typed, and the result says the earlier one was.
+    // Cancelled after Enter went in on OpenRig's leftover: this message isn't typed, and the result says what happened to
+    // the earlier one (submitted when Claude took it or its box cleared; otherwise pressed, and whether it was taken unknown).
     const cancelledSend = (): SendResult => ownLeftoverSubmitted ? { ...callerCancelled(sessionName), ownPasteSubmitted: true,
       error: `The request was cancelled before this message was typed into '${sessionName}', and it won't be. OpenRig had already submitted its own earlier message, which was still in the seat's input box.` }
+      : ownLeftoverPressed ? { ...callerCancelled(sessionName),
+        error: `The request was cancelled before this message was typed into '${sessionName}', and it won't be. OpenRig pressed Enter on its own earlier message, which was still in the seat's input box; whether the seat took it is unconfirmed.` }
       : callerCancelled(sessionName);
     const waitForIdleMs = opts?.waitForIdleMs;
     const waitMode = waitForIdleMs !== undefined;

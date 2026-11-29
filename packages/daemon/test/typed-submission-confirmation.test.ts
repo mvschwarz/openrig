@@ -48,7 +48,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const submitted: string[] = [];
     const calls: string[] = [];
     // What happens at the seat meanwhile: a caller giving up, or a person at its terminal.
-    const at: { capture?: (lines: number | undefined) => void; enter?: () => void } = {};
+    const at: { capture?: (lines: number | undefined) => void; enter?: () => void; adapterCheck?: () => Promise<void> } = {};
     // Claude 2.1.330 draws a multi-line paste as `[Pasted text #N +M lines]`, M the paste's newline count.
     const drawn = () => state.label || state.composer;
     const tmux = {
@@ -67,8 +67,12 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
         state.label = text.includes("\n") && !draft ? `[Pasted text #${state.pastes} +${text.split("\n").length - 1} lines]` : "";
         return { ok: true as const };
       }),
-      sendKeys: vi.fn(async (_target: string, keys: string[]) => {
+      // As TmuxAdapter.sendKeys runs: its awaited checks (the pane read, a caller's beforeKeys, the guard's input read),
+      // then the caller's synchronous beforeInput, then the write; a throw there writes nothing and comes back as a result.
+      sendKeys: vi.fn(async (_target: string, keys: string[], beforeInput?: () => void) => {
         expect(keys).toEqual(["Enter"]);
+        await at.adapterCheck?.();
+        try { beforeInput?.(); } catch (error) { return { ok: false as const, code: (error as { code?: string }).code, message: String((error as Error).message) }; }
         calls.push("enter");
         at.enter?.();
         if (otherHook) hook("Notification");
@@ -284,6 +288,36 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(cancelled).toMatchObject({ ok: false, reason: "caller_cancelled", sent: false, ownPasteSubmitted: true });
     expect(cancelled.error).toContain("OpenRig had already submitted its own earlier message");
     expect(cancelled.error).not.toContain("Nothing was typed");
+  });
+
+  it("a cancel that lands while the adapter still checks before the leftover's Enter writes nothing, and the leftover stays OpenRig's", async () => {
+    const s = seat({ lost: 3 });
+    await send(s, ENVELOPE);
+    const caller = new AbortController();
+    // Past the transport's own read of the cancellation, inside the adapter's awaited checks: the caller cancels there.
+    s.at.adapterCheck = async () => { caller.abort(); };
+    const cancelled = await send(s, "Reply with LATER.", { signal: caller.signal });
+    expect(s.calls.slice(4)).toEqual([]);
+    expect(cancelled).toMatchObject({ ok: false, reason: "caller_cancelled", sent: false, inputPhase: "not_reached" });
+    expect(cancelled.error).toContain("before any input started");
+    s.at.adapterCheck = undefined;
+    expect(await send(s, "Reply with AFTER.")).toMatchObject({ ok: true, ownPasteSubmitted: true });
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with AFTER."]);
+  });
+
+  it("a cancel after the leftover's first Enter stops its retries, and the result says Enter was pressed without confirmation", async () => {
+    const s = seat({ lost: 3 });
+    await send(s, ENVELOPE);
+    s.state.lost = 1; // the leftover's own Enter is lost too
+    const caller = new AbortController();
+    s.at.enter = () => caller.abort();
+    const cancelled = await send(s, "Reply with LATER.", { signal: caller.signal });
+    expect(s.calls.slice(4)).toEqual(["enter"]);
+    expect(s.submitted).toEqual([]);
+    expect(cancelled).toMatchObject({ ok: false, reason: "caller_cancelled", sent: false });
+    expect(cancelled.ownPasteSubmitted).toBeUndefined();
+    expect(cancelled.error).toContain("OpenRig pressed Enter on its own earlier message, which was still in the seat's input box; whether the seat took it is unconfirmed");
+    expect(cancelled.error).not.toContain("before any input started");
   });
 
   it("OpenRig's own text drawn in full, with a terminal client active since the paste, isn't taken for OpenRig's: no more Enter", async () => {
