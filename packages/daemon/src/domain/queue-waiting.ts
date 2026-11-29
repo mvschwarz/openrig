@@ -10,31 +10,15 @@ import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
+import { reusedStatement } from "../db/reused-statement.js";
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
 
 /** A blocked row's backstop when no live timer or watchdog is armed and its blocker isn't a row that can finish. */
 export const NO_TIMED_BACKSTOP = "UNVERIFIED: no timed backstop";
 
-/** This module's statements, prepared once per connection and reused. Preparing parses and plans the SQL every time,
- *  and these few fixed texts run on every waiting view, sweep and ladder read. A prepared statement still reads the
- *  current data each time it runs, and SQLite re-prepares it itself after a schema change, so reuse changes no result.
- *  Keyed by the connection, so they go with it, and by SQL text from this module's fixed set, capped as a backstop. */
-const REUSED_STATEMENT_CAP = 32;
-const reusedStatements = new WeakMap<Database.Database, Map<string, Database.Statement>>();
-export function reusedStatement(db: Database.Database, sql: string): Database.Statement {
-  let byText = reusedStatements.get(db);
-  if (!byText) {
-    byText = new Map();
-    reusedStatements.set(db, byText);
-  }
-  let statement = byText.get(sql);
-  if (!statement) {
-    statement = db.prepare(sql);
-    if (byText.size < REUSED_STATEMENT_CAP) byText.set(sql, statement);
-  }
-  return statement;
-}
+// This module's statements are prepared once per connection and reused (`db/reused-statement.ts`).
+export { reusedStatement };
 
 /** Keep both reads' meaning identical. Compare with the immediately preceding row, including fired wakes,
  * before excluding bookkeeping. The existing (qitem_id, transition_id) index serves both newest-first reads

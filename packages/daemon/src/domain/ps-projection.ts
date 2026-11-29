@@ -16,6 +16,7 @@ import {
 } from "./node-inventory.js";
 import { archiveWhereClause, type RigArchiveFilter } from "./rig-repository.js";
 import { runningNonArchivedRigIds } from "./periodic-snapshot-scheduler.js";
+import { withEachAddressResolvedOnce } from "./session-registry.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import type { SeatStructuralActivityService } from "./seat-structural-activity-service.js";
 import type { AgentActivityStore } from "./agent-activity-store.js";
@@ -191,6 +192,12 @@ export class PsProjectionService {
   }
 
   getEntries(filter?: RigArchiveFilter, opts?: { seats?: boolean }): PsEntry[] {
+    // Each seat's address is asked for several times below (its hooks, its provider-failure record, its queue rows):
+    // the pass resolves each once.
+    return withEachAddressResolvedOnce(this.db, () => this.readEntries(filter, opts));
+  }
+
+  private readEntries(filter?: RigArchiveFilter, opts?: { seats?: boolean }): PsEntry[] {
     // OPR.0.3.3.19 - default excludes archived rigs at the projection layer
     // (NOT client-side). Explicit includeArchived/archivedOnly opt in.
     const cond = archiveWhereClause("r.archived_at", filter);
