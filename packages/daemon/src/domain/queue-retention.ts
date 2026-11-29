@@ -616,7 +616,8 @@ export async function runQueueRetentionSweep(
   }
 
   // The archive walks queue_items once, oldest rows first, in rowid windows sized to ARCHIVE_STEP_TARGET_MS, and yields
-  // after every window, so a request waits behind one short step. A window is at most batchSize rows (the setting's
+  // after every window, so a request waits behind one short step. Seek existing rows so erased rowid gaps cost no
+  // extra windows. A window is at most batchSize rows (the setting's
   // bound per step), and only steps that archive count toward the batch cap. A row is archived exactly when the
   // unwindowed batch would have archived it; a row that only became eligible behind the walk waits for the next sweep.
   const { lo, hi } = db.prepare("SELECT (SELECT MIN(rowid) FROM queue_items) AS lo, (SELECT MAX(rowid) FROM queue_items) AS hi")
@@ -624,9 +625,16 @@ export async function runQueueRetentionSweep(
   const maxWindow = Math.max(1, opts.batchSize ?? RETENTION_DEFAULTS.batchSize);
   const targetMs = opts.archiveStepTargetMs ?? ARCHIVE_STEP_TARGET_MS;
   if (lo !== null && hi !== null) {
+    const nextWindow = db.prepare(`
+      SELECT MAX(queueRowid) AS through FROM (
+        SELECT rowid AS queueRowid FROM queue_items
+        WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?
+      )
+    `);
     for (let after = lo - 1, size = 1; after < hi && summary.transitionBatches < maxBatches;) {
-      const through = Math.min(after + size, hi);
       const started = performance.now();
+      const { through } = nextWindow.get(after, hi, size) as { through: number | null };
+      if (through === null) break;
       const batch = archiveAgedTerminalTransitions(db, opts, { afterRowid: after, throughRowid: through });
       size = performance.now() - started > targetMs ? Math.max(1, Math.floor(size / 2)) : Math.min(maxWindow, size * 2);
       after = through;
