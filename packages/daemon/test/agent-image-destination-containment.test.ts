@@ -8,8 +8,8 @@
 // inside the root).
 
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { join, sep } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { join, parse, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { AgentImageLibraryService } from "../src/domain/agent-images/agent-image-library-service.js";
 import { resolveAgentImageDestination } from "../src/domain/agent-images/agent-image-destination.js";
@@ -62,13 +62,23 @@ describe("refused destinations", () => {
     ["a grandparent", "../../escaped"],
     ["the root itself", "."],
   ])("refuses %s and creates nothing", (_label, name) => {
-    root = mkdtempSync(join(tmpdir(), "openrig-image-root-"));
-    expect(resolveAgentImageDestination(root, name).ok).toBe(false);
-    expect(installFailure(name, root)).toMatchObject({ name: "AgentImageError", code: "manifest_invalid" });
-    const library = new AgentImageLibraryService({ roots: [{ path: root, sourceType: "user_file" }] });
+    // A private sandbox two levels deep, so each refused name's escape lands inside a tree this case
+    // owns: `..` reaches `a`, `../..` reaches the parent, and both are asserted empty except for what
+    // the case made.
+    const parent = mkdtempSync(join(tmpdir(), "openrig-image-case-"));
+    scratch.push(parent);
+    const middle = join(parent, "a");
+    const libraryRoot = join(middle, "root");
+    mkdirSync(libraryRoot, { recursive: true });
+    root = libraryRoot;
+
+    expect(resolveAgentImageDestination(libraryRoot, name).ok).toBe(false);
+    expect(installFailure(name, libraryRoot)).toMatchObject({ name: "AgentImageError", code: "manifest_invalid" });
+    const library = new AgentImageLibraryService({ roots: [{ path: libraryRoot, sourceType: "user_file" }] });
     library.scan();
     expect(library.list()).toEqual([]);
-    expect(existsSync(join(root, "..", "escaped"))).toBe(false);
+    expect(readdirSync(middle)).toEqual(["root"]);
+    expect(readdirSync(parent)).toEqual(["a"]);
   });
 
   it("refuses a destination whose parent is a symlink out of the root", () => {
@@ -82,17 +92,27 @@ describe("refused destinations", () => {
     expect(existsSync(join(outside, "escaped"))).toBe(false);
   });
 
-  it("refuses an absolute name that would reach a symlinked child", () => {
+  // The regression this check exists for. An absolute name that resolves inside the root used to pass
+  // a `resolve`-based check, while `install()` wrote `join(root, name)` - a different path. Putting a
+  // symlink on the join path makes the two disagree, so this case only passes when the check judges
+  // the path the writer uses.
+  it.skipIf(process.platform === "win32")("refuses an absolute name whose join path reaches a symlink", () => {
     const outside = mkdtempSync(join(tmpdir(), "openrig-image-outside-"));
     root = mkdtempSync(join(tmpdir(), "openrig-image-root-"));
     scratch.push(outside);
-    // `join(root, "/library/escaped")` is `root/library/escaped`, and `root/library` is the link.
-    if (!makeLink(outside, join(root, "library"))) return;
 
-    const destination = resolveAgentImageDestination(root, "/library/escaped");
-    expect(destination.ok).toBe(false);
-    expect(installFailure("/library/escaped", root)).toMatchObject({ name: "AgentImageError", code: "manifest_invalid" });
-    expect(existsSync(join(outside, "escaped"))).toBe(false);
+    // `join(root, name)` starts by re-entering the root's own absolute path, so its first segment is
+    // the first segment of the root. That is where the link has to sit.
+    const firstSegment = relative(parse(root).root, root).split(sep)[0]!;
+    if (!makeLink(outside, join(root, firstSegment))) return;
+
+    const name = `${root}/escaped`;
+    const oldDerivation = resolve(root, name);
+    expect(oldDerivation).toBe(join(root, "escaped")); // a `resolve`-based check called this inside
+
+    expect(resolveAgentImageDestination(root, name).ok).toBe(false);
+    expect(installFailure(name, root)).toMatchObject({ name: "AgentImageError", code: "manifest_invalid" });
+    expect(readdirSync(outside)).toEqual([]);
   });
 });
 

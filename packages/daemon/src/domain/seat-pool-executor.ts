@@ -289,8 +289,8 @@ export interface SeatPoolCompensatingStopRequest {
 export interface SeatPoolExecutor {
   /** One cycle of the job: read, hold, plan, move, drain, add. Never throws for a refused move or a custody refusal. */
   cycle(job: Pick<PolicyJob, "jobId" | "context">): Promise<PolicyEvaluation>;
-  /** Resolves once every add and comeback started so far has settled. */
-  idle(): Promise<void>;
+  /** A rig waits for its currently pending chains; without a rig, drain all calls until idle (tests/cleanup). */
+  idle(rigId?: string): Promise<void>;
   /** Brings one issued comeback back: launches the slot's own node through `launchSingleNode` with the snapshot the
    *  attempt was issued on, and settles the attempt on the slot row. The cycle calls it for each comeback it issued,
    *  after the custody lease is released; the model's next report says what settled. Never rejects. */
@@ -589,6 +589,18 @@ function heldLiveView(attemptId: string, hold: Record<string, unknown>): Attempt
   };
 }
 
+/** A settled attempt that ran, as reported from the outcome kept on its slot, so later reports and one after a daemon
+ *  restart say the same: with the `snapshotSelection` a comeback was launched from, and `own_session_unknown` when it
+ *  settled running after `rig down` with no session of its own told (nothing was stopped). */
+function ranView(attemptId: string, outcome: Record<string, unknown>): AttemptView {
+  const selection = outcome["snapshotSelection"] as AttemptView["snapshotSelection"] | undefined;
+  return {
+    id: attemptId, status: "running",
+    ...(outcome["ownSession"] === "unknown" ? OWN_SESSION_UNKNOWN : {}),
+    ...(selection ? { snapshotSelection: selection } : {}),
+  };
+}
+
 /** A slot's attempt as its row records it. A `live` slot that is held is reported from its hold. A comeback: in flight
  *  while its call runs in this process (`inFlightIds`; without it, every issued one), `unknown` once no call runs it,
  *  then by how it settled. An add: an issued one with an `unknown` outcome is reported so, and a settled one by the
@@ -598,9 +610,13 @@ function attemptView(slot: SeatPoolSlot, inFlightIds?: ReadonlySet<string>): Att
   const outcome = readAttemptOutcome(slot.attemptOutcome);
   const text = (key: string) => (typeof outcome[key] === "string" ? { [key]: outcome[key] as string } : {});
   // A `live` slot settled running after `rig down` with the pool's compensating stop on record (held while the stop is
-  // unconfirmed or `changed_owner`): the attempt ran; what the stop did is reported in `stop`, not from the hold. A slot
-  // the confirmed stop made `drained` reads as running below.
-  if (slot.attemptState === "settled" && slot.phase === "live" && downStopOf(outcome) !== null) return { id: slot.attemptId, status: "running" };
+  // unconfirmed or `changed_owner`, or with no hold): the attempt ran, and is reported as any attempt that ran; what the
+  // stop did is reported in `stop`, not from the hold. Any other hold (one a later change or a restore set on the slot
+  // since) is reported from that hold below. A slot the confirmed stop made `drained` reads as running below.
+  if (slot.attemptState === "settled" && slot.phase === "live" && downStopOf(outcome) !== null
+    && (slot.reuseHold === null || holdCode(slot) === COMPENSATING_STOP || holdCode(slot) === "changed_owner")) {
+    return ranView(slot.attemptId, outcome);
+  }
   if (slot.attemptState === "settled" && slot.phase === "live" && slot.reuseHold !== null) {
     return heldLiveView(slot.attemptId, slotRecord(slot.reuseHold) ?? {});
   }
@@ -649,14 +665,13 @@ function attemptView(slot: SeatPoolSlot, inFlightIds?: ReadonlySet<string>): Att
     if (outcome["ok"] === false) {
       return { id: slot.attemptId, status: "refused", ...(typeof outcome["code"] === "string" ? { code: outcome["code"] } : {}) };
     }
-    const selection = outcome["snapshotSelection"] as AttemptView["snapshotSelection"] | undefined;
-    return { id: slot.attemptId, status: "running", ...(selection ? { snapshotSelection: selection } : {}) };
+    return ranView(slot.attemptId, outcome);
   }
   if (slot.attemptState === "settled") {
     if (outcome["status"] === "attention_required" || outcome["status"] === "left_attached") {
       return heldLiveView(slot.attemptId, { code: typeof outcome["code"] === "string" ? outcome["code"] : outcome["status"], ...(typeof outcome["message"] === "string" ? { error: outcome["message"] } : {}) });
     }
-    if (outcome["status"] !== "not_running") return { id: slot.attemptId, status: "running" };
+    if (outcome["status"] !== "not_running") return ranView(slot.attemptId, outcome);
     return {
       id: slot.attemptId, status: "not_running",
       ...(outcome["observed"] === "exited" || outcome["observed"] === "probe_absent" ? { observed: outcome["observed"] } : {}),
@@ -1105,8 +1120,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
   };
   const at = () => deps.now().toISOString();
 
-  /** The adds and comebacks started and not settled yet. */
-  const pending = new Set<Promise<void>>();
+  /** The existing calls not settled yet, with their rig so a restore waits only for its own. */
+  const pending = new Map<Promise<void>, string>();
   /** The attempt ids this process issued and whose call has not settled yet. An `issued` row that is not here is no
    *  process's any more: an add cut off by a daemon restart, or one whose result was unknown when its call returned. */
   const inFlightAttempts = new Set<string>();
@@ -1776,7 +1791,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
    * `restore.completed` after that down (checked before the stop, again when the lease is had or refused, and at the
    * stop's final step) stops nothing: the hold goes, and the agent stays as any `live` one. A lease the guard refuses
    * otherwise stops nothing and keeps the hold.
-   * The job not active: nothing is stopped yet.
+   * The job not active (read before the stop, again under the lease, and at the stop's final step): nothing is stopped,
+   * and the stop stays `unconfirmed` and held; a later cycle of the active job makes it again, as any `unconfirmed` stop.
    */
   const compensatingStop = async (request: SeatPoolCompensatingStopRequest): Promise<SeatPoolStopReport | null> => {
     const down = { seq: request.seq };
@@ -1790,6 +1806,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       const report: SeatPoolStopReport = { cause: "rig_down", seq: request.seq, result: "unconfirmed", code, message };
       return record({ code: COMPENSATING_STOP, seq: request.seq }, { ...report, sessionId: request.sessionId, at: at() }) ? report : null;
     };
+    const jobActive = () => deps.jobsRepo.getById(request.jobId)?.state === "active";
     if (stopping.has(request.slotId)) return null;
     stopping.add(request.slotId);
     try {
@@ -1797,7 +1814,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       if (!slot || slot.attemptId !== request.attemptId || slot.phase !== "live" || holdCode(slot) !== COMPENSATING_STOP) return null;
       // A `rig up` that completed after the down: no stop, and the agent stays.
       if (restoredSince(deps.db, request.rigId, request.seq)) { record(null, null); return null; }
-      if (deps.jobsRepo.getById(request.jobId)?.state !== "active") return unconfirmed("job_stopped", JOB_STOPPED.message);
+      if (!jobActive()) return unconfirmed("job_stopped", JOB_STOPPED.message);
       if (!deps.drain) return unconfirmed("stop_not_composed", "the checked stop is not composed; nothing was stopped");
       const effects = deps.drain;
       const seatRef = agentNode(deps.db, request.nodeId)?.sessionName ?? null;
@@ -1818,6 +1835,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
           const held = deps.slots.get(request.slotId);
           if (!held || held.attemptId !== request.attemptId || held.phase !== "live" || holdCode(held) !== COMPENSATING_STOP) return null;
           if (restoredSince(deps.db, request.rigId, request.seq)) { record(null, null); return null; }
+          // The job again under the lease: one stopped while the lease was awaited stops nothing yet.
+          if (!jobActive()) return unconfirmed("job_stopped", JOB_STOPPED.message);
           const refused: { code: string | null } = { code: null };
           let stop: SeatPoolSeatStop;
           try {
@@ -1825,9 +1844,15 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               seatRef, reason: `seat pool ${request.jobId}: settled running after rig down (event ${request.seq})`,
               expected: { nodeId: request.nodeId, sessionId: request.sessionId },
               recheck: () => {
-                if (!restoredSince(deps.db, request.rigId, request.seq)) return null;
-                refused.code = "restored";
-                return { ok: false, code: "selection_changed", message: "The seat pool's compensating stop stops nothing: a rig up completed after the down." };
+                if (restoredSince(deps.db, request.rigId, request.seq)) {
+                  refused.code = "restored";
+                  return { ok: false, code: "selection_changed", message: "The seat pool's compensating stop stops nothing: a rig up completed after the down." };
+                }
+                if (!jobActive()) {
+                  refused.code = "job_stopped";
+                  return { ok: false, code: "selection_changed", message: "The seat pool's compensating stop stops nothing yet: the job is not active." };
+                }
+                return null;
               },
             });
           } catch (error) {
@@ -1835,7 +1860,9 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
           }
           // Refused at the stop's final step, before any effect, by a `rig up` that completed meanwhile: the agent
           // stays.
-          if (refused.code !== null && !stop.ok && stop.partialEffect !== true) { record(null, null); return null; }
+          if (refused.code === "restored" && !stop.ok && stop.partialEffect !== true) { record(null, null); return null; }
+          // Refused there because the job stopped meanwhile: nothing was stopped, and the stop stays to be made.
+          if (refused.code === "job_stopped" && !stop.ok && stop.partialEffect !== true) return unconfirmed("job_stopped", JOB_STOPPED.message);
           const read = seatPoolStopReport(stop, down);
           // `selection_changed` with no newer session (the seat could not be resolved, or the guard's target changed)
           // is no change of owner: the attempt's own session may still run, so the stop stays unconfirmed and is made
@@ -1891,18 +1918,24 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
   };
 
   /** One call after another, each after the lease is released; the cycle does not wait for them. */
-  const startCalls = (calls: ReadonlyArray<() => Promise<void>>) => {
+  const startCalls = (rigId: string, calls: ReadonlyArray<() => Promise<void>>) => {
     if (calls.length === 0) return;
     const run = calls.reduce<Promise<void>>((previous, call) => previous.then(call), Promise.resolve());
-    pending.add(run);
+    pending.set(run, rigId);
     void run.finally(() => pending.delete(run));
   };
 
   const executor: SeatPoolExecutor = {
     comeback,
     compensatingStop,
-    async idle() {
-      while (pending.size > 0) await Promise.all([...pending]);
+    async idle(rigId) {
+      if (rigId === undefined) {
+        while (pending.size > 0) await Promise.all([...pending.keys()]);
+        return;
+      }
+      // A restore waits only for the chains already in flight. Later cycles may restart a leftover stop;
+      // following them until the pool is empty would turn an empty or retrying pool into an unbounded wait.
+      await Promise.all([...pending].filter(([, rig]) => rig === rigId).map(([call]) => call));
     },
     async cycle(job) {
       const active = () => deps.jobsRepo.getById(job.jobId)?.state === "active";
@@ -2398,7 +2431,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       }
       // The calls go out after the lease is released, whatever happened after their issue: the comebacks through the
       // executor's own `comeback`, then the new numbers.
-      startCalls([
+      startCalls(rigId, [
         ...toCompensate.map((request) => async () => { await compensatingStopCall(request); }),
         ...(comebackCall ? comebacks.map((request) => () => comebackCall(request)) : []),
         ...issued.map((add) => () => runAdd(modelNodeId, add)),

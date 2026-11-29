@@ -42,7 +42,7 @@ import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
 import type Database from "better-sqlite3";
 import { parseFrontmatter, sliceStatusBucket } from "./slices/slice-indexer.js";
-import { lastMeaningfulTransition } from "./queue-waiting.js";
+import { lastInboxCheckInAt, lastMeaningfulTransition } from "./queue-waiting.js";
 import { derivePickup } from "./queue-pickup.js";
 
 /** #2661 (c): the dep's answer for a seat, or null when absent or failing (a read never breaks the view). */
@@ -974,6 +974,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       lastMeaningfulAt: r.state === "blocked" ? undefined : lastMeaningfulTransition(deps.db, r.qitem_id)?.at,
       activity: arbitrated?.activity, needsInput: arbitrated?.needsInput.count, needsInputReason: arbitrated?.needsInput.reason,
       backgroundWork: arbitrated?.backgroundWork ?? null, compactionOwedSince: compactionOwedSinceOf(deps, r.destination_session),
+      inboxCheckInAt: () => lastInboxCheckInAt(deps.db, r.destination_session),
       claimedAt: r.claimed_at,
       lastHeartbeat: r.last_heartbeat,
       postClaimMotionCount: Number(r.post_claim_motion ?? 0),
@@ -1340,6 +1341,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
       lastMeaningfulAt: r.state === "blocked" ? undefined : lastMeaningfulTransition(deps.db, r.qitem_id)?.at,
       activity: activity?.activity, needsInput: activity?.needsInput.count, needsInputReason: activity?.needsInput.reason,
       backgroundWork: activity?.backgroundWork ?? null, compactionOwedSince: compactionOwedSinceOf(deps, r.destination_session),
+      inboxCheckInAt: () => lastInboxCheckInAt(deps.db, r.destination_session),
       state: r.state,
       claimedAt: r.claimed_at,
       lastHeartbeat: r.last_heartbeat,

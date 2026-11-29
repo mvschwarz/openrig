@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { CommanderError } from "commander";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,6 +33,10 @@ interface StubResponse {
 }
 
 const STUB_SENDER = "stub@rig";
+
+// The console/stderr spies are installed per test; restoring them at the test boundary keeps the
+// file's own later assertions honest even when a test fails before its explicit cleanup.
+afterEach(() => { vi.restoreAllMocks(); });
 
 function makeDeps(opts?: {
   routes?: Record<string, StubResponse | StubResponse[]>;

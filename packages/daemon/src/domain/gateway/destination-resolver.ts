@@ -38,7 +38,8 @@
 //      pushes work to it. Its teaching says the work waits for the conversation's own read, as a hosted member's does.
 //   6. A seat joined with `rig attach` as an external CLI stays unroutable too: it runs in someone else's program, so
 //      OpenRig can't type into it. Its teaching says the work waits for that program's own read, never to fix the address.
-//   7. Anything else is unroutable, with teaching that names BOTH checks.
+//   7. A stopped topology seat stays queued with its recorded stop reason; an old stop never promises pickup.
+//   8. Anything else is unroutable, with teaching that names BOTH checks.
 import { parseSessionName } from "../session-name.js";
 import { describeCheckIn, type MemberCheckIn } from "../connection-contract.js";
 import type { RosterWake } from "../rosters.js";
@@ -48,7 +49,7 @@ export type DestinationClass =
   | { class: "pane-bound" }
   | { class: "gateway-routable"; resolvedHuman: string | null; via: "external-address" | "registry-alias" }
   | { class: "hosted"; wake: RosterWake }
-  | { class: "unroutable"; teaching: string };
+  | { class: "unroutable"; teaching: string; stopped?: true };
 
 export interface ClassifyDeps {
   /** Registered human entities (null/empty when the registry is absent/unreadable —
@@ -66,6 +67,8 @@ export interface ClassifyDeps {
   isIssuedConversation?: (destination: string) => boolean;
   /** Whether the address is a seat joined with `rig attach` as an external CLI, in an active rig. */
   isExternalCliSeat?: (destination: string) => boolean;
+  /** A confirmed stop of the latest topology session, and a wake attempt attributed to that exact stop, if recorded. */
+  stoppedSeat?: (destination: string) => { reason: string | null; wakeOutcome: string | null } | null;
 }
 
 /** Whether a recorded wake result says no transport could take the wake: an address nothing holds (`unroutable:`), or a
@@ -126,6 +129,14 @@ export function classifyDestination(destination: string, deps: ClassifyDeps): De
     return { class: "unroutable", teaching: `awaiting-pickup: '${destination}' is a seat attached from an outside program ` +
       "(rig attach, an external CLI), so OpenRig can't type into it and no wake is sent. The work waits in its queue until that " +
       "program reads it; its claim is the only sign it was picked up." };
+  }
+  const stopped = deps.stoppedSeat?.(destination);
+  if (stopped) {
+    return { class: "unroutable", stopped: true,
+      teaching: `awaiting-pickup: '${destination}' is a stopped seat (recorded reason: ${stopped.reason ?? "unknown"}). ` +
+        "The work waits in its queue. " + (stopped.wakeOutcome
+          ? `Last recorded wake attempt for this stop: ${stopped.wakeOutcome}. Pickup is not confirmed or promised.`
+          : "Whether anything will start it is unknown; pickup is not promised.") };
   }
   return {
     class: "unroutable",

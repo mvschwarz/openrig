@@ -187,7 +187,7 @@ describe("MH-3 C1 — cross-host queue create (route)", () => {
       expect(sends[0]!.text).toContain("From: human@kernel@host-origin\nTo: dev@rig-b");
       expect(sends[0]!.text).toContain("Queue handoff: " + item.qitemId + " - check your queue.");
       expect(sends[0]!.text).not.toContain("human@kernel@host-receiver");
-      expect(sends[0]!.text.split("\n").at(-1)).toBe('↩ Reply if needed: rig queue create --destination human@kernel@host-origin --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify');
+      expect(sends[0]!.text.split("\n").at(-1)).toBe('↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination human@kernel@host-origin --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify');
     } finally {
       setSelfHostId(null);
       await new Promise<void>(resolve => setImmediate(resolve));

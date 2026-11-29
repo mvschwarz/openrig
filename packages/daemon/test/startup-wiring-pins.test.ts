@@ -40,7 +40,7 @@ import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 // What production startup hands the watchdog's delivery and two of its policies, recorded on the way through to the
 // real factories (nothing else changes): their queue-only seams are closures with no other handle.
 const composed = vi.hoisted(() => ({
-  deliver: [] as unknown[], idleGate: [] as unknown[], parkedOwner: [] as unknown[], seatPool: [] as unknown[], seatPoolRegistration: [] as string[],
+  deliver: [] as unknown[], idleGate: [] as unknown[], parkedOwner: [] as unknown[], seatPool: [] as unknown[], seatPoolPolicy: [] as unknown[], seatPoolRegistration: [] as string[],
   seatPoolExecutor: [] as Array<{ deps: unknown; executor: unknown }>,
 }));
 vi.mock("../src/domain/watchdog-delivery.js", async (importOriginal) => {
@@ -55,7 +55,7 @@ vi.mock("../src/domain/policies/parked-owner-consumer.js", async (importOriginal
   const real = await importOriginal<typeof import("../src/domain/policies/parked-owner-consumer.js")>();
   return { ...real, makeParkedOwnerConsumerPolicy: (deps: Parameters<typeof real.makeParkedOwnerConsumerPolicy>[0]) => { composed.parkedOwner.push(deps); return real.makeParkedOwnerConsumerPolicy(deps); } };
 });
-// Any call into the seat pool registration module, which nothing in the daemon calls while the job is unarmed.
+// Every call into the seat pool registration module the daemon makes, by name.
 vi.mock("../src/domain/seat-pool-registration.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../src/domain/seat-pool-registration.js")>();
   const spy = <F extends (...args: never[]) => unknown>(name: string, fn: F) =>
@@ -65,6 +65,7 @@ vi.mock("../src/domain/seat-pool-registration.js", async (importOriginal) => {
     ensureSeatPoolJob: spy("ensureSeatPoolJob", real.ensureSeatPoolJob),
     reconcileSeatPoolNode: spy("reconcileSeatPoolNode", real.reconcileSeatPoolNode),
     reconcileSeatPoolsAtStartup: spy("reconcileSeatPoolsAtStartup", real.reconcileSeatPoolsAtStartup),
+    armSeatPoolOnLaunch: spy("armSeatPoolOnLaunch", real.armSeatPoolOnLaunch),
   };
 });
 vi.mock("../src/domain/seat-pool-executor.js", async (importOriginal) => {
@@ -80,7 +81,12 @@ vi.mock("../src/domain/seat-pool-executor.js", async (importOriginal) => {
 });
 vi.mock("../src/domain/policies/seat-pool.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../src/domain/policies/seat-pool.js")>();
-  return { ...real, makeSeatPoolPolicy: (deps: Parameters<typeof real.makeSeatPoolPolicy>[0]) => { composed.seatPool.push(deps); return real.makeSeatPoolPolicy(deps); } };
+  return { ...real, makeSeatPoolPolicy: (deps: Parameters<typeof real.makeSeatPoolPolicy>[0]) => {
+    composed.seatPool.push(deps);
+    const policy = real.makeSeatPoolPolicy(deps);
+    composed.seatPoolPolicy.push(policy);
+    return policy;
+  } };
 });
 
 let db: Database.Database;
@@ -269,8 +275,8 @@ describe("a queue-only seat's watchdog reminders go through its queue, as startu
   });
 });
 
-describe("the seat-pool job stays unarmed until the activation change (#3395)", () => {
-  it("Startup composes the seat-pool policy and leaves it unarmed: the watchdog engine does not resolve `seat-pool`, daemon start registers no seat-pool job, and a seat-pool job registered by hand ends `terminal` with `unknown_policy:seat-pool` at its first evaluation.", async () => {
+describe("the seat-pool job is armed (#3395)", () => {
+  it("Startup hands the seat-pool policy to the watchdog engine and reconciles one job per model member at daemon start.", async () => {
     // the executor the policy hands each evaluation to reads the model node's stored block and its slot rows
     expect(composed.seatPool).toHaveLength(1);
     expect(composed.seatPoolExecutor).toHaveLength(1);
@@ -278,7 +284,7 @@ describe("the seat-pool job stays unarmed until the activation change (#3395)", 
     const rigRepo = new RigRepository(db);
     const rig = rigRepo.createRig("pin-pool");
     const pod = new PodRepository(db).createPod(rig.id, "dev", "Dev");
-    const block = { max: 3, min: 1, dispatchAfterSeconds: 45, idleGraceSeconds: 120, cooldownSeconds: 90, dispatchTag: null, cwdTemplate: null, drain: false };
+    const block = { max: 3, min: 0, dispatchAfterSeconds: 45, idleGraceSeconds: 120, cooldownSeconds: 90, dispatchTag: null, cwdTemplate: null, drain: false };
     const model = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", podId: pod.id, pool: { spec: block } });
     const agent = rigRepo.addNode(rig.id, "dev.impl-s1", { runtime: "claude-code", podId: pod.id });
     const slots = new SeatPoolSlotsRepository(db);
@@ -287,24 +293,37 @@ describe("the seat-pool job stays unarmed until the activation change (#3395)", 
     expect(executorDeps.slots.forModel(model.id)).toEqual(slots.forModel(model.id));
     expect(executorDeps.slots.forModel(model.id).map((s) => s.nodeId)).toEqual([agent.id]);
 
-    // unarmed: the engine does not have the policy, and daemon start called no registration
+    // armed: the engine resolves `seat-pool` to the composed policy, and daemon start ran the reconcile loop
     const engine = deps.watchdogPolicyEngine!;
     const jobs = deps.watchdogJobsRepo!;
-    expect(engine.resolvePolicy("seat-pool")).toBeUndefined();
-    expect(composed.seatPoolRegistration).toEqual([]);
-    expect(jobs.listAll().filter((job) => job.policy === "seat-pool")).toEqual([]);
+    expect(composed.seatPoolPolicy).toHaveLength(1);
+    expect(engine.resolvePolicy("seat-pool")).toBe(composed.seatPoolPolicy[0]);
+    expect(composed.seatPoolRegistration).toEqual(["reconcileSeatPoolsAtStartup"]);
 
-    const job = jobs.register({
+    // the instantiator's launch and re-apply arm, as composed: one job for the model member, evaluated by the policy
+    const arm = priv<{ seatPoolArm?: (nodeId: string) => string | null }>(deps.podInstantiator, "deps").seatPoolArm;
+    expect(arm).toBeTypeOf("function");
+    expect(arm!(model.id)).toBeNull();
+    expect(arm!(agent.id)).toBeNull();
+    expect(composed.seatPoolRegistration).toEqual(["reconcileSeatPoolsAtStartup", "armSeatPoolOnLaunch", "armSeatPoolOnLaunch"]);
+    const armed = jobs.listAll().filter((job) => job.policy === "seat-pool");
+    expect(armed).toHaveLength(1);
+    expect(armed[0]).toMatchObject({ targetSession: "dev-impl@pin-pool", state: "active", registeredBySession: "daemon@kernel" });
+    const result = await engine.evaluate(armed[0]!);
+    expect(result.outcome).toMatchObject({ action: "skip", reason: "seat_pool_report" });
+    expect(jobs.getById(armed[0]!.jobId)).toMatchObject({ state: "active", terminalReason: null });
+
+    // a seat-pool job registered by hand is evaluated by the policy too: it does not end `unknown_policy:seat-pool`
+    const byHand = jobs.register({
       policy: "seat-pool",
       specYaml: "policy: seat-pool\ntarget:\n  session: dev-impl@pin-pool\n",
       targetSession: "dev-impl@pin-pool",
       intervalSeconds: 60,
       registeredBySession: "person@pin-pool",
     });
-    expect(job.state).toBe("active");
-    const result = await engine.evaluate(job);
-    expect(result.outcome).toEqual({ action: "terminal", reason: "unknown_policy:seat-pool" });
-    expect(jobs.getById(job.jobId)).toMatchObject({ state: "terminal", terminalReason: "unknown_policy:seat-pool" });
+    const handResult = await engine.evaluate(byHand);
+    expect(handResult.outcome).not.toEqual({ action: "terminal", reason: "unknown_policy:seat-pool" });
+    expect(jobs.getById(byHand.jobId)?.terminalReason ?? null).not.toBe("unknown_policy:seat-pool");
   });
 });
 

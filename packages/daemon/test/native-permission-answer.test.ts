@@ -7,6 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { createDb } from "../src/db/connection.js";
@@ -24,6 +30,7 @@ import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { nativeAskHoldsPrompt } from "../src/domain/runner-permissions.js";
 
 const require = createRequire(import.meta.url);
@@ -867,15 +874,15 @@ describe("truthful outcome states", () => {
 });
 
 describe("the real hook process against the real routes", () => {
-  async function served(f: ReturnType<typeof fixture>) {
+  async function served(f: ReturnType<typeof fixture>, fetch = f.app.fetch) {
     let server: ReturnType<typeof serve> | undefined;
-    const port = await new Promise<number>((ready) => { server = serve({ fetch: f.app.fetch, port: 0, hostname: "127.0.0.1" }, (info) => ready(info.port)); });
+    const port = await new Promise<number>((ready) => { server = serve({ fetch, port: 0, hostname: "127.0.0.1" }, (info) => ready(info.port)); });
     cleanups.push(() => new Promise<void>((done) => server!.close(() => done())));
     return port;
   }
   /** Run permission-answer.cjs as Claude Code does, with the seat's environment; resolves with its stdout and exit code. */
   function runHook(f: ReturnType<typeof fixture>, port: number, input: Record<string, unknown>, onStart?: (child: ReturnType<typeof spawn>) => void) {
-    const child = spawn(process.execPath, [HOOK_SCRIPT], { env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "",
+    const child = spawn(process.execPath, [HOOK_SCRIPT], { env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", TMPDIR: tmpdir(),
       OPENRIG_URL: `http://127.0.0.1:${port}`, OPENRIG_ACTIVITY_HOOK_TOKEN: INSTALL, OPENRIG_SESSION_NAME: SEAT, OPENRIG_NODE_ID: f.node.id,
       OPENRIG_RUNTIME: "claude-code", OPENRIG_OCCUPANT_GENERATION: f.generation() }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
@@ -973,6 +980,204 @@ describe("the real hook process against the real routes", () => {
     const { stdout, code } = await run;
     expect({ stdout, code }).toEqual({ stdout: "", code: 0 });
     expect((await f.read(askId)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+  });
+
+  const hookLog = (pid: number) => {
+    try { return readFileSync(join(tmpdir(), `openrig-permission-answer-${process.getuid?.() ?? "user"}`, "permission-answer.log"), "utf8")
+      .split("\n").filter(line => line.includes(`pid=${pid} `)).join("\n"); } catch { return ""; }
+  };
+  const stoppedOrRecorded = async (child: ReturnType<typeof spawn>) => {
+    // Old code exits before learning the ID; fixed code records the signal and waits for the held response.
+    await vi.waitFor(() => {
+      if (child.exitCode !== null) return;
+      expect(hookLog(child.pid!)).toContain("waiting for the in-flight submit before withdrawing");
+    }, { timeout: 5000, interval: 10 });
+  };
+
+  it.each(["SIGTERM", "SIGINT", "SIGHUP"] as const)("submit-stop: retains %s before the submit response and withdraws exactly once", async (signal) => {
+    const f = fixture();
+    let release!: () => void, persisted!: (id: string) => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const created = new Promise<string>(resolve => { persisted = resolve; });
+    let withdrawals = 0;
+    const port = await served(f, async request => {
+      if (new URL(request.url).pathname.endsWith("/withdraw")) withdrawals++;
+      const response = await f.app.fetch(request);
+      if (request.method === "POST" && new URL(request.url).pathname === "/api/activity/permission-requests") {
+        persisted((await response.clone().json()).askId);
+        await gate; // Real ask committed; child cannot know its ID yet.
+      }
+      return response;
+    });
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, port, {}, started => { child = started; });
+    cleanups.push(() => { release(); if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await created;
+    expect((await f.read(askId)).body.state).toBe("pending");
+    child.kill(signal);
+    await stoppedOrRecorded(child); // Observe handling before releasing the response, not an arbitrary delay.
+    child.kill(signal); // Repeated terminal signals do not duplicate withdrawal.
+    release();
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+    expect(withdrawals).toBe(1);
+  });
+
+  it("submit-stop: keeps the signal-after-known-ID withdrawal as a control", async () => {
+    const f = fixture();
+    let reading!: () => void;
+    const readStarted = new Promise<void>(resolve => { reading = resolve; });
+    const port = await served(f, request => {
+      if (request.method === "GET") reading();
+      return f.app.fetch(request);
+    });
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await openAsk(f);
+    await readStarted;
+    child.kill("SIGTERM");
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+  });
+
+  it.each(["refused", "no response"])("submit-stop: exits without a decision and reports a stopped submit with %s", async (failure) => {
+    const f = fixture();
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const submitting = new Promise<void>(resolve => { entered = resolve; });
+    const port = await served(f, async () => {
+      entered(); await gate;
+      return new Response(JSON.stringify({ ok: false }), { status: 503, headers: { "Content-Type": "application/json" } });
+    });
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, port, {}, started => { child = started; });
+    cleanups.push(() => { release(); if (child.exitCode === null) child.kill("SIGKILL"); });
+    await submitting;
+    const stoppedAt = Date.now();
+    child.kill("SIGTERM");
+    await stoppedOrRecorded(child);
+    if (failure === "refused") release();
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect(Date.now() - stoppedAt).toBeLessThan(7500); // Existing 5s submit bound, no extra answer window.
+    expect(f.asks()).toHaveLength(0);
+    expect(hookLog(child.pid!)).toContain(failure === "refused" ? "the submit was refused (503)" : "the daemon didn't answer the submit");
+  });
+
+  async function lostSubmit(f: ReturnType<typeof fixture>, loss: "drop" | "timeout" | "held-drop" | "absent" | "read-drop" | "read-500") {
+    let stored!: (id: string | null) => void, reading!: (path: string) => void, release!: () => void;
+    const persisted = new Promise<string | null>(resolve => { stored = resolve; });
+    const probe = new Promise<string>(resolve => { reading = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let submits = 0, withdrawals = 0;
+    // Existing interrupted-transport fixture pattern: run the real route, then destroy only its response's socket.
+    const server = createServer(async (request, response) => {
+      try {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(request.headers)) {
+          if (value !== undefined) headers.set(key, Array.isArray(value) ? value.join(", ") : value);
+        }
+        const path = new URL(request.url!, "http://localhost").pathname;
+        const submit = request.method === "POST" && path === "/api/activity/permission-requests";
+        if (submit) submits++;
+        if (submit && loss === "absent") { request.socket.destroy(); stored(null); return; }
+        if (path.endsWith("/withdraw")) withdrawals++;
+        if (request.method === "GET" && (loss === "read-drop" || loss === "read-500")) {
+          reading(request.url!);
+          if (loss === "read-drop") request.socket.destroy();
+          else { response.writeHead(500, { "content-type": "application/json" }); response.end(JSON.stringify({ ok: false })); }
+          return;
+        }
+        const answer = await f.app.fetch(new Request(`http://localhost${request.url}`, {
+          method: request.method, headers, ...(request.method === "GET" ? {} : { body: Buffer.concat(chunks).toString("utf8") }),
+        }));
+        if (submit) {
+          const id = (await answer.clone().json()).askId as string;
+          if (loss === "held-drop") { stored(id); await gate; }
+          if (loss !== "timeout") request.socket.destroy();
+          stored(id);
+          return; // timeout mode leaves the committed response unwritten until the hook's existing submit timeout.
+        }
+        if (request.method === "GET") reading(request.url!);
+        response.writeHead(answer.status, Object.fromEntries(answer.headers));
+        response.end(Buffer.from(await answer.arrayBuffer()));
+      } catch (error) { if (!response.destroyed) { response.writeHead(500); response.end(String(error)); } }
+    });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    cleanups.push(() => { release(); server.closeAllConnections(); return new Promise<void>(done => server.close(() => done())); });
+    return { port: (server.address() as AddressInfo).port, persisted, probe, release, submits: () => submits, withdrawals: () => withdrawals };
+  }
+
+  it.each(["drop", "timeout"] as const)("lost-response: an ended terminal prompt withdraws its committed ask after a %s", async loss => {
+    const f = fixture(), wire = await lostSubmit(f, loss);
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    expect(askId).toBeTruthy();
+    const probe = await Promise.race([wire.probe, run.then(() => null)]);
+    if (probe) expect(new URL(probe, "http://localhost").pathname).toBe(`/api/activity/permission-requests/${askId}`);
+    child.kill("SIGTERM");
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
+  });
+
+  it("lost-response: a terminal end during submit withdraws even when that response is then dropped", async () => {
+    const f = fixture(), wire = await lostSubmit(f, "held-drop");
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { wire.release(); if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    child.kill("SIGTERM");
+    await stoppedOrRecorded(child);
+    wire.release();
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
+  });
+
+  it("lost-response: the person's answer still reaches the live hook after its submit reply is lost", async () => {
+    const f = fixture(), wire = await lostSubmit(f, "drop");
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    await Promise.race([wire.probe, run]);
+    await f.answer(askId!, { optionId: "allow" });
+    const result = await run;
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } }));
+    expect((await f.read(askId!)).body).toMatchObject({ native: { taken: true } });
+    expect(wire.submits()).toBe(1);
+  });
+
+  it.each(["read-drop", "read-500"] as const)("confirm-withdraw: settles a committed ask when its confirming GET gets %s", async loss => {
+    const f = fixture(), wire = await lostSubmit(f, loss);
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    expect(askId).toBeTruthy();
+    await wire.probe;
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "exited" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
+  });
+
+  it("lost-response: an unreceived submit with no stored ask exits without creating or deciding anything", async () => {
+    const f = fixture(), wire = await lostSubmit(f, "absent");
+    const started = Date.now();
+    expect(await runHook(f, wire.port, {})).toEqual({ stdout: "", code: 0 });
+    expect(Date.now() - started).toBeLessThan(7500);
+    expect(f.asks()).toHaveLength(0);
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(0);
   });
 
   it("withdraws its ask when the Claude Code that started it is gone without ending it", async () => {
@@ -1113,5 +1318,42 @@ describe("successive prompts for the same tool input", () => {
     // A later batch for the second call must not keep matching the first decision forever.
     await f.batch([{}]);
     expect((await f.read(second)).body.state).toBe("withdrawn");
+  });
+});
+
+describe("routed recovery prompt context", () => {
+  it.each([true, false])("routed recovery resolves its receiver's native prompt (has route=%s)", async (routed) => {
+    const f = fixture({ owner: null, people: [] });
+    const original = await f.queueRepo.create({ sourceSession: "requester@perm-rig", destinationSession: "reviewer@perm-rig",
+      body: "Re-check this work", nudge: false, ...(routed ? { returnRoute: ROUTE, returnRouteBasis: "issued-actor" } : {}) });
+    f.queueRepo.claim({ qitemId: original.qitemId, destinationSession: "reviewer@perm-rig" });
+    const past = new Date(Date.now() - 60 * 60_000).toISOString();
+    const before = new Date(Date.now() - 61 * 60_000).toISOString();
+    f.db.prepare("UPDATE queue_items SET claimed_at = ?, ts_created = ? WHERE qitem_id = ?").run(past, before, original.qitemId);
+    f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'").run(past, original.qitemId);
+    f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'created'").run(before, original.qitemId);
+    // A claim's finding goes to its owner first; an owner that can't act (here, confirmed missing) sends it to the
+    // orchestrator at once, so the recovery is SEAT's.
+    const result = await runStuckSweep({ db: f.db, queueRepo: f.queueRepo, status: createStuckSweepStatus(),
+      resolveOrchestrator: () => SEAT, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+      sessionConfirmedMissing: (session: string) => session === "reviewer@perm-rig",
+      isRegisteredHost: () => false, unclaimedAgeMinutes: 60, log: () => {} });
+    expect(result.outcome, result.error).toBe("findings");
+    const finding = result.findings.find(row => row.qitemId === original.qitemId && row.action === "created");
+    expect(finding).toBeDefined();
+    const recovery = f.queueRepo.getById(finding!.findingQitemId)!;
+    expect(recovery.destinationSession).toBe(SEAT);
+    expect(f.db.prepare("SELECT qitem_id FROM queue_items WHERE destination_session = ?").all(SEAT))
+      .toEqual([{ qitem_id: recovery.qitemId }]); // Original work elsewhere cannot mask a missing recovery route.
+    f.queueRepo.claim({ qitemId: recovery.qitemId, destinationSession: SEAT });
+    const submitted = await f.submit();
+    if (routed) {
+      expect(submitted.body).toMatchObject({ askedOf: ROUTE });
+      expect(f.queueRepo.getById(askIdOf(submitted))).toMatchObject({ destinationSession: ROUTE, state: "pending" });
+      expect(f.queueRepo.getById(askIdOf(submitted))?.tags).toContain("permission-asked:return-route");
+    } else {
+      expect(submitted.body).toMatchObject({ ok: true, state: "not_asked" });
+      expect(f.asks()).toHaveLength(0);
+    }
   });
 });
