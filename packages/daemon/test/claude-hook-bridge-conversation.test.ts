@@ -178,6 +178,7 @@ describe("the conversation waiter (Claude Code)", () => {
 
   it("takes only addresses OpenRig issued for this conversation's own creates", async () => {
     for (const row of [
+      goal(KEY, { returnRouteBasis: "caller" }),                // a self-routed address is not an issued hook route
       goal(KEY, { returnRouteBasis: "named" }),                 // an address the caller named, not issued to this conversation
       goal(KEY, { returnRouteBasis: "inherited" }),
       goal(KEY, { returnRoute: `${ROUTE}@host-b` }),            // kept for another host, whose prompts don't come here
