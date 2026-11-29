@@ -215,6 +215,7 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
 
   it("holds a message pending when its waiter expires during a person's turn for the turn's Stop, which delivers it, and types it at the turn's bound with no Stop (#3270)", async () => {
     /** A person's turn holds the message while the waiter polls; then the waiter reaches its deadline mid-turn. */
+    const ranFor = 1000;
     const pendingAtExpiry = async (s: Awaited<ReturnType<typeof seat>>) => {
       const { armId } = s.optInAndArm();
       s.bridge.turnStarted(s.nodeId);
@@ -222,6 +223,7 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
       expect(queued.outcome).toBe("bridged");
       const id = queued.outboxIds![0]!;
       expect(s.bridge.poll(s.nodeId, armId)).toEqual({ action: "wait" });
+      s.advance(ranFor); // the turn runs before the waiter expires
       s.bridge.expired(s.nodeId, s.sessionName, armId);
       return id;
     };
@@ -244,7 +246,7 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     // With no Stop: typed at the turn's bound, counted from the turn's start, with the expiry as its reason.
     const n = await seat();
     const late = await pendingAtExpiry(n);
-    n.advance(HOOK_BRIDGE_TURN_BOUND_MS - 1);
+    n.advance(HOOK_BRIDGE_TURN_BOUND_MS - ranFor - 1);
     expect(await n.transport.sweepHookBridge()).toEqual([]);
     expect(n.writes).toEqual([]);
     n.advance(1);

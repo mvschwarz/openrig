@@ -183,11 +183,51 @@ describe("the hook bridge (slice 13)", () => {
       outside.setPreference(other, true, "human@team", "wake at turn boundaries");
       const arm = outside.arm({ nodeId: other, sessionName: "dev-solo@solo", generation: occupant, hookEvent: "Stop" });
       outside.turnStarted(other);
+      now += 1000; // the turn runs before the waiter expires
       outside.expired(other, "dev-solo@solo", arm.armId);
       expect(outside.live(other)).toBe(true);
       outside.setPreference(other, false, "human@team", "typed again");
       expect(outside.live(other)).toBe(false);
     } finally { second.close(); }
+  });
+
+  // An expiry and a prompt in the same millisecond can't be ordered, so that turn isn't positively recorded while the
+  // waiter was armed: it's typed after the live bound, as a turn begun after the expiry is.
+  it("doesn't hold a person's turn recorded in the same millisecond as its waiter's expiry, in either order", () => {
+    optIn();
+    const first = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    bridge.turnStarted(nodeId);
+    bridge.expired(nodeId, session, first.armId);
+    expect(bridge.live(nodeId)).toBe(false);
+
+    const second = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    bridge.expired(nodeId, session, second.armId);
+    bridge.turnStarted(nodeId);
+    expect(bridge.live(nodeId)).toBe(false);
+    queue("pending at expiry", "m1");
+    now += HOOK_BRIDGE_LIVE_BOUND_MS - 1;
+    expect(bridge.dueForFallback()).toEqual([]);
+    now += 1;
+    expect(bridge.dueForFallback()).toEqual([{ nodeId, outboxIds: ["m1"], reason: expect.stringMatching(/expired at .* no turn has re-armed it/) }]);
+  });
+
+  it("after the person's next prompt ends the hold, types each held message once it has waited the live bound, in order", () => {
+    optIn();
+    const { armId } = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    bridge.turnStarted(nodeId);
+    queue("held", "m1");
+    now += 60_000;
+    bridge.expired(nodeId, session, armId);
+    now += 60_000;
+    queue("young", "m2");
+    now += 1000;
+    bridge.turnStarted(nodeId); // the person's next prompt, after an interrupt
+    expect(bridge.live(nodeId)).toBe(false);
+    expect(bridge.dueForFallback()).toEqual([{ nodeId, outboxIds: ["m1"], reason: expect.any(String) }]);
+    now += HOOK_BRIDGE_LIVE_BOUND_MS - 1001;
+    expect(bridge.dueForFallback()).toEqual([{ nodeId, outboxIds: ["m1"], reason: expect.any(String) }]);
+    now += 1;
+    expect(bridge.dueForFallback()).toEqual([{ nodeId, outboxIds: ["m1", "m2"], reason: expect.any(String) }]);
   });
 
   it("marks a claimed batch indeterminate, never resent by the bridge, when its waiter is gone without an ack", () => {

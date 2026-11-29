@@ -214,14 +214,15 @@ export class HookBridge {
     // A person's turn UserPromptSubmit recorded on an opted-in seat isn't handed to typing when the waiter that was armed
     // for it expires mid-turn: the turn's Stop arms a new waiter, which delivers at the boundary (#3270). The bound still
     // counts from the turn's start, so with no Stop the fallback types at the bound. `expiredAt` is set only while no
-    // waiter has armed since the expiry; a turn that began after it, or an idle seat's expiry, is typed as before.
+    // waiter has armed since the expiry; a turn that began after it, or in the same millisecond (which can't be ordered),
+    // or an idle seat's expiry, is typed as before.
     return turnWithinBound && this.expiredUserTurnDeadline(nodeId) !== null;
   }
 
   /** The original deadline of an opted-in user turn whose armed waiter expired. */
   private expiredUserTurnDeadline(nodeId: string): number | null {
     const seat = this.seats.get(nodeId);
-    if (!seat || seat.turn !== "user" || seat.expiredAt === null || seat.turnSince > seat.expiredAt) return null;
+    if (!seat || seat.turn !== "user" || seat.expiredAt === null || seat.turnSince >= seat.expiredAt) return null;
     const pref = this.preference(nodeId);
     return pref?.desired === true && pref.armedGeneration !== null ? seat.turnSince + HOOK_BRIDGE_TURN_BOUND_MS : null;
   }
