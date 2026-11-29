@@ -8,6 +8,7 @@ import type { RestoreOrchestrator } from "./restore-orchestrator.js";
 import type { RigRepository } from "./rig-repository.js";
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type Database from "better-sqlite3";
+import type { SessionProbe } from "../adapters/tmux.js";
 import type { RestoreSnapshotSelection, Snapshot } from "./types.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "./rehydrate-eligibility.js";
 import { resolveActiveSnapshotSession } from "./active-occupant.js";
@@ -124,6 +125,7 @@ type AutomaticRestore = {
   snapshotId: string | null;
   launched: Map<string, string>;
   hasSession?: (sessionName: string) => Promise<boolean>;
+  probeSession?: (sessionName: string) => Promise<SessionProbe>;
 };
 const automaticRestores = new WeakMap<object, Map<string, AutomaticRestore>>();
 
@@ -245,22 +247,25 @@ function keptDownStillHeld(db: Database.Database, node: Rig["nodes"][number], sn
   } catch { return false; }
 }
 
-/** Whether a kept-down agent's terminal is still absent. A terminal check that can't be answered reads false. */
-async function keptDownTerminalAbsent(snapshot: Snapshot, nodeId: string, hasSession: (sessionName: string) => Promise<boolean>): Promise<boolean> {
+/** Only the classified probe's positive absence proves a kept-down terminal is absent. The boolean presence view
+ *  also returns false for an unavailable transport, which cannot establish absence. */
+async function keptDownTerminalAbsent(snapshot: Snapshot, nodeId: string, probeSession: AutomaticRestore["probeSession"]): Promise<boolean> {
   const target = resolveActiveSnapshotSession(snapshot.data, nodeId);
-  return target.kind === "resolved" && !(await hasSession(target.session.sessionName).catch(() => true));
+  if (target.kind !== "resolved" || !probeSession) return false;
+  try { return (await probeSession(target.session.sessionName)).state === "absent"; }
+  catch { return false; }
 }
 
 /** Launched terminals remain present; a pool agent this attempt kept down remains absent.
  *  The synchronous ownership checks on either side of this await validate the retained seats. */
 async function attemptTerminalsAsLeft(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore): Promise<boolean> {
-  if (!attempt.hasSession) return true;
   for (const node of rig.nodes) {
     const sessionId = attempt.launched.get(node.id);
     if (!sessionId) {
-      if (!(await keptDownTerminalAbsent(snapshot, node.id, attempt.hasSession))) return false;
+      if (!(await keptDownTerminalAbsent(snapshot, node.id, attempt.probeSession))) return false;
       continue;
     }
+    if (!attempt.hasSession) continue;
     const row = sessionId
       ? db.prepare("SELECT session_name AS sessionName FROM sessions WHERE id = ?").get(sessionId) as { sessionName: string } | undefined
       : undefined;
@@ -330,9 +335,7 @@ export async function joinAutomaticRestore(
       });
     };
     if (!keptHeld()) return null;
-    if (attempt.hasSession) {
-      for (const k of kept) if (!(await keptDownTerminalAbsent(snapshot, k.nodeId, attempt.hasSession))) return null;
-    }
+    for (const k of kept) if (!(await keptDownTerminalAbsent(snapshot, k.nodeId, attempt.probeSession))) return null;
     // The terminal checks awaited: recheck.
     return held(false) && keptHeld() ? outcome : null;
   }
@@ -348,14 +351,16 @@ export async function joinAutomaticRestore(
  *  reduce the outcome to the errors that kept it from restoring. A partial restore is not a
  *  failure: the seats' own status then decides ready or partial_ready. */
 export function restoreExistingRigUnattended(
-  deps: ExistingRigRestoreDeps & { tmuxAdapter?: { hasSession(name: string): Promise<boolean> } },
+  deps: ExistingRigRestoreDeps & { tmuxAdapter?: { hasSession(name: string): Promise<boolean>; probeSession?(name: string): Promise<SessionProbe> } },
   rigId: string,
   exists: (path: string) => boolean,
 ): Promise<{ errors: string[] }> {
   const tmux = deps.tmuxAdapter;
+  const probeSession = tmux?.probeSession?.bind(tmux);
   const entry: AutomaticRestore = {
     outcome: Promise.resolve(null as never), settled: null, snapshotId: null, launched: new Map(),
     ...(tmux ? { hasSession: (name: string) => tmux.hasSession(name) } : {}),
+    ...(probeSession ? { probeSession } : {}),
   };
   const outcome = (async (): Promise<ExistingRigRestoreOutcome> => {
     const choice = chooseRestoreSnapshot(deps, rigId);

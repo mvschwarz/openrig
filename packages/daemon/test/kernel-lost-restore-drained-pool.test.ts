@@ -10,7 +10,7 @@ import { Reconciler } from "../src/domain/reconciler.js";
 import { bootKernelIfNeeded } from "../src/domain/kernel-boot.js";
 import { restoreExistingRigUnattended } from "../src/domain/existing-rig-restore.js";
 import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
-import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { TmuxAdapter } from "../src/adapters/tmux.js";
 
 describe("automatic kernel restore with a drained seat pool agent, and a manual up for the same restore", () => {
   it.each([
@@ -23,6 +23,7 @@ describe("automatic kernel restore with a drained seat pool agent, and a manual 
     "drained-detached-during:owner", "drained-detached-during:undrained", "drained-detached-during:terminal",
     // A slot that can't be read can't show the agent is still drained: the request takes the ordinary path.
     "drained-detached-after:unreadable-slot",
+    "drained-detached-after:transport-unavailable", "drained-detached-during:transport-unavailable",
   ])("%s", async scenario => {
     const [mode, control = ""] = scenario.split(":") as [string, string?];
     const refuses = control !== "" && control !== "explorer";
@@ -138,6 +139,12 @@ describe("automatic kernel restore with a drained seat pool agent, and a manual 
         live.add(agentName);
       } else if (control === "unlaunched") {
         rigRepo.addNode(rig.id, "another.agent", { runtime: "claude-code", cwd: "/tmp", podId: "pod1078" });
+      } else if (control === "transport-unavailable") {
+        vi.mocked(tmux.probeSession).mockImplementation(async name => name === agentName
+          ? { state: "transport_unavailable", cause: "fixture: tmux transport unavailable for this probe" }
+          : { state: live.has(name) ? "present" : "absent" });
+        // Use the production boolean adapter: unavailable is false, but does not prove absence.
+        vi.mocked(tmux.hasSession).mockImplementation(name => TmuxAdapter.prototype.hasSession.call(tmux, name));
       } else if (control === "unreadable-slot") {
         vi.spyOn(SeatPoolSlotsRepository.prototype, "isDrainedPoolNode").mockImplementationOnce(() => { throw new Error("SQLITE_IOERR: disk I/O error"); });
       }
