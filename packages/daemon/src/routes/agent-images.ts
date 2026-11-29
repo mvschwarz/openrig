@@ -34,7 +34,8 @@ import { AgentImageError, type AgentImageEntry } from "../domain/agent-images/ag
 import { RigRepository } from "../domain/rig-repository.js";
 import { isLaunchWrapperRuntime } from "../domain/launch-wrapper.js";
 import { processLimitsToSpec } from "../domain/process-limits.js";
-import type { NodeWithBinding } from "../domain/types.js";
+import { resolveSeatEffort } from "../domain/seat-effort.js";
+import type { Node } from "../domain/types.js";
 
 interface PruneBody {
   dryRun?: boolean;
@@ -87,10 +88,6 @@ interface ForkSourceShape {
   role: string | null;
   restorePolicy: string | null;
   label: string | null;
-  /** The rest of the source's stored launch settings, read as `rig export` reads them: without them the successor
-   *  launches on its agent spec's effort, advisor and MCP choice, unwrapped, unlimited and without the seat's env. */
-  launchSettings: Pick<NodeWithBinding, "effort" | "advisor" | "claudeMcp" | "launchWrapper" | "processLimits" | "processLimitsError"
-    | "statuslineThrottle" | "env"> | undefined;
 }
 
 function resolveForkSourceNode(db: Database.Database, sourceSession: string): ForkSourceShape | null {
@@ -116,7 +113,6 @@ function resolveForkSourceNode(db: Database.Database, sourceSession: string): Fo
     role: (row["role"] as string | null) ?? null,
     restorePolicy: (row["restore_policy"] as string | null) ?? null,
     label: (row["label"] as string | null) ?? null,
-    launchSettings: new RigRepository(db).getRig(row["rig_id"] as string)?.nodes.find((node) => node.id === row["id"]),
   };
 }
 
@@ -227,6 +223,15 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       }, 404);
     }
 
+    // The rest of the source's stored launch settings, parsed as `rig export` reads them, from the source node alone so
+    // another seat in its rig can't fail the fork: without them the successor launches on its agent spec's effort,
+    // advisor and MCP choice, unwrapped, unlimited and without the seat's env.
+    let launchSettings: Node | undefined;
+    try { launchSettings = new RigRepository(db).getNode(source.nodeId); }
+    catch (error) { return c.json({ error: "launch_settings_unavailable", message: (error as Error).message }, 409); }
+    // The effort the source runs at: its own `rig seat set-effort` choice, else its authored effort.
+    const effort = launchSettings ? resolveSeatEffort(launchSettings).effective : null;
+
     let sourceRules: ReturnType<typeof readClaudePermissionRules>;
     try { sourceRules = source.runtime === "claude-code" ? readClaudePermissionRules(db, source.nodeId) : undefined; }
     catch (error) { return c.json({ error: "permission_rules_unavailable", message: (error as Error).message }, 409); }
@@ -305,16 +310,16 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(source.role ? { role: source.role } : {}),
       ...(source.restorePolicy ? { restore_policy: source.restorePolicy } : {}),
       ...(source.label ? { label: source.label } : {}),
-      ...(source.launchSettings?.effort ? { effort: source.launchSettings.effort } : {}),
-      ...(source.launchSettings?.advisor ? { advisor: source.launchSettings.advisor } : {}),
-      ...(source.runtime === "claude-code" && source.launchSettings?.claudeMcp ? { claude_mcp: source.launchSettings.claudeMcp } : {}),
-      ...(isLaunchWrapperRuntime(source.runtime) && source.launchSettings?.launchWrapper?.length
-        ? { launch_wrapper: [...source.launchSettings.launchWrapper] } : {}),
+      ...(effort ? { effort } : {}),
+      ...(launchSettings?.advisor ? { advisor: launchSettings.advisor } : {}),
+      ...(source.runtime === "claude-code" && launchSettings?.claudeMcp ? { claude_mcp: launchSettings.claudeMcp } : {}),
+      ...(isLaunchWrapperRuntime(source.runtime) && launchSettings?.launchWrapper?.length
+        ? { launch_wrapper: [...launchSettings.launchWrapper] } : {}),
       // An unreadable stored limit has no processLimits here; as in the export, it is left out and named (below).
-      ...(source.launchSettings?.processLimits ? { process_limits: processLimitsToSpec(source.launchSettings.processLimits) } : {}),
-      ...(source.runtime === "claude-code" && source.launchSettings?.statuslineThrottle
-        ? { statusline_throttle: source.launchSettings.statuslineThrottle } : {}),
-      ...(source.launchSettings?.env ? { env: { ...source.launchSettings.env } } : {}),
+      ...(launchSettings?.processLimits ? { process_limits: processLimitsToSpec(launchSettings.processLimits) } : {}),
+      ...(source.runtime === "claude-code" && launchSettings?.statuslineThrottle
+        ? { statusline_throttle: launchSettings.statuslineThrottle } : {}),
+      ...(launchSettings?.env ? { env: { ...launchSettings.env } } : {}),
       session_source: sessionSource,
     };
 
@@ -350,8 +355,8 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(carry ? { launchAdditions: carry.status } : {}),
       ...(carry?.omitted.length ? { launchAdditionsNote: `launch additions left out of the fork: ${carry.omitted.join("; ")}` } : {}),
       ...(autoModeWarning ? { claudeAutoModeNote: `claude_auto_mode left out of the fork: ${autoModeWarning}` } : {}),
-      ...(source.launchSettings?.processLimitsError
-        ? { processLimitsNote: `process_limits left out of the fork: ${source.launchSettings.processLimitsError}` } : {}) }, 201);
+      ...(launchSettings?.processLimitsError
+        ? { processLimitsNote: `process_limits left out of the fork: ${launchSettings.processLimitsError}` } : {}) }, 201);
   });
 
   router.post("/prune", async (c) => {
