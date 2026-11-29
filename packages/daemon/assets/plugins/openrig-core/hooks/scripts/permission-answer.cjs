@@ -154,6 +154,7 @@ async function answerPermission({ input, env = process.env, call, windowMs = WIN
   const callFingerprint = relay.claudeToolCallFingerprint(sessionId, agent, tool, toolInput);
   const invocation = crypto.randomUUID();
   const windowSeconds = Math.max(1, Math.round(windowMs / 1000));
+  state.submitting = true;
   const submitted = await call("POST", "/api/activity/permission-requests", {
     sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation, runtime: "claude-code",
     nativeHook: NATIVE_HOOK, nativeRef: sessionId, turnId: invocation, requestId: invocation, holdSeconds: windowSeconds,
@@ -162,6 +163,7 @@ async function answerPermission({ input, env = process.env, call, windowMs = WIN
     toolCall: { title: tool, kind: tool },
     options: OPTIONS, occurredAt: new Date(now()).toISOString(),
   }, SUBMIT_TIMEOUT_MS);
+  state.submitting = false;
   if (!submitted) return none("the daemon didn't answer the submit");
   if (submitted.status !== 200 || !submitted.data || submitted.data.ok !== true) {
     return none(`the submit was refused (${submitted.status}${submitted.data && submitted.data.code ? ` ${submitted.data.code}` : ""})`);
@@ -170,6 +172,7 @@ async function answerPermission({ input, env = process.env, call, windowMs = WIN
   if (submitted.data.state || typeof submitted.data.askId !== "string") return none(`no ask opened (${submitted.data.state ?? "no ask id"})`);
   const askId = submitted.data.askId;
   state.askId = askId;
+  if (state.ended) return none("the prompt ended while the submit was in flight");
   const take = async (found, how) => {
     state.askId = null;
     // The hook has the answer: recorded before it's returned, never as the harness having applied it.
@@ -240,17 +243,25 @@ async function main() {
   const endpoint = relay.resolveEndpoint(process.env);
   if (!endpoint.baseUrl || !endpoint.token) { logLine("no OpenRig daemon endpoint or token: nothing asked"); return; }
   const call = (method, route, body, timeoutMs) => daemonCall(endpoint, method, route, body, timeoutMs);
-  const state = { askId: null, ended: false };
-  // Claude Code ends this hook when the prompt is answered No or cancelled in the terminal: withdraw the ask, so an answer
-  // given elsewhere afterwards reads as too late, then exit with no decision.
+  const state = { askId: null, ended: false, submitting: false };
+  let endedBy = null, ending = null;
+  const finishTerminalEnd = () => {
+    if (ending) return ending;
+    const askId = state.askId;
+    ending = (askId ? call("POST", askPath(askId, "/withdraw"), { reason: "answered_in_terminal" }, 1500)
+      .then((result) => logLine(`${endedBy}: withdrawn as answered in the terminal (${askId}, ${result ? result.status : "no answer"})`))
+      : Promise.resolve()).finally(() => process.exit(0));
+    return ending;
+  };
+  // Keep a terminal end during submit: the daemon may already have created an ask whose ID we don't know yet.
+  // The existing submit timeout bounds that wait; once its ID is known, use the same bounded withdrawal as below.
   const onSignal = (signal) => {
     if (state.ended) return;
     state.ended = true;
-    const askId = state.askId;
-    if (!askId) process.exit(0);
-    call("POST", askPath(askId, "/withdraw"), { reason: "answered_in_terminal" }, 1500)
-      .then((result) => logLine(`${signal}: withdrawn as answered in the terminal (${askId}, ${result ? result.status : "no answer"})`))
-      .finally(() => process.exit(0));
+    endedBy = signal;
+    if (state.askId) finishTerminalEnd();
+    else if (state.submitting) logLine(`${signal}: waiting for the in-flight submit before withdrawing`);
+    else process.exit(0);
   };
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, onSignal);
   // A Claude Code that's gone without ending this hook (killed, say) leaves it waiting for a prompt no one has: stop the same
@@ -258,7 +269,11 @@ async function main() {
   const parent = process.ppid;
   setInterval(() => { if (process.ppid !== parent) onSignal("its Claude Code is gone"); }, PARENT_CHECK_MS).unref();
   const result = await answerPermission({ input, call, state });
-  if (state.ended) return;
+  if (state.ended) {
+    logLine(`${endedBy}: ${result.outcome}`);
+    await finishTerminalEnd();
+    return;
+  }
   state.ended = true;
   logLine(result.outcome);
   if (result.output) process.stdout.write(JSON.stringify(result.output));
