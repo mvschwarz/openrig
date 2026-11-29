@@ -51,6 +51,13 @@ export const STUCK_SWEEP_MAX_ROWS_PER_PASS_KEY = "queue.stuck_sweep_max_rows_per
 export const DEFAULT_STUCK_SWEEP_MAX_ROWS_PER_PASS = 200;
 export const STUCK_SWEEP_CUSTODY_WINDOW_HOURS = 24;
 
+interface StuckSweepPassCursor {
+  timeMs: number;
+  qitemId: string;
+}
+/** In-memory round-robin cursor per daemon DB so capped passes rotate cleanly without starving newer candidates. */
+const passCursorByDb = new WeakMap<Database.Database, StuckSweepPassCursor>();
+
 /** Stamp tag on every routed finding row: the sweep's self-exclusion mark. */
 export const STUCK_SWEEP_FINDING_TAG = "stuck-sweep-finding";
 
@@ -1601,24 +1608,46 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (c && !deliveryHeld(c.row)) candidates.push(c);
     }
 
-    // #3635: bound per-pass work by processing oldest candidates first; deferred ids keep their open findings.
+    // #3635: bound per-item work after collection, rotating an in-memory cursor per DB so deferred
+    // candidates never starve behind unresolved older rows; deferred ids keep their open findings.
+    const candidateTimeMs = (c: Candidate): number => {
+      const parsed = Date.parse(c.evidenceAt || c.row.tsCreated);
+      return Number.isFinite(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
+    };
     const dedupedCandidates = [...new Map(candidates.map((c) => [c.row.qitemId, c])).values()];
     dedupedCandidates.sort((a, b) => {
-      const ta = Date.parse(a.evidenceAt || a.row.tsCreated);
-      const tb = Date.parse(b.evidenceAt || b.row.tsCreated);
-      const na = Number.isFinite(ta) ? ta : Number.MAX_SAFE_INTEGER;
-      const nb = Number.isFinite(tb) ? tb : Number.MAX_SAFE_INTEGER;
+      const na = candidateTimeMs(a);
+      const nb = candidateTimeMs(b);
       if (na !== nb) return na - nb;
       return a.row.qitemId.localeCompare(b.row.qitemId);
     });
     const capDeferredIds = new Set<string>();
     let activeCandidates = dedupedCandidates;
     if (maxRowsPerPass > 0 && dedupedCandidates.length > maxRowsPerPass) {
-      activeCandidates = dedupedCandidates.slice(0, maxRowsPerPass);
-      for (const deferred of dedupedCandidates.slice(maxRowsPerPass)) {
-        capDeferredIds.add(deferred.row.qitemId);
+      const cursor = passCursorByDb.get(deps.db);
+      let startIndex = 0;
+      if (cursor) {
+        const nextIndex = dedupedCandidates.findIndex((c) => {
+          const t = candidateTimeMs(c);
+          return t > cursor.timeMs || (t === cursor.timeMs && c.row.qitemId.localeCompare(cursor.qitemId) > 0);
+        });
+        startIndex = nextIndex >= 0 ? nextIndex : 0;
       }
+      activeCandidates = [];
+      const pickedIndices = new Set<number>();
+      for (let offset = 0; offset < maxRowsPerPass; offset++) {
+        const idx = (startIndex + offset) % dedupedCandidates.length;
+        pickedIndices.add(idx);
+        activeCandidates.push(dedupedCandidates[idx]!);
+      }
+      for (let i = 0; i < dedupedCandidates.length; i++) {
+        if (!pickedIndices.has(i)) capDeferredIds.add(dedupedCandidates[i]!.row.qitemId);
+      }
+      const lastPicked = activeCandidates[activeCandidates.length - 1]!;
+      passCursorByDb.set(deps.db, { timeMs: candidateTimeMs(lastPicked), qitemId: lastPicked.row.qitemId });
       log(`[stuck-sweep] pass row cap (${maxRowsPerPass}) deferred ${capDeferredIds.size} candidate(s)`);
+    } else {
+      passCursorByDb.delete(deps.db);
     }
     const deferredCount = capDeferredIds.size;
 

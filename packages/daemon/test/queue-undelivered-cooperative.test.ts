@@ -113,7 +113,7 @@ describe.each(["file", "memory"] as const)("the stuck sweep's undelivered candid
       listed = ids.includes(target);
       return ids;
     });
-    const result = await runStuckSweep({ db, queueRepo: repo, log: () => {}, resolveOrchestrator: () => "orch@r" });
+    const result = await runStuckSweep({ db, queueRepo: repo, log: () => {}, resolveOrchestrator: () => "orch@r", maxRowsPerPass: 0 });
     expect(closedAt).toBe(kind === "file" ? "read-yield" : "after-read");
     expect(listed).toBe(true);
     const found = new Set(result.findings.filter((f) => f.kind === "undelivered-wake").map((f) => f.qitemId));

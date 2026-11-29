@@ -3414,4 +3414,43 @@ describe("#3635 maxRowsPerPass pass bounding", () => {
       candidatesDeferred: 0,
     });
   });
+
+  it("advances a round-robin cursor across capped passes so newer candidates are never starved behind unresolved older ones", async () => {
+    const mod = await import("../src/domain/queue-stuck-sweep.js");
+    const status = mod.createStuckSweepStatus();
+
+    const older = await repo.create({ sourceSession: "sender@r", destinationSession: "worker1@r", body: "old" });
+    const newer = await repo.create({ sourceSession: "sender@r", destinationSession: "worker2@r", body: "new" });
+    for (const r of [older, newer]) repo.claim({ qitemId: r.qitemId, destinationSession: r.destinationSession });
+    ageOverdue(older.qitemId, 180);
+    ageOverdue(newer.qitemId, 60);
+
+    const commonDeps = {
+      db,
+      queueRepo: repo,
+      status,
+      resolveOrchestrator: () => null,
+      sessionConfirmedMissing: () => false,
+      unclaimedAgeMinutes: 60,
+      maxRowsPerPass: 1,
+      log: () => {},
+      isRegisteredHost: () => false,
+      resolveRecoveryAgentSeat: () => null,
+      resolveOperatorSeat: () => null,
+    };
+
+    const pass1 = await mod.runStuckSweep(commonDeps);
+    expect(pass1.outcome).toBe("partial");
+    expect(pass1.deferredCount).toBe(1);
+    expect(pass1.findings.filter((f) => f.action === "created").map((f) => f.qitemId)).toEqual([older.qitemId]);
+    const olderFinding = pass1.findings.find((f) => f.qitemId === older.qitemId && f.action === "created")!;
+
+    // Pass 2 stays capped at 1 while `older` still has its open finding: cursor advances to `newer`.
+    const pass2 = await mod.runStuckSweep(commonDeps);
+    expect(pass2.outcome).toBe("partial");
+    expect(pass2.deferredCount).toBe(1);
+    expect(pass2.findings.filter((f) => f.action === "created").map((f) => f.qitemId)).toEqual([newer.qitemId]);
+    // Open finding for the now-deferred `older` item stays open.
+    expect(repo.getById(olderFinding.findingQitemId)?.state).toBe("pending");
+  });
 });
