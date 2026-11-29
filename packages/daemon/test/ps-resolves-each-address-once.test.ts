@@ -87,4 +87,21 @@ describe("rig ps resolves each seat's address once per read", () => {
     db.prepare("UPDATE rigs SET archived_at = '2026-11-29 06:30:00' WHERE id = 'r'").run();
     expect(resolveCurrentSessionAddress(db, "native-1@team")).toBeNull();
   });
+
+  // The wake ladder reads a destination's state while it streams that destination's choice runs, and better-sqlite3
+  // refuses to begin a transaction while a cursor is open. Some readers also pass a read model that offers only prepare.
+  it("answers the same inside a caller's open cursor and on a read model that offers only prepare", () => {
+    const db = team(2, "running");
+    db.prepare("UPDATE bindings SET tmux_session = 'native-1@team' WHERE node_id = 'n1'").run();
+    db.prepare("UPDATE sessions SET session_name = 'native-1@team' WHERE id = 's1'").run();
+    // dev-worker1@team has no exact match, so it takes the alias read too.
+    const read = (from: Database.Database) => [resolveCurrentSessionAddress(from, "dev-worker0@team")?.nodeId,
+      resolveCurrentSessionAddress(from, "dev-worker1@team")?.sessionName, physicalSessionName(from, "dev-worker1@team")];
+    const expected = ["n0", "native-1@team", "native-1@team"];
+    const inCursor: unknown[] = [];
+    for (const _row of db.prepare("SELECT qitem_id FROM queue_items ORDER BY qitem_id").iterate()) inCursor.push(read(db));
+    expect(inCursor).toEqual([expected, expected]);
+    const prepareOnly = { prepare: (text: string) => db.prepare(text) } as unknown as Database.Database;
+    expect(read(prepareOnly)).toEqual(expected);
+  });
 });

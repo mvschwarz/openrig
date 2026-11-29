@@ -36,11 +36,14 @@ describe("current session address read cost", () => {
       // A derived alias has no exact match, so it also runs the alias read.
       expect(resolveCurrentSessionAddress(db, "dev-worker0@team")?.sessionName).toBe("native-0@team");
     } finally { db.prepare = prepare; }
-    const [exact, derived] = [...new Set(sql.filter(s => s.includes("AS senderAddress")))];
-    const plan = (text: string) => (db.prepare(`EXPLAIN QUERY PLAN ${text}`).all("native-0@team") as { detail: string }[]).map(p => p.detail).join("\n");
-    expect(plan(exact!)).toMatch(/SEARCH b USING INDEX idx_bindings_tmux_session/);
-    expect(plan(exact!)).not.toMatch(/SCAN s\b/);
-    expect(plan(derived!)).not.toMatch(/SCAN s\b/);
+    // One statement for both alternatives (one snapshot, no transaction), compiled once and reused.
+    const lookups = [...new Set(sql.filter(s => s.includes("AS senderAddress") && s.includes("NOT EXISTS (SELECT 1 FROM exact)")))];
+    expect(lookups).toHaveLength(1);
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${lookups[0]}`).all("native-0@team", "native-0@team") as { detail: string }[]).map(p => p.detail).join("\n");
+    expect(plan).toMatch(/SEARCH b USING INDEX idx_bindings_tmux_session/);
+    expect(plan).not.toMatch(/SCAN s\b/);
+    // The exact rows aren't built into a table on every call.
+    expect(plan).not.toMatch(/MATERIALIZE/);
     const latest = db.prepare("EXPLAIN QUERY PLAN SELECT id FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").all("n0") as { detail: string }[];
     expect(latest.map(p => p.detail).join("\n")).not.toContain("TEMP B-TREE");
   });

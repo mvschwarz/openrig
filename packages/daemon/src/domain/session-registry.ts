@@ -138,20 +138,21 @@ const DERIVED_CURRENT_SESSION = `${CURRENT_SESSION}
 type CurrentSessionRow = CurrentSessionAddress & { name: string; archived_at?: string | null; status: string };
 
 // Inventory passes physical names for every seat. The OR with a derived alias made each lookup walk all nodes (or all
-// historical sessions). Seek the exact name first; only an absent active exact match needs the alias walk. Both reads
-// run in one read transaction, so they observe the same database snapshot, as the single `WITH exact … UNION ALL …
-// NOT EXISTS (exact)` statement they replace did; a caller's own transaction already holds one. They return the same
-// rows, and as two reused statements they cost about a third of that one, which built its materialized set every call.
-function readCurrentSessionRows(db: Database.Database, address: string): CurrentSessionRow[] {
-  const exact = reusedStatement(db, EXACT_CURRENT_SESSION).all(address) as CurrentSessionRow[];
-  return exact.length ? exact : reusedStatement(db, DERIVED_CURRENT_SESSION).all(address) as CurrentSessionRow[];
-}
+// historical sessions). Seek the exact name first; only an absent active exact match needs the alias walk. It stays one
+// statement, so both alternatives observe the same database snapshot without a transaction: the lookup runs inside
+// callers that are iterating a cursor, where better-sqlite3 refuses a BEGIN, and on read models that offer only
+// prepare. `exact` isn't materialized, because building that table on every call was most of the old statement's cost,
+// and the statement is reused instead of compiled each time.
+const CURRENT_SESSION_ROWS = `WITH exact AS NOT MATERIALIZED (${EXACT_CURRENT_SESSION})
+    SELECT * FROM exact
+    UNION ALL
+    ${DERIVED_CURRENT_SESSION} AND NOT EXISTS (SELECT 1 FROM exact)`;
 
 /** Explicit node/binding join: never reverse-parse a flattened team address.
  * Physical names win over derived names. Archived/historical bindings cannot
  * advertise a new alias, and two current matches never pick an arbitrary seat. */
 export function resolveCurrentSessionAddress(db: Database.Database, address: string): CurrentSessionAddress | null {
-  const rows = db.inTransaction ? readCurrentSessionRows(db, address) : db.transaction(readCurrentSessionRows)(db, address);
+  const rows = reusedStatement(db, CURRENT_SESSION_ROWS).all(address, address) as CurrentSessionRow[];
   const active = rows.filter(row => row.archived_at == null && !['superseded', 'detached', 'exited'].includes(row.status));
   const exact = active.filter(row => row.sessionName === address);
   // A derived address cannot take another seat's saved spelling. The same seat
