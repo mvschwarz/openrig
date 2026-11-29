@@ -1,7 +1,7 @@
 // The opt-in wake loop in the openrig-user skill, run exactly as shipped: extracted from the skill, executed by sh,
 // calling the built `rig` CLI against the daemon's real queue routes over HTTP. It must wake on new owned work,
 // survive failed polls, and end at its deadline.
-import { describe, it, type TestContext } from "vitest";
+import { afterAll, describe, it, type TestContext } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,27 +30,61 @@ function shippedLoop(): string {
   return match[1]!;
 }
 
+/** The shared test setup's exit and signal cleanup leaves a folder registered here or carrying the marker. */
+function retain(root: string, why: string) {
+  const registry = process as unknown as Record<symbol, Set<string> | undefined>;
+  (registry[Symbol.for("openrig.test.retained-roots")] ??= new Set()).add(root);
+  try { fs.writeFileSync(path.join(root, ".openrig-retained"), `${why}\n`); }
+  catch (error) { console.warn(`Retention marker not written in ${root}: ${(error as Error).message}`); }
+}
+
+// Each loop leads its own process group, so `sh`, the `rig` it is polling with and `sleep` end together. A terminal's
+// Ctrl-C and a signal to this worker don't reach that group, so they are passed on here, before the shared setup
+// removes the worker's temp folder.
+const loops = new Map<ChildProcess, { root: string; closed: Promise<unknown> }>();
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+function killLoops() {
+  for (const [child, { root }] of loops) {
+    try { process.kill(-child.pid!, "SIGKILL"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") retain(root, `wake loop ${child.pid} not stopped: ${(error as Error).message}`);
+    }
+  }
+}
+function onSignal(signal: NodeJS.Signals) {
+  killLoops();
+  // With no other listener left, nothing else re-raises it.
+  if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+}
+process.prependOnceListener("exit", killLoops);
+for (const signal of SIGNALS) process.prependOnceListener(signal, onSignal);
+afterAll(() => {
+  if (loops.size) return; // one that wouldn't stop: keep trying as the worker ends
+  process.removeListener("exit", killLoops);
+  for (const signal of SIGNALS) process.removeListener(signal, onSignal);
+});
+
 async function fixture(onTestFinished: TestContext["onTestFinished"]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wake-loop-"));
   let db: Database.Database | undefined;
   let server: ServerType | undefined;
-  // Loops still running, each the leader of its own process group, so `sh`, the `rig` it is polling with and `sleep`
-  // end together. A failed or timed-out test leaves one behind, and a stuck poll isn't bounded by MAX.
-  const running = new Map<ChildProcess, Promise<unknown>>();
   onTestFinished(async () => {
     // Loops first. One that isn't confirmed stopped fails the test here and keeps the server, database and root.
-    for (const [child, closed] of running) {
+    for (const [child, loop] of loops) {
+      if (loop.root !== root) continue;
       let killError = "";
       try { process.kill(-child.pid!, "SIGKILL"); } catch (error) { killError = ` (kill: ${(error as Error).message})`; }
       let timer: NodeJS.Timeout | undefined;
       const late = new Promise<"late">((resolve) => { timer = setTimeout(resolve, 5_000, "late"); });
-      const outcome = await Promise.race([closed, late]);
+      const outcome = await Promise.race([loop.closed, late]);
       clearTimeout(timer);
       if (outcome === "late") {
         child.stdout?.destroy();
         child.stderr?.destroy();
         child.unref();
-        throw new Error(`wake loop ${child.pid} is not confirmed stopped${killError}; ${root} is kept`);
+        const why = `wake loop ${child.pid} is not confirmed stopped${killError}`;
+        retain(root, why);
+        throw new Error(`${why}; ${root} is kept`);
       }
     }
     try {
@@ -104,11 +138,11 @@ async function fixture(onTestFinished: TestContext["onTestFinished"]) {
       let stdout = "";
       child.stdout.on("data", (chunk) => { stdout += String(chunk); });
       child.on("close", (code) => {
-        running.delete(child);
+        loops.delete(child);
         resolve({ code, stdout, seconds: (Date.now() - started) / 1000 });
       });
     });
-    running.set(child, result);
+    loops.set(child, { root, closed: result });
     return result;
   }
 
