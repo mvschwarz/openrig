@@ -971,6 +971,28 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
   "terminal.tmux_server": choiceConstraint(["inherit", "isolated"],
     (raw) => `Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`),
+  // #4166 review: the daemon must reject what the CLI's retryInteger rejects, so both
+  // writers stay in lockstep (same bounds, same style as the seat_scale entries above).
+  "transport.retry_enabled": (_raw, value) => {
+    if (value !== true && value !== false && value !== "true" && value !== "false") {
+      throw new Error("Expected a boolean for transport.retry_enabled.");
+    }
+  },
+  "transport.retry_base_ms": (_raw, value) => {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 120000) {
+      throw new Error("Expected an integer between 1 and 120000 for transport.retry_base_ms.");
+    }
+  },
+  "transport.retry_cap_ms": (_raw, value) => {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 120000) {
+      throw new Error("Expected an integer between 1 and 120000 for transport.retry_cap_ms.");
+    }
+  },
+  "transport.retry_attempts": (_raw, value) => {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 20) {
+      throw new Error("Expected an integer between 1 and 20 for transport.retry_attempts.");
+    }
+  },
   "daemon.db_conflict": choiceConstraint(["warn", "stop"], () => "daemon.db_conflict must be warn or stop"),
   "daemon.seat_poll_interval_ms": (raw, value) => {
     // Startup-only: the seat pollers read it once when the daemon starts. Only slower than the 1 s default, up to the

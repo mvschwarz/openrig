@@ -105,6 +105,26 @@ describe("SettingsStore (User Settings v0)", () => {
     expect(() => store.set("terminal.tmux_server", "isolate")).toThrow('must be "inherit" or "isolated"');
   });
 
+  it("rejects out-of-range attempts, base and cap at set()", () => {
+    const store = new SettingsStore(configPath);
+    expect(() => store.set("transport.retry_attempts", "99")).toThrow(/1 and 20/);
+    expect(() => store.set("transport.retry_base_ms", "0")).toThrow(/1 and 120000/);
+    expect(() => store.set("transport.retry_cap_ms", "-5")).toThrow(/1 and 120000/);
+    expect(() => store.set("transport.retry_cap_ms", "120001")).toThrow(/1 and 120000/);
+  });
+
+  it("accepts in-range retry values at set()", () => {
+    const store = new SettingsStore(configPath);
+    store.set("transport.retry_attempts", "20");
+    store.set("transport.retry_base_ms", "400");
+    store.set("transport.retry_cap_ms", "120000");
+    store.set("transport.retry_enabled", "false");
+    expect(store.resolveOne("transport.retry_attempts")?.value).toBe(20);
+    expect(store.resolveOne("transport.retry_base_ms")?.value).toBe(400);
+    expect(store.resolveOne("transport.retry_enabled")?.value).toBe(false);
+  });
+
+
   it("web fixed geometry is off by default and explicitly selectable through file or environment", () => {
     const store = new SettingsStore(configPath);
     expect(store.resolveOne("terminal.fixed_geometry")).toMatchObject({ value: false, source: "default" });
@@ -1107,4 +1127,6 @@ describe("compaction preparation root", () => {
     expect(() => store.set(key, value)).toThrow(/absolute path/);
     expect(store.resolveClaudeCompactionPolicy().preparationRoot).toBe(root);
   });
+
 });
+
