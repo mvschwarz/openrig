@@ -1,6 +1,6 @@
 import { isPerSeatRoleStartupFile } from "./managed-blocks.js";
 import type { Binding, StartupFile } from "./types.js";
-import type { ProjectionPlan } from "./projection-planner.js";
+import type { ClaudeFragmentEntry, ProjectionPlan } from "./projection-planner.js";
 import type { ClaudeResumeRotation } from "./native-process-lineage.js";
 
 // -- Bridge type: NodeBinding extends Binding with cwd --
@@ -175,6 +175,8 @@ export type HarnessLaunchResult = {
   // conversation doesn't exist; other `retry_fresh` failures (such as a pane back at its shell)
   // leave it unset.
   | { ok: false; error: string; recovery?: HarnessLaunchRecovery; evidence?: string; missingConversation?: true;
+    /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
+    warnings?: string[];
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
     /** The native resume probe's code for the startup gate that stopped the launch (for example `hook_trust_gate`),
      *  when one did. Reporting only: it changes no recovery decision. */
@@ -275,11 +277,17 @@ export interface RuntimeAdapter {
    *  cleared when read, and when a later projection carries guidance). Undefined when that launch sent none or the adapter doesn't carry any. */
   launchGuidanceSent?(tmuxSession: string): string[] | undefined;
 
+  /** Prove operator recovery without submitting a prompt or launching a replacement. */
+  verifyRecovery?(input: import("./runtime-recovery.js").RecoveryVerificationInput): Promise<import("./runtime-recovery.js").RecoveryVerificationResult>;
+
   /** List currently installed/projected resources for a node. */
   listInstalled(binding: NodeBinding): Promise<InstalledResource[]>;
 
   /** Project resources from a projection plan to the runtime target locations. */
   project(plan: ProjectionPlan, binding: NodeBinding): Promise<ProjectionResult>;
+
+  /** Refresh opted-in fragments before a native start without replaying unrelated projection. */
+  refreshRuntimeFragments?(entries: ClaudeFragmentEntry[], binding: NodeBinding): ProjectionResult;
 
   /** Deliver startup files. Claude's post-launch path can reuse the orchestrator's checked send.
    * The adapter still owns file reads, ordering, provisioning and required/optional errors. */

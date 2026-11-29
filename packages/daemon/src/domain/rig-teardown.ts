@@ -1,13 +1,14 @@
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
-import { probeShowsNoServer, type TmuxAdapter, type SessionProbe } from "../adapters/tmux.js";
+import { isMissingTmuxServer, probeShowsNoServer, type TmuxAdapter } from "../adapters/tmux.js";
 import type { SnapshotCapture } from "./snapshot-capture.js";
 import type { EventBus } from "./event-bus.js";
 import { RigNotFoundError } from "./errors.js";
 import type { ResumeMetadataRefresher } from "./resume-metadata-refresher.js";
 import fs from "node:fs";
 import nodePath from "node:path";
+import { randomUUID } from "node:crypto";
 import { removeManagedBlocksFromFile } from "./managed-blocks.js";
 import { recordedGuidanceFile, seatGuidanceFile } from "./restore-guidance.js";
 import { cleanupOwnedClaudeCwd } from "./claude-owned-settings.js";
@@ -17,6 +18,8 @@ import { communityHarnessOf } from "./built-in-runtimes.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, SEAT_SKILLS_BOOTSTRAP_LINE, cleanSeatSkills, seatSkillPaths } from "./seat-skill-storage.js";
 import { settleAutomaticRestore } from "./existing-rig-restore.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { exitPaneRuntime, pinTerminal, runtimeExitStep, type RuntimeExitTiming } from "./runtime-exit.js";
+import type { NativeProcessLister } from "./native-process-lineage.js";
 
 export interface TeardownResult {
   rigId: string;
@@ -49,12 +52,19 @@ export interface TeardownResult {
    *  seat, as `rig unclaim` does, and left the session running as its owner's. A later down names a released session
    *  here too while it keeps the seat's skills for it. Present only when there was one. */
   released?: string[];
+  /** #3901: what the step before the terminals close saw of each Claude Code or Codex seat's agent: `graceful`, it exited
+   *  through its own shutdown (Claude Code on TERM, Codex through /exit) or no agent was left running; `forced`, it was
+   *  seen to end on a signal it doesn't handle or on KILL after the window; `unverified`, its end wasn't seen (it couldn't
+   *  be identified, its exit couldn't be checked, KILL wasn't sent, it was still running after KILL, or its pane's
+   *  terminal had changed). `detail` says which, in a sentence. Each says only what this step saw: whether a terminal then
+   *  closed is the stop's own result (`sessionsKilled`, `errors`). Absent with --force (the terminals close at once) and
+   *  when no such seat was stopped. */
+  runtimeExits?: Array<{ session: string; path: "graceful" | "forced" | "unverified"; detail: string }>;
 }
 
 interface TeardownOptions {
   delete?: boolean;
-  /** Reserved for future graceful-stop support. Currently a no-op because
-   *  tmux kill-session is already immediate — there is no graceful stop to skip. */
+  /** Close the seats' terminals at once, without first letting each agent exit through its own shutdown (#3901). */
   force?: boolean;
   snapshot?: boolean;
 }
@@ -73,6 +83,9 @@ interface TeardownDeps {
   /** Releases a claimed session's seat without stopping the session: `rig unclaim`'s own path. Absent: such a session
    *  goes through the marker-checked stop, as before. */
   releaseClaimedSession?: (sessionId: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** #3901: the process table each agent's own exit is read from, and its bounded wait (tests); the OS's and 3 s by default. */
+  listProcesses?: NativeProcessLister;
+  runtimeExitTiming?: RuntimeExitTiming;
 }
 
 interface LatestNodeSession {
@@ -86,13 +99,6 @@ interface LatestNodeSession {
   cwd: string | null;
   communityHarness?: string | null;
   origin?: string | null;
-}
-
-/** Only a reported missing server permits a bootstrap; other unreadable/permission results do not. */
-function isMissingTmuxServer(probe: SessionProbe): boolean {
-  if (probe.state !== "transport_unavailable" || /permission denied|operation not permitted|EACCES|EPERM/i.test(probe.cause)) return false;
-  return /no server running/i.test(probe.cause)
-    || /(?:error connecting to|tmux-\d+)[^\n]*(?:No such file or directory|Connection refused)/i.test(probe.cause);
 }
 
 /**
@@ -139,11 +145,17 @@ export class RigTeardownOrchestrator {
     const currentLiveGuidanceTargets = () => this.liveGuidanceTargets(rigId);
 
     // 2. Get latest session per node
-    const liveSessions = this.getLatestLiveSessions(rigId);
+    const liveSessions = this.deps.sessionRegistry.getLatestLiveSessions(rigId, true);
 
     // 3. Check if already stopped
     if (liveSessions.length === 0) {
-      // Additional intent is best-effort; keep down's existing result if it cannot be recorded.
+      // A keep_alive seat's request can't wait for the probe below, which may prove nothing: the supervisor would bring
+      // it back. A failure to record it doesn't stop the down, and is reported as the main path reports its own.
+      try {
+        this.db.transaction(() => this.requestDownedSeatsStop(rigId, randomUUID(), { keepAliveOnly: true }))();
+      } catch (err) {
+        result.errors.push(`Stop request could not be recorded for the keep_alive seats already down, so they may be relaunched: ${(err as Error).message}`);
+      }
       await this.recordAlreadyStoppedIntent(rigId).catch(() => {});
       this.cleanupManagedGuidanceFiles(rigId, currentLiveGuidanceTargets(), result);
       this.cleanupClaudeCwds(rigId, result);
@@ -177,7 +189,8 @@ export class RigTeardownOrchestrator {
         // A live namesake cannot supply resume metadata for an archived row.
         // Keep that row's own token in the snapshot, just as the kill below
         // leaves the other owner's session alone.
-        const refreshableSessions = archived.archived_at === null ? liveSessions : liveSessions.filter(
+      const running = liveSessions.filter(session => session.status !== "exited");
+      const refreshableSessions = archived.archived_at === null ? running : running.filter(
           session => findOtherSessionOwner(this.db, session.sessionName, session.nodeId, { ignoreArchived: true }) === null,
         );
         await this.deps.resumeMetadataRefresher.refresh(refreshableSessions);
@@ -194,27 +207,52 @@ export class RigTeardownOrchestrator {
       // Best-effort — teardown proceeds even if snapshot fails
     }
 
+    // #2940: `rig down` means stay down, also for a seat it selected but hasn't reached yet, or if the daemon is lost
+    // midway. Before the first kill, one transaction records the stop request on every launched session it selected,
+    // and on each seat that is already down (requestDownedSeatsStop). External and claimed sessions are their owners'
+    // and are left out. A kill that doesn't complete keeps the request; the next down, or the startup reconcile once
+    // the session is gone, confirms it.
+    const downAttempt = randomUUID();
+    try {
+      this.db.transaction(() => {
+        for (const session of liveSessions) {
+          if (session.origin === "claimed") continue;
+          if (seatProcessOwner(resolveSeatKind(this.deps.sessionRegistry.getBindingForNode(session.nodeId)?.attachmentType)) === "external") continue;
+          this.deps.sessionRegistry.requestStop(session.sessionId, downAttempt);
+        }
+        this.requestDownedSeatsStop(rigId, downAttempt);
+      })();
+    } catch (err) {
+      // Without the request recorded, a kill followed by a lost daemon would read as a fall: nothing is stopped.
+      result.errors.push(`Stop request could not be recorded before the kills, so nothing was stopped: ${(err as Error).message}`);
+      return result;
+    }
+
+    // #3901: before the terminals close, each Claude Code or Codex seat's agent exits through its own shutdown (Claude Code
+    // on TERM, Codex through /exit), all seats at once, each wait bounded, with KILL at the end of its window. Closing the
+    // terminals below is still what stops everything, whatever happened here. --force skips this step.
+    if (!opts?.force) {
+      const exits = await this.exitSeatRuntimes(liveSessions, archived.archived_at !== null);
+      if (exits.length > 0) result.runtimeExits = exits;
+    }
+
     // 5. Kill each live session
     let killFailures = 0;
     const external = new Set<string>();
     const toRelease: LatestNodeSession[] = [];
     for (const session of liveSessions) {
+      const disposition = this.downDisposition(session, archived.archived_at !== null);
       // OpenRig neither launches nor stops a seat joined with `rig attach` as an external CLI, and it has no tmux session:
       // a missing one isn't a stop. Keep its claim, as the historical path below does for non-tmux bindings.
-      if (seatProcessOwner(resolveSeatKind(this.deps.sessionRegistry.getBindingForNode(session.nodeId)?.attachmentType)) === "external") {
+      if (disposition === "external") {
         external.add(session.nodeId);
         (result.leftRunning ??= []).push(session.sessionName);
         continue;
       }
-      // An archived rig may retain a stale row for a name now owned by a live rig.
-      // That name cannot identify the archived rig's tmux session for a kill.
-      const ownedByAnotherRig = archived.archived_at !== null && findOtherSessionOwner(
-        this.db, session.sessionName, session.nodeId, { ignoreArchived: true },
-      ) !== null;
-      // A session OpenRig didn't launch (origin claimed: joined with rig attach --self, adopted, bound or reconciled) is
-      // its owner's, whatever marker it carries, so down never stops it. Unless it's positively gone, down releases the
-      // seat as rig unclaim does, after the file cleanups below have counted the seat as still in use.
-      const release = session.origin === "claimed" && this.deps.releaseClaimedSession !== undefined;
+      const ownedByAnotherRig = disposition === "another_rig";
+      // A claimed session is released, unless it's positively gone, after the file cleanups below have counted the seat
+      // as still in use.
+      const release = disposition === "release";
       let absent = ownedByAnotherRig;
       if (!absent && this.deps.tmuxAdapter.probeSession) {
         try {
@@ -249,7 +287,7 @@ export class RigTeardownOrchestrator {
         // rotation intact even when its stale row is removed.
         if (!ownedByAnotherRig) stopTranscriptRotation(session.sessionName);
         // Success or already gone — update DB atomically
-        this.atomicNodeCleanup(session);
+        this.atomicNodeCleanup(session, { ownedByAnotherRig });
         this.cleanupManagedGuidanceFileForNode(rigId, session.runtime, session.cwd, currentLiveGuidanceTargets(), result, session.nodeId);
         if (killResult.ok) result.sessionsKilled++;
         if (killResult.ok && communityHarnessOf(session.communityHarness, session.runtime)) (result.paneOnly ??= []).push(session.sessionName);
@@ -325,8 +363,11 @@ export class RigTeardownOrchestrator {
   private settledSkillSeats(seats: ReadonlyArray<{ id: string }>): { settled: Set<string>; heldByReleased: Map<string, string[]> } {
     const settled = new Set<string>();
     const heldByReleased = new Map<string, string[]>();
-    const latest = this.db.prepare(`SELECT id, intentionally_stopped AS stopped FROM sessions WHERE node_id = ?
-      ORDER BY created_at DESC, id DESC LIMIT 1`);
+    // #2940: confirmed, not only requested: a pending stop's session may still be running and using its skills. A request
+    // still carrying its attempt is pending, also on a row that already read exited or superseded when it was recorded.
+    const latest = this.db.prepare(`SELECT s.id, (s.intentionally_stopped = 1 AND s.stop_attempt IS NULL AND s.status IN ('exited', 'superseded')
+        AND NOT EXISTS (SELECT 1 FROM bindings b WHERE b.node_id = s.node_id)) AS stopped
+      FROM sessions s WHERE s.node_id = ? ORDER BY s.created_at DESC, s.id DESC LIMIT 1`);
     const released = this.db.prepare(`SELECT id, session_name AS name FROM sessions WHERE node_id = ? AND origin = 'claimed'
       AND status = 'detached' AND intentionally_stopped = 0 ORDER BY created_at, id`);
     for (const seat of seats) {
@@ -374,24 +415,73 @@ export class RigTeardownOrchestrator {
     if (kept.length > 0) result.keptSkills = kept;
   }
 
-  /** Atomically record the supported stop and clear its binding. */
-  private atomicNodeCleanup(session: Pick<LatestNodeSession, "sessionId" | "nodeId">): void {
+  /** Atomically record the supported stop and clear its binding. The stop event is skipped for
+   *  an archived rig's stale row whose name a live rig now owns (#3173 round 5): the transcript
+   *  subscriber stops rotation by session name alone, so the shared-name event would end a live
+   *  seat's capture — and a stale row needs no cold-start attribution. */
+  private atomicNodeCleanup(session: Pick<LatestNodeSession, "sessionId" | "nodeId" | "sessionName">, opts?: { ownedByAnotherRig?: boolean }): void {
     const tx = this.db.transaction(() => {
       this.deps.sessionRegistry.markIntentionallyStopped(session.sessionId);
+      if (!opts?.ownedByAnotherRig) {
+        const node = this.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(session.nodeId) as { rig_id: string };
+        this.deps.eventBus.persistWithinTransaction({ type: "session.stopped", rigId: node.rig_id,
+          nodeId: session.nodeId, sessionId: session.sessionId, sessionName: session.sessionName,
+          operator: "rig-teardown", reason: "rig_down" });
+      }
       this.deps.sessionRegistry.clearBinding(session.nodeId);
     });
     tx();
   }
 
+  /** #2940: a seat that is already down stays down too. Its latest launched session (detached when it fell, superseded
+   * when a relaunch attempt was rolled back, or exited without a stop) gets the request, keeping its status, before
+   * anything else, so neither a daemon lost midway nor a probe that proves nothing lets keep_alive bring it back.
+   * Claimed and external sessions are their owners'. recordAlreadyStoppedIntent confirms the stop later. With
+   * keepAliveOnly (a down with nothing live to kill), only keep_alive seats get it ahead of the probe; the others keep
+   * waiting for the probe's proof, as before. A request on an exited or superseded row is pending, not a confirmed stop,
+   * until that probe proves the session absent. */
+  private requestDownedSeatsStop(rigId: string, attemptId: string, opts?: { keepAliveOnly?: boolean }): void {
+    const downed = this.db.prepare(`
+      SELECT s.id, s.node_id, s.status, ${this.hasKeepAliveColumn() ? "n.keep_alive" : "0"} AS keep_alive
+      FROM sessions s JOIN nodes n ON n.id = s.node_id
+      WHERE n.rig_id = ? AND s.status IN ('detached', 'superseded', 'exited') AND s.origin = 'launched'
+        AND s.intentionally_stopped = 0
+        AND s.id = (SELECT latest.id FROM sessions latest WHERE latest.node_id = n.id
+          ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
+    `).all(rigId) as Array<{ id: string; node_id: string; status: string; keep_alive: number | null }>;
+    for (const row of downed) {
+      if (opts?.keepAliveOnly && row.keep_alive !== 1) continue;
+      // A seat without keep_alive can't be relaunched behind the down, so only its detached row is requested here; its
+      // exited or superseded row keeps waiting for the probe's proof of absence (recordAlreadyStoppedIntent), as before.
+      if (row.keep_alive !== 1 && row.status !== "detached") continue;
+      if (seatProcessOwner(resolveSeatKind(this.deps.sessionRegistry.getBindingForNode(row.node_id)?.attachmentType)) === "external") continue;
+      this.deps.sessionRegistry.requestStop(row.id, attemptId);
+    }
+  }
+
+  private hasKeepAliveColumn(): boolean {
+    return this.db.prepare("PRAGMA table_info(nodes)").all().some((row) => (row as { name?: string }).name === "keep_alive");
+  }
+
   /** An explicit down also covers already-detached seats, and a failed start's rolled-back (superseded) session,
-   * but neither a stale row nor an unavailable probe proves that its session is absent. */
+   * but neither a stale row nor an unavailable probe proves that its session is absent. A requested stop that isn't
+   * confirmed yet (its attempt still set, its status still detached, or its binding still there) is checked again. */
   private async recordAlreadyStoppedIntent(rigId: string): Promise<void> {
     const probe = this.deps.tmuxAdapter.probeSession;
     if (!probe) return;
     const eligible = this.db.prepare(`
       SELECT s.id, s.node_id, s.session_name, s.status FROM sessions s JOIN nodes n ON n.id = s.node_id
       WHERE n.rig_id = ? AND s.status IN ('exited', 'detached', 'superseded')
-        AND s.intentionally_stopped = 0
+        AND (s.intentionally_stopped = 0 OR s.stop_attempt IS NOT NULL OR s.status = 'detached'
+          OR EXISTS (SELECT 1 FROM bindings b WHERE b.node_id = n.id)
+          OR EXISTS (
+            SELECT 1 FROM events e WHERE e.node_id = s.node_id AND e.type = 'session.stopped'
+              AND json_extract(e.payload, '$.sessionId') = s.id
+              AND json_extract(e.payload, '$.operator') = 'daemon:seat-reaper'
+              AND json_extract(e.payload, '$.reason') = 'idle_reap'
+              AND e.seq = (SELECT MAX(last.seq) FROM events last
+                WHERE last.node_id = s.node_id AND last.type = 'session.stopped')
+          ))
         AND s.id = (SELECT latest.id FROM sessions latest WHERE latest.node_id = n.id
           ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
     `);
@@ -421,6 +511,9 @@ export class RigTeardownOrchestrator {
           // A superseded row stays superseded: restore skips it and keeps reading the seat's own history.
           if (row.status === "superseded") this.deps.sessionRegistry.recordStopIntent(row.id);
           else this.deps.sessionRegistry.markIntentionallyStopped(row.id);
+          this.deps.eventBus.persistWithinTransaction({ type: "session.stopped", rigId,
+            nodeId: row.node_id, sessionId: row.id, sessionName: row.session_name,
+            operator: "rig-teardown", reason: "rig_down" });
           this.deps.sessionRegistry.clearBinding(row.node_id);
         }
       })();
@@ -464,6 +557,57 @@ export class RigTeardownOrchestrator {
     });
   }
 
+  /** Which way `rig down` ends a live session: `external` (joined with `rig attach` as an external CLI: left running),
+   *  `another_rig` (an archived rig's stale row for a name a live rig owns now: recorded stopped, never killed),
+   *  `release` (a session OpenRig didn't launch: released as `rig unclaim` does) or `stop` (the marker-checked kill). The
+   *  kill loop and #3901's exit step read it from here, so the exit step only ever reaches a session the kill would end. */
+  private downDisposition(session: LatestNodeSession, archivedRig: boolean): "external" | "another_rig" | "release" | "stop" {
+    if (seatProcessOwner(resolveSeatKind(this.deps.sessionRegistry.getBindingForNode(session.nodeId)?.attachmentType)) === "external") return "external";
+    // An archived rig may retain a stale row for a name now owned by a live rig. That name cannot identify the archived
+    // rig's tmux session for a kill.
+    if (archivedRig && findOtherSessionOwner(this.db, session.sessionName, session.nodeId, { ignoreArchived: true }) !== null) return "another_rig";
+    // A session OpenRig didn't launch (origin claimed: joined with rig attach --self, adopted, bound or reconciled) is its
+    // owner's, whatever marker it carries, so down never stops it. Without the release path (older wiring), it goes
+    // through the marker-checked stop, as before.
+    if (session.origin === "claimed" && this.deps.releaseClaimedSession !== undefined) return "release";
+    return "stop";
+  }
+
+  /** #3901: let each seat's agent exit through its own shutdown before its terminal closes. Only a session the kill below
+   *  would end is touched (downDisposition), with the proof the kill itself uses (killSession): the pane's session, read
+   *  with its immutable id and its tmux server (pid and start time) in one read, carries the seat's OpenRig marker, read
+   *  by that id, and each signal and typed input after is held to that session and server. An entry says only what this step saw of the
+   *  agent; whether its terminal then closed is the kill's own result (sessionsKilled, errors). A failure here never
+   *  stops the down. */
+  private async exitSeatRuntimes(sessions: LatestNodeSession[], archivedRig: boolean): Promise<NonNullable<TeardownResult["runtimeExits"]>> {
+    const tmux = this.deps.tmuxAdapter;
+    if (typeof tmux.signalPaneRuntime !== "function" || typeof tmux.paneTerminal !== "function") return [];
+    const timing = this.deps.runtimeExitTiming ?? { pollMs: 100, timeoutMs: 3_000, sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) };
+    const exits = await Promise.all(sessions.map(async (session): Promise<NonNullable<TeardownResult["runtimeExits"]>[number] | null> => {
+      if (!runtimeExitStep(session.runtime) || this.downDisposition(session, archivedRig) !== "stop") return null;
+      const binding = this.deps.sessionRegistry.getBindingForNode(session.nodeId);
+      if (!binding?.tmuxPane || binding.tmuxSession !== session.sessionName) return null;
+      try {
+        // An unreadable terminal or marker (a session already gone, say) leaves the seat to the stop below, which reports it.
+        const terminal = await tmux.paneTerminal(binding.tmuxPane);
+        if (!terminal || terminal.sessionName !== session.sessionName) return null;
+        const marker = await tmux.getSessionEnv(terminal.sessionId, "OPENRIG_NODE_ID").catch(() => null);
+        if (marker !== session.nodeId) return null;
+        const outcome = await exitPaneRuntime(tmux, { pane: binding.tmuxPane, inputTarget: tmux.deliveryGuard ? session.nodeId : binding.tmuxPane,
+          runtime: session.runtime, pin: pinTerminal(tmux, terminal) }, timing, this.deps.listProcesses);
+        if (!outcome) return null;
+        const at = { session: session.sessionName };
+        if (outcome.state === "exited") return { ...at, path: outcome.path, detail: outcome.detail };
+        if (outcome.state === "no_runtime") return { ...at, path: "graceful", detail: outcome.detail };
+        // Not identified, not verified, still running after KILL, or its terminal changed: this step didn't see it end.
+        return { ...at, path: "unverified", detail: outcome.detail };
+      } catch (err) {
+        return { session: session.sessionName, path: "unverified", detail: `Its agent's own exit couldn't be run: ${(err as Error).message}` };
+      }
+    }));
+    return exits.filter((exit): exit is NonNullable<typeof exit> => exit !== null);
+  }
+
   /** Get latest session per node, filtered to live statuses.
    *  OPR.0.4.3.20 FR-4 — delegates to the shared SessionRegistry method so the
    *  teardown pre-down path and the periodic/manual snapshot refresh share ONE query. */
@@ -471,17 +615,21 @@ export class RigTeardownOrchestrator {
     return this.deps.sessionRegistry.getLatestLiveSessions(rigId);
   }
 
-  /** This rig's seats whose files may still be in use: each live session, each released one, and each seat whose latest
-   *  session reads detached without a recorded stop. A released session (claimed, then detached by rig unclaim or down)
-   *  is its owner's and may still be running, whether or not it's still its seat's latest. A detached latest session may
-   *  still be running too (this server didn't show it), as settledSkillSeats also holds. Either's folders stay in use
-   *  until recordAlreadyStoppedIntent sees tmux report it absent and records the stop. */
+  /** This rig's seats whose files may still be in use: each live session, each released one, each seat whose latest
+   *  session reads detached, with or without a stop request (#2940: a request isn't a confirmed stop), and each seat
+   *  whose latest session's stop is still pending, whatever it reads (a request recorded on a row that already read
+   *  exited or superseded). A released session (claimed, then detached by rig unclaim or down) is its owner's and may
+   *  still be running, whether or not it's still its seat's latest. A detached latest session, or one whose stop is
+   *  pending, may still be running too (this server didn't show it gone), as settledSkillSeats also holds. Their folders
+   *  stay in use until recordAlreadyStoppedIntent sees tmux report the session absent and records the stop. */
   private seatsInUse(rigId: string): Array<Pick<LatestNodeSession, "nodeId" | "runtime" | "cwd"> & { launchedCwd: string | null }> {
     const released = this.db.prepare(`
       SELECT n.id AS nodeId, n.runtime, n.cwd, s.id AS sessionId FROM nodes n JOIN sessions s ON s.node_id = n.id
-      WHERE n.rig_id = ? AND s.status = 'detached' AND s.intentionally_stopped = 0
-        AND (s.origin = 'claimed' OR s.id = (SELECT latest.id FROM sessions latest WHERE latest.node_id = n.id
-          ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1))
+      WHERE n.rig_id = ?
+        AND ((s.status = 'detached' AND s.origin = 'claimed' AND s.intentionally_stopped = 0)
+          OR (s.id = (SELECT latest.id FROM sessions latest WHERE latest.node_id = n.id
+                ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1)
+            AND (s.status = 'detached' OR (s.stop_attempt IS NOT NULL AND s.status NOT IN ('running', 'idle', 'unknown')))))
     `).all(rigId) as Array<Pick<LatestNodeSession, "nodeId" | "runtime" | "cwd" | "sessionId">>;
     return [...this.getLatestLiveSessions(rigId), ...released]
       .map((session) => ({ ...session, launchedCwd: this.launchedCwdOf(session.sessionId) }));

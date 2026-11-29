@@ -12,8 +12,7 @@ export function yamlObject(file: string): Record<string, any> {
     return value;
   } catch (err) { throw new ProjectReadError("workspace_catalog_invalid", `${file}: ${(err as Error).message}`); }
 }
-/** The existing workspace.yaml catalog, shared by work-install and project reads. */
-export function readProjectCatalog(catalogPath: string): Array<{ id: string; root: string }> | null {
+function readCatalogRows(catalogPath: string): Array<{ id: string; root: string; rigs?: unknown }> | null {
   if (!fs.existsSync(catalogPath)) return null;
   const entries = yamlObject(catalogPath).projects;
   if (!Array.isArray(entries) || entries.some(e => !e || typeof e.id !== "string" || typeof e.root !== "string"))
@@ -21,7 +20,24 @@ export function readProjectCatalog(catalogPath: string): Array<{ id: string; roo
   const ids = entries.map(e => e.id);
   const duplicate = ids.find((id, i) => ids.indexOf(id) !== i);
   if (duplicate) throw new ProjectReadError("project_identity_ambiguous", `project id '${duplicate}' names multiple roots in ${catalogPath}`);
-  return entries.map(e => ({ id: e.id, root: e.root }));
+  return entries;
+}
+/** The existing workspace.yaml catalog, shared by work-install and project reads. */
+export function readProjectCatalog(catalogPath: string): Array<{ id: string; root: string }> | null {
+  const entries = readCatalogRows(catalogPath);
+  return entries ? entries.map(e => ({ id: e.id, root: e.root })) : null;
+}
+
+/** Catalog declarations, independent of whether a named rig is currently running. */
+export function readProjectCatalogWithRigs(catalogPath: string): Array<{ id: string; root: string; rigs: string[] | null; rigsError?: string }> | null {
+  const entries = readCatalogRows(catalogPath);
+  if (!entries) return null;
+  return entries.map(entry => {
+    if (entry.rigs === undefined) return { id: entry.id, root: entry.root, rigs: [] };
+    if (Array.isArray(entry.rigs) && entry.rigs.every((rig: unknown) => typeof rig === "string"))
+      return { id: entry.id, root: entry.root, rigs: entry.rigs as string[] };
+    return { id: entry.id, root: entry.root, rigs: null, rigsError: "Catalog rigs must be a list of rig names." };
+  });
 }
 export function selectCatalogProject(catalogPath: string, selectedId?: string): { id: string; root: string } | null {
   const projects = readProjectCatalog(catalogPath);
@@ -77,6 +93,26 @@ function selectInferred(catalogPath: string, id: string, selectedBy: CatalogInfe
   return { ...selected, selectedBy };
 }
 
+/** Each catalog entry's rig association (workspace.yaml `projects[].rigs`), and the ids whose `rigs` isn't a list of rig
+ *  names (ignored, with a warning). The one association rule: inferCatalogProject's rig step reads it, and so does the
+ *  queue's project inference for an untagged row. */
+export function catalogRigClaims(catalogPath: string, warnings: string[] = []): { claims: Map<string, string[]>; malformed: Set<string> } {
+  const claims = new Map<string, string[]>();
+  const malformed = new Set<string>();
+  for (const entry of catalogEntries(catalogPath)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const { id, rigs } = entry as { id?: unknown; rigs?: unknown };
+    if (typeof id !== "string" || rigs === undefined) continue;
+    if (!Array.isArray(rigs) || !rigs.every((name) => typeof name === "string")) {
+      warnings.push(`${catalogPath}: project '${id}' rigs must be a list of rig names; ignored it`);
+      malformed.add(id);
+      continue;
+    }
+    claims.set(id, rigs as string[]);
+  }
+  return { claims, malformed };
+}
+
 /** Steps 3-5 of project selection, used only where the catalog alone would stop
  *  with project_required: the calling rig's association (workspace.yaml
  *  `projects[].rigs`), then the unique deepest project root containing the
@@ -91,19 +127,7 @@ export function inferCatalogProject(
   signals: { rigName?: string | null; cwd?: string | null },
   warnings: string[],
 ): { id: string; root: string; selectedBy: CatalogInferenceBasis } {
-  const claims = new Map<string, string[]>();
-  const malformed = new Set<string>();
-  for (const entry of catalogEntries(catalogPath)) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const { id, rigs } = entry as { id?: unknown; rigs?: unknown };
-    if (typeof id !== "string" || rigs === undefined) continue;
-    if (!Array.isArray(rigs) || !rigs.every((name) => typeof name === "string")) {
-      warnings.push(`${catalogPath}: project '${id}' rigs must be a list of rig names; ignored it`);
-      malformed.add(id);
-      continue;
-    }
-    claims.set(id, rigs as string[]);
-  }
+  const { claims, malformed } = catalogRigClaims(catalogPath, warnings);
 
   const rig = signals.rigName ?? null;
   if (rig) {

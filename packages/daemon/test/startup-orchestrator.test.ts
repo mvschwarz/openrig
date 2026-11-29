@@ -49,7 +49,9 @@ function mockTmux(overrides?: Partial<TmuxAdapter>): TmuxAdapter {
     killSession: vi.fn(async () => ({ ok: true as const })),
     listSessions: vi.fn(async () => []),
     listWindows: vi.fn(async () => []),
-    listPanes: vi.fn(async () => []),
+    listPanes: vi.fn(async () => [{ id: "%1", index: 0, cwd: "/project", width: 80, height: 24, active: true }]),
+    getPanePid: vi.fn(async () => 4242),
+    getPaneCommand: vi.fn(async () => "claude"),
     sendKeys: vi.fn(async () => ({ ok: true as const })),
     capturePaneContent: vi.fn(async () => "❯ \n────────────────────\n⏵⏵ accept edits on (shift+tab to cycle)\n"),
     ...overrides,
@@ -135,6 +137,12 @@ describe("StartupOrchestrator", () => {
         resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }),
       } as unknown as Pick<SettingsStore, "resolveOne">),
       sleep: async () => {},
+      listProcesses: async () => {
+        const latest = sessionRegistry.getSessionsForRig(rigRepo.listRigs()[0]?.id ?? "").at(-1);
+        const argv = latest?.resumeToken ? ["codex", "resume", latest.resumeToken] : ["codex"];
+        return [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "codex",
+          command: argv.join(" "), argv, startedAt: "Sat Jan  1 12:00:00 2000" }];
+      },
     });
   }
 
@@ -160,6 +168,40 @@ describe("StartupOrchestrator", () => {
       ...overrides,
     };
   }
+
+  it("uses snapshot actions rather than newer live overrides on fresh-primed restore", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "snapshot text" });
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "newer text" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { snapshotStartupActions: true, startupActions: [old] }));
+    expect(result.ok).toBe(true);
+    const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
+    expect(sent).toContain("snapshot text");
+    expect(sent).not.toContain("newer text");
+  });
+
+  it("allows an empty replay plan even when a live override exists", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "original" });
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "new" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [] }));
+    expect(result.ok).toBe(true);
+    expect(result.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("stale")]));
+  });
+
+  it("starts with source text when an override overlaps resolved actions", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "original" });
+    const other = { ...old, value: "replacement" };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: other.value }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [old, other] }));
+    expect(result.ok).toBe(true);
+    expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("stale") ]));
+    expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(expect.arrayContaining(["original", "replacement"]));
+  });
 
   it.each([false, true])("revokes its exact run grant on later readiness failure, replacement=%s", async replace => {
     const seed = seedSession();
@@ -285,7 +327,7 @@ describe("StartupOrchestrator", () => {
     } finally { nodeFs.rmSync(root, { recursive: true, force: true }); }
   });
 
-  it.each(["codex-first-login.txt", "codex-first-login-0.162.1.txt"])("persists %s as attention and withholds startup context", async (fixture) => {
+  it.each(["codex-first-login.txt", "codex-first-login-0.162.1.txt", "codex-first-login-0.171.0.txt"])("persists %s as attention and withholds startup context", async (fixture) => {
     const seed = seedSession();
     db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(seed.nodeId);
     const firstLoginPrompt = nodeFs.readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url), "utf8");
@@ -309,6 +351,7 @@ describe("StartupOrchestrator", () => {
     expect(result.startupStatus).toBe("attention_required");
     expect(result.errors.join("\n")).toMatch(/sign in/i);
     expect(result.errors.join("\n")).not.toContain("Readiness timeout");
+    expect(result.errors.join("\n")).toContain("Open this seat's terminal and complete Codex's sign-in prompt.");
     expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
     expect(adapter.checkReady).toHaveBeenCalledTimes(1);
     expect(vi.mocked(adapter.deliverStartup).mock.calls.flatMap(([files]) => files)).toEqual([]);
@@ -1053,6 +1096,20 @@ describe("StartupOrchestrator", () => {
     expect(orch.canContinueStartup(seed.nodeId, "other-occupant")).toBe(false);
     eventBus.emit({ type: "node.startup_pending", rigId: seed.rigId, nodeId: seed.nodeId });
     expect(orch.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+  });
+
+  it.each([
+    ["alone", undefined],
+    ["beside this start's other notes", ["AGENTS.md is untracked"]],
+  ] as const)("keeps the launch notes of a launch kept for attention, such as rules not applied (%s)", async (_case, projected) => {
+    const seed = seedSession(); const orch = createOrchestrator();
+    const adapter = mockAdapter({
+      ...(projected ? { project: vi.fn(async () => ({ projected: ["core"], skipped: [], failed: [], warnings: [...projected] })) } : {}),
+      launchHarness: vi.fn(async () => ({ ok: false, recovery: "attention_required", error: "Hook review", warnings: ["the seat's recorded Claude rules were not applied to this relaunch"] })),
+    });
+    const result = await orch.startNode(makeInput(seed, { adapter }));
+    expect(result.startupStatus).toBe("attention_required");
+    expect(result.warnings).toEqual([...(projected ?? []), expect.stringMatching(/: the seat's recorded Claude rules were not applied to this relaunch$/)]);
   });
 
   it("records a role binding before launch succeeds and preserves it on exact resume", async () => {
@@ -2268,6 +2325,64 @@ describe("StartupOrchestrator", () => {
       expect(deriveOriented(db, seed.nodeId)).toBe("missing");
     });
 
+    it.each(["bundled", "standalone"] as const)("skips the reminder when Claude submits the %s challenge before the reminder", async prompt => {
+      const seed = seedSession();
+      const store = new AgentActivityStore({ db, eventBus });
+      let staged = "";
+      const sendText = vi.fn(async (_session: string, text: string) => {
+        staged = text;
+        return { ok: true as const };
+      });
+      const sendKeys = vi.fn(async () => {
+        const [command, challengeId, answer] = staged.match(/rig startup-proof submit --challenge-id (\w+) --answer (\w+)/) ?? [];
+        if (command) {
+          expect(verifyStartupProof({ store, eventBus }, { nodeId: seed.nodeId, challengeId, answer }).ok).toBe(true);
+        }
+        return { ok: true as const };
+      });
+      const startupActions = prompt === "bundled" ? challengeAndIdentity() : challengeAndIdentity().slice(0, 1);
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText, sendKeys }) }).startNode(makeInput(seed, { startupActions }));
+
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+      expect(deriveOriented(db, seed.nodeId)).toBe("verified");
+      expect(sendText.mock.calls.map(([, text]) => text)).not.toContain(STARTUP_PROOF_INSTRUCTION_LINE);
+    });
+
+    it("skips the reminder when Claude proves the challenge during the pre-paste readiness check", async () => {
+      const seed = seedSession();
+      const store = new AgentActivityStore({ db, eventBus });
+      const sendText = vi.fn(async (_session: string, _text: string) => ({ ok: true as const }));
+      let promptObserved = false;
+      const capturePaneContent = vi.fn(async () => {
+        promptObserved = true;
+        return "❯ \n────────────────────\n⏵⏵ accept edits on (shift+tab to cycle)\n";
+      });
+      const adapter = mockAdapter({ checkReady: vi.fn(async () => {
+        if (promptObserved && deriveOriented(db, seed.nodeId) === "missing") {
+          const [, challengeId, answer] = sendText.mock.calls[0]![1]
+            .match(/rig startup-proof submit --challenge-id (\w+) --answer (\w+)/)!;
+          expect(verifyStartupProof({ store, eventBus }, { nodeId: seed.nodeId, challengeId, answer }).ok).toBe(true);
+        }
+        return { ready: true };
+      }) });
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText, capturePaneContent }) })
+        .startNode(makeInput(seed, { adapter, startupActions: challengeAndIdentity() }));
+
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+      expect(deriveOriented(db, seed.nodeId)).toBe("verified");
+      expect(sendText.mock.calls.map(([, text]) => text)).not.toContain(STARTUP_PROOF_INSTRUCTION_LINE);
+    });
+
+    it("still sends a reminder when only a previous challenge was verified", async () => {
+      const { seed } = seedVerifiedProof();
+      const sendText = vi.fn(async (_session: string, _text: string) => ({ ok: true as const }));
+      const result = await createOrchestrator({ tmux: mockTmux({ sendText }) }).startNode(makeInput(seed, { startupActions: challengeAndIdentity() }));
+
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready" });
+      expect(deriveOriented(db, seed.nodeId)).toBe("missing");
+      expect(sendText.mock.calls.map(([, text]) => text)).toContain(STARTUP_PROOF_INSTRUCTION_LINE);
+    });
+
     it("sends no line to a Codex seat, which already acts on the pasted challenge", async () => {
       const seed = seedSession();
       const sendText = vi.fn(async (_session: string, _text: string) => ({ ok: true as const }));
@@ -2563,7 +2678,9 @@ describe("StartupOrchestrator", () => {
     }
   });
 
-  it.each(["available", "error", "timeout"] as const)("persists the real Claude launch probe on startup_failed with geometry=%s (#1480)", async geometry => {
+  // A resume whose conversation came back to Claude's login refusal waits for its person to sign in: attention_required with
+  // the sign-in step, never "Harness launch failed", and the real probe still persisted.
+  it.each(["available", "error", "timeout"] as const)("persists the real Claude launch probe on startup_failed with geometry=%s (#1480), the resume waiting for sign-in", async geometry => {
     const missingGeometry = geometry !== "available";
     const seed = seedSession();
     const content = "❯ fixture-private-startup-prompt\n● Login expired · Please run /login\n\n❯";
@@ -2588,9 +2705,11 @@ describe("StartupOrchestrator", () => {
       status: "failed", code: "login_required", loginRefusal: { message: "Login expired · Please run /login", row: "response" },
       capture: { lines: 4, bytes: Buffer.byteLength(content), sha256: createHash("sha256").update(content).digest("hex"), columns: missingGeometry ? null : 100, rows: missingGeometry ? null : 30 },
     };
-    expect(result).toMatchObject({ ok: false, startupStatus: "failed",
-      errors: ["Harness launch failed: Claude resume failed: timed out waiting for Claude to become active"], probe });
-    expect(sessionRegistry.getSessionsForRig(seed.rigId).find(s => s.id === seed.sessionId)?.startupStatus).toBe("failed");
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required", evidence: "● Login expired · Please run /login",
+      errors: ["Harness launch requires attention: The resumed Claude conversation's latest reply is Claude's login refusal "
+        + "(\"Login expired · Please run /login\"). If this seat isn't signed in, open its terminal and run /login there. The conversation "
+        + "was kept, and nothing was typed into it."], probe });
+    expect(sessionRegistry.getSessionsForRig(seed.rigId).find(s => s.id === seed.sessionId)?.startupStatus).toBe("attention_required");
     const events = db.prepare("SELECT payload FROM events WHERE type = 'node.startup_failed'").all() as { payload: string }[];
     expect(events).toHaveLength(1);
     expect(JSON.parse(events[0]!.payload)).toMatchObject({ rigId: seed.rigId, nodeId: seed.nodeId, sessionId: seed.sessionId,

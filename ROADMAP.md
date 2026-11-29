@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.7.19
+## Released in 0.7.25
 
-[0.7.19 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.19): OpenRig 0.7.19 improves how a team brings permission prompts to a person, reports interrupted recovery, and starts again after a failed launch. It also adds optional Claude hook delivery, per-seat Linux memory limits, and a versioned interface for apps answering human questions. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
+[0.7.25 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.25): OpenRig 0.7.25 is a patch for people who work with their OpenRig team from a Claude Code or Codex conversation that is not an OpenRig seat. The team's questions reach that conversation more reliably, and results return automatically to Claude Code conversations using the OpenRig plugin. A message held while a person drafts in a seat is typed once their input is clear. Recovery also says more plainly what a seat needs. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
 
 ## How to help
 
@@ -29,14 +29,11 @@ tie. Feel free to coordinate on the issue first.
 
 ## Agents and runtimes
 
-- **Operator recovery for Pi and Oh My Pi seats** (#41).
 - **More harnesses:** we're working out one way for any coding-agent CLI to plug into OpenRig. More on this soon
   (design discussion: #43).
 
 ## Reliability and everyday use
 
-- **Draft-aware delivery** (#48): automated sends wait while someone is typing in a seat, or a seat can be set to
-  inbox-only.
 - **A host-aware resource budget for seats** (#80).
 - **Predictable `rig up` over a stopped rig with the same name.**
 - **Codex seats that leave a repository's tracked `AGENTS.md` alone** (related: #64).

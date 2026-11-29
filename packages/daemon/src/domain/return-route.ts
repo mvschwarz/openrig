@@ -4,23 +4,62 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
+import { CONVERSATION_KEY_TAG_PREFIX } from "../conversation-key-surface.js";
 
 /** How a row's return route was established:
- *  - `issued`: OpenRig issued it for this create, and the caller's own identity is still the row's source;
+ *  - `issued`: OpenRig issued it for this create (or earlier, to the conversation this create names by its key), and the
+ *    caller's own identity is still the row's source;
  *  - `issued-actor`: OpenRig issued it for a caller with no identity, so it's also the row's declared source (claimed:v1);
  *  - `caller`: the caller's own identity (`self`);
- *  - `named`: an address the caller named. */
-export type ReturnRouteBasis = "issued" | "issued-actor" | "caller" | "named";
-export const RETURN_ROUTE_BASES: readonly ReturnRouteBasis[] = ["issued", "issued-actor", "caller", "named"];
+ *  - `named`: an address the caller named;
+ *  - `inherited`: the route of the one routed row the creating seat holds (`inheritedReturnRoute`). */
+export type ReturnRouteBasis = "issued" | "issued-actor" | "caller" | "named" | "inherited";
+export const RETURN_ROUTE_BASES: readonly ReturnRouteBasis[] = ["issued", "issued-actor", "caller", "named", "inherited"];
 
 /** The rig an issued conversation address names: the kernel's, as the rigs skill's agreed addresses do. Nothing is launched
  *  or written for it; the queue takes tasks for any canonical address. */
 export const RETURN_ROUTE_RIG = "kernel";
 
 /** The address `--return-route auto` issues for one create. It's derived from the create's own id, so an exact retry (the
- *  CLI's `--id`) and a restarted daemon issue the same address, and two creates never share one. */
+ *  CLI's `--id`) and a restarted daemon issue the same address, and two creates never share one, unless they're one
+ *  conversation's (`conversationIssuedAddress`). */
 export function issuedReturnAddress(qitemId: string): string {
   return `conversation-${createHash("sha256").update(qitemId).digest("hex").slice(0, 12)}@${RETURN_ROUTE_RIG}`;
+}
+
+/** A `conversation-key:` tag: the key of a person's own conversation (Claude Code or Codex), which only OpenRig writes,
+ *  beside the address it issued that conversation. The routes keep it only from a client on this machine. */
+export function isConversationKeyTag(tag: unknown): tag is string {
+  return typeof tag === "string" && tag.startsWith(CONVERSATION_KEY_TAG_PREFIX);
+}
+
+/** The address OpenRig already issued the conversation a create names by its key (the `conversation-key:` tag that
+ *  `rig queue create --return-route auto` and the MCP server's create record beside an issued address): the first one it
+ *  was issued. So a conversation keeps one address however often it hands work over with `auto`, and its seats' prompts
+ *  and its own wait read one route. Null when the create names no conversation, or several, when that conversation has no
+ *  address yet, or when the record can't be read: the create then issues its own. */
+export function conversationIssuedAddress(db: Database.Database, tags: unknown): string | null {
+  if (!Array.isArray(tags)) return null;
+  const keys = [...new Set(tags.filter((tag): tag is string => isConversationKeyTag(tag) && tag.length > CONVERSATION_KEY_TAG_PREFIX.length))];
+  if (keys.length !== 1) return null;
+  try {
+    const row = db.prepare(`SELECT return_route FROM queue_items WHERE return_route_basis IN ('issued', 'issued-actor')
+        AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?) ORDER BY ts_created, rowid LIMIT 1`)
+      .get(keys[0]) as { return_route: string | null } | undefined;
+    const route = row?.return_route ?? null;
+    return route && splitRoute(route).host === null && isRouteAddress(route) ? route : null;
+  } catch { return null; }
+}
+
+/** Whether OpenRig issued this address to a person's own conversation on this daemon: a row records it as its `issued` or
+ *  `issued-actor` return route (one carried from another host keeps that host in its route, so it never matches). Nothing
+ *  pushes work there; the conversation reads its own queue. False when no row records it, or the record can't be read. */
+export function isIssuedConversationAddress(db: Database.Database, address: string): boolean {
+  try {
+    // Reads idx_queue_items_open_routed (routed rows only), not the whole queue.
+    return !!db.prepare(`SELECT 1 FROM queue_items WHERE return_route = ? AND return_route_basis IN ('issued', 'issued-actor')
+        LIMIT 1`).get(address);
+  } catch { return false; }
 }
 
 /** Every route note starts with this. They're delivery machinery, never someone picking the row up. */
@@ -96,6 +135,23 @@ export type RouteResolution =
   | { kind: "route"; route: string; anchors: string[] }
   | { kind: "conflict"; routes: string[]; anchors: string[] }
   | { kind: "none" };
+
+/** The route for work a seat creates without naming one: the route of the one routed row it holds (open, addressed to it),
+ *  so a goal's work keeps reaching the person's conversation when the seat gives it out as a new row rather than handing the
+ *  goal on. Two distinct routes are a conflict and give none, as the resolver below treats them. A row addressed to the
+ *  route itself (a question to that conversation, on this host) gets none, so its own escalation can't relay back to it; a
+ *  route naming another host is kept as stored, even when its address matches a local one. */
+export function inheritedReturnRoute(db: Database.Database, holder: string, destination: string): string | null {
+  try {
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'return_route'").get()) return null;
+    const routes = db.prepare(`SELECT DISTINCT return_route FROM queue_items WHERE destination_session = ?
+        AND state IN ('pending','in-progress','blocked') AND return_route IS NOT NULL`).all(holder) as Array<{ return_route: string }>;
+    if (routes.length !== 1) return null;
+    const route = routes[0]!.return_route;
+    const local = routeOnThisHost(route);
+    return local !== null && local === (routeOnThisHost(destination) ?? destination) ? null : route;
+  } catch { return null; }
+}
 
 /** The open rows blocked on one row that carry a route: the work that waits on it. */
 const WAITERS_SQL = "SELECT qitem_id, return_route FROM queue_items WHERE blocked_on = ? AND state = 'blocked' AND return_route IS NOT NULL";

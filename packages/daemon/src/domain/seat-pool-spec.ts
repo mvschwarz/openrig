@@ -24,6 +24,9 @@ export interface SeatPoolSpec {
   cwdTemplate: string | null;
   /** True empties the pool. */
   drain: boolean;
+  /** The dispatch guard: an absolute executable and its own arguments, run once per planned move (#4061); absent: no
+   *  guard, and nothing changes. */
+  dispatchGuard?: string[];
 }
 
 /** One thing wrong with a block: the field (null for the block as a whole) and why. */
@@ -45,7 +48,7 @@ export const SEAT_POOL_DEFAULTS = {
   cooldownSeconds: 60,
 } as const;
 
-const KEYS = ["max", "min", "dispatch_after_s", "idle_grace_s", "cooldown_s", "dispatch_tag", "cwd_template", "drain"] as const;
+const KEYS = ["max", "min", "dispatch_after_s", "idle_grace_s", "cooldown_s", "dispatch_tag", "cwd_template", "drain", "dispatch_guard"] as const;
 const KNOWN_KEYS: ReadonlySet<string> = new Set(KEYS);
 
 function isMapping(value: unknown): value is Record<string, unknown> {
@@ -113,6 +116,16 @@ export function parsePoolBlock(raw: unknown): { ok: true; spec: SeatPoolSpec | n
   const drain = raw["drain"];
   if (drain !== undefined && typeof drain !== "boolean") problems.push({ field: "drain", reason: "must be true or false" });
 
+  // An argv, never a shell string: the executable by absolute path, then its own arguments.
+  const dispatchGuard = raw["dispatch_guard"];
+  if (dispatchGuard !== undefined) {
+    if (!Array.isArray(dispatchGuard) || dispatchGuard.length === 0 || !dispatchGuard.every((arg) => typeof arg === "string" && arg.length > 0)) {
+      problems.push({ field: "dispatch_guard", reason: "must be a non-empty list of non-empty strings: the command, then its arguments" });
+    } else if (!(dispatchGuard[0] as string).startsWith("/")) {
+      problems.push({ field: "dispatch_guard", reason: "the command must be an absolute path" });
+    }
+  }
+
   if (problems.length > 0) return { ok: false, problems };
   return {
     ok: true,
@@ -125,11 +138,12 @@ export function parsePoolBlock(raw: unknown): { ok: true; spec: SeatPoolSpec | n
       dispatchTag: (dispatchTag as string | undefined) ?? null,
       cwdTemplate: (cwdTemplate as string | undefined) ?? null,
       drain: (drain as boolean | undefined) ?? false,
+      ...(dispatchGuard !== undefined ? { dispatchGuard: [...(dispatchGuard as string[])] } : {}),
     },
   };
 }
 
-/** The spec form of a usable block, every field written (the optional text fields only when set). */
+/** The spec form of a usable block, every field written (the optional text fields and the guard only when set). */
 export function serializePoolBlock(spec: SeatPoolSpec): Record<string, unknown> {
   return {
     max: spec.max,
@@ -140,6 +154,7 @@ export function serializePoolBlock(spec: SeatPoolSpec): Record<string, unknown> 
     ...(spec.dispatchTag !== null ? { dispatch_tag: spec.dispatchTag } : {}),
     ...(spec.cwdTemplate !== null ? { cwd_template: spec.cwdTemplate } : {}),
     drain: spec.drain,
+    ...(spec.dispatchGuard !== undefined ? { dispatch_guard: [...spec.dispatchGuard] } : {}),
   };
 }
 
@@ -161,18 +176,23 @@ export function storedPoolText(block: SeatPoolNodeBlock): string {
   return text;
 }
 
+/** Why a stored `nodes.pool` value can't be read at all: it isn't text. */
+export const STORED_POOL_NOT_TEXT = "pool: the stored value is not JSON text";
+/** Why a stored `nodes.pool` value can't be read at all: it isn't JSON. */
+export const STORED_POOL_NOT_JSON = "pool: the stored value is not valid JSON";
+
 /**
  * Reads `nodes.pool`. NULL is no pool. A block that can't be read comes back as stored, with why, and never throws:
  * it holds the pool rather than removing it.
  */
 export function parseStoredPoolBlock(stored: unknown): StoredSeatPool | undefined {
   if (stored === undefined || stored === null) return undefined;
-  if (typeof stored !== "string") return { raw: stored, error: "pool: the stored value is not JSON text" };
+  if (typeof stored !== "string") return { raw: stored, error: STORED_POOL_NOT_TEXT };
   let parsed: unknown;
   try {
     parsed = JSON.parse(stored);
   } catch {
-    return { raw: stored, error: "pool: the stored value is not valid JSON" };
+    return { raw: stored, error: STORED_POOL_NOT_JSON };
   }
   const read = parsePoolBlock(parsed);
   if (!read.ok) {
@@ -180,6 +200,21 @@ export function parseStoredPoolBlock(stored: unknown): StoredSeatPool | undefine
   }
   if (read.spec === null) return { raw: parsed, error: "pool: the stored block is empty" };
   return { spec: read.spec };
+}
+
+/**
+ * The advisories a launch from stored state reports for the block stored on a node, in the load's form:
+ * `<member> pool.<field>: <reason>; pool not used`, one per problem. A value that can't be read at all (not text,
+ * not JSON) and an empty block give one line with the read error. No block, or a usable one, gives none.
+ */
+export function storedPoolAdvisories(member: string, stored: StoredSeatPool | undefined): string[] {
+  if (stored === undefined || "spec" in stored) return [];
+  if (stored.error === STORED_POOL_NOT_TEXT || stored.error === STORED_POOL_NOT_JSON) {
+    return [`${member} ${stored.error}; pool not used`];
+  }
+  const read = parsePoolBlock(stored.raw);
+  if (!read.ok) return poolProblemAdvisories(member, read.problems);
+  return [`${member} ${stored.error}; pool not used`];
 }
 
 /** What a re-applied member writes to its node: a block, null to clear (`pool: {}`), or undefined to leave it. */

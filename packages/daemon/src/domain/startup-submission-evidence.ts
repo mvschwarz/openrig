@@ -19,9 +19,46 @@ const PERCENT = String.raw`(?:100|[1-9]?\d)%`;
 const CONTEXT_NOTICE = String.raw`(?:(?:${PERCENT} until auto-compact|auto-compact is next|${PERCENT} context used)`
   + String.raw`(?: · \/model [A-Za-z0-9._\[\]-]+)?`
   + String.raw`|Context low \(${PERCENT} remaining\)(?: · (?:\/compact to free up space|\/model [A-Za-z0-9._\[\]-]+))?)`;
-// Only a known effort hint, installed-update notice, auto-update failure or context warning may share the paste-hint
-// row. A wide pane draws the failure there in full; a narrow one gives it its own row, skipped as a status warning.
-const PASTE_HINT = new RegExp(String.raw`^paste again to expand(?:\s{2,}(?:[◐●○◑◒◓] (?:low|medium|high|xhigh|max) · \/effort|✔ Update installed · (?:\/restart to apply|Restart to (?:apply|update))|✘ Auto-update failed(?:: [^·\r\n]+)? · Run claude doctor|✘ Auto-update failed · Try claude doctor or (?:npm i -g @anthropic-ai\/claude-code|cd ~\/\.claude\/local && npm update @anthropic-ai\/claude-code)|${CONTEXT_NOTICE}))?$`);
+export const CLAUDE_CLEAR_HINT = /^new task\? \/clear to save \d+(?:\.\d+)?k tokens$/;
+// Claude can leave these noninteractive warnings BELOW the input box and mode bar.
+// Recognize the complete input block, never a warning or historical prompt alone.
+export const CLAUDE_STATUS_WARNINGS = [
+  /^✘ Auto-update failed(?:: [^·\r\n]+)? · Run claude doctor$/,
+  /^✘ Auto-update failed · Try claude doctor or (?:npm i -g @anthropic-ai\/claude-code|cd ~\/\.claude\/local && npm update @anthropic-ai\/claude-code)$/,
+  /^✘ Auto-update failed · Try claude doctor or npm i -g @anthropic-ai\/claude-c…$/,
+  /^tmux focus-events off · add 'set -g focus-events on' to ~\/\.tmux\.conf and re…$/,
+  /^You've used (?:\d|[1-9]\d)% of your weekly limit · resets \d{1,2}(?::\d{2})?(?:am|pm) \(UTC\)$/,
+  // #1641: Claude 2.1.293's update banner, whatever installer it names.
+  /^Update available! Run: \S.*$/,
+  // The context hint, as Claude prints it; reported as the last line below the mode bar on one seat.
+  CLAUDE_CLEAR_HINT,
+  /^~\d+(?:\.\d+)?k uncached · \/clear to start fresh$/,
+  // After Claude installs an update: "/restart to apply" (a Claude seat, 2026-10-30), "Restart to apply", or
+  // "Restart to update" on its own row (Claude 2.1.319, #2605).
+  /^✔ Update installed · (?:\/restart to apply|Restart to (?:apply|update))$/,
+  // Claude 2.1.322 and 2.1.323, at the paste hint's right after a pasted prompt is submitted (OBS1 A/B frames, 11-28):
+  // the input box above is empty, and without this the draft-aware guard read it as unknown and held the next send.
+  /^Removed \d+ invisible characters? from your prompt$/,
+];
+// Claude can draw noninteractive UI rows after its mode footer. They do not
+// replace the composer and should only be skipped when they match a known row.
+export const CLAUDE_STATUS_DECORATIONS = [
+  /^\d[\d,]* tokens$/,
+  /^current: \d+(?:\.\d+){2} · latest: \d+(?:\.\d+){2} ✔ Update installed · Restart to update$/,
+  /^\/rc$/,
+];
+// Claude's Remote Control indicator, on its own row under the mode footer, in its other unselected labels (Claude Code
+// 2.1.316 to 2.1.332): connecting, active ("/rc" above once it has been seen a few times), reconnecting and failed. The
+// footer search skips these exact rows only. A selected indicator (↓) is drawn inverse with its "· <key> view" hint, and
+// Enter opens its panel, so it is never one of them. Not in STATUS_NOTICE: no frame shows one on the paste hint's row.
+export const CLAUDE_REMOTE_CONTROL_ROWS = [/^\/rc (?:connecting…|active|reconnecting|failed)$/];
+// Only a known effort hint, context warning, or a notice the reader knows on its own row (the lists above, each
+// `^…$`) may share the paste-hint row. A wide pane draws a notice there in full; a narrow one gives it its own row,
+// skipped as a status row, so a row clipped to that width (ending in `…`) never shares the hint's (#3231). Any other
+// right side, such as a draft's text, is not the hint (#2429).
+const STATUS_NOTICE = [...CLAUDE_STATUS_WARNINGS, ...CLAUDE_STATUS_DECORATIONS].filter(row => !row.source.endsWith("…$"))
+  .map(row => `(?:${row.source.slice(1, -1)})`).join("|");
+const PASTE_HINT = new RegExp(String.raw`^paste again to expand(?:\s{2,}(?:[◐●○◑◒◓] (?:low|medium|high|xhigh|max) · \/effort|${STATUS_NOTICE}|${CONTEXT_NOTICE}))?$`);
 export const isClaudePasteHint = (line: string): boolean => PASTE_HINT.test(line.replace(VIM_MODE_PREFIX, ""));
 export const isComposerFooter = (line: string): boolean => {
   const bar = line.replace(VIM_MODE_PREFIX, "");
@@ -99,6 +136,7 @@ export const STARTUP_UNCONFIRMED_REASON = {
   unobservable: "the input box could not be observed",
   unclear: "the input box did not clearly show the prompt as submitted",
   retryRefused: "the guarded Enter retry did not go through",
+  notReported: "Claude did not report taking the prompt, though its input box read empty",
 } as const;
 
 /** Whether the composer holds only Claude's collapsed label for a paste with the expected text's newline count. */
@@ -118,6 +156,12 @@ export const STARTUP_SUBMIT_SETTLE_LOOKS = 25;
 // A prompt still staged after a guarded retry is retried again, up to this many retries in all, each after
 // the 200 ms look. Every retry is guarded: Enter goes in only while the composer holds exactly the text we typed.
 export const STARTUP_SUBMIT_RETRIES = 2;
+// A fresh Claude can lose its first startup Enter while it is still starting: the first look then finds the input box
+// empty because our paste hasn't drawn yet, and that reads as submitted (OBS1, 11-28: 3 of 40 0.7.25 starts read clear
+// there with the prompt left staged, and none of them reported a UserPromptSubmit hook; all 75 starts that did submit
+// reported one, a median of about 1.2 s after the identity prompt's Enter). So a fresh start's first send waits, at most this long, for this session's
+// own UserPromptSubmit hook before an empty input box counts as submitted, then looks again.
+export const STARTUP_SUBMIT_EVIDENCE_WAIT_MS = 8000;
 
 type ReadPane = () => Promise<string | null>;
 type Sleep = (ms: number) => Promise<void>;
@@ -182,7 +226,7 @@ export interface StartupSubmissionDiagnostic {
   /** Zero-based index in the authored action list, when applicable. */
   actionIndex?: number;
   /** `look` is set only when our collapsed paste was looked at again: 0 for the first look, n for the last. */
-  observations: Array<StartupSubmissionEvidence & { phase: "initial" | "guarded_retry" | "after_retry"; look?: number }>;
+  observations: Array<StartupSubmissionEvidence & { phase: "initial" | "guarded_retry" | "after_retry" | "after_submit_wait"; look?: number }>;
   /** Transport result only; ok does not assert model consumption. */
   retry: "not_run" | "ok" | "refused_or_failed" | "threw";
 }

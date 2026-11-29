@@ -7,6 +7,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unli
 import { resolveCodexDbPaths } from "./codex-thread-id.js";
 import { declaredRuntimeHomes } from "./seat-runtime-home.js";
 import type { ContextUsage, ContextUnknownReason } from "./types.js";
+import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import {
   contextUsageDirectory,
@@ -41,6 +42,7 @@ interface SidecarRaw {
     total_output_tokens?: number;
     current_usage?: unknown;
   };
+  configured_budget_tokens?: number | null;
   session_id?: string;
   session_name?: string;
   /** Managed seat generation inherited by the status-line collector. Lets consumers distinguish
@@ -65,6 +67,7 @@ interface ContextUsageRow {
   total_input_tokens: number | null;
   total_output_tokens: number | null;
   current_usage: string | null;
+  configured_budget_tokens: number | null;
   transcript_path: string | null;
   sampled_at: string | null;
   occupant_generation?: string | null;
@@ -212,6 +215,54 @@ export class ContextUsageStore {
     });
   }
 
+  /** Read a Pi seat's own spend from the usage entries its runner already posts, and normalize it. Pi posts no
+   *  context-window sample, so the window size is unknown here and usedPercentage stays null: the token
+   *  threshold and the burn series work from the cumulative counters, while a percent threshold honestly
+   *  cannot (absent, never invented). Only `origin = 'own'` entries count, and only the seat's CURRENT Pi
+   *  session: a fork's copied entries and an earlier launch are history, not this occupant's context.
+   *  Until an entry reaches this launch's start, report no_data; after a resumed conversation posts,
+   *  its whole session counts, including entries from before the relaunch. */
+  readPiUsageAndNormalize(input: { nodeId: string; seatSession: string; sessionStartedAt: string }): ContextUsage {
+    if (!hasPiUsageEntriesTable(this.db)) return this.unknownUsage("no_data");
+    const row = this.db
+      .prepare(
+        `SELECT pi_session_id AS piSessionId,
+                SUM(input_tokens + cache_read_tokens + cache_write_tokens) AS totalInput,
+                SUM(output_tokens) AS totalOutput,
+                MAX(entry_timestamp) AS sampledAt
+           FROM pi_usage_entries
+          WHERE seat_session = ? AND origin = 'own'
+            AND pi_session_id = (
+              SELECT pi_session_id FROM pi_usage_entries
+               WHERE seat_session = ? AND origin = 'own'
+               ORDER BY entry_timestamp DESC, id DESC LIMIT 1)
+          GROUP BY pi_session_id`,
+      )
+      .get(input.seatSession, input.seatSession) as
+        | { piSessionId: string; totalInput: number | null; totalOutput: number | null; sampledAt: string | null }
+        | undefined;
+    if (!row?.piSessionId || row.sampledAt === null) return this.unknownUsage("no_data");
+    if (Date.parse(row.sampledAt) < parseSqliteUtcMs(input.sessionStartedAt)) return this.unknownUsage("no_data");
+    return {
+      availability: "known",
+      reason: null,
+      source: "pi_usage_entries",
+      usedPercentage: null,
+      remainingPercentage: null,
+      contextWindowSize: null,
+      totalInputTokens: row.totalInput ?? 0,
+      totalOutputTokens: row.totalOutput ?? 0,
+      currentUsage: null,
+      transcriptPath: null,
+      sessionId: row.piSessionId,
+      sessionName: input.seatSession,
+      sampledAt: row.sampledAt,
+      fresh: this.isFresh(row.sampledAt),
+      clientCostEstimateUsd: null,
+      occupantGeneration: this.resolveOccupantGeneration?.(input.nodeId) ?? null,
+    };
+  }
+
   /** Resolve an explicitly selected native thread, even before its first token count. */
   readCodexTranscriptPath(threadId: string, codexHome?: string): string | null {
     return this.readCodexThread(threadId, codexHome)?.rollout_path ?? null;
@@ -250,6 +301,7 @@ export class ContextUsageStore {
       totalInputTokens: cw.total_input_tokens ?? null,
       totalOutputTokens: cw.total_output_tokens ?? null,
       currentUsage: this.normalizeCurrentUsage(cw.current_usage),
+      configuredBudget: configuredBudget(raw.configured_budget_tokens, cw.context_window_size, cw.current_usage),
       transcriptPath: raw.transcript_path ?? null,
       sessionId: raw.session_id ?? null,
       sessionName: raw.session_name ?? null,
@@ -312,8 +364,8 @@ export class ContextUsageStore {
         node_id, session_id, session_name, availability, reason, source,
         used_percentage, remaining_percentage, context_window_size,
         total_input_tokens, total_output_tokens, current_usage,
-        transcript_path, sampled_at, occupant_generation, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        transcript_path, sampled_at, occupant_generation, configured_budget_tokens, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(node_id) DO UPDATE SET
         session_id = excluded.session_id,
         session_name = excluded.session_name,
@@ -329,6 +381,7 @@ export class ContextUsageStore {
         transcript_path = excluded.transcript_path,
         sampled_at = excluded.sampled_at,
         occupant_generation = excluded.occupant_generation,
+        configured_budget_tokens = excluded.configured_budget_tokens,
         updated_at = datetime('now')
     `).run(
       nodeId,
@@ -346,15 +399,21 @@ export class ContextUsageStore {
       usage.transcriptPath,
       usage.sampledAt,
       usage.occupantGeneration ?? null,
+      usage.configuredBudget?.tokens ?? null,
     );
   }
 
   /** Accepted runner events own current facts. The context table cannot revive a prior run or omitted component. */
   private runnerUsage(nodeId: string, sessionName: string): ContextUsage | null {
+    const seat = this.db.prepare(`SELECT n.runtime,s.session_name,s.created_at FROM nodes n JOIN sessions s ON s.node_id=n.id
+      WHERE n.id=? ORDER BY s.id DESC LIMIT 1`).get(nodeId) as { runtime: string | null; session_name: string; created_at: string } | undefined;
+    // Pi's posted entries own its cumulative spend, not the generic runner context observation or a cached row.
+    if (seat?.runtime === "pi") {
+      if (seat.session_name !== sessionName) return this.unknownUsage("session_mismatch");
+      return this.readPiUsageAndNormalize({ nodeId, seatSession: sessionName, sessionStartedAt: seat.created_at });
+    }
     if (!this.runnerObservations) return null;
-    const seat = this.db.prepare(`SELECT n.runtime,s.session_name FROM nodes n JOIN sessions s ON s.node_id=n.id
-      WHERE n.id=? ORDER BY s.id DESC LIMIT 1`).get(nodeId) as { runtime: string | null; session_name: string } | undefined;
-    // Preserve all existing built-in collectors; Pi has no native context collector here.
+    // Preserve all existing built-in collectors.
     if (!seat || !seat.runtime || ["claude-code", "codex", "omp", "terminal", "stub"].includes(seat.runtime)) return null;
     if (seat.session_name !== sessionName) return this.unknownUsage("session_mismatch");
     const read = this.runnerObservations.getRunnerObservation(nodeId, "context", { freshnessMs: FRESHNESS_THRESHOLD_MS, runtime: seat.runtime });
@@ -485,6 +544,8 @@ export class ContextUsageStore {
       totalInputTokens: row.total_input_tokens,
       totalOutputTokens: row.total_output_tokens,
       currentUsage: row.current_usage,
+      configuredBudget: row.source === "claude_statusline_json"
+        ? configuredBudget(row.configured_budget_tokens, row.context_window_size, row.current_usage) : null,
       transcriptPath: row.transcript_path,
       sessionId: row.session_id,
       sessionName: row.session_name,
@@ -586,4 +647,25 @@ function safeHomeDir(): string | null {
   } catch {
     return null;
   }
+}
+
+/** Derive a display-only ratio from the same sample as the raw percentage. */
+function configuredBudget(tokens: number | null | undefined, window: number | null | undefined, current: unknown): ContextUsage["configuredBudget"] {
+  if (typeof tokens !== "number" || !Number.isSafeInteger(tokens) || tokens <= 0 || tokens > 1000000
+    || typeof window !== "number" || !Number.isSafeInteger(window) || window <= 0 || tokens > window) return null;
+  let usage = current;
+  if (typeof usage === "string") {
+    try { usage = JSON.parse(usage); } catch { usage = null; }
+  }
+  let usedPercentage: number | null = null;
+  if (usage && typeof usage === "object" && !Array.isArray(usage)) {
+    const counts = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+      .map(key => (usage as Record<string, unknown>)[key]);
+    if (counts.every((count): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0)) {
+      const used = counts.reduce((sum, count) => sum + count, 0);
+      // Null/all-zero samples occur after compaction before the next response.
+      if (Number.isSafeInteger(used) && used > 0) usedPercentage = Math.round(used / tokens * 100);
+    }
+  }
+  return { tokens, usedPercentage, source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW" };
 }

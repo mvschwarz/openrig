@@ -6,7 +6,7 @@ import { createProofPolicyRead, readMissionReadiness, readProjectReadinessAsync 
 import { lifecycleObligations } from "./lifecycle-obligations.js";
 import { renderWorkflowProjectCommand } from "./workflow-projector.js";
 import { QueueWakeRepository } from "./queue-wake-repository.js";
-import { readWithCurrentParkBoundary } from "./current-park-arm.js";
+import { localQueueWakeSource, readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isTypedGateBlocker } from "./queue-repository.js";
 // S27 (OPR.0.5.6.27) — the execution view: one JSON document answering the six
 // execution questions (who-where, sequencing, care-dial, done-ness-by-rung, park
@@ -270,8 +270,8 @@ function readMissionSlices(missionsRoot: string, mission: string): SliceFacts[] 
 }
 
 /** Locate the slice facts for a dep id, resolving out-of-mission deps to their
- *  own release dir by id prefix (OPR.0.5.5.x -> release-0.5.5). */
-function resolveDep(
+ *  own release dir by id prefix (OPR.0.5.5.x -> release-0.5.5). Exported for its test. */
+export function resolveDep(
   depId: string,
   current: SliceFacts[],
   missionsRoot: string | null,
@@ -281,7 +281,8 @@ function resolveDep(
   if (inMission) return inMission;
   if (cache.has(depId)) return cache.get(depId) ?? null;
   let found: SliceFacts | null = null;
-  const m = depId.match(/^OPR\.(\d+\.\d+\.\d+)\.\d+$/);
+  // Any project's prefix (dot-id's 2-3 uppercase letters), so a nested project's own release ids resolve too.
+  const m = depId.match(/^[A-Z]{2,3}\.(\d+\.\d+\.\d+)\.\d+$/);
   if (m && missionsRoot) {
     const releaseDir = `release-${m[1]}`;
     for (const s of readMissionSlices(missionsRoot, releaseDir)) {
@@ -510,6 +511,31 @@ function parseJsonStringList(value: unknown): string[] {
   }
 }
 
+/** #3616's read-back: a mission's planned arrangement as this view reads it (the same reader), for each active slice
+ *  of its composition. `missing` (no mission.yaml) and `malformed` are the view's own states, with its warning. */
+export function readPlannedArrangement(missionsRoot: string, mission: string):
+  | { state: "missing" }
+  | { state: "malformed"; warning: string }
+  | { state: "valid"; slices: Array<{ dir: string; id: string | null; wave: string | null; plannedOwners: Array<{ component: string; owner: string }>; dependsOn: string[] | null }> } {
+  const facts = readMissionSlices(missionsRoot, mission);
+  const arrangement = readArrangement(missionsRoot, mission, facts);
+  if (arrangement.state === "missing") return { state: "missing" };
+  if (arrangement.state === "malformed") return { state: "malformed", warning: arrangement.warning };
+  return {
+    state: "valid",
+    slices: [...arrangement.byDir].map(([dir, entry]) => {
+      const id = facts.find((slice) => slice.dir === dir)?.id;
+      return {
+        dir,
+        id: typeof id === "string" && id !== INDETERMINATE ? id : null,
+        wave: entry.wave ?? null,
+        plannedOwners: entry.plannedOwners.map(({ component, owner }) => ({ component, owner })),
+        dependsOn: entry.dependsOn ?? null,
+      };
+    }),
+  };
+}
+
 /** The manifest arrangement is optional. Missing means compatibility fallback;
  * malformed means the same fallback plus ONE named warning cell in `sources`.
  * A valid manifest becomes the ordering/wave/dependency authority. */
@@ -635,15 +661,17 @@ function readArrangement(missionsRoot: string, mission: string, slices: SliceFac
   }
 }
 
-function readWaveMap(db: Database.Database, missions: string[], projectIds?: readonly string[]): WaveMapData {
-  const missionWhere = missions.map(() => "tags LIKE ?").join(" OR ");
-  const row = db
-    .prepare(
-      `SELECT qitem_id, body, tags FROM queue_items
-        WHERE tags LIKE '%format:wave-map-v1%' AND (${missionWhere})
-        ORDER BY ts_created DESC`,
-    )
-    .all(...missions.map((mission) => `%mission:${mission}%`)) as Array<{ qitem_id: string; body: string | null; tags: string | null }>;
+/** The mission's wave-map row, chosen from the rows the candidate read already returned: those include every row whose
+ *  tags name the mission, so a second scan of the whole queue table isn't needed. Matching is case-insensitive, as LIKE
+ *  is, and the newest row wins. */
+function readWaveMap(candidates: readonly QueueRowLite[], missions: string[], projectIds?: readonly string[]): WaveMapData {
+  const needles = missions.map((mission) => `mission:${mission}`.toLowerCase());
+  const row = candidates
+    .filter((r) => {
+      const tags = r.tags?.toLowerCase() ?? "";
+      return tags.includes("format:wave-map-v1") && needles.some((needle) => tags.includes(needle));
+    })
+    .sort((a, b) => (a.ts_created < b.ts_created ? 1 : a.ts_created > b.ts_created ? -1 : 0));
   const selectedRow = row.find(r => missionTags(r.tags).some((t) => namesMission(t, missions)) && (!projectIds || belongsToProject(r.tags, projectIds)));
   if (!selectedRow?.body) return { rowId: INDETERMINATE, waves: [] };
   const block = selectedRow.body.match(WAVE_MAP_BLOCK);
@@ -672,9 +700,10 @@ interface ReviewDrop extends ReviewArtifactFact { slice: string | null }
 /** The legacy global registry, listed and parsed once per execution-view read. */
 interface ReviewRegistry { readable: boolean; drops: ReviewDrop[] }
 
-/** Files read, or time spent, before the registry read yields to the event loop. Both are soft. */
+/** Files read, or time spent, before projection work yields to the event loop. Both are soft:
+ * one synchronous file/SQLite read must finish before another request can run. */
 const REGISTRY_SLICE_FILES = 32;
-const REGISTRY_SLICE_MS = 8;
+const PROJECTION_SLICE_MS = 8;
 
 function readReviewDrop(file: string): ReviewDrop | null {
   let raw: string;
@@ -707,7 +736,7 @@ async function readReviewRegistry(rigsRoot: string): Promise<ReviewRegistry> {
     try { entries = fs.readdirSync(stateDir); } catch { continue; }
     for (const entry of entries.filter((e) => e.startsWith("review"))) {
       for (const file of listReviewFiles(path.join(stateDir, entry)) ?? []) {
-        if (read >= REGISTRY_SLICE_FILES || performance.now() - sliceStart >= REGISTRY_SLICE_MS) {
+        if (read >= REGISTRY_SLICE_FILES || performance.now() - sliceStart >= PROJECTION_SLICE_MS) {
           await new Promise<void>((resolve) => setImmediate(resolve));
           read = 0;
           sliceStart = performance.now();
@@ -767,6 +796,8 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   cataloguedProjectIds?: readonly string[];
   /** The selected project's former ids that can't apply, as the project read reports them. */
   aliasWarnings?: readonly string[];
+  /** The caller's request: once it's aborted (the client went away), the read stops at its next window. */
+  signal?: AbortSignal;
 }): Promise<Record<string, unknown>> {
   const projectionStarted = performance.now();
   const membershipIds = opts?.project ? (opts.projectIds ?? [opts.project]) : undefined;
@@ -847,11 +878,13 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   const candidateRead = cooperativeFile === null
     ? null
     : await readRowsCooperatively<QueueRowLite>(cooperativeFile, "queue_items",
-      `${candidateSelect} WHERE queue_items.rowid > ? AND queue_items.rowid <= ? AND (${missionWhere})`, candidateBinds);
+      `${candidateSelect} WHERE queue_items.rowid > ? AND queue_items.rowid <= ? AND (${missionWhere})`, candidateBinds,
+      undefined, undefined, { signal: opts?.signal });
   const candidateRows = candidateRead
     ? candidateRead.rows
     : deps.db.prepare(`${candidateSelect} WHERE (${missionWhere})`).all(...candidateBinds) as QueueRowLite[];
   const candidateMs = performance.now() - candidateStarted;
+  opts?.signal?.throwIfAborted();
 
   const missionRows = candidateRows.filter(row => mission === INDETERMINATE || rowBindsToMission(row.tags, missionRefs));
   const rows = missionRows.filter(row => !membershipIds || belongsToProject(row.tags, membershipIds));
@@ -904,7 +937,12 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   );
   const isExternalPark = (r: QueueRowLite): boolean =>
     r.state === "blocked" && isTypedGateBlocker(r.blocked_on) && r.blocked_on!.startsWith("external:");
+  let rowSliceStart = performance.now();
   for (const r of rows.filter((r) => r.state === "in-progress" || (isExternalPark(r) && !activeSlices.has(sliceKey(sliceOfRow(r) ?? ""))))) {
+    if (performance.now() - rowSliceStart >= PROJECTION_SLICE_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      rowSliceStart = performance.now();
+    }
     const slice = sliceOfRow(r);
     if (!slice) continue;
     const wtMatch = r.body?.match(WORKTREE_LINE);
@@ -972,7 +1010,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   // ---- arrangement authority: mission/slice YAML, with legacy EC-2 fallback ----
   const waveMap = mission === INDETERMINATE
     ? { rowId: INDETERMINATE as Indeterminate, waves: [] }
-    : readWaveMap(deps.db, missionReferences(missionsRoot, mission), membershipIds);
+    : readWaveMap(candidateRows, missionReferences(missionsRoot, mission), membershipIds);
   const arrangement = missionsRoot && mission !== INDETERMINATE
     ? readArrangement(missionsRoot, mission, slices)
     : null;
@@ -1288,55 +1326,60 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
   });
 
   // ---- Q5 park honesty ----
-  const q5 = rows
-    .filter((r) => r.state === "blocked" || (r.claimed_at && ["in-progress", "pending"].includes(r.state)))
-    .map((r) => {
-      const activity = deps.seatActivity?.getSeatStateBySession(r.destination_session);
-      const pickup = derivePickup({
-        // As in Q1: a blocked row is parked before its history is read; its armed wake is still looked up below.
-        lastMeaningfulAt: r.state === "blocked" ? undefined : lastMeaningfulTransition(deps.db, r.qitem_id)?.at,
-        activity: activity?.activity, needsInput: activity?.needsInput.count, needsInputReason: activity?.needsInput.reason,
-        backgroundWork: activity?.backgroundWork ?? null, compactionOwedSince: compactionOwedSinceOf(deps, r.destination_session),
-        state: r.state,
-        claimedAt: r.claimed_at,
-        lastHeartbeat: r.last_heartbeat,
-        postClaimMotionCount: Number(r.post_claim_motion ?? 0),
-        now: now(),
-      });
-      const wake = readWithCurrentParkBoundary(boundary => deps.db
-        .prepare(`SELECT w.wake_ref, w.phase FROM queue_transition_wakes w
-          WHERE w.qitem_id = ? AND w.phase = 'armed'
-            AND w.transition_id = (SELECT MAX(a.transition_id) FROM queue_transition_wakes a
-              WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed')
-            ${boundary}
-          ORDER BY w.transition_id DESC LIMIT 1`)
-        .get(r.qitem_id)) as { wake_ref: string; phase: string } | undefined;
-      // park_kind is a CLOSED enum from the DESIGN: deliberate-with-wake |
-      // stalled | indeterminate. Nothing else may leak in (the live artifact
-      // once emitted 'working' here), and the enum member is lowercase.
-      let parkKind: "deliberate-with-wake" | "stalled" | "indeterminate";
-      if (pickup.state === "parked" && wake) {
-        parkKind = "deliberate-with-wake";
-      } else if (pickup.state === "stalled-after-claim" || pickup.stall) {
-        parkKind = "stalled";
-      } else {
-        parkKind = "indeterminate";
-      }
-      const ageMinutes = r.claimed_at ? Math.floor((now().getTime() - Date.parse(r.claimed_at)) / 60_000) : null;
-      return {
-        qitem_id: r.qitem_id,
-        pickup_state: pickup.state,
-        ...(pickup.evidence ? { pickup_evidence: pickup.evidence } : {}),
-        ...(pickup.stall ? { pickup_stall: pickup.stall } : {}),
-        park_kind: parkKind,
-        park_kind_basis: wake
-          ? `armed wake ${wake.wake_ref} on queue_transition_wakes`
-          : "no armed wake row (deliberate-park-without-wake vs strand is underivable here — rig parked owns wake diagnosis)",
-        wake_target: wake?.wake_ref ?? null,
-        age_minutes: ageMinutes,
-        source: { qitem_id: r.qitem_id },
-      };
+  const localWakes = localQueueWakeSource(deps.db);
+  const q5 = [];
+  rowSliceStart = performance.now();
+  for (const r of rows.filter((r) => r.state === "blocked" || (r.claimed_at && ["in-progress", "pending"].includes(r.state)))) {
+    if (performance.now() - rowSliceStart >= PROJECTION_SLICE_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      rowSliceStart = performance.now();
+    }
+    const activity = deps.seatActivity?.getSeatStateBySession(r.destination_session);
+    const pickup = derivePickup({
+      // As in Q1: a blocked row is parked before its history is read; its armed wake is still looked up below.
+      lastMeaningfulAt: r.state === "blocked" ? undefined : lastMeaningfulTransition(deps.db, r.qitem_id)?.at,
+      activity: activity?.activity, needsInput: activity?.needsInput.count, needsInputReason: activity?.needsInput.reason,
+      backgroundWork: activity?.backgroundWork ?? null, compactionOwedSince: compactionOwedSinceOf(deps, r.destination_session),
+      state: r.state,
+      claimedAt: r.claimed_at,
+      lastHeartbeat: r.last_heartbeat,
+      postClaimMotionCount: Number(r.post_claim_motion ?? 0),
+      now: now(),
     });
+    const wake = readWithCurrentParkBoundary(boundary => deps.db
+      .prepare(`SELECT w.wake_ref, w.phase FROM ${localWakes} w
+        WHERE w.qitem_id = ? AND w.phase = 'armed'
+          AND w.transition_id = (SELECT MAX(a.transition_id) FROM ${localWakes} a
+            WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed')
+          ${boundary}
+        ORDER BY w.transition_id DESC LIMIT 1`)
+      .get(r.qitem_id)) as { wake_ref: string; phase: string } | undefined;
+    // park_kind is a CLOSED enum from the DESIGN: deliberate-with-wake |
+    // stalled | indeterminate. Nothing else may leak in (the live artifact
+    // once emitted 'working' here), and the enum member is lowercase.
+    let parkKind: "deliberate-with-wake" | "stalled" | "indeterminate";
+    if (pickup.state === "parked" && wake) {
+      parkKind = "deliberate-with-wake";
+    } else if (pickup.state === "stalled-after-claim" || pickup.stall) {
+      parkKind = "stalled";
+    } else {
+      parkKind = "indeterminate";
+    }
+    const ageMinutes = r.claimed_at ? Math.floor((now().getTime() - Date.parse(r.claimed_at)) / 60_000) : null;
+    q5.push({
+      qitem_id: r.qitem_id,
+      pickup_state: pickup.state,
+      ...(pickup.evidence ? { pickup_evidence: pickup.evidence } : {}),
+      ...(pickup.stall ? { pickup_stall: pickup.stall } : {}),
+      park_kind: parkKind,
+      park_kind_basis: wake
+        ? `armed wake ${wake.wake_ref} on queue_transition_wakes`
+        : "no armed wake row (deliberate-park-without-wake vs strand is underivable here — rig parked owns wake diagnosis)",
+      wake_target: wake?.wake_ref ?? null,
+      age_minutes: ageMinutes,
+      source: { qitem_id: r.qitem_id },
+    });
+  }
 
   // ---- Q6 parallelism health ----
   const inProgressSeats = new Set(rows.filter((r) => r.state === "in-progress").map((r) => physicalSessionName(deps.db, r.destination_session)));

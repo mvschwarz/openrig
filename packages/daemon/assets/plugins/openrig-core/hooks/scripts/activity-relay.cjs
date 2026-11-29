@@ -64,6 +64,17 @@ function conversationFields(providerPayload, env) {
   };
 }
 
+// #3513: the Remote Control session Claude Code is connected to, which it sets in its hook subprocesses as
+// CLAUDE_CODE_BRIDGE_SESSION_ID while Remote Control is connected (documented from v2.1.199). A well-formed id is
+// reported as is; an unset or empty variable as null (the daemon counts that as a disconnect only for a conversation
+// that earlier reported a session); a malformed value is left out, as no claim. Claude seats only.
+function remoteControlFields(runtime, env) {
+  if (runtime !== "claude-code") return {};
+  const value = firstString(env.CLAUDE_CODE_BRIDGE_SESSION_ID);
+  if (value === null) return { remoteControlSessionId: null };
+  return /^session_[A-Za-z0-9]{1,128}$/.test(value) ? { remoteControlSessionId: value } : {};
+}
+
 // The prompt the harness received at UserPromptSubmit, as a fingerprint and byte length, with Claude's own prompt id
 // when it sends one: enough for the daemon to match it to a message OpenRig wrote, without the prompt leaving this
 // process. Any other event, or a prompt that isn't a string, adds nothing.
@@ -76,6 +87,41 @@ function promptBoundaryFields(hookEvent, providerPayload) {
     promptBytes: bytes.length,
     ...(nativePromptId && /^[A-Za-z0-9_-]{1,128}$/.test(nativePromptId) ? { nativePromptId } : {}),
   };
+}
+
+/** JSON with every object's keys sorted, so the same value reads the same however a harness ordered its keys. */
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+/** One Claude tool call's fingerprint: its conversation, its actor (the main session or a subagent), its tool and its exact
+ *  input, hashed. Claude's PermissionRequest carries no tool-call id, so this is how a permission ask and the tool call that
+ *  later completes are matched: by content, within one conversation. The permission-answer hook computes the same value for
+ *  its ask. Only the hash leaves this process. */
+function claudeToolCallFingerprint(sessionId, agentId, toolName, toolInput) {
+  if (typeof sessionId !== "string" || !sessionId || typeof toolName !== "string" || !toolName) return null;
+  const key = `${sessionId}\0${typeof agentId === "string" && agentId ? agentId : "main"}\0${toolName}\0${canonicalJson(toolInput)}`;
+  return crypto.createHash("sha256").update(key, "utf8").digest("hex").slice(0, 32);
+}
+
+// A Claude PostToolBatch: the fingerprint of each tool call in the batch (at most 64), so the daemon can tell a waiting
+// permission ask that its tool call completed (answered in the seat's terminal). No tool input or result leaves the relay.
+function toolCallFingerprintFields(runtime, hookEvent, providerPayload) {
+  if (runtime !== "claude-code" || hookEvent !== "PostToolBatch" || !Array.isArray(providerPayload.tool_calls)) return {};
+  try {
+    const sessionId = firstString(providerPayload.session_id);
+    const agentId = firstString(providerPayload.agent_id);
+    const fingerprints = providerPayload.tool_calls.slice(0, 64)
+      .map((call) => call && typeof call === "object" ? claudeToolCallFingerprint(sessionId, agentId, call.tool_name, call.tool_input) : null)
+      .filter(Boolean);
+    return fingerprints.length ? { toolCallFingerprints: fingerprints } : {};
+  } catch {
+    return {};
+  }
 }
 
 // The route this run reports by, so the daemon can count one event once per route: "plugin" for the plugin's hook
@@ -114,6 +160,16 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
       relayRoute: argv.includes("--from-plugin") ? "plugin" : "managed" };
   }
 
+  if (runtime === "claude-code" && (hookEvent === "Elicitation" || hookEvent === "ElicitationResult")) {
+    // Observation and settlement only: the server's message, schema, form fields and the person's response never leave
+    // the relay, and nothing is returned to answer, cancel or change the request.
+    const actor = providerPayload.agent_id;
+    return { sessionName, nodeId, runtime, generation, hookEvent,
+      ...(actor == null ? { hookAgentId: null }
+        : typeof actor === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(actor) ? { hookAgentId: actor } : {}),
+      occurredAt: now().toISOString(), relayRoute: argv.includes("--from-plugin") ? "plugin" : "managed" };
+  }
+
   // StopFailure has a typed error field. Never infer it from rendered error text,
   // a tool name, or another event's subtype; those are not provider failures.
   const subtype = runtime === "claude-code" && hookEvent === "StopFailure"
@@ -142,10 +198,12 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
       ? { hookAgentId: firstString(providerPayload.agent_id) } : {}),
     turnId: firstString(providerPayload.turn_id, providerPayload.turnId),
     ...promptBoundaryFields(hookEvent, providerPayload),
+    ...toolCallFingerprintFields(runtime, hookEvent, providerPayload),
     occurredAt: now().toISOString(),
     relayRoute: argv.includes("--from-plugin") ? "plugin" : "managed",
     ...limitResetField(runtime, hookEvent, subtype, providerPayload, now),
     ...conversationFields(providerPayload, env),
+    ...remoteControlFields(runtime, env),
   };
 }
 
@@ -399,6 +457,7 @@ function buildSessionIdentityPayload(providerPayload, env = process.env, now = (
     ...(transcriptPathPresent ? { transcriptPath: providerPayload.transcript_path } : {}),
     claudeHook: firstString(env.CLAUDE_PROJECT_DIR) !== null,
     occurredAt: now().toISOString(),
+    ...remoteControlFields(runtime, env),
   };
 }
 
@@ -536,6 +595,7 @@ if (require.main === module) {
 module.exports = {
   buildOpenRigPayload,
   claudeLimitResetAt,
+  claudeToolCallFingerprint,
   claimFirstLaunchHook,
   buildSessionIdentityPayload,
   parseJson,

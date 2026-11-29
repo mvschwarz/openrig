@@ -13,7 +13,7 @@ import type {
   RungTrust,
 } from "./activity-taxonomy.js";
 import { COMMUNITY_HARNESS_RUNG_INVENTORY, COMMUNITY_RUNNER_RUNG_INVENTORY, EVIDENCE_RUNG_RANK, runtimeRungInventory } from "./activity-taxonomy.js";
-import { recordedRunner, sessionCommunityHarnessSelect, sessionCommunityRunnerSelect } from "./session-registry.js";
+import { recordedActivityHooks, recordedRunner, sessionActivityHooksSelect, sessionCommunityHarnessSelect, sessionCommunityRunnerSelect } from "./session-registry.js";
 import { hookPrecedes } from "./agent-activity-store.js";
 import type { SeatStructuralActivityService, StructuralObservation } from "./seat-structural-activity-service.js";
 import { DEFAULT_STRUCTURAL_STALE_MS } from "./seat-structural-activity-service.js";
@@ -116,6 +116,10 @@ export interface SeatActivityServiceDeps {
   /** A runner seat's last recorded hook, restored when its inventory is declared with no hook evidence yet (after a
    *  daemon restart). Null when nothing qualifies: another generation or session, or nothing recorded. */
   restoreHookEvidence?: (seat: { seatNodeId: string; sessionName: string }, runtime: string) => ActivityEvidence | null;
+  /** The typed usage limit a seat still held when the daemon stopped, as the evidence its live report was, read when its
+   *  inventory is declared (after a restart). Null when none is in force; a throw means the store couldn't be read, or a limit
+   *  may be in force but its occupant can't be shown. */
+  restoreUsageLimitEvidence?: (seat: { seatNodeId: string; sessionName: string }, runtime: string) => ActivityEvidence | null;
 }
 
 export interface PollSeatOptions {
@@ -141,6 +145,8 @@ export class SeatActivityService {
 
   private readonly restoreHookEvidence: SeatActivityServiceDeps["restoreHookEvidence"] | null;
 
+  private readonly restoreUsageLimitEvidence: SeatActivityServiceDeps["restoreUsageLimitEvidence"] | null;
+
   constructor(deps: SeatActivityServiceDeps) {
     this.permissionPromptReader = deps.permissionPromptReader;
     this.permissionPromptChanged = deps.permissionPromptChanged;
@@ -151,6 +157,7 @@ export class SeatActivityService {
     this.now = deps.now ?? (() => new Date());
     this.selfReportReader = deps.selfReportReader ?? null;
     this.restoreHookEvidence = deps.restoreHookEvidence ?? null;
+    this.restoreUsageLimitEvidence = deps.restoreUsageLimitEvidence ?? null;
   }
 
   /**
@@ -189,6 +196,8 @@ export class SeatActivityService {
     if (lastActivityEpochSeconds === null) {
       const seatNodeId = this.sessionToSeat.get(paneId);
       const seat = seatNodeId ? this.ladder.get(seatNodeId) : undefined;
+      // The self-report is read, and retired, on every sweep, including one whose pane activity couldn't be read.
+      if (seat) this.consultSelfReport(paneId, seatNodeId!, seat);
       if (seat) this.arbitrate(seat);
       return null;
     }
@@ -223,7 +232,9 @@ export class SeatActivityService {
       const seat = this.ladder.get(seatNodeId);
       let codexFrameWorking = false;
       let codexFrameProofAt: string | undefined;
-      const frame = seat?.inventory?.runtime === "codex" && this.structuralActivity
+      // A declared-hooks community seat reads its prompt from the same structural frame as Codex (below).
+      const presetPrompt = seat?.inventory?.activityHooks !== undefined;
+      const frame = (seat?.inventory?.runtime === "codex" || presetPrompt) && this.structuralActivity
         ? this.structuralActivity.getStructuralActivity(paneId) : null;
       if (seat?.inventory?.runtime === "codex" && this.structuralActivity) {
         const capturedAt = frame ? Date.parse(frame.observedAt) : NaN;
@@ -251,25 +262,40 @@ export class SeatActivityService {
       // the working frame's boundary (captured after this seat's inventory began, and fresh), says whether a choice is
       // showing (1) or the composer is complete and empty (0). Any other frame (a draft, work, an unrecognised screen)
       // withdraws this source, so the prompt reads unknown again. A tracked tool approval keeps its own path.
-      if (seat?.inventory?.runtime === "codex" && this.structuralActivity) {
-        const prompt = frame && this.codexFrameQualifies(seat, frame.captureStartedAt, frame.pane, "required")
-          ? codexPromptObservation(frame, paneId) : null;
+      // A declared-hooks community seat reports the recognizer's dialog reading under its own source, on the same boundary
+      // with its pane checked only where known (a plain preset has no verified native process); a frame showing no dialog
+      // withdraws it. It decides only while it is also newer than the seat's latest hook (arbitrate).
+      if (seat && (seat.inventory?.runtime === "codex" || presetPrompt) && this.structuralActivity) {
+        const sourceId = presetPrompt ? PRESET_STRUCTURAL_PROMPT_SOURCE : CODEX_STRUCTURAL_PROMPT_SOURCE;
+        const prompt = frame && this.codexFrameQualifies(seat, frame.captureStartedAt, frame.pane, presetPrompt ? "if-known" : "required")
+          ? presetPrompt ? presetPromptObservation(frame) : codexPromptObservation(frame, paneId) : null;
         if (prompt) {
           seat.structuralPrompt = { freshMs: Date.parse(frame!.checkedAt ?? frame!.observedAt),
-            startedMs: Date.parse(frame!.captureStartedAt!), pane: frame!.pane! };
-          this.reportEvidence({ seatNodeId, sessionName: paneId, rung: "needs-input-chrome", sourceId: CODEX_STRUCTURAL_PROMPT_SOURCE,
+            startedMs: Date.parse(frame!.captureStartedAt!), ...(frame!.pane ? { pane: frame!.pane } : {}) };
+          this.reportEvidence({ seatNodeId, sessionName: paneId, rung: "needs-input-chrome", sourceId,
             seq, observedAt: prompt.observedAt, needsInput: prompt.needsInput });
-        } else if (seat.sources.delete(CODEX_STRUCTURAL_PROMPT_SOURCE)) {
+        } else if (seat.sources.delete(sourceId)) {
           seat.structuralPrompt = undefined;
           this.arbitrate(seat);
         }
       }
-      if (this.selfReportReader && seat?.inventory?.rungs.some((r) => r.rung === "self-report")) {
-        const evd = this.selfReportReader(paneId, seatNodeId);
-        if (evd) this.reportEvidence(evd); // null = unreadable ⇒ the rung simply stales
-      }
+      if (seat) this.consultSelfReport(paneId, seatNodeId, seat);
     }
     return record;
+  }
+
+  /** The self-report rung, for a seat whose inventory staffs it. Unread on two sweeps running (no file for this seat,
+   *  unknown status), its last report retires, so the rungs below decide. One unread sweep, such as a file read
+   *  mid-write, keeps it. */
+  private consultSelfReport(paneId: string, seatNodeId: string, seat: SeatLadderState): void {
+    if (!this.selfReportReader || !seat.inventory?.rungs.some((r) => r.rung === "self-report")) return;
+    const evd = this.selfReportReader(paneId, seatNodeId);
+    seat.selfReportUnread = evd ? 0 : (seat.selfReportUnread ?? 0) + 1;
+    // A report read from another file (the verified PID's own file after a name match, say) replaces the earlier file's:
+    // its timestamps don't continue that file's, so an older one must still be admitted. One file's own order still holds.
+    if (evd && seat.sources.get(CLAUDE_SELF_REPORT_SOURCE)?.latest.sourceFile !== evd.sourceFile) seat.sources.delete(CLAUDE_SELF_REPORT_SOURCE);
+    if (evd) this.reportEvidence(evd);
+    else if (seat.selfReportUnread >= 2 && seat.sources.delete(CLAUDE_SELF_REPORT_SOURCE)) this.arbitrate(seat);
   }
 
   private async pollPermissionPrompt(sessionName: string, canCapture = true): Promise<void> {
@@ -284,6 +310,7 @@ export class SeatActivityService {
     if (snapshot.length === 0) return;
     const permissionRevision = seat.permissionRevision;
     const occupant = seat.arbitrated.lastSwap;
+    const readStartedAt = this.now().toISOString();
     seat.permissionPolling = true;
     try {
       const visible = canCapture && this.permissionPromptReader
@@ -304,6 +331,7 @@ export class SeatActivityService {
         updated = true;
       }
       if (!updated) return;
+      seat.permissionReadStartedAt = readStartedAt;
       this.reportPermissionObservation(seatNodeId!, seat, "needs-input-chrome", this.now().toISOString(),
         !claude && visible === null ? "permission_request_unverified" : "permission_prompt");
     } finally {
@@ -384,8 +412,12 @@ export class SeatActivityService {
     seat.permissions.clear();
     seat.claudeToolBatches.clear();
     seat.permissionEvidence = null;
+    seat.usageLimit = null;
+    seat.lastWorkAt = null;
+    seat.usageLimitRestored = false;
     seat.pendingIdle = null;
     seat.contradictionSinceMs = null;
+    seat.hooksContradicted = false;
     seat.promotion.clear();
     seat.trust.clear();
     seat.inventory = null;
@@ -408,14 +440,15 @@ export class SeatActivityService {
       const rows = db.prepare(`
         SELECT s.session_name as session_name, n.id as node_id, n.runtime as runtime,
           COALESCE(b.attachment_type, 'tmux') as attachment_type, ${sessionCommunityHarnessSelect(db)} as community_harness,
-          ${sessionCommunityRunnerSelect(db)} as community_runner
+          ${sessionCommunityRunnerSelect(db)} as community_runner, ${sessionActivityHooksSelect(db)} as community_hooks
         FROM nodes n
         JOIN sessions s ON s.node_id = n.id
           AND s.id = (SELECT s2.id FROM sessions s2 WHERE s2.node_id = n.id ORDER BY s2.id DESC LIMIT 1)
         LEFT JOIN bindings b ON b.node_id = n.id
         WHERE s.status = 'running'
           AND s.session_name IS NOT NULL
-      `).all() as Array<{ session_name: string; node_id: string; runtime: string | null; attachment_type: string; community_harness: string | null; community_runner: number | null }>;
+      `).all() as Array<{ session_name: string; node_id: string; runtime: string | null; attachment_type: string; community_harness: string | null;
+        community_runner: number | null; community_hooks: string | null }>;
       const tmuxRows = rows.filter((r) => r.attachment_type === "tmux");
       const liveTmux = new Set(tmuxRows.map((r) => r.session_name));
       for (const pane of this.latestByPaneId.keys()) {
@@ -438,18 +471,23 @@ export class SeatActivityService {
       const identities = new SeatIdentityStore(db);
       for (const r of tmuxRows) {
         const known = this.ladder.get(r.node_id);
-        const inventory = runtimeRungInventory(r.runtime, r.community_harness, recordedRunner(r.community_runner));
+        const inventory = runtimeRungInventory(r.runtime, r.community_harness, recordedRunner(r.community_runner),
+          recordedActivityHooks(r.community_hooks));
         // A replacement occupant can keep the seat's session name; its own recorded app selection (or none) decides.
-        // A plain and a runner launch of the same app read differently, so a change between them re-declares too.
+        // A plain, a declared-hooks and a runner launch of the same app read differently, so a change between them
+        // (or in the declared hooks) re-declares too.
         const communityHarnessChanged = !!known && communityKind(known.inventory) !== communityKind(inventory);
         if (!known || known.inventory === null || known.sessionName !== r.session_name || communityHarnessChanged) {
           this.declareRungInventory({ seatNodeId: r.node_id, sessionName: r.session_name }, inventory);
           this.restoreDurableHook({ seatNodeId: r.node_id, sessionName: r.session_name }, inventory, r.runtime);
         }
-        if (r.runtime === "codex") {
+        // Once per current occupant, whichever path declared its inventory (a hook can arrive before the first sweep).
+        this.restoreUsageLimit({ seatNodeId: r.node_id, sessionName: r.session_name }, r.runtime);
+        if (r.runtime === "codex" || inventory.activityHooks) {
           // The occupant as OpenRig records it, from the identity reconciler's last verdict for this session: the
           // binding's pane it checked, and the pane process it verified as this session's Codex there. It follows
           // OpenRig's own in-place restart. No verdict (or a defensive read of a store without one) leaves both unknown.
+          // A community seat's process is never verified, so for a declared-hooks seat only its pane is known.
           const verdict = identities.getForNode(r.node_id);
           const current = verdict?.sessionName === r.session_name ? verdict : null;
           this.recordCodexOccupant(r.node_id, { paneId: current?.evidence.registeredPane ?? null,
@@ -526,8 +564,10 @@ export class SeatActivityService {
     seat.inventorySinceMs = this.now().getTime();
     // #2515: a new inventory is a new occupant boundary, so the copied prompt evidence from before it goes too.
     seat.sources.delete(CODEX_STRUCTURAL_PROMPT_SOURCE);
+    seat.sources.delete(PRESET_STRUCTURAL_PROMPT_SOURCE);
     seat.structuralPrompt = undefined;
     seat.trust.clear();
+    seat.hooksContradicted = false;
     for (const decl of inventory.rungs) seat.trust.set(decl.rung, decl.initialTrust);
     seat.promotion.clear();
     this.arbitrate(seat);
@@ -549,10 +589,15 @@ export class SeatActivityService {
     this.sessionToSeat.set(evidence.sessionName, evidence.seatNodeId);
     const prior = seat.sources.get(evidence.sourceId);
     if (prior && evidence.seq <= prior.latest.seq) return; // stale/reordered — dropped
-    // A durable source's posts can arrive out of their own order: an older boundary arriving later is dropped.
-    if (prior && this.durableBoundaries(seat, evidence.rung)
-        && hookPrecedes({ eventAt: evidence.observedAt, sourceSequence: evidence.sourceSequence },
-          { eventAt: prior.latest.observedAt, sourceSequence: prior.latest.sourceSequence })) return;
+    // Hook posts can arrive out of their own order (the seq above is arrival order): an older boundary arriving later is
+    // dropped. That's any post from a durable source, and a working or idle post from any hook source (a declared-hooks
+    // preset's included), so a late Stop can't make a seat mid-turn read idle. An attention post (a prompt, a usage limit)
+    // keeps its own ordering below.
+    if (prior && (this.durableBoundaries(seat, evidence.rung) || (evidence.rung === "lifecycle-hooks"
+        && (evidence.activity === "working" || evidence.activity === "idle-at-prompt")))
+        && [prior.latest, prior.latestActivity].some((newer) => newer
+          && hookPrecedes({ eventAt: evidence.observedAt, sourceSequence: evidence.sourceSequence },
+            { eventAt: newer.observedAt, sourceSequence: newer.sourceSequence }))) return;
     const runtime = seat.inventory?.runtime ?? "codex";
     const claude = runtime === "claude-code";
     const wasConfirmed = seat.arbitrated.needsInput.count > 0;
@@ -573,6 +618,21 @@ export class SeatActivityService {
       seat.permissions.clear();
       seat.permissionEvidence = null;
       seat.sources.delete(`${runtime}:permission-prompt`);
+    }
+    // A typed usage limit holds until a strictly newer turn starts: a working boundary from the hooks or the seat's own
+    // status. An idle prompt, a redraw or the limit's own menu is not a new turn. The rule holds in either arrival order:
+    // a limit older than a working boundary already seen never arms (relay posts can arrive out of order).
+    // Of two readable limits the newer one holds, so a late-arriving older report can't replace it (and a working boundary
+    // between them can't then end it); an unread placeholder from a restart gives way to any real one.
+    if (evidence.usageLimit) {
+      const held = seat.usageLimit;
+      const older = held !== null && !held.unread && Date.parse(evidence.observedAt) < Date.parse(held.observedAt);
+      if (!this.newerWorkSeen(seat, evidence.observedAt) && !older) {
+        seat.usageLimit = { rung: evidence.rung, observedAt: evidence.observedAt, resetsAt: evidence.usageLimit.resetsAt };
+      }
+    } else if (evidence.activity === "working" && (evidence.rung === "lifecycle-hooks" || evidence.rung === "self-report")) {
+      if (!seat.lastWorkAt || Date.parse(evidence.observedAt) > Date.parse(seat.lastWorkAt)) seat.lastWorkAt = evidence.observedAt;
+      if (seat.usageLimit && Date.parse(evidence.observedAt) > Date.parse(seat.usageLimit.observedAt)) seat.usageLimit = null;
     }
     seat.sources.set(evidence.sourceId, {
       latest: evidence,
@@ -617,8 +677,11 @@ export class SeatActivityService {
     seat.permissions.clear();
     seat.claudeToolBatches.clear();
     seat.permissionEvidence = null;
+    seat.usageLimit = null;
+    seat.lastWorkAt = null;
     seat.pendingIdle = null;
     seat.contradictionSinceMs = null;
+    seat.hooksContradicted = false;
     seat.promotion.clear();
     for (const rung of seat.trust.keys()) seat.trust.set(rung, "absent");
     seat.inventory = null;
@@ -629,6 +692,7 @@ export class SeatActivityService {
       needsInput: { count: 0, reason: null },
       needsInputEvidence: null,
       backgroundWork: null, // a new occupant never inherits the old one's shell
+      usageLimit: null, // nor the old one's usage limit
       decidedBy: null,
       seq: seat.arbitrated.seq + 1, // the swap IS a visible event
       changedAt: at,
@@ -660,6 +724,24 @@ export class SeatActivityService {
     if (!seat) return null;
     this.arbitrate(seat); // lazy re-evaluation picks up time-based expiry/caps
     return seat.arbitrated;
+  }
+
+  /** This oracle's pane check of a Codex seat's hook-raised permission requests, for the readers that would otherwise
+   *  hold the raw request hook until the turn's next hook (the wake ladder, the send gate). "blocked" while a request is
+   *  on screen or its pane can't be read; "unknown" until a read lands at least the grace after `raisedAt`, the latest
+   *  request hook (a same-turn request keeps its earlier entry); then "clear" when that read found no prompt, and came
+   *  after `after` when given. Null when no request is tracked: the caller keeps its own hook reading. */
+  codexPermissionState(seatNodeId: string, raisedAt?: string | null, after?: string): "blocked" | "clear" | "unknown" | null {
+    const seat = this.ladder.get(seatNodeId);
+    if (!seat || seat.retired || (seat.inventory?.runtime ?? "codex") !== "codex" || seat.permissions.size === 0) return null;
+    const requests = [...seat.permissions.values()];
+    if (requests.some(request => request.confirmed)) return "blocked";
+    // When the last read's capture began: a refusal or request during a slow capture comes after what it saw.
+    const readAt = Date.parse(seat.permissionReadStartedAt ?? "");
+    const raised = Date.parse(raisedAt ?? "");
+    if (requests.some(request => request.nextCheckMs === 0) || !Number.isFinite(readAt)
+        || (Number.isFinite(raised) && readAt < raised + PERMISSION_REQUEST_GRACE_MS)) return "unknown";
+    return after !== undefined && !(readAt > Date.parse(after)) ? "unknown" : "clear";
   }
 
   /** Wait-after-seq read primitive (T1 seam, exposed not consumed here): resolves when
@@ -705,6 +787,9 @@ export class SeatActivityService {
         permissionRevision: 0,
         permissionPolling: false,
         permissionEvidence: null,
+        usageLimit: null,
+        lastWorkAt: null,
+        usageLimitRestored: false,
         trust: new Map(),
         promotion: new Map(),
         contradictionSinceMs: null,
@@ -716,6 +801,7 @@ export class SeatActivityService {
           needsInput: { count: 0, reason: null },
           needsInputEvidence: null,
           backgroundWork: null,
+          usageLimit: null,
           decidedBy: null,
           seq: 0,
           changedAt: this.now().toISOString(),
@@ -836,6 +922,59 @@ export class SeatActivityService {
         && evidence.rung === "lifecycle-hooks") this.reportEvidence({ ...evidence, seq: 0 });
   }
 
+  /** After a daemon restart, a typed usage limit still in force holds again, as it did live. It's read once per seat,
+   *  whichever path declared its inventory, and held directly unless a strictly newer working boundary was already seen. A
+   *  store that can't be read, or a limit whose occupant can't be shown, leaves the seat unknown until a newer turn, never
+   *  working on an older report. Only Claude and Codex seats post a typed limit, and only they have a newer turn or a
+   *  banner to end that hold, so no other seat reads the store for one. */
+  private restoreUsageLimit(seat: { seatNodeId: string; sessionName: string }, seatRuntime: string | null): void {
+    const ladder = this.ladder.get(seat.seatNodeId);
+    if (!this.restoreUsageLimitEvidence || (seatRuntime !== "claude-code" && seatRuntime !== "codex") || !ladder
+        || ladder.retired || ladder.sessionName !== seat.sessionName || ladder.usageLimitRestored) return;
+    ladder.usageLimitRestored = true;
+    if (ladder.usageLimit) return; // a live limit already arrived
+    let evidence: ActivityEvidence | null;
+    try {
+      evidence = this.restoreUsageLimitEvidence(seat, seatRuntime);
+    } catch {
+      ladder.usageLimit = { rung: "lifecycle-hooks", observedAt: this.now().toISOString(), resetsAt: null, unread: true };
+      this.arbitrate(ladder);
+      return;
+    }
+    if (!evidence?.usageLimit || evidence.seatNodeId !== seat.seatNodeId || evidence.sessionName !== seat.sessionName) return;
+    // Held directly, as a live limit is, unless a strictly newer working boundary has already been seen; a newer idle hook
+    // isn't recovery. (Reporting it as seq-0 hook evidence would be dropped behind any live hook.)
+    if (this.newerWorkSeen(ladder, evidence.observedAt)) return;
+    ladder.usageLimit = { rung: evidence.rung, observedAt: evidence.observedAt, resetsAt: evidence.usageLimit.resetsAt };
+    this.arbitrate(ladder);
+  }
+
+  /** Whether the seat has already accepted a working boundary (hooks or its own status) strictly newer than `at`. */
+  private newerWorkSeen(seat: SeatLadderState, at: string): boolean {
+    return seat.lastWorkAt !== null && Date.parse(seat.lastWorkAt) > Date.parse(at);
+  }
+
+  /** A typed usage limit read outside the hook relay (Codex's banner, which the pane shows), held as a hook-rung limit is:
+   *  the seat reads unknown with the limit until a strictly newer turn starts. A seat already holding one keeps it: the
+   *  same limit is still showing. */
+  holdUsageLimit(sessionName: string, limit: { rung: EvidenceRungId; observedAt: string; resetsAt: string | null }): void {
+    const seatNodeId = this.sessionToSeat.get(sessionName);
+    const seat = seatNodeId ? this.ladder.get(seatNodeId) : undefined;
+    if (!seat || seat.retired || seat.sessionName !== sessionName || (seat.usageLimit && !seat.usageLimit.unread)) return;
+    seat.usageLimit = { rung: limit.rung, observedAt: limit.observedAt, resetsAt: limit.resetsAt };
+    this.arbitrate(seat);
+  }
+
+  /** A strictly newer observation that the limit is gone (Codex's banner no longer showing) ends the hold. */
+  releaseUsageLimit(sessionName: string, observedAt: string): void {
+    const seatNodeId = this.sessionToSeat.get(sessionName);
+    const seat = seatNodeId ? this.ladder.get(seatNodeId) : undefined;
+    if (!seat || seat.retired || seat.sessionName !== sessionName || !seat.usageLimit
+        || !(Date.parse(observedAt) > Date.parse(seat.usageLimit.observedAt))) return;
+    seat.usageLimit = null;
+    this.arbitrate(seat);
+  }
+
   /** Whether the seat's declared inventory says this rung's last boundary holds until the next one. */
   private durableBoundaries(seat: SeatLadderState, rung: EvidenceRungId): boolean {
     return seat.inventory?.rungs.some((r) => r.rung === rung && r.durableBoundaries === true) ?? false;
@@ -887,6 +1026,7 @@ export class SeatActivityService {
     }
     if (nowMs - seat.contradictionSinceMs > CROSS_RUNG_CONTRADICTION_WINDOW_MS) {
       seat.trust.set("lifecycle-hooks", "identity-only");
+      seat.hooksContradicted = true;
       seat.contradictionSinceMs = null;
       this.emitRungHealth(seat, "lifecycle-hooks", hook!.sourceId, "authoritative", "identity-only",
         `cross-rung contradiction: hook claims working while window-sampling sees idle-at-prompt beyond ${CROSS_RUNG_CONTRADICTION_WINDOW_MS / 1000}s — degraded to identity-only (a silently-dropping source can never stay authoritative)`);
@@ -937,11 +1077,15 @@ export class SeatActivityService {
     this.checkContradiction(seat);
     // #2515: the copied Codex prompt evidence holds only while its frame would: fresh, from this inventory, and from the
     // occupant's pane and process. Read here, so a getter, a failed window read, a new inventory or a new occupant sees
-    // it expire too.
+    // it expire too. A declared-hooks preset's holds the same way, its pane checked where known, and only while its
+    // capture started after the seat's latest hook: the next hook post outranks it at once.
     const prompt = seat.structuralPrompt;
+    const presetPrompt = seat.inventory?.activityHooks !== undefined;
+    const latestHookAt = presetPrompt ? Date.parse(this.latestByRung(seat, "lifecycle-hooks")?.observedAt ?? "") : NaN;
     if (prompt && (this.now().getTime() - prompt.freshMs >= DEFAULT_STRUCTURAL_STALE_MS || prompt.startedMs < seat.inventorySinceMs
-        || !this.fromCodexOccupant(seat, prompt.pane, "required"))) {
-      seat.sources.delete(CODEX_STRUCTURAL_PROMPT_SOURCE);
+        || (prompt.pane ? !this.fromCodexOccupant(seat, prompt.pane, presetPrompt ? "if-known" : "required") : !presetPrompt)
+        || prompt.startedMs <= latestHookAt)) {
+      seat.sources.delete(presetPrompt ? PRESET_STRUCTURAL_PROMPT_SOURCE : CODEX_STRUCTURAL_PROMPT_SOURCE);
       seat.structuralPrompt = undefined;
     }
     const candidate = this.rawCandidate(seat);
@@ -976,18 +1120,37 @@ export class SeatActivityService {
       }
     }
 
+    // A typed usage limit ended the last turn and no newer turn has started: nothing older says what the seat does now,
+    // and a limit is neither work nor rest, so the seat reads unknown with the limit and its stated reset beside it.
+    // A limit that couldn't be read back after a restart (unread) says only that: unknown, with no limit to show.
+    // The hooks' contradiction demotion is about their working claims (checkContradiction); a typed limit they posted is a
+    // separate claim and still holds through it. A rung that was never authoritative doesn't hold one.
+    const limitRung = seat.usageLimit?.rung;
+    const held = seat.usageLimit && (seat.usageLimit.unread || this.rungTrust(seat, seat.usageLimit.rung) === "authoritative"
+      || (limitRung === "lifecycle-hooks" && seat.hooksContradicted === true))
+      ? seat.usageLimit : null;
+    const usageLimit = held && !held.unread ? { rung: held.rung, observedAt: held.observedAt, resetsAt: held.resetsAt } : null;
+    if (held) {
+      nextActivity = "unknown";
+      decidedBy = usageLimit ? held.rung : null;
+    }
+
     // Codex permission hooks need probe confirmation after grace; Claude hooks latch
     // attention until a seen prompt disappears or the same actor's tool batch completes. Unavailable capture fails safe.
     // Other prompts retain their existing rung arbitration.
     const chrome = this.latestByRung(seat, "needs-input-chrome");
     const hooksEv = this.latestByRung(seat, "lifecycle-hooks");
     const selfEv = this.latestByRung(seat, "self-report");
+    // A known held limit outranks the seat's own status for needs-input, as its hook evidence does live: Claude's status
+    // reads "waiting" at the limit's own menu, which isn't a person's question. After a restart the limit is held with no
+    // hook evidence yet, so without this the menu read as needs-input. A limit that couldn't be read back (unread) leaves
+    // the status in charge, so a real question isn't hidden.
     const decider =
       chrome?.needsInput && this.rungTrust(seat, "needs-input-chrome") === "authoritative"
         ? chrome
         : hooksEv?.needsInput && this.rungTrust(seat, "lifecycle-hooks") === "authoritative"
           ? hooksEv
-          : selfEv?.needsInput && this.rungTrust(seat, "self-report") === "authoritative"
+          : selfEv?.needsInput && this.rungTrust(seat, "self-report") === "authoritative" && !usageLimit
             ? selfEv
             : null;
     const confirmedCount = [...seat.permissions.values()].filter(p => p.confirmed).length;
@@ -1013,13 +1176,15 @@ export class SeatActivityService {
     const changed = nextActivity !== seat.arbitrated.activity
       || needsInput.count !== seat.arbitrated.needsInput.count
       || needsInput.reason !== seat.arbitrated.needsInput.reason
-      || (needsInputEvidence?.rung ?? null) !== (seat.arbitrated.needsInputEvidence?.rung ?? null);
+      || (needsInputEvidence?.rung ?? null) !== (seat.arbitrated.needsInputEvidence?.rung ?? null)
+      || (usageLimit?.observedAt ?? null) !== (seat.arbitrated.usageLimit?.observedAt ?? null);
     seat.arbitrated = {
       ...seat.arbitrated,
       activity: nextActivity,
       needsInput,
       needsInputEvidence,
       backgroundWork,
+      usageLimit,
       decidedBy,
       seq: changed ? seat.arbitrated.seq + 1 : seat.arbitrated.seq,
       changedAt: changed ? this.now().toISOString() : seat.arbitrated.changedAt,
@@ -1065,19 +1230,34 @@ interface NeedsInputShape {
   reason: string | null;
 }
 
+/** The pane's own interactive prompts the structural recognizer reads: a picker or question, and a permission or
+ *  confirmation. A draft in the input box is not one. */
+const DIALOG_PROMPT_REASONS: ReadonlySet<string> = new Set(["selection_prompt", "permission_prompt", "hook_trust_gate"]);
 const CODEX_STRUCTURAL_PROMPT_SOURCE = "codex:structural-prompt";
+/** A declared-hooks community seat's dialog as the structural recognizer reads it. */
+const PRESET_STRUCTURAL_PROMPT_SOURCE = "community:structural-prompt";
+/** The Claude self-report rung's one source (`pid.json`, read by the sweep). */
+const CLAUDE_SELF_REPORT_SOURCE = "claude:pid-json";
 
 /** What a qualified Codex structural frame says about a prompt: a choice or permission prompt on screen (1), or a
  *  complete empty composer (0), observed at the capture's start. Null for anything else. */
 function codexPromptObservation(frame: StructuralObservation, sessionName: string):
   { observedAt: string; needsInput: NeedsInputShape } | null {
-  if (frame.state === "attention" && (frame.reason === "selection_prompt" || frame.reason === "permission_prompt")) {
+  if (frame.state === "attention" && DIALOG_PROMPT_REASONS.has(frame.reason ?? "")) {
     return { observedAt: frame.captureStartedAt!, needsInput: { count: 1, reason: frame.reason } };
   }
   if (frame.idleFrame?.runtime === "codex" && frame.idleFrame.sessionName === sessionName) {
     return { observedAt: frame.idleFrame.captureStartedAt, needsInput: { count: 0, reason: null } };
   }
   return null;
+}
+
+/** What a qualified frame of a declared-hooks community seat says: a picker or permission prompt on screen (1), observed
+ *  at the capture's start. Null for anything else, a draft in the input box included, which withdraws the source: a
+ *  person typing, or type-ahead during a long tool call, isn't a question, and the source never reads idle. */
+function presetPromptObservation(frame: StructuralObservation): { observedAt: string; needsInput: NeedsInputShape } | null {
+  return frame.state === "attention" && DIALOG_PROMPT_REASONS.has(frame.reason ?? "")
+    ? { observedAt: frame.captureStartedAt!, needsInput: { count: 1, reason: frame.reason } } : null;
 }
 
 /** One relay route's consecutive agreements toward promoting a trial rung. */
@@ -1093,18 +1273,31 @@ interface SeatLadderState {
   permissionRevision: number;
   permissionPolling: boolean;
   permissionEvidence: ArbitratedSeatState["needsInputEvidence"];
+  /** The typed usage limit that ended the last turn, held until a newer turn starts (see reportEvidence). */
+  usageLimit: { rung: EvidenceRungId; observedAt: string; resetsAt: string | null; unread?: true } | null;
+  /** The newest working boundary accepted from the hooks or the seat's own status: a limit older than it never arms. */
+  lastWorkAt: string | null;
+  /** Whether the current occupant's held limit has been read back after a restart (once, whoever declared first). */
+  usageLimitRestored: boolean;
+  /** When the last applied pane read of the permission requests began; read only by `codexPermissionState`. */
+  permissionReadStartedAt?: string;
   sessionName: string;
   retired: boolean;
   inventory: AdapterRungInventory | null;
   inventorySinceMs: number;
   /** The Codex occupant's pane and process as OpenRig records them, refreshed by the sweep (#2515). */
   occupant?: { paneId: string | null; pid: number | null };
-  /** What keeps the copied Codex prompt evidence valid where it's read: its frame's freshness, capture start and pane. */
-  structuralPrompt?: { freshMs: number; startedMs: number; pane: { id: string; pid: number } };
+  /** What keeps the copied prompt evidence valid where it's read: its frame's freshness, capture start and pane (always
+   *  named for Codex; a declared-hooks preset's capture may not name one). */
+  structuralPrompt?: { freshMs: number; startedMs: number; pane?: { id: string; pid: number } };
+  /** Sweeps in a row whose self-report read returned nothing. */
+  selfReportUnread?: number;
   sources: Map<string, { latest: ActivityEvidence; latestActivity: ActivityEvidence | null }>;
   trust: Map<EvidenceRungId, RungTrust>;
   promotion: Map<EvidenceRungId, Map<EvidenceRoute | "untagged", PromotionRun>>;
   contradictionSinceMs: number | null;
+  /** The hooks were demoted for contradicting the pane's idle (checkContradiction), until the next inventory or reset. */
+  hooksContradicted?: boolean;
   pendingIdle: { sinceMs: number; ticks: number; lastSeq: number } | null;
   waiters: SeatWaiter[];
   arbitrated: ArbitratedSeatState;
@@ -1127,7 +1320,9 @@ export const RUNG_PROMOTION_AGREEMENT_COUNT = 50;
 /** …spread over at least this window of production time. */
 export const RUNG_PROMOTION_MIN_WINDOW_MS = 60 * 60 * 1000;
 
-/** Which community inventory a seat has, if any: the reconcile pass re-declares when this changes for a session. */
-function communityKind(inventory: unknown): "runner" | "plain" | null {
+/** Which community inventory a seat has, if any: the reconcile pass re-declares when this changes for a session. A
+ *  declared-hooks seat's kind names its sorted hooks, so a changed declaration re-declares and an ordinary poll doesn't. */
+function communityKind(inventory: AdapterRungInventory | null): string | null {
+  if (inventory?.activityHooks) return `hooks:${inventory.activityHooks.join(",")}`;
   return inventory === COMMUNITY_RUNNER_RUNG_INVENTORY ? "runner" : inventory === COMMUNITY_HARNESS_RUNG_INVENTORY ? "plain" : null;
 }
