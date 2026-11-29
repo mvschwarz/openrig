@@ -24,7 +24,7 @@ import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { makeSeatPoolPolicy, seatPoolCanReceive, seatPoolRoom } from "../src/domain/policies/seat-pool.js";
 import { reconcileSeatPoolNode, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
 import {
-  makeSeatPoolExecutor, readSeatPoolAgents, seatPoolQueueEffects, type SeatPoolAddDeps, type SeatPoolComebackDeps,
+  makeSeatPoolExecutor, readSeatPoolAgents, readSeatPoolHold, seatPoolQueueEffects, type SeatPoolAddDeps, type SeatPoolComebackDeps,
   type SeatPoolExecutor, type SeatPoolExecutorDeps, type SeatPoolSeatStop, type SeatPoolDrainEffects,
 } from "../src/domain/seat-pool-executor.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
@@ -82,7 +82,7 @@ function idleState(nodeId: string): ArbitratedSeatState {
 /** A launch never returns: the daemon went away with it. */
 const never = () => new Promise<never>(() => {});
 
-function heldWorld(config: { dropSessionCallback?: boolean } = {}) {
+function heldWorld(config: { dropSessionCallback?: boolean; waitFailure?: boolean } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "seat-pool-held-")));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, "agents", "impl"), { recursive: true });
@@ -182,7 +182,12 @@ function heldWorld(config: { dropSessionCallback?: boolean } = {}) {
   const snapshotRepo = new SnapshotRepository(db);
   const checkpointStore = new CheckpointStore(db);
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry: sessions, eventBus: bus, snapshotRepo, checkpointStore });
+  const settlePool = vi.fn(async (rigId: string) => {
+    if (config.waitFailure) throw new Error("pool wait diagnostic control");
+    if (readSeatPoolHold(db, rigId).stoppedSeq !== null) await executor.idle(rigId);
+  });
   const restorer = new RestoreOrchestrator({
+    awaitSeatPoolSettlements: settlePool,
     db, rigRepo, sessionRegistry: sessions, eventBus: bus, snapshotRepo, snapshotCapture, checkpointStore, nodeLauncher,
     tmuxAdapter: tmux,
     claudeResume: {
@@ -370,7 +375,7 @@ function heldWorld(config: { dropSessionCallback?: boolean } = {}) {
   };
 
   return {
-    db, bus, rigRepo, slots, sessions, queue, activity, clock, panes, hooks, converge, launch, stopSeat, restorer, teardown, adapters, deps,
+    db, bus, rigRepo, slots, sessions, queue, activity, clock, panes, hooks, converge, launch, stopSeat, settlePool, restorer, teardown, adapters, deps,
     executor: () => executor, model, restart, notesOf, nodeOf, sessionsOf, latestOf, row, owners, eventsNaming, slotOf, holdOf, liveCount,
     launchesOf, personSession, serve, drain, afterCooldown, twoDrained, oneDrainedOneBusy, comeBack, heldS1,
   };
@@ -761,6 +766,156 @@ describe("seat-pool held comeback: deliberately late s2 after down (#4095)", () 
     expect(w.launchesOf("dev.impl-s1")).toBe(1);
     expect(up.ok ? up.result.keptDown : undefined).toContainEqual(
       expect.objectContaining({ nodeId: s2.nodeId, reason: "drained pool agent, not started" }));
+  });
+});
+
+describe("immediate up:", () => {
+  it("snapshot wait: returns for an empty rig and excludes a chain issued after entry", async () => {
+    const w = heldWorld();
+    const { m } = await w.twoDrained();
+    // No in-flight chain: return now, rather than watching the empty pool for future work.
+    await w.executor().idle(m.rigId);
+    w.hooks.adapters = id => id === "dev.impl-s1" ? {} : undefined;
+    let firstEntered!: () => void, releaseFirst!: () => void, firstFinished!: () => void, releaseFuture!: () => void;
+    const entered = new Promise<void>(resolve => { firstEntered = resolve; });
+    const gate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const finished = new Promise<void>(resolve => { firstFinished = resolve; });
+    const futureGate = new Promise<void>(resolve => { releaseFuture = resolve; });
+    w.hooks.beforeLaunch = async id => { if (id === "dev.impl-s2") { firstEntered(); await gate; } };
+    const comeback = w.executor().comeback!;
+    w.executor().comeback = async request => {
+      try { await comeback(request); }
+      finally { if (request.logicalId === "dev.impl-s2") firstFinished(); }
+    };
+    await w.row(m.session);
+    // The first cycle settles s1 as held; the helper's second cycle issues s2.
+    const initialComeback = w.comeBack(m);
+    await entered;
+    let snapshotDone = false, allDone = false, futureEntered = false;
+    const snapshot = w.executor().idle(m.rigId).then(() => { snapshotDone = true; });
+    const converge = w.converge.getMockImplementation()!;
+    w.converge.mockImplementation(async (rigId, op, rigRoot, opts) => {
+      futureEntered = true;
+      await futureGate;
+      return converge(rigId, op, rigRoot, opts);
+    });
+    let all: Promise<void> | undefined;
+    let observed: { snapshotDone: boolean; allDone: boolean } | undefined;
+    try {
+      // A second request and room for a third agent cause another real executor chain after the wait began.
+      w.rigRepo.setNodePool(m.nodeId, { spec: { ...HELD, max: 3 } });
+      await w.row(m.session);
+      w.afterCooldown();
+      const notes = await w.notesOf(m.jobId);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(futureEntered, JSON.stringify(notes)).toBe(true);
+      all = w.executor().idle().then(() => { allDone = true; });
+      releaseFirst();
+      await finished;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      observed = { snapshotDone, allDone };
+    } finally {
+      releaseFirst(); releaseFuture();
+      await snapshot; await all; await initialComeback; await w.executor().idle();
+    }
+    expect(observed).toEqual({ snapshotDone: true, allDone: false });
+  });
+
+  it("a failed optional pool wait still checks current sessions and restores a stopped rig", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const w = heldWorld({ waitFailure: true });
+      const { m } = await w.twoDrained();
+      const down = await w.teardown.teardown(m.rigId, { force: true });
+      const up = await w.restorer.restore(down.snapshotId!, { adapters: w.adapters, fsOps: { exists: p => fs.existsSync(p) } });
+      expect(up.ok, JSON.stringify(up)).toBe(true);
+      expect(warning).toHaveBeenCalledWith("[restore] pool settlement wait failed; checking current sessions", expect.any(Error));
+    } finally { warning.mockRestore(); }
+  });
+
+  it.each(["before stop", "stop in flight"] as const)("waits for its late comeback (%s) before restoring, without a second down", async point => {
+    const w = heldWorld();
+    const { m, s1, s2 } = await w.twoDrained();
+    w.hooks.adapters = id => id === "dev.impl-s1" ? {} : undefined;
+    let entered!: () => void, releaseLaunch!: () => void, returned!: () => void, releaseResult!: () => void;
+    const launching = new Promise<void>(resolve => { entered = resolve; });
+    const launchGate = new Promise<void>(resolve => { releaseLaunch = resolve; });
+    const launched = new Promise<void>(resolve => { returned = resolve; });
+    const resultGate = new Promise<void>(resolve => { releaseResult = resolve; });
+    w.hooks.beforeLaunch = async id => { if (id === "dev.impl-s2") { entered(); await launchGate; } };
+    w.hooks.afterLaunch = async id => { if (id === "dev.impl-s2" && point === "before stop") { returned(); await resultGate; } };
+    const checkedStop = w.stopSeat.getMockImplementation()!;
+    w.stopSeat.mockImplementation(async input => {
+      if (input.expected.nodeId === s2.nodeId && point === "stop in flight") { returned(); await resultGate; }
+      return checkedStop(input);
+    });
+    await w.row(m.session);
+    const comeback = w.comeBack(m);
+    await launching;
+    const down = await w.teardown.teardown(m.rigId, { force: true });
+    let settledEarly = false;
+    let up: Awaited<ReturnType<typeof w.restorer.restore>> | null;
+    let restoreError: unknown;
+    try {
+      expect(down.errors).toEqual([]);
+      const stopping = w.stopSeat.mock.calls.length;
+      releaseLaunch();
+      await launched;
+      // The actual launcher registered a new, live session; its checked stop has not removed it yet.
+      expect(w.latestOf(s2.nodeId).status).toBe("running");
+      w.settlePool.mockClear();
+      const restorePasses = vi.spyOn(w.restorer, "restore");
+      const restore = w.restorer.restore(down.snapshotId!, { adapters: w.adapters, fsOps: { exists: p => fs.existsSync(p) } })
+        .then(value => { settledEarly = true; return value; }, error => { settledEarly = true; restoreError = error; return null; });
+      // An event-loop boundary flushes the fake adapters' promises, not a timed delay.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const refusedBeforeStop = settledEarly;
+      releaseResult();
+      await comeback;
+      up = await restore;
+      expect(refusedBeforeStop, JSON.stringify(up)).toBe(false);
+      expect(restoreError).toBeUndefined();
+      expect(up?.ok, JSON.stringify(up)).toBe(true);
+      expect(restorePasses).toHaveBeenCalledTimes(2);
+      expect(w.settlePool).toHaveBeenCalledTimes(1);
+      expect(w.settlePool.mock.calls[0]).toEqual([m.rigId]);
+      expect(w.stopSeat.mock.calls.length - stopping).toBe(1);
+      expect(w.stopSeat.mock.calls.at(-1)![0].expected.nodeId).toBe(s2.nodeId);
+      expect(up?.ok ? up.result.keptDown : []).toEqual(expect.arrayContaining([
+        expect.objectContaining({ nodeId: s1.nodeId, reason: "drained pool agent, not started" }),
+        expect.objectContaining({ nodeId: s2.nodeId, reason: "drained pool agent, not started" }),
+      ]));
+      expect(w.latestOf(m.nodeId).status).toBe("running");
+      expect(w.sessionsOf(s2.nodeId).filter(s => s.status === "running" || s.status === "idle")).toEqual([]);
+    } finally {
+      releaseLaunch(); releaseResult();
+      await comeback;
+      await w.executor().idle();
+    }
+  });
+
+  it("a rig with no pending calls need not wait for another rig's gated comeback", async () => {
+    const w = heldWorld();
+    const { m } = await w.twoDrained();
+    w.hooks.adapters = id => id === "dev.impl-s1" ? {} : undefined;
+    let entered!: () => void, release!: () => void;
+    const launching = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    w.hooks.beforeLaunch = async id => { if (id === "dev.impl-s2") { entered(); await gate; } };
+    await w.row(m.session);
+    const comeback = w.comeBack(m);
+    await launching;
+    let scopedDone = false, allDone = false;
+    const scoped = (w.executor().idle as (rigId?: string) => Promise<void>)("another-rig-with-no-calls").then(() => { scopedDone = true; });
+    const all = w.executor().idle().then(() => { allDone = true; });
+    let observed: { scopedDone: boolean; allDone: boolean };
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      observed = { scopedDone, allDone };
+    } finally {
+      release(); await comeback; await scoped; await all;
+    }
+    expect(observed!).toEqual({ scopedDone: true, allDone: false });
   });
 });
 
