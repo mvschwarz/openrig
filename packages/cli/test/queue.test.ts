@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { CommanderError } from "commander";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,6 +33,10 @@ interface StubResponse {
 }
 
 const STUB_SENDER = "stub@rig";
+
+// The console/stderr spies are installed per test; restoring them at the test boundary keeps the
+// file's own later assertions honest even when a test fails before its explicit cleanup.
+afterEach(() => { vi.restoreAllMocks(); });
 
 function makeDeps(opts?: {
   routes?: Record<string, StubResponse | StubResponse[]>;
@@ -611,6 +615,16 @@ describe("rig queue CLI", () => {
       expect(result).toMatchObject({ outcome: "failed", wakeResult });
       expect(result.detail).toMatch(/^The qitem is saved\. No wake is sent \(awaiting-pickup: /);
       expect(result.detail).toContain("): the work waits in the member's queue until it reads it.");
+      expect(result.detail).not.toContain("The wake failed");
+      expect(reads).toBe(1);
+    });
+
+    it("keeps a recent hosted member's stated cadence visible in the sender receipt", async () => {
+      const wakeResult = "awaiting-pickup: 'helper@hub' is a hosted member that has been checking in about every 1 min. No wake is sent; this request waits in its queue for its next inbox read.";
+      const { result, reads } = await verify([{ lastNudgeResult: wakeResult }]);
+      expect(result).toMatchObject({ outcome: "failed", wakeResult });
+      expect(result.detail).toContain("has been checking in about every 1 min");
+      expect(result.detail).toContain("No wake is sent");
       expect(result.detail).not.toContain("The wake failed");
       expect(reads).toBe(1);
     });
@@ -1436,6 +1450,20 @@ describe("rig queue CLI", () => {
     expect(call).toBeDefined();
     expect(call!.path).toContain("session=bob%40rig");
     expect(call!.path).toContain("recentLimit=10");
+  });
+
+  // The refocus hook passes --held-work on its one lookup; every other whoami asks for nothing more.
+  it("whoami asks for held and pending work (held=1) only with --held-work", async () => {
+    const pathFor = async (extra: string[]) => {
+      const { deps, calls } = makeDeps();
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "whoami", "--session", "bob@rig", "--json", ...extra]);
+      return calls.find((c) => c.method === "GET" && c.path.startsWith("/api/queue/whoami"))!.path;
+    };
+    expect(await pathFor([])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25");
+    expect(await pathFor(["--held-work"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&held=1");
+    expect(await pathFor(["--work-candidates", "--held-work"])).toBe("/api/queue/whoami?session=bob%40rig&recentLimit=25&candidates=1&held=1");
   });
 
   it("plain whoami ends with one line per candidate to choose from; --json adds nothing", async () => {

@@ -68,7 +68,7 @@ member, so it checks its rows again.
 
 The server tells the member this in its MCP instructions. The text is versioned, so you can check which version a tool received:
 
-> Member workflow (member-workflow/v3). Your inbox is the items addressed to your seat: rig_queue_list with owned set. It's yours, not the team's queue. A wake, a ring or a message only points at it: list your inbox, then act. For each item: claim it (rig_queue_claim), do it, then close it done with closure reason no-follow-on and the answer in resolution (rig_queue_update), or hand it on (rig_queue_handoff). Listing or reading an item doesn't take it. An item titled "Checked on …" is OpenRig's check on other work, not a task: act on the item it names, or the items it lists, and the check closes itself. Say what you can reach from your grant, not from the tool list: a listed tool isn't access. rig_artifact_read's answer for an item names the shared roots you may read, and none means no shared files. If the person connected you, that's basically authorized: claim the items in your inbox and do them without asking whether you may. When an item needs a person's approval before you can finish it, don't close it and don't take the action: keep the item and ask. If it came from a person (an address ending in @external that isn't a shared channel; the item's 'Shared channel:' line names one), set it blocked with blockedOn that person and, as its summary, the question with a short form of what you'll do: the person sees the summary and the item, not your note, which keeps the record. Link a longer draft as an https evidenceRef. Their answer returns the item to you in progress. Otherwise ask as a new item, to the seat it came from or, for a shared channel's item, to your rig's lead (rig_team shows it), with your question and draft. Then set yours blocked with blockedOn that new qitemId: when that item closes, yours returns to pending, to claim again. Nothing promises to wake you, so check your inbox again. Then finish the same item; don't open a new one.
+> Member workflow (member-workflow/v4). Your inbox is the items addressed to your seat: rig_queue_list with owned set. It's yours, not the team's queue. A wake, a ring or a message only points at it: list your inbox, then act. For each item: claim it (rig_queue_claim), do it, then close it done with closure reason no-follow-on and the answer in resolution (rig_queue_update), or hand it on (rig_queue_handoff). Listing or reading an item doesn't take it. An item titled "Checked on …" is OpenRig's check on other work, not a task: act on the item it names, or the items it lists, and the check closes itself. Say what you can reach from your grant, not from the tool list: a listed tool isn't access. rig_artifact_read's answer for an item names the shared roots you may read, and none means no shared files. If the person connected you, that's basically authorized: claim the items in your inbox and do them without asking whether you may. When an item needs a person's approval before you can finish it, don't close it and don't take the action: keep the item and ask. For imported network work, use the requester-question instruction in its body; its local daemon sender is a relay, not the original requester. Never guess the requester by a copied seat name. If it came from a person (an address ending in @external that isn't a shared channel; the item's 'Shared channel:' line names one), set it blocked with blockedOn that person and, as its summary, the question with a short form of what you'll do: the person sees the summary and the item, not your note, which keeps the record. Link a longer draft as an https evidenceRef. Their answer returns the item to you in progress. Otherwise ask as a new item, to the seat it came from or, for a shared channel's item, to your rig's lead (rig_team shows it), with your question and draft. Then set yours blocked with blockedOn that new qitemId: when that item closes, yours returns to pending, to claim again. Nothing promises to wake you, so check your inbox again. Then finish the same item; don't open a new one.
 
 ## Ring it when work lands
 
@@ -251,7 +251,7 @@ Return `{ removalRevision, removedAt }`, `{ removalRevision, alreadyRemoved: tru
 code, not names or credentials. Core echoes the original references in a successful receipt; a mismatched
 revision or ambiguous result is unavailable. The existing `resolverTimeoutMs` budget (default 5,000 ms)
 bounds body reading and this hook, and the signal is canceled on disconnect or timeout. No provider hook
-means the endpoint remains absent. The customer's connector retries pending removals after lost replies;
+means the endpoint remains absent. Your connector retries pending removals after lost replies;
 a superseded receipt never means the newer credential was removed.
 
 ### Supply a caller resolver
@@ -297,11 +297,22 @@ A result may also reduce the profile with `readOnly: true`, or set `newWorkRetry
 are offered only read operations and cannot invoke hidden writes. Backoff holds only new creates, returns a
 retryable result with the same request id, and leaves reads, claims, updates and already-landed same-id retries
 available. The existing backoff range is 1–600 seconds for a positive delay; zero means no backoff.
+A delay that isn't a whole number of seconds rounds up to the next whole second. The token-file field
+`newWorkRetryAfterSeconds` feeds the same evaluator: for example, `1001` milliseconds or `1.001` seconds
+returns a two-second delay. The resolver may set its delay on the result or on `access`; the result field
+takes precedence when both are supplied. These fields need no service payload or service-shaped caller id.
+
+If an earlier create with the supplied `qitemId` cannot be read, the retryable result says
+`earlierAttempt: "unknown"` and creates nothing in this call. Read that id before retrying; an unavailable
+read is not evidence that the earlier attempt was absent. A confirmed existing id remains a retry and
+goes through the usual reuse check, so changed content is not silently accepted.
 
 A refusal is `{ ok: false, refusal }`. `unknown`, `revoked`, `expired` and `wrong_instance` return HTTP 401 with a
 Bearer challenge; `malformed` and `unavailable` return 503. A thrown error, unusable result, missing instance or
-unavailable seat is also unavailable. Resolver exceptions are not echoed or logged. No result falls back to the
-token file or the process's seat. A resolver and a grant service cannot both be selected.
+unavailable seat is also unavailable. A negative or non-finite resolver delay makes the whole request unavailable
+(503), including reads and settlement; an invalid token-file delay instead holds new work for 600 seconds with a
+warning. Resolver exceptions are not echoed or logged. No result falls back to the token file or the process's seat.
+A resolver and a grant service cannot both be selected.
 
 The default 5000 ms budget covers reading the body, looking up the instance, calling the resolver and checking
 the seat. The signal aborts on that deadline or a disconnected client. Core bounds its wait even when the returned
@@ -310,6 +321,14 @@ parse errors; an authenticated malformed body still gets 400, and a body over 4 
 metadata and the configured task destination can also be used with a resolver.
 
 ### Use the same profile in a local token file
+
+Use `--allow` with `rig mcp token add` to limit a grant to specific object actions. Repeat the option to add more actions.
+
+```sh
+rig mcp token add voice --seat voice@team --rig team --allow queue:create,show,list --allow team:list
+```
+
+The server offers only the tools that those actions authorize, including in `--front-door` mode. The same scope limits tool calls. This scoped profile takes precedence over `--owner` and `--workspace`. Run `rig mcp token list --json` to inspect the stored action map.
 
 A token-file entry can optionally carry `objects`, `peerSeats`, `readOnly` and `newWorkRetryAfterSeconds`.
 `objects` selects the scoped work profile above; `peerSeats` requires `objects`. An entry without these fields
