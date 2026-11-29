@@ -702,8 +702,11 @@ function codexStart({ input = {}, deps = {} } = {}) {
   const current = owner ? state.read(owner, {}) : {};
   // A restart may resume before the old watcher exits. Keep it only while it belongs to this server, and never after
   // SessionEnd: otherwise the next tick sees the old Codex die and leaves the resumed chat without its wake.
-  const codex = deps.codex !== undefined ? deps.codex : nearestAgent(process.pid, processReader(), "codex");
-  const sameServer = !codex || (current.codexPid === codex.pid && current.codexPidStart === codex.start);
+  const read = deps.read ?? processReader();
+  const codex = deps.codex !== undefined ? deps.codex : nearestAgent(process.pid, read, "codex");
+  // An unidentified server starts a replacement; a known one reuses only a watcher whose recorded process still runs.
+  const sameServer = codex && current.codexPid === codex.pid && current.codexPidStart === codex.start
+    && stillRunning(current.codexPid, current.codexPidStart, { read, isAlive: deps.alive ?? alive });
   if (owner && !ended && sameServer && current.pid && (deps.alive ?? alive)(current.pid) && now() - Number(current.beat ?? 0) < WATCHER_LIVE_MS) return 0;
   // Only the launcher publishes ownership. Each child writes its own record, never this pointer or another child.
   // Publish before spawn: a slow child's first write and a late launcher's return cannot displace a replacement.

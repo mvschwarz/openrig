@@ -8,7 +8,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const require = createRequire(import.meta.url);
 const bridgePath = require.resolve("../assets/claude-hook-bridge.cjs");
@@ -267,15 +267,15 @@ describe("the Codex watcher", () => {
     const spawned: Array<{ args: string[]; options: Record<string, unknown> }> = [];
     const fakeSpawn = (_cmd: string, args: string[], options: Record<string, unknown>) => { spawned.push({ args, options }); recordReadyWatcher(args, 4321); return { pid: 4321, unref() {} }; };
     const codex = { pid: 3131, ppid: 1, start: "1a2b3c4d.31310", names: ["codex", "/usr/lib/codex/codex"] };
-    expect(bridge.codexStart({ input: codexInput, deps: { env: env(), spawn: fakeSpawn, alive: () => true, codex } })).toBe(0);
+    expect(bridge.codexStart({ input: codexInput, deps: { env: env(), spawn: fakeSpawn, alive: () => true, codex, read: () => codex } })).toBe(0);
     expect(spawned).toHaveLength(1);
     // The watcher is told which Codex process to outlive no longer than: its pid, and its start time, which tells a later
     // process given the same pid apart.
     expect(spawned[0]!.args.slice(1, 6)).toEqual(["codex-watch", SESSION, "/rollout.jsonl", "3131", "1a2b3c4d.31310"]);
     expect(spawned[0]!.args[6]).toMatch(/^watcher-[a-f0-9-]+\.json$/);
     expect(spawned[0]!.options).toMatchObject({ detached: true, stdio: "ignore", cwd: "/project" });
-    // A resumed or compacted session starts again: the live watcher is enough.
-    expect(bridge.codexStart({ input: codexInput, deps: { env: env(), spawn: fakeSpawn, alive: () => true } })).toBe(0);
+    // A resumed or compacted session identifies the same live Codex: its live watcher is enough.
+    expect(bridge.codexStart({ input: codexInput, deps: { env: env(), spawn: fakeSpawn, alive: () => true, codex, read: () => codex } })).toBe(0);
     expect(spawned).toHaveLength(1);
     bridge.codexEnd({ input: codexInput, deps: { env: env() } });
     expect(existsSync(stateFile("stop.json", "codex"))).toBe(true);
@@ -746,6 +746,7 @@ describe("restart recovery:", () => {
   function starter() {
     const spawned: number[] = [];
     return { spawned, deps: { env: env(), alive: () => true, codex: oldServer,
+      read: (pid: number) => pid === oldServer.pid ? oldServer : pid === newServer.pid ? newServer : null,
       spawn: (_command: string, args: string[]) => { const pid = 7000 + spawned.length; spawned.push(pid); recordReadyWatcher(args, pid); return { pid, unref() {} }; } } };
   }
   it("replaces an ended server's still-live watcher on resume, keeping shown tasks", () => {
@@ -765,6 +766,17 @@ describe("restart recovery:", () => {
     expect(spawned).toHaveLength(1);
     bridge.codexStart({ input: startInput, deps: { ...deps, codex: newServer } });
     expect(spawned).toHaveLength(2);
+  });
+  it.each(["unknown", "ended", "reused", "live"])("CR process reuse: %s Codex identity", kind => {
+    const gone = kind === "unknown" || kind === "ended";
+    const { spawned, deps } = starter();
+    bridge.codexStart({ input: startInput, deps });
+    bridge.codexStart({ input: startInput, deps: { ...deps, codex: kind === "unknown" ? null : oldServer,
+      alive: (pid: number) => pid === spawned[0] || (!gone && pid === oldServer.pid),
+      read: (pid: number) => pid === oldServer.pid && !gone
+        ? { ...oldServer, start: kind === "reused" ? "later process" : oldServer.start } : null,
+    } });
+    expect(spawned).toHaveLength(kind === "live" ? 1 : 2);
   });
   // Record the production codexQueue command path, without running a real Codex or model.
   const recordCodex = () => {
@@ -889,8 +901,23 @@ describe("restart recovery:", () => {
   it("CR no-rig: a superseded child neither queues nor claims the install's notice", async () => {
     const recorder = recordCodex();
     const old = started(77, oldServer);
-    started(88, newServer);
-    await watchStarted(old, { env: recorder.env, rig: null, read: () => null, alive: () => false });
+    const fs = require("node:fs") as typeof import("node:fs");
+    const rename = fs.renameSync;
+    let replaced = false;
+    // The initial ownership check has passed when this child publishes its first heartbeat. Publish the new owner
+    // there, before its first loop check; its Codex stays live, so only the loop's ownership check can stop the notice.
+    const publication = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      rename(from, to);
+      if (!replaced && String(to) === stateFile(old.args[6]!, "codex")) {
+        replaced = true;
+        started(88, newServer);
+      }
+    });
+    try {
+      await watchStarted(old, { env: recorder.env, rig: null, read: () => oldServer, alive: () => true,
+        sleep: async () => { bridge.codexEnd({ input: startInput, deps: { env: recorder.env } }); } });
+    } finally { publication.mockRestore(); }
+    expect(replaced).toBe(true);
     expect(recorder.calls()).toEqual([]);
     expect(currentWatcher().pid).toBe(88);
   });
