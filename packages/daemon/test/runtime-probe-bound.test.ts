@@ -192,14 +192,17 @@ process.stdout.write("updater 7.8.9\\n", () => process.exit(0));
 
 describe("RuntimeVerifier with a bounded probe", () => {
   let db: Database.Database;
+  // This test's database, once created: teardown never closes an earlier test's.
+  let opened: Database.Database | undefined;
   let restorePath: string | undefined;
   beforeEach(() => {
-    db = createDb();
+    restorePath = process.env.PATH; // first: teardown restores it even when the setup below fails
+    opened = undefined;
+    db = opened = createDb();
     migrate(db, ALL_MIGRATIONS);
-    restorePath = process.env.PATH;
   });
   afterEach(() => {
-    try { db.close(); } finally {
+    try { opened?.close(); } finally {
       if (restorePath === undefined) delete process.env.PATH;
       else process.env.PATH = restorePath;
     }
