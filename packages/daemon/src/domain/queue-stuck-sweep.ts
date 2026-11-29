@@ -777,7 +777,31 @@ function seatEvidenceLines(session: string, read: StuckSweepDeps["seatEvidence"]
     `- context: ${context}\n`;
 }
 
-function evidenceBody(db: Database.Database, c: Candidate, personNotice = false, seatEvidence = ""): string {
+/** #331: the two kinds about a claim, whose finding goes to the row's owner first: it holds the work's context and is the
+ *  only one that can say whether the work is moving. */
+function ownerFirstKind(kind: StuckFindingKind): boolean {
+  return kind === "stalled-after-claim" || kind === "overdue-claim";
+}
+
+/** #331: what a claim's finding tells its reader to do, and what happens next. The owner answers on the row itself (any
+ *  queue change there moves the stall clock and the sweep closes the finding), or picks the finding up; otherwise, after
+ *  the bound, the finding goes once to `parent`. A folded row is the owner's to close: nothing reads another row's body
+ *  as its closure. Empty for every other kind. */
+function claimGuidance(c: { kind: StuckFindingKind; route: string; row: { qitemId: string; destinationSession: string } },
+  parent: string | null, boundMinutes: number): string {
+  if (!ownerFirstKind(c.kind)) return "";
+  const row = c.row.qitemId;
+  const folded = `If ${row}'s work was folded into another row, close or hand off ${row} itself: a mention in another row doesn't close it.\n`;
+  if (c.route !== c.row.destinationSession) return folded;
+  return `You hold ${row}, so this comes to you first. Answer on ${row} itself (a note, a park, a handoff or a close): ` +
+    `that moves its stall clock, and the sweep closes this finding. Picking this finding up also counts as an answer.\n` +
+    (parent
+      ? `If neither happens and ${row} is still stuck ${boundMinutes} min after this finding was filed, the sweep hands this finding to ${parent}, once.\n`
+      : `No parent route is declared for ${c.row.destinationSession}, so this finding stays with you.\n`) +
+    folded;
+}
+
+function evidenceBody(db: Database.Database, c: Candidate, personNotice = false, seatEvidence = "", guidance = ""): string {
   if (c.verificationTargets?.length) {
     const checks = c.verificationTargets
       .map((target) => `- ${target}\n  ${verificationCommand(target)}\n` +
@@ -806,6 +830,7 @@ function evidenceBody(db: Database.Database, c: Candidate, personNotice = false,
     `last transition: ${lastTransitionLine(db, c.row.qitemId)}\n` +
     `why: ${c.why}\n` +
     seatEvidence +
+    guidance +
     (personNotice
       ? `This is a notice from OpenRig, not a task for you: ${c.row.qitemId} is waiting for ${c.row.destinationSession}, which couldn't ` +
         `be woken (why, above). It reaches ${c.row.destinationSession} only when a wake lands there, and the sweep closes this notice ` +
@@ -1083,6 +1108,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       else delegationParent.delete(row.qitemId);
       return route.owner;
     };
+    /** #331: the route resolveOrch would take for a claim's owner, read without recording anything: who hears the owner's
+     *  finding if it goes unanswered, as its text says. null when there's none, or it's the owner itself. */
+    const parentRouteOf = (row: QueueItem): string | null => {
+      if (hasConsumedEscalationHop(deps.db, row.qitemId)) return null;
+      const owner = deps.resolveOrchestrator
+        ? deps.resolveOrchestrator(row.destinationSession)
+        : resolveEscalationOwner(deps.db, row.destinationSession, target => deps.queueRepo.acceptsDestination(target)).owner;
+      return owner && owner !== row.destinationSession ? owner : null;
+    };
+    const guidanceFor = (c: Candidate): string => claimGuidance(c, parentRouteOf(c.row), suppressionMinutes);
     const isRegisteredHost = deps.isRegisteredHost ?? defaultIsRegisteredHost(log);
     const candidates: Candidate[] = [];
     const deliveryHeld = (row: QueueItem): boolean => deps.queueRepo.deliveryDrains.holds(row.destinationSession);
@@ -1120,10 +1155,12 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // Keep this null arm for the 0.5.7 mechanized-pull turn-end hook that knows the in-flight row;
       // it is the first honest row-scoped writer, and wiring reopens only in that slice.
       const evidenceAt = latestIso(lastMeaningfulTransition(deps.db, row.qitemId)?.at, row.lastHeartbeat, row.claimedAt);
+      // #331: the claimant first (S04's contract). An owner waiting on a person can't act on a finding, so its parent
+      // route takes it at once; a missing owner's goes the same way (routeAroundMissing).
       return {
         kind: stalled.kind,
         row,
-        route: resolveOrch(stalled.target, row) ?? stalled.target,
+        route: row.pickup?.state === "needs-input" ? resolveOrch(stalled.target, row) ?? stalled.target : stalled.target,
         // The stall's own age: from the anchor the pickup decision uses, floored as its "why" counts, so a claim
         // parked and resumed doesn't count its parked time and the headline matches the why to the minute.
         ageMinutes: wholeMinutesSince(evidenceAt, now),
@@ -1593,7 +1630,24 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     };
     const sessionMissing = deps.sessionConfirmedMissing ?? ((session: string) => stoppedReason(session) !== null);
     const routeAroundMissing = (c: Candidate): void => {
-      if (!sessionMissing(c.route)) return;
+      const missing = sessionMissing(c.route);
+      // #331: a claim's owner that can't take its finding (confirmed missing, or a seat stopped on purpose, which only
+      // something else can start) sends it to the claim's parent route first, which knows the work.
+      if (ownerFirstKind(c.kind) && c.route === c.row.destinationSession) {
+        const stopped = !missing && (() => {
+          const destination = deps.queueRepo.classifyDestinationOf(c.route);
+          return destination.class === "unroutable" && destination.stopped === true;
+        })();
+        const parent = missing || stopped ? resolveOrch(c.route, c.row) : null;
+        if (parent && parent !== c.route && !sessionMissing(parent)) {
+          c.why += `; ${c.route} ${stopped ? "is a stopped seat"
+            : stoppedReason(c.route) === "pane_exited" ? "has a confirmed exited pane (pane_exited)" : "is confirmed missing (session_missing)"}` +
+            `, so this finding goes to its parent route ${parent}`;
+          c.route = parent;
+          return;
+        }
+      }
+      if (!missing) return;
       const stoppedDescription = stoppedReason(c.route) === "pane_exited"
         ? "has a confirmed exited pane (pane_exited)" : "is confirmed missing (session_missing)";
       recoverySeats ??= [(deps.resolveRecoveryAgentSeat ?? resolveRecoveryAgentSeat)(), (deps.resolveOperatorSeat ?? resolveOperatorSeat)()];
@@ -1853,6 +1907,54 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       if (group) group.rows.push(candidate);
       else unroutableGroups.set(groupKey, { source: candidate.row.sourceSession, destination: candidate.row.destinationSession, rows: [candidate] });
     };
+    /** #331: an open finding about a claim that went to its owner moves, once, to the seat that can act when the owner
+     *  hasn't answered: no queue change on the row, and the finding still waiting to be picked up, for the bound (the
+     *  ladder's own suppression window, so no new setting). It moves at once when the owner is now positively unable to
+     *  act (waiting on a person, missing, stopped, no wake route), as a new finding would. The target is the claim's parent route,
+     *  past a missing one as the re-routes go. The successor is addressed to that seat, so it never moves again; with no
+     *  route, the finding stays with the owner. True when it moved. */
+    const moveUnanswered = async (c: Candidate, finding: QueueItem): Promise<boolean> => {
+      const owner = c.row.destinationSession;
+      if (!ownerFirstKind(c.kind) || !isFindingRow(finding) || !ownerFirstKind((findingKindOf(finding) ?? "") as StuckFindingKind)
+        || finding.destinationSession !== owner || finding.state !== "pending" || finding.claimedAt) return false;
+      const answerDue = now.getTime() - Date.parse(finding.tsCreated) >= suppressionMinutes * 60_000;
+      routeNotes.delete(c.row.qitemId);
+      routed.delete(c.row.qitemId);
+      const now_ = freshCandidate(c.kind, c.row.qitemId, c.jobId);
+      if (!now_ || now_.row.destinationSession !== owner) return false;
+      routeCandidate(now_); // the owner, or past it when it can't act now
+      let reason = `${owner} can't act on it now`;
+      if (now_.route === owner) {
+        if (!answerDue) return false;
+        reason = `no answer from ${owner} within ${suppressionMinutes} min`;
+        const parent = resolveOrch(owner, now_.row);
+        if (!parent || parent === owner) return false;
+        now_.why += `; ${owner} didn't answer this finding within ${suppressionMinutes} min (no queue change on ` +
+          `${c.row.qitemId}, and nobody picked the finding up), so it goes to its parent route ${parent}`;
+        now_.route = parent;
+        routeAroundMissing(now_);
+      }
+      if (now_.route === owner || sessionMissing(now_.route)) return false;
+      const tags = finding.tags ?? [];
+      try {
+        const { created } = await deps.queueRepo.handoff({
+          qitemId: finding.qitemId, fromSession: STUCK_SWEEP_SESSION, toSession: now_.route,
+          body: evidenceBody(deps.db, now_, false, seatEvidenceLines(owner, deps.seatEvidence, now), guidanceFor(now_))
+            + (routeNotes.has(c.row.qitemId) ? `\nescalation route: ${routeNotes.get(c.row.qitemId)}` : ""),
+          summary: findingTitle(now_.kind, c.row.qitemId, now_.ageMinutes),
+          tags: routed.has(c.row.qitemId) && !tags.includes(ESCALATION_HOP_TAG) ? [...tags, ESCALATION_HOP_TAG] : tags,
+          transitionNote: `stuck-sweep: finding moved from ${owner} to ${now_.route}: ${reason}`,
+          evidenceRef: finding.evidenceRef,
+        });
+        othersMayHaveRun();
+        findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: created.qitemId, action: "created" });
+        return true;
+      } catch (err) {
+        othersMayHaveRun();
+        recordFailure(`${c.kind} finding ${finding.qitemId} for ${c.row.qitemId} not moved to ${now_.route}`, err);
+        return false;
+      }
+    };
     const unclaimedBacklog = new Map<string, Candidate[]>();
     const consolidated = new Map<string, Candidate>();
     for (const c of candidates) {
@@ -1915,12 +2017,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             && stillStuck(c)) { // the new reason must still hold on the row as it is now
             const marker = "\n\n--- Original finding (historical) ---\n";
             const original = sharedRow.body.includes(marker) ? sharedRow.body.split(marker, 2)[1]! : sharedRow.body;
-            const body = evidenceBody(deps.db, c, false, seatEvidenceLines(c.row.destinationSession, deps.seatEvidence, now)) + marker + original;
+            const body = evidenceBody(deps.db, { ...c, route: sharedRow.destinationSession }, false,
+              seatEvidenceLines(c.row.destinationSession, deps.seatEvidence, now), guidanceFor({ ...c, route: sharedRow.destinationSession })) + marker + original;
             const summary = findingTitle(c.kind, c.row.qitemId, c.ageMinutes);
             deps.db.prepare("UPDATE queue_items SET body = ?, summary = ? WHERE qitem_id = ? AND body = ? AND summary = ? AND state IN ('pending', 'in-progress', 'blocked')")
               .run(body, summary, shared.qitemId, sharedRow.body, sharedRow.summary);
           }
         }
+        if (sharedRow && await moveUnanswered(c, sharedRow)) continue;
         if (["pending", "in-progress", "blocked"].includes(shared.state)) findings.push({ kind: c.kind, qitemId: c.row.qitemId, findingQitemId: shared.qitemId, action: "refreshed" });
         continue;
       }
@@ -1976,7 +2080,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           // finding's source (the workflow-exception precedent), except on a person's notice about their own row.
           sourceSession: personNotice ? STUCK_SWEEP_SESSION : c.row.sourceSession,
           destinationSession: noticeTo ?? now_.route,
-          body: evidenceBody(deps.db, now_, personNotice, seatEvidenceLines(now_.row.destinationSession, deps.seatEvidence, now))
+          body: evidenceBody(deps.db, now_, personNotice, seatEvidenceLines(now_.row.destinationSession, deps.seatEvidence, now), guidanceFor(now_))
             + (routeNotes.has(c.row.qitemId) ? `\nescalation route: ${routeNotes.get(c.row.qitemId)}` : ""),
           summary: now_.verificationTargets
             ? custodyHeadline(c.row.qitemId, now_.verificationTargets, now_.ageMinutes)
@@ -2028,7 +2132,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             await createFinding({ ...input, destinationSession: target, sourceSession: c.row.sourceSession, humanIntent: undefined,
               summary: personNotice ? findingTitle(c.kind, c.row.qitemId, now_.ageMinutes) : input.summary,
               tags: input.tags.filter((tag) => tag !== ESCALATION_HOP_TAG || live.row.tags?.includes(tag)),
-              body: `${evidenceBody(deps.db, live, false, seatEvidenceLines(live.row.destinationSession, deps.seatEvidence, now))}\nOriginal finding destination ${now_.route} references a missing rig. This finding goes to the originating agent.` });
+              body: `${evidenceBody(deps.db, { ...live, route: target }, false, seatEvidenceLines(live.row.destinationSession, deps.seatEvidence, now), guidanceFor({ ...live, route: target }))}\nOriginal finding destination ${now_.route} references a missing rig. This finding goes to the originating agent.` });
             othersMayHaveRun();
             continue;
           } catch (err) {

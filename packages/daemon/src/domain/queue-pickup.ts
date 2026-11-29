@@ -5,8 +5,8 @@
 // remember to send would recreate the attention gap this kills), and NO sweep loop lives here
 // (S02 owns the standing sweep; this module exports the INPUT contract it consumes).
 //
-// Working activity is positive liveness evidence, not proof of task progress.
-// Otherwise the grace follows the latest meaningful queue change; an old note
+// Working activity is positive liveness evidence, not proof of task progress, so it holds a claim only up to a
+// ceiling (WORKING_ACTIVITY_CEILING_MINUTES). Otherwise the grace follows the latest meaningful queue change; an old note
 // cannot keep the row working forever. Stalled-after-claim names this evidence
 // without inferring idle/dead from age. Blocked remains parked; wake health is
 // derived separately. A CLOSED row is terminal: the stall timer answers "is a
@@ -21,6 +21,7 @@
 // the first honest row-scoped writer. daemon-lifecycle-store.recordHeartbeat remains live and distinct.
 
 import { SettingsStore } from "./user-settings/settings-store.js";
+import { WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS } from "./workflow-deadline.js";
 
 export const PICKUP_STALL_THRESHOLD_KEY = "queue.pickup_stall_threshold_minutes";
 export const DEFAULT_PICKUP_STALL_THRESHOLD_MINUTES = 3;
@@ -31,6 +32,11 @@ export const BACKGROUND_SHELL_GRACE_MINUTES = 60;
 /** #2661 (c): how long a pending managed post-compaction restore (the daemon owns the seat's recovery) counts as life
  *  past the stall threshold. A ceiling, so a restore that never comes still surfaces. */
 export const COMPACTION_RESTORE_GRACE_MINUTES = 20;
+/** #331: how long working activity counts as life past the stall threshold, counted from the claim's own anchor (its last
+ *  meaningful queue change), as the background-shell grace is. A ceiling, so "busy" can't hold a claim forever: the
+ *  workflow deadline's fallback for a step with no closure_required_at. An explicit closure_required_at stays the claim's
+ *  deadline (the overdue-claim rule). */
+export const WORKING_ACTIVITY_CEILING_MINUTES = WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS / 60;
 
 export interface PickupReceipt {
   state: "unclaimed" | "working" | "needs-input" | "stalled-after-claim" | "parked" | "terminal";
@@ -80,6 +86,7 @@ export interface PickupFacts {
   thresholdMinutes?: number;
   backgroundShellGraceMinutes?: number;
   compactionRestoreGraceMinutes?: number;
+  workingCeilingMinutes?: number;
 }
 
 /** The ONE derivation rule — every projection surface (rowToItem, the pickup view lens, the
@@ -108,19 +115,26 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
   // it is the first honest row-scoped writer, and wiring reopens only in that slice.
   const heartbeatAfterClaim =
     !!facts.lastHeartbeat && Date.parse(facts.lastHeartbeat) > claimedMs;
-  if (facts.activity === "working" && !facts.needsInput) return { state: "working" };
-  // Legacy callers without a timestamp retain their historical count contract.
-  if (facts.lastMeaningfulAt === undefined && (facts.postClaimMotionCount > 0 || heartbeatAfterClaim)) return { state: "working" };
+  const working = facts.activity === "working" && !facts.needsInput;
+  // Legacy callers without a timestamp retain their historical count contract, working activity included.
+  if (facts.lastMeaningfulAt === undefined && (working || facts.postClaimMotionCount > 0 || heartbeatAfterClaim)) return { state: "working" };
   const thresholdMs = (facts.thresholdMinutes ?? resolvePickupThresholdMinutes()) * 60_000;
   const anchor = Math.max(claimedMs, Date.parse(facts.lastMeaningfulAt ?? facts.claimedAt), heartbeatAfterClaim ? Date.parse(facts.lastHeartbeat!) : claimedMs);
   const ageMs = now.getTime() - anchor;
   if (ageMs <= thresholdMs) return { state: "working" };
+  const past: string[] = [];
+  // #331: working activity is life past the threshold up to its ceiling, counted from the same anchor, so a seat that
+  // is busy on other work (or on a long turn) can't keep this claim from ever reading stalled.
+  if (working) {
+    const ceiling = facts.workingCeilingMinutes ?? WORKING_ACTIVITY_CEILING_MINUTES;
+    if (ageMs <= ceiling * 60_000) return { state: "working" };
+    past.push(`working activity past its ${ceiling} min ceiling`);
+  }
   // #2661: two signals the daemon owns are life past the threshold, each up to its ceiling. A pending input keeps
   // today's needs-input reading (derivePickup), so neither applies with one.
   // (b) a background shell: its window is counted from the claim's own anchor (the same one the stall uses), never from
   //     the current shell's start, so a shell that never ends, or one restarted each turn, cannot hold a claim forever.
   // (c) a pending managed restore: counted from when the daemon began owing it (one bounded episode it owns).
-  const past: string[] = [];
   if (!facts.needsInput) {
     for (const g of [
       { on: !!facts.backgroundWork, sinceMs: anchor, grace: "background-shell" as const,

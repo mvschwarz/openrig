@@ -191,8 +191,17 @@ agent seat that couldn't take a wake), it reaches them as a notice from OpenRig:
 `stuck-sweep@system` at the person's own address, titled with the seat it waits for, saying nothing in it is theirs to
 do. The other routes back to a creator (no wake route, a terminal seat, a missing seat) tell the person to act and stay
 asks. When the person's address can't be read, the finding is written as before.
-Overdue claims go to their destination. Repeated detections reuse the existing finding without changing
-its route; when the source condition resolves, the sweep closes its own finding.
+Findings about a claim (`stalled-after-claim` and `overdue-claim`) go to the claim's owner first: it holds the work's
+context. They go to the owner's orchestrator (its `delegates_to` parent, or its `escalates_to` route) at once when the
+owner is waiting on input, when it is a seat stopped on purpose, and when it is confirmed missing (past a missing
+orchestrator, to the operator agent, the operator seat, then the row's creator). The finding
+tells the owner to answer on the row itself and says who hears next. An owner's finding that is still unclaimed after
+the wake ladder's suppression window (30 min by default), on a row that is still stuck, is handed once to that
+orchestrator; with none it stays with the owner. Any queue change on the row answers it, since it moves the stall
+anchor and the sweep closes the finding. Working activity holds a claim off `stalled-after-claim` only up to
+`WORKING_ACTIVITY_CEILING_MINUTES` (`queue-pickup.ts`, the workflow deadline's 4 h fallback) from the claim's last
+meaningful change. Other repeated detections reuse the existing finding without changing its route; when the source
+condition resolves, the sweep closes its own finding.
 Previously, falling out of a reporting query could itself close a delivery or
 unclaimed finding. An unconfirmed retry, a fresh human-notification post window,
 an unreadable human registry or a larger reporting-age setting could therefore
