@@ -55,9 +55,9 @@ describe("a stopped seat is waiting, not a bad address", () => {
     expect(response.status).toBe(201);
     return await response.json() as QueueItem;
   }
-  const sweep = () => runStuckSweep({ db, queueRepo: queue, status: createStuckSweepStatus(), unclaimedAgeMinutes: 60,
+  const sweep = (overrides: Partial<Parameters<typeof runStuckSweep>[0]> = {}) => runStuckSweep({ db, queueRepo: queue, status: createStuckSweepStatus(), unclaimedAgeMinutes: 60,
     now: new Date(Date.now() + 9_000), log: () => {}, isRegisteredHost: () => false,
-    resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null });
+    resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null, ...overrides });
   const findings = () => queue.list({ limit: 100 }).filter(item => (item.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG));
   function wakeRecord(outcome: string, seq = stopSeq) {
     db.prepare("INSERT INTO seat_cold_starts (node_id,last_attempt_at,last_outcome,consecutive_failures,standby_stop_seq) VALUES ('worker',?,?,0,?)")
@@ -85,6 +85,66 @@ describe("a stopped seat is waiting, not a bad address", () => {
     expect(finding!.body).toContain("recorded reason: idle_reap");
     expect(finding!.body).toContain("pickup is not promised");
     expect(finding!.body).not.toMatch(/Fix the address|fix the address|register the human|wake failed/);
+    expect(queue.getByIdOrThrow(row.qitemId)).toMatchObject({ state: "pending", destinationSession: DESTINATION });
+  });
+
+  it("a canonical alias with a differently named stopped session keeps its receipt and recovery", async () => {
+    db.prepare("UPDATE nodes SET logical_id='work.agent' WHERE id='worker'").run();
+    db.prepare("UPDATE sessions SET session_name='worker-terminal' WHERE id='session-worker'").run();
+    wakeRecord("launching");
+    const alias = "work-agent@team";
+    const row = await create(alias);
+    expect(row.lastNudgeResult).toContain(`awaiting-pickup: '${alias}' is a stopped seat (recorded reason: idle_reap)`);
+    expect(row.lastNudgeResult).toContain("Last recorded wake attempt for this stop: launching");
+    await sweep();
+    const [finding, ...extra] = findings();
+    expect(extra).toEqual([]);
+    expect(finding).toMatchObject({ destinationSession: SOURCE });
+    expect(finding!.body).toContain("recorded reason: idle_reap");
+    expect(finding!.body).toContain("Last recorded wake attempt for this stop: launching");
+    expect(finding!.body).toContain("Pickup is not confirmed or promised");
+    expect(finding!.body).not.toMatch(/fix the address|wake failed|promised\.\./i);
+    expect(queue.getByIdOrThrow(row.qitemId)).toMatchObject({ state: "pending", destinationSession: alias });
+  });
+
+  it("does not guess between two topology seats sharing the canonical alias", () => {
+    db.prepare("UPDATE nodes SET logical_id='work.agent' WHERE id='worker'").run();
+    db.prepare("UPDATE sessions SET session_name='worker-terminal' WHERE id='session-worker'").run();
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('collision','rig','work-agent','claude-code','/tmp')").run();
+    expect(queue.classifyDestinationOf("work-agent@team")).not.toHaveProperty("stopped");
+  });
+
+  it("does not borrow a stopped canonical seat from an archived rig", () => {
+    db.prepare("UPDATE sessions SET session_name='worker-terminal' WHERE id='session-worker'").run();
+    db.prepare("UPDATE rigs SET archived_at='2026-11-29T00:01:00Z' WHERE id='rig'").run();
+    expect(queue.classifyDestinationOf(DESTINATION)).not.toHaveProperty("stopped");
+  });
+
+  it("keeps exact saved session-name precedence over a different canonical owner", () => {
+    db.prepare("UPDATE nodes SET logical_id='actual.worker' WHERE id='worker'").run();
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('collision','rig','worker','claude-code','/tmp')").run();
+    expect(queue.classifyDestinationOf(DESTINATION)).toMatchObject({ stopped: true });
+  });
+
+  it.each([false, true])("keeps the stop evidence when delegation-parent missing=%s changes the recovery recipient", async missing => {
+    const parent = "parent@team";
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id,runtime,cwd) VALUES ('parent','rig','parent','claude-code','/tmp')").run();
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status) VALUES ('session-parent','parent',?,'running')").run(parent);
+    db.prepare("INSERT INTO bindings (id,node_id,attachment_type,tmux_session,tmux_pane) VALUES ('binding-parent','parent','tmux',?,'%2')").run(parent);
+    db.prepare("INSERT INTO edges (id,rig_id,source_id,target_id,kind) VALUES ('parent-worker','rig','parent','worker','delegates_to')").run();
+    wakeRecord("launching");
+    const row = await create();
+    // Exercise the missing-owner route independently of the identity detector's own tests.
+    await sweep({ sessionConfirmedMissing: session => missing && session === parent });
+    const [finding, ...extra] = findings();
+    expect(extra).toEqual([]);
+    expect(finding).toMatchObject({ destinationSession: missing ? SOURCE : parent });
+    if (missing) expect(finding!.body).toContain(`${parent} is confirmed missing`);
+    expect(finding!.body).toContain("work is waiting for a stopped seat");
+    expect(finding!.body).toContain("recorded reason: idle_reap");
+    expect(finding!.body).toContain("Last recorded wake attempt for this stop: launching");
+    expect(finding!.body).toContain("Pickup is not confirmed or promised");
+    expect(finding!.body).not.toMatch(/fix the address|wake failed|promised\.\./i);
     expect(queue.getByIdOrThrow(row.qitemId)).toMatchObject({ state: "pending", destinationSession: DESTINATION });
   });
 

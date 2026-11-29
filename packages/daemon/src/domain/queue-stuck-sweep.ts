@@ -1231,7 +1231,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         ? `human notice may have posted to ${noticeRecipient}: Slack answered but its reply couldn't be read (${row.deliveryFailureDetail}); the gateway checks Slack for its marker before any resend`
         : humanNotice
         ? `human notice ${row.deliveryOutcome} to ${noticeRecipient}: ${row.deliveryFailureDetail}`
-        : waitingForStop ? "work is waiting for a stopped seat"
+        : waitingForStop ? `work is waiting for a stopped seat; ${stopped.teaching.replace(/\.$/, "")}`
         : `wake failed (${row.lastNudgeResult ?? "failed"})`;
       // Quiet hours: a held, turned-back or released ask belongs to its window's release job, so a failed wake, or a post
       // not yet made, isn't "nothing retried it". A release whose post failed is a failed delivery, and a hold with no
@@ -1643,7 +1643,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const recipient = noWakeRecipient(c.route, c.row.sourceSession);
       c.why += noRoute
         ? destination.class === "unroutable" && destination.stopped
-          ? `; ${destination.teaching}`
+          ? c.kind === "undelivered-wake" ? "" : `; ${destination.teaching.replace(/\.$/, "")}`
           : deps.queueRepo.isIssuedConversation(c.route)
           ? `; ${c.route} is an address OpenRig issued to a person's own conversation: no wake is sent to it, and OpenRig can't see its activity, so ask its person`
           : deps.queueRepo.isExternalCliSeat(c.route)
