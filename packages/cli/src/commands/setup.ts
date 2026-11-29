@@ -889,7 +889,8 @@ export function goldenPathNextSteps(): string[] {
     "     Finish installation when the operator is ready and the person is talking to it, or, when they stay with you, once the goal has reached it as a task with your return route; daemon health alone is not completion",
     "     If they choose to talk later, leave the exact connection step and name the pending handoff",
     "     The operator handles team choice, launch and goal delivery. The installing agent stops at the handoff",
-    "  Manual path (without the operator):",
+    "  Manual path (without the operator), for someone working the team by hand. Its rig send carries no return route,",
+    "  so the team's questions and result don't come back to an agent's conversation: an installing agent uses step 5 instead",
     "  1. Pick a first team, then cd <your-repository>",
     "     Teams: starter (a Claude builder and a Codex reviewer), workshop (a rig bundle) or factory (seven agents)",
     "     With one provider, use a team adapted to it; first-project is starter's old name",
@@ -897,6 +898,16 @@ export function goldenPathNextSteps(): string[] {
     "     rig ps --nodes --rig <team> checks the project seats before giving them work",
     "  2. rig send dev-build@starter '<one useful change, boundaries, and how to check it>' (workshop, factory: orch-lead@<team>)",
     "  Next: rig queue list --destination dev-build@starter; rig workspace doctor; rig scope ...; rig workflow specs",
+    ...installingAgentReminderLines(),
+  ];
+}
+
+/** The installing agent's reminder: the end of the golden path, and again as setup's very last lines, after the router
+ * line and the permission menu, because an agent may read only the end of setup's output (`rig setup | tail -40`). */
+export function installingAgentReminderLines(): string[] {
+  return [
+    "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one. If your skill tool doesn't",
+    "  list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }
 
@@ -1082,6 +1093,9 @@ tmux scrollback:
       for (const line of routerLineLines(result.routerLine)) console.log(line);
       console.log("");
       for (const line of permissionPolicyMenuLines()) console.log(line);
+      // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
+      console.log("");
+      for (const line of installingAgentReminderLines()) console.log(line);
       if (!opts.dryRun && !result.ready) process.exitCode = 1;
     });
 
