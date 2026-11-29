@@ -1,0 +1,35 @@
+# The armed seat-pool job adds an agent for the model's waiting rows and moves one to it.
+# `up` launches the model member, whose launch ensures its `seat-pool` job. Two rows wait for the model (fixture-level
+# `env.queue` setup, applied right after `up`); with `dispatch_after_s: 0` and no free pool agent, the job's next
+# evaluation adds work-worker-s1, which the stub's default script leaves idle at its prompt, and a later evaluation
+# (the job runs every 60 seconds) moves a waiting row to it. A pool of one gets one agent, so the second row stays.
+# Only shipped reads assert: `rig ps` counts both seats running, and `rig queue list` has a row addressed to the agent.
+# Negative control: drop the seat-pool policy from the engine's `additionalPolicies` (the unarmed job); `up` still
+# succeeds, the job never runs, and the `runningCount: 2` assertion is expected to fail (step 1, 0-based).
+scenario: seat-pool-adds-an-agent-for-waiting-rows
+topology: ./pool-stub.yaml
+env:
+  queue:
+    - id: pool-row-1
+      source: harness@pool-stub
+      destination: work-worker@pool-stub
+      summary: "pool — waiting for the model"
+    - id: pool-row-2
+      source: harness@pool-stub
+      destination: work-worker@pool-stub
+      summary: "pool — also waiting for the model"
+steps:
+  - up: {}
+  - expect:
+      surface: ps
+      within: 150s
+      match:
+        - name: pool-stub
+          status: running
+          runningCount: 2
+  - expect:
+      surface: queue
+      within: 150s
+      match:
+        - destinationSession: work-worker-s1@pool-stub
+  - down: {}

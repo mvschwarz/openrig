@@ -19,7 +19,10 @@ const bridge = require(bridgePath) as {
   conversationKeyTag(key: string): string;
   processReader(): (pid: number) => Proc | null;
   conversationWaiter(opts: { input: Record<string, unknown>; out: { write(s: string, done?: (err?: Error | null) => void): unknown }; deps: Deps }): Promise<number>;
-  conversationTurn(opts: { input: Record<string, unknown>; deps: Deps }): number;
+  conversationTurn(opts: { input: Record<string, unknown>; out?: { write(s: string): unknown }; deps: Deps }): number;
+  desktopConfigPath(opts?: { env?: Record<string, string | undefined>; platform?: string; home?: string }): string | null;
+  desktopOpenRigServers(file: string | null, readFile?: (file: string) => string): string[];
+  desktopServersContext(names: string[]): string;
   codexStart(opts: { input: Record<string, unknown>; deps: Deps }): number;
   codexEnd(opts: { input: Record<string, unknown>; deps: Deps }): number;
   codexWatch(opts: { sessionId: string; transcriptPath: string; codexPid?: number; codexPidStart?: string; watcherFile?: string; unpublishedOwner?: string; deps: Deps }): Promise<number>;
@@ -1112,5 +1115,82 @@ describe("the installed rig's JSON read over a long conversation", () => {
       env: { ...env(), OPENRIG_RIG_BIN: rig }, alive: () => true, key: KEY, ...clock(), waiterMs: 1
     } })).toBe(2);
     expect(s.text()).toContain("qitem-q1:");
+  });
+});
+
+// Claude Desktop starts the servers in its claude_desktop_config.json in its Code tab as well as its chat, from the app's own
+// process. One added there for Desktop's chat can't name a Code tab chat, so work handed over through it never comes back.
+// Told only "use this server's tools" in a server's instructions, an agent offered both picked Desktop's; named, it picked the
+// plugin's. The chat's first prompt carries both servers' tool names, once, when Desktop's config has an OpenRig server.
+describe("Claude Desktop's own OpenRig servers, named on a chat's first prompt", () => {
+  const desktopConfig = (servers: Record<string, unknown>) => {
+    const file = join(data, "claude_desktop_config.json");
+    writeFileSync(file, JSON.stringify({ mcpServers: servers }));
+    return file;
+  };
+  const turn = (deps: Deps) => { const s = sink(); const code = bridge.conversationTurn({ input, out: s.out, deps: { env: env(), ...deps } }); return { code, text: s.text() }; };
+
+  it("names Desktop's server and the plugin's tools as context, once per chat", () => {
+    const file = desktopConfig({ openrig: { command: "/Users/person/.npm-global/bin/rig", args: ["mcp", "serve", "--port", "7461"] },
+      files: { command: "npx", args: ["-y", "some-files-server"] } });
+    const first = turn({ desktopConfig: file });
+    expect(first.code).toBe(0);
+    const output = JSON.parse(first.text) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
+    expect(output.hookSpecificOutput.hookEventName).toBe("UserPromptSubmit");
+    expect(output.hookSpecificOutput.additionalContext).toBe("OpenRig: Claude Desktop's config has an OpenRig server, `openrig` (its tools are named "
+      + "mcp__openrig__<tool> there), and Desktop offers it in its Code tab as well as its chat. It can't name this chat, so the team's "
+      + "questions about work handed over through it don't come back into this chat by themselves. Work handed over through the openrig "
+      + "plugin's tools, named mcp__plugin_openrig_openrig__<tool>, does bring them back here.");
+    expect(existsSync(stateFile("turn.json"))).toBe(true);
+    expect(readFileSync(stateFile("wake.log"), "utf8")).toMatch(/Claude Desktop's config has OpenRig servers \(openrig\)/);
+    // The chat's later prompts carry nothing more.
+    expect(turn({ desktopConfig: file }).text).toBe("");
+  });
+
+  it("says nothing when Desktop's config has no OpenRig server, can't be read, or isn't there", () => {
+    const none = desktopConfig({ files: { command: "npx", args: ["-y", "some-files-server"] }, other: { command: "rigger", args: ["mcp", "serve"] } });
+    expect(turn({ desktopConfig: none }).text).toBe("");
+    rmSync(join(data, "conversations"), { recursive: true, force: true });
+    writeFileSync(join(data, "broken.json"), "{ not json");
+    expect(turn({ desktopConfig: join(data, "broken.json") }).text).toBe("");
+    rmSync(join(data, "conversations"), { recursive: true, force: true });
+    expect(turn({ desktopConfig: join(data, "absent.json") }).text).toBe("");
+    expect(existsSync(stateFile("turn.json"))).toBe(true);
+  });
+
+  it("does nothing in an OpenRig seat", () => {
+    const file = desktopConfig({ openrig: { command: "rig", args: ["mcp", "serve"] } });
+    for (const seat of [{ OPENRIG_SESSION_NAME: "dev-impl@team" }, { OPENRIG_NODE_ID: "n1" }]) {
+      expect(turn({ env: { ...env(), ...seat }, desktopConfig: file }).text).toBe("");
+    }
+    expect(existsSync(join(data, "conversations"))).toBe(false);
+  });
+
+  it("finds an entry that runs `rig mcp serve`, however rig is named, and names each one found", () => {
+    const servers = bridge.desktopOpenRigServers("config", () => JSON.stringify({ mcpServers: {
+      openrig: { command: "/Users/person/.npm-global/bin/rig", args: ["mcp", "serve", "--port", "7461"] },
+      "openrig seat": { command: "rig", args: ["mcp", "serve", "--front-door"], env: { OPENRIG_SESSION_NAME: "desktop@team" } },
+      windows: { command: "C:\\Users\\person\\AppData\\Roaming\\npm\\rig.cmd", args: ["mcp", "serve"] },
+      launcher: { command: "node", args: ["/opt/openrig/bin/rig", "mcp", "serve"] },
+      notOpenRig: { command: "rigger", args: ["mcp", "serve"] },
+      otherVerb: { command: "rig", args: ["ps"] },
+    } }));
+    expect(servers).toEqual(["openrig", "openrig seat", "windows", "launcher"]);
+    expect(bridge.desktopServersContext(["openrig", "openrig seat"])).toContain("`openrig` (its tools are named mcp__openrig__<tool> there) and "
+      + "`openrig seat` (its tools are named mcp__openrig_seat__<tool> there), and Desktop offers them in its Code tab");
+    for (const bad of ["[]", "{}", '{"mcpServers": []}', '{"mcpServers": {"openrig": "rig mcp serve"}}']) {
+      expect(bridge.desktopOpenRigServers("config", () => bad)).toEqual([]);
+    }
+    expect(bridge.desktopOpenRigServers(null)).toEqual([]);
+  });
+
+  it("reads Desktop's config where Desktop keeps it", () => {
+    expect(bridge.desktopConfigPath({ platform: "darwin", home: "/Users/person" })).toBe("/Users/person/Library/Application Support/Claude/claude_desktop_config.json");
+    expect(bridge.desktopConfigPath({ platform: "win32", env: { APPDATA: "C:\\Users\\person\\AppData\\Roaming" }, home: "C:\\Users\\person" }))
+      .toBe(join("C:\\Users\\person\\AppData\\Roaming", "Claude", "claude_desktop_config.json"));
+    expect(bridge.desktopConfigPath({ platform: "win32", env: {} })).toBeNull();
+    expect(bridge.desktopConfigPath({ platform: "linux", env: {}, home: "/home/person" })).toBe("/home/person/.config/Claude/claude_desktop_config.json");
+    expect(bridge.desktopConfigPath({ platform: "linux", env: { XDG_CONFIG_HOME: "/x" }, home: "/home/person" })).toBe("/x/Claude/claude_desktop_config.json");
+    expect(bridge.desktopConfigPath({ platform: "linux", env: { HOME: "/home/from-env" } })).toBe("/home/from-env/.config/Claude/claude_desktop_config.json");
   });
 });

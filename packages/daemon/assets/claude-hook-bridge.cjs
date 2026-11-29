@@ -568,12 +568,59 @@ function markShown(state, fresh) {
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-/** Claude Code UserPromptSubmit: a turn is running. */
-function conversationTurn({ input = {}, deps = {} } = {}) {
+// Claude Desktop starts the servers in its claude_desktop_config.json in its Code tab as well as its chat, from the app's own
+// process, so an OpenRig server added there for Desktop's chat sits beside this plugin's in a Code tab chat. It has no Claude
+// Code process above it, so it can't derive the chat's key: work handed over through it records none, and these hooks never
+// bring its questions back. Told so in a server's instructions, an agent offered both picked the other one's tools until they
+// were named, and Claude Code shows only the first 4,096 characters of those instructions, which the front door's already
+// fill. So the chat's first prompt carries the two servers' tool names as context, once.
+const PLUGIN_TOOL_PREFIX = "mcp__plugin_openrig_openrig__";
+const DESKTOP_TOLD = "desktop-servers.json";
+
+/** Where Claude Desktop keeps its config: macOS, Windows, and elsewhere the XDG folder its Linux builds use. */
+function desktopConfigPath({ env = process.env, platform = process.platform, home = first(env.HOME, env.USERPROFILE) || os.homedir() } = {}) {
+  if (platform === "darwin") return path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json");
+  if (platform === "win32") return first(env.APPDATA) ? path.join(env.APPDATA, "Claude", "claude_desktop_config.json") : null;
+  return path.join(first(env.XDG_CONFIG_HOME) || path.join(home, ".config"), "Claude", "claude_desktop_config.json");
+}
+
+/** The names of the OpenRig servers in Claude Desktop's config (an entry that runs `rig mcp serve`), [] when there are none
+ *  or the file can't be read. */
+function desktopOpenRigServers(file, readFile = (f) => fs.readFileSync(f, "utf8")) {
+  if (!file) return [];
+  let servers;
+  try { servers = JSON.parse(readFile(file)).mcpServers; } catch { return []; }
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) return [];
+  return Object.entries(servers).filter(([, entry]) => {
+    if (!entry || typeof entry !== "object") return false;
+    const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+    return /(^|[\\/\s"'])rig(\.cmd|\.exe)?["']?\s+mcp\s+serve(\s|$)/.test([String(entry.command ?? ""), ...args].join(" "));
+  }).map(([name]) => name);
+}
+
+/** The context for a chat whose app may also offer Claude Desktop's OpenRig servers: facts, naming both servers' tools. */
+function desktopServersContext(names) {
+  const listed = names.map((name) => `\`${name}\` (its tools are named mcp__${name.replace(/[^A-Za-z0-9_-]/g, "_")}__<tool> there)`).join(" and ");
+  const one = names.length === 1;
+  return `OpenRig: Claude Desktop's config has ${one ? "an OpenRig server" : "OpenRig servers"}, ${listed}, and Desktop offers ${one ? "it" : "them"} in its Code tab as well as its chat. `
+    + `${one ? "It can't" : "They can't"} name this chat, so the team's questions about work handed over through ${one ? "it" : "them"} don't come back into this chat by themselves. `
+    + `Work handed over through the openrig plugin's tools, named ${PLUGIN_TOOL_PREFIX}<tool>, does bring them back here.`;
+}
+
+/** Claude Code UserPromptSubmit: a turn is running. On a chat's first prompt, when Claude Desktop's config has an OpenRig
+ *  server, its context says which server's tools bring the team's questions back (desktopServersContext), once. */
+function conversationTurn({ input = {}, out = process.stdout, deps = {} } = {}) {
   const env = deps.env ?? process.env;
   if (inSeat(env) || typeof input.session_id !== "string" || !input.session_id) return 0;
   const state = deps.state ?? conversationState("claude", input.session_id, { env });
-  state?.write("turn.json", { at: (deps.now ?? Date.now)() });
+  const now = deps.now ?? Date.now;
+  state?.write("turn.json", { at: now() });
+  if (!state || state.exists(DESKTOP_TOLD)) return 0;
+  const names = desktopOpenRigServers(deps.desktopConfig !== undefined ? deps.desktopConfig : desktopConfigPath({ env }), deps.readFile);
+  state.write(DESKTOP_TOLD, { at: now(), servers: names });
+  if (names.length === 0) return 0;
+  state.log(`Claude Desktop's config has OpenRig servers (${names.join(", ")}): named them for this chat`);
+  out.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: desktopServersContext(names) } }));
   return 0;
 }
 
@@ -881,4 +928,5 @@ module.exports = {
   render, waiter, endpoint,
   CONVERSATION_KEY_TAG_PREFIX, conversationKey, conversationKeyTag, processReader, conversationRoutes, renderConversationTasks,
   conversationWaiter, conversationTurn, codexStart, codexEnd, codexWatch, findRig, loginShellPath, sessionRig,
+  desktopConfigPath, desktopOpenRigServers, desktopServersContext,
 };

@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.7.25
+## Released in 0.7.26
 
-[0.7.25 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.25): OpenRig 0.7.25 is a patch for people who work with their OpenRig team from a Claude Code or Codex conversation that is not an OpenRig seat. The team's questions reach that conversation more reliably, and results return automatically to Claude Code conversations using the OpenRig plugin. A message held while a person drafts in a seat is typed once their input is clear. Recovery also says more plainly what a seat needs. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
+[0.7.26 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.26): OpenRig 0.7.26 is a patch with two aims: a person's first OpenRig team gets to its first useful result in their own Claude Code or Codex conversation, and a busy daemon keeps answering. The openrig plugin can bring team questions and results into your own Claude Code conversation; in Codex, your agent can read results sent to your conversation's address. Some questions and results still don't reach a conversation, and the release notes' known issues say when. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
 
 ## How to help
 
