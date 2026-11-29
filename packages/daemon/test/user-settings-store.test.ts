@@ -48,6 +48,10 @@ function clearEnv(): () => void {
     "OPENRIG_FEED_SUBSCRIPTIONS_AUDIT_LOG",
     "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED",
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
+    "OPENRIG_RETENTION_EVENTS_DAYS",
+    "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED",
+    "OPENRIG_OUTPUT_REBUILD_RECAPS",
+    "OPENRIG_BUNDLE_SERVICES_ENABLED",
     // Slice 27 — Claude auto-compaction policy env-map.
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
@@ -86,6 +90,7 @@ describe("SettingsStore (User Settings v0)", () => {
     restoreEnv = clearEnv();
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(tmpDir, { recursive: true, force: true });
     restoreEnv();
   });

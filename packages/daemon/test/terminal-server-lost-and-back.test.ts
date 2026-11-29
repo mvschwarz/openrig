@@ -57,7 +57,7 @@ function toggleableTerminal(sessions: string[] = []) {
 }
 
 const stores: Database.Database[] = [];
-afterEach(() => { for (const db of stores.splice(0)) if (db.open) db.close(); vi.useRealTimers(); });
+afterEach(() => { vi.restoreAllMocks(); for (const db of stores.splice(0)) if (db.open) db.close(); vi.useRealTimers(); });
 function database() {
   const db = new Database(":memory:"); stores.push(db);
   migrate(db, ALL_MIGRATIONS);

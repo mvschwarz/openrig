@@ -199,8 +199,10 @@ describe("RuntimeVerifier with a bounded probe", () => {
     restorePath = process.env.PATH;
   });
   afterEach(() => {
-    db.close();
-    process.env.PATH = restorePath;
+    try { db.close(); } finally {
+      if (restorePath === undefined) delete process.env.PATH;
+      else process.env.PATH = restorePath;
+    }
   });
   const onPath = (dir: string) => { process.env.PATH = `${dir}${path.delimiter}${restorePath}`; };
   const verifier = () => new RuntimeVerifier({ exec: vi.fn(async () => { throw new Error("exec must not run the probes"); }), db, probeExec: boundedProbeExec(800, 300) });
