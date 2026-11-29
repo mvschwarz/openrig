@@ -5,7 +5,7 @@ import { Command } from "commander";
 import stringWidth from "string-width";
 import { resolveEffectiveHost } from "../host-selection.js";
 import { sessionRigOf } from "../session-name.js";
-import { DaemonClient, remoteDaemonClient } from "../client.js";
+import { DaemonClient, remoteDaemonClient, type DaemonResponse } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, resolveOriginSelfHostId, type LifecycleDeps, type DaemonStatus, daemonStatusGuard, terminalsDegradedLine } from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
@@ -1096,8 +1096,9 @@ Exit codes:
   2  Failed to fetch the rig list from the daemon (the local one, or --nodes
      through an HTTP --host), or the --resources measurements
   3  A partial result; the rest still prints.
-     --nodes: a rig's seats couldn't be read. A warning on stderr names it, and
-     with --json the output is the envelope, whose skippedRigs lists it.
+     --nodes: a rig's seats couldn't be read, here or through --host. A warning
+     on stderr names it, and with --json the output is the envelope, whose
+     skippedRigs lists it.
      --all-hosts / --hosts: a host failed. With --json, its entry in the hosts
      list says why; otherwise it prints [host=<id>] FAILED (<step>): <error>`);
   const getDepsF = (): PsDeps => depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
@@ -1482,7 +1483,17 @@ async function handleNodes(
   // for --all-hosts) and --json names it, so a script doesn't read the rest as the whole fleet.
   const skippedRigs: Array<{ rigId: string; rigName: string; error: string }> = [];
   for (const rig of effectiveRigs) {
-    const nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestHeaders ? { headers: requestHeaders } : undefined);
+    let nodesRes: DaemonResponse<NodeEntry[]>;
+    try {
+      nodesRes = await client.get<NodeEntry[]>(`/api/rigs/${encodeURIComponent(rig.rigId)}/nodes${nodesQuery}`, requestHeaders ? { headers: requestHeaders } : undefined);
+    } catch (err) {
+      // A read that throws (a timeout, a lost connection, an unreadable body) is skipped the same way, so the seats
+      // already read are kept and the later rigs are still asked.
+      const reason = (err instanceof Error ? err.message : String(err)).replace(/\.$/, "");
+      console.error(`Warning: failed to fetch nodes for rig "${rig.rigName ?? rig.name}" (${reason}). List rigs with: rig ps`);
+      skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: reason });
+      continue;
+    }
     if (nodesRes.status >= 400) {
       console.error(`Warning: failed to fetch nodes for rig "${rig.rigName ?? rig.name}" (HTTP ${nodesRes.status}). List rigs with: rig ps`);
       skippedRigs.push({ rigId: rig.rigId, rigName: rig.rigName ?? rig.name, error: `HTTP ${nodesRes.status}` });
@@ -1837,11 +1848,18 @@ async function runCrossHostPs(
   if (opts.json) argv.push("--json");
 
   const result = await runner(host, argv);
+  // A remote `rig ps --nodes` that exits 3 read only some rigs and printed them (with --json, skippedRigs names the
+  // rest): forward that partial result and keep exit 3, as a local partial read does. Keyed on the exit code, since its
+  // stderr warnings can look like an unreachable daemon. Every other failure keeps the cross-host error.
+  const forward = result.ok ? result
+    : opts.nodes && "remoteExitCode" in result && result.remoteExitCode === 3 ? result
+    : null;
 
   if (opts.json) {
-    if (result.ok) {
-      if (result.stdout) process.stdout.write(result.stdout);
-      if (result.stderr) process.stderr.write(result.stderr);
+    if (forward) {
+      if (forward.stdout) process.stdout.write(forward.stdout);
+      if (forward.stderr) process.stderr.write(forward.stderr);
+      if (!forward.ok) process.exitCode = 3;
       return;
     }
     emitCrossHostFailure(host.id, hostDisplayTarget(host), result, true);
@@ -1849,9 +1867,10 @@ async function runCrossHostPs(
   }
 
   console.log(`[via host=${host.id} (${hostDisplayTarget(host)})]`);
-  if (result.ok) {
-    if (result.stdout) process.stdout.write(result.stdout);
-    if (result.stderr) process.stderr.write(result.stderr);
+  if (forward) {
+    if (forward.stdout) process.stdout.write(forward.stdout);
+    if (forward.stderr) process.stderr.write(forward.stderr);
+    if (!forward.ok) process.exitCode = 3;
     return;
   }
   emitCrossHostFailure(host.id, hostDisplayTarget(host), result, false);

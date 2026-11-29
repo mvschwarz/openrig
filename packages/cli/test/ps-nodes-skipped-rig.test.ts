@@ -4,15 +4,19 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { psCommand } from "../src/commands/ps.js";
 import { STATE_FILE } from "../src/daemon-lifecycle.js";
+import { DaemonResponseError } from "../src/client.js";
 
 const RIGS = [
   { rigId: "rA", rigName: "alpha", name: "alpha", status: "running" },
   { rigId: "rB", rigName: "beta", name: "beta", status: "running" },
 ];
 const NODE = { rigId: "rA", rigName: "alpha", logicalId: "dev.impl", canonicalSessionName: "dev-impl@alpha", lifecycleState: "running", sessionStatus: "running", agentActivity: null, hasAssignedWork: false, pendingWorkCount: 0 };
+const NODE_B = { ...NODE, rigId: "rB", rigName: "beta", canonicalSessionName: "dev-impl@beta" };
 
 let rigListStatus: number;
 let failingRigs: Set<string>;
+let throwingRigs: Set<string>;
+let nodeReads: string[];
 
 function deps(): unknown {
   return {
@@ -21,8 +25,11 @@ function deps(): unknown {
       get: async (path: string) => {
         if (path.startsWith("/api/ps")) return rigListStatus < 400 ? { status: 200, data: RIGS } : { status: rigListStatus, data: { error: "busy" } };
         const rig = /^\/api\/rigs\/([^/]+)\/nodes/.exec(path)?.[1];
+        if (rig) nodeReads.push(rig);
+        if (rig && throwingRigs.has(rig)) throw new DaemonResponseError(503, "<html>busy</html>");
         if (rig && failingRigs.has(rig)) return { status: 503, data: { error: "busy" } };
         if (rig === "rA") return { status: 200, data: [NODE] };
+        if (rig === "rB") return { status: 200, data: [NODE_B] };
         if (rig) return { status: 200, data: [] };
         return { status: 200, data: [] };
       },
@@ -53,6 +60,8 @@ describe("rig ps --nodes: a rig whose seats couldn't be read", () => {
     delete process.env.OPENRIG_SESSION_NAME;
     rigListStatus = 200;
     failingRigs = new Set();
+    throwingRigs = new Set();
+    nodeReads = [];
   });
   afterEach(() => {
     if (savedSession !== undefined) process.env.OPENRIG_SESSION_NAME = savedSession;
@@ -103,10 +112,21 @@ describe("rig ps --nodes: a rig whose seats couldn't be read", () => {
     expect(json.exitCode).toBeUndefined();
     const parsed = JSON.parse(json.out);
     expect(Array.isArray(parsed)).toBe(true);
-    expect(parsed).toHaveLength(1);
+    expect(parsed).toHaveLength(2);
     const summary = await run(["--nodes", "-A", "--summary", "--json"]);
     expect(summary.exitCode).toBeUndefined();
     expect(JSON.parse(summary.out).skippedRigs).toBeUndefined();
+  });
+
+  it("a read that throws is skipped the same way: the warning, exit 3, and the later rig is still read", async () => {
+    throwingRigs.add("rA");
+    const { out, err, exitCode } = await run(["--nodes", "-A", "--json"]);
+    expect(exitCode).toBe(3);
+    expect(err).toContain('Warning: failed to fetch nodes for rig "alpha" (The daemon returned an unreadable response (HTTP 503)). List rigs with: rig ps');
+    expect(nodeReads).toEqual(["rA", "rB"]);
+    const parsed = JSON.parse(out);
+    expect(parsed.skippedRigs).toEqual([{ rigId: "rA", rigName: "alpha", error: "The daemon returned an unreadable response (HTTP 503)" }]);
+    expect(parsed.entries.map((n: { canonicalSessionName: string }) => n.canonicalSessionName)).toEqual(["dev-impl@beta"]);
   });
 
   it("a failed rig-list fetch still exits 2", async () => {
