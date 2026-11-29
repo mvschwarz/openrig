@@ -66,7 +66,9 @@ export function resolveAgentImageDestination(rootPath: string, name: unknown): A
   // The same derivation `install()` uses for the directory it creates; `join` keeps an absolute name
   // under the root, which is what the writer does, so validation and writing cannot disagree.
   const targetDir = join(root, name);
-  if (targetDir === root) {
+  // Folded, as `isInside` is on Windows: a case-only spelling of the root names the same directory
+  // there, and an unfolded comparison would let the writer create the root as the image directory.
+  if (fold(targetDir) === fold(root)) {
     return { ok: false, message: `agent image name '${name}' names the library root itself (${root}), not a directory inside it` };
   }
   if (!isInside(root, targetDir)) {
@@ -77,6 +79,12 @@ export function resolveAgentImageDestination(rootPath: string, name: unknown): A
   // contained destination reached through a link is not a false refusal.
   const realRoot = canonical(root);
   const realTarget = canonical(targetDir);
+  // A link that points back at the root canonicalises to it, and `isInside` accepts equality: the
+  // destination would be the root itself, which this rule refuses even when the spelling differs.
+  // Folded for the same reason as the lexical check above.
+  if (fold(realTarget) === fold(realRoot)) {
+    return { ok: false, message: `agent image name '${name}' names the library root itself (${realRoot}) once a symlink is followed, not a directory inside it` };
+  }
   if (!isInside(realRoot, realTarget)) {
     return { ok: false, message: `agent image name '${name}' would be written at ${realTarget}, outside the library root ${realRoot} once a symlinked parent is followed` };
   }

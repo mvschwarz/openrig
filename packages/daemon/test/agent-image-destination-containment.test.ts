@@ -9,7 +9,7 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { AgentImageLibraryService } from "../src/domain/agent-images/agent-image-library-service.js";
 import { resolveAgentImageDestination } from "../src/domain/agent-images/agent-image-destination.js";
@@ -178,5 +178,36 @@ describe("a root that does not exist yet", () => {
     library.install(missingRoot, manifest("snapshot"), new Map());
     expect(existsSync(join(physical, "images", "snapshot", "manifest.yaml"))).toBe(true);
     rmSync(alias, { recursive: true, force: true });
+  });
+});
+
+describe("a link that points back at the root", () => {
+  // The lexical path is a child of the root, so the equality test passes, but following the link
+  // makes the destination the root itself, which this rule refuses.
+  it.skipIf(process.platform === "win32")("refuses a name whose link canonicalises to the root", () => {
+    root = mkdtempSync(join(tmpdir(), "openrig-image-self-"));
+    if (!makeLink(root, join(root, "self"))) return;
+
+    expect(resolveAgentImageDestination(root, "self").ok).toBe(false);
+    expect(installFailure("self", root)).toMatchObject({ name: "AgentImageError", code: "manifest_invalid" });
+  });
+});
+
+describe("a case-only spelling of the root", () => {
+  // Windows resolves names without regard to case, so a name that differs only in case from a library
+  // root that does not exist yet names that same directory. Unfolded, both equality tests miss it and
+  // the writer creates the root itself as the image directory.
+  it.skipIf(process.platform !== "win32")("refuses a missing root spelled with a different case", () => {
+    const parent = mkdtempSync(join(tmpdir(), "openrig-image-casefold-"));
+    scratch.push(parent);
+    const libraryRoot = join(parent, "library");
+    const sameDirectory = `..${sep}Library`;
+
+    expect(resolveAgentImageDestination(libraryRoot, sameDirectory).ok).toBe(false);
+    expect(installFailure(sameDirectory, libraryRoot)).toMatchObject({ name: "AgentImageError", code: "manifest_invalid" });
+    expect(existsSync(libraryRoot)).toBe(false);
+
+    // An ordinary child under the same missing root is still accepted.
+    expect(resolveAgentImageDestination(libraryRoot, "snapshot").ok).toBe(true);
   });
 });
