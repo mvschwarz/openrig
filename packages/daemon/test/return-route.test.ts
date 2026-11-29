@@ -397,6 +397,19 @@ describe("first-user return route", () => {
       expect(ownAddressNote(await give({ destinationSession: lead, body: "both in hand, naming itself", returnRoute: "self" }))).toBeUndefined();
     });
 
+    // The rigs skill's case: with two conversations' work in hand there's nothing to inherit, so a part names its
+    // conversation's route. That route is kept as named, and it's no own-address mistake.
+    it("with two conversations in hand, a part that names its conversation's route keeps it as named, with no note", async () => {
+      const second = issuedReturnAddress("qitem-goal-2");
+      await goalAt(operator, route);
+      await goalAt(operator, second);
+      expect(await give({ destinationSession: lead, body: "a part, no route" })).not.toHaveProperty("returnRoute");
+      const part = await give({ destinationSession: lead, body: "a part of the first goal", returnRoute: route });
+      expect(part).toMatchObject({ returnRoute: route, returnRouteBasis: "named" });
+      expect(ownAddressNote(part)).toBeUndefined();
+      expect(repo.getById(part.qitemId)).toMatchObject({ returnRoute: route, returnRouteBasis: "named" });
+    });
+
     // The first-user check's journey, one step on: the builder named itself once, and the review came back to it carrying its own address.
     // That route is never one (as for the seat's native prompt), so its re-review keeps the person's route.
     it("a row the seat routed to itself and got back is never its route; a person's conversation keeps its own", async () => {

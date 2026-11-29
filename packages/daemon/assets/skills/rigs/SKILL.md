@@ -197,8 +197,9 @@ commands; if the two ever differ, this step is right.
     > unknown. To give this work to another seat, hand this item itself on (`rig queue handoff <this id> --to <seat>`), so
     > my return address goes with it, and don't close it as a duplicate of a new item. If you hand this item on or give
     > this work to another seat, copy this paragraph into the new item. A new item you create for part of this work keeps
-    > my return address by itself: leave `--return-route` off rather than naming yourself; its seat hands its result back
-    > to you, and the goal's result is the one that comes to me. Commit only as an author the person gave you,
+    > my return address by itself: leave `--return-route` off rather than naming yourself. If you're also working on
+    > another conversation's task, name mine instead (`--return-route <my return address>`). Either way its seat hands
+    > its result back to you, and the goal's result is the one that comes to me. Commit only as an author the person gave you,
     > one they approved when you proposed it, or the one the repository already has (`git config user.name` and
     > `user.email`); if there's none, ask me, and never choose one without their say. When you finish, send the
     > result, with what the latest review found, as a task to my return address:
