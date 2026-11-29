@@ -223,3 +223,54 @@ describe("51-08 A2 — pruneUsageSamples", () => {
     expect(count(db)).toBe(1); // the in-window row survives the full sweep
   });
 });
+
+// A long history's boot drain: the archive walks queue_items in rowid windows that shrink when a step runs long, and
+// yields after each window, so a request waits behind one short step, not a 500-qitem batch. These pin that the steps
+// follow the time target, that the same transitions end up archived as the unwindowed batches archive, and that a
+// request scheduled during the drain runs before it ends.
+describe("queue-retention — the archive drains in steps the event loop runs between", () => {
+  function history(db: Database.Database, n: number): void {
+    for (let i = 0; i < n; i++) {
+      const kind = i % 7;
+      const id = `h${String(i).padStart(4, "0")}`;
+      if (kind === 3) seedQitem(db, id, "done", [OLD, RECENT]); // terminal, but its last transition is recent: kept
+      else if (kind === 5) seedQitem(db, id, "pending", [OLD]); // non-terminal: never touched
+      else seedQitem(db, id, kind === 1 ? "handed-off" : "done", Array.from({ length: 1 + (i % 4) }, () => OLD));
+    }
+    // A terminal, aged qitem a live workflow still references is kept.
+    db.prepare("INSERT INTO workflow_instances (instance_id, status, current_frontier_json) VALUES ('w', 'active', ?)").run(JSON.stringify(["h0000"]));
+  }
+  const archived = (db: Database.Database) => db.prepare("SELECT transition_id, qitem_id FROM queue_transitions_archive ORDER BY transition_id").all();
+  const kept = (db: Database.Database) => db.prepare("SELECT transition_id, qitem_id FROM queue_transitions ORDER BY transition_id").all();
+
+  it("archives exactly what the unwindowed batches archive", async () => {
+    const windowed = makeDb(); history(windowed, 300);
+    const batches = makeDb(); history(batches, 300);
+    const summary = await runQueueRetentionSweep(windowed, opts({ batchSize: 16 }));
+    while (archiveAgedTerminalTransitions(batches, opts({ batchSize: 16 })).archivedQitems > 0) { /* drain */ }
+    expect(archived(windowed)).toEqual(archived(batches));
+    expect(kept(windowed)).toEqual(kept(batches));
+    expect(summary.archivedQitems).toBe(count(batches, "SELECT COUNT(DISTINCT qitem_id) c FROM queue_transitions_archive"));
+    expect(summary.archivedRows).toBe(count(batches, "SELECT COUNT(*) c FROM queue_transitions_archive"));
+    expect(count(windowed, "SELECT COUNT(*) c FROM queue_transitions_archive WHERE qitem_id = 'h0000'")).toBe(0);
+  });
+
+  it("shrinks a step that runs past its time target down to one queue row", async () => {
+    const db = makeDb(); history(db, 120);
+    const eligible = count(db, `SELECT COUNT(*) c FROM queue_items q WHERE q.state IN ('done','handed-off')
+      AND (SELECT MAX(ts) FROM queue_transitions t WHERE t.qitem_id = q.qitem_id) < '2026-06-08' AND q.qitem_id <> 'h0000'`);
+    // A target no step can meet: every window is one row, so each archived qitem is its own step.
+    const summary = await runQueueRetentionSweep(db, opts({ batchSize: 500, archiveStepTargetMs: 0 }));
+    expect(summary.archivedQitems).toBe(eligible);
+    expect(summary.transitionBatches).toBe(eligible);
+  });
+
+  it("lets a request scheduled during the drain run before the drain ends", async () => {
+    const db = makeDb(); history(db, 200);
+    let seenDuring: number | null = null;
+    setImmediate(() => { seenDuring = count(db, "SELECT COUNT(DISTINCT qitem_id) c FROM queue_transitions_archive"); });
+    const summary = await runQueueRetentionSweep(db, opts({ batchSize: 500, archiveStepTargetMs: 0 }));
+    expect(seenDuring).not.toBeNull();
+    expect(seenDuring!).toBeLessThan(summary.archivedQitems);
+  });
+});
