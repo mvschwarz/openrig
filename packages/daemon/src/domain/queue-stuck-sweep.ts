@@ -1856,6 +1856,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     const unclaimedBacklog = new Map<string, Candidate[]>();
     const consolidated = new Map<string, Candidate>();
     for (const c of candidates) {
+      if (dueToYield()) await yieldLoop();
       const previous = consolidated.get(c.row.qitemId);
       if (previous?.kind === "undelivered-wake" && c.kind === "unclaimed-obligation"
         && recordsNoWakeRoute(previous.row.lastNudgeResult)) {
