@@ -178,6 +178,9 @@ async function answerPermission({ input, env = process.env, call, windowMs = WIN
     if (state.ended) return none(submitFailure);
     firstRead = await call("GET", askPath(askId), null, WITHDRAW_TIMEOUT_MS);
     if (!firstRead || firstRead.status !== 200 || !firstRead.data || firstRead.data.ok !== true) {
+      if (!firstRead || firstRead.status >= 500) {
+        await call("POST", askPath(askId, "/withdraw"), { reason: "exited" }, WITHDRAW_TIMEOUT_MS);
+      }
       state.askId = null;
       return none(`${submitFailure}; its request id couldn't be read`);
     }

@@ -1064,7 +1064,7 @@ describe("the real hook process against the real routes", () => {
     expect(hookLog(child.pid!)).toContain(failure === "refused" ? "the submit was refused (503)" : "the daemon didn't answer the submit");
   });
 
-  async function lostSubmit(f: ReturnType<typeof fixture>, loss: "drop" | "timeout" | "held-drop" | "absent") {
+  async function lostSubmit(f: ReturnType<typeof fixture>, loss: "drop" | "timeout" | "held-drop" | "absent" | "read-drop" | "read-500") {
     let stored!: (id: string | null) => void, reading!: (path: string) => void, release!: () => void;
     const persisted = new Promise<string | null>(resolve => { stored = resolve; });
     const probe = new Promise<string>(resolve => { reading = resolve; });
@@ -1084,6 +1084,12 @@ describe("the real hook process against the real routes", () => {
         if (submit) submits++;
         if (submit && loss === "absent") { request.socket.destroy(); stored(null); return; }
         if (path.endsWith("/withdraw")) withdrawals++;
+        if (request.method === "GET" && (loss === "read-drop" || loss === "read-500")) {
+          reading(request.url!);
+          if (loss === "read-drop") request.socket.destroy();
+          else { response.writeHead(500, { "content-type": "application/json" }); response.end(JSON.stringify({ ok: false })); }
+          return;
+        }
         const answer = await f.app.fetch(new Request(`http://localhost${request.url}`, {
           method: request.method, headers, ...(request.method === "GET" ? {} : { body: Buffer.concat(chunks).toString("utf8") }),
         }));
@@ -1148,6 +1154,20 @@ describe("the real hook process against the real routes", () => {
     expect(result.stdout).toBe(JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } }));
     expect((await f.read(askId!)).body).toMatchObject({ native: { taken: true } });
     expect(wire.submits()).toBe(1);
+  });
+
+  it.each(["read-drop", "read-500"] as const)("confirm-withdraw: settles a committed ask when its confirming GET gets %s", async loss => {
+    const f = fixture(), wire = await lostSubmit(f, loss);
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    expect(askId).toBeTruthy();
+    await wire.probe;
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "exited" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
   });
 
   it("lost-response: an unreceived submit with no stored ask exits without creating or deciding anything", async () => {
