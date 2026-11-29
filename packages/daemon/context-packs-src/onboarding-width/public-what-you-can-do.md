@@ -524,6 +524,7 @@ you that is still running.
   reminder arrives as the authored message under an explicit scheduler identity, not as YAML
   syntax or anonymous agent input. The context watch takes `--threshold-tokens` or
   `--threshold-percent` (of the seat's context window), measured from the seat's own usage sample.
+  A percent threshold doesn't fire for a Pi seat; use a token threshold there.
 - **`rig watchdog update <jobId>`** (`--interval-seconds`, `--message`, `--spec`) — retune a live
   job in place. It keeps the job id, so a queue row's attachment still holds; don't stop and
   re-register a job to change it. A stopped or finished job is refused, not restarted. Since 0.7.25
@@ -728,8 +729,10 @@ A seat's permission prompt can reach no one when its work has no return route to
 for example after work passes between team seats, after a seat hands its work on, or when the
 stuck-work sweep assigns recovery work. That native permission-question route supports Claude Code
 team seats, not Codex team seats. If something seems late, list the tasks at the conversation's
-address and check the team's progress. Don't send the person to `tmux attach` a seat to answer its
-questions: the journey brings them to their own conversation.
+address and check the team's progress. Don't send the person to `tmux attach` a seat as the way to
+answer its questions: the journey brings most of them to their own conversation. A prompt that
+reached no one, or a Codex seat waiting at an approval (below), is still answered in that seat's
+terminal.
 
 `starter` and `factory` are built in: preview the team, inspect `rig up <team> --cwd . --plan`,
 and follow `docs/reference/getting-started.md`. `first-project` is starter's old name and still
@@ -1892,7 +1895,8 @@ your circumstances is configuration, and the ones that are not, another agent ca
   yours to judge, so ask them back only when you can't tell what they meant or whether this exact
   action meets it. MCP clients use `rig_seat_decide_permission`. Don't type into the seat: that
   answers in the terminal. Prompts that need the person's own input, such as `AskUserQuestion`, stay
-  in the terminal. While the question is open, OpenRig holds its usual alert about the seat's
+  in the terminal, and a `rig send` while Claude's `AskUserQuestion` dialog is open can become its
+  answer. While the question is open, OpenRig holds its usual alert about the seat's
   waiting prompt; once it's decided, the seat's next prompt alerts as usual.
   `rig seat set-permissions-to <seat> --deny --reason "…"` keeps a Claude Code seat's prompts in its terminal
   only: on a Claude Code seat that stops the question and refuses nothing. Fixed in 0.7.25: a later
