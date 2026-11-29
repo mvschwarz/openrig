@@ -7,7 +7,7 @@ import { daemonFetch, SandboxProxyError } from "./daemon-transport.js";
 import { blockedConnectionGuidance, daemonMayAnswer, isBlockedConnectionCode } from "./daemon-reachability.js";
 export { daemonMayAnswer } from "./daemon-reachability.js";
 import { observeStartReservation, type DaemonStartLock, type ReservationMark } from "./daemon-start-lock.js";
-import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
+import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
 import { ConfigStore } from "./config-store.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
@@ -229,12 +229,22 @@ export function daemonStatusGuard(status: DaemonStatus, opts?: { json?: boolean 
   return false;
 }
 
+/** #4101: the guard's stable code for a `--json` caller, one per case of {@link statusGuardMessage}. The guard stops
+ *  before the command makes its request, so its outcome is always `not_delivered`. */
+export function statusGuardCode(status: DaemonStatus): "daemon_not_running" | "daemon_connection_blocked" | "daemon_starting" | "daemon_unreachable" {
+  if (status.state === "stopped" || status.state === "stale") return "daemon_not_running";
+  if (isBlockedConnectionCode(status.probeErrorCode)) return "daemon_connection_blocked";
+  if (status.startPending) return "daemon_starting";
+  return "daemon_unreachable";
+}
+
 /** The guard's words for a daemon that can't answer, without failing the command: for one that goes on anyway, as
  *  `rig mcp serve` over stdio does when an app starts it before the daemon. */
 export function printStatusGuard(status: DaemonStatus, opts?: { json?: boolean }): void {
   const err = statusGuardMessage(status);
   if (opts?.json) {
-    console.log(JSON.stringify({ error: err }));
+    // The transport errors' shape (#4101), with `message` as in every other CLI error: a script branches on `code`.
+    console.log(JSON.stringify({ ok: false, error: { code: statusGuardCode(status), outcome: "not_delivered", message: err.fact, ...err } }));
   } else {
     console.error(`Error: ${err.fact}`);
     console.error(`  ${err.consequence}`);
@@ -647,6 +657,8 @@ export function buildDaemonEnv(
 
   // Explicit OPENRIG_* overrides — always win over inherited values
   env["OPENRIG_PORT"] = String(opts.port);
+  // This launcher publishes daemon.json once it has verified the child ready, so the child doesn't publish its own (#4101).
+  env[DAEMON_STATE_BY_LAUNCHER_ENV] = "1";
   if (opts.host !== undefined) {
     // S20 — DECLARED intent exports the dedicated bind surface plus a COHERENT routing
     // value (seats/consumers route where the daemon actually binds).

@@ -27,7 +27,7 @@ export const USAGE_ACROSS_HOSTS_REFRESH_TIMEOUT_MS = 75_000;
 type Peer = { logicalId: string; sessionName: string | null; home?: "same" | "different" | "unknown"; effect: string; step?: string };
 type SeatView = { home?: string; activity?: string; peers: Peer[] };
 type SwitchReport = { credentialKind?: "api-key"; home?: string; account: string; tokenFile?: string; conversation?: string | null; loginChanged: boolean; undo: string | null; peers: Peer[];
-  restart?: { recoveryCommand?: string; remainingStep?: string }; next?: string; warnings?: string[]; tokenApplied?: boolean; effort?: string };
+  restart?: { recoveryCommand?: string; remainingStep?: string }; next?: string; warnings?: string[]; tokenApplied?: boolean | null; effort?: string };
 
 const VALID_ACCOUNT_PROVIDERS: readonly string[] = ["claude", "codex"];
 
@@ -669,7 +669,12 @@ conversation. Then, holding the seat so no other stop, launch or switch runs on 
 relaunches the seat from that snapshot in its own pane: Claude ends there, the pane and its scrollback stay, and restore
 resumes the same conversation in it. Work in flight when it stopped doesn't carry over. Only a refusal before Claude was
 touched reads as unchanged; a relaunch that doesn't report a resumed conversation reads unknown, with the snapshot's recovery
-command, and isn't retried. The relaunch uses the seat's own effort choice (rig seat set-effort) when there is one; otherwise
+command, and isn't retried. A resumed seat's report says whether the token took effect (tokenApplied in --json): false
+when the launch couldn't apply the file, so Claude runs on whatever credential it would otherwise receive (the config dir's
+stored login, a token the daemon gives every seat, or one in the seat's env:), which may be another account; null when
+OpenRig couldn't tell, with the reason. Null doesn't mean the token failed: the seat's pane shows OpenRig's notice when it
+didn't take effect.
+The relaunch uses the seat's own effort choice (rig seat set-effort) when there is one; otherwise
 it asks to keep the running effort, and uses the seat's saved effort when it can't. The report's effort line says which.
 A stopped seat isn't relaunched, and no snapshot is taken: the reference is saved only when the seat's next launch would
 resume its conversation, and the report prints that launch (rig launch <rig> <seat> --snapshot-id <id>, or a plain rig launch
@@ -830,7 +835,8 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
           }
         } else if (seat) {
           console.log(`Claude ${seat.credentialKind === "api-key" ? "API key" : "token"}: ${seat.tokenFile ? `"${seat.account}", read from ${seat.tokenFile}` : "the config dir's stored login"}${seat.loginChanged
-            ? seat.tokenApplied === false ? " (reference saved; the token didn't take effect)" : " (set)" : ""}`);
+            ? seat.tokenApplied === false ? " (reference saved; the token didn't take effect)"
+              : seat.tokenApplied === null ? " (reference saved; whether the token took effect is unknown)" : " (set)" : ""}`);
           for (const warning of seat.warnings ?? []) console.log(`warning: ${warning}`);
           if (seat.effort) console.log(`effort: ${seat.effort}`);
           if (seat.conversation) console.log(`conversation: ${seat.conversation}`);

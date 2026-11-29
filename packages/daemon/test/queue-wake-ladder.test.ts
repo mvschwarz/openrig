@@ -12,7 +12,7 @@
 // The ladder's state IS the transition log (AM-P3-F6): attempts, rungs, and suspension are
 // derived from markers at every tick, so a daemon restart resumes at the exact position —
 // forgotten-ladder and reset-count are both REDs below.
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { afterAll, beforeAll, describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
 import { renderQueueHandoffNudge } from "../src/domain/queue-nudge-text.js";
 import { migrate } from "../src/db/migrate.js";
@@ -37,6 +37,11 @@ import {
   runStuckSweep,
   createStuckSweepStatus,
 } from "../src/domain/queue-stuck-sweep.js";
+
+// An ambient suspension window is an operator override. These tests drive their own windows, so clear it
+// for the file and restore it afterwards, including after a failed test.
+beforeAll(() => { vi.stubEnv("OPENRIG_WAKE_SUSPEND", undefined); });
+afterAll(() => { vi.unstubAllEnvs(); });
 
 const ladderMod = () => import("../src/domain/queue-wake-ladder.js");
 

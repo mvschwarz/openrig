@@ -145,6 +145,7 @@ import { SlowOpRecorder, type SlowOperationInstrumentation } from "./domain/slow
 import { configureSyncSiteRecorder } from "./domain/sync-site-wrap.js";
 import { RequestPhaseObserver } from "./domain/request-phase-observer.js";
 import { QueueRepository, isBlockerLive, type QueueDestinationAdvisory } from "./domain/queue-repository.js";
+import { issuedConversationTeaching } from "./domain/gateway/destination-resolver.js";
 import { describeDefaultReceiver, permissionDeciderFor } from "./domain/default-receiver.js";
 import { createWorkflowFrontierPredicate } from "./domain/workflow-frontier-guard.js";
 import { InboxHandler } from "./domain/inbox-handler.js";
@@ -524,6 +525,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // a valid queue reader even when it has no pane or wake trigger.
       if (queueRepoInstance.isHostedMember(sessionRef)) {
         return status("hosted", `${sessionRef} is a hosted member; it reads the queue when its owner starts a session. No pane is required. Send work as a queue item.`);
+      }
+      // An address issued to a person's own conversation (queue create --return-route auto) is right, not a missing seat:
+      // that conversation reads its queue. Said as the resolver says it, with no successor notice (it isn't a seat).
+      if (queueRepoInstance.isIssuedConversation(sessionRef)) {
+        return { code: "destination_status" as const, status: "conversation" as const, destinationSession: sessionRef,
+          availableDestinations: [] as string[],
+          message: `${issuedConversationTeaching(sessionRef)} A direct send can't reach a conversation; send work there as a queue item.` };
       }
       const humans = loadHumanRegistry();
       if (humans.ok && resolveRegisteredHumanAddress(sessionRef, humans.entities)) return null;
@@ -927,8 +935,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // The compaction settings a managed restore reads, at each launch, so the launch grants those files too (#1940).
   const restoreReadPolicy = () => {
     try {
-      const policy = new ContextPackSettingsStore().resolveClaudeCompactionPolicy();
-      return { extraInstructionFile: policy.messageFilePath || null, preparationRoot: policy.preparationRoot || null };
+      const settings = new ContextPackSettingsStore();
+      const policy = settings.resolveClaudeCompactionPolicy();
+      // The work and topology trees whose chain files the restore reads.
+      const root = (key: "workspace.root" | "topology.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
+      return { extraInstructionFile: policy.messageFilePath || null, preparationRoot: policy.preparationRoot || null,
+        workspaceRoot: root("workspace.root"), topologyRoot: root("topology.root") };
     } catch { return null; }
   };
   const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,
@@ -2679,10 +2691,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       },
       comeback: {
         select: (rigId, nodeId, logicalId) => snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId),
-        launch: (rigId, logicalId, { snapshotId }) => restoreOrchestrator.launchSingleNode(rigId, logicalId, {
+        launch: (rigId, logicalId, { snapshotId, onSessionLaunched }) => restoreOrchestrator.launchSingleNode(rigId, logicalId, {
           snapshotId,
           adapters: runtimeAdaptersMap,
           fsOps: { exists: (path: string) => fs.existsSync(path) },
+          ...(onSessionLaunched ? { onSessionLaunched } : {}),
         }),
       },
       // #4061: the block's `dispatch_guard`, run as an argv with a short timeout, once per planned move.
@@ -2796,13 +2809,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           },
           // Best-effort attempt reporting; actual prompt and failure recovery still use the existing ladder.
           rows: {
-            recoveryOwnsWake: (qitemId) => queueRecoveryOwnsWake(db, queueRepoInstance.getById(qitemId)),
+            recoveryOwnsWake: (qitemId) => queueRecoveryOwnsWake(db, queueRepoInstance.getById(qitemId, { waiting: false })),
             listTransitions: (qitemId: string) =>
               queueRepoInstance
                 .listTransitions(qitemId)
                 .map((t) => ({ ts: t.ts, transitionNote: t.transitionNote ?? null, actorSession: t.actorSession, state: t.state, transitionId: t.transitionId })),
             appendNote: (qitemId: string, note: string) => {
-              const row = queueRepoInstance.getById(qitemId);
+              const row = queueRepoInstance.getById(qitemId, { waiting: false });
               if (!row || !isBlockerLive(row.state)) return { ok: false };
               queueRepoInstance.update({
                 qitemId,

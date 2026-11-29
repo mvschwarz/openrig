@@ -115,6 +115,33 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     );
   }
 
+  it.each(["issued", "issued-actor", "caller", "named", "inherited", null])(
+    "routed recovery preserves its exact stored route and basis (%s)", async (basis) => {
+      const route = "conversation-0123456789ab@kernel";
+      const row = await repo.create({ sourceSession: "sender@r", destinationSession: "worker@r", body: "work",
+        returnRoute: route, returnRouteBasis: basis, nudge: false });
+      expect(repo.getById(row.qitemId)).toMatchObject({ returnRoute: route, returnRouteBasis: basis });
+      repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+      ageClaim(row.qitemId, 60);
+      await runSweep();
+      const [finding] = await findingsFor(row.qitemId);
+      expect(finding).toMatchObject({ destinationSession: "worker@r", returnRoute: route, returnRouteBasis: basis });
+      expect(finding?.handedOffFrom ?? null).toBeNull(); // The sweep is not an ordinary handoff.
+      expect(repo.getById(row.qitemId)?.returnRoute).toBe(route);
+    },
+  );
+
+  it("routed recovery leaves a routeless source unchanged", async () => {
+    const row = await repo.create({ sourceSession: "sender@r", destinationSession: "worker@r", body: "work", nudge: false });
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    ageClaim(row.qitemId, 60);
+    await runSweep();
+    const [finding] = await findingsFor(row.qitemId);
+    expect(finding).toBeDefined();
+    expect(finding).not.toHaveProperty("returnRoute");
+    expect(finding).not.toHaveProperty("returnRouteBasis");
+  });
+
   it.each([
     { label: "project, mission and slice", scope: ["project:sample-app", "mission:qitem-sample-mission", "slice:queue-recovery"] },
     { label: "unscoped source", scope: [] as string[] },

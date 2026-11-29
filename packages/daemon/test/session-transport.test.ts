@@ -3198,6 +3198,21 @@ describe("SessionTransport", () => {
     }
   });
 
+  it("an issued conversation's broadcast offers its queue reply instead of a missing-session line", async () => {
+    migrate(db, ALL_MIGRATIONS);
+    seedCanonicalRig();
+    const sender = "conversation-0123456789ab@kernel";
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    await queue.create({ sourceSession: "operator@kernel", destinationSession: "dev-impl@my-rig", body: "goal",
+      nudge: false, returnRoute: sender, returnRouteBasis: "issued-actor" });
+    const sent: string[] = [];
+    const transport = createTransport(mockTmux({ sendText: async (_t, text) => { sent.push(text); return { ok: true }; } }));
+    await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "status", { envelopeSender: sender });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.split("\n").at(-1)).toBe(`↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify`);
+  });
+
+
   it("#2895 (a): a fan-out from a sender with no session here ends with the plain note; a known sender keeps the rig send line", async () => {
     seedCanonicalRig(); // dev-impl@my-rig
     seedLegacyRig(); // r00-legacy-worker-a

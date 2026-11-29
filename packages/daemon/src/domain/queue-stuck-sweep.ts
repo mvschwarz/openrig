@@ -1255,10 +1255,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const noticeRecipient = resolutionNotice ? notification.actorSession : row.state === "blocked" ? row.blockedOn : row.destinationSession;
       // Slack answered 2xx but its body couldn't be read (slack-delivery's POSSIBLY_POSTED_CLASS): it may be in Slack.
       const possiblyPosted = humanNotice && /\bclass=possibly-posted\b/.test(row.deliveryFailureDetail ?? "");
+      const stopped = !humanNotice && recordsNoWakeRoute(row.lastNudgeResult)
+        ? deps.queueRepo.classifyDestinationOf(row.destinationSession) : null;
+      const waitingForStop = stopped?.class === "unroutable" && stopped.stopped;
       const failure = possiblyPosted
         ? `human notice may have posted to ${noticeRecipient}: Slack answered but its reply couldn't be read (${row.deliveryFailureDetail}); the gateway checks Slack for its marker before any resend`
         : humanNotice
         ? `human notice ${row.deliveryOutcome} to ${noticeRecipient}: ${row.deliveryFailureDetail}`
+        : waitingForStop ? `work is waiting for a stopped seat; ${stopped.teaching.replace(/\.$/, "")}`
         : `wake failed (${row.lastNudgeResult ?? "failed"})`;
       // Quiet hours: a held, turned-back or released ask belongs to its window's release job, so a failed wake, or a post
       // not yet made, isn't "nothing retried it". A release whose post failed is a failed delivery, and a hold with no
@@ -1284,7 +1288,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             ? `released after quiet hours; its post failed (${quiet.failure}); the release stays queued for redelivery`
             : humanNotice
               ? `${failure}; check human-notification delivery rather than retrying the agent wake`
-              : `${failure} and nothing retried it`,
+              : waitingForStop ? failure : `${failure} and nothing retried it`,
       };
     };
     const undeliveredNow = (qitemId: string): QueueItem | undefined => indexed(() => deps.queueRepo.findUndelivered({ qitemId, waiting: false }))[0];
@@ -1614,7 +1618,19 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const parsed = Date.parse(c.evidenceAt || c.row.tsCreated);
       return Number.isFinite(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
     };
-    const dedupedCandidates = [...new Map(candidates.map((c) => [c.row.qitemId, c])).values()];
+    const consolidated = new Map<string, Candidate>();
+    for (const c of candidates) {
+      if (dueToYield()) await yieldLoop();
+      const previous = consolidated.get(c.row.qitemId);
+      if (previous?.kind === "undelivered-wake" && c.kind === "unclaimed-obligation"
+        && recordsNoWakeRoute(previous.row.lastNudgeResult)) {
+        const destination = deps.queueRepo.classifyDestinationOf(c.row.destinationSession);
+        // Keep the stop diagnosis when the same row also passes the age threshold.
+        if (destination.class === "unroutable" && destination.stopped) continue;
+      }
+      consolidated.set(c.row.qitemId, c);
+    }
+    const dedupedCandidates = [...consolidated.values()];
     dedupedCandidates.sort((a, b) => {
       const na = candidateTimeMs(a);
       const nb = candidateTimeMs(b);
@@ -1705,14 +1721,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     };
     const routeAroundNoWake = (c: Candidate): void => {
       if (c.route !== c.row.destinationSession) return;
-      const destination = classOf(c.row.destinationSession);
-      const noRoute = destination === "unroutable" && recordsNoWakeRoute(c.row.lastNudgeResult);
-      const terminalSeat = destination === "pane-bound" && isBoundTerminalSeat(deps.db, c.row.destinationSession);
-      if (!noRoute && !terminalSeat && !(destination === "hosted" && !c.row.claimedAt)) return;
+      const destination = deps.queueRepo.classifyDestinationOf(c.row.destinationSession);
+      const noRoute = destination.class === "unroutable" && recordsNoWakeRoute(c.row.lastNudgeResult);
+      const terminalSeat = destination.class === "pane-bound" && isBoundTerminalSeat(deps.db, c.row.destinationSession);
+      if (!noRoute && !terminalSeat && !(destination.class === "hosted" && !c.row.claimedAt)) return;
       c.noWake = true;
       const recipient = noWakeRecipient(c.route, c.row.sourceSession);
       c.why += noRoute
-        ? deps.queueRepo.isIssuedConversation(c.route)
+        ? destination.class === "unroutable" && destination.stopped
+          ? c.kind === "undelivered-wake" ? "" : `; ${destination.teaching.replace(/\.$/, "")}`
+          : deps.queueRepo.isIssuedConversation(c.route)
           ? `; ${c.route} is an address OpenRig issued to a person's own conversation: no wake is sent to it, and OpenRig can't see its activity, so ask its person`
           : deps.queueRepo.isExternalCliSeat(c.route)
             ? `; ${c.route} is a seat attached from an outside program (rig attach): no wake is sent to it, and OpenRig can't see its activity, so ask whoever runs it`
@@ -2040,6 +2058,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
               ? personNoticeTitle(c.row.qitemId, now_.row.destinationSession, now_.ageMinutes)
               : findingTitle(c.kind, c.row.qitemId, now_.ageMinutes),
           ...(personNotice ? { humanIntent: "update" as const } : {}),
+          ...(!personNotice && now_.row.returnRoute ? {
+            returnRoute: now_.row.returnRoute,
+            returnRouteBasis: now_.row.returnRouteBasis,
+          } : {}),
           evidenceRef: `rig queue show ${c.row.qitemId}`,
           tags: [STUCK_SWEEP_FINDING_TAG, dedupTag, recoveryTag(c.row.qitemId),
             ...(routed.has(c.row.qitemId) || now_.row.tags?.includes(ESCALATION_HOP_TAG) ? [ESCALATION_HOP_TAG] : []),
@@ -2082,6 +2104,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           try {
             // To an agent: the finding as it always was, never a person's notice.
             await createFinding({ ...input, destinationSession: target, sourceSession: c.row.sourceSession, humanIntent: undefined,
+              returnRoute: live.row.returnRoute,
+              returnRouteBasis: live.row.returnRouteBasis,
               summary: personNotice ? findingTitle(c.kind, c.row.qitemId, now_.ageMinutes) : input.summary,
               tags: input.tags.filter((tag) => tag !== ESCALATION_HOP_TAG || live.row.tags?.includes(tag)),
               body: `${evidenceBody(deps.db, live, false, seatEvidenceLines(live.row.destinationSession, deps.seatEvidence, now))}\nOriginal finding destination ${now_.route} references a missing rig. This finding goes to the originating agent.` });

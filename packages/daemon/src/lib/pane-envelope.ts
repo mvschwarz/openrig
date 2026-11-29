@@ -61,6 +61,9 @@ export interface EnvelopeMeta {
   /** #3268: false when the caller looked an @external sender up and the queue would refuse it as a destination (not a
    *  registered person or shared channel). The reply line then names no command. ABSENT or true ⇒ today's hint. */
   senderRegistered?: boolean;
+  /** True when the existing issued-return-route lookup records this sender as a person's conversation.
+   *  Absent means unknown: keep the existing reply line rather than infer from the address's spelling. */
+  senderIssuedConversation?: boolean;
 }
 
 /** The To-line projection + anti-storm scale (header-alone distinguishability, ruling pin 2). */
@@ -143,6 +146,8 @@ export function wrapPaneEnvelope(
     ? meta?.senderRegistered === false
       ? `↩ No reply route: ${senderLabel} isn't a registered person (rig gateway human list lists who's registered).`
       : `↩ Reply if needed: rig queue create --destination ${senderLabel}${meta?.replyToQitem ? ` --human-intent update --reply-to ${meta.replyToQitem}` : ""} --summary "<one line>" --body "..." --verify`
+    : meta?.senderIssuedConversation === true
+      ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
     : personAddress === UNATTRIBUTED_PERSON
       ? `↩ ${senderLabel} names no person: a reply there asks no one. It waits on Steering and in the Feed, and OpenRig reports it as undeliverable. To ask the person back, use their registered address (rig gateway human list lists who's registered).`
     : isHumanSeatSessionRef(personAddress)

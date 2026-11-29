@@ -764,6 +764,22 @@ export class AgentActivityStore {
   }
 }
 
+/** Whether this occupant's runtime hooks have already reported, read from the node's retained activity. Only a hook
+ *  stamped with a generation `fromThisOccupant` accepts counts: an unstamped one can't be told from a previous
+ *  occupant's. The source-ordering window doesn't apply: later historical hooks must not hide this occupant's report. */
+export function occupantRuntimeHookRecorded(db: Database.Database, nodeId: string, fromThisOccupant: (generation: string) => boolean): boolean {
+  // SQLite streams DISTINCT generations in seq order through the existing node/type/seq index, so a match can stop early.
+  const rows = db.prepare(`SELECT DISTINCT json_extract(payload, '$.activity.generation') AS generation
+    FROM events WHERE node_id = ? AND type = 'agent.activity'
+      AND json_valid(payload) AND json_extract(payload, '$.activity.evidenceSource') = 'runtime_hook'
+      AND json_type(payload, '$.activity.generation') = 'text'
+    ORDER BY seq DESC`).iterate(nodeId) as IterableIterator<{ generation: string }>;
+  for (const row of rows) {
+    if (fromThisOccupant(row.generation)) return true;
+  }
+  return false;
+}
+
 /** The activity a runtime hook event means, before freshness or generation checks. The one mapping behind
  *  ingest, the send gate and the wake ladder. `seatRuntime` is the managed seat's runtime: runtime_error is
  *  an OMP runner signal, and a hook claiming OMP on another runtime's seat must not escalate it. OpenRig's hosted

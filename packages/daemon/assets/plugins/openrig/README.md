@@ -67,8 +67,8 @@ new chat in the same process (after `/clear`) still gets the earlier chat's task
   folder), else the first `rig` on a login shell's PATH, run with that PATH. So an OpenRig installed inside one project is
   found only in sessions started there, and one installed after the app started is found once your login profile
   (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash, not only `~/.zshrc` or `~/.bashrc`) puts its
-  folder on PATH. With no `rig`, the hooks
-  say once in a chat that the team's questions won't come in by themselves: once for the plugin's install, not in every
+  folder on PATH. `rig doctor`'s `rig_login_shell` row checks the `OPENRIG_RIG_BIN` and login-shell steps as this terminal sees them, not
+  the app's own environment or a project's `node_modules/.bin`, and gives the line to add. With no `rig`, the hooks say once in a chat that the team's questions won't come in by themselves: once for the plugin's install, not in every
   session, and again only after a `rig` was found and then lost. Claude Code logs the MCP server's one line saying why it
   didn't start. The hooks themselves start with the `node` on the app's PATH, or the file `OPENRIG_NODE` names: set it
   in the environment the app starts with when `node` isn't on that PATH (a `node` from nvm, say).
@@ -190,6 +190,7 @@ The app starts one `openrig` server, `rig mcp serve --front-door`, from the root
 - It adds no panel to the app. Where its hooks don't run (apps other than Claude Code and Codex), nothing wakes your
   chat when the team asks or finishes. While work it handed over is open, your agent checks on that work at the start
   of each of its turns, and an app's scheduled task can check between your messages (your agent says what that needs).
+  Claude Desktop enables phone push for scheduled tasks by default; the chat card cannot change that setting.
 - Everyone using the app on this machine acts as the seat it names.
 - It reaches a team on this machine.
 - **Outside Claude Code and Codex,** until you give the app a seat, it hands the team work as an unknown sender. A task

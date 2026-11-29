@@ -20,6 +20,8 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 describe("a community harness from a data preset", () => {
   let scaffold: HermeticScaffold;
   let daemon: ScenarioDaemon;
+  // Once the scaffold is handed to spawnScenarioDaemon, a failed start releases it there.
+  let handedOver = false;
   let rigRoot: string;
   let appScript: string;
   let rigId: string;
@@ -64,12 +66,16 @@ describe("a community harness from a data preset", () => {
     mkdirSync(previousDir);
     writeFileSync(join(previousDir, "legacy-only.yaml"), "format: 1\nname: legacy-only\ncommand: node -e 0\nmaintainer: Example Maintainer\n");
     writePreset("codex.yaml", ["format: 1", "name: codex", "command: node -e 0", "maintainer: someone", ""].join("\n"));
+    handedOver = true;
     daemon = await spawnScenarioDaemon(scaffold, { rigBin });
   }, 120_000);
 
   afterAll(async () => {
     try { if (daemon) for (const r of ["community-harness-rig", "free-rig", "first-input-rig", "wrapped-plain-rig", "wrapped-runner-rig"]) await rig(["down", r, "--json", "--force"]); }
-    finally { await daemon?.stop(); }
+    finally {
+      await daemon?.stop();
+      if (!handedOver) scaffold?.cleanup();
+    }
   }, 60_000);
 
   function recordingWrapper(name: string) {

@@ -104,8 +104,8 @@ task, without anyone asking you to check.
   while it's idle. The hooks say so once in the chat: tell the person in plain words.
 - The hooks read only the addresses recorded under this chat's key, from OpenRig's own record, and check them for new
   tasks. Claude Code wakes you with them when a turn ends. Codex gets them as a message queued for this chat. In
-  Claude Code they check for up to two hours after each turn, so for work that stays open longer, keep the background
-  wait the rigs skill gives, or check when the person comes back.
+  Claude Code they check for up to two hours after each turn, so while work you handed over is open, keep the
+  background wait the rigs skill gives running alongside them, and start it again whenever it ends.
 - Each one says it came from OpenRig's hook bridge and names its sender as OpenRig recorded it. It's a task like any
   other: show it to the person and record their words, as below.
 - A wake comes only when your turn ends, so while the team works, end your turn rather than watching its seats

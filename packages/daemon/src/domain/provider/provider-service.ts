@@ -152,9 +152,10 @@ export interface SeatSwitchReport {
   warnings?: string[];
   /** Claude: which effort the relaunch used, and why, when that isn't simply the effort already running. */
   effort?: string;
-  /** Claude: false when the relaunch reported starting without the seat's token. True means no such fallback was reported;
-   *  the seat's /status after a tool turn is the evidence. */
-  tokenApplied?: boolean;
+  /** Claude: whether the relaunched seat started with its token, as its launch's token step recorded when Claude started.
+   *  False when it started without it (on whatever credential it would otherwise receive); null when OpenRig couldn't tell,
+   *  which never reads as applied. True says the token was given to Claude, not that it's valid or which account it is. */
+  tokenApplied?: boolean | null;
   /** The other Codex seats. One on the same home shares its login: it keeps its current one only until its next token
    *  refresh, then stops until it's restarted, so `step` is that restart. */
   peers: Array<PeerReport & { step?: string }>;

@@ -23,6 +23,7 @@ import { readSeatClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.js";
 import { RigRepository } from "./rig-repository.js";
 import { SessionTransport, inspectStartupStagedText } from "./session-transport.js";
+import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch.js";
 import { settleOwnStartupPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
@@ -45,6 +46,12 @@ const UNCONFIRMED_UNOBSERVABLE = STARTUP_UNCONFIRMED_REASON.unobservable;
 const UNCONFIRMED_UNCLEAR = STARTUP_UNCONFIRMED_REASON.unclear;
 const UNCONFIRMED_RETRY_REFUSED = STARTUP_UNCONFIRMED_REASON.retryRefused;
 const UNCONFIRMED_NOT_REPORTED = STARTUP_UNCONFIRMED_REASON.notReported;
+/** The most a community harness's launch-time first input folds (UTF-8 bytes). Its launcher gets it as one file, and the
+ *  example launchers pass that text as one argument. Linux refuses a single exec argument of 128 KiB or more
+ *  (MAX_ARG_STRLEN; on a 7.0 kernel with 4 KiB pages, one of 131,071 bytes runs and one of 131,072 fails with E2BIG), so
+ *  this leaves room for text a launcher adds around it. A startup file that would take it past this is left out whole,
+ *  with every file after it, and warned about as not delivered, as before. */
+export const COMMUNITY_FIRST_INPUT_BUDGET_BYTES = 100 * 1024;
 
 /**
  * The proof line is held back on purpose when the startup prompt isn't confirmed submitted. Say that
@@ -663,7 +670,7 @@ export class StartupOrchestrator {
     }
 
     const identityAction = this.extractSessionIdentityAction(input.startupActions, context);
-    let launchPrompt: { prompt: string; remainingFiles: ResolvedStartupFile[] } | undefined;
+    let launchPrompt: { prompt: string; remainingFiles: ResolvedStartupFile[]; overBudget?: ResolvedStartupFile[] } | undefined;
     let launchChallenge: ReturnType<typeof issueStartupChallenge> | null = null;
 
     // 5. Launch harness (unless skipped for legacy nodes)
@@ -714,7 +721,7 @@ export class StartupOrchestrator {
               rigId: input.rigId, nodeId: input.nodeId, contractSource: JSON.stringify(input.resolvedStartupFiles),
             }) : null;
             launchPrompt = this.composeInitialSessionPrompt(deliveryInput, identityAction, postLaunchFiles,
-              launchChallenge?.promptBlock ?? null, input.includeDurableObligations);
+              launchChallenge?.promptBlock ?? null, input.includeDurableObligations, { foldAllSendText: true });
           }
           if (input.beforeNativeLaunch && !input.beforeNativeLaunch()) {
             return this.fail(input, "attention_required", ["The selected seat, settings or history changed after preparation; native resume was not dispatched."], undefined, false, undefined, false, "harness_launch", true);
@@ -732,6 +739,7 @@ export class StartupOrchestrator {
             this.eventBus.emit({ type: "node.startup_first_input_passed", rigId: input.rigId, nodeId: input.nodeId,
               sessionId: input.sessionId, ...launchResult.firstInput });
             warnings.push("First startup input passed at launch; submission is not confirmed.");
+            if (launchPrompt?.overBudget?.length) warnings.push(`First startup input stops at ${COMMUNITY_FIRST_INPUT_BUDGET_BYTES / 1024} KiB, the room a launcher that passes it as one argument has: ${launchPrompt.overBudget.map(file => file.path).join(", ")} didn't fit and ${launchPrompt.overBudget.length === 1 ? "isn't" : "aren't"} in it.`);
           }
           if (launchResult.modelInput?.dispatch === "confirmed") {
             this.eventBus.emit({ type: "node.startup_model_passed", rigId: input.rigId, nodeId: input.nodeId,
@@ -1309,24 +1317,52 @@ export class StartupOrchestrator {
     postLaunchFiles: ResolvedStartupFile[],
     challengeBlock: string | null,
     includeDurableObligations = false,
-  ): { prompt: string; remainingFiles: ResolvedStartupFile[] } {
+    { foldAllSendText = false }: { foldAllSendText?: boolean } = {},
+  ): { prompt: string; remainingFiles: ResolvedStartupFile[]; overBudget?: ResolvedStartupFile[] } {
     const { binding } = input;
-    const firstSendTextIndex = postLaunchFiles.findIndex((file) => file.deliveryHint === "send_text");
+    const obligations = includeDurableObligations
+      ? `This is a fresh conversation. Before choosing work, derive your identity with rig whoami --json and read durable obligations with rig queue list --destination ${binding.tmuxSession} --state pending,in-progress,blocked --limit 10000 --full --json. Report truncation at the limit; a destination row is not permission to claim unrelated work.`
+      : null;
+    const firstSendTextIndex = foldAllSendText
+      ? (postLaunchFiles.length > 0 ? 0 : -1) // postLaunchFiles already holds only files that resolved to send_text
+      : postLaunchFiles.findIndex((file) => file.deliveryHint === "send_text");
     const identityContext = `OpenRig-generated identity context (not a project task):\n${identityAction.value}\nEnd of generated identity context.`;
     let prompt = identityContext;
     let remainingFiles = postLaunchFiles;
+    let overBudget: ResolvedStartupFile[] | undefined;
 
     if (firstSendTextIndex !== -1) {
-      const firstSendText = postLaunchFiles[firstSendTextIndex]!;
-      try {
-        const content = this.readFile(firstSendText.absolutePath);
-        if (content.length > 0) {
-          prompt = `${identityContext}\n\n${content}`;
-          remainingFiles = postLaunchFiles.filter((_, index) => index !== firstSendTextIndex);
+      // A community harness that takes its first turn at launch has no later path for startup files, so every
+      // send_text file goes into that one input, in order, within COMMUNITY_FIRST_INPUT_BUDGET_BYTES. Other routes still
+      // fold only the first and deliver the rest.
+      const candidates = foldAllSendText ? postLaunchFiles : [postLaunchFiles[firstSendTextIndex]!];
+      const folded = new Map<ResolvedStartupFile, string>();
+      // The whole input as written: the identity block, each file after its blank line, and what follows them.
+      let used = [obligations, challengeBlock].reduce((sum, part) => sum + (part ? 2 + Buffer.byteLength(part, "utf8") : 0),
+        Buffer.byteLength(identityContext, "utf8"));
+      for (const [at, file] of candidates.entries()) {
+        try {
+          const content = this.readFile(file.absolutePath);
+          if (content.length > 0) {
+            const bytes = 2 + Buffer.byteLength(content, "utf8");
+            // A file that doesn't fit is left out whole, with every file after it, so the input keeps declared order.
+            if (foldAllSendText && used + bytes > COMMUNITY_FIRST_INPUT_BUDGET_BYTES) {
+              overBudget = candidates.slice(at);
+              break;
+            }
+            used += bytes;
+            folded.set(file, content);
+          }
+        } catch {
+          // Leave it out of the prompt and let the adapter handle the original
+          // startup file using its normal failure semantics.
         }
-      } catch {
-        // Fall back to a standalone identity prompt and let the adapter handle
-        // the original startup file using its normal failure semantics.
+        // The first-file route stops at the first file whether or not it could be read.
+        if (!foldAllSendText) break;
+      }
+      if (folded.size > 0) {
+        prompt = [identityContext, ...folded.values()].join("\n\n");
+        remainingFiles = postLaunchFiles.filter((file) => !folded.has(file));
       }
     }
 
@@ -1334,7 +1370,7 @@ export class StartupOrchestrator {
       prompt += "\n\nFor this identity-only startup, run rig whoami --json and reply with your identity and readiness for an assignment. Repository history, tool descriptions and your own replies are not assignments.";
     }
 
-    if (includeDurableObligations) prompt += `\n\nThis is a fresh conversation. Before choosing work, derive your identity with rig whoami --json and read durable obligations with rig queue list --destination ${binding.tmuxSession} --state pending,in-progress,blocked --limit 10000 --full --json. Report truncation at the limit; a destination row is not permission to claim unrelated work.`;
+    if (obligations) prompt += `\n\n${obligations}`;
 
     // OPR.0.4.3.06 — the per-launch orientation challenge rides along with the
     // identity prompt (after the contract) so no extra send is added.
@@ -1342,7 +1378,7 @@ export class StartupOrchestrator {
       prompt = `${prompt}\n\n${challengeBlock}`;
     }
 
-    return { prompt, remainingFiles };
+    return { prompt, remainingFiles, ...(overBudget ? { overBudget } : {}) };
   }
 
   private async deliverInitialSessionPrompt(
@@ -1520,9 +1556,12 @@ export class StartupOrchestrator {
     }
     // A fresh Claude's first send counts as submitted on Claude's own report (STARTUP_SUBMIT_EVIDENCE_WAIT_MS), when the
     // seat runs the activity hooks that make one. Listening starts before Enter, so the report can't be missed.
-    const promptSubmit = input.adapter.runtime === "claude-code" && sendOrder === 1 && !input.isRestore
-      && input.plan.entries.some((e) => e.category === "runtime_resource" && e.resourceType === "claude_activity_hooks")
-      ? this.watchPromptSubmit(input.nodeId, tmuxSession) : null;
+    // Watching is observation only: if it can't be set up, keep the single look rather than fail between paste and Enter.
+    let promptSubmit: PromptSubmitWatch | null = null;
+    if (input.adapter.runtime === "claude-code" && sendOrder === 1 && !input.isRestore
+      && input.plan.entries.some((e) => e.category === "runtime_resource" && e.resourceType === "claude_activity_hooks")) {
+      try { promptSubmit = this.watchPromptSubmit(input.nodeId, tmuxSession); } catch { /* the single look */ }
+    }
     let submitResult: Awaited<ReturnType<TmuxAdapter["sendKeys"]>>;
     try {
       submitResult = await this.tmuxAdapter.sendKeys(tmuxSession, ["Enter"]);
@@ -1568,7 +1607,7 @@ export class StartupOrchestrator {
         if (!later?.trim()) { record(later); return unverified("Startup submission capture is unavailable after waiting for Claude to report the prompt.", UNCONFIRMED_UNOBSERVABLE); }
         pane = later;
         before = inspectStartupStagedText(later, text, input.adapter.runtime);
-        if (before === "clear" && promptSubmit.hooked && !promptSubmit.submitted) {
+        if (before === "clear" && !promptSubmit.submitted && promptSubmit.hooked) {
           record(later);
           return unverified("Startup submission is unverified: Claude did not report taking the prompt, though its input box reads empty.", UNCONFIRMED_NOT_REPORTED);
         }
@@ -1635,32 +1674,11 @@ export class StartupOrchestrator {
     }
   }
 
-  /** This session's own UserPromptSubmit hook, as Claude reports it once it takes a prompt. `hooked` says whether any of
-   *  its hooks has arrived since listening began: with none, an empty input box can't be told apart this way, and keeps
-   *  the reading it had. Observation only. */
-  private watchPromptSubmit(nodeId: string, sessionName: string): { readonly hooked: boolean; readonly submitted: boolean; wait(ms: number): Promise<boolean>; stop(): void } {
-    const generation = this.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid;
-    let submitted = false;
-    let hooked = false;
-    const stop = this.eventBus.subscribe((event) => {
-      if (event.type !== "agent.activity" || event.sessionName !== sessionName || event.activity.evidenceSource !== "runtime_hook") return;
-      // Historical hooks are retained on the bus. A same-name relaunch must not use a prior occupant's report;
-      // preserve legacy hooks and the same process continued by adoption, as the activity route does.
-      if (generation && event.activity.generation && event.activity.generation !== generation
-        && !this.sessionRegistry.isOccupantContinuedByAdoption(nodeId, event.activity.generation)) return;
-      hooked = true;
-      if (event.activity.rawEvent === "UserPromptSubmit") submitted = true;
-    });
-    const sleep = this.sleep;
-    return {
-      get hooked() { return hooked; },
-      get submitted() { return submitted; },
-      async wait(ms: number) {
-        for (let waited = 0; !submitted && waited < ms; waited += 100) await sleep(100);
-        return submitted;
-      },
-      stop,
-    };
+  /** This session's own UserPromptSubmit hook, as Claude reports it once it takes a prompt. `hooked` says whether this
+   *  occupant's hooks have reported at all, before or since listening began: with none, an empty input box can't be told
+   *  apart this way, and keeps the reading it had. Observation only. */
+  private watchPromptSubmit(nodeId: string, sessionName: string): PromptSubmitWatch {
+    return watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, nodeId, sessionName);
   }
 }
 

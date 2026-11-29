@@ -238,7 +238,7 @@ export function makeQueuePorts(
     const slackPeople = people.filter((person) => person.connectorBindings.length > 0);
     const episodes = queueRepo.transitionLog.activeOwnerNotificationEpisodes(includePosted);
     return episodes.flatMap(({ qitemId, transition, posted }) => {
-      const row = queueRepo.getById(qitemId);
+      const row = queueRepo.getById(qitemId, { waiting: false });
       if (!row) return [];
       const item = project(row, transition, slackPeople, channels);
       return item ? [{ item, posted }] : [];

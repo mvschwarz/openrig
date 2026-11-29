@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import http from "node:http";
+import Database from "better-sqlite3";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -255,6 +256,43 @@ describe("Send CLI", () => {
   });
   afterEach(() => { vi.unstubAllEnvs(); });
 
+  it.each([false, true].flatMap(remote => ["issued", "unrecorded", "missing-db"].map(record => ({ remote, record }))))(
+    "direct send reads its origin's issued-conversation fact (%j)", async ({ remote, record }) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "send-issued-"));
+      const sender = "conversation-0123456789ab@kernel";
+      vi.stubEnv("OPENRIG_HOME", home);
+      vi.stubEnv("OPENRIG_SESSION_NAME", sender);
+      try {
+        if (record !== "missing-db") {
+          const db = new Database(path.join(home, "openrig.sqlite"));
+          try {
+            db.exec("CREATE TABLE queue_items (return_route TEXT, return_route_basis TEXT)");
+            if (record === "issued") db.prepare("INSERT INTO queue_items VALUES (?, ?)").run(sender, "issued-actor");
+          } finally { db.close(); }
+        }
+        let posted: Record<string, unknown> | undefined;
+        const post = vi.fn(async (_path: string, body: Record<string, unknown>) => {
+          posted = body;
+          return { status: 200, data: { ok: true, sessionName: "worker@rig" } };
+        });
+        const deps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient,
+          hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "remote-fixture", transport: "http", url: "http://fixture.test:7433" }] } }) };
+        const result = await captureChannels(() => makeCmd(deps).parseAsync([
+          "node", "rig", "send", "worker@rig", "Please review this.", ...(remote ? ["--host", "remote-fixture"] : []),
+        ]));
+        expect(result.exitCode).toBeUndefined();
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(posted?.exactText).toBe("Please review this.");
+        const text = String(posted?.text);
+        const label = text.split("\n")[0]!.slice("From: ".length);
+        expect(label.startsWith(sender)).toBe(true);
+        expect(text.split("\n").at(-1)).toBe(record === "issued"
+          ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${label} --summary "<one line>" --body "..." --verify`
+          : `↩ Reply: rig send ${label} "..."`);
+      } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    },
+  );
+
   it("send prints success output", async () => {
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "send", "dev-impl@my-rig", "hello world"]);
@@ -290,6 +328,27 @@ describe("Send CLI", () => {
     const result = await captureChannels(() => makeCmd(testDeps).parseAsync(["node", "rig", "send", seat, "hello", "--host", "remote-fixture"]));
     expect(result.stdout.join("\n")).toContain(`Sent to ${seat}`);
     expect(result.stdout).toContain(`Notice: ${notice}`);
+  });
+
+  it.each([
+    { submission: "unconfirmed", first: "Typed into dev-impl@my-rig, unconfirmed: OpenRig couldn't confirm the agent took it." },
+    { submission: "reported", first: "Sent to dev-impl@my-rig" },
+  ])("#14: a typed message whose daemon confirmation reads $submission prints that first, keeps the reason, and exits 0", async ({ submission, first }) => {
+    const warning = submission === "unconfirmed"
+      ? "OpenRig couldn't confirm 'dev-impl@my-rig' took this message: the message is still in its input box, unsent, after OpenRig pressed Enter on it 3 times. See it with: rig capture dev-impl@my-rig."
+      : undefined;
+    const post = vi.fn(async (path: string) => path === "/api/transport/send"
+      ? { status: 200, data: { ok: true, sessionName: "dev-impl@my-rig", submission, verified: submission === "reported",
+        outcome: submission === "reported" ? "delivered" : "rendered-unconfirmed", ...(warning ? { warning } : {}) } }
+      : { status: 404, data: {} });
+    const testDeps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient };
+    const result = await captureChannels(() => makeCmd(testDeps).parseAsync(["node", "rig", "send", "dev-impl@my-rig", "hello"]));
+    expect(result.stdout[0]).toBe(first);
+    if (warning) {
+      expect(result.stdout.join("\n")).not.toContain("Sent to");
+      expect(result.stdout).toContain(`Advisory: ${warning}`);
+    }
+    expect(result.exitCode ?? 0).toBe(0);
   });
 
   it("a --host text send that fails with the usage-limit record (HTTP 502) prints the notice beside the failure", async () => {

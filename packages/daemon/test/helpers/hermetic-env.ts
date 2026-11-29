@@ -278,6 +278,9 @@ export interface HermeticScaffold {
   env: Record<string, string | undefined>;
   /** Remove the scaffold root. Idempotent. */
   cleanup(): void;
+  /** A process may still be using the scaffold: every later cleanup() removes nothing and throws `cause`, and the
+   *  test setup leaves it in place when the worker exits. */
+  retain(cause: unknown): void;
 }
 
 export interface PrepareHermeticEnvOptions {
@@ -453,6 +456,20 @@ exec tmux -S ${shellQuote(tmuxSocketPath)} "$@"
     tmuxTmpDir,
     tmuxSocketPath,
     env,
+    retain(cause) {
+      cleanupFailure ??= { cause };
+      // The shared test setup's exit cleanup keeps a root registered here or carrying the marker. The registration
+      // holds when nothing can be written (a full or read-only disk); the marker records why, for whoever finds it.
+      const registry = process as unknown as Record<symbol, Set<string> | undefined>;
+      (registry[Symbol.for("openrig.test.retained-roots")] ??= new Set()).add(root);
+      try { writeFileSync(join(root, ".openrig-retained"), `${cause instanceof Error ? cause.message : cause}\n`); }
+      catch (error) {
+        const note = `Retention marker not written in ${root}: ${(error as Error).message}. ` +
+          "This worker's cleanup still keeps the folder.";
+        if (cause instanceof Error) cause.message += `\n${note}`;
+        console.warn(note);
+      }
+    },
     cleanup() {
       // A later call cannot bypass failed process settlement just because the socket is gone.
       if (cleanupFailure) throw cleanupFailure.cause;

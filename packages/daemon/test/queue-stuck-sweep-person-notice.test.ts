@@ -129,4 +129,15 @@ describe("stuck sweep: a finding about a person's own row that comes back to the
     expect(row.sourceSession).not.toBe("stuck-sweep@system");
     expect(row.humanIntent ?? null).toBeNull();
   });
+  it("routed recovery person notices remain updates without an inherited work route", async () => {
+    const answer = await failedWake("person@external");
+    db.prepare("UPDATE queue_items SET return_route = ?, return_route_basis = ? WHERE qitem_id = ?")
+      .run("conversation-0123456789ab@kernel", "issued", answer.qitemId);
+    await sweep();
+    const notice = findingFor(answer);
+    expect(notice).toMatchObject({ destinationSession: "person@external", sourceSession: "stuck-sweep@system", humanIntent: "update" });
+    expect(notice).not.toHaveProperty("returnRoute");
+    expect(notice).not.toHaveProperty("returnRouteBasis");
+  });
+
 });
