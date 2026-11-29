@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { defaultWakeFileLocator, defaultWakeRunner, runWake, seatClaudeHomeNote, type WakeRunner } from "../src/ask-wake.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 describe("runWake — L3 headless one-shot wake", () => {
@@ -122,6 +122,27 @@ describe("runWake — a wake that doesn't answer says why", () => {
     });
   });
 
+  it("a child that catches the timeout's stop and exits 0 still reads as the timeout, not an empty answer", async () => {
+    await withChild(`process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);`, async () => {
+      const out = await runWake({ runner: defaultWakeRunner }, { question: "q", token: "tok", runtime: "claude", timeoutMs: 400 });
+      expect(out.timedOut).toBe(true);
+      expect(out.answer).toBeUndefined();
+      expect(out.message).toMatch(/did not return within/);
+    });
+  });
+
+  it.each([
+    ["exits 0 on its own: an answer", `console.log("the answer"); process.exit(0);`, { answer: "the answer" }],
+    ["exits 3 on its own: a failure", `console.error("boom"); process.exit(3);`, { failed: true, code: 3 }],
+    ["passes the output limit: a failure, not a timeout", `process.stdout.write(Buffer.alloc(65 * 1024 * 1024, 120)); setInterval(() => {}, 1000);`, { failed: true }],
+  ] as const)("controls: a child that %s", async (_name, body, expected) => {
+    await withChild(body, async () => {
+      const out = await runWake({ runner: defaultWakeRunner }, { question: "q", token: "tok", runtime: "claude", timeoutMs: 20_000 });
+      expect(out).toMatchObject(expected);
+      expect(out.timedOut).toBeFalsy();
+    });
+  }, 30_000);
+
   it("the child's stdin is closed, so nothing waits for input that never comes", async () => {
     await withChild(`process.stdin.on("end", () => { console.log("stdin-closed"); process.exit(0); }); process.stdin.resume();
 setTimeout(() => { console.log("stdin-open"); process.exit(0); }, 2000);`, async () => {
@@ -154,5 +175,9 @@ setTimeout(() => { console.log("stdin-open"); process.exit(0); }, 2000);`, async
     expect(seatClaudeHomeNote({ home: "/seat/claude", source: "the member's env:" }, "/seat/claude")).toBeNull();
     expect(seatClaudeHomeNote({ home: null, source: "its configuration" }, undefined)).toBeNull();
     expect(seatClaudeHomeNote(null, undefined)).toBeNull();
+    // Compared as the paths claude uses: a declared default with the shell unset, and a trailing separator, are the same home.
+    expect(seatClaudeHomeNote({ home: join(homedir(), ".claude"), source: "the member's env:" }, undefined)).toBeNull();
+    expect(seatClaudeHomeNote({ home: `${join(homedir(), ".claude")}/`, source: "the member's env:" }, undefined)).toBeNull();
+    expect(seatClaudeHomeNote({ home: "/seat/claude/", source: "the rig's env:" }, "/seat/claude")).toBeNull();
   });
 });

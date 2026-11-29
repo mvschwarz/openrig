@@ -12,8 +12,8 @@ interface NativeWakeReceipt { requestId: string; stage: string; erasedAt?: strin
 const CLAUDE_HOME_SOURCE: Record<string, string> = { member: "the member's env:", rig: "the rig's env:",
   "account-switch": "its account switch", daemon_environment: "the daemon's environment" };
 
-/** The Claude home a seat declares, from the existing runtime-home read; null when it can't be read, so a wake's
- *  report never waits on or fails for it. */
+/** The Claude home a seat declares, from the existing runtime-home read. Null when it can't be read, so the wake's report
+ *  never fails for it; it waits only for that one read, on the failure path. */
 async function readSeatClaudeHome(client: DaemonClient, seat: string): Promise<{ home: string | null; source: string } | null> {
   try {
     const res = await client.get<{ home?: unknown; source?: unknown; variable?: unknown }>(`/api/seat/runtime-home/${encodeURIComponent(seat)}`);

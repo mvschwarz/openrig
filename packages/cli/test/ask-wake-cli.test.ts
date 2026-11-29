@@ -4,6 +4,8 @@ import { askCommand } from "../src/commands/ask.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
 import type { WakeRunner } from "../src/ask-wake.js";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCode: number | undefined }> {
   return new Promise(async (resolve) => {
@@ -391,7 +393,7 @@ it("refuses an explicitly selected native wake without a capable runner and neve
 });
 
 // #4127: a seat-resolved Claude wake that didn't answer names the seat's own Claude home when it has one.
-it.each([["/seat/claude-home", true], [null, false]] as const)("a failed seat wake names the seat's Claude home %s", async (home, named) => {
+it.each([["/seat/claude-home", true], [null, false], [join(homedir(), ".claude"), false]] as const)("a failed seat wake names the seat's Claude home %s only when it differs", async (home, named) => {
   const runner: WakeRunner = vi.fn(async () => ({ stdout: "", stderr: "No conversation found with session ID: tok", code: 1, timedOut: false }));
   const deps = seatDeps(runner, { resolved: true, token: "tok", runtime: "claude", sessionId: 7 });
   const get = vi.fn(async (path: string) => path.startsWith("/api/seat/runtime-home/")

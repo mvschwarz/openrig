@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 
 export interface WakeRunResult {
   stdout: string;
@@ -73,9 +73,10 @@ export const defaultWakeRunner: WakeRunner = (cmd, args, opts) =>
     }
     const child = execFile(cmd, args, { env, timeout: opts.timeoutMs, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       const e = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string }) | null;
-      // Node marks the child killed when it stopped it: at this timeout, or when output passed maxBuffer. Claude Code
-      // catches the stop and exits 143 itself, so the signal can be null and the exit code 143; the kill is the timeout.
-      const timedOut = !!(e && e.killed && e.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+      // Node marks the child killed when it stopped it: at this timeout, or when output passed maxBuffer. A child that
+      // catches the stop can exit with any code (Claude Code exits 143), and one that exits 0 gives no error at all, so
+      // the handle's own mark decides. The output-size stop always comes with its error code, and stays a failure.
+      const timedOut = !!((e?.killed || child.killed) && e?.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
       resolve({
         stdout: stdout ?? "",
         stderr: stderr ?? "",
@@ -156,10 +157,11 @@ export function formatSessionSize(bytes: number): string {
 }
 
 /** For a Claude wake that failed or timed out: when the seat declares a Claude home other than the one this wake ran
- *  with, say so, since a session kept in the seat's home isn't found from another one. Null when the homes match or the
- *  seat declares none. */
+ *  with, say so, since a session kept in the seat's home isn't found from another one. The homes are compared as the
+ *  paths `claude` uses: an unset caller is the default ~/.claude, and a trailing separator is the same place. Null when
+ *  they match or the seat declares none. */
 export function seatClaudeHomeNote(seat: { home: string | null; source: string } | null, callerHome: string | undefined): string | null {
-  if (!seat?.home || seat.home === callerHome) return null;
+  if (!seat?.home || resolvePath(seat.home) === resolvePath(callerHome || join(homedir(), ".claude"))) return null;
   return `This seat runs Claude with CLAUDE_CONFIG_DIR=${seat.home} (from ${seat.source}), and this wake ran with `
     + `${callerHome ? `CLAUDE_CONFIG_DIR=${callerHome}` : "the default Claude home"}, so a session kept in the seat's home isn't found `
     + `from here. To wake it there, run the same command with CLAUDE_CONFIG_DIR=${seat.home} set.`;

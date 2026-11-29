@@ -149,7 +149,7 @@ and `--wake-timeout`. The wrapper uses a runtime resume; its presence is not
 proof that a particular retained history is available. For a Claude history,
 `claude -p --resume <full-uuid>` is the runtime-level fallback when supported.
 Diagnose the specific failure before declaring the channel unavailable. A wake that doesn't
-return within `--wake-timeout` says so and names the retained session file's size: a large
+return within `--wake-timeout` says so, and names the retained session file's size when it finds it: a large
 retired conversation can take minutes to resume, so retry with a longer timeout before calling it
 lost. A seat that runs Claude with its own `CLAUDE_CONFIG_DIR` keeps its sessions in that home,
 and a wake that ran with another one names it.
