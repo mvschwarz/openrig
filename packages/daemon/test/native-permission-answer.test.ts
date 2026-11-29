@@ -430,7 +430,7 @@ describe("the person's own conversation, through the return route of the work th
     const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
     expect(ask.body).toContain("Ask your person, showing them the action above, unless they've already told you how to handle actions like it.");
     expect(ask.body).toContain("If their earlier words clearly cover it, decide it under them without asking again (`--option allow`, or `--option deny` if their words say no)");
-    expect(ask.body).toContain(`--person-said '<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`);
+    expect(ask.body).toContain(`--person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`);
     expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
     expect(ask.body).toContain("which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it");
     expect(ask.body).toContain("or pausing or stopping the work (do that, rather than muting the prompts)");
@@ -450,6 +450,9 @@ describe("the person's own conversation, through the return route of the work th
     const words = "don't ask about `echo ran` or $(echo ran), and Bob's \"tests\" are fine";
     const quoted = `'${words.split("'").join("'\\''")}'`;
     expect(execFileSync("sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" })).toBe(words);
+    // The = form keeps the words attached to their option as one argument, whatever they begin with.
+    expect(ask.body).toContain("--relay --person-said='<their exact words>'");
+    expect(execFileSync("sh", ["-c", `printf '%s' --person-said='-n don'\\''t stop'`], { encoding: "utf8" })).toBe("--person-said=-n don't stop");
   });
 
   // Root's F1: the conversation's agent relays its person's yes or no, which OpenRig didn't get from them. The answer takes
