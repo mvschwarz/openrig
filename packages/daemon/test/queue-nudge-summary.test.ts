@@ -288,6 +288,24 @@ describe("queue wake nudge carries the stored summary", () => {
     } finally { await settle(); h.db.close(); }
   });
 
+  it.each(["issued", "issued-actor"])("a stored %s conversation gets a queue reply in create and handoff nudges", async (basis) => {
+    const h = makeHarness({ isSenderSendable: () => false });
+    const sender = "conversation-0123456789ab@kernel";
+    try {
+      await h.repo.create({ sourceSession: "operator@kernel", destinationSession: "worker@rig", body: "goal",
+        nudge: false, returnRoute: sender, returnRouteBasis: basis });
+      const row = await h.repo.create({ sourceSession: sender, destinationSession: "worker@rig", body: "work" });
+      await vi.waitFor(() => expect(h.calls).toHaveLength(1));
+      await h.repo.handoff({ qitemId: row.qitemId, fromSession: sender, toSession: "reviewer@rig", body: "next" });
+      await vi.waitFor(() => expect(h.calls).toHaveLength(2));
+      for (const call of h.calls) {
+        expect(call.text.split("\n").at(-1)).toBe(`↩ Reply if needed: rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify; the person's conversation reads it when it next looks.`);
+        expect(call.text).not.toContain("has no session");
+      }
+    } finally { await settle(); h.db.close(); }
+  });
+
+
   it("#2895 (a): a create or handoff from a sender rig send can't reach ends with the plain note, not a rig send line", async () => {
     const h = makeHarness({ isSenderSendable: (sender) => sender !== "planner@global" });
     try {
