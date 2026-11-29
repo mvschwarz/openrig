@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { BearerChecks } from "@openrig/daemon/bind-plan";
 
 /** Read-only observation of the existing JSON-lines startup reservation. */
 export interface StartReservationObservation {
@@ -73,6 +74,9 @@ export interface ReservedChildIdentity {
   /** The database the child was told to open (OPENRIG_DB), so a later start can publish this launch. Absent on
    *  reservations an older CLI wrote. */
   db?: string;
+  /** #4181: what each bearer check has in the environment the child was given, never a token, so a later start that
+   *  publishes this launch records them, not its own. Absent on reservations an older CLI wrote. */
+  bearerChecks?: BearerChecks;
 }
 
 export interface DaemonStartLock {

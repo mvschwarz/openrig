@@ -21,6 +21,8 @@ import {
   daemonNotRunningError,
   printDaemonNotRunning,
   daemonStatusGuard,
+  bearerChecksPhrase,
+  statusBearerChecks,
   STATE_FILE,
   LOG_FILE,
   OPENRIG_DIR,
@@ -3211,5 +3213,95 @@ describe("#3315 — realDeps fetch forwards the caller's abort signal", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+// #4181: the bearer checks a daemon started with, recorded from the environment its launcher gave it, and shown only
+// for the daemon a record describes. The token values are disposable, distinct, and must appear in nothing written.
+describe("#4181 — the bearer checks a start records and status shows", () => {
+  const OPERATOR = `op-${Math.random().toString(36).slice(2)}-4181`;
+  const TERMINAL = `term-${Math.random().toString(36).slice(2)}-4181`;
+  const KEYS = ["OPENRIG_AUTH_BEARER_TOKEN", "OPENRIG_TERMINAL_BEARER_TOKEN", "OPENRIG_BIND_HOST", "OPENRIG_URL"] as const;
+  let saved: Record<string, string | undefined>;
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
+    for (const key of KEYS) delete process.env[key];
+  });
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  async function startWith(env: Partial<Record<(typeof KEYS)[number], string>>, host?: string) {
+    Object.assign(process.env, env);
+    const recordChild = vi.fn();
+    const deps = startableDeps({ acquireStartLock: () => ({ recordChild, release: vi.fn() }) });
+    await startDaemon({ port: 7433, ...(host ? { host } : {}), db: "/tmp/test-4181.db" }, deps);
+    const written = (deps.writeFile as ReturnType<typeof vi.fn>).mock.calls.map((call) => String(call[1])).join("\n");
+    const reserved = JSON.stringify(recordChild.mock.calls);
+    for (const token of [OPERATOR, TERMINAL]) {
+      expect(written, "a token reached daemon.json").not.toContain(token);
+      expect(reserved, "a token reached the start reservation").not.toContain(token);
+    }
+    return { state: writtenState(deps), reservedChild: recordChild.mock.calls[0]![1] as Record<string, unknown> };
+  }
+
+  it.each([
+    ["no token", {}, undefined, { operator: "absent", terminal: "absent" }],
+    ["the operator token on the default bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, undefined, { operator: "configured", terminal: "absent" }],
+    ["an empty operator token", { OPENRIG_AUTH_BEARER_TOKEN: "" }, undefined, { operator: "empty", terminal: "absent" }],
+    ["both tokens", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR, OPENRIG_TERMINAL_BEARER_TOKEN: TERMINAL }, "127.0.0.1", { operator: "configured", terminal: "configured" }],
+    ["the operator token on an explicit loopback bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "127.0.0.1", { operator: "configured", terminal: "absent" }],
+    ["the operator token on an explicit bind outside loopback and tailnet", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "0.0.0.0", { operator: "configured", terminal: "operator" }],
+    ["the operator token and an OPENRIG_BIND_HOST the child inherits", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR, OPENRIG_BIND_HOST: "0.0.0.0" }, undefined, { operator: "configured", terminal: "operator" }],
+  ] as const)("with %s, records the checks in daemon.json and the reservation, and no token", async (_case, env, host, checks) => {
+    const { state, reservedChild } = await startWith(env, host);
+    expect(state.bearerChecks).toEqual(checks);
+    expect(reservedChild.bearerChecks).toEqual(checks);
+  });
+
+  const running = (state: DaemonState, health: Record<string, unknown> | null) => mockDeps({
+    exists: vi.fn((p: string) => p === STATE_FILE),
+    readFile: vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(state) : null)),
+    isProcessAlive: vi.fn(() => true),
+    fetch: vi.fn(async () => (health ? { ok: true, json: async () => health } : { ok: true })),
+  });
+  const RECORDED = { operator: "configured", terminal: "operator" } as const;
+  const record = (extra: Partial<DaemonState> | Record<string, unknown> = {}): DaemonState =>
+    ({ pid: 4181, port: 7433, db: "x.db", startedAt: "2026-11-29T18:00:00Z", bearerChecks: RECORDED, ...extra }) as DaemonState;
+
+  it("status shows a record's checks when /healthz names that record's PID", async () => {
+    const status = await getDaemonStatus(running(record(), { pid: 4181 }));
+    expect(status).toMatchObject({ state: "running", pid: 4181, healthy: true, bearerChecks: RECORDED });
+    expect(bearerChecksPhrase(statusBearerChecks(status))).toBe("operator configured, terminal uses the operator token");
+  });
+
+  it.each([
+    ["/healthz names another PID", record(), { pid: 9999 }],
+    ["/healthz names no PID", record(), null],
+    ["the record predates the field", record({ bearerChecks: undefined }), { pid: 4181 }],
+    ["the record's value isn't one of the labels", record({ bearerChecks: { operator: "yes", terminal: "absent" } }), { pid: 4181 }],
+  ] as const)("status reads unknown, not absent, when %s", async (_case, state, health) => {
+    const status = await getDaemonStatus(running(state as DaemonState, health));
+    expect(status.state).toBe("running");
+    expect(status.bearerChecks).toBeUndefined();
+    expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+    expect(bearerChecksPhrase(statusBearerChecks(status))).toMatch(/^unknown/);
+  });
+
+  it("status reads unknown for a daemon reached through OPENRIG_URL, whatever daemon.json says", async () => {
+    process.env.OPENRIG_URL = "http://127.0.0.1:7433";
+    const status = await getDaemonStatus(running(record(), { pid: 4181 }));
+    expect(status.state).toBe("running");
+    expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
+  });
+
+  it("says a check with no token lets its routes' requests through this check, and names an empty operator token", () => {
+    expect(bearerChecksPhrase({ operator: "absent", terminal: "absent" }))
+      .toBe("operator not configured, terminal not configured (a check with no token lets its routes' requests through this check)");
+    expect(bearerChecksPhrase({ operator: "configured", terminal: "configured" })).toBe("operator configured, terminal configured");
+    expect(bearerChecksPhrase({ operator: "empty", terminal: "configured" })).toBe("operator set to an empty value, terminal configured");
   });
 });

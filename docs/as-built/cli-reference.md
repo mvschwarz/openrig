@@ -163,7 +163,11 @@ Root: `rig`; declared option: `-V, --version`.
 report `healthy: false`, and may carry a `reason` and `eventLoop` evidence). `false`: positively down
 (`state` is `stopped` or `stale`). `null`: not confirmed (`state` is `unverified`, or `running`
 with `reason: "unresponsive"` because `/healthz` did not answer). When `reachable` is not `true`,
-the sections that were not read are `null`.
+the sections that were not read are `null`. On `running` and `unverified`, `daemon.bearerChecks` says what the
+daemon's two bearer checks had when it started, never a token: `operator` is `configured`, `empty`, `absent` or `unknown`,
+and `terminal` is `configured`, `operator`, `absent` or `unknown` (see
+[Bearer tokens](../reference/daemon-http-clients.md#bearer-tokens)). `rig daemon start` and `rig daemon status` print
+the same as one line.
 
 ### snapshot
 

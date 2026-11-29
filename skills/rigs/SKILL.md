@@ -106,8 +106,9 @@ A seat's startup text points an installing agent here. [references/installing-fo
 adds what this step does not spell out (starting the daemon and kernel, what counts as ready and as finished) and relays the same
 commands; if the two ever differ, this step is right.
 
-- **Start OpenRig:** `rig daemon status`, and `rig daemon start` if it isn't running. `rig preflight` and `rig doctor`
-  don't start it. Starting it also starts OpenRig's own team, the kernel, whose operator sets up the person's team.
+- **Start OpenRig:** `rig daemon status`, and `rig daemon start` if it isn't running. If a supervisor (systemd, launchd)
+  runs it, restart it there instead: `rig daemon start` gives it this shell's environment, bearer tokens included.
+  `rig preflight` and `rig doctor` don't start it. Starting it also starts OpenRig's own team, the kernel, whose operator sets up the person's team.
   Keep it. Then check who answers OpenRig's questions ("Before the first send" below; the details are in references/joining-and-people.md) before you hand over
   the goal: if no one is registered, make that offer, whether or not the start's output named it, and register only
   on the person's yes.
