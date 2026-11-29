@@ -474,11 +474,9 @@ describe("MCP Server", () => {
     }
   });
 
-  // Clients cut a server's instructions without saying so: Claude Code shows the model the first 4,096 characters
-  // (code.claude.com/docs/en/mcp), Claude Desktop's Code tab 2,048 for a server the app passes in, and Codex lists the first
-  // line and asks that the first 512 characters stand alone. A line past a cut never reaches the person's agent; on main the
-  // front door was 5,731 characters, and its turn-start check, approvals line and wake guidance were all past Claude Code's.
-  it("keeps the front door's must-reach lines inside each client's cut, and the whole inside Claude Code's", async () => {
+  // The builder measured Claude Code's 4,096-character cut; 512/2,048 are conservative placement targets here,
+  // not live measurements of other clients. Main had 5,731 characters, with turn-start/approval/wake guidance past 4,096.
+  it("keeps the front door's must-reach lines inside their placement budgets and the whole inside 4096", async () => {
     try {
       vi.stubEnv("OPENRIG_SESSION_NAME", "claude-app@my-rig");
       await setup({}, { frontDoor: true });
@@ -502,6 +500,17 @@ describe("MCP Server", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("conditions hook delivery on an address issued to this conversation", () => {
+    expect(FRONT_DOOR_WORKFLOW).toContain("addresses OpenRig issued to this conversation");
+  });
+
+  it("conditions both lasting approvals on the app offering them", () => {
+    const approvalLines = FRONT_DOOR_WORKFLOW.split(/(?<=\.)\s+/).filter(line =>
+      line.includes("an approval that lasts") || line.includes("approval that lasts across runs"));
+    expect(approvalLines).toHaveLength(2);
+    for (const line of approvalLines) expect(line).toContain("where the app offers one");
   });
 
   it("pins the front door's must-reach list to the lines the guard checks", () => {
