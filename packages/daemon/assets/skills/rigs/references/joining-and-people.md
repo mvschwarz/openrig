@@ -23,7 +23,7 @@
   `rig attach --self --rig <rigId> --pod operator --member person-agent --runtime <claude-code|codex|omp> --print-env`.
   `--node <logicalId>` binds to an existing seat instead. Attach once, and keep the variables it prints
   (`OPENRIG_NODE_ID` and `OPENRIG_SESSION_NAME`). If it fails, don't retry with other names: continue unjoined, and
-  hand over the goal with `--return-route auto` ("If the person stays with you" below), so the team's questions still
+  hand over the goal with `--return-route auto` ("If the person stays with you" in SKILL.md), so the team's questions still
   come back here. Each command may run in a fresh shell, so put them in front of every later `rig` command. Check with
   `rig whoami --json`, and use it or `rig seat status` later for identity and state, not `rig attach --json` output.
   Don't print `OPENRIG_ACTIVITY_*` values: they're credentials.
@@ -32,7 +32,7 @@
   seat sees that name, recorded as declared, and can reply to them if they're registered (`rig gateway human list`).
   A declared name is a claim, not a seat's own identity: for a team that acts only on seat identity, the attached
   shell above is the route. For work whose questions and result must come back to this session, use a return
-  address ("If the person stays with you" below), not a declared name.
+  address ("If the person stays with you" in SKILL.md), not a declared name.
 
 - **Who answers OpenRig's questions:** read `rig gateway participants` (its `default:` line) before the handoff.
   - A default person is there: say requests and asks that name nobody go to them (a pairing request or an ask can
@@ -43,7 +43,7 @@
     is bringing them, such as a team seat's permission prompt or another machine asking to pair. Without a connector
     such as Slack, those reach them only in the TUI's Feed and Steering, so say so if they won't have the TUI open. If
     they stay with you, you bring them the team's questions and its result here either way ("If the person stays with
-    you" below). Ask the name to use (their login name is only a suggestion). On yes, run
+    you" in SKILL.md). Ask the name to use (their login name is only a suggestion). On yes, run
     `rig gateway human add <id> --display-name "<name>" --delivery-class B --default`: they're reached in the TUI's Feed
     and Steering, and Slack can be added later. On no or not now, register nothing and say that questions no agent
     brings them, such as pairing, can't reach them until someone is registered, with that command for later.

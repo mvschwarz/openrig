@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
 import { parse as parseYaml } from "yaml";
-import { setupCommand, runSetup, goldenPathNextSteps, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
+import { setupCommand, runSetup, goldenPathNextSteps, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
 import { ConfigStore } from "../src/config-store.js";
 import type { DoctorDeps } from "../src/commands/doctor.js";
 
@@ -379,6 +379,22 @@ describe("rig setup", () => {
     expect(lines.slice(-2).join(" ")).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
     expect(lines.slice(-2).join(" ")).toContain("read its SKILL.md with your file-read tool");
     expect(out.indexOf("Installing agent: steps 1-5")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
+  });
+
+  it("prints the installing agent's reminder as setup's last lines, after the router line and the permission menu", async () => {
+    // CodeRabbit on #4123: the router line and the menu printed after the golden path, so `rig setup | tail` missed the reminder.
+    const program = new Command();
+    program.addCommand(setupCommand(makeDeps()));
+    const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "setup", "--dry-run"]));
+    const out = logs.join("\n").split("\n");
+    expect(out.filter((l) => l.trim()).slice(-2)).toEqual(installingAgentReminderLines());
+    const at = (s: string) => out.findIndex((l) => l.includes(s));
+    const reminders = out.flatMap((l, i) => (l.includes("Installing agent: steps 1-5") ? [i] : []));
+    expect(reminders).toHaveLength(2);
+    // The route (the golden path, with its reminder) still comes before the router line and the menu; the repeat comes after.
+    expect(reminders[0]).toBeLessThan(at("The one line OpenRig can add"));
+    expect(at("The one line OpenRig can add")).toBeLessThan(at("Permission policy (optional"));
+    expect(reminders[1]).toBeGreaterThan(at("Permission policy (optional"));
   });
 
   it("fails setup honestly when tmux is installed but the default control socket is unhealthy", async () => {

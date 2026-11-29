@@ -898,6 +898,14 @@ export function goldenPathNextSteps(): string[] {
     "     rig ps --nodes --rig <team> checks the project seats before giving them work",
     "  2. rig send dev-build@starter '<one useful change, boundaries, and how to check it>' (workshop, factory: orch-lead@<team>)",
     "  Next: rig queue list --destination dev-build@starter; rig workspace doctor; rig scope ...; rig workflow specs",
+    ...installingAgentReminderLines(),
+  ];
+}
+
+/** The installing agent's reminder: the end of the golden path, and again as setup's very last lines, after the router
+ * line and the permission menu, because an agent may read only the end of setup's output (`rig setup | tail -40`). */
+export function installingAgentReminderLines(): string[] {
+  return [
     "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one. If your skill tool doesn't",
     "  list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
@@ -1085,6 +1093,9 @@ tmux scrollback:
       for (const line of routerLineLines(result.routerLine)) console.log(line);
       console.log("");
       for (const line of permissionPolicyMenuLines()) console.log(line);
+      // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
+      console.log("");
+      for (const line of installingAgentReminderLines()) console.log(line);
       if (!opts.dryRun && !result.ready) process.exitCode = 1;
     });
 

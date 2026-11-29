@@ -66,9 +66,10 @@ has the cases.
    without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
    already gave for that same launch counts, so don't ask twice.
    *Example:* "Setup will install tmux with Homebrew and add an OpenRig block to `~/.tmux.conf`. OK?"
-   What OpenRig writes, a project-only request, a seat limited to the project, keeping their own login, and Codex's
-   approvals: [references/writes-and-scope.md](references/writes-and-scope.md). Read it before setup or the first
-   start whenever one of those applies.
+   What OpenRig writes, a project-only request, a seat limited to the project, keeping their own login, Codex's
+   approvals, and giving the person a path that exists on their side when they run something in their own terminal:
+   [references/writes-and-scope.md](references/writes-and-scope.md). Read it before setup or the first start whenever
+   one of those applies.
 6. **Read OpenRig's state with `rig` commands** (`rig queue`, `rig ps`, `rig whoami`), never by opening its database
    file: that file is OpenRig's own, and its layout changes between versions.
    *Example:* `rig queue show <id> --full`, not a query on `~/.openrig/openrig.sqlite`.
@@ -218,7 +219,9 @@ commands; if the two ever differ, this step is right.
   - **Get woken when a task arrives at your address:** start this right after the handover, before you reply to the
     person, with your shell tool's background option, and start it again each time it ends, once you've handled what it
     brought, for as long as work you handed over is open. Keep it with the openrig plugin too: the plugin's hooks check
-    only for two hours after each Claude Code turn. Run one at a time, with your address in place of `<address>`:
+    only for two hours after each Claude Code turn. Run one at a time. If you can't tell whether one is still running
+    (after the conversation resumed in a new process, say), start one: a second wait costs one extra wake. Put your
+    address in place of `<address>`:
 
         until OPENRIG_SESSION_NAME='<address>' rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done
 
