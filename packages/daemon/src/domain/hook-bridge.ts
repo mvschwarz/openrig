@@ -215,9 +215,15 @@ export class HookBridge {
     // for it expires mid-turn: the turn's Stop arms a new waiter, which delivers at the boundary (#3270). The bound still
     // counts from the turn's start, so with no Stop the fallback types at the bound. `expiredAt` is set only while no
     // waiter has armed since the expiry; a turn that began after it, or an idle seat's expiry, is typed as before.
-    if (seat.turn !== "user" || !turnWithinBound || seat.expiredAt === null || seat.turnSince > seat.expiredAt) return false;
+    return turnWithinBound && this.expiredUserTurnDeadline(nodeId) !== null;
+  }
+
+  /** The original deadline of an opted-in user turn whose armed waiter expired. */
+  private expiredUserTurnDeadline(nodeId: string): number | null {
+    const seat = this.seats.get(nodeId);
+    if (!seat || seat.turn !== "user" || seat.expiredAt === null || seat.turnSince > seat.expiredAt) return null;
     const pref = this.preference(nodeId);
-    return pref?.desired === true && pref.armedGeneration !== null;
+    return pref?.desired === true && pref.armedGeneration !== null ? seat.turnSince + HOOK_BRIDGE_TURN_BOUND_MS : null;
   }
 
   /** Why the bridge can't take a message now, for the fallback's warning. */
@@ -345,6 +351,7 @@ export class HookBridge {
     for (const { node_id: nodeId } of rows) {
       const generation = this.preference(nodeId)?.armedGeneration ?? null;
       const live = this.live(nodeId);
+      const turnDeadline = live ? null : this.expiredUserTurnDeadline(nodeId);
       const ids: string[] = [];
       let reason: string | null = null;
       for (const row of this.current(nodeId)) {
@@ -352,7 +359,9 @@ export class HookBridge {
         // notice) passes it, in its own order, as on the typed path.
         if (this.drainHolds(row)) continue;
         const why = this.undeliverable(nodeId, row, generation);
-        const stale = !live && this.now() - Date.parse(row.queuedAt) >= HOOK_BRIDGE_LIVE_BOUND_MS;
+        // A message admitted just before this turn's deadline must not add another live-bound wait after it.
+        const stale = !live && ((turnDeadline !== null && this.now() >= turnDeadline)
+          || this.now() - Date.parse(row.queuedAt) >= HOOK_BRIDGE_LIVE_BOUND_MS);
         if (!why && !stale) break; // keep send order: what's behind a deliverable row waits with it
         ids.push(row.outboxId);
         reason ??= why ?? this.unavailable(nodeId);

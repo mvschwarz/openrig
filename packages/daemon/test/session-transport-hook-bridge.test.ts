@@ -841,3 +841,33 @@ describe("restart recovery and the hook bridge's queue", () => {
     expect(s.writes).toEqual([]);
   });
 });
+
+describe("expired user turn keeps its original fallback deadline", () => {
+  it.each([false, true])("does not add a queue-age wait at the deadline (older row: %s)", async (older) => {
+    const s = await seat();
+    const { armId } = s.optInAndArm();
+    s.bridge.turnStarted(s.nodeId);
+    const ids: string[] = [];
+    if (older) {
+      const first = await s.transport.send(s.sessionName, "first", { actorSession: "peer@team" });
+      ids.push(first.outboxIds![0]!);
+    }
+    s.advance(10 * 60_000);
+    s.bridge.expired(s.nodeId, s.sessionName, armId);
+    s.advance(HOOK_BRIDGE_TURN_BOUND_MS - 10 * 60_000 - 1);
+    const late = await s.transport.send(s.sessionName, "last millisecond", { actorSession: "peer@team" });
+    expect(late.outcome).toBe("bridged");
+    ids.push(late.outboxIds![0]!);
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    expect(s.writes).toEqual([]);
+    s.advance(1);
+    const typed = await s.transport.sweepHookBridge();
+    expect(typed.map(r => r.outboxId)).toEqual(ids);
+    expect(s.writes).toEqual(ids.flatMap(() => ["paste", "keys"]));
+    for (const id of ids) expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("delivered");
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    expect(s.writes).toHaveLength(ids.length * 2);
+    expect(s.bridgeEvents.filter(e => e.type === "transport.hook_bridge_fallback")).toHaveLength(ids.length);
+    expect(s.bridgeEvents.filter(e => e.type === "transport.hook_bridge_fallback").every(e => String(e.reason).includes("expired at"))).toBe(true);
+  });
+});
