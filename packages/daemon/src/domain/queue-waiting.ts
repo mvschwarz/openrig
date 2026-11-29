@@ -59,6 +59,15 @@ export function lastMeaningfulTransition(db: Database.Database, id: string): { i
   return row ? { id: row.transition_id, at: row.ts } : null;
 }
 
+/** When this session last read its own pending queue, as the list route records it (queue_inbox_checkins): availability,
+ *  never a receipt or pickup of any row. None recorded, or a record that can't be read, is null. */
+export function lastInboxCheckInAt(db: Database.Database, session: string): string | null {
+  try {
+    const row = reusedStatement(db, "SELECT checked_at FROM queue_inbox_checkins WHERE session = ?").get(session) as { checked_at: string } | undefined;
+    return row?.checked_at ?? null;
+  } catch { return null; }
+}
+
 /** lastMeaningfulTransition for many rows in one read: one indexed newest-first lookup per requested id.
  * Every requested id is a key of the result; an id without a meaningful transition maps to null. */
 export function lastMeaningfulTransitionMany(db: Database.Database, ids: readonly string[]): Map<string, { id: number; at: string } | null> {
