@@ -83,7 +83,7 @@ export function isEpisodeRelay(row: { qitemId: string; sourceSession: string; ta
 export const RETURN_ROUTE_OWN_ADDRESS = "return_route_own_address";
 export function ownAddressRouteMessage(own: string, personRoute: string): string {
   return `${own} is your own address: this work's questions and its seat's prompts come to you, not to ${personRoute}, the `
-    + "person's conversation whose work you hold. Unless they chose you for that, create it again without --return-route: it keeps "
+    + "person's conversation whose work you hold. If that was not their choice, coordinate with the receiver to retire this task before creating a replacement without --return-route: it keeps "
     + `${personRoute}, and its result still comes back to you when its seat hands it back.`;
 }
 

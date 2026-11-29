@@ -357,11 +357,11 @@ describe("first-user return route", () => {
         const work = await give({ destinationSession: lead, body: "review the change", returnRoute });
         expect(work).toMatchObject({ returnRoute: operator, returnRouteBasis: basis });
         expect(ownAddressNote(work)?.message).toBe(`${operator} is your own address: this work's questions and its seat's prompts come to you, `
-          + `not to ${route}, the person's conversation whose work you hold. Unless they chose you for that, create it again without `
+          + `not to ${route}, the person's conversation whose work you hold. If that was not their choice, coordinate with the receiver to retire this task before creating a replacement without `
           + `--return-route: it keeps ${route}, and its result still comes back to you when its seat hands it back.`);
       }
-      // Created again without one, as the note says: the person's route.
-      expect(await give({ destinationSession: lead, body: "again, without a route" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+      // A later delegation without an override keeps the person's route.
+      expect(await give({ destinationSession: lead, body: "a later delegation, without a route" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
     });
 
     it("says nothing when the seat holds no person's work, or the route is a conversation's own", async () => {
@@ -395,6 +395,25 @@ describe("first-user return route", () => {
       repo.claim({ qitemId: waiting.qitemId, destinationSession: operator });
       expect(await give({ destinationSession: lead, body: "both in hand" })).not.toHaveProperty("returnRoute");
       expect(ownAddressNote(await give({ destinationSession: lead, body: "both in hand, naming itself", returnRoute: "self" }))).toBeUndefined();
+    });
+
+    it("keeps two conversations separate as the active goal changes, and permits ambiguous delegation without a route", async () => {
+      const second = issuedReturnAddress("qitem-goal-2");
+      const firstGoal = await goalAt(operator, route);
+      const secondGoal = await repo.create({ sourceSession: second, destinationSession: operator, body: "second goal", nudge: false,
+        returnRoute: second, returnRouteBasis: "issued-actor" });
+      const firstChild = await give({ destinationSession: lead, body: "first goal's review" });
+      expect(firstChild).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+      await repo.update({ qitemId: firstGoal.qitemId, actorSession: operator, state: "blocked", blockedOn: firstChild.qitemId });
+      repo.claim({ qitemId: secondGoal.qitemId, destinationSession: operator });
+      const secondChild = await give({ destinationSession: reviewer, body: "second goal's review" });
+      expect(secondChild).toMatchObject({ returnRoute: second, returnRouteBasis: "inherited" });
+      expect(repo.getById(firstChild.qitemId)?.returnRoute).toBe(route);
+      await repo.update({ qitemId: firstGoal.qitemId, actorSession: operator, state: "in-progress" });
+      const ambiguous = await give({ destinationSession: lead, body: "both active" });
+      expect(ambiguous).toHaveProperty("qitemId");
+      expect(ambiguous).not.toHaveProperty("returnRoute");
+      expect(repo.getById(ambiguous.qitemId)?.state).toBe("pending");
     });
 
     it("keeps a route that names another host, even when its address matches the local destination's", async () => {
