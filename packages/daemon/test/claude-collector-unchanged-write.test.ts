@@ -21,12 +21,13 @@ function seat() {
   const asset = nodePath.join(root, "collector.cjs");
   fs.writeFileSync(asset, "// collector\n");
   const writes: string[] = [];
+  const copies: string[] = [];
   const fsOps = {
     readFile: (p: string) => fs.readFileSync(p, "utf-8"),
     writeFile: (p: string, c: string) => { writes.push(p); fs.writeFileSync(p, c, "utf-8"); },
     exists: (p: string) => fs.existsSync(p),
     mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
-    copyFile: replaceFile,
+    copyFile: (src: string, dest: string) => { copies.push(dest); replaceFile(src, dest); },
     homedir: os.homedir(),
   };
   const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, fsOps, stateDir: state, collectorAssetPath: asset });
@@ -34,7 +35,8 @@ function seat() {
   const command = `exec ${shellQuote(process.execPath)} ${shellQuote(nodePath.join(cwd, ".openrig", "context-collector.cjs"))} `
     + `${shellQuote(nodePath.join(state, "state", "context-usage"))} ${shellQuote(nodePath.join(state, "state", "provider-usage"))}`;
   const poll = () => adapter.ensureContextCollector({ cwd, tmuxSession: "seat@rig" });
-  return { cwd, settings, command, writes, poll };
+  const collector = nodePath.join(cwd, ".openrig", "context-collector.cjs");
+  return { cwd, settings, command, writes, copies, poll, asset, collector };
 }
 
 const PAST = new Date("2026-01-01T00:00:00.000Z");
@@ -95,5 +97,40 @@ describe("the context collector writes the seat's settings only when its status 
     expect(s.writes).toEqual([s.settings]);
     const file = JSON.parse(fs.readFileSync(s.settings, "utf-8")) as Record<string, unknown>;
     check(file["statusLine"] as Record<string, unknown> | undefined, file, s.command);
+  });
+});
+
+// The collector script itself is copied on the same polls. On a repo that tracks it, replacing it with the same bytes left
+// `git status` dirty (67 of 100 polls) and could reset an opted-in seat's idle clock. As with the activity relay, a copy
+// that already holds the asset's bytes is left alone; a changed asset is still copied.
+describe("the context collector copies its script only when the seat's copy differs", () => {
+  it("leaves a copy with the asset's bytes alone: no copy, the same inode and mtime", () => {
+    const s = seat();
+    s.poll();
+    expect(s.copies).toEqual([s.collector]);
+    fs.utimesSync(s.collector, PAST, PAST);
+    const before = fs.statSync(s.collector);
+    s.poll();
+    s.poll();
+    const after = fs.statSync(s.collector);
+    expect(s.copies).toEqual([s.collector]);
+    expect([after.ino, after.mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector\n");
+  });
+
+  it("copies a changed asset, and a seat copy that was edited or removed", () => {
+    const s = seat();
+    s.poll();
+    fs.writeFileSync(s.asset, "// collector, upgraded\n");
+    s.poll();
+    expect(s.copies).toEqual([s.collector, s.collector]);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector, upgraded\n");
+    fs.writeFileSync(s.collector, "// edited\n");
+    s.poll();
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector, upgraded\n");
+    fs.rmSync(s.collector);
+    s.poll();
+    expect(s.copies).toHaveLength(4);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector, upgraded\n");
   });
 });

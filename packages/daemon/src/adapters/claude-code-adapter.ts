@@ -1515,10 +1515,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.fs.mkdirp(contextDir);
     this.fs.mkdirp(providerUsageDir);
 
-    // 1. Copy collector script to project
+    // 1. Copy collector script to project. This runs on every context poll: as with the activity relay, a copy that
+    // already holds the asset's bytes is left alone, so a repo that tracks it isn't dirtied and its mtime doesn't move.
     const collectorDest = nodePath.join(binding.cwd, ".openrig", "context-collector.cjs");
     this.fs.mkdirp(nodePath.dirname(collectorDest));
-    this.fs.copyFile(this.collectorAssetPath, collectorDest);
+    if (!this.fs.exists(collectorDest) || this.fs.readFile(collectorDest) !== this.fs.readFile(this.collectorAssetPath)) {
+      this.fs.copyFile(this.collectorAssetPath, collectorDest);
+    }
 
     // 2. Merge status line config into .claude/settings.local.json
     const settingsPath = nodePath.join(binding.cwd, ".claude", "settings.local.json");

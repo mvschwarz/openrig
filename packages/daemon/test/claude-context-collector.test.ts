@@ -721,6 +721,8 @@ describe("re-seating the collector from a read-only asset", () => {
     const cwd = join(root, "seat");
     const adapter = adapterFor(asset, copyFileSync);
     adapter.ensureContextCollector({ cwd });
+    // An identical copy is left alone, so only a changed asset is copied over the read-only one.
+    chmodSync(asset, 0o644); writeFileSync(asset, "// v2\n"); chmodSync(asset, 0o444);
     expect(() => adapter.ensureContextCollector({ cwd })).toThrow(/EACCES/);
   });
 
@@ -770,7 +772,7 @@ describe("re-seating the collector from a read-only asset", () => {
     } finally { chmodSync(parent, 0o755); }
   });
 
-  it("replaceFile re-seats it on every poll, including after the asset changes", () => {
+  it("replaceFile leaves an identical copy, and re-seats it over the read-only copy when the asset changes", () => {
     const asset = join(root, "asset.cjs");
     writeFileSync(asset, "// v1\n");
     chmodSync(asset, 0o444);
