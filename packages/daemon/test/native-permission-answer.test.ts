@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -430,10 +430,26 @@ describe("the person's own conversation, through the return route of the work th
     const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
     expect(ask.body).toContain("Ask your person, showing them the action above, unless they've already told you how to handle actions like it.");
     expect(ask.body).toContain("If their earlier words clearly cover it, decide it under them without asking again (`--option allow`, or `--option deny` if their words say no)");
-    expect(ask.body).toContain(`--person-said "<their earlier words, exactly>"\`, and tell them what you decided. If they don't clearly cover it, ask.`);
+    expect(ask.body).toContain(`--person-said '<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`);
     expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
     expect(ask.body).toContain("which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it");
     expect(ask.body).toContain("or pausing or stopping the work (do that, rather than muting the prompts)");
+  });
+
+  // The person's words reach the decision as data. In double quotes, a backtick or $( in them would run as a command before
+  // rig records them, so the ask says so before its first command, and the quoting it names keeps them literal in a real shell.
+  it("tells the agent to pass the person's words without shell interpretation, before any command it shows", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    const rule = "**Their words go to OpenRig as data, never through the shell.** The openrig plugin's `rig_seat_decide_permission` tool takes them as they are.";
+    expect(ask.body).toContain(rule);
+    expect(ask.body).toContain("keep their words and your reason in single quotes, as below, and write each `'` inside them as `'\\''`.");
+    expect(ask.body.indexOf(rule)).toBeLessThan(ask.body.indexOf("--relay --person-said"));
+    expect(ask.body).not.toMatch(/--(person-said|reason) "/);
+    const words = "don't ask about `echo ran` or $(echo ran), and Bob's \"tests\" are fine";
+    const quoted = `'${words.split("'").join("'\\''")}'`;
+    expect(execFileSync("sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" })).toBe(words);
   });
 
   // Root's F1: the conversation's agent relays its person's yes or no, which OpenRig didn't get from them. The answer takes
