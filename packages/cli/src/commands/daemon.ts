@@ -24,6 +24,8 @@ import {
   STATE_FILE,
   resolveBindIntent,
   statusGuardMessage,
+  bearerChecksPhrase,
+  statusBearerChecks,
 } from "../daemon-lifecycle.js";
 
 interface ProcessAliveDeps {
@@ -317,8 +319,13 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
           console.log("verified" in readiness
             ? `  Readiness: /healthz named pid ${state.pid} on ${readiness.verified.join(", ")}.`
             : `  Readiness: /healthz named pid ${state.pid} at the launch endpoint; unverified on ${readiness.unverified.join(", ")} (no clear answer, not a refusal).`);
+          // #4181: what that start gave its child, never this command's environment.
+          console.log(state.bearerChecks
+            ? `  Bearer checks, as that start recorded them: ${bearerChecksPhrase(state.bearerChecks)}.`
+            : "  Bearer checks: unknown (that start recorded none).");
         } else {
           console.log(`Daemon started on port ${state.port} (pid ${state.pid})`);
+          console.log(`Bearer checks, from this start's environment: ${bearerChecksPhrase(state.bearerChecks)}.`);
         }
         // The daemon leaves a workspace.root that holds a project of its own as it is, and its log says so; so does this
         // output, from the same read-only check.
@@ -403,6 +410,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
                 ? "event-loop starved"
                 : "healthz failed";
             console.log(`Daemon running on port ${status.port}${pidSuffix} — process present but UNHEALTHY: ${cause}`);
+            console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
             if (status.eventLoop) {
               const el = status.eventLoop;
               console.log(
@@ -413,6 +421,7 @@ export function daemonCommand(depsOverride?: LifecycleDeps): Command {
             console.log("  Recovery: restart the daemon only (`rig daemon stop && rig daemon start`) — this preserves the tmux seats.");
           } else {
             console.log(`Daemon running on port ${status.port}${pidSuffix}`);
+            console.log(`  Bearer checks it started with: ${bearerChecksPhrase(statusBearerChecks(status))}`);
           }
           break;
         case "stopped":

@@ -77,6 +77,18 @@ The daemon reads these two bearer-token settings from its environment at start:
   When the daemon is bound to an explicit address (`rig daemon start --host`) that isn't loopback or a tailnet
   address, and this token isn't set, these routes check `OPENRIG_AUTH_BEARER_TOKEN` instead.
 
+Whatever starts the daemon gives it these settings: a supervisor's unit, or the shell that runs `rig daemon start`
+(or `rig up`, `rig start` or `rig context` when one of them starts the daemon). A daemon started another way than
+before can have different checks. `rig daemon start` and `rig daemon status` say what the running daemon's checks
+had when it started, and so does `daemon.bearerChecks` in `rig status --json`, never a token:
+
+- `operator` is `configured` or `absent`;
+- `terminal` is `configured`, `operator` (it checks the operator token, as above) or `absent`;
+- either is `unknown` when no `daemon.json` record of them is confirmed for that daemon: one an earlier version
+  wrote, one whose PID `/healthz` doesn't name, or a daemon reached through `OPENRIG_URL`.
+
+`/healthz` and `/api/views` check neither token, so a request to them that succeeds says nothing about these checks.
+
 By default, the daemon binds to loopback and the tailnet address when Tailscale is active. An operator-selected
 bind (`rig daemon start --host`, the file's `daemon.host` setting or `OPENRIG_BIND_HOST`) can expose it on
 other networks. Startup requires a non-empty operator bearer token for an explicit bind outside loopback and

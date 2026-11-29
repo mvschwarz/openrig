@@ -247,3 +247,45 @@ export async function assertBindAuthInvariant(opts: {
       `This token applies only to routes with an explicit bearer check; it is not global authentication.`,
   );
 }
+
+/** Whether a bind host is loopback or tailnet, resolving a hostname the way the startup check does. */
+export async function isTrustedLocalOrTailnetBind(host: string): Promise<boolean> {
+  if (isLoopbackBind(host)) return true;
+  if (isTailscaleBind(host)) return true;
+  if (!/^[\d.]+$/.test(host) && !host.includes(":")) {
+    const resolvedIp = await resolveToIpOrNull(host);
+    if (resolvedIp) return isLoopbackBind(resolvedIp) || isTailscaleBind(resolvedIp);
+  }
+  return false;
+}
+
+/** Whether each of the daemon's two bearer checks has a token to compare against, never the token itself. */
+export interface BearerChecks {
+  /** The operator check: `configured` when OPENRIG_AUTH_BEARER_TOKEN is set, an empty value included, since the check
+   *  then compares against it. */
+  operator: "configured" | "absent";
+  /** The terminal check: its own OPENRIG_TERMINAL_BEARER_TOKEN, the operator token (an explicit bind outside loopback
+   *  and tailnet with no terminal token), or none. */
+  terminal: "configured" | "operator" | "absent";
+}
+
+/** The tokens the daemon's bearer checks compare against, from the environment it starts with and its explicit bind
+ *  host, and what each check has (`checks`). The daemon starts with these, and a launcher records `checks` from the
+ *  environment it starts the daemon with, so the two can't disagree. */
+export async function resolveBearerChecks(
+  env: Record<string, string | undefined>,
+  explicitHost: string | undefined,
+): Promise<{ operatorToken: string | null; terminalToken: string | null; checks: BearerChecks }> {
+  const operatorToken = env.OPENRIG_AUTH_BEARER_TOKEN ?? null;
+  const ownTerminalToken = env.OPENRIG_TERMINAL_BEARER_TOKEN?.trim() || null;
+  const fallback = !ownTerminalToken && explicitHost !== undefined && !(await isTrustedLocalOrTailnetBind(explicitHost));
+  const terminalToken = ownTerminalToken ?? (fallback ? operatorToken : null);
+  return {
+    operatorToken,
+    terminalToken,
+    checks: {
+      operator: operatorToken === null ? "absent" : "configured",
+      terminal: ownTerminalToken ? "configured" : terminalToken !== null ? "operator" : "absent",
+    },
+  };
+}

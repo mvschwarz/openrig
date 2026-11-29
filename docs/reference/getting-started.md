@@ -1173,11 +1173,19 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   A daemon it starts while the supervised one is down holds the port, so the
   supervisor's next start exits 69 (below). Restart through the supervisor:
   `systemctl --user restart openrig-daemon`, or
-  `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`.
+  `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`. A daemon started
+  any other way (`rig daemon start` in a terminal, or `rig up`, `rig start` or
+  `rig context` starting one) gets that shell's environment, bearer tokens
+  included, not the unit's. `rig daemon status` says which bearer checks the
+  running daemon started with.
 - **Give the daemon its environment in the unit.** As the entry, it reads
   `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
   `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
-  `db.path` from the config file, so set them when yours differ. A supervisor
+  `db.path` from the config file, so set them when yours differ. Set
+  `OPENRIG_AUTH_BEARER_TOKEN` and `OPENRIG_TERMINAL_BEARER_TOKEN` there too when
+  you use them ([Bearer tokens](daemon-http-clients.md#bearer-tokens)), for
+  example in a file the unit's `EnvironmentFile=` names, or in the launchd job's
+  `EnvironmentVariables`. A supervisor
   starts it with a minimal `PATH`. Give it one with `node`, `tmux`, `rig` and
   your agents' CLIs, since seats start from the daemon's environment and `rig`
   runs with the `node` it finds there. For a global npm install, `rig` is in

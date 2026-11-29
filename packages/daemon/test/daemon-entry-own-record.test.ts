@@ -71,6 +71,36 @@ describe("the daemon run as the entry (#4101)", () => {
     expect(existsSync(join(scaffold!.openrigHome, "daemon.json")), "a cleanly stopped foreground daemon left its record").toBe(false);
   }, 120_000);
 
+  // #4181: a supervised daemon records the bearer checks it started with, from its own environment, as the launcher
+  // records them for a daemon it starts. The tokens are disposable, distinct, and never reach the record or the output.
+  // The guarded pair route shows the check that label names; /healthz and /api/views check no bearer either way.
+  it.each([
+    ["both tokens", true, { operator: "configured", terminal: "configured" }, 401],
+    ["no token", false, { operator: "absent", terminal: "absent" }, 404],
+  ] as const)("with %s, its record names the bearer checks it started with, and never a token", async (_case, withTokens, checks, unauthenticatedPair) => {
+    const operator = `op-${Math.random().toString(36).slice(2)}-4181`;
+    const terminal = `term-${Math.random().toString(36).slice(2)}-4181`;
+    const port = await findFreePort();
+    const entry = runEntry(port, withTokens ? { OPENRIG_AUTH_BEARER_TOKEN: operator, OPENRIG_TERMINAL_BEARER_TOKEN: terminal } : {});
+    await ready(entry, port);
+    const raw = readFileSync(join(scaffold!.openrigHome, "daemon.json"), "utf8");
+    expect(JSON.parse(raw).bearerChecks).toEqual(checks);
+    const base = `http://127.0.0.1:${port}`;
+    expect((await fetch(`${base}/api/hosts/pair/no-such-pair`)).status).toBe(unauthenticatedPair);
+    if (withTokens) {
+      const authorized = await fetch(`${base}/api/hosts/pair/no-such-pair`, { headers: { Authorization: `Bearer ${operator}` } });
+      expect(authorized.status).not.toBe(401);
+    }
+    expect((await fetch(`${base}/healthz`)).status).toBe(200);
+    expect((await fetch(`${base}/api/views/list`)).status).not.toBe(401);
+    entry.child.kill("SIGTERM");
+    expect((await entry.exited).code).toBe(0);
+    for (const token of [operator, terminal]) {
+      expect(raw, "a token reached daemon.json").not.toContain(token);
+      expect(entry.output(), "a token reached the daemon's output").not.toContain(token);
+    }
+  }, 120_000);
+
   it("on shutdown, preserves a record replaced after its publication", async () => {
     const port = await findFreePort();
     const entry = runEntry(port);
