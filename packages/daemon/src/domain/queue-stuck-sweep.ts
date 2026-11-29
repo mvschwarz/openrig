@@ -956,8 +956,9 @@ function polledBacklogText(member: string, rows: BacklogRow[], thresholdMinutes:
 
 /** The standing notice for a person's own conversation at the address OpenRig issued it (#3964). OpenRig doesn't see the
  *  conversation's reads, so it says only what OpenRig knows: nobody has claimed these rows. Built from the rows' fixed facts. */
-/** `attached`: a seat joined with `rig attach` as an external CLI, which reads its queue from the outside program it runs in. */
-function conversationBacklogText(address: string, rows: BacklogRow[], thresholdMinutes: number, kind: "conversation" | "attached" = "conversation"): { summary: string; body: string } {
+/** `attached`: a seat joined with `rig attach` as an external CLI, which reads its queue from the outside program it runs in.
+ *  `named`: a conversation under the name its person gave it, which named itself as its work's return route (reading 13). */
+function conversationBacklogText(address: string, rows: BacklogRow[], thresholdMinutes: number, kind: "conversation" | "attached" | "named" = "conversation"): { summary: string; body: string } {
   const { sorted, listed, count } = backlogListing(rows);
   const attached = kind === "attached";
   return {
@@ -967,6 +968,9 @@ function conversationBacklogText(address: string, rows: BacklogRow[], thresholdM
       (attached
         ? `seat: ${address} (a seat attached from an outside program with rig attach: no wake is sent to it, and it picks up ` +
           `work when that program reads its own queue)\n`
+        : kind === "named"
+        ? `conversation: ${address} (a conversation that named itself as its work's return route, not a seat: no wake is sent ` +
+          `to it, and it picks up work when it reads its own queue)\n`
         : `conversation: ${address} (an address OpenRig issued to a person's own conversation, not a seat: no wake is sent to it, ` +
           `and it picks up work when it reads its own queue)\n`) +
       `unclaimed: ${count} (the threshold is ${thresholdMinutes} min)\n` +
@@ -1228,15 +1232,20 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     const isHumanNotice = (row: QueueItem): boolean => row.deliveryOutcome === "never-posted" || row.deliveryOutcome === "transport-failed";
     // A hosted member with no wake trigger picks up its work by reading the queue: nothing can push work to it, by design.
     // So does a person's own conversation at the address OpenRig issued it (#3964), through the openrig plugin's hooks or
-    // its own check, and a seat joined with `rig attach` as an external CLI, through the outside program it runs in. Their
-    // rows' unroutable wakes aren't failed deliveries, so they get no finding each; work left unclaimed past the unclaimed
-    // age is listed in one standing notice per address instead. Refreshed after every yield or awaited write.
+    // its own check, and a seat joined with `rig attach` as an external CLI, through the outside program it runs in. So does
+    // a conversation under the name its person gave it (reading 13: `rig mcp serve --front-door` with
+    // OPENRIG_SESSION_NAME), which handed its work over naming itself as the return route; a stopped seat that once did so
+    // is still a stopped seat. Their rows' unroutable wakes aren't failed deliveries, so they get no finding each; work left
+    // unclaimed past the unclaimed age is listed in one standing notice per address instead. Refreshed after every yield or
+    // awaited write.
     const pollsForWork = (session: string): boolean => {
       let polls = pollingMembers.get(session);
       if (polls === undefined) {
-        polls = (deps.queueRepo.isHostedMember(session) || deps.queueRepo.isIssuedConversation(session)
-          || deps.queueRepo.isExternalCliSeat(session))
-          && deps.queueRepo.classifyDestinationOf(session).class === "unroutable";
+        const reads = deps.queueRepo.isHostedMember(session) || deps.queueRepo.isIssuedConversation(session)
+          || deps.queueRepo.isExternalCliSeat(session);
+        const selfRouted = !reads && deps.queueRepo.isSelfRoutedConversation(session);
+        const destination = reads || selfRouted ? deps.queueRepo.classifyDestinationOf(session) : null;
+        polls = destination?.class === "unroutable" && (reads || destination.stopped !== true);
         pollingMembers.set(session, polls);
       }
       return polls;
@@ -1699,6 +1708,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           ? c.kind === "undelivered-wake" ? "" : `; ${destination.teaching.replace(/\.$/, "")}`
           : deps.queueRepo.isIssuedConversation(c.route)
           ? `; ${c.route} is an address OpenRig issued to a person's own conversation: no wake is sent to it, and OpenRig can't see its activity, so ask its person`
+          : deps.queueRepo.isSelfRoutedConversation(c.route)
+          ? `; ${c.route} is a conversation that named itself as its work's return route: no wake is sent to it, and OpenRig can't see its activity, so ask its person`
           : deps.queueRepo.isExternalCliSeat(c.route)
             ? `; ${c.route} is a seat attached from an outside program (rig attach): no wake is sent to it, and OpenRig can't see its activity, so ask whoever runs it`
           : `; ${c.route} has no wake route on this daemon (no terminal, not a person). If it's a hosted member, it sees this work only when it next checks, so ask it to; otherwise fix the address`
@@ -2275,6 +2286,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         ? parentBacklogText(seat, parent, standsFor, ageMinutes, parentNow(seat) === parent)
         : polled && deps.queueRepo.isIssuedConversation(seat)
           ? conversationBacklogText(seat, standsFor, ageMinutes)
+          : polled && deps.queueRepo.isSelfRoutedConversation(seat)
+            ? conversationBacklogText(seat, standsFor, ageMinutes, "named")
           : polled && deps.queueRepo.isExternalCliSeat(seat)
             ? conversationBacklogText(seat, standsFor, ageMinutes, "attached")
           : polled
