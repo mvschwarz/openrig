@@ -6,11 +6,14 @@ verification.
 
 ## 2026-11-28 — where the boot-time session id lives, and what an unanswered wake means
 
-OpenRig keeps a tenure's boot-time session id as the resume token on the occupant's session row,
-which `rig seat history` shows and `rig ask --wake <seat>@<rig>@N` resumes. The normal
-session-registration path writes null to `occupant_tenures.native_session_id_at_boot`, so the skill
-no longer reads as if that column held it. A wake that times out now says so, with the session file's
-size when it finds the file, and names a seat's own Claude home when the wake ran with another one.
+The skill keeps "capture the harness session id at boot", and says OpenRig's own handle is a
+different thing: the resume token on the occupant's session row, recorded as the runtime starts,
+which `rig ask --wake <seat>@<rig>@N` resumes and an authorized `rig seat set-resume-token` can
+replace. `rig seat history` shows only whether a token is present. The normal session-registration
+path writes null to `occupant_tenures.native_session_id_at_boot`, so the skill no longer reads as if
+that column held the id. A wake that times out now says so, with the session file's size when it
+finds the file. A seat-resolved wake that fails or times out names the seat's own Claude home when
+it differs and can be read; a raw-token wake or a failed read gives no note.
 
 ## 2026-08-13 — record the wake surface and actionable reach-back instructions
 
