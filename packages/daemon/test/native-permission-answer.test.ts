@@ -1213,8 +1213,11 @@ describe("routed recovery prompt context", () => {
     f.db.prepare("UPDATE queue_items SET claimed_at = ?, ts_created = ? WHERE qitem_id = ?").run(past, before, original.qitemId);
     f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'").run(past, original.qitemId);
     f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'created'").run(before, original.qitemId);
+    // A claim's finding goes to its owner first; an owner that can't act (here, confirmed missing) sends it to the
+    // orchestrator at once, so the recovery is SEAT's.
     const result = await runStuckSweep({ db: f.db, queueRepo: f.queueRepo, status: createStuckSweepStatus(),
       resolveOrchestrator: () => SEAT, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+      sessionConfirmedMissing: (session: string) => session === "reviewer@perm-rig",
       isRegisteredHost: () => false, unclaimedAgeMinutes: 60, log: () => {} });
     expect(result.outcome, result.error).toBe("findings");
     const finding = result.findings.find(row => row.qitemId === original.qitemId && row.action === "created");
