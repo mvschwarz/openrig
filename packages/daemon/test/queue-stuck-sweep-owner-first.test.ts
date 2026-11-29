@@ -300,6 +300,21 @@ describe("#331 stall findings reach a capable owner first", () => {
     expect(open(await findingsFor(row.qitemId))).toEqual([expect.objectContaining({ destinationSession: "orch@r" })]);
   });
 
+  it("an overdue claim whose owner waits on input goes to its parent route at once", async () => {
+    const row = await stalledClaim(60);
+    db.prepare("UPDATE queue_items SET closure_required_at = ? WHERE qitem_id = ?").run(minutesAgo(5), row.qitemId);
+    // A recent note keeps the row inside the stall threshold, so only the overdue rule holds.
+    await repo.update({ qitemId: row.qitemId, actorSession: "worker@r", transitionNote: "on it" });
+    activity = { activity: "idle", needsInput: { count: 1, reason: "permission_prompt" } };
+    expect(repo.getById(row.qitemId)!.pickup).toMatchObject({ state: "needs-input" });
+    expect(repo.getById(row.qitemId)!.pickup?.stall).toBeUndefined();
+    await sweep();
+    const [finding] = open(await findingsFor(row.qitemId));
+    expect(finding).toMatchObject({ destinationSession: "orch@r" });
+    expect(finding!.body).toMatch(/^STUCK SWEEP FINDING \(overdue-claim\)/);
+    expect(finding!.body).toContain("worker@r is waiting for input, so this finding goes to its parent route orch@r");
+  });
+
   it("a folded row stays real work: closing the row its body is mentioned in doesn't close it, and it still stalls", async () => {
     const folded = await stalledClaim();
     const into = await repo.create({ sourceSession: "sender@r", destinationSession: "worker@r", nudge: false,
