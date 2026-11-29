@@ -262,8 +262,8 @@ export function updateGitContext(target: string) {
   try {
     const branch = currentBranch(checkout);
     if (!branch) throw new Error("Select a branch with an ordinary Git upstream before updating.");
-    const remote = git(checkout, ["config", "--get", `branch.${branch}.remote`]);
-    const merge = git(checkout, ["config", "--get", `branch.${branch}.merge`]);
+    const remote = git(checkout, ["config", "--default", "", "--get", `branch.${branch}.remote`]);
+    const merge = git(checkout, ["config", "--default", "", "--get", `branch.${branch}.merge`]);
     if (!remote || remote.startsWith("-") || !merge.startsWith("refs/heads/")) throw new Error("Select a branch with an ordinary Git upstream before updating.");
     git(checkout, ["fetch", "--", remote]);
     // Git preserves both parents on a true merge and leaves conflicts visible.
