@@ -163,10 +163,12 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    send to the same occupant submits it before its own paste, in either `transport.draft_delivery` mode
    (`ownPasteSubmitted`). A send that preserves the input box (`preserveInput`) never does, and refuses
    as before. The caller's cancellation is read in the tmux adapter's last step before that Enter, and before
-   each retry of it. A cancellation once the earlier message is confirmed (Claude's report, or a clear box)
-   returns `caller_cancelled` with `ownPasteSubmitted`, and its error says the earlier message went in. After
-   an Enter that isn't confirmed, it returns `caller_cancelled` without that field, and its error says OpenRig
-   pressed Enter on its earlier message and that whether the seat took it is unconfirmed.
+   each retry of it. When the send returns `caller_cancelled` after that Enter, the result carries
+   `ownPasteSubmitted` once the earlier message is confirmed (Claude's report, or a clear box), and its error
+   says the earlier message went in; after an Enter that isn't confirmed, it carries no such field, and its
+   error says OpenRig pressed Enter on its earlier message and that whether the seat took it is unconfirmed.
+   Under `transport.draft_delivery: refuse`, a box that still holds text is refused first, and that draft
+   refusal keeps its own result.
    Under `refuse`, text it can't attribute (a person's draft, or its own after a
    daemon restart) is refused as before, and the refusal says it may be OpenRig's earlier message.
    Audited prompt answers, managed compaction input, exact-text sends and Codex seats are unchanged.
