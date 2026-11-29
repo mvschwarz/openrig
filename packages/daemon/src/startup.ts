@@ -180,7 +180,7 @@ import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME,
 import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
-import { makeSeatPoolExecutor, seatPoolQueueEffects } from "./domain/seat-pool-executor.js";
+import { makeSeatPoolExecutor, readSeatPoolHold, seatPoolQueueEffects } from "./domain/seat-pool-executor.js";
 import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, seatPoolArming, seatPoolNotArmedText } from "./domain/seat-pool-registration.js";
 import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
 import { SeatLifecycleService } from "./domain/seat-lifecycle-service.js";
@@ -1019,12 +1019,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   let persistedSeatSkillSelection: RestoreOrchestratorDeps["seatSkillSelection"];
   let persistedClaudeFragmentSelection: RestoreOrchestratorDeps["resolveClaudeFragments"];
   let persistedArmSeatContinuity: RestoreOrchestratorDeps["armContinuity"];
+  let waitForPoolAfterDown: RestoreOrchestratorDeps["awaitSeatPoolSettlements"];
   const resolveClaudeFragments: NonNullable<RestoreOrchestratorDeps["resolveClaudeFragments"]> = async (rigId, nodeId) =>
     persistedClaudeFragmentSelection
       ? persistedClaudeFragmentSelection(rigId, nodeId)
       : { ok: false, reason: "the pod instantiator is not ready" };
 
   const restoreOrchestrator = new RestoreOrchestrator({
+    awaitSeatPoolSettlements: async rigId => { await waitForPoolAfterDown?.(rigId); },
     db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
     checkpointStore, nodeLauncher, tmuxAdapter, claudeResume, codexResume, piResume, ompResume,
     transcriptStore, serviceOrchestrator,
@@ -2707,6 +2709,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // #4061: the block's `dispatch_guard`, run as an argv with a short timeout, once per planned move.
       dispatchGuard: runSeatPoolDispatchGuard,
     });
+    waitForPoolAfterDown = async rigId => {
+      if (readSeatPoolHold(db, rigId).stoppedSeq !== null) await seatPoolExecutor.idle(rigId);
+    };
     const seatPoolPolicy = makeSeatPoolPolicy({ cycle: (job) => seatPoolExecutor.cycle(job) });
     const seatPoolArmed = seatPoolArming(seatPoolExecutor);
     const seatPoolRegistration = { db, rigRepo, jobsRepo: watchdogJobsRepoInstance, warn: (message: string) => console.warn(message) };
