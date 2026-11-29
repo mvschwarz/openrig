@@ -113,14 +113,19 @@ const fixtureHome =
 if (createdHome) {
   const home = createdHome;
   const tmp = createdTmp;
-  // What of the worker TMPDIR to remove: all of it, unless a test retained a folder in it (a `.openrig-retained`
-  // marker: a scenario scaffold whose daemon isn't confirmed gone). Then that folder stays and the rest goes.
+  // What of the worker TMPDIR to remove: all of it, unless a test retained a folder in it (a scenario scaffold whose
+  // daemon isn't confirmed gone). Then that folder stays and the rest goes. A retained folder is registered on
+  // `process`, which outlasts a test file's module registry and needs no disk, and marked `.openrig-retained`.
+  const registered = () =>
+    [...((process as unknown as Record<symbol, Set<string> | undefined>)[Symbol.for("openrig.test.retained-roots")] ?? [])];
   const disposable = (dir: string) => {
+    const isKept = (entry: string) => fs.existsSync(path.join(entry, ".openrig-retained"))
+      || registered().some((root) => root === entry || root.startsWith(entry + path.sep));
     try {
-      const entries = fs.readdirSync(dir);
-      const others = entries.filter((entry) => !fs.existsSync(path.join(dir, entry, ".openrig-retained")));
-      return others.length === entries.length ? [dir] : others.map((entry) => path.join(dir, entry));
-    } catch { return [dir]; }
+      const entries = fs.readdirSync(dir).map((entry) => path.join(dir, entry));
+      const others = entries.filter((entry) => !isKept(entry));
+      return others.length === entries.length ? [dir] : others;
+    } catch { return registered().length ? [] : [dir]; }
   };
   const remove = () => {
     if (!fs.existsSync(path.join(home, ".openrig-fixture"))) return;

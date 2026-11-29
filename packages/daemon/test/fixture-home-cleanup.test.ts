@@ -132,16 +132,19 @@ describe("fixture homes are removed when the worker exits", () => {
     }
   });
 
-  // A vitest worker ends by exiting or by SIGTERM; a retained scaffold has to outlast both.
-  it.each(["exit", "SIGTERM"] as const)("keeps a retained scenario scaffold past the worker's %s, and removes the rest", async (end) => {
+  // A vitest worker ends by exiting or by SIGTERM; a retained scaffold has to outlast both, marker or not.
+  it.skipIf(process.platform === "win32").each([
+    ["exit", "retain"], ["SIGTERM", "retain"], ["exit", "retain-unmarked"], ["SIGTERM", "retain-unmarked"],
+  ] as const)("keeps a retained scenario scaffold past the worker's %s (%s), and removes the rest", async (end, mode) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fixture-home-retain-"));
     roots.push(tmp);
     const child = spawn(process.execPath, [
       "--import", createRequire(import.meta.url).resolve("tsx"),
-      path.join(import.meta.dirname, "fixtures/fixture-home-child.ts"), end === "exit" ? "exit" : "wait", "retain",
-    ], { stdio: ["ignore", "pipe", "inherit"], env: { PATH: process.env.PATH, TMPDIR: tmp } });
+      path.join(import.meta.dirname, "fixtures/fixture-home-child.ts"), end === "exit" ? "exit" : "wait", mode,
+    ], { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH, TMPDIR: tmp } });
     try {
-      let output = "";
+      let output = "", errors = "";
+      child.stderr!.on("data", (chunk: Buffer) => { errors += String(chunk); });
       child.stdout!.on("data", (chunk: Buffer) => {
         output += String(chunk);
         if (end === "SIGTERM" && output.includes("\n")) child.kill(end);
@@ -149,7 +152,12 @@ describe("fixture homes are removed when the worker exits", () => {
       await new Promise((resolve) => child.once("close", resolve));
       const { openrigHome, home, tmpdir, scratch, retained, released } = JSON.parse(output.trim().split("\n").pop()!);
       expect(path.dirname(retained)).toBe(tmpdir);
-      expect(fs.readFileSync(path.join(retained, ".openrig-retained"), "utf-8")).toBe("daemon not confirmed stopped\n");
+      const marker = path.join(retained, ".openrig-retained");
+      if (mode === "retain") expect(fs.readFileSync(marker, "utf-8")).toBe("daemon not confirmed stopped\n");
+      else {
+        expect(fs.existsSync(marker)).toBe(false);
+        expect(errors).toContain(`Retention marker not written in ${retained}: ENOENT`);
+      }
       expect(fs.existsSync(path.join(retained, "openrig-home"))).toBe(true);
       expect(fs.readdirSync(tmpdir)).toEqual([path.basename(retained)]);
       for (const gone of [released, scratch, openrigHome, home]) expect(fs.existsSync(gone), gone).toBe(false);
