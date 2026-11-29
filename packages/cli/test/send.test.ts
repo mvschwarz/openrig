@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import http from "node:http";
+import Database from "better-sqlite3";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -254,6 +255,43 @@ describe("Send CLI", () => {
     vi.stubEnv("RIGGED_SESSION_NAME", "");
   });
   afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each([false, true].flatMap(remote => ["issued", "unrecorded", "missing-db"].map(record => ({ remote, record }))))(
+    "direct send reads its origin's issued-conversation fact (%j)", async ({ remote, record }) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "send-issued-"));
+      const sender = "conversation-0123456789ab@kernel";
+      vi.stubEnv("OPENRIG_HOME", home);
+      vi.stubEnv("OPENRIG_SESSION_NAME", sender);
+      try {
+        if (record !== "missing-db") {
+          const db = new Database(path.join(home, "openrig.sqlite"));
+          try {
+            db.exec("CREATE TABLE queue_items (return_route TEXT, return_route_basis TEXT)");
+            if (record === "issued") db.prepare("INSERT INTO queue_items VALUES (?, ?)").run(sender, "issued-actor");
+          } finally { db.close(); }
+        }
+        let posted: Record<string, unknown> | undefined;
+        const post = vi.fn(async (_path: string, body: Record<string, unknown>) => {
+          posted = body;
+          return { status: 200, data: { ok: true, sessionName: "worker@rig" } };
+        });
+        const deps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient,
+          hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "remote-fixture", transport: "http", url: "http://fixture.test:7433" }] } }) };
+        const result = await captureChannels(() => makeCmd(deps).parseAsync([
+          "node", "rig", "send", "worker@rig", "Please review this.", ...(remote ? ["--host", "remote-fixture"] : []),
+        ]));
+        expect(result.exitCode).toBeUndefined();
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(posted?.exactText).toBe("Please review this.");
+        const text = String(posted?.text);
+        const label = text.split("\n")[0]!.slice("From: ".length);
+        expect(label.startsWith(sender)).toBe(true);
+        expect(text.split("\n").at(-1)).toBe(record === "issued"
+          ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${label} --summary "<one line>" --body "..." --verify`
+          : `↩ Reply: rig send ${label} "..."`);
+      } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    },
+  );
 
   it("send prints success output", async () => {
     const { logs } = await captureLogs(async () => {

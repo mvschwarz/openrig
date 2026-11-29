@@ -1,3 +1,5 @@
+import { isIssuedConversationAddress } from "@openrig/daemon/conversation-key";
+import { openLocalDbReadonly } from "../local-db.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
 import { Command } from "commander";
 import { resolveEffectiveHost } from "../host-selection.js";
@@ -86,6 +88,16 @@ export function renderShortStamp(stampISO: string): string {
 /** The address OpenRig records an answer typed at this machine under (the daemon's UNATTRIBUTED_ACTOR). It names nobody,
  *  and a row there asks no one (it waits on Steering and in the Feed, and OpenRig reports it as undeliverable), so a reply hint never points at it. */
 const UNATTRIBUTED_PERSON = "human@host";
+
+/** Read the sender's origin store before adding a forwarding host suffix. Unknown keeps the existing hint. */
+function isIssuedConversationSender(sender: string | undefined): boolean {
+  if (!sender) return false;
+  try {
+    const db = openLocalDbReadonly();
+    try { return isIssuedConversationAddress(db, sender); }
+    finally { db.close(); }
+  } catch { return false; }
+}
 
 export function wrapSendBody(
   sender: string | undefined,
@@ -546,7 +558,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       if (refuseEmptyMessage(payload, "send", Boolean(opts.json), Boolean(opts.dangerouslyInteract))) return;
       // Send/broadcast header (ruling 03c35295): a directed `rig send` is a DM — stamp it at send-time
       // (Sent: MM-DD HH:MMZ) so transcripts are timestamped; the To line stays the single recipient.
-      const outboundText = raw ? payload : wrapSendBody(senderSession, session, payload, { stampISO: new Date().toISOString() });
+      const outboundText = raw ? payload : wrapSendBody(senderSession, session, payload, { stampISO: new Date().toISOString(), senderIssuedConversation: isIssuedConversationSender(senderSession) });
       let res: { status: number; data: Record<string, unknown> };
       try {
         res = await client.post<Record<string, unknown>>("/api/transport/send", {
@@ -978,7 +990,7 @@ async function runHttpHostSend(
       ? `${senderSession}@${selfHostId}`
       : senderSession;
   const raw = Boolean(opts.raw || opts.dangerouslyInteract);
-  const outboundText = raw ? text : wrapSendBody(originSender, session, text, { stampISO: new Date().toISOString() });
+  const outboundText = raw ? text : wrapSendBody(originSender, session, text, { stampISO: new Date().toISOString(), senderIssuedConversation: isIssuedConversationSender(senderSession) });
 
   const result = await runRemoteHttpOp(host.id, "POST", "/api/transport/send", {
     session, text: outboundText, exactText: raw ? undefined : text, verify: opts.verify, force: opts.force, waitForIdleMs,
