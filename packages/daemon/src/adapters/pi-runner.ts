@@ -2982,6 +2982,17 @@ export function runnerRedialDelayMs(failures: number, random: () => number = Mat
 }
 const RUNNER_REDIAL_FIRST_MS = 250, RUNNER_REDIAL_MAX_MS = 8_000;
 
+/** Waits `ms`, or ends at once when `signal` aborts, with its timer cleared: a runner that's stopping doesn't sit out a
+ *  backoff of up to 12 s, and no timer holds its exit. It never rejects. */
+function waitUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => { signal.removeEventListener("abort", stop); resolve(); }, ms);
+    const stop = () => { clearTimeout(timer); resolve(); };
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
 /** Pi's HTTP/SSE wire loop; it owns no native executor or durable receiver journal. */
 export async function connectPiRunnerChannel(core: RunnerCore, endpoint: { baseUrl: string; token: string }, runId: string, signal: AbortSignal): Promise<void> {
   let retained = false, cursor = 0, failures = 0;
@@ -3030,7 +3041,7 @@ export async function connectPiRunnerChannel(core: RunnerCore, endpoint: { baseU
         }
       } finally { await reader.cancel().catch(() => {}); }
     } catch { /* Same live process/map reconnects; native writes never replay here. */ }
-    if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, runnerRedialDelayMs(++failures)));
+    if (!signal.aborted) await waitUnlessAborted(runnerRedialDelayMs(++failures), signal);
   }
 }
 
@@ -3053,7 +3064,7 @@ async function postPiRunnerChannel(endpoint: { baseUrl: string; token: string },
         return false;
       }
     } catch { /* A lost response retries the saved receipt, never the native operation. */ }
-    if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, runnerRedialDelayMs(++failures)));
+    if (!signal.aborted) await waitUnlessAborted(runnerRedialDelayMs(++failures), signal);
   }
   return false;
 }

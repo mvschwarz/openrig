@@ -63,4 +63,22 @@ describe("a runner's redial after a failed dial", () => {
     // Two failed hellos back off (250, 500); the third opens a stream that delivers, so the next wait is quick again.
     expect(dials).toEqual(["POST@0", "POST@250", "POST@750", "GET@750", "POST@1000", "POST@1500"]);
   });
+
+  it("a stop during the longest wait ends the channel at once, with no timer left behind", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => { throw new Error("busy"); });
+    const core = { isReady: () => true, nativeChannelCapabilities: () => ({ input: true, wake: true, cancel: false }) } as unknown as RunnerCore;
+    const controller = new AbortController();
+    let ended = false;
+    const connected = connectPiRunnerChannel(core, { baseUrl: "http://fixture", token: "fixture" }, "run", controller.signal).then(() => { ended = true; });
+    // Six failed hellos (at 0, 250, 750, 1750, 3750 and 7750 ms); the sixth starts the capped 8 s wait.
+    await vi.advanceTimersByTimeAsync(7_850);
+    expect(vi.getTimerCount()).toBe(1);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(0); // no time passes: only the abort's own settling
+    expect(ended).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await connected;
+  });
 });

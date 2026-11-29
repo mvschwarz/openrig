@@ -302,7 +302,14 @@ function writeLaunchRecord(fields) {
   renameSync(temp, path);
 }
 
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+// Waits ms; given a signal, it ends at once when that aborts, with its timer cleared, so a runner that's stopping
+// doesn't sit out a backoff.
+const sleep = (ms, signal) => new Promise((done) => {
+  if (signal?.aborted) return done();
+  const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); done(); }, ms);
+  const stop = () => { clearTimeout(timer); done(); };
+  signal?.addEventListener("abort", stop, { once: true });
+});
 // After a failed attempt, wait before dialling OpenRig again: 250 ms, doubling to 8 s, scaled by a random factor between
 // 0.5 and 1.5, so runners that failed together don't redial together.
 const redialDelayMs = (failures) => Math.round(Math.min(8_000, 250 * 2 ** Math.max(0, failures - 1)) * (0.5 + Math.random()));
@@ -370,7 +377,7 @@ async function main() {
         if (permanentRunRefusal(result.status, result.body?.code)) quarantineManagedChannel();
         return false;
       }
-      await sleep(redialDelayMs(++failures));
+      await sleep(redialDelayMs(++failures), channelStop.signal);
     }
     return false;
   };
@@ -516,7 +523,7 @@ async function main() {
           }
         } finally { await reader.cancel().catch(() => {}); }
       } catch { /* Reconnect with this process's retained map; never replay native operations. */ }
-      if (!channelStop.signal.aborted) await sleep(redialDelayMs(++failures));
+      if (!channelStop.signal.aborted) await sleep(redialDelayMs(++failures), channelStop.signal);
     }
   };
   const inflight = new Set();
