@@ -87,6 +87,30 @@ const SINGLE = `workflow:
       next_hop: {on: {failed: implement}}
 `;
 
+
+// Fan-outs with gated successors: a gated step's owner is its gate's destination, so an explicit owner applies only to
+// the successors without a gate.
+const fanOut = (id: string, successors: Array<{ id: string; gated: boolean }>) => `workflow:
+  id: ${id}
+  version: 1
+  entry: {role: owner}
+  roles:
+    owner: {preferred_targets: [owner@rig]}
+  steps:
+    - id: implement
+      actor_role: owner
+      depends_on: []
+      allowed_exits: [handoff]
+${successors.map((step) => `    - id: ${step.id}
+      actor_role: owner
+      depends_on: [implement]
+      allowed_exits: [done]
+${step.gated ? `      gate: {target: human@host, summary: Sign-off, evidence_ref: proof/${step.id}.md}\n` : ""}`).join("")}`;
+const MIXED = fanOut("mixed-successors", [{ id: "review", gated: false }, { id: "signoff", gated: true }]);
+const ALL_GATED = fanOut("gated-successors", [{ id: "legal_signoff", gated: true }, { id: "ship_signoff", gated: true }]);
+const TWO_OPEN_ONE_GATED = fanOut("two-open-one-gated", [
+  { id: "review_a", gated: false }, { id: "review_b", gated: false }, { id: "signoff", gated: true }]);
+
 describe("dependency graph re-entry through a routed exit", () => {
   let db: ReturnType<typeof createDb>;
   let runtime: WorkflowRuntime;
@@ -139,7 +163,43 @@ describe("dependency graph re-entry through a routed exit", () => {
     const countBefore = db.prepare("SELECT COUNT(*) AS count FROM queue_items").get();
     await expect(runtime.project({ instanceId: run.id, currentPacketId: run.entry,
       actorSession: "owner@rig", exit: "handoff", nextOwnerSession: "reviewer@rig" }))
-      .rejects.toMatchObject({ code: "next_owner_ambiguous" });
+      .rejects.toMatchObject({ code: "next_owner_ambiguous", details: { stepIds: ["code_review_codex", "code_review_claude"] },
+        message: expect.stringContaining("omit --next-owner to use each step's configured owner") });
+    expect(queue.getById(run.entry)).toEqual(packetBefore);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM queue_items").get()).toEqual(countBefore);
+    expect(runtime.trailLog.listForInstance(run.id)).toEqual([]);
+  });
+
+  it("gives an explicit owner to the one ungated successor, and the gated one keeps its owner and park", async () => {
+    const run = await start(MIXED);
+    const fanned = await runtime.project({ instanceId: run.id, currentPacketId: run.entry,
+      actorSession: "owner@rig", exit: "handoff", nextOwnerSession: "reviewer@rig" });
+    expect([...fanned.nextStepIds!].sort()).toEqual(["review", "signoff"]);
+    expect(queue.getById(packetFor(fanned as { nextStepIds: string[]; nextQitemIds: string[] }, "review"))?.destinationSession).toBe("reviewer@rig");
+    expect(queue.getById(packetFor(fanned as { nextStepIds: string[]; nextQitemIds: string[] }, "signoff"))).toMatchObject({
+      destinationSession: "owner@rig", state: "blocked", blockedOn: "human@host",
+    });
+  });
+
+  it("keeps every gate's owner and park when all the successors are gated", async () => {
+    const run = await start(ALL_GATED);
+    const fanned = await runtime.project({ instanceId: run.id, currentPacketId: run.entry,
+      actorSession: "owner@rig", exit: "handoff", nextOwnerSession: "reviewer@rig" });
+    expect([...fanned.nextStepIds!].sort()).toEqual(["legal_signoff", "ship_signoff"]);
+    for (const step of ["legal_signoff", "ship_signoff"]) {
+      expect(queue.getById(packetFor(fanned as { nextStepIds: string[]; nextQitemIds: string[] }, step))).toMatchObject({
+        destinationSession: "owner@rig", state: "blocked", blockedOn: "human@host",
+      });
+    }
+  });
+
+  it("names only the ungated successors when an explicit owner is ambiguous, and writes nothing", async () => {
+    const run = await start(TWO_OPEN_ONE_GATED);
+    const packetBefore = queue.getById(run.entry);
+    const countBefore = db.prepare("SELECT COUNT(*) AS count FROM queue_items").get();
+    await expect(runtime.project({ instanceId: run.id, currentPacketId: run.entry,
+      actorSession: "owner@rig", exit: "handoff", nextOwnerSession: "reviewer@rig" }))
+      .rejects.toMatchObject({ code: "next_owner_ambiguous", details: { stepIds: ["review_a", "review_b"] } });
     expect(queue.getById(run.entry)).toEqual(packetBefore);
     expect(db.prepare("SELECT COUNT(*) AS count FROM queue_items").get()).toEqual(countBefore);
     expect(runtime.trailLog.listForInstance(run.id)).toEqual([]);

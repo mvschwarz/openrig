@@ -1159,12 +1159,15 @@ export class WorkflowProjector {
     return { qitemId: createdException.qitemId, destinationSession: createdException.destinationSession, nudge: createdException.nudge };
   }
 
-  /** Owner and gate for each step about to be projected, resolved before anything is written. */
+  /** Owner and gate for each step about to be projected, resolved before anything is written. A gated step's owner is
+   *  its gate's destination, so an explicit owner applies only to the successors without a gate: with none, every gate
+   *  keeps its owner; with one, that step takes it; with more, the choice is ambiguous and nothing is written. */
   private planSuccessors(instance: WorkflowInstance, spec: WorkflowSpec, steps: WorkflowStepSpec[], nextOwnerSession?: string): SuccessorPlan[] {
-    if (nextOwnerSession && steps.length > 1) {
+    const eligible = steps.filter((step) => !step.gate);
+    if (nextOwnerSession && eligible.length > 1) {
       throw new WorkflowProjectorError("next_owner_ambiguous",
-        "nextOwnerSession cannot select an owner for multiple dependency successors; omit --next-owner or route to a single step",
-        { instanceId: instance.instanceId, stepIds: steps.map((step) => step.id), nextOwnerSession });
+        `nextOwnerSession can't choose among the dependency successors it would apply to (${eligible.map((step) => step.id).join(", ")}); omit --next-owner to use each step's configured owner`,
+        { instanceId: instance.instanceId, stepIds: eligible.map((step) => step.id), nextOwnerSession });
     }
     return steps.map((step) => {
       const gate = step.gate
