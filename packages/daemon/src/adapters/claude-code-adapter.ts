@@ -48,6 +48,9 @@ export interface ClaudeAdapterFsOps {
   exists(path: string): boolean;
   mkdirp(path: string): void;
   copyFile(src: string, dest: string): void;
+  /** The size of a regular file at the path, without following a link; null for anything else (missing, a link, a
+   *  device, a FIFO, a directory) or when it can't be checked. Optional: without it, a copy is always replaced. */
+  regularFileSize?(path: string): number | null;
   listFiles?(dirPath: string): string[];
   /** Source file permission bits (for mode-preserving projection). Optional: mode preservation is a no-op if absent. */
   statMode?(path: string): number;
@@ -1517,11 +1520,20 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
     // 1. Copy collector script to project. This runs on every context poll: as with the activity relay, a copy that
     // already holds the asset's bytes is left alone, so a repo that tracks it isn't dirtied and its mtime doesn't move.
+    // The copy sits in the seat's folder, which a repository controls, so it's read only when it's a regular file of the
+    // asset's size, never through a link, a device or a FIFO. Anything else, or a copy that can't be read, is replaced
+    // unread, as before.
     const collectorDest = nodePath.join(binding.cwd, ".openrig", "context-collector.cjs");
     this.fs.mkdirp(nodePath.dirname(collectorDest));
-    if (!this.fs.exists(collectorDest) || this.fs.readFile(collectorDest) !== this.fs.readFile(this.collectorAssetPath)) {
-      this.fs.copyFile(this.collectorAssetPath, collectorDest);
-    }
+    let sameBytes = false;
+    try {
+      const size = this.fs.regularFileSize?.(collectorDest) ?? null;
+      if (size !== null) {
+        const asset = this.fs.readFile(this.collectorAssetPath);
+        sameBytes = size === Buffer.byteLength(asset) && this.fs.readFile(collectorDest) === asset;
+      }
+    } catch { sameBytes = false; }
+    if (!sameBytes) this.fs.copyFile(this.collectorAssetPath, collectorDest);
 
     // 2. Merge status line config into .claude/settings.local.json
     const settingsPath = nodePath.join(binding.cwd, ".claude", "settings.local.json");

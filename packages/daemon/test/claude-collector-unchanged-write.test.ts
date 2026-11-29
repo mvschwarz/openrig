@@ -22,12 +22,15 @@ function seat() {
   fs.writeFileSync(asset, "// collector\n");
   const writes: string[] = [];
   const copies: string[] = [];
+  const reads: string[] = [];
   const fsOps = {
-    readFile: (p: string) => fs.readFileSync(p, "utf-8"),
+    readFile: (p: string) => { reads.push(p); return fs.readFileSync(p, "utf-8"); },
     writeFile: (p: string, c: string) => { writes.push(p); fs.writeFileSync(p, c, "utf-8"); },
     exists: (p: string) => fs.existsSync(p),
     mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
     copyFile: (src: string, dest: string) => { copies.push(dest); replaceFile(src, dest); },
+    // As the daemon wires it.
+    regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
     homedir: os.homedir(),
   };
   const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, fsOps, stateDir: state, collectorAssetPath: asset });
@@ -36,7 +39,7 @@ function seat() {
     + `${shellQuote(nodePath.join(state, "state", "context-usage"))} ${shellQuote(nodePath.join(state, "state", "provider-usage"))}`;
   const poll = () => adapter.ensureContextCollector({ cwd, tmuxSession: "seat@rig" });
   const collector = nodePath.join(cwd, ".openrig", "context-collector.cjs");
-  return { cwd, settings, command, writes, copies, poll, asset, collector };
+  return { cwd, settings, command, writes, copies, reads, poll, asset, collector };
 }
 
 const PAST = new Date("2026-01-01T00:00:00.000Z");
@@ -132,5 +135,33 @@ describe("the context collector copies its script only when the seat's copy diff
     s.poll();
     expect(s.copies).toHaveLength(4);
     expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector, upgraded\n");
+  });
+
+  // A copy that can't be read can't be shown to match, so it's replaced through the same staged rename, as before the
+  // skip: the folder is writable, and only the file isn't readable. The asset keeps its size, so only a read could
+  // tell the two apart.
+  it("replaces a copy it can't read, in a folder it can write", () => {
+    const s = seat();
+    s.poll();
+    fs.writeFileSync(s.asset, "// COLLECTOR\n");
+    fs.chmodSync(s.collector, 0o000);
+    expect(() => s.poll()).not.toThrow();
+    expect(s.copies).toEqual([s.collector, s.collector]);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// COLLECTOR\n");
+  });
+
+  // The copy sits in the seat's folder, which a repository controls. A link there is replaced unread with a regular file.
+  // It points at /dev/null so that reading through it is safe even without the fix; a FIFO would block the daemon.
+  it("replaces a link at the copy's path without reading through it", () => {
+    const s = seat();
+    s.poll();
+    fs.rmSync(s.collector);
+    fs.symlinkSync("/dev/null", s.collector);
+    s.reads.length = 0;
+    s.poll();
+    expect(s.reads).not.toContain(s.collector);
+    expect(s.copies).toEqual([s.collector, s.collector]);
+    expect(fs.lstatSync(s.collector).isFile()).toBe(true);
+    expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector\n");
   });
 });
