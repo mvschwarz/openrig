@@ -196,13 +196,18 @@ commands; if the two ever differ, this step is right.
     > later prompt, even one like it, is a new question to me. Check the effect, and never send again while it's
     > unknown. To give this work to another seat, hand this item itself on (`rig queue handoff <this id> --to <seat>`), so
     > my return address goes with it, and don't close it as a duplicate of a new item. If you hand this item on or give
-    > this work to another seat, copy this paragraph into the new item. Commit only as an author the person gave you,
+    > this work to another seat, copy this paragraph into the new item. A new item you create for part of this work keeps
+    > my return address by itself: leave `--return-route` off rather than naming yourself. If you're also working on
+    > another conversation's task, name mine instead (`--return-route <my return address>`). Either way its seat hands
+    > its result back to you, and the goal's result is the one that comes to me. Commit only as an author the person gave you,
     > one they approved when you proposed it, or the one the repository already has (`git config user.name` and
     > `user.email`); if there's none, ask me, and never choose one without their say. When you finish, send the
     > result, with what the latest review found, as a task to my return address:
     > `rig queue create --destination <that address> --summary "<the result in a line>" --body-file <file>`. Then
     > close this item with the result, and any file in its evidence ref. A close by itself doesn't reach the person,
-    > and the task does.
+    > and the task does. If another seat gave you this item for part of its work, don't send me a task or close it: hand
+    > it back to that seat with your result (`rig queue handoff <this id> --to <that seat>`), and it sends me the goal's
+    > result.
 
     Before that, if you haven't offered the openrig plugin in this conversation yet (step 1; for example because
     OpenRig was already installed), offer it now as step 1 says: it's still its first offer.
@@ -210,7 +215,9 @@ commands; if the two ever differ, this step is right.
     Then run
     `rig queue create --destination <canonicalSessionName> --return-route auto --summary "<the goal in a sentence>" --body-file <file> --verify`
     (if this session joined, `--return-route self` with your `OPENRIG_SESSION_NAME` in front). It prints
-    `Return route: <address>`: that's your address from now on. The goal's handoffs carry it. Bring a seat's prompt in
+    `Return route: <address>`: that's your address from now on. The goal's handoffs carry it, and so do the tasks its
+    seats create for their parts. So brief only the seat you hand the goal to, and not another seat yourself with
+    `rig send`: a message carries no return route, so that seat's prompts couldn't reach you. Bring a seat's prompt in
     this work to this address as a task; it may still not reach you by itself, so check the seats when the person is
     waiting. Tell the person the task ID it prints, and keep the goal, your address and that ID: they're how you find
     this work again. If the outcome is unknown, repeat the same command with

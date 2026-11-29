@@ -28,6 +28,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { activityRoutes } from "../src/routes/activity.js";
+import { queueRoutes } from "../src/routes/queue.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
@@ -95,6 +96,7 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
   });
   app.route("/api/activity", activityRoutes);
   app.route("/api/mission-control", missionControlRoutes());
+  app.route("/api/queue", queueRoutes());
 
   const generation = () => sessions.currentOccupantTenure(node.id)!.generationUuid;
   const json = async (response: Response) => ({ status: response.status, body: await response.json() as Record<string, unknown> });
@@ -145,12 +147,15 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
     await new Promise((resolve) => setTimeout(resolve, 5));
     return item.qitemId;
   };
+  /** A seat's `rig queue create`, through the queue's create route as that seat. */
+  const createAs = (sender: string, body: Record<string, unknown>) => post("/api/queue/create", { nudge: false, ...body },
+    { "Content-Type": "application/json", "X-OpenRig-Session": sender });
   const notes = (qitemId: string) => queueRepo.listTransitions(qitemId).map((t) => t.transitionNote ?? "");
   const asks = () => queueRepo.list({ limit: 100 }).filter((row) => row.tags?.includes("runner-permission"));
   const rowsTo = (destination: string) => (db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE destination_session = ?").get(destination) as { n: number }).n;
   const permits = () => stream.list({ hintTag: "runner-permission-permit", limit: 100 });
   return { db, app, node, queueRepo, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
-    notes, asks, rowsTo, permits, relaunch: () => occupy("handover") };
+    createAs, notes, asks, rowsTo, permits, relaunch: () => occupy("handover") };
 }
 
 const askIdOf = (submitted: { body: Record<string, unknown> }) => String(submitted.body.askId);
@@ -488,6 +493,31 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.tags).toContain("permission-asked:return-route");
     expect(ask.body).toContain(`your conversation handed ${SEAT} the work it's running (${running}), and this address is that work's return route; `
       + "it holds open work from 2 conversations, and this one's is in progress");
+  });
+
+  // 0.7.26 C4 run2: the builder gave out the review as a new row naming its own address as the route, so all six of the
+  // reviewer's prompts were asked of the builder, a seat that never answered them. Given out without a route, the review
+  // keeps the goal's, and the reviewer's prompt asks the person's conversation. A seat naming itself keeps that choice,
+  // which may be the person's, and its create says whose route it isn't.
+  it("asks the person's conversation for a reviewer's prompt in work the builder gave out, unless the builder named itself", async () => {
+    const person = fixture({ owner: null });
+    const goal = await person.queueRepo.create({ sourceSession: ROUTE, destinationSession: DECIDER, body: "Build it, then have it reviewed",
+      returnRoute: ROUTE, returnRouteBasis: "issued", nudge: false });
+    person.queueRepo.update({ qitemId: goal.qitemId, actorSession: DECIDER, state: "in-progress" });
+    const review = await person.createAs(DECIDER, { destinationSession: SEAT, body: "Review the diff" });
+    expect(review.body).toMatchObject({ returnRoute: ROUTE, returnRouteBasis: "inherited" });
+    const asked = await person.submit();
+    expect(asked.body).toMatchObject({ ok: true, askedOf: ROUTE });
+    expect(person.queueRepo.getById(askIdOf(asked))!.tags).toContain("permission-asked:return-route");
+
+    const builder = fixture({ owner: null });
+    const held = await builder.queueRepo.create({ sourceSession: ROUTE, destinationSession: DECIDER, body: "Build it, then have it reviewed",
+      returnRoute: ROUTE, returnRouteBasis: "issued", nudge: false });
+    builder.queueRepo.update({ qitemId: held.qitemId, actorSession: DECIDER, state: "in-progress" });
+    const named = await builder.createAs(DECIDER, { destinationSession: SEAT, body: "Review the diff", returnRoute: DECIDER });
+    expect(named.body).toMatchObject({ returnRoute: DECIDER, returnRouteBasis: "named" });
+    expect(named.body.advisories).toContainEqual(expect.objectContaining({ code: "return_route_own_address" }));
+    expect((await builder.submit()).body).toMatchObject({ ok: true, askedOf: DECIDER });
   });
 
   it("takes the work in progress over newer work it hasn't started, else the newest open work", async () => {
