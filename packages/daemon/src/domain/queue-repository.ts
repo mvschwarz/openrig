@@ -1351,6 +1351,8 @@ export class QueueRepository {
   private readonly hostedWakeFn: (destination: string) => RosterWake | null;
   /** Whether the rosters list an address as a hosted member, trigger or not. */
   private readonly hostedMemberFn: (destination: string) => boolean;
+  /** Whether the hosted rosters can't be read, so a hosted member can't be ruled out. */
+  private readonly hostedRosterUnavailableFn: () => boolean;
   private readonly hostedMembersFn: () => RosterMember[];
   private readonly permissionDecider?: (ask: QueueItem, requester: string) => { session: string; describe?: string } | null;
   private readonly hostedWakeFetch: typeof fetch | undefined;
@@ -1410,6 +1412,8 @@ export class QueueRepository {
       readSharedChannels?: () => ReadonlyArray<{ entityId: string; address: string }> | null;
       hostedWake?: (destination: string) => RosterWake | null;
       isHostedMember?: (destination: string) => boolean;
+      /** Absent ⇒ the rosters read as available. */
+      hostedRosterUnavailable?: () => boolean;
       hostedMembers?: () => RosterMember[];
       hostedWakeFetch?: typeof fetch;
       /** Who decides a runner's permission ask after its person answers, while the runner waits (startup wires the
@@ -1438,6 +1442,7 @@ export class QueueRepository {
     this.readSharedChannelsFn = opts?.readSharedChannels ?? (() => readSharedChannelAddresses());
     this.hostedWakeFn = opts?.hostedWake ?? defaultHostedWake;
     this.hostedMemberFn = opts?.isHostedMember ?? defaultIsHostedMember;
+    this.hostedRosterUnavailableFn = opts?.hostedRosterUnavailable ?? (() => false);
     this.hostedMembersFn = opts?.hostedMembers ?? defaultHostedMembers;
     this.permissionDecider = opts?.permissionDecider;
     this.hostedWakeFetch = opts?.hostedWakeFetch;
@@ -6822,11 +6827,13 @@ export class QueueRepository {
   }
 
   classifyDestinationOf(destinationSession: string): DestinationClass {
+    const loaded = this.readHumanRegistry();
+    // An address that once routed work to itself may still be a person's alias or a hosted member, which an unread
+    // registry or roster can't rule out. So it reads as that conversation only when both were read (nobody registered
+    // counts as read); otherwise it reads as it did before that reading existed.
+    const registriesRead = () => (loaded.ok || loaded.noHumans === true) && !this.hostedRosterUnreadable();
     return classifyDestination(destinationSession, {
-      entities: (() => {
-        const loaded = this.readHumanRegistry();
-        return loaded.ok ? loaded.entities : null;
-      })(),
+      entities: loaded.ok ? loaded.entities : null,
       hasTerminalTransport: (dest) => this.hasTerminalTransport(dest),
       hostedWake: (dest) => this.hostedWakeFn(dest),
       isHostedMember: (dest) => this.hostedMemberFn(dest),
@@ -6834,8 +6841,13 @@ export class QueueRepository {
       isIssuedConversation: (dest) => this.isIssuedConversation(dest),
       isExternalCliSeat: (dest) => this.isExternalCliSeat(dest),
       stoppedSeat: (dest) => this.stoppedSeat(dest),
-      isSelfRoutedConversation: (dest) => this.isSelfRoutedConversation(dest),
+      isSelfRoutedConversation: (dest) => registriesRead() && this.isSelfRoutedConversation(dest),
     });
+  }
+
+  /** Whether the hosted rosters can't be read; a check that fails counts as unreadable. */
+  private hostedRosterUnreadable(): boolean {
+    try { return this.hostedRosterUnavailableFn(); } catch { return true; }
   }
 
   /** A controlled stop of the current session is not an invalid address. No local standby-helper state is read. */

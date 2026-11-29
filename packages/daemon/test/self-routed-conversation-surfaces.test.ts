@@ -161,6 +161,20 @@ describe("what still reads as before", () => {
     expect(repo.classifyDestinationOf("lead@lead")).toMatchObject({ class: "pane-bound" });
   });
 
+  it("with the human registry unreadable or the rosters unavailable, an alias that routed work to itself gets no conversation teaching", async () => {
+    const repoWith = (opts: { loadHumanRegistry: () => { ok: true; entities: [] } | { ok: false; error: string; noHumans?: true }; hostedRosterUnavailable?: () => boolean }) =>
+      new QueueRepository(db, new EventBus(db), { validateRig: () => true, ...opts });
+    await repo.create({ sourceSession: "sam@client3", destinationSession: "lead@lead", body: "goal", nudge: false,
+      returnRoute: "sam@client3", returnRouteBasis: "caller" });
+    const teaching = (r: QueueRepository) => { const cls = r.classifyDestinationOf("sam@client3"); return cls.class === "unroutable" ? cls.teaching : cls.class; };
+    // Sam may be a registered person: neither reading is established, so it reads as it did before the conversation reading.
+    expect(teaching(repoWith({ loadHumanRegistry: () => ({ ok: false, error: "registry unreadable" }) }))).toMatch(/^unroutable: .*Fix the address/);
+    expect(teaching(repoWith({ loadHumanRegistry: () => ({ ok: true, entities: [] }), hostedRosterUnavailable: () => true }))).toMatch(/^unroutable: .*Fix the address/);
+    // Nobody registered is a registry that was read.
+    expect(teaching(repoWith({ loadHumanRegistry: () => ({ ok: false, error: "no human configured", noHumans: true }) })))
+      .toBe(selfRoutedConversationTeaching("sam@client3"));
+  });
+
   it("a route someone else named isn't the address naming itself", async () => {
     await repo.create({ sourceSession: "lead@team", destinationSession: "worker@team", body: "goal", nudge: false,
       returnRoute: CONVERSATION, returnRouteBasis: "named" });

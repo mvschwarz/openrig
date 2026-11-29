@@ -473,6 +473,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     loadHumanRegistry: () => loadHumanRegistry(),
     db,
   });
+  // Absence is only positive when the hosted roster surface was readable. Shared with the queue's wake classification.
+  const rosterUnavailable = () => {
+    const root = new ContextPackSettingsStore().resolveOne("workspace.root").value;
+    if (typeof root !== "string" || !root) return true;
+    const folder = nodePath.join(root, "rosters");
+    try { fs.statSync(folder); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+    return readRosters(folder).warnings.length > 0;
+  };
   // Seat absence in positively known local topology is advice, never admission
   // authority. Keep every typed destination intact, including adopted aliases.
   const topologyDestinationAdvisory = (sessionRef: string): QueueDestinationAdvisory | null => {
@@ -491,15 +500,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       code: "destination_status" as const, status: value, destinationSession: sessionRef,
       availableDestinations: [] as string[], message,
     });
-    // Absence is only positive when the hosted roster surface was readable.
-    const rosterUnavailable = () => {
-      const root = new ContextPackSettingsStore().resolveOne("workspace.root").value;
-      if (typeof root !== "string" || !root) return true;
-      const folder = nodePath.join(root, "rosters");
-      try { fs.statSync(folder); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
-      return readRosters(folder).warnings.length > 0;
-    };
     try {
       // Physical spelling can belong to a different rig from its suffix (restore
       // preserves pinned names). Check registered and current binding names first.
@@ -595,6 +595,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     validateRig: topologyValidateRig,
     canRecordDestination: makeQueueRecordingCheck(topologyValidateRig),
     destinationAdvisory: topologyDestinationAdvisory,
+    hostedRosterUnavailable: rosterUnavailable,
     // OPR.0.4.6.WF3 FR-6 — the frontier close-path guard's predicate,
     // INJECTED here (arch layering pin: the queue never imports the
     // workflow domain; startup wires them — the validateRig precedent).
