@@ -33,9 +33,7 @@ import {
 import {
   assertBindAuthInvariant,
   detectTailscaleInterface,
-  isLoopbackBind,
-  isTailscaleBind,
-  resolveToIpOrNull,
+  resolveBearerChecks,
 } from "./middleware/auth-bearer-token.js";
 import type { SlowOperationInstrumentation } from "./domain/slow-op-recorder.js";
 import type { ProviderService } from "./domain/provider/provider-service.js";
@@ -296,16 +294,6 @@ export function startWakeLadderScheduler(deps: {
   return scheduler;
 }
 
-async function isTrustedLocalOrTailnetBind(host: string): Promise<boolean> {
-  if (isLoopbackBind(host)) return true;
-  if (isTailscaleBind(host)) return true;
-  if (!/^[\d.]+$/.test(host) && !host.includes(":")) {
-    const resolvedIp = await resolveToIpOrNull(host);
-    if (resolvedIp) return isLoopbackBind(resolvedIp) || isTailscaleBind(resolvedIp);
-  }
-  return false;
-}
-
 /** A listener that fails to bind ends the process cleanly: one `OPENRIG_LISTEN_FAILED` line and the distinct exit
  *  code, without the shutdown, so it writes no shutdown receipt and records no stop. In a multi-bind, a listener
  *  that came up first may have started the monitors; the exit ends them, as the unhandled error did before. Once a
@@ -386,20 +374,18 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   const bearerToken = process.env.OPENRIG_AUTH_BEARER_TOKEN ?? null;
 
   let bindHosts: string[];
-  const terminalTokenEnv = process.env.OPENRIG_TERMINAL_BEARER_TOKEN?.trim();
-  let terminalBearerToken: string | null = terminalTokenEnv || null;
   if (explicitHost) {
     // Operator opt-in path — invariant enforces bearer requirement for
     // genuinely public/LAN binds; loopback/tailscale binds short-circuit.
     await assertBindAuthInvariant({ host: explicitHost, bearerToken });
-    if (!terminalBearerToken && !(await isTrustedLocalOrTailnetBind(explicitHost))) {
-      terminalBearerToken = bearerToken;
-    }
     bindHosts = [explicitHost];
   } else {
     // Default path — the plan already computed loopback + tailscale-when-active.
     bindHosts = bindPlan.hosts;
   }
+  // Without its own token, the terminal check uses the operator token on an explicit bind outside loopback and tailnet.
+  // `bearer.checks` says which, with no token, for this daemon's record (#4181).
+  const bearer = await resolveBearerChecks(process.env, explicitHost);
   const guestHost = process.env.OPENRIG_GUEST_ACTIVITY_HOST ?? "127.0.0.1";
   // A port another process holds, on any listener this entry opens, ends this start here, as `rig daemon start` ends it
   // before spawning: the same line and exit 69, so a supervisor doesn't restart into it, and no database is opened or
@@ -418,7 +404,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       const namespace = ownPidNamespace();
       const record = {
         pid: process.pid, port: boundPort, host: explicitHost ?? "127.0.0.1", db: dbPath, startedAt: new Date().toISOString(),
-        ...(namespace ? { pidNamespace: namespace } : {}),
+        ...(namespace ? { pidNamespace: namespace } : {}), bearerChecks: bearer.checks,
       };
       const outcome = publishDaemonState(OPENRIG_HOME, record);
       if (outcome.published) {
@@ -443,8 +429,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   const { app, contextMonitor, deps, eventLoopMonitor, injectWebSocket, wakeRecovery } = await createDaemon({
     dbPath,
     guestActivityPort: guestPort,
-    bearerToken,
-    terminalBearerToken,
+    bearerToken: bearer.operatorToken,
+    terminalBearerToken: bearer.terminalToken,
     // S20 — the effective bind plan rides the health surface so adoption gates verify
     // listeners from BINDING EVIDENCE (probe each host) instead of config echo.
     bindPlan,
