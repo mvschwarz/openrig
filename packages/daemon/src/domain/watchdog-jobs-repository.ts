@@ -759,6 +759,15 @@ export class WatchdogJobsRepository {
     return rows.map(rowToJob);
   }
 
+  /** The active jobs whose stored spec contains `text` (an exact substring, not a pattern), in listActive's order. A
+   *  reader that keys on one value loads only those, instead of every active job. */
+  listActiveContaining(text: string): WatchdogJob[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM watchdog_jobs WHERE state = 'active' AND instr(spec_yaml, ?) > 0 ORDER BY registered_at ASC`)
+      .all(text) as JobRow[];
+    return rows.map(rowToJob);
+  }
+
   /** Record the evaluation and attempted fire. A delivery's schedule snapshot
    * advances the due boundary only while the active schedule still matches. */
   recordEvaluation(jobId: string, evaluatedAt: string, fired: boolean,
