@@ -217,7 +217,6 @@ export interface RiggedConfig {
     retryBaseMs: number;
     retryCapMs: number;
     retryAttempts: number;
-    retryBudgetMs: number;
     // Whether an ordinary send or work notice reaches a seat whose prompt holds a person's draft (default deliver; refuse opts out).
     draftDelivery: "refuse" | "deliver";
   };
@@ -427,7 +426,6 @@ const DEFAULTS = {
     retryBaseMs: 1_000,
     retryCapMs: 30_000,
     retryAttempts: 6,
-    retryBudgetMs: 120_000,
     draftDelivery: "deliver",
   },
   // Slice 22 — typed decisions OFF, no consumers, shipped templates only.
@@ -609,7 +607,6 @@ export const VALID_KEYS = [
   "transport.retry_base_ms",
   "transport.retry_cap_ms",
   "transport.retry_attempts",
-  "transport.retry_budget_ms",
   "transport.draft_delivery",
   // Slice 22 — typed decisions (OpenRouter + Jev), off by default; lockstep with the daemon twin.
   "decisions.enabled",
@@ -760,7 +757,6 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "transport.retry_base_ms": { primary: "OPENRIG_TRANSPORT_RETRY_BASE_MS" },
   "transport.retry_cap_ms": { primary: "OPENRIG_TRANSPORT_RETRY_CAP_MS" },
   "transport.retry_attempts": { primary: "OPENRIG_TRANSPORT_RETRY_ATTEMPTS" },
-  "transport.retry_budget_ms": { primary: "OPENRIG_TRANSPORT_RETRY_BUDGET_MS" },
   "transport.verify_input_box": { primary: "OPENRIG_TRANSPORT_VERIFY_INPUT_BOX" },
   "transport.draft_delivery": { primary: "OPENRIG_TRANSPORT_DRAFT_DELIVERY" },
   "decisions.enabled": { primary: "OPENRIG_DECISIONS_ENABLED" },
@@ -887,7 +883,6 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "transport.retry_base_ms": ["transport", "retryBaseMs"],
   "transport.retry_cap_ms": ["transport", "retryCapMs"],
   "transport.retry_attempts": ["transport", "retryAttempts"],
-  "transport.retry_budget_ms": ["transport", "retryBudgetMs"],
   "transport.verify_input_box": ["transport", "verifyInputBox"],
   "transport.draft_delivery": ["transport", "draftDelivery"],
   "decisions.enabled": ["decisions", "enabled"],
@@ -1123,7 +1118,6 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "transport.retry_base_ms": retryInteger(120_000),
   "transport.retry_cap_ms": retryInteger(120_000),
   "transport.retry_attempts": retryInteger(20),
-  "transport.retry_budget_ms": retryInteger(120_000),
   "terminal.tmux_server": (raw) => {
     if (raw !== "inherit" && raw !== "isolated") {
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
@@ -1678,7 +1672,6 @@ export class ConfigStore {
       retryBaseMs: Number(v("transport.retry_base_ms")),
       retryCapMs: Number(v("transport.retry_cap_ms")),
       retryAttempts: Number(v("transport.retry_attempts")),
-      retryBudgetMs: Number(v("transport.retry_budget_ms")),
     };
   }
 

@@ -225,6 +225,11 @@ export const SETTINGS_VALID_KEYS = [
   // A verified Claude Code or Codex send reports on input-box evidence; daemon-read, twin of the CLI key.
   "transport.verify_input_box",
   "transport.local_user_guard",
+  // CLI daemon-client retries for transient reads and writes proven not delivered; twins of the CLI keys.
+  "transport.retry_enabled",
+  "transport.retry_base_ms",
+  "transport.retry_cap_ms",
+  "transport.retry_attempts",
   // Whether an ordinary send or work notice reaches a seat whose prompt holds a person's draft; daemon-read, twin of the CLI key.
   "transport.draft_delivery",
   // Slice 22 (OPR.0.7.2.22) — typed decisions (OpenRouter + Jev), off by default; read by the invoking
@@ -377,6 +382,10 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "usage.pi_cost_facts": { primary: "OPENRIG_USAGE_PI_COST_FACTS" },
   "usage.pi_openrouter_charge": { primary: "OPENRIG_USAGE_PI_OPENROUTER_CHARGE" },
   "transport.local_user_guard": { primary: "OPENRIG_TRANSPORT_LOCAL_USER_GUARD" },
+  "transport.retry_enabled": { primary: "OPENRIG_TRANSPORT_RETRY_ENABLED" },
+  "transport.retry_base_ms": { primary: "OPENRIG_TRANSPORT_RETRY_BASE_MS" },
+  "transport.retry_cap_ms": { primary: "OPENRIG_TRANSPORT_RETRY_CAP_MS" },
+  "transport.retry_attempts": { primary: "OPENRIG_TRANSPORT_RETRY_ATTEMPTS" },
   "transport.verify_input_box": { primary: "OPENRIG_TRANSPORT_VERIFY_INPUT_BOX" },
   "transport.draft_delivery": { primary: "OPENRIG_TRANSPORT_DRAFT_DELIVERY" },
   "decisions.enabled": { primary: "OPENRIG_DECISIONS_ENABLED" },
@@ -496,6 +505,10 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "usage.pi_cost_facts": ["usage", "piCostFacts"],
   "usage.pi_openrouter_charge": ["usage", "piOpenRouterCharge"],
   "transport.local_user_guard": ["transport", "localUserGuard"],
+  "transport.retry_enabled": ["transport", "retryEnabled"],
+  "transport.retry_base_ms": ["transport", "retryBaseMs"],
+  "transport.retry_cap_ms": ["transport", "retryCapMs"],
+  "transport.retry_attempts": ["transport", "retryAttempts"],
   "transport.verify_input_box": ["transport", "verifyInputBox"],
   "transport.draft_delivery": ["transport", "draftDelivery"],
   "decisions.enabled": ["decisions", "enabled"],
@@ -843,6 +856,10 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "usage.pi_openrouter_charge": return false;
     // Input-box evidence for verified Claude Code and Codex sends; off until the switch is on.
     case "transport.local_user_guard": return false;
+    case "transport.retry_enabled": return true;
+    case "transport.retry_base_ms": return 1_000;
+    case "transport.retry_cap_ms": return 30_000;
+    case "transport.retry_attempts": return 6;
     case "transport.verify_input_box": return false;
     // Ordinary sends reach a seat with a draft at its prompt unless the setting says refuse.
     case "transport.draft_delivery": return "deliver";

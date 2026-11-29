@@ -210,6 +210,10 @@ describe("SettingsStore (User Settings v0)", () => {
       "usage.pi_openrouter_charge",
       "transport.verify_input_box",
       "transport.local_user_guard",
+      "transport.retry_enabled",
+      "transport.retry_base_ms",
+      "transport.retry_cap_ms",
+      "transport.retry_attempts",
       "transport.draft_delivery",
       // Slice 22 (OPR.0.7.2.22) — typed decisions, off by default.
       "decisions.enabled",
@@ -576,6 +580,25 @@ describe("SettingsStore (User Settings v0)", () => {
       process.env.OPENRIG_TRANSPORT_LOCAL_USER_GUARD = "false";
       expect(store.resolveOne("transport.local_user_guard")).toMatchObject({ value: false, source: "env" });
     } finally { delete process.env.OPENRIG_TRANSPORT_LOCAL_USER_GUARD; }
+  });
+
+  it("transport retry keys resolve with rig config's defaults, from the file, then the env", () => {
+    const store = new SettingsStore(configPath);
+    const expected = {
+      "transport.retry_enabled": true,
+      "transport.retry_base_ms": 1_000,
+      "transport.retry_cap_ms": 30_000,
+      "transport.retry_attempts": 6,
+    };
+    for (const [key, value] of Object.entries(expected)) {
+      expect(store.resolveOne(key)).toMatchObject({ value, source: "default" });
+    }
+    store.set("transport.retry_attempts", "9");
+    expect(store.resolveOne("transport.retry_attempts")).toMatchObject({ value: 9, source: "file" });
+    try {
+      process.env.OPENRIG_TRANSPORT_RETRY_ATTEMPTS = "4";
+      expect(store.resolveOne("transport.retry_attempts")).toMatchObject({ value: 4, source: "env" });
+    } finally { delete process.env.OPENRIG_TRANSPORT_RETRY_ATTEMPTS; }
   });
 
   it("transport.verify_input_box is off by default and resolves file, then env", () => {
