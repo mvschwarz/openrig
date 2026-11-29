@@ -32,6 +32,7 @@ export const PASSING_CASES = {
   transcript: { file: 'library/transcript-reads-addressed-seat.yaml', scenario: 'transcript-reads-addressed-seat' },
   capture: { file: 'library/capture-returns-addressed-seat.yaml', scenario: 'capture-returns-addressed-seat' },
   'daemon-restart': { file: 'library/daemon-restart-preserves-team-identity.yaml', scenario: 'daemon-restart-preserves-team-identity' },
+  'seat-pool-add': { file: 'library/seat-pool-adds-an-agent-for-waiting-rows.yaml', scenario: 'seat-pool-adds-an-agent-for-waiting-rows' },
 };
 
 // Only a clean PASS of the named scenario counts: no error, no seed, no fault.
