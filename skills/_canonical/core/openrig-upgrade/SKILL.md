@@ -259,22 +259,28 @@ launchd agent, as in
 stop and start it through that manager in steps 6 and 7. The commands below use
 that section's sample names; use the host's own.
 
+- **First, check the unit keeps seats running:** systemd `KillMode=process`, or
+  launchd `AbandonProcessGroup` true, as the samples set. Without it, stopping the
+  unit ends every seat. Stop and hand back to the person rather than changing the
+  unit yourself.
 - **Stop:** `systemctl --user stop openrig-daemon`, or
   `launchctl bootout gui/$(id -u)/local.openrig.daemon`. Then verify the listener
   and process are gone, as in step 6. `rig daemon stop` finds a daemon that
   records itself and stops it, but a unit with `Restart=always`, or a job whose
-  `KeepAlive` is `true`, starts it again during the backup. A daemon that doesn't
-  record itself isn't found at all: `rig daemon stop` prints
-  `No daemon target recorded`.
-- **Back up the database the unit names:** the unit's environment sets
-  `OPENRIG_DB` (default `$OPENRIG_HOME/openrig.sqlite`), which
-  `rig config get db.path` doesn't read.
+  `KeepAlive` is `true`, starts it again as soon as it exits. A daemon that doesn't
+  record itself (one from 0.7.26 or earlier) has no record for `rig daemon stop` to
+  read. It stops one it can identify by its `daemon.log`, refuses one it can't
+  (`Daemon state is missing`), and reports `No daemon target recorded` when nothing
+  answers on the port it checks, which can be another port than the unit's.
+- **Back up the database the unit's environment names** (`OPENRIG_DB`, default
+  `$OPENRIG_HOME/openrig.sqlite`), which `rig config get db.path` doesn't read.
 - **Start:** `systemctl --user start openrig-daemon`, or
   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`.
   Not `rig daemon start`: a daemon it starts holds the port, and the unit's next
   start exits 69. The samples run the entry inside the global npm install, so the
-  install updates what the unit runs; check the unit's entry path if it names
-  another one.
+  install updates what the unit runs: install after the stop and before this
+  start, so the old daemon never runs over replaced files. Check the unit's entry
+  path if it names another one.
 
 ## Stop and hand back when
 
