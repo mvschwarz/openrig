@@ -54,6 +54,12 @@ new chat in the same process (after `/clear`) still gets the earlier chat's task
   - **Not yet: Codex through the MCP server.** Codex may not give the server the session id the key comes from, so its
     handovers get no key and nothing wakes for them. In Codex, hand work over with `rig queue create --return-route auto`
     in the shell.
+  - **Not covered: Claude Desktop's own OpenRig entry, in its Code tab.** Claude Desktop starts the servers in its
+    `claude_desktop_config.json` in the Code tab as well as its chat, from the app itself. So if you added OpenRig there
+    for Desktop's chat, a Code tab chat has two OpenRig servers, that one and the plugin's. Desktop's can't name the
+    chat, so work handed over through it gets no key, and its questions come in only when your agent checks. When
+    Desktop's config has an OpenRig server, the hooks name both servers' tools to your agent on a chat's first prompt,
+    so it hands work over through the plugin's.
 - **What the hooks do:** they read only the addresses recorded under your chat's key, from OpenRig's own record, and
   check them for new tasks every 15 seconds: in Claude Code for up to two hours after each turn, in Codex while the
   session lasts. In Claude Code, a chat with no such address stops after its first read. In both, a read that fails (OpenRig
