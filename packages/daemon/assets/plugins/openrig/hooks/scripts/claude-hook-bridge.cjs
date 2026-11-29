@@ -23,7 +23,7 @@
 //   codex-start           Codex SessionStart (async): start one detached watcher for this session and exit 0. A Codex hook
 //                         can't start a turn itself; `codex queue` can.
 //   codex-end             Codex SessionEnd: tell this session's watcher to stop.
-//   codex-watch <session id> <transcript path> <codex pid> <its start time>
+//   codex-watch <session id> <transcript path> <codex pid> <its start time> [instance file] [unpublished predecessor]
 //                         The watcher: the same reads, and it wakes the thread with
 //                         `codex queue --thread <session id> --message … --resume` (exit 0 there means stored, not delivered),
 //                         a backlog in batches that each fit one argument.
@@ -39,6 +39,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { randomUUID } = require("node:crypto");
 
 const POLL_MS = 1000;
 const UNREACHABLE_MS = 2000;
@@ -320,6 +321,16 @@ function conversationState(runtime, sessionId, { env = process.env, now = Date.n
     },
     read: (name, fallback) => { try { return JSON.parse(fs.readFileSync(file(name), "utf8")); } catch { return fallback; } },
     write: (name, value) => { try { fs.writeFileSync(file(name), JSON.stringify(value)); } catch { /* best effort */ } },
+    // Readers of the owner pointer and a watcher's heartbeat see complete JSON, even during publication.
+    publish: (name, value) => {
+      const temporary = file(`${name}.${randomUUID()}.tmp`);
+      try {
+        fs.writeFileSync(temporary, JSON.stringify(value), { flag: "wx" });
+        fs.renameSync(temporary, file(name));
+        return { ok: true };
+      } catch (error) { return { ok: false, detail: oneLine(error?.message) }; }
+      finally { try { fs.unlinkSync(temporary); } catch { /* renamed or not created */ } }
+    },
     exists: (name) => fs.existsSync(file(name)),
     remove: (name) => { try { fs.unlinkSync(file(name)); } catch { /* absent */ } },
     log: (line) => { try { fs.appendFileSync(file("wake.log"), `${new Date(now()).toISOString()} ${process.pid} ${line}\n`); } catch { /* best effort */ } },
@@ -639,15 +650,28 @@ function codexStart({ input = {}, deps = {} } = {}) {
   const now = deps.now ?? Date.now;
   const ended = state.exists("stop.json");
   state.remove("stop.json");
-  const current = state.read("watcher.json", {});
+  const pointed = state.read("watcher-owner.json", {}).file;
+  const owner = typeof pointed === "string" ? pointed : "";
+  const current = owner ? state.read(owner, {}) : {};
   // A restart may resume before the old watcher exits. Keep it only while it belongs to this server, and never after
   // SessionEnd: otherwise the next tick sees the old Codex die and leaves the resumed chat without its wake.
   const codex = deps.codex !== undefined ? deps.codex : nearestAgent(process.pid, processReader(), "codex");
   const sameServer = !codex || (current.codexPid === codex.pid && current.codexPidStart === codex.start);
-  if (!ended && sameServer && current.pid && (deps.alive ?? alive)(current.pid) && now() - Number(current.beat ?? 0) < WATCHER_LIVE_MS) return 0;
+  if (owner && !ended && sameServer && current.pid && (deps.alive ?? alive)(current.pid) && now() - Number(current.beat ?? 0) < WATCHER_LIVE_MS) return 0;
+  // Only the launcher publishes ownership. Each child writes its own record, never this pointer or another child.
+  // Publish before spawn: a slow child's first write and a late launcher's return cannot displace a replacement.
+  const watcherFile = `watcher-${randomUUID()}.json`;
+  let published;
+  try { published = (deps.publish ?? state.publish)("watcher-owner.json", { file: watcherFile }); }
+  catch (error) { published = { ok: false, detail: oneLine(error?.message) }; }
+  if (!published?.ok) state.log(`owner pointer not written: ${published?.detail ?? "unknown write failure"}`);
+  // If publication failed, an unchanged predecessor is not proof that this new watcher was superseded.
+  // A later distinct publication still supersedes it. Broken storage can leave overlapping helpers until then.
+  const unpublishedOwner = published?.ok ? "" : owner;
   const spawn = deps.spawn ?? require("node:child_process").spawn;
   const child = spawn(process.execPath, [__filename, "codex-watch", sessionId, typeof input.transcript_path === "string" ? input.transcript_path : "",
-    String(codex?.pid || 0), codex?.start ?? ""], { detached: true, stdio: "ignore", env, cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : undefined });
+    String(codex?.pid || 0), codex?.start ?? "", watcherFile, unpublishedOwner], { detached: true, stdio: "ignore", env, cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : undefined });
+  // Transitional signal for a pre-fix watcher. Modern children never consult this record.
   state.write("watcher.json", { pid: child.pid, beat: now(), codexPid: codex?.pid || 0, codexPidStart: codex?.start ?? "" });
   child.unref?.();
   state.log(`started watcher ${child.pid}`);
@@ -718,7 +742,7 @@ function byteBatches(fresh, max) {
 
 /** The Codex watcher. Returns 0 when its session ended, its Codex process exited (or its pid now names a process that
  *  started at another time), a newer watcher replaced it, or its rollout went idle with no Codex process to observe. */
-async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, codexPidStart = "", deps = {} } = {}) {
+async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, codexPidStart = "", watcherFile = "", unpublishedOwner = "", deps = {} } = {}) {
   const env = deps.env ?? process.env;
   if (inSeat(env) || !UUID_RE.test(sessionId)) return 0;
   const key = `codex:${sessionId.toLowerCase()}`;
@@ -733,35 +757,62 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
   const queue = deps.queue ?? codexQueuer(sessionId, state, { env, now });
   const statSize = deps.statSize ?? ((p) => fs.statSync(p).size);
   const me = deps.pid ?? process.pid;
-  state.write("watcher.json", { pid: me, beat: now(), codexPid, codexPidStart });
+  const pointedFile = () => {
+    const file = state.read("watcher-owner.json", {}).file;
+    return typeof file === "string" ? file : "";
+  };
+  let ownerWarning = false, heartbeatWarning = false;
+  const owns = () => {
+    const owner = pointedFile();
+    if (!watcherFile) return !owner && state.read("watcher.json", {}).pid === me;
+    if (!owner || owner === unpublishedOwner) {
+      if (!ownerWarning) state.log(!owner ? "owner pointer unavailable; keeping wake"
+        : "owner pointer publication failed; keeping wake until a newer owner is published");
+      ownerWarning = true;
+      return true;
+    }
+    return owner === watcherFile;
+  };
+  const finish = (why) => {
+    state.log(why);
+    if (watcherFile) state.remove(watcherFile); // Only this child's record; a crash leaves it to conversation retention.
+    return 0;
+  };
+  const heartbeat = () => {
+    const record = { pid: me, beat: now(), codexPid, codexPidStart };
+    if (!watcherFile) { state.write("watcher.json", record); return; }
+    const written = state.publish(watcherFile, record);
+    if (!written.ok && !heartbeatWarning) { state.log(`heartbeat not written: ${written.detail}`); heartbeatWarning = true; }
+  };
+  // A token-less child is from an older launcher. It must leave a modern owner alone even on its first execution.
+  if (watcherFile ? !owns() : !!pointedFile()) return finish("superseded");
+  heartbeat();
   state.prune(deps.read);
-  if (!rig) {
-    // The person may install OpenRig in this very conversation, as the rigs skill has them do: keep looking, and watch from
-    // the tick a `rig` turns up, instead of leaving the conversation without wakes until a new session.
-    await sayNoRigOnce(state, (text) => queue(text).ok, now);
-    state.log(`no rig yet: looking again every ${NO_RIG_RETRY_MS / 1000} s while this session runs`);
-  }
   let routes = null;
   let size = null;
   let grewAt = now();
   // Consecutive ticks whose read or queue failed: each waits twice as long as the one before, up to RETRY_MAX_MS, so a
   // stopped daemon or a failing `codex queue` isn't retried, with a new process each time, every 15 seconds.
   let failures = 0;
+  let noRigLogged = false;
   const retryIn = () => Math.min(CONVERSATION_POLL_MS * 2 ** failures, RETRY_MAX_MS);
   for (;;) {
-    if (state.read("watcher.json", {}).pid !== me) { state.log("superseded"); return 0; }
-    if (state.exists("stop.json")) { state.log("stopped: the session ended"); return 0; }
+    if (!owns()) return finish("superseded");
+    if (state.exists("stop.json")) return finish("stopped: the session ended");
     // Read afresh each tick: a reader keeps the process table it read first.
     if (codexPid > 0 && !stillRunning(codexPid, codexPidStart, { read: deps.read ?? processReader(), isAlive: deps.alive ?? alive })) {
-      state.log("stopped: the session's codex process ended");
-      return 0;
+      return finish("stopped: the session's codex process ended");
     }
-    state.write("watcher.json", { pid: me, beat: now(), codexPid, codexPidStart });
+    heartbeat();
     let current = null;
     try { current = transcriptPath ? statSize(transcriptPath) : null; } catch { current = null; }
     if (current !== size) { size = current; grewAt = now(); }
-    if (codexPid <= 0 && now() - grewAt > CODEX_IDLE_EXIT_MS) { state.log("stopped: the session's rollout went idle"); return 0; }
+    if (codexPid <= 0 && now() - grewAt > CODEX_IDLE_EXIT_MS) return finish("stopped: the session's rollout went idle");
     if (!rig) {
+      // The person may install OpenRig here. Announce only after the live/owner checks, and keep looking as before.
+      await sayNoRigOnce(state, (text) => queue(text).ok, now);
+      if (!noRigLogged) state.log(`no rig yet: looking again every ${NO_RIG_RETRY_MS / 1000} s while this session runs`);
+      noRigLogged = true;
       await wait(NO_RIG_RETRY_MS);
       rig = lookForRig();
       continue; // The session's checks above run again before the first read.
@@ -805,7 +856,7 @@ async function main() {
   if (CONVERSATION_MODES.has(mode) && inSeat()) { process.exitCode = 0; return; }
   if (mode === "codex-watch") {
     await codexWatch({ sessionId: process.argv[3] ?? "", transcriptPath: process.argv[4] ?? "", codexPid: Number(process.argv[5] ?? 0) || 0,
-      codexPidStart: process.argv[6] ?? "" }).catch(() => 0);
+      codexPidStart: process.argv[6] ?? "", watcherFile: process.argv[7] ?? "", unpublishedOwner: process.argv[8] ?? "" }).catch(() => 0);
     process.exit(0);
   }
   const input = await readHookInput();
