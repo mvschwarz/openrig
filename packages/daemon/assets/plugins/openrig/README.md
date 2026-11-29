@@ -60,6 +60,10 @@ new chat in the same process (after `/clear`) still gets the earlier chat's task
   restarting, say) is tried again after a longer wait each time, up to five minutes. In Claude Code, a new task wakes your agent between turns, not in the middle of one. In Codex, the
   hooks queue the task for the chat with `codex queue`, which starts a turn when the chat is idle. Each task names its
   sender as OpenRig recorded it, so your agent can see it's from the team it handed work to.
+- **After a Codex server restart:** resuming the chat with the plugin enabled starts its wake again, keeping tasks
+  already shown. When a session or its Codex process ends, the watcher queues a notice for the next turn explaining
+  how to resume the wake or read the team's replies. The notice doesn't start a turn or reopen a closed chat. If
+  Codex can't store it, the watcher records that failure in its wake log; delivery isn't guaranteed.
 - **What they don't do:** they type nothing into any terminal, and they change nothing in OpenRig: they run `node` and
   `rig`. A chat that never handed work over this way has nothing to read, and they do nothing in OpenRig's own seats.
 - **Which `rig`:** the hooks, and in Claude Code the MCP server, run the file `OPENRIG_RIG_BIN` names, else `rig` on your

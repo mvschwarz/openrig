@@ -637,16 +637,18 @@ function codexStart({ input = {}, deps = {} } = {}) {
   const state = deps.state ?? conversationState("codex", sessionId, { env });
   if (!state) return 0;
   const now = deps.now ?? Date.now;
+  const ended = state.exists("stop.json");
   state.remove("stop.json");
   const current = state.read("watcher.json", {});
-  if (current.pid && (deps.alive ?? alive)(current.pid) && now() - Number(current.beat ?? 0) < WATCHER_LIVE_MS) return 0;
-  const spawn = deps.spawn ?? require("node:child_process").spawn;
-  // The Codex process this hook runs under, by pid and start time, so the watcher stops if it exits without a SessionEnd,
-  // and a later process given its pid doesn't keep the watcher running; none when it can't be seen.
+  // A restart may resume before the old watcher exits. Keep it only while it belongs to this server, and never after
+  // SessionEnd: otherwise the next tick sees the old Codex die and leaves the resumed chat without its wake.
   const codex = deps.codex !== undefined ? deps.codex : nearestAgent(process.pid, processReader(), "codex");
+  const sameServer = !codex || (current.codexPid === codex.pid && current.codexPidStart === codex.start);
+  if (!ended && sameServer && current.pid && (deps.alive ?? alive)(current.pid) && now() - Number(current.beat ?? 0) < WATCHER_LIVE_MS) return 0;
+  const spawn = deps.spawn ?? require("node:child_process").spawn;
   const child = spawn(process.execPath, [__filename, "codex-watch", sessionId, typeof input.transcript_path === "string" ? input.transcript_path : "",
     String(codex?.pid || 0), codex?.start ?? ""], { detached: true, stdio: "ignore", env, cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : undefined });
-  state.write("watcher.json", { pid: child.pid, beat: now() });
+  state.write("watcher.json", { pid: child.pid, beat: now(), codexPid: codex?.pid || 0, codexPidStart: codex?.start ?? "" });
   child.unref?.();
   state.log(`started watcher ${child.pid}`);
   return 0;
@@ -714,6 +716,12 @@ function byteBatches(fresh, max) {
   return batches;
 }
 
+// SessionEnd's reason is only "other" in Codex 0.172.0, including a managed-server restart. Store this for the next
+// turn without --resume: an ordinary conversation exit must not be undone by the notice itself.
+const CODEX_WAKE_STOPPED = "OpenRig's automatic wake stopped for this chat because its Codex session ended. "
+  + "The team's questions and replies remain in OpenRig. Resume this chat with the openrig plugin enabled to start "
+  + "the wake again; until then, read them with: rig queue list. Tell the person in plain words.\n";
+
 /** The Codex watcher. Returns 0 when its session ended, its Codex process exited (or its pid now names a process that
  *  started at another time), a newer watcher replaced it, or its rollout went idle with no Codex process to observe. */
 async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, codexPidStart = "", deps = {} } = {}) {
@@ -729,9 +737,17 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
   const lookForRig = deps.rig !== undefined ? () => deps.rig : () => sessionRigReader(env, projectDir, deps.loginPath);
   let rig = lookForRig();
   const queue = deps.queue ?? codexQueuer(sessionId, state, { env, now });
+  const stopQueue = deps.stopQueue ?? ((text, options) => codexQueue(sessionId, text, { env, ...options }));
+  const stopped = (reason) => {
+    state.log(`stopped: ${reason}`);
+    const notice = stopQueue(CODEX_WAKE_STOPPED, { resume: false });
+    state.log(notice.ok ? "recovery notice stored for the next turn (not proof it was read)"
+      : `recovery notice could not be stored: ${notice.detail}`);
+    return 0;
+  };
   const statSize = deps.statSize ?? ((p) => fs.statSync(p).size);
   const me = deps.pid ?? process.pid;
-  state.write("watcher.json", { pid: me, beat: now() });
+  state.write("watcher.json", { pid: me, beat: now(), codexPid, codexPidStart });
   state.prune(deps.read);
   if (!rig) {
     // The person may install OpenRig in this very conversation, as the rigs skill has them do: keep looking, and watch from
@@ -747,14 +763,13 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
   let failures = 0;
   const retryIn = () => Math.min(CONVERSATION_POLL_MS * 2 ** failures, RETRY_MAX_MS);
   for (;;) {
-    if (state.exists("stop.json")) { state.log("stopped: the session ended"); return 0; }
     if (state.read("watcher.json", {}).pid !== me) { state.log("superseded"); return 0; }
+    if (state.exists("stop.json")) return stopped("the session ended");
     // Read afresh each tick: a reader keeps the process table it read first.
     if (codexPid > 0 && !stillRunning(codexPid, codexPidStart, { read: deps.read ?? processReader(), isAlive: deps.alive ?? alive })) {
-      state.log("stopped: the session's codex process ended");
-      return 0;
+      return stopped("the session's codex process ended");
     }
-    state.write("watcher.json", { pid: me, beat: now() });
+    state.write("watcher.json", { pid: me, beat: now(), codexPid, codexPidStart });
     let current = null;
     try { current = transcriptPath ? statSize(transcriptPath) : null; } catch { current = null; }
     if (current !== size) { size = current; grewAt = now(); }

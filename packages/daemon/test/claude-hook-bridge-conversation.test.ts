@@ -14,7 +14,7 @@ const require = createRequire(import.meta.url);
 const bridgePath = require.resolve("../assets/claude-hook-bridge.cjs");
 type Proc = { pid: number; ppid: number; start: string; names: string[] };
 type Deps = Record<string, unknown>;
-const bridge = require(bridgePath) as {
+const exportedBridge = require(bridgePath) as {
   conversationKey(opts?: { pid?: number; env?: Record<string, string | undefined>; read?: (pid: number) => Proc | null }): string | null;
   conversationKeyTag(key: string): string;
   processReader(): (pid: number) => Proc | null;
@@ -27,6 +27,10 @@ const bridge = require(bridgePath) as {
   findRig(opts?: { env?: Record<string, string | undefined>; projectDir?: string }): string | null;
   loginShellPath(opts?: { env?: Record<string, string | undefined> }): string | null;
 };
+
+// Existing watcher tests stub the separate, non-resuming stop notice as well as task delivery.
+const bridge = { ...exportedBridge, codexWatch: (opts: Parameters<typeof exportedBridge.codexWatch>[0]) =>
+  exportedBridge.codexWatch({ ...opts, deps: { stopQueue: () => ({ ok: true, detail: "" }), ...opts.deps } }) };
 
 const KEY = "claude:1a2b3c4d.5000:4242";
 const OTHER_KEY = "claude:1a2b3c4d.6000:5151";
@@ -728,6 +732,70 @@ describe("conversation delivery beyond the first listing page", () => {
   });
 });
 
+
+
+describe("restart recovery:", () => {
+  const oldServer = { pid: 3131, ppid: 1, start: "old", names: ["codex"] };
+  const newServer = { ...oldServer, pid: 3132, start: "new" };
+  const startInput = { session_id: SESSION, source: "resume" };
+  function starter() {
+    const spawned: number[] = [];
+    return { spawned, deps: { env: env(), alive: () => true, codex: oldServer,
+      spawn: () => { const pid = 7000 + spawned.length; spawned.push(pid); return { pid, unref() {} }; } } };
+  }
+  it("replaces an ended server's still-live watcher on resume, keeping shown tasks", () => {
+    const { spawned, deps } = starter();
+    bridge.codexStart({ input: startInput, deps });
+    writeFileSync(stateFile("shown.json", "codex"), JSON.stringify(["qitem-already-shown"]));
+    bridge.codexEnd({ input: startInput, deps: { env: env() } });
+    bridge.codexStart({ input: startInput, deps: { ...deps, codex: newServer } });
+    expect(spawned).toHaveLength(2);
+    expect(existsSync(stateFile("stop.json", "codex"))).toBe(false);
+    expect(JSON.parse(readFileSync(stateFile("shown.json", "codex"), "utf8"))).toEqual(["qitem-already-shown"]);
+  });
+  it("replaces a watcher tied to another server even without SessionEnd, and keeps one owned by this server", () => {
+    const { spawned, deps } = starter();
+    bridge.codexStart({ input: startInput, deps });
+    bridge.codexStart({ input: startInput, deps });
+    expect(spawned).toHaveLength(1);
+    bridge.codexStart({ input: startInput, deps: { ...deps, codex: newServer } });
+    expect(spawned).toHaveLength(2);
+  });
+  it("queues one recovery notice without resuming a turn when SessionEnd stops the watcher", async () => {
+    const notices: Array<{ text: string; resume: boolean }> = [];
+    bridge.codexEnd({ input: startInput, deps: { env: env() } });
+    const { rig, calls } = fakeRig();
+    expect(await bridge.codexWatch({ sessionId: SESSION, deps: { env: env(), rig, pid: 77,
+      stopQueue: (text: string, options: { resume: boolean }) => { notices.push({ text, ...options }); return { ok: true }; },
+      queue: () => { throw new Error("No task read or turn resume after SessionEnd"); } } })).toBe(0);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({ resume: false });
+    expect(notices[0]!.text).toContain("OpenRig's automatic wake stopped");
+    expect(notices[0]!.text).toContain("Resume this chat with the openrig plugin enabled");
+    expect(notices[0]!.text).toContain("rig queue list");
+    expect(calls).toEqual([]);
+  });
+  it("reports server loss once and exits successfully if the recovery notice cannot be stored", async () => {
+    let attempts = 0;
+    expect(await bridge.codexWatch({ sessionId: SESSION, codexPid: 3131, codexPidStart: "old", deps: {
+      env: env(), rig: fakeRig().rig, pid: 77, alive: () => false, read: () => null,
+      stopQueue: () => { attempts += 1; return { ok: false, detail: "daemon unavailable" }; }
+    } })).toBe(0);
+    expect(attempts).toBe(1);
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("recovery notice could not be stored");
+  });
+  it("does not let a superseded watcher tell the rearmed chat its wake stopped", async () => {
+    let stopped = 0;
+    const c = clock();
+    await bridge.codexWatch({ sessionId: SESSION, deps: { env: env(), rig: fakeRig().rig, pid: 77,
+      ...c, stopQueue: () => { stopped += 1; return { ok: true }; }, sleep: async () => {
+        bridge.codexEnd({ input: startInput, deps: { env: env() } });
+        writeFileSync(stateFile("watcher.json", "codex"), JSON.stringify({ pid: 88, beat: c.now() }));
+      } } });
+    expect(stopped).toBe(0);
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("superseded");
+  });
+});
 
 describe("the lifetime of a live Codex conversation", () => {
   it("still queues a question after six hours without transcript growth while Codex is alive", async () => {
