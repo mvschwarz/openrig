@@ -19,6 +19,10 @@ describe("automatic kernel restore with a drained seat pool agent, and a manual 
     "drained-detached-after:undrained", "drained-detached-after:undrained-during-check",
     "drained-detached-after:binding-during-check", "drained-detached-after:stopped-during-check",
     "drained-detached-after:terminal", "drained-detached-after:partial", "drained-detached-after:unlaunched",
+    // While the request waits on the automatic restore, the kept-down agent changes: the outcome it waits for is no longer true.
+    "drained-detached-during:owner", "drained-detached-during:undrained", "drained-detached-during:terminal",
+    // A slot that can't be read can't show the agent is still drained: the request takes the ordinary path.
+    "drained-detached-after:unreadable-slot",
   ])("%s", async scenario => {
     const [mode, control = ""] = scenario.split(":") as [string, string?];
     const refuses = control !== "" && control !== "explorer";
@@ -134,6 +138,8 @@ describe("automatic kernel restore with a drained seat pool agent, and a manual 
         live.add(agentName);
       } else if (control === "unlaunched") {
         rigRepo.addNode(rig.id, "another.agent", { runtime: "claude-code", cwd: "/tmp", podId: "pod1078" });
+      } else if (control === "unreadable-slot") {
+        vi.spyOn(SeatPoolSlotsRepository.prototype, "isDrainedPoolNode").mockImplementationOnce(() => { throw new Error("SQLITE_IOERR: disk I/O error"); });
       }
     };
     let tracker;
@@ -161,6 +167,7 @@ describe("automatic kernel restore with a drained seat pool agent, and a manual 
         // The same restore, asked for by hand while the automatic one runs.
         const manual = up();
         await new Promise<void>(r => setTimeout(r, 20));
+        if (control) change();
         release();
         response = await manual;
         expect(await automatic).toEqual({ errors: [] });
@@ -199,6 +206,6 @@ describe("automatic kernel restore with a drained seat pool agent, and a manual 
           .toEqual({ id: agentSessionId, status: "detached" });
         expect(new SeatPoolSlotsRepository(db).isDrainedPoolNode(agentId)).toBe(true);
       }
-    } finally { release(); tracker?.stop(); db.close(); }
+    } finally { release(); tracker?.stop(); vi.restoreAllMocks(); db.close(); }
   });
 });
