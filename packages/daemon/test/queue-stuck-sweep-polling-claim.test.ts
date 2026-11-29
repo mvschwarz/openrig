@@ -1,4 +1,4 @@
-// Reading 11: on a network hub, a connected OpenRig's seat claims its items and its connector reports their progress a
+// On a network hub, a connected OpenRig's seat claims its items and its connector reports their progress a
 // batch at a time, so a claimed item can sit with no queue change while its result waits its turn. The connector reads
 // the seat's pending queue every pass (a check-in, recorded by the list route), so the sweep files no stall for a claim
 // whose owner keeps checking in. One that stopped checking in (a dead connector) is still raised, and so is a claim held
@@ -117,7 +117,7 @@ describe("stuck sweep: a claim held by a seat that picks up its work by polling"
     expect(finding).toBeDefined();
     await connectorPass();
     await sweep();
-    expect(repo.getById(finding!.qitemId)!.state).not.toMatch(/done|cancelled/);
+    expect(repo.getById(finding!.qitemId)!.state).not.toMatch(/done|canceled/);
   });
 
   it("files no stall while the seat keeps checking in, and the row says why it reads working", async () => {

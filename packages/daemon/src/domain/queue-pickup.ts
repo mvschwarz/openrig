@@ -37,6 +37,10 @@ export const COMPACTION_RESTORE_GRACE_MINUTES = 20;
  *  workflow deadline's fallback for a step with no closure_required_at. An explicit closure_required_at stays the claim's
  *  deadline (the overdue-claim rule). */
 export const WORKING_ACTIVITY_CEILING_MINUTES = WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS / 60;
+/** A session's inbox check-in (queue_inbox_checkins) is written at most this often. The stuck sweep reads it in units of
+ *  its unclaimed age; the pickup rule reads one as fresh for at least twice this, so an owner that keeps reading its queue
+ *  doesn't read stalled between writes under a short threshold. */
+export const INBOX_CHECKIN_WRITE_INTERVAL_MS = 60_000;
 
 export interface PickupReceipt {
   state: "unclaimed" | "working" | "needs-input" | "stalled-after-claim" | "parked" | "terminal";
@@ -83,7 +87,7 @@ export interface PickupFacts {
   backgroundWork?: { observedAt: string } | null;
   /** #2661 (c): the daemon owes the owner its managed post-compaction stages since this time (ISO). */
   compactionOwedSince?: string | null;
-  /** Reading 11: when the owner last read its own pending queue (queue_inbox_checkins), read only when it's needed: the
+  /** When the owner last read its own pending queue (queue_inbox_checkins), read only when it's needed: the
    *  claim is past its threshold and nothing here observes the owner's activity, as for a connected OpenRig's seat on a
    *  network hub, whose connector lists that queue every pass. Absent, nothing changes. */
   inboxCheckInAt?: () => string | null | undefined;
@@ -140,14 +144,16 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
   // (b) a background shell: its window is counted from the claim's own anchor (the same one the stall uses), never from
   //     the current shell's start, so a shell that never ends, or one restarted each turn, cannot hold a claim forever.
   // (c) a pending managed restore: counted from when the daemon began owing it (one bounded episode it owns).
-  // Reading 11: an owner whose activity nothing here observes, but which read its own pending queue within the threshold,
-  // is reading its work: a connected OpenRig's connector does that every pass while its report of this item waits its
-  // turn. That's life up to the working ceiling from the claim's anchor, as working activity is. One that stopped reading
-  // (a dead connector) is raised as before, and its last read is named for whoever recovers it.
+  // An owner whose activity nothing here observes, but which read its own pending queue just now, is reading its work: a
+  // connected OpenRig's connector does that every pass while its report of this item waits its turn. That's life up to the
+  // working ceiling from the claim's anchor, as working activity is. "Just now" is the threshold, or twice the check-in's
+  // write interval when that's longer, so a short threshold doesn't fall between writes. One that stopped reading (a dead
+  // connector) is raised as before, and its last read is named for whoever recovers it.
   const unobserved = facts.activity === undefined || facts.activity === "unknown";
   const checkIn = unobserved && !facts.needsInput ? facts.inboxCheckInAt?.() ?? null : null;
   const checkInMs = checkIn ? Date.parse(checkIn) : NaN;
-  const checkedInNow = Number.isFinite(checkInMs) && now.getTime() - checkInMs <= thresholdMs;
+  const checkedInNow = Number.isFinite(checkInMs)
+    && now.getTime() - checkInMs <= Math.max(thresholdMs, 2 * INBOX_CHECKIN_WRITE_INTERVAL_MS);
   if (!facts.needsInput) {
     for (const g of [
       { on: checkedInNow, sinceMs: anchor, grace: "polling-check-in" as const,
