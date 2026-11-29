@@ -4,11 +4,12 @@
 // another conversation's key, a running turn, a newer waiter and an already shown or closed task wake nothing. The `rig`
 // it runs is OPENRIG_RIG_BIN's, else the one on PATH, else the project's own install; with none, it says so once per session.
 import { createRequire } from "node:module";
+import { EventEmitter } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const require = createRequire(import.meta.url);
 const bridgePath = require.resolve("../assets/claude-hook-bridge.cjs");
@@ -25,7 +26,7 @@ const bridge = require(bridgePath) as {
   desktopServersContext(names: string[]): string;
   codexStart(opts: { input: Record<string, unknown>; deps: Deps }): number;
   codexEnd(opts: { input: Record<string, unknown>; deps: Deps }): number;
-  codexWatch(opts: { sessionId: string; transcriptPath: string; codexPid?: number; codexPidStart?: string; deps: Deps }): Promise<number>;
+  codexWatch(opts: { sessionId: string; transcriptPath: string; codexPid?: number; codexPidStart?: string; watcherFile?: string; unpublishedOwner?: string; deps: Deps }): Promise<number>;
   renderConversationTasks(fresh: unknown[]): string;
   findRig(opts?: { env?: Record<string, string | undefined>; projectDir?: string }): string | null;
   loginShellPath(opts?: { env?: Record<string, string | undefined> }): string | null;
@@ -66,6 +67,11 @@ const clock = (step = 15_000) => { let t = 1_000_000; return { now: () => t, sle
 const input = { session_id: SESSION, hook_event_name: "Stop", transcript_path: "" };
 const env = () => ({ CLAUDE_PLUGIN_DATA: data });
 const stateFile = (name: string, runtime = "claude") => join(data, "conversations", `${runtime}-${SESSION}`, name);
+// A spawn stub that represents an already-started child publishes the child's heartbeat, not the launcher's.
+function recordReadyWatcher(args: string[], pid: number) {
+  if (args[6]) writeFileSync(stateFile(args[6], "codex"), JSON.stringify({ pid, beat: Date.now(), codexPid: Number(args[4]), codexPidStart: args[5] }));
+}
+
 /** A stand-in `rig` at file: a shell script that prints `out` and, given a log, appends its arguments there. */
 const rigFile = (file: string, out = "[]", log?: string) => {
   mkdirSync(dirname(file), { recursive: true });
@@ -261,16 +267,17 @@ describe("the Codex watcher", () => {
 
   it("SessionStart starts one detached watcher; a live one is kept; SessionEnd stops it", () => {
     const spawned: Array<{ args: string[]; options: Record<string, unknown> }> = [];
-    const fakeSpawn = (_cmd: string, args: string[], options: Record<string, unknown>) => { spawned.push({ args, options }); return { pid: 4321, unref() {} }; };
+    const fakeSpawn = (_cmd: string, args: string[], options: Record<string, unknown>) => { spawned.push({ args, options }); recordReadyWatcher(args, 4321); return { pid: 4321, unref() {} }; };
     const codex = { pid: 3131, ppid: 1, start: "1a2b3c4d.31310", names: ["codex", "/usr/lib/codex/codex"] };
-    expect(bridge.codexStart({ input: codexInput, deps: { env: env(), spawn: fakeSpawn, alive: () => true, codex } })).toBe(0);
+    expect(bridge.codexStart({ input: codexInput, deps: { env: env(), spawn: fakeSpawn, alive: () => true, codex, read: () => codex } })).toBe(0);
     expect(spawned).toHaveLength(1);
     // The watcher is told which Codex process to outlive no longer than: its pid, and its start time, which tells a later
     // process given the same pid apart.
-    expect(spawned[0]!.args.slice(1)).toEqual(["codex-watch", SESSION, "/rollout.jsonl", "3131", "1a2b3c4d.31310"]);
+    expect(spawned[0]!.args.slice(1, 6)).toEqual(["codex-watch", SESSION, "/rollout.jsonl", "3131", "1a2b3c4d.31310"]);
+    expect(spawned[0]!.args[6]).toMatch(/^watcher-[a-f0-9-]+\.json$/);
     expect(spawned[0]!.options).toMatchObject({ detached: true, stdio: "ignore", cwd: "/project" });
-    // A resumed or compacted session starts again: the live watcher is enough.
-    expect(bridge.codexStart({ input: codexInput, deps: { env: env(), spawn: fakeSpawn, alive: () => true } })).toBe(0);
+    // A resumed or compacted session identifies the same live Codex: its live watcher is enough.
+    expect(bridge.codexStart({ input: codexInput, deps: { env: env(), spawn: fakeSpawn, alive: () => true, codex, read: () => codex } })).toBe(0);
     expect(spawned).toHaveLength(1);
     bridge.codexEnd({ input: codexInput, deps: { env: env() } });
     expect(existsSync(stateFile("stop.json", "codex"))).toBe(true);
@@ -733,6 +740,352 @@ describe("conversation delivery beyond the first listing page", () => {
 });
 
 
+
+describe("restart recovery:", () => {
+  const oldServer = { pid: 3131, ppid: 1, start: "old", names: ["codex"] };
+  const newServer = { ...oldServer, pid: 3132, start: "new" };
+  const startInput = { session_id: SESSION, source: "resume" };
+  function starter() {
+    const spawned: number[] = [];
+    return { spawned, deps: { env: env(), alive: () => true, codex: oldServer,
+      read: (pid: number) => pid === oldServer.pid ? oldServer : pid === newServer.pid ? newServer : null,
+      spawn: (_command: string, args: string[]) => { const pid = 7000 + spawned.length; spawned.push(pid); recordReadyWatcher(args, pid); return { pid, unref() {} }; } } };
+  }
+  it("replaces an ended server's still-live watcher on resume, keeping shown tasks", () => {
+    const { spawned, deps } = starter();
+    bridge.codexStart({ input: startInput, deps });
+    writeFileSync(stateFile("shown.json", "codex"), JSON.stringify(["qitem-already-shown"]));
+    bridge.codexEnd({ input: startInput, deps: { env: env() } });
+    bridge.codexStart({ input: startInput, deps: { ...deps, codex: newServer } });
+    expect(spawned).toHaveLength(2);
+    expect(existsSync(stateFile("stop.json", "codex"))).toBe(false);
+    expect(JSON.parse(readFileSync(stateFile("shown.json", "codex"), "utf8"))).toEqual(["qitem-already-shown"]);
+  });
+  it("replaces a watcher tied to another server even without SessionEnd, and keeps one owned by this server", () => {
+    const { spawned, deps } = starter();
+    bridge.codexStart({ input: startInput, deps });
+    bridge.codexStart({ input: startInput, deps });
+    expect(spawned).toHaveLength(1);
+    bridge.codexStart({ input: startInput, deps: { ...deps, codex: newServer } });
+    expect(spawned).toHaveLength(2);
+  });
+  it.each(["unknown", "ended", "reused", "live"])("CR process reuse: %s Codex identity", kind => {
+    const gone = kind === "unknown" || kind === "ended";
+    const { spawned, deps } = starter();
+    bridge.codexStart({ input: startInput, deps });
+    bridge.codexStart({ input: startInput, deps: { ...deps, codex: kind === "unknown" ? null : oldServer,
+      alive: (pid: number) => pid === spawned[0] || (!gone && pid === oldServer.pid),
+      read: (pid: number) => pid === oldServer.pid && !gone
+        ? { ...oldServer, start: kind === "reused" ? "later process" : oldServer.start } : null,
+    } });
+    expect(spawned).toHaveLength(kind === "live" ? 1 : 2);
+  });
+  // Record the production codexQueue command path, without running a real Codex or model.
+  const recordCodex = () => {
+    const bin = join(data, "bin");
+    const log = join(data, "codex-calls.jsonl");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "codex"), `#!${process.execPath}\nrequire("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2))+"\\n");\n`, { mode: 0o755 });
+    return { env: { ...env(), PATH: bin }, calls: () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((s) => JSON.parse(s)) : [] };
+  };
+  it.each([false, true])("quiet stop: an ended chat with routes=%s queues no stale recovery advice", async (routed) => {
+    const recorder = recordCodex();
+    const { rig, calls } = fakeRig({ goals: routed ? [goal(`codex:${SESSION}`)] : [] });
+    expect(await bridge.codexWatch({ sessionId: SESSION, deps: { ...clock(), env: recorder.env, rig, pid: 77,
+      queue: () => { throw new Error("No pending task in this fixture"); }, sleep: async () => {
+        bridge.codexEnd({ input: startInput, deps: { env: recorder.env } });
+      } } })).toBe(0);
+    expect(calls.some((args) => args[2] === "--tag")).toBe(true);
+    expect(calls.some((args) => args[2] === "--destination")).toBe(routed);
+    expect(recorder.calls()).toEqual([]);
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("stopped: the session ended");
+  });
+  it("quiet stop: a chat without rig stops without invoking codex queue", async () => {
+    const recorder = recordCodex();
+    bridge.codexEnd({ input: startInput, deps: { env: recorder.env } });
+    expect(await bridge.codexWatch({ sessionId: SESSION, deps: { env: recorder.env, rig: null, pid: 77 } })).toBe(0);
+    expect(recorder.calls()).toEqual([]);
+    // The ended watcher must not consume the install's notice: a later live watcher still gets it.
+    const live = started(99, newServer);
+    await watchStarted(live, { env: recorder.env, rig: null, sleep: async () => {
+      bridge.codexEnd({ input: startInput, deps: { env: recorder.env } });
+    } });
+    expect(recorder.calls()).toHaveLength(1);
+    expect(recorder.calls()[0]).toContain("--resume");
+  });
+  it("quiet stop: a lost server exits successfully without invoking codex queue", async () => {
+    const recorder = recordCodex();
+    const { rig, calls } = fakeRig();
+    expect(await bridge.codexWatch({ sessionId: SESSION, codexPid: 3131, codexPidStart: "old", deps: {
+      env: recorder.env, rig, pid: 77, alive: () => false, read: () => null,
+    } })).toBe(0);
+    expect(recorder.calls()).toEqual([]);
+    expect(calls).toEqual([]);
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("stopped: the session's codex process ended");
+  });
+  it("does not let a superseded watcher stop the rearmed chat", async () => {
+    const c = clock();
+    await bridge.codexWatch({ sessionId: SESSION, deps: { env: env(), rig: fakeRig().rig, pid: 77,
+      ...c, sleep: async () => {
+        bridge.codexEnd({ input: startInput, deps: { env: env() } });
+        writeFileSync(stateFile("watcher.json", "codex"), JSON.stringify({ pid: 88, beat: c.now() }));
+      } } });
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("superseded");
+  });
+  // Drive the production launcher/child contract. The optional final argv is absent on the old implementation.
+  function started(pid: number, server: typeof oldServer, duringSpawn?: () => void, ready = true, extraStart: Deps = {}) {
+    let args: string[] = [];
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: server, alive: () => false,
+      spawn: (_command: string, values: string[]) => { args = values; if (ready) recordReadyWatcher(args, pid); duringSpawn?.(); return { pid, unref() {} }; }, ...extraStart } });
+    return { pid, server, args };
+  }
+  function currentWatcher(): { pid: number; beat: number } {
+    const pointer = stateFile("watcher-owner.json", "codex");
+    const name = existsSync(pointer) ? JSON.parse(readFileSync(pointer, "utf8")).file : "watcher.json";
+    return JSON.parse(readFileSync(stateFile(name, "codex"), "utf8"));
+  }
+  function watchStarted(child: ReturnType<typeof started>, extra: Deps = {}) {
+    return bridge.codexWatch({ sessionId: child.args[2]!, transcriptPath: child.args[3]!, codexPid: Number(child.args[4]),
+      codexPidStart: child.args[5]!, watcherFile: child.args[6], unpublishedOwner: child.args[7], deps: { env: env(), pid: child.pid,
+        ...clock(), rig: fakeRig().rig, alive: () => true, read: () => child.server, ...extra } });
+  }
+  it.each(["newer first", "older first"])("CR pending overlap: the live predecessor serves before and after both errors (%s)", async order => {
+    const prior = started(77, oldServer);
+    const first = Object.assign(new EventEmitter(), { pid: undefined, unref() {} });
+    const second = Object.assign(new EventEmitter(), { pid: undefined, unref() {} });
+    for (const child of [first, second]) bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => child } });
+    const pending = [question()]; const queued: string[] = []; let waits = 0;
+    await watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending }).rig,
+      queue: (text: string) => { queued.push(text); return { ok: true }; }, sleep: async () => {
+        if (++waits === 1) {
+          for (const child of order === "newer first" ? [second, first] : [first, second]) expect(child.emit("error", new Error("fixture spawn failure"))).toBe(true);
+          pending[0] = question({ qitemId: "qitem-after-errors" });
+        } else bridge.codexEnd({ input: startInput, deps: { env: env() } });
+      } });
+    expect(queued).toHaveLength(2);
+    expect(queued[1]).toContain("qitem-after-errors");
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("watcher spawn failed: fixture spawn failure");
+  });
+
+  it("CR late reservation: a helper already serving survives an older fallback snapshot and failed spawn", async () => {
+    const prior = started(77, oldServer);
+    let resumePrior!: () => void;
+    const priorQueue = vi.fn(() => ({ ok: true }));
+    const priorRun = watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question({ qitemId: "qitem-prior" })] }).rig,
+      queue: priorQueue, sleep: () => new Promise<void>(resolve => { resumePrior = resolve; }) });
+    expect(priorQueue).toHaveBeenCalledTimes(1);
+    const confirmed = Object.assign(new EventEmitter(), { pid: 88, unref() {} }); let args: string[] = [];
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true,
+      spawn: (_command: string, values: string[]) => { args = values; recordReadyWatcher(values, 88); return confirmed; } } });
+    let delayed!: { name: string; value: unknown };
+    const failed = Object.assign(new EventEmitter(), { pid: undefined, unref() {} });
+    // Pause the old launcher's publication after it derived A as fallback, before its atomic rename.
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => failed,
+      publish: (name: string, value: unknown) => { delayed = { name, value }; return { ok: true }; } } });
+    confirmed.emit("spawn");
+    resumePrior(); await priorRun; // A observes confirmed B and retires before the delayed publication.
+    const pending = [question({ qitemId: "qitem-before-late-publication" })]; const queued: string[] = [];
+    let resumeServing!: () => void; let waits = 0;
+    const servingRun = watchStarted({ pid: 88, server: newServer, args }, {
+      rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending }).rig,
+      queue: (text: string) => { queued.push(text); return { ok: true }; }, sleep: () => {
+        if (++waits === 1) return new Promise<void>(resolve => { resumeServing = resolve; });
+        bridge.codexEnd({ input: startInput, deps: { env: env() } }); return Promise.resolve();
+      } });
+    expect(queued).toHaveLength(1);
+    writeFileSync(stateFile(delayed.name, "codex"), JSON.stringify(delayed.value));
+    expect(() => failed.emit("error", new Error("late failed launch"))).not.toThrow();
+    pending[0] = question({ qitemId: "qitem-after-late-failure" });
+    resumeServing(); await servingRun;
+    expect(queued).toHaveLength(2);
+    expect(queued[1]).toContain("qitem-after-late-failure");
+  });
+
+  it("CR spawn error: a failed older attempt never overwrites a newer owner", () => {
+    started(77, oldServer);
+    const failed = Object.assign(new EventEmitter(), { pid: undefined, unref() {} });
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => failed } });
+    started(99, newServer);
+    const owner = readFileSync(stateFile("watcher-owner.json", "codex"), "utf8");
+    expect(() => failed.emit("error", new Error("older failure"))).not.toThrow();
+    expect(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).toBe(owner);
+    expect(currentWatcher().pid).toBe(99);
+  });
+
+  it("CR spawn confirmation: a successful replacement commits ownership and an older confirmation cannot displace it", async () => {
+    const prior = started(77, oldServer);
+    const child = Object.assign(new EventEmitter(), { pid: 88, unref() {} });
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => child } });
+    child.emit("spawn");
+    const queue = vi.fn(() => ({ ok: true })); let waits = 0;
+    await watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig, queue,
+      sleep: async () => { waits++; bridge.codexEnd({ input: startInput, deps: { env: env() } }); } });
+    expect(queue).not.toHaveBeenCalled();
+    expect(waits).toBe(0);
+    const late = Object.assign(new EventEmitter(), { pid: 89, unref() {} });
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: oldServer, alive: () => false, spawn: () => late } });
+    started(99, newServer);
+    const owner = readFileSync(stateFile("watcher-owner.json", "codex"), "utf8");
+    late.emit("spawn");
+    expect(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).toBe(owner);
+    expect(currentWatcher().pid).toBe(99);
+  });
+
+  it("CR spawn error: a synchronous spawn failure leaves the prior helper serving", async () => {
+    const prior = started(77, oldServer);
+    expect(() => bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true,
+      spawn: () => { throw new Error("synchronous failure"); } } })).not.toThrow();
+    const queue = vi.fn(() => ({ ok: true }));
+    await watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig, queue,
+      sleep: async () => { bridge.codexEnd({ input: startInput, deps: { env: env() } }); } });
+    expect(queue).toHaveBeenCalledTimes(1);
+  });
+
+  it("CR ownership: an old heartbeat cannot overwrite a replacement published during its process check", async () => {
+    const old = started(77, oldServer);
+    let replacement: ReturnType<typeof started> | undefined;
+    await watchStarted(old, { read: () => {
+      if (!replacement) { replacement = started(88, newServer); return oldServer; }
+      return null;
+    }, alive: () => false });
+    expect(currentWatcher().pid).toBe(88);
+    // The replacement really serves a task, rather than only retaining a pid in a file.
+    const queued: string[] = [];
+    const rig = fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig;
+    await watchStarted(replacement!, { rig, queue: (text: string) => {
+      queued.push(text); bridge.codexEnd({ input: startInput, deps: { env: env() } }); return { ok: true };
+    } });
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toContain("qitem-q1:");
+  });
+  it("CR ownership: a delayed old child's initial write cannot replace the new owner", async () => {
+    const old = started(77, oldServer);
+    started(88, newServer);
+    await watchStarted(old, { read: () => null, alive: () => false });
+    expect(currentWatcher().pid).toBe(88);
+  });
+  it("CR ownership: an older launcher's post-spawn write cannot overwrite a newer launch", () => {
+    started(77, oldServer, () => { started(88, newServer); });
+    expect(currentWatcher().pid).toBe(88);
+  });
+  it("CR ownership: a legacy watcher's shared-file write cannot displace the modern owner", () => {
+    started(88, newServer);
+    // This is exactly the old binary's unconditional shared heartbeat write.
+    writeFileSync(stateFile("watcher.json", "codex"), JSON.stringify({ pid: 77, beat: Date.now(), codexPid: oldServer.pid, codexPidStart: oldServer.start }));
+    expect(currentWatcher().pid).toBe(88);
+  });
+  it("W1 no-rig: a failed notice is attempted only once across two polls", async () => {
+    const recorder = recordCodex();
+    const cli = join(recorder.env.PATH, "codex");
+    writeFileSync(cli, readFileSync(cli, "utf8") + "\nprocess.exit(1);\n");
+    const child = started(77, oldServer);
+    const c = clock(30_000);
+    let polls = 0;
+    expect(await watchStarted(child, { env: recorder.env, rig: null, now: c.now, sleep: async () => {
+      polls += 1;
+      if (polls === 2) bridge.codexEnd({ input: startInput, deps: { env: recorder.env } });
+      await c.sleep();
+    } })).toBe(0);
+    expect(polls).toBe(2);
+    expect(recorder.calls()).toHaveLength(1);
+    expect(recorder.calls()[0]![0]).toBe("queue");
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8").match(/no rig: the notice couldn't be written/g)).toHaveLength(1);
+  });
+
+  it("CR no-rig: a superseded child neither queues nor claims the install's notice", async () => {
+    const recorder = recordCodex();
+    const old = started(77, oldServer);
+    const fs = require("node:fs") as typeof import("node:fs");
+    const rename = fs.renameSync;
+    let replaced = false;
+    // The initial ownership check has passed when this child publishes its first heartbeat. Publish the new owner
+    // there, before its first loop check; its Codex stays live, so only the loop's ownership check can stop the notice.
+    const publication = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      rename(from, to);
+      if (!replaced && String(to) === stateFile(old.args[6]!, "codex")) {
+        replaced = true;
+        started(88, newServer);
+      }
+    });
+    try {
+      await watchStarted(old, { env: recorder.env, rig: null, read: () => oldServer, alive: () => true,
+        sleep: async () => { bridge.codexEnd({ input: startInput, deps: { env: recorder.env } }); } });
+    } finally { publication.mockRestore(); }
+    expect(replaced).toBe(true);
+    expect(recorder.calls()).toEqual([]);
+    expect(currentWatcher().pid).toBe(88);
+  });
+
+  it.each(["replacement", "SessionEnd"])("CR lookup window: %s before the notice leaves its claim for a live helper", async event => {
+    const recorder = recordCodex();
+    const old = started(77, oldServer);
+    let lookedUp = false;
+    let replacement: ReturnType<typeof started> | undefined;
+    await watchStarted(old, { env: recorder.env, rig: null, alive: () => true, read: () => {
+      if (!lookedUp) {
+        lookedUp = true;
+        if (event === "replacement") replacement = started(88, newServer);
+        else bridge.codexEnd({ input: startInput, deps: { env: recorder.env } });
+      }
+      return oldServer;
+    }, sleep: async () => { bridge.codexEnd({ input: startInput, deps: { env: recorder.env } }); } });
+    expect(lookedUp).toBe(true);
+    expect(recorder.calls()).toEqual([]);
+    expect(existsSync(join(data, "no-rig.json"))).toBe(false);
+    expect(existsSync(stateFile("no-rig.json", "codex"))).toBe(false);
+    // The same real launcher/child contract, including a new session after SessionEnd, may claim the untouched notice.
+    replacement ??= started(88, newServer);
+    await watchStarted(replacement, { env: recorder.env, rig: null, read: () => newServer, alive: () => true,
+      sleep: async () => { bridge.codexEnd({ input: startInput, deps: { env: recorder.env } }); } });
+    expect(recorder.calls()).toHaveLength(1);
+    expect(existsSync(join(data, "no-rig.json"))).toBe(true);
+  });
+
+  it("CR control: back-to-back starts before either child runs leave only the newest child serving", async () => {
+    const old = started(77, oldServer, undefined, false);
+    const newer = started(88, newServer, undefined, false);
+    const served: number[] = [];
+    const rig = fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig;
+    for (const child of [old, newer]) await watchStarted(child, { rig, queue: () => {
+      served.push(child.pid); bridge.codexEnd({ input: startInput, deps: { env: env() } }); return { ok: true };
+    } });
+    expect(served).toEqual([88]);
+  });
+  it("CR control: a failed owner publication still starts and serves without a readable pointer", async () => {
+    const child = started(88, newServer, undefined, true, { publish: () => ({ ok: false, detail: "fixture write failure" }) });
+    let served = 0;
+    await watchStarted(child, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig,
+      queue: () => { served++; bridge.codexEnd({ input: startInput, deps: { env: env() } }); return { ok: true }; } });
+    expect(served).toBe(1);
+    const log = readFileSync(stateFile("wake.log", "codex"), "utf8");
+    expect(log).toContain("owner pointer not written: fixture write failure");
+    expect(log).toContain("owner pointer unavailable");
+  });
+  it("CR control: a failed publication with an old pointer serves until a newer publication", async () => {
+    started(77, oldServer);
+    const child = started(88, newServer, undefined, true, { publish: () => ({ ok: false, detail: "fixture write failure" }) });
+    let served = 0;
+    await watchStarted(child, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig,
+      queue: () => { served++; return { ok: true }; }, sleep: async () => { started(99, newServer); } });
+    expect(served).toBe(1);
+    expect(currentWatcher().pid).toBe(99);
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("owner pointer not written: fixture write failure");
+  });
+  it("CR control: a live legacy-only record does not prevent modern startup and its child retires", async () => {
+    mkdirSync(dirname(stateFile("watcher.json", "codex")), { recursive: true });
+    writeFileSync(stateFile("watcher.json", "codex"), JSON.stringify({ pid: 77, beat: Date.now(), codexPid: oldServer.pid, codexPidStart: oldServer.start }));
+    let spawned = 0;
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: oldServer, alive: () => true,
+      spawn: (_command: string, args: string[]) => { spawned++; recordReadyWatcher(args, 88); return { pid: 88, unref() {} }; } } });
+    expect(spawned).toBe(1);
+    expect(currentWatcher().pid).toBe(88);
+    await bridge.codexWatch({ sessionId: SESSION, transcriptPath: "", codexPid: oldServer.pid, codexPidStart: oldServer.start,
+      deps: { env: env(), pid: 77, ...clock(), rig: fakeRig().rig, read: () => null, alive: () => false } });
+    expect(currentWatcher().pid).toBe(88);
+  });
+
+});
+
 describe("the lifetime of a live Codex conversation", () => {
   it("still queues a question after six hours without transcript growth while Codex is alive", async () => {
     let tick = 0;
@@ -787,6 +1140,25 @@ describe("a large backlog and a long-lived conversation", () => {
     }
     expect(idsIn(messages)).toEqual(pending.map((row) => row.qitemId));
     expect(JSON.parse(readFileSync(stateFile("shown.json", "codex"), "utf8"))).toEqual(pending.map((row) => row.qitemId));
+  });
+
+  it("CR batch ownership: a replacement gets later batches and already submitted tasks stay shown", async () => {
+    const pending = backlog();
+    const { rig } = fakeRig({ goals: [goal(codexKey)], pending });
+    const oldFile = "watcher-old-batch.json", newFile = "watcher-new-batch.json";
+    mkdirSync(dirname(stateFile("watcher-owner.json", "codex")), { recursive: true });
+    writeFileSync(stateFile("watcher-owner.json", "codex"), JSON.stringify({ file: oldFile }));
+    const old: string[] = [], replacement: string[] = [];
+    await bridge.codexWatch({ sessionId: SESSION, watcherFile: oldFile, deps: { env: env(), rig,
+      statSize: () => 10, pid: 77, ...clock(), queue: (text: string) => {
+        old.push(text); writeFileSync(stateFile("watcher-owner.json", "codex"), JSON.stringify({ file: newFile })); return { ok: true }; } } });
+    expect(old).toHaveLength(1);
+    expect(JSON.parse(readFileSync(stateFile("shown.json", "codex"), "utf8"))).toEqual(idsIn(old));
+    await bridge.codexWatch({ sessionId: SESSION, watcherFile: newFile, deps: { env: env(), rig,
+      statSize: () => 10, pid: 88, ...endAt(1), queue: (text: string) => { replacement.push(text); return { ok: true }; } } });
+    expect(replacement.length).toBeGreaterThan(0);
+    expect(idsIn([...old, ...replacement])).toEqual(pending.map(row => row.qitemId));
+    expect(JSON.parse(readFileSync(stateFile("shown.json", "codex"), "utf8"))).toEqual(pending.map(row => row.qitemId));
   });
 
   it("after a batch fails, queues the rest at the next tick: nothing lost, nothing queued twice, only what was stored marked shown", async () => {

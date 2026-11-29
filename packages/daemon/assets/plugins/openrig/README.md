@@ -65,7 +65,11 @@ new chat in the same process (after `/clear`) still gets the earlier chat's task
   session lasts. In Claude Code, a chat with no such address stops after its first read. In both, a read that fails (OpenRig
   restarting, say) is tried again after a longer wait each time, up to five minutes. In Claude Code, a new task wakes your agent between turns, not in the middle of one. In Codex, the
   hooks queue the task for the chat with `codex queue`, which starts a turn when the chat is idle. Each task names its
-  sender as OpenRig recorded it, so your agent can see it's from the team it handed work to. On a chat's first prompt, the Claude Code hooks also read Claude Desktop's `claude_desktop_config.json`, once, and keep only the names of its entries that run `rig mcp serve`; no command, argument or environment value is kept or shown.
+  sender as OpenRig recorded it, so your agent can see it's from the team it handed work to. On a chat's first prompt,
+  the Claude Code hooks also read Claude Desktop's `claude_desktop_config.json`, once, and keep only the names of its
+  entries that run `rig mcp serve`; no command, argument or environment value is kept or shown.
+- **After a Codex server restart:** in a chat that handed work to a team, resuming with the plugin enabled starts
+  its wake again, keeping tasks already shown.
 - **What they don't do:** they type nothing into any terminal, and they change nothing in OpenRig: they run `node` and
   `rig`. A chat that never handed work over this way has nothing to read beyond that one read, and they do nothing in OpenRig's own seats.
 - **Which `rig`:** the hooks, and in Claude Code the MCP server, run the file `OPENRIG_RIG_BIN` names, else `rig` on your
