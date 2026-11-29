@@ -197,7 +197,10 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
   - with no qualifying snapshot, nothing is launched and the slot stays `drained` with the reuse hold
     `no_qualifying_snapshot`, the node id, how many snapshots were read and the condition (1: restore-usable, 2: holds
     the node, 3: one active occupant) each one failed. The add then tries the next eligible slot, or a new number
-    unless an add that settled `not_running` holds new numbers (see *Adding agents*);
+    unless an add that settled `not_running` holds new numbers (see *Adding agents*). A drained slot whose node
+    already runs a ready session, another than the one the pool's drain stopped, when its comeback finds no
+    qualifying snapshot comes back `live` with no hold and no stop (`already_running`), and that counts as
+    one add (see *Adding agents*);
   - a newer capture that passes conditions 1 and 2 and whose own occupant map recorded two or more live occupants for
     the node (candidates whose captured sessions were running) stops the search for that slot: no older snapshot is
     picked over it, nothing is launched, and the slot stays `drained` with the reuse hold `conflicting_occupants`,
@@ -275,8 +278,10 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
   it back or add another agent within `max`, and the change counts as a drain step for `cooldown_s`, so the pool's
   next comeback or new number waits for that cooldown (on main, with room left under `max`, the evaluation that found
   the agent gone already took a new number). That drain captures nothing, so when no snapshot qualifies for a comeback
-  of the slot, the slot is held `no_qualifying_snapshot` and keeps its room under `max` for a new number, as the
-  `live` slot it was did (a drain, `drain: true` or `pool: {}`, drains that slot as any slot, as on main): while such
+  of the slot, and the agent wasn't relaunched since (its node's latest session is the one the drain
+  stopped, or doesn't read ready), the slot is held `no_qualifying_snapshot` and keeps its room under
+  `max` for a new number, as the `live` slot it was did (a drain, `drain: true` or `pool: {}`, drains
+  that slot as any slot, as on main): while such
   slots and the slots that take room fill `max`, no new number is taken, and the add reports `add.held` (`held: slot
   <n> drained after its session ended outside the pool, with no snapshot to bring it back, keeps its room under max`)
   and `add.goneAgent` (the slot, its node, the stop's result and its reuse hold). An agent that keeps exiting after it

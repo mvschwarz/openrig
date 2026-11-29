@@ -59,7 +59,10 @@ import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 // Each unit of an add first brings back the lowest eligible `drained` slot (one with no reuse hold): the comeback. It
 // picks the newest snapshot that is restore-usable, holds the slot's node with its logical id, and recorded exactly one
 // active occupant for it, whatever its kind; with none, the slot stays `drained` with the pool's own reuse hold
-// `no_qualifying_snapshot`, and the unit tries the next eligible slot. A newer usable capture holding the node that
+// `no_qualifying_snapshot`, and the unit tries the next eligible slot, unless the node's latest session,
+// another than the one its drain stopped, already reads ready (the agent relaunched outside the pool since
+// its drain): then the slot is `live` with no hold, as when a launch finds the agent `alreadyRunning`, and
+// that is the unit's comeback. A newer usable capture holding the node that
 // recorded two or more live occupants for it stops the search for that slot: it stays `drained` with the reuse hold
 // `conflicting_occupants`, naming the snapshot and the candidates, and the unit tries the next eligible slot; an
 // occupancy the capture can't tell is named (`unknown`) and skipped. A chosen snapshot reserves the comeback on the
@@ -749,7 +752,9 @@ function failedAddHeld(slot: SeatPoolSlot): Record<string, unknown> {
 /** A slot the pool drained because its agent's session ended outside the pool (with no capture, `gone` on its stop),
  *  whose comeback then found no qualifying snapshot: the agent ran, and ended on its own. For a new number it keeps its
  *  room under `max`, as the `live` slot it was did: an agent that keeps exiting after it starts would otherwise take
- *  another number after each cooldown, with no bound. Its later change (see *A held slot and a later change*) ends it. */
+ *  another number after each cooldown, with no bound. Its later change (see *A held slot and a later change*) ends it;
+ *  an agent relaunched before the comeback, whose node's latest session, another than the one its drain stopped,
+ *  already reads ready when no snapshot qualifies, is never held: its slot comes back `live` (`already_running`). */
 function goneWithoutSnapshot(slot: SeatPoolSlot, stop: Record<string, unknown> | null): boolean {
   return slot.phase === "drained" && stop !== null && stop["gone"] === true
     && slotRecord(slot.reuseHold)?.["code"] === "no_qualifying_snapshot";
@@ -2348,12 +2353,26 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               if (!comebackReady) { comebackNotes.push({ ...note, code: "comeback_not_composed" }); break units; }
               const selection = deps.comeback!.select(rigId, nodeId, logicalId);
               if (selection.chosen === null) {
+                const latest = latestSessionView(deps.db, nodeId);
+                // No snapshot qualifies, but the node's latest session reads ready: the agent runs again, relaunched
+                // outside the pool since its drain. A ready session the drain didn't stop is never this hold's baseline
+                // (nothing later would end that hold): the slot is `live` with no hold and no stop, as when a comeback's
+                // launch finds the agent `alreadyRunning`, and that is the unit's comeback.
+                const drainedSession = deps.slots.stopOutcome(slot.slotId)?.["sessionId"];
+                if (selection.conflict === undefined && latest !== null && latest.id !== drainedSession && readSession(nodeId, latest) === "ready") {
+                  if (deps.slots.setPhase({ slotId: slot.slotId, from: "drained", to: "live", at: at(), stop: null })) {
+                    comebackNotes.push({ ...note, code: "already_running" });
+                    continue units;
+                  }
+                  comebackNotes.push({ ...note, code: "slot_moved_on" });
+                  continue;
+                }
                 // No snapshot qualifies, or the newest usable one recorded conflicting occupants: no call, and the slot
                 // keeps `drained` with the pool's own hold.
                 const hold = selection.conflict !== undefined
                   ? { code: "conflicting_occupants", nodeId, snapshotId: selection.conflict.snapshotId, candidateIds: selection.conflict.candidateIds, read: selection.read, failed: selection.failed }
                   : { code: "no_qualifying_snapshot", nodeId, read: selection.read, failed: selection.failed };
-                const measured = heldSession(nodeId, latestSessionView(deps.db, nodeId), rigEventSeq(deps.db, nodeId));
+                const measured = heldSession(nodeId, latest, rigEventSeq(deps.db, nodeId));
                 comebackNotes.push(deps.slots.holdComeback(slot.slotId, JSON.stringify(hold), measured) ? { ...note, hold } : { ...note, code: "slot_moved_on" });
                 continue;
               }
