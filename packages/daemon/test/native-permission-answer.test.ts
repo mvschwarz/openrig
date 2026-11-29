@@ -421,6 +421,21 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.body).toContain("Never decide without their answer");
   });
 
+  // Slice 03: a person who already told their agent how to handle actions like this one isn't asked again for each prompt
+  // (in a 0.7.26 first-user session, four "stop asking" requests were followed by 13, 10, 6 and 1 prompts), and "stop asking" is read for what
+  // they mean: routine work they've allowed, a lasting setting (from the next launch), or pausing the work.
+  it("lets a standing instruction that covers the action decide it, and says what each meaning of 'stop asking' leads to", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    expect(ask.body).toContain("Ask your person, showing them the action above, unless they've already told you how to handle actions like it.");
+    expect(ask.body).toContain("If their earlier words clearly cover it, decide it under them without asking again (`--option allow`, or `--option deny` if their words say no)");
+    expect(ask.body).toContain(`--person-said "<their earlier words, exactly>"\`, and tell them what you decided. If they don't clearly cover it, ask.`);
+    expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
+    expect(ask.body).toContain("which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it");
+    expect(ask.body).toContain("or pausing or stopping the work (do that, rather than muting the prompts)");
+  });
+
   // Root's F1: the conversation's agent relays its person's yes or no, which OpenRig didn't get from them. The answer takes
   // effect as before; the record says who relayed it and that it's unconfirmed, never the person's own answer.
   it("records a relayed yes or no as relayed by the conversation's agent, unconfirmed, and the hook's deny carries the words it reports", async () => {
