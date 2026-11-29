@@ -142,3 +142,22 @@ describe("an ordinary send never types into an open model picker", () => {
     expect(sent.written).toBeGreaterThan(0);
   });
 });
+
+// Codex asks to run a command outside its sandbox (0.171.0, the 0.7.26 re-walk's dev-build): an Enter there runs the
+// highlighted answer, so an ordinary send must not type into it whichever hook came last.
+describe("an ordinary send never types into Codex's open command approval", () => {
+  const approval = fixture("codex-command-approval-0.171.0.txt");
+  it.each([null, "Stop", "UserPromptSubmit", "SessionStart"] as const)("after %s: refused before any input", async hook => {
+    const sent = await send("codex", approval, hook);
+    expect({ ok: sent.result.ok, reason: (sent.result as { reason?: string }).reason, written: sent.written })
+      .toEqual({ ok: false, reason: "target_needs_input", written: 0 });
+    expect((sent.result as { error?: string }).error ?? "").toContain("is at an interactive prompt (permission_prompt).");
+  });
+
+  it("once answered, a send to its empty composer after a fresh Stop hook delivers as before", async () => {
+    const answered = "✔ You approved codex to run rig whoami --json this\n  time\n\n• Ran rig whoami --json\n\n" + codexComposer;
+    const sent = await send("codex", answered, "Stop");
+    expect(sent.result.ok).toBe(true);
+    expect(sent.written).toBeGreaterThan(0);
+  });
+});

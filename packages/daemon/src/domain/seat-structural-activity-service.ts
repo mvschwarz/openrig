@@ -6,6 +6,7 @@ import { detectCodexLimitBanner, type CodexLimitBanner } from "./provider/codex-
 import { IDLE_FULL_CAPTURE_MS, windowSnapshot } from "./transcript-rotation.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { looksLikeCodexHookReviewPrompt } from "./native-resume-probe.js";
+import { currentCodexCommandApproval } from "./codex-command-approval.js";
 
 /** A cached STRUCTURAL pane observation: the classifyPaneActivity verdict plus WHEN the pane was read
  *  as motion. observedAt is a LIVENESS timestamp (last time we saw the pane), NOT a hook-arrival age —
@@ -139,10 +140,11 @@ export class SeatStructuralActivityService {
       return null;
     }
     // A community seat's screen is read as its runtime's, as `rig send` reads it, so an answered dialog in its scrollback
-    // is history here too. Only Codex's hook-review menu changes the built-in structural classification.
+    // is history here too. Only Codex's hook-review menu and command approval change the built-in structural classification.
     const c = communityHarnessPaneActivity(classifyPaneActivity(content,
       communityHarness ? { runtime: communityHarness }
-        : runtime === "codex" && looksLikeCodexHookReviewPrompt(content) ? { runtime } : {}), communityHarness, content);
+        : runtime === "codex" && (looksLikeCodexHookReviewPrompt(content) || currentCodexCommandApproval(content) !== null)
+          ? { runtime } : {}), communityHarness, content);
     // Redraws from an unrecorded Codex layout cannot establish work or completed idle.
     // Keep positive work and attention visible; native hooks are resolved separately by the activity fold.
     const unrecognizedVersion = runtime === "codex" && c.state !== "attention" && c.state !== "agent_active" && namesAnotherClientVersion(content, "codex");

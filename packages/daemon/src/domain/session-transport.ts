@@ -6,6 +6,7 @@ import { physicalSessionName } from "./session-registry.js";
 import { currentClaudeMcpMenu } from "./claude-mcp-menu.js";
 import { currentClaudeThemeMenu } from "./claude-theme-menu.js";
 import { currentClaudeModelMenu, currentCodexModelPicker, isModelPickerHeader } from "./native-model-picker.js";
+import { currentCodexCommandApproval, isCodexCommandApprovalEvidence } from "./codex-command-approval.js";
 import { currentClaudeResumePicker, looksLikeCodexHookReviewPrompt } from "./native-resume-probe.js";
 import stringWidth from "string-width";
 import { CODEX_LIVE_WORKING_FRAME_PATTERN, CODEX_TURN_STATUS_PATTERN } from "./codex-pane-patterns.js";
@@ -845,6 +846,10 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   if (options.runtime === "codex" && looksLikeCodexHookReviewPrompt(paneContent)) {
     return { state: "attention", reason: "hook_trust_gate", evidence: "Codex is waiting for a hook-review decision" };
   }
+  // Codex asking to run a command outside its sandbox is a permission question, not a choice such as its usage-limit
+  // menu: its question sits above the prompt scan, so the generic selector below would read it as one.
+  const codexApproval = options.runtime === "codex" ? currentCodexCommandApproval(paneContent) : null;
+  if (codexApproval) return { state: "attention", reason: "permission_prompt", evidence: codexApproval };
 
   const recentLines = lastNonBlank.slice(-8);
   const claudeComposer = findClaudeComposer(paneContent, options);
@@ -4730,7 +4735,9 @@ export class SessionTransport {
             captureObserver: privateInput ? undefined : this.captureObserver,
             binding,
           });
-          if (paneVeto.state === "needs_input" && (paneVeto.reason === "selection_prompt" || paneVeto.reason === "hook_trust_gate")) return paneVeto;
+          // Codex's command approval, read in full, refuses too: an Enter there runs the highlighted answer.
+          if (paneVeto.state === "needs_input" && (paneVeto.reason === "selection_prompt" || paneVeto.reason === "hook_trust_gate"
+            || (paneVeto.reason === "permission_prompt" && isCodexCommandApprovalEvidence(paneVeto.evidence)))) return paneVeto;
         }
         // A community harness's own hook script needn't post every dialog it shows (`activity_hooks` can leave out
         // Notification), so after any fresh hook short of a permission request its pane gets the read the hookless
