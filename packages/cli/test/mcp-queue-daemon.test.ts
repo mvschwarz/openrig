@@ -92,6 +92,29 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     };
   }
 
+  it.each(["pending", "canceled"])("identifies an existing %s request without creating or waking it again", async (state) => {
+    const desk = await connectAs(DESK);
+    const impl = await connectAs(IMPL);
+    const args = { qitemId: "qitem-existing-create", destination: IMPL, body: "Keep this original request." };
+    const first = await desk("rig_queue_create", args);
+    expect(first.isError).toBe(false);
+    expect((first.data.advisories ?? []).some((a: { code?: string }) => a.code === "qitem_already_exists")).toBe(false);
+    if (state === "canceled") {
+      expect((await impl("rig_queue_update", { qitemId: args.qitemId, state: "canceled" })).isError).toBe(false);
+    }
+    const transitions = db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id = ?").get(args.qitemId);
+    const retried = await desk("rig_queue_create", args);
+    expect(retried.isError).toBe(false);
+    expect(retried.data).toMatchObject({ qitemId: args.qitemId, state });
+    const advisory = expect.objectContaining({ code: "qitem_already_exists",
+      message: expect.stringContaining(`existing row (state: ${state}); this call created nothing and scheduled no new wake`) });
+    expect(retried.data.advisories).toEqual(expect.arrayContaining([advisory]));
+    expect(retried.structured).toMatchObject({ qitemId: args.qitemId, state, advisories: expect.arrayContaining([advisory]) });
+    expect(retried.contentCount).toBe(1);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE qitem_id = ?").get(args.qitemId)).toEqual({ n: 1 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM queue_transitions WHERE qitem_id = ?").get(args.qitemId)).toEqual(transitions);
+  });
+
   it("lets a compact MCP list display a body-only request without a show call", async () => {
     const desk = await connectAs(DESK);
     const impl = await connectAs(IMPL);

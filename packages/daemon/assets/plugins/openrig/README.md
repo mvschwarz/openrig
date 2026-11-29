@@ -190,6 +190,7 @@ The app starts one `openrig` server, `rig mcp serve --front-door`, from the root
 - It adds no panel to the app. Where its hooks don't run (apps other than Claude Code and Codex), nothing wakes your
   chat when the team asks or finishes. While work it handed over is open, your agent checks on that work at the start
   of each of its turns, and an app's scheduled task can check between your messages (your agent says what that needs).
+  Claude Desktop enables phone push for scheduled tasks by default; the chat card cannot change that setting.
 - Everyone using the app on this machine acts as the seat it names.
 - It reaches a team on this machine.
 - **Outside Claude Code and Codex,** until you give the app a seat, it hands the team work as an unknown sender. A task

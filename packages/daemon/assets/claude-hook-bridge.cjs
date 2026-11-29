@@ -406,7 +406,7 @@ const NO_RIG_NOTICE = "OpenRig's automatic wake can't run in this conversation: 
   + "themselves. To fix it, install OpenRig where every session finds it (`npm install -g @openrig/cli`) and check that `rig` "
   + "runs in a new terminal. If it doesn't, or it runs there but not here, put the folder that holds `rig` on PATH in the "
   + "shell's login profile (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash), not only in `~/.zshrc` or "
-  + "`~/.bashrc`, then restart this app. That folder is the `bin` inside the one `npm prefix -g` prints, or inside the one "
+  + "`~/.bashrc`, then restart this app and start a new session. That folder is the `bin` inside the one `npm prefix -g` prints, or inside the one "
   + "given to a one-off `npm install -g --prefix`. Or set OPENRIG_RIG_BIN to the full path of `rig` in the environment "
   + "this app starts with. The plugin says this once, not in every session; tell the person in plain words.\n";
 const NO_RIG = "no-rig.json";

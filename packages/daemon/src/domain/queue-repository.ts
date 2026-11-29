@@ -3280,7 +3280,7 @@ export class QueueRepository {
     return result;
   }
 
-  async create(input: QueueCreateInput, verifyBeforeCreate?: () => void): Promise<QueueItem & {
+  async create(input: QueueCreateInput, verifyBeforeCreate?: () => void, onCreateOutcome?: (created: boolean) => void): Promise<QueueItem & {
     /** Response-only: the retry's changed body was not written. Never stored on the row. */
     createWarning?: { code: "qitem_body_not_saved"; message: string };
   }> {
@@ -3335,6 +3335,7 @@ export class QueueRepository {
             // Keep retry compatibility, but never imply that an absorbed,
             // different body was saved. Decide at the actual PK conflict,
             // rather than comparing a fresh create's post-nudge readback.
+            onCreateOutcome?.(false);
             if (existing.body !== input.body) {
               return {
                 ...existing,
@@ -3369,6 +3370,7 @@ export class QueueRepository {
     } else {
       await this.maybeNudge(id, input.destinationSession, input.nudge, wakeFrom, undefined, input.wakeTrigger);
     }
+    onCreateOutcome?.(true);
     return this.getByIdOrThrow(id);
   }
 
