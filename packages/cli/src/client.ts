@@ -475,8 +475,11 @@ export class DaemonClient {
             },
           });
         } catch (err) {
-          if (caller?.aborted || receivedHeaders || !(err instanceof DaemonConnectionError)
-            || (!read && requestMayHaveArrived(err))) throw err;
+          if (caller?.aborted || receivedHeaders || !(err instanceof DaemonConnectionError)) throw err;
+          const retryable = !requestMayHaveArrived(err) || (read && (
+            err instanceof DaemonTimeoutError || err.causeCode === "EHOSTUNREACH" || err.causeCode === "ENETUNREACH"
+          ));
+          if (!retryable) throw err;
           if (remaining() <= 0 || deadline.signal.aborted) {
             if (attempts > 1) process.stderr.write("[openrig] Daemon retry budget exhausted.\n");
             throw err;

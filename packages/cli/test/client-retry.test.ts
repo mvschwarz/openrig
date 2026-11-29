@@ -83,6 +83,12 @@ it.each([404, 503])("returns HTTP %s without retrying", async (status) => {
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
 
+it("does not retry a read whose connection is reset after dispatch", async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(Object.assign(new Error("reset"), { code: "ECONNRESET" }));
+  await expect(new DaemonClient(url, { fetchImpl }).get("/read")).rejects.toMatchObject({ causeCode: "ECONNRESET" });
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+});
+
 it.each(["EHOSTUNREACH", "ENETUNREACH"])("does not replay a write on %s and keeps UNKNOWN guidance", async (code) => {
   const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(Object.assign(new Error("route lost"), { code }));
   const client = new DaemonClient(url, { fetchImpl });
