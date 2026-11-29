@@ -526,6 +526,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       if (queueRepoInstance.isHostedMember(sessionRef)) {
         return status("hosted", `${sessionRef} is a hosted member; it reads the queue when its owner starts a session. No pane is required. Send work as a queue item.`);
       }
+      // A registered person's address, in any spelling the registry resolves, is the gateway's to deliver, as the resolver
+      // classifies it: read before the conversation readings, so a person whose alias once routed work to itself isn't
+      // told no wake is sent.
+      const humans = loadHumanRegistry();
+      if (humans.ok && resolveRegisteredHumanAddress(sessionRef, humans.entities)) return null;
       // An address issued to a person's own conversation (queue create --return-route auto) is right, not a missing seat:
       // that conversation reads its queue. Said as the resolver says it, with no successor notice (it isn't a seat).
       if (queueRepoInstance.isIssuedConversation(sessionRef)) {
@@ -540,8 +545,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           availableDestinations: [] as string[],
           message: `${selfRoutedConversationTeaching(sessionRef)} A direct send can't reach a conversation; send work there as a queue item.` };
       }
-      const humans = loadHumanRegistry();
-      if (humans.ok && resolveRegisteredHumanAddress(sessionRef, humans.entities)) return null;
       if (rigs.length === 0) {
         if ((!humans.ok && humans.noHumans !== true) || rosterUnavailable()) return status("unknown", `${sessionRef}: destination status unknown; a destination registry is unavailable.`);
         const archived = db.prepare(`SELECT archived_at FROM rigs WHERE name = ? AND archived_at IS NOT NULL

@@ -12,6 +12,10 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { createDaemon } from "../src/startup.js";
 import { selfRoutedConversationTeaching } from "../src/domain/gateway/destination-resolver.js";
+import { addHumanFragment } from "../src/domain/gateway/human-registry.js";
+import { OPENRIG_HOME } from "../src/openrig-compat.js";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 
 const CONVERSATION = "desktop@client3";
 
@@ -58,6 +62,34 @@ describe("a self-routed conversation in the create receipt and destination statu
     } finally {
       vi.restoreAllMocks(); daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop();
       deps.seatActivityService?.stop(); daemon.db.close();
+    }
+  });
+
+  it("a registered person's alias that routed work to itself before they were registered reads as the person's, not as a conversation", async () => {
+    const daemon = await createDaemon({ cmuxFactory: async () => { throw Object.assign(new Error("no socket"), { code: "ENOENT" }); }, tmuxExec: async () => "" });
+    const { app, deps } = daemon;
+    try {
+      deps.rigRepo.createRig("client3");
+      // A bound seat, so an address with no binding classifies as it does on a daemon (an empty topology fails open).
+      daemon.db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-lead', 'lead')").run();
+      daemon.db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-lead', 'rig-lead', 'lead', 'claude-code', '/tmp')").run();
+      daemon.db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('sess-lead', 'node-lead', 'lead@lead', 'running', '2026-11-29 09:00:00')").run();
+      daemon.db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-lead', 'node-lead', 'tmux', 'lead@lead', '%1')").run();
+      const goal = await app.request("/api/queue/create", { method: "POST",
+        headers: { "content-type": "application/json", "x-openrig-session": "sam@client3" },
+        body: JSON.stringify({ destinationSession: "dev-build@client3", body: "Goal: a wake test", summary: "the goal", nudge: false, returnRoute: "self" }) });
+      expect(goal.status).toBe(201);
+      expect(await goal.json()).toMatchObject({ returnRoute: "sam@client3", returnRouteBasis: "caller" });
+      // Then Sam is registered: their name at a rig resolves through the registry to sam@external, which the gateway delivers to.
+      expect(addHumanFragment({ entityId: "sam", class: "human", displayName: "Sam", address: "sam@external",
+        connectorBindings: [{ kind: "slack", connectorRef: "primary", secretsRef: "vault://slack/sam", role: "primary", handle: "USAM" }],
+        prefs: { deliveryClass: "B" } }, OPENRIG_HOME)).toMatchObject({ ok: true });
+      expect(deps.queueRepo.classifyDestinationOf("sam@client3")).toMatchObject({ class: "gateway-routable", resolvedHuman: "sam@external" });
+      expect(deps.queueRepo.destinationAdvisory("sam@client3")).toBeNull();
+    } finally {
+      vi.restoreAllMocks(); daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop();
+      deps.seatActivityService?.stop(); daemon.db.close();
+      rmSync(join(OPENRIG_HOME, "gateway"), { recursive: true, force: true });
     }
   });
 });
