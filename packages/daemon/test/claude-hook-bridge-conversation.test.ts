@@ -1015,6 +1015,31 @@ describe("restart recovery:", () => {
     expect(currentWatcher().pid).toBe(88);
   });
 
+  it.each(["replacement", "SessionEnd"])("CR lookup window: %s before the notice leaves its claim for a live helper", async event => {
+    const recorder = recordCodex();
+    const old = started(77, oldServer);
+    let lookedUp = false;
+    let replacement: ReturnType<typeof started> | undefined;
+    await watchStarted(old, { env: recorder.env, rig: null, alive: () => true, read: () => {
+      if (!lookedUp) {
+        lookedUp = true;
+        if (event === "replacement") replacement = started(88, newServer);
+        else bridge.codexEnd({ input: startInput, deps: { env: recorder.env } });
+      }
+      return oldServer;
+    }, sleep: async () => { bridge.codexEnd({ input: startInput, deps: { env: recorder.env } }); } });
+    expect(lookedUp).toBe(true);
+    expect(recorder.calls()).toEqual([]);
+    expect(existsSync(join(data, "no-rig.json"))).toBe(false);
+    expect(existsSync(stateFile("no-rig.json", "codex"))).toBe(false);
+    // The same real launcher/child contract, including a new session after SessionEnd, may claim the untouched notice.
+    replacement ??= started(88, newServer);
+    await watchStarted(replacement, { env: recorder.env, rig: null, read: () => newServer, alive: () => true,
+      sleep: async () => { bridge.codexEnd({ input: startInput, deps: { env: recorder.env } }); } });
+    expect(recorder.calls()).toHaveLength(1);
+    expect(existsSync(join(data, "no-rig.json"))).toBe(true);
+  });
+
   it("CR control: back-to-back starts before either child runs leave only the newest child serving", async () => {
     const old = started(77, oldServer, undefined, false);
     const newer = started(88, newServer, undefined, false);

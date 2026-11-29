@@ -888,6 +888,8 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
     if (!rig) {
       // The person may install OpenRig here. Announce only after the live/owner checks, and keep looking as before.
       if (!noRigLogged) {
+        if (!owns()) return finish("superseded");
+        if (state.exists("stop.json")) return finish("stopped: the session ended");
         await sayNoRigOnce(state, (text) => queue(text).ok, now);
         state.log(`no rig yet: looking again every ${NO_RIG_RETRY_MS / 1000} s while this session runs`);
         noRigLogged = true;
