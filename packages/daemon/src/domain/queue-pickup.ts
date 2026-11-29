@@ -37,6 +37,10 @@ export const COMPACTION_RESTORE_GRACE_MINUTES = 20;
  *  workflow deadline's fallback for a step with no closure_required_at. An explicit closure_required_at stays the claim's
  *  deadline (the overdue-claim rule). */
 export const WORKING_ACTIVITY_CEILING_MINUTES = WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS / 60;
+/** A session's inbox check-in (queue_inbox_checkins) is written at most this often. The stuck sweep reads it in units of
+ *  its unclaimed age; the pickup rule reads one as fresh for at least twice this, so an owner that keeps reading its queue
+ *  doesn't read stalled between writes under a short threshold. */
+export const INBOX_CHECKIN_WRITE_INTERVAL_MS = 60_000;
 
 export interface PickupReceipt {
   state: "unclaimed" | "working" | "needs-input" | "stalled-after-claim" | "parked" | "terminal";
@@ -45,9 +49,10 @@ export interface PickupReceipt {
   evidence?: string;
   /** needs-input only: the stall evidence this claim would read without the input wait. */
   stall?: string;
-  /** #2661: working only on a bounded grace (a background shell, a pending managed restore), not on activity or queue
-   *  motion. The sweep keeps an already open stall recovery open on it: a grace stops new detection, never resolves. */
-  grace?: "background-shell" | "restore-pending";
+  /** #2661: working only on a bounded grace (a background shell, a pending managed restore, or an owner that picks up its
+   *  work by polling and checked its queue just now), not on activity or queue motion. The sweep keeps an already open
+   *  stall recovery open on it: a grace stops new detection, never resolves. */
+  grace?: "background-shell" | "restore-pending" | "polling-check-in";
 }
 
 /** The closed states. The waiting view already reports every state outside
@@ -82,6 +87,10 @@ export interface PickupFacts {
   backgroundWork?: { observedAt: string } | null;
   /** #2661 (c): the daemon owes the owner its managed post-compaction stages since this time (ISO). */
   compactionOwedSince?: string | null;
+  /** When the owner last read its own pending queue (queue_inbox_checkins), read only when it's needed: the
+   *  claim is past its threshold and nothing here observes the owner's activity, as for a connected OpenRig's seat on a
+   *  network hub, whose connector lists that queue every pass. Absent, nothing changes. */
+  inboxCheckInAt?: () => string | null | undefined;
   now?: Date;
   thresholdMinutes?: number;
   backgroundShellGraceMinutes?: number;
@@ -135,8 +144,22 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
   // (b) a background shell: its window is counted from the claim's own anchor (the same one the stall uses), never from
   //     the current shell's start, so a shell that never ends, or one restarted each turn, cannot hold a claim forever.
   // (c) a pending managed restore: counted from when the daemon began owing it (one bounded episode it owns).
+  // An owner whose activity nothing here observes, but which read its own pending queue just now, is reading its work: a
+  // connected OpenRig's connector does that every pass while its report of this item waits its turn. That's life up to the
+  // working ceiling from the claim's anchor, as working activity is. "Just now" is the threshold, or twice the check-in's
+  // write interval when that's longer, so a short threshold doesn't fall between writes. One that stopped reading (a dead
+  // connector) is raised as before, and its last read is named for whoever recovers it.
+  const unobserved = facts.activity === undefined || facts.activity === "unknown";
+  const checkIn = unobserved && !facts.needsInput ? facts.inboxCheckInAt?.() ?? null : null;
+  const checkInMs = checkIn ? Date.parse(checkIn) : NaN;
+  const checkedInNow = Number.isFinite(checkInMs)
+    && now.getTime() - checkInMs <= Math.max(thresholdMs, 2 * INBOX_CHECKIN_WRITE_INTERVAL_MS);
   if (!facts.needsInput) {
     for (const g of [
+      { on: checkedInNow, sinceMs: anchor, grace: "polling-check-in" as const,
+        ceiling: facts.workingCeilingMinutes ?? WORKING_ACTIVITY_CEILING_MINUTES,
+        live: (m: number) => `owner checked its queue at ${checkIn} (it picks up its work by polling; its activity isn't observed here); no queue change for ${m} min`,
+        over: (m: number, c: number) => `owner still checks its queue (last at ${checkIn}), past its ${c} min ceiling (${m} min since the claim's last queue change)` },
       { on: !!facts.backgroundWork, sinceMs: anchor, grace: "background-shell" as const,
         ceiling: facts.backgroundShellGraceMinutes ?? BACKGROUND_SHELL_GRACE_MINUTES,
         live: (m: number) => `owner idle at prompt with a live background shell; no queue change for ${m} min`,
@@ -154,6 +177,7 @@ function deriveClaimPickup(facts: PickupFacts): PickupReceipt {
       }
       past.push(g.over(m, g.ceiling));
     }
+    if (Number.isFinite(checkInMs) && !checkedInNow) past.push(`owner last checked its queue at ${checkIn}`);
   }
   const minutes = Math.floor(ageMs / 60_000);
   const base = facts.lastMeaningfulAt === undefined
