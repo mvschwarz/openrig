@@ -2092,6 +2092,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
               ? personNoticeTitle(c.row.qitemId, now_.row.destinationSession, now_.ageMinutes)
               : findingTitle(c.kind, c.row.qitemId, now_.ageMinutes),
           ...(personNotice ? { humanIntent: "update" as const } : {}),
+          ...(!personNotice && now_.row.returnRoute ? {
+            returnRoute: now_.row.returnRoute,
+            returnRouteBasis: now_.row.returnRouteBasis,
+          } : {}),
           evidenceRef: `rig queue show ${c.row.qitemId}`,
           tags: [STUCK_SWEEP_FINDING_TAG, dedupTag, recoveryTag(c.row.qitemId),
             ...(routed.has(c.row.qitemId) || now_.row.tags?.includes(ESCALATION_HOP_TAG) ? [ESCALATION_HOP_TAG] : []),
@@ -2134,6 +2138,8 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           try {
             // To an agent: the finding as it always was, never a person's notice.
             await createFinding({ ...input, destinationSession: target, sourceSession: c.row.sourceSession, humanIntent: undefined,
+              returnRoute: live.row.returnRoute,
+              returnRouteBasis: live.row.returnRouteBasis,
               summary: personNotice ? findingTitle(c.kind, c.row.qitemId, now_.ageMinutes) : input.summary,
               tags: input.tags.filter((tag) => tag !== ESCALATION_HOP_TAG || live.row.tags?.includes(tag)),
               body: `${evidenceBody(deps.db, { ...live, route: target }, false, seatEvidenceLines(live.row.destinationSession, deps.seatEvidence, now), guidanceFor({ ...live, route: target }))}\nOriginal finding destination ${now_.route} references a missing rig. This finding goes to the originating agent.` });
