@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
+import { isIssuedConversationAddress } from "./issued-conversation-address.js";
 import { CONVERSATION_KEY_TAG_PREFIX } from "../conversation-key-surface.js";
 
 /** How a row's return route was established:
@@ -77,7 +78,6 @@ export function isEpisodeRelay(row: { qitemId: string; sourceSession: string; ta
   return tags.includes(RELAY_TAG) && tags.includes(`${RELAY_FOR_PREFIX}${escalationId}`) && tags.includes(`${RELAY_KEY_PREFIX}${notificationKey}`);
 }
 
-/** Said on a cross-host create or handoff whose return route couldn't go with it: the work goes, without the route. */
 /** A seat named its own address as a create's route while it holds a person's conversation's work. The route stays as
  *  named, since that may be the person's choice; the create says whose it isn't (routes/queue.ts). */
 export const RETURN_ROUTE_OWN_ADDRESS = "return_route_own_address";
@@ -87,6 +87,7 @@ export function ownAddressRouteMessage(own: string, personRoute: string): string
     + `${personRoute}, and its result still comes back to you when its seat hands it back.`;
 }
 
+/** Said on a cross-host create or handoff whose return route couldn't go with it: the work goes, without the route. */
 export const RETURN_ROUTE_NOT_CARRIED = "return_route_not_carried";
 export const RETURN_ROUTE_NOT_CARRIED_TAG = "return-route-not-carried";
 export function routeNotCarriedMessage(route: string): string {
@@ -139,15 +140,19 @@ export type RouteResolution =
 /** The route for work a seat creates without naming one: the route of the routed work it holds (open, addressed to it), so
  *  a goal's work keeps reaching the person's conversation when the seat gives it out as a new row rather than handing the
  *  goal on. With work from several conversations, it's the route of the work in the seat's hands, its in-progress rows, when
- *  those are one conversation's: the rule a seat's native prompt follows too (runner-permissions.ts `seatReturnRoute`).
- *  Otherwise it's none, never a guess between conversations. A row addressed to the route itself (a question to that
+ *  those are one conversation's: in-progress first, as runner-permissions.ts `seatReturnRoute`; unlike it, no newest-row
+ *  guess, since this route is stored on the new row. Otherwise it's none, never a guess between conversations. As there, a
+ *  route that is the seat's own address is never one (work it routed to itself and got back), except for a person's
+ *  conversation, whose own address is the person's route. A row addressed to the route itself (a question to that
  *  conversation, on this host) gets none, so its own escalation can't relay back to it; a route naming another host is kept
  *  as stored, even when its address matches a local one. */
 export function inheritedReturnRoute(db: Database.Database, holder: string, destination: string): string | null {
   try {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'return_route'").get()) return null;
-    const rows = db.prepare(`SELECT DISTINCT return_route, state = 'in-progress' AS working FROM queue_items WHERE destination_session = ?
+    const open = db.prepare(`SELECT DISTINCT return_route, state = 'in-progress' AS working FROM queue_items WHERE destination_session = ?
         AND state IN ('pending','in-progress','blocked') AND return_route IS NOT NULL`).all(holder) as Array<{ return_route: string; working: number }>;
+    const conversation = isIssuedConversationAddress(db, holder);
+    const rows = conversation ? open : open.filter((row) => routeOnThisHost(row.return_route) !== holder);
     const held = [...new Set(rows.map((row) => row.return_route))];
     const working = [...new Set(rows.filter((row) => row.working).map((row) => row.return_route))];
     const route = held.length === 1 ? held[0]! : working.length === 1 ? working[0]! : null;

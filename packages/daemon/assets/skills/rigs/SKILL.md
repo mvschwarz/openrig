@@ -197,14 +197,15 @@ commands; if the two ever differ, this step is right.
     > unknown. To give this work to another seat, hand this item itself on (`rig queue handoff <this id> --to <seat>`), so
     > my return address goes with it, and don't close it as a duplicate of a new item. If you hand this item on or give
     > this work to another seat, copy this paragraph into the new item. A new item you create for part of this work keeps
-    > my return address by itself: leave `--return-route` off rather than naming yourself, since its result comes back to
-    > you when its seat hands it back. Commit only as an author the person gave you,
+    > my return address by itself: leave `--return-route` off rather than naming yourself; its seat hands its result back
+    > to you, and the goal's result is the one that comes to me. Commit only as an author the person gave you,
     > one they approved when you proposed it, or the one the repository already has (`git config user.name` and
     > `user.email`); if there's none, ask me, and never choose one without their say. When you finish, send the
     > result, with what the latest review found, as a task to my return address:
     > `rig queue create --destination <that address> --summary "<the result in a line>" --body-file <file>`. Then
-    > close this item with the result, and any file in its evidence ref. A close by itself doesn't reach the person,
-    > and the task does.
+    > close this item with the result, and any file in its evidence ref. If another seat gave you this item for part of
+    > its work, hand it back to that seat with your result instead (`rig queue handoff <this id> --to <that seat>`): it
+    > sends me the goal's result. A close by itself doesn't reach the person, and the task does.
 
     Before that, if you haven't offered the openrig plugin in this conversation yet (step 1; for example because
     OpenRig was already installed), offer it now as step 1 says: it's still its first offer.

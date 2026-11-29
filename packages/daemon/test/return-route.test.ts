@@ -397,6 +397,26 @@ describe("first-user return route", () => {
       expect(ownAddressNote(await give({ destinationSession: lead, body: "both in hand, naming itself", returnRoute: "self" }))).toBeUndefined();
     });
 
+    // The first-user check's journey, one step on: the builder named itself once, and the review came back to it carrying its own address.
+    // That route is never one (as for the seat's native prompt), so its re-review keeps the person's route.
+    it("a row the seat routed to itself and got back is never its route; a person's conversation keeps its own", async () => {
+      await goalAt(operator, route);
+      const returned = await repo.create({ sourceSession: lead, destinationSession: operator, body: "the review, handed back", nudge: false,
+        returnRoute: operator, returnRouteBasis: "named" });
+      repo.claim({ qitemId: returned.qitemId, destinationSession: operator });
+      expect(await give({ destinationSession: lead, body: "the re-review" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+      // Holding only that row, the seat has no route to give.
+      const alone = await repo.create({ sourceSession: lead, destinationSession: reviewer, body: "a review, handed back", nudge: false,
+        returnRoute: reviewer, returnRouteBasis: "named" });
+      repo.claim({ qitemId: alone.qitemId, destinationSession: reviewer });
+      expect(await (await create({ destinationSession: lead, body: "more work" }, reviewer)).json()).not.toHaveProperty("returnRoute");
+      // A person's conversation holding work routed to itself (the goal handed back to it) still gives its own route.
+      await repo.create({ sourceSession: operator, destinationSession: route, body: "the goal, handed back", nudge: false,
+        returnRoute: route, returnRouteBasis: "issued-actor" });
+      expect(await (await create({ destinationSession: lead, body: "a new goal's part" }, route)).json())
+        .toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+    });
+
     it("keeps two conversations separate as the active goal changes, and permits ambiguous delegation without a route", async () => {
       const second = issuedReturnAddress("qitem-goal-2");
       const firstGoal = await goalAt(operator, route);

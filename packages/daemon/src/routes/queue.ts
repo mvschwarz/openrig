@@ -972,7 +972,7 @@ export function queueRoutes(): Hono {
       }
       // A seat that names its own address (`self`, or itself by name) while it holds a person's conversation's work keeps it,
       // as named: that may be the person's choice. The create says whose route it isn't, so a seat that only wanted the
-      // result back can create the work again without one (its receiver hands the result back anyway).
+      // result back can retire it with its receiver and create a replacement without one, asking for the result by handoff.
       const ownAddressOver = route && route.address === sourceSession && !isIssuedConversationAddress(db, sourceSession)
         ? inheritedReturnRoute(db, sourceSession, body.destinationSession!) : null;
       const personRouteNotTaken = ownAddressOver && isIssuedConversationAddress(db, ownAddressOver) ? ownAddressOver : null;
