@@ -13,9 +13,17 @@ function defer(t, release) {
     t.after(async () => {
       const errors = [];
       while (releases.length) {
-        try { await releases.pop()(); } catch (error) { errors.push(error); }
+        try { await releases.pop()(); }
+        catch (error) {
+          errors.push(error);
+          if (error.keepFixtures) break; // a process may still be using the folders registered before it
+        }
       }
-      if (errors.length) throw new AggregateError(errors, "test fixture cleanup failed");
+      if (errors.length) {
+        const message = `test fixture cleanup failed: ${errors.map((e) => e.message).join("; ")}`;
+        console.error(message); // node:test drops a hook's error when the test itself has already failed
+        throw new AggregateError(errors, message);
+      }
     });
   }
   releases.push(release);
@@ -27,21 +35,43 @@ export function tempDir(t, prefix) {
   return dir;
 }
 
-// For a child spawned with `detached: true` (it leads its own process group) whose fake leg waits for `releaseFile`.
-// Cleanup writes that file and waits for the child's pipes to close, which its descendants hold too. After `graceMs`
-// it kills the child's group, which only this test's processes belong to.
-export function ownChild(t, child, releaseFile, graceMs = 10_000) {
+// A fake leg that waits for $OPENRIG_TEST_RELEASE, and gives up by itself after 500 polls (at least 10 s), so it ends
+// even when the release is never written: an unwritable file, or an interrupted run.
+export const WAITING_LEG = `#!/bin/sh
+: > "$OPENRIG_TEST_MARKER"
+n=0
+while [ ! -e "$OPENRIG_TEST_RELEASE" ] && [ "$n" -lt 500 ]; do sleep 0.02; n=$((n+1)); done
+exit 0
+`;
+
+const endsWithin = (closed, ms) => new Promise((resolve) => {
+  const timer = setTimeout(() => resolve(false), ms);
+  closed.then(() => { clearTimeout(timer); resolve(true); });
+});
+
+// A child whose fake leg ends by itself or on `releaseFile`. It stays in the test's process group, so interrupting the
+// run still reaches it and its descendants. Cleanup writes the release file and waits for the child's pipes to close,
+// which its descendants hold too. After `graceMs` it kills the child; if the pipes still don't close, it says so and
+// leaves the folders.
+export function ownChild(t, child, releaseFile, { graceMs = 40_000, killedMs = 5_000 } = {}) {
   const closed = new Promise((resolve) => child.on("close", resolve));
   defer(t, async () => {
-    const fallback = setTimeout(() => {
-      try { process.kill(-child.pid, "SIGKILL"); } catch { /* the group has already ended */ }
-    }, graceMs);
-    try {
-      if (releaseFile) writeFileSync(releaseFile, "cleanup\n");
-      await closed;
-    } finally {
-      clearTimeout(fallback);
+    let releaseError;
+    if (releaseFile) {
+      try { writeFileSync(releaseFile, "cleanup\n"); } catch (error) { releaseError = error; }
     }
+    if (!(await endsWithin(closed, graceMs))) {
+      child.kill("SIGKILL");
+      if (!(await endsWithin(closed, killedMs))) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        const error = new Error(`child ${child.pid} or a descendant is not confirmed stopped; its test folders are kept` +
+          (releaseError ? ` (release not written: ${releaseError.message})` : ""));
+        error.keepFixtures = true;
+        throw error;
+      }
+    }
+    if (releaseError) throw releaseError;
   });
   return closed;
 }

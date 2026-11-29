@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
-import { ownChild, tempDir } from "./owned-test-fixtures.mjs";
+import { WAITING_LEG, ownChild, tempDir } from "./owned-test-fixtures.mjs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -145,7 +145,6 @@ test("candidate binding: HEAD drift during the gate refuses before writing a ver
       OPENRIG_GATE_VERDICT: verdictPath,
     },
     stdio: ["ignore", "pipe", "pipe"],
-    detached: true,
   });
   const closed = ownChild(t, child); // the fake leg ends by itself
   let stdout = "";
@@ -174,7 +173,7 @@ test("candidate binding: Git-visible input added during the gate refuses before 
   const marker = join(fakeBin, "marker");
   const release = join(fakeBin, "release");
   const fakeNpm = join(fakeBin, "npm");
-  write(fakeNpm, `#!/bin/sh\n: > "$OPENRIG_TEST_MARKER"\nwhile [ ! -e "$OPENRIG_TEST_RELEASE" ]; do sleep 0.02; done\nexit 0\n`);
+  write(fakeNpm, WAITING_LEG);
   chmodSync(fakeNpm, 0o755);
   const port = await freePort();
 
@@ -189,7 +188,6 @@ test("candidate binding: Git-visible input added during the gate refuses before 
       OPENRIG_GATE_VERDICT: verdictPath,
     },
     stdio: ["ignore", "pipe", "pipe"],
-    detached: true,
   });
   const closed = ownChild(t, child, release);
   let stdout = "";
