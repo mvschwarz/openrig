@@ -111,9 +111,10 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
     above. What settles this way is reported with the evaluation's other settlements, and kept in the job's history;
     an add it settles `not_running` drains its slot (see the cooldown below);
   - a drain step newer than the plan's read, as an add that settles `not_running` here or while the moves await
-    starts, holds that evaluation inside the `cooldown_s` after it: its drains (read before the moves) and its add
-    (read again right before it), comebacks included (`add.skipped: cooldown`), wait, except under `drain: true`;
-    rows still move;
+    starts, or a compensating stop confirmed after `rig down` that makes its slot `drained` (see "An attempt that
+    settles running after `rig down`" below), holds that evaluation inside the `cooldown_s` after it: its drains
+    (read before the moves) and its add (read again right before it), comebacks included (`add.skipped: cooldown`),
+    wait, except under `drain: true`; rows still move;
   - while an add that settled `not_running` keeps its slot `drained` with its reuse hold, no new number is taken: an
     evaluation whose add would take a new number (no eligible `drained` slot left to bring back) reports `add.held`
     (`held: failed add <id> (slot <n>) settled not_running (<observed>)`), and `add.failedAdd` names that attempt, its
@@ -296,6 +297,43 @@ The node's latest session then decides:
 The change writes no event, and nothing is stopped. After `pool: {}`, a held `live` slot keeps the job running until a
 later change ends its hold: the pool never drains it.
 
+### An attempt that settles running after `rig down`
+
+An add, or a comeback whose launch had already started, can settle running after `rig down`: the down found no node to
+stop yet, or it waited for the launch's lifecycle lease and stopped the session the launch had just started. When an
+attempt settles running and the rig's latest `rig.stopped` is newer than what the attempt was issued on, with no
+`restore.completed` after it, the pool stops that attempt's own session, and only it:
+
+- the attempt's own session is the one its own launch registered, as the launch tells it (the add's member add, the
+  comeback's `launchSingleNode`), never the node's latest session read after the launch: a session that replaced it in
+  between is not the attempt's, and the stop's `expected` makes the checked stop refuse it;
+- the slot is settled `live` with the attempt's own session as `attempt_result`, and held while the stop runs, with the
+  stop on record first, so a daemon exit before its result leaves the slot held;
+- the stop is the checked stop, `stopSeat({ seatRef, reason, expected: attempt_result })`. The pool never calls it
+  without `expected`, and never stops a slot with no `attempt_result`: a comeback that found the agent already running
+  (`already_running`) is not stopped. An attempt whose launch told no session of its own is not stopped either: it
+  settles `live` with no `attempt_result`, and its report carries `own_session_unknown`;
+- an add whose call launched it and whose own session is marked stopped on purpose (`intentionally_stopped`, which any
+  checked stop sets, the down's included; the pool reads only the mark, not who set it) settles running with that
+  session, so the stop confirms the absence;
+- a `restore.completed` after that `rig.stopped`, read before the stop, again once the node's lifecycle lease is had
+  or refused (a `rig up` that held it and relaunched the node changes the guard's target), and at the stop's final
+  step, stops nothing: the hold goes, and the agent stays as any `live` one. An attempt whose result is unknown is not
+  stopped; it is read again as any unknown attempt;
+- an attempt no process runs any more (its call cut off by a daemon restart) is read again only while the pool is not
+  held, so it is never stopped this way: while the down's hold stands it stays as it is, and once a `rig up` completes
+  that `rig up` ends the reason to stop it.
+
+The slot reports the stop under `stop`, with `cause: rig_down` and the `seq` of that `rig.stopped`, never in
+`attempt.status` (the attempt is reported `running`):
+
+| `stop.result` | When | The slot |
+| --- | --- | --- |
+| `stopped` | The stop succeeded: the session is marked stopped on purpose. | `drained` and eligible, with no hold, as a drain's confirmed stop leaves it: it takes no room, so after `rig up` the pool gets back to its `min` (a comeback of this slot, or a new number), once the cooldown since the stop has passed. The stop and this record run under the node's lifecycle lease, which a `rig up` takes for every node of the rig (only the replaced ones when it replaces daemon start's restore) before it reads which pool agents are `drained`: a `rig up` issued once the stop returned waits for the lease, reads the slot `drained` and keeps the node down; one that read the node's target before a `stopped` result's kill cleared its binding is refused by the guard (`guard_target_changed`) before it restores anything and can be run again; any other (an `absent` result, or one that reaches the node after the kill) waits for the lease and reads the slot `drained`. |
+| `absent` | The stop found the session absent in tmux (`session_not_live`, or a `keep_alive` seat already down, `already_down`): a confirmed absence, not a stop; the pool does not say what ended it. | As for `stopped`. |
+| `changed_owner` | The node's latest session is no longer the attempt's (`selection_changed` with no partial effect): nothing is stopped, and the newer session keeps running. | `live` and held (`changed_owner`), measured from the attempt's own session, so the newer session is a later change, read as any held slot once the down's hold ends. |
+| `unconfirmed` | Anything else, with the real code and message (for example `stop_uncertain`, `selection_changed` while the attempt's session is still the node's latest, or the guard's code when it refuses the node's lifecycle lease with no `rig up` completed). | `live` and held (`compensating_stop`): it takes room, receives no row, and is kept across daemon restarts. A cycle of the active job makes these stops again, on the same session, only once it holds the model's custody lease and collects them there, while the rig's down holds the pool too, until the stop is confirmed (`stopped`) or tmux confirms the session absent (`absent`, never `stopped`). One that returns before it takes that lease (for example, a pool block unreadable when it starts, or a model node gone or with no canonical session), or whose custody lease is refused, stops nothing. The next cycle that collects them makes the stop, or only clears the hold if a `rig up` completed after the down meanwhile. |
+
 ### The dispatch guard
 
 A `dispatch_guard` in the pool block is a check the operator runs before each move: for example, to keep a row whose
@@ -342,5 +380,6 @@ gone, its job moves, drains, adds and brings back nothing and reports `held: mod
 
 An add whose node was created but has no session when the daemon restarts stays `unknown`: nothing launches it again,
 and deleting that node removes its slot row, which frees its number. The pool does no live terminal probe of its own: a
-session "present" is one whose executor is not confirmed stopped. An add, or a comeback whose launch had already started,
-that settles running after `rig down` keeps running.
+session "present" is one whose executor is not confirmed stopped. An attempt that settles running when the down's
+`rig.stopped` is not recorded yet (the down still stopping other seats) is not stopped by the pool; the down stops the
+session it finds, and one started after it read the rig keeps running.
