@@ -6,9 +6,9 @@
 import { test } from "node:test";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
-import { tmpdir } from "node:os";
+import { tempDir } from "./owned-test-fixtures.mjs";
 import path from "node:path";
 import YAML from "yaml";
 import { MACOS_ENTRIES, MANUAL_ENTRIES, PLACEHOLDER_CHECK, planMacosPackageTests, reconcileMacosPackageTests, githubApi } from "./ci-macos-ready-plan.mjs";
@@ -102,8 +102,8 @@ test("eligible approvals queue by PR and head without replacing pending coverage
   for (const job of Object.values(doc.jobs)) assert.equal(job.concurrency, undefined);
 });
 
-test("the plan script writes the matrix and head for the workflow", () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "ci-macos-ready-plan-"));
+test("the plan script writes the matrix and head for the workflow", (t) => {
+  const dir = tempDir(t, "ci-macos-ready-plan-");
   const eventPath = path.join(dir, "event.json");
   const outputPath = path.join(dir, "output");
   for (const [event, eligible, head] of [[approval({ review: { state: "commented" } }), "false", ""], [approval({ review: { commit_id: OLDER } }), "false", ""]]) {
@@ -339,7 +339,7 @@ test("the GitHub adapter uses the scoped token and preserves a native refusal", 
   await assert.rejects(refused("/actions/runs/10/cancel", "POST"), /HTTP 403: Resource not accessible by integration/);
 });
 
-test("the real planner entry point writes an eligible matrix after API reconciliation", async () => {
+test("the real planner entry point writes an eligible matrix after API reconciliation", async (t) => {
   const f = fixture({ runs: [run(10, OLDER)] });
   const server = createServer(async (req, res) => {
     try { const result = await f.api(req.url.replace("/repos/owner/repo", ""), req.method); res.writeHead(req.method === "POST" ? 202 : 200); res.end(JSON.stringify(result)); }
@@ -347,7 +347,7 @@ test("the real planner entry point writes an eligible matrix after API reconcili
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
-    const dir = mkdtempSync(path.join(tmpdir(), "ci-macos-live-")), eventPath = path.join(dir, "event.json"), outputPath = path.join(dir, "output");
+    const dir = tempDir(t, "ci-macos-live-"), eventPath = path.join(dir, "event.json"), outputPath = path.join(dir, "output");
     writeFileSync(eventPath, JSON.stringify(approval()));
     const child = spawn(process.execPath, [path.join(ROOT, "scripts", "ci-macos-ready-plan.mjs")], { env: { PATH: process.env.PATH,
       GITHUB_EVENT_NAME: "pull_request_review", GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: outputPath,
@@ -383,14 +383,14 @@ test("one fork branch's other PR and unmarked legacy runs cannot be canceled or 
   assert.deepEqual(checks(await f.plan(event)), REQUIRED_MACOS); assert.deepEqual(f.posts(), []);
 });
 
-test("a throwing reconcile API still writes the required matrix from the real entry point", async () => {
+test("a throwing reconcile API still writes the required matrix from the real entry point", async (t) => {
   const api = async () => { throw new Error("fixture API unavailable"); };
   const server = createServer(async (_req, res) => {
     try { await api(); } catch (error) { res.writeHead(503); res.end(error.message); }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
-    const dir = mkdtempSync(path.join(tmpdir(), "ci-macos-fallback-")), eventPath = path.join(dir, "event.json"), outputPath = path.join(dir, "output");
+    const dir = tempDir(t, "ci-macos-fallback-"), eventPath = path.join(dir, "event.json"), outputPath = path.join(dir, "output");
     writeFileSync(eventPath, JSON.stringify(approval()));
     const child = spawn(process.execPath, [path.join(ROOT, "scripts", "ci-macos-ready-plan.mjs")], { env: { PATH: process.env.PATH,
       GITHUB_EVENT_NAME: "pull_request_review", GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: outputPath,

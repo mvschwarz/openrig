@@ -181,6 +181,7 @@ import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
 import { SeatPoolSlotsRepository } from "./domain/seat-pool-slots.js";
 import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
 import { makeSeatPoolExecutor, seatPoolQueueEffects } from "./domain/seat-pool-executor.js";
+import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, seatPoolArming, seatPoolNotArmedText } from "./domain/seat-pool-registration.js";
 import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
 import { SeatLifecycleService } from "./domain/seat-lifecycle-service.js";
 import { convergeOp } from "./domain/topology-converge.js";
@@ -1439,9 +1440,13 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     return { grantId: grant.grantId, env: guestActivityEnv(grant, input.seat, input.guestBaseUrl) };
   }, checkGuestActivityEndpoint);
 
+  // #3395: the seat-pool arm the launch and the re-apply call, bound once the pool is composed below (with the session
+  // transport); until then, and without it, nothing is armed.
+  const lateSeatPoolArm: { fn?: (nodeId: string) => string | null } = {};
   const podInstantiator = new PodRigInstantiator({
     db, rigRepo, podRepo,
     rosterReadyNotice: (rigId, sessions) => noticeRosterReady(queueRepoInstance, rigId, sessions),
+    seatPoolArm: (nodeId) => lateSeatPoolArm.fn?.(nodeId) ?? null,
     sessionRegistry, eventBus, nodeLauncher, startupOrchestrator,
     fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), exists: (p: string) => fs.existsSync(p) },
     adapters: withCommunityHarnesses({ "claude-code": claudeAdapter, "codex": codexAdapter, "pi": piAdapter, "omp": ompAdapter, "stub": stubAdapter, "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter() }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants }),
@@ -2659,9 +2664,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const readUsageLimitState = (session: string) => readWatchdogUsageLimitState({ db, activity: agentActivityStore,
       structuralActivity: name => seatStructuralActivityService.getStructuralActivity(name) }, session);
     sessionTransport.setUsageLimitObserver(readUsageLimitState);
-    // #3395 (Piece 1): the seat pool policy is composed here and not handed to the engine below, so the watchdog does
-    // not run it and nothing registers a seat-pool job: the job stays unarmed until the activation change adds the
-    // policy to additionalPolicies and calls the registration on launch, re-apply and daemon start. The policy hands each
+    // #3395 (Piece 1): the seat pool job, armed only when the executor has both the comeback and the attempt-bound
+    // compensating stop (seatPoolArming): then the policy goes to the engine below, the launch and the re-apply ensure one
+    // job per model member, and daemon start reconciles them after the parked-owner jobs. With either missing, no
+    // seat-pool job is registered, and the launch warning and the start log name the missing one. The policy hands each
     // evaluation to the executor, composed with the queue, the outbox's held messages, the delivery guard's custody,
     // the seats' activity and the rig's events, the drain's effects (the delivery guard's lifecycle lease, the
     // `auto-rehydrate` capture and the checked seat stop), the add: the model member as the export writes it, and the
@@ -2712,7 +2718,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       dispatchGuard: runSeatPoolDispatchGuard,
     });
     const seatPoolPolicy = makeSeatPoolPolicy({ cycle: (job) => seatPoolExecutor.cycle(job) });
-    void seatPoolPolicy;
+    const seatPoolArmed = seatPoolArming(seatPoolExecutor);
+    const seatPoolRegistration = { db, rigRepo, jobsRepo: watchdogJobsRepoInstance, warn: (message: string) => console.warn(message) };
+    lateSeatPoolArm.fn = (nodeId) => armSeatPoolOnLaunch(seatPoolRegistration, nodeId, seatPoolArmed);
     const watchdogPolicyEngine = new WatchdogPolicyEngine({
       deliveryDeferred: (jobId, session) => queueRepoInstance.deliveryDrains.holds(session, jobId),
       jobsRepo: watchdogJobsRepoInstance,
@@ -2904,6 +2912,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           jobsRepo: watchdogJobsRepoInstance,
           home: OPENRIG_HOME,
         }),
+        ...(seatPoolArmed.armed ? [seatPoolPolicy] : []),
       ],
     });
     queueRepoInstance.startWaitReminders();
@@ -3048,6 +3057,17 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         if (held) return;
         arm(rig.name, (job) => watchdogJobsRepoInstance.ensureAutoRegistrationAtStartup(job, warn));
       };
+    }
+
+    // #3395: daemon start ensures one seat-pool job per model member with a stored block, through the repository's
+    // stopped-row-wins resolver; one node that fails warns and never stops the others or the daemon. Unarmed, a daemon
+    // with a pool block warns once with the missing entry point; one with no pool block is unchanged.
+    if (seatPoolArmed.armed) {
+      reconcileSeatPoolsAtStartup(seatPoolRegistration);
+    } else if (db.prepare(
+      "SELECT 1 FROM nodes n JOIN rigs r ON r.id = n.rig_id WHERE n.pool IS NOT NULL AND r.archived_at IS NULL LIMIT 1",
+    ).get()) {
+      console.warn(`[seat-pool] ${seatPoolNotArmedText(seatPoolArmed)}; no seat-pool job registered`);
     }
 
     // OPR.0.5.6.1 — the two digest windows as idempotent watchdog jobs (AM-F1:
