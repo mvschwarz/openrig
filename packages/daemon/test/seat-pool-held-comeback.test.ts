@@ -25,7 +25,7 @@ import { makeSeatPoolPolicy, seatPoolCanReceive, seatPoolRoom } from "../src/dom
 import { reconcileSeatPoolNode, type SeatPoolReconcileResult } from "../src/domain/seat-pool-registration.js";
 import {
   makeSeatPoolExecutor, readSeatPoolAgents, seatPoolQueueEffects, type SeatPoolAddDeps, type SeatPoolComebackDeps,
-  type SeatPoolExecutor, type SeatPoolExecutorDeps, type SeatPoolSeatStop,
+  type SeatPoolExecutor, type SeatPoolExecutorDeps, type SeatPoolSeatStop, type SeatPoolDrainEffects,
 } from "../src/domain/seat-pool-executor.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
@@ -82,7 +82,7 @@ function idleState(nodeId: string): ArbitratedSeatState {
 /** A launch never returns: the daemon went away with it. */
 const never = () => new Promise<never>(() => {});
 
-function heldWorld() {
+function heldWorld(config: { dropSessionCallback?: boolean } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "seat-pool-held-")));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, "agents", "impl"), { recursive: true });
@@ -138,6 +138,7 @@ function heldWorld() {
     getPaneCommand: vi.fn(async () => "claude"),
     capturePaneContent: vi.fn(async () => "Claude Code\n>"),
   } as unknown as TmuxAdapter;
+  tmux.deliveryGuard = guard;
   /** What the harness launch in a terminal session returns; by default it runs the conversation it is given. */
   const hooks: {
     harness?: (session: string) => { ok: false; error: string; recovery?: string } | undefined;
@@ -199,18 +200,27 @@ function heldWorld() {
     await hooks.beforeLaunch?.(logicalId);
     const result = await restorer.launchSingleNode(rigId, logicalId, {
       snapshotId: opts.snapshotId, adapters: hooks.adapters?.(logicalId) ?? adapters, fsOps: { exists: (p) => fs.existsSync(p) },
+      onSessionLaunched: config.dropSessionCallback ? undefined : opts.onSessionLaunched,
     });
     await hooks.afterLaunch?.(logicalId);
     return result;
   });
   /** The drain's checked stop: it stops the expected session (its terminal goes), as the seat lifecycle service does. */
-  const stopSeat = vi.fn(async (input: { seatRef: string; expected: { nodeId: string; sessionId: string } }): Promise<SeatPoolSeatStop> => {
-    const latest = db.prepare("SELECT id, session_name FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
-      .get(input.expected.nodeId) as { id: string; session_name: string } | undefined;
-    if (latest?.id !== input.expected.sessionId) return { ok: false, code: "selection_changed", message: "The selected seat or latest session changed." };
-    sessions.updateStatus(latest.id, "stopped");
-    panes.delete(latest.session_name);
-    return { ok: true };
+  const stopSeat = vi.fn<SeatPoolDrainEffects["stopSeat"]>(async input => {
+    const stop = async (): Promise<SeatPoolSeatStop> => {
+      const latest = db.prepare("SELECT id, session_name FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+        .get(input.expected.nodeId) as { id: string; session_name: string } | undefined;
+      if (latest?.id !== input.expected.sessionId) return { ok: false, code: "selection_changed", message: "The selected seat or latest session changed." };
+      if (!panes.has(latest.session_name)) return { ok: false, code: "session_not_live", message: "The selected session has no pane." };
+      const refused = input.recheck?.();
+      if (refused) return refused;
+      panes.delete(latest.session_name);
+      db.prepare("UPDATE sessions SET status='exited', intentionally_stopped=1 WHERE id=?").run(latest.id);
+      sessions.clearBinding(input.expected.nodeId);
+      guard.rebindLifecycle(input.expected.nodeId);
+      return { ok: true };
+    };
+    return guard.ownsLifecycle(input.expected.nodeId) ? stop() : guard.lifecycle([input.expected.nodeId], stop);
   });
   const deps: SeatPoolExecutorDeps = {
     db, rigRepo, slots, jobsRepo,
@@ -347,6 +357,7 @@ function heldWorld() {
     const notes = await notesOf(m.jobId);
     await executor.idle();
     const next = await notesOf(m.jobId);
+    await executor.idle();
     return { notes, next, settled: (next.settled ?? []) as Array<{ slotNumber: number; attempt: Record<string, unknown> }> };
   };
   /** Step 1: `s1` comes back with no runtime adapter, so its pod-aware resume ends `awaiting-decision`. */
@@ -666,6 +677,93 @@ describe("seat-pool held comeback: across rig down and rig up (#3395 Piece 1)", 
   });
 });
 
+describe("seat-pool held comeback: deliberately late s2 after down (#4095)", () => {
+  it.each([false, true])("deliberately late s2, launch callback dropped=%s, reports its own stop evidence", async dropSessionCallback => {
+    const w = heldWorld({ dropSessionCallback });
+    const { m, s1, s2 } = await w.twoDrained();
+    w.hooks.adapters = logicalId => logicalId === "dev.impl-s1" ? {} : undefined;
+    let entered!: () => void, release!: () => void;
+    const launching = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const order: string[] = [];
+    w.hooks.beforeLaunch = async logicalId => {
+      if (logicalId !== "dev.impl-s2") return;
+      order.push("s2 issued"); entered();
+      await gate;
+      order.push("s2 released");
+    };
+    w.hooks.afterLaunch = logicalId => { if (logicalId === "dev.impl-s2") order.push("s2 launch returned"); };
+    await w.row(m.session);
+    let helperCompleted = false;
+    const comeback = w.comeBack(m).then(result => { helperCompleted = true; return result; });
+    await launching;
+    // Observe promise completion, without releasing or waiting for the gated launch.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const returnedBeforeSecondLaunch = helperCompleted;
+    const hold = w.slotOf(m, 1).reuseHold;
+    expect(hold).not.toBeNull();
+    expect(w.slotOf(m, 1).phase).toBe("drained");
+    const previousSession = w.latestOf(s2.nodeId).id;
+    const down = await (async () => {
+      try {
+        const result = await w.teardown.teardown(m.rigId, { force: true });
+        order.push("down completed");
+        return result;
+      } finally {
+        release();
+        await comeback;
+        await w.executor().idle();
+      }
+    })();
+    expect(down.errors, JSON.stringify(down)).toEqual([]);
+    expect(order).toEqual(["s2 issued", "down completed", "s2 released", "s2 launch returned"]);
+    const latest = w.latestOf(s2.nodeId);
+    expect(latest.id).not.toBe(previousSession);
+    const seq = (w.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE rig_id = ? AND type = 'rig.stopped'")
+      .get(m.rigId) as { seq: number }).seq;
+    const notes = await w.notesOf(m.jobId);
+    if (dropSessionCallback) {
+      expect(w.stopSeat).not.toHaveBeenCalled();
+      expect(latest.status).toBe("running");
+      expect(w.slotOf(m, 2).attemptResult).toBeNull();
+      expect(notes.settled).toContainEqual(expect.objectContaining({ slotNumber: 2,
+        attempt: expect.objectContaining({ status: "running", code: "own_session_unknown" }) }));
+      expect(JSON.stringify(notes)).not.toContain('"stop"');
+    } else {
+      const own = { nodeId: s2.nodeId, sessionId: latest.id };
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      expect(w.stopSeat.mock.calls[0]![0].expected).toEqual(own);
+      expect(JSON.parse(w.slotOf(m, 2).attemptResult!)).toEqual(own);
+      expect(w.db.prepare("SELECT status, intentionally_stopped FROM sessions WHERE id = ?").get(own.sessionId))
+        .toEqual({ status: "exited", intentionally_stopped: 1 });
+      expect(w.db.prepare("SELECT 1 FROM bindings WHERE node_id = ?").get(s2.nodeId)).toBeUndefined();
+      expect(w.panes.has(s2.session)).toBe(false);
+      expect(w.slotOf(m, 2).phase).toBe("drained");
+      expect(notes.settled).toContainEqual(expect.objectContaining({ slotNumber: 2,
+        stop: { cause: "rig_down", seq, result: "stopped" } }));
+    }
+    expect(returnedBeforeSecondLaunch).toBe(false);
+    expect(helperCompleted).toBe(true);
+    expect(w.slotOf(m, 1)).toMatchObject({ phase: "drained", reuseHold: hold });
+    const up = await w.restorer.restore(down.snapshotId!, { adapters: w.adapters, fsOps: { exists: p => fs.existsSync(p) } });
+    if (dropSessionCallback) {
+      expect(up).toMatchObject({ ok: false, code: "rig_not_stopped" });
+      expect(w.latestOf(s2.nodeId).status).toBe("running");
+      expect(w.slotOf(m, 1)).toMatchObject({ phase: "drained", reuseHold: hold });
+      return;
+    }
+    expect(up.ok, JSON.stringify(up)).toBe(true);
+    expect(up.ok ? up.result.keptDown : undefined).toContainEqual(
+      expect.objectContaining({ nodeId: s1.nodeId, reason: "drained pool agent, not started" }));
+    expect(w.sessionsOf(s1.nodeId).filter(s => s.status === "running" || s.status === "idle")).toEqual([]);
+    expect(w.slotOf(m, 1)).toMatchObject({ phase: "drained", reuseHold: hold });
+    expect(w.latestOf(m.nodeId).status).toBe("running");
+    expect(w.launchesOf("dev.impl-s1")).toBe(1);
+    expect(up.ok ? up.result.keptDown : undefined).toContainEqual(
+      expect.objectContaining({ nodeId: s2.nodeId, reason: "drained pool agent, not started" }));
+  });
+});
+
 describe("seat-pool held comeback: a later session decides (#3395 Piece 1)", () => {
   it("With `s3` free and `s1` given a running session with startup `ready` that tmux reports present, the next cycle makes `s1` `live` with no hold, surplus drains `s3`, and no row changes owner.", async () => {
     const w = heldWorld();
@@ -712,6 +810,9 @@ describe("seat-pool held comeback: a later session decides (#3395 Piece 1)", () 
     await w.row(m.session);
     await w.comeBack(m);
     w.hooks.beforeLaunch = undefined;
+    // Observe reconciliation without the pending request immediately checking snapshot eligibility again.
+    for (const row of w.queue.list({ destinationSession: m.session, state: "pending" }))
+      w.queue.claim({ qitemId: row.qitemId, destinationSession: m.session });
     expect(w.holdOf(m, 1)).toMatchObject({ code: "snapshot_not_found" });
     w.personSession(s1.nodeId, `dev-impl-s1@${RIG}`, "exited", "failed");
     let notes = await w.notesOf(m.jobId);
@@ -722,6 +823,8 @@ describe("seat-pool held comeback: a later session decides (#3395 Piece 1)", () 
     // `ready` before it ended makes it eligible.
     const v = heldWorld();
     const held = await v.heldS1();
+    for (const row of v.queue.list({ destinationSession: held.m.session, state: "pending" }))
+      v.queue.claim({ qitemId: row.qitemId, destinationSession: held.m.session });
     const hold = v.holdOf(held.m, 1);
     v.personSession(held.s1.nodeId, `dev-impl-s1@${RIG}`, "exited", "failed");
     notes = await v.notesOf(held.m.jobId);
