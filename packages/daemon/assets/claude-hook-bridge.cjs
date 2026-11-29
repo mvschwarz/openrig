@@ -687,6 +687,16 @@ async function conversationWaiter({ input = {}, out = process.stderr, deps = {} 
   return 0;
 }
 
+/** The latest attempt is only a reservation until its launcher confirms spawn. Pending attempts retain the actual
+ * confirmed predecessor, so callbacks never need a compare-then-overwrite of the shared pointer. */
+function codexWatcherOwner(state) {
+  const pointer = state.read("watcher-owner.json", {});
+  const latest = typeof pointer.file === "string" ? pointer.file : "";
+  const pending = !!pointer.pending && !state.exists(`spawned-${latest}`);
+  const serving = pending ? (typeof pointer.previous === "string" ? pointer.previous : "") : latest;
+  return { latest, serving, pending };
+}
+
 /** Codex SessionStart (async): one detached watcher per session. A resumed, cleared or compacted session keeps the live one. */
 function codexStart({ input = {}, deps = {} } = {}) {
   const env = deps.env ?? process.env;
@@ -697,9 +707,7 @@ function codexStart({ input = {}, deps = {} } = {}) {
   const now = deps.now ?? Date.now;
   const ended = state.exists("stop.json");
   state.remove("stop.json");
-  const priorOwner = state.read("watcher-owner.json", {});
-  const pointed = priorOwner.file;
-  const owner = typeof pointed === "string" ? pointed : "";
+  const { latest, serving: owner } = codexWatcherOwner(state);
   const current = owner ? state.read(owner, {}) : {};
   // A restart may resume before the old watcher exits. Keep it only while it belongs to this server, and never after
   // SessionEnd: otherwise the next tick sees the old Codex die and leaves the resumed chat without its wake.
@@ -718,16 +726,13 @@ function codexStart({ input = {}, deps = {} } = {}) {
   if (!published?.ok) state.log(`owner pointer not written: ${published?.detail ?? "unknown write failure"}`);
   // If publication failed, an unchanged predecessor is not proof that this new watcher was superseded.
   // A later distinct publication still supersedes it. Broken storage can leave overlapping helpers until then.
-  const unpublishedOwner = published?.ok ? "" : owner;
+  const unpublishedOwner = published?.ok ? "" : latest;
   const spawn = deps.spawn ?? require("node:child_process").spawn;
-  // Keep the predecessor serving until Node confirms the spawn. On error restore only this attempt's pointer:
-  // another SessionStart may already have published a newer owner.
+  // A callback writes only its own confirmation. Failure leaves the last confirmed predecessor serving, even
+  // through overlapping pending attempts. Neither callback can overwrite a newer launcher's pointer.
   const failed = (error) => {
-    if (published?.ok && state.read("watcher-owner.json", {}).file === watcherFile) {
-      if (owner) state.publish("watcher-owner.json", priorOwner);
-      else state.remove("watcher-owner.json");
-    }
-    state.log(`watcher spawn failed: ${oneLine(error?.message)}`);
+    const current = state.read("watcher-owner.json", {}).file === watcherFile;
+    state.log(`watcher spawn failed: ${oneLine(error?.message)}; ${current ? "predecessor retained" : "superseded attempt"}`);
   };
   let child;
   try {
@@ -735,12 +740,10 @@ function codexStart({ input = {}, deps = {} } = {}) {
       String(codex?.pid || 0), codex?.start ?? "", watcherFile, unpublishedOwner], { detached: true, stdio: "ignore", env, cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : undefined });
   } catch (error) { failed(error); return 0; }
   const spawned = () => {
-    if (published?.ok) {
-      if (state.read("watcher-owner.json", {}).file !== watcherFile) return;
-      state.publish("watcher-owner.json", { file: watcherFile });
-    }
-    // Transitional signal for a pre-fix watcher. Modern children never consult this record.
-    state.write("watcher.json", { pid: child.pid, beat: now(), codexPid: codex?.pid || 0, codexPidStart: codex?.start ?? "" });
+    if (published?.ok && state.read("watcher-owner.json", {}).file !== watcherFile) return;
+    const confirmed = state.publish(`spawned-${watcherFile}`, { pid: child.pid });
+    if (!confirmed.ok) state.log(`spawn confirmation not written: ${confirmed.detail}`);
+    // No shared legacy-record write: an old callback could otherwise stop a still-serving pre-fix helper.
     state.log(`started watcher ${child.pid}`);
   };
   if (child.once) { child.once("error", failed); child.once("spawn", spawned); }
@@ -834,18 +837,18 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
   };
   let ownerWarning = false, heartbeatWarning = false;
   const owns = () => {
-    const publication = state.read("watcher-owner.json", {});
-    const owner = typeof publication.file === "string" ? publication.file : "";
-    if (publication.pending && publication.previous === watcherFile
-      && (watcherFile || state.read("watcher.json", {}).pid === me)) return true;
+    const { latest: owner, serving, pending } = codexWatcherOwner(state);
     if (!watcherFile) return !owner && state.read("watcher.json", {}).pid === me;
+    if (owner === watcherFile || serving === watcherFile) return true;
+    // A stale fallback snapshot must not retire a confirmed helper while the latest attempt is still pending.
+    if (pending && state.exists(`spawned-${watcherFile}`)) return true;
     if (!owner || owner === unpublishedOwner) {
       if (!ownerWarning) state.log(!owner ? "owner pointer unavailable; keeping wake"
         : "owner pointer publication failed; keeping wake until a newer owner is published");
       ownerWarning = true;
       return true;
     }
-    return owner === watcherFile;
+    return false;
   };
   const finish = (why) => {
     state.log(why);

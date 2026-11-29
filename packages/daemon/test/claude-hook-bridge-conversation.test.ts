@@ -848,21 +848,56 @@ describe("restart recovery:", () => {
       codexPidStart: child.args[5]!, watcherFile: child.args[6], unpublishedOwner: child.args[7], deps: { env: env(), pid: child.pid,
         ...clock(), rig: fakeRig().rig, alive: () => true, read: () => child.server, ...extra } });
   }
-  it("CR spawn error: the prior watcher serves while startup is pending and remains the owner on error", async () => {
+  it.each(["newer first", "older first"])("CR pending overlap: the live predecessor serves before and after both errors (%s)", async order => {
     const prior = started(77, oldServer);
-    const priorOwner = JSON.parse(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).file;
+    const first = Object.assign(new EventEmitter(), { pid: undefined, unref() {} });
+    const second = Object.assign(new EventEmitter(), { pid: undefined, unref() {} });
+    for (const child of [first, second]) bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => child } });
+    const pending = [question()]; const queued: string[] = []; let waits = 0;
+    await watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending }).rig,
+      queue: (text: string) => { queued.push(text); return { ok: true }; }, sleep: async () => {
+        if (++waits === 1) {
+          for (const child of order === "newer first" ? [second, first] : [first, second]) expect(child.emit("error", new Error("fixture spawn failure"))).toBe(true);
+          pending[0] = question({ qitemId: "qitem-after-errors" });
+        } else bridge.codexEnd({ input: startInput, deps: { env: env() } });
+      } });
+    expect(queued).toHaveLength(2);
+    expect(queued[1]).toContain("qitem-after-errors");
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("watcher spawn failed: fixture spawn failure");
+  });
+
+  it("CR late reservation: a helper already serving survives an older fallback snapshot and failed spawn", async () => {
+    const prior = started(77, oldServer);
+    let resumePrior!: () => void;
+    const priorQueue = vi.fn(() => ({ ok: true }));
+    const priorRun = watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question({ qitemId: "qitem-prior" })] }).rig,
+      queue: priorQueue, sleep: () => new Promise<void>(resolve => { resumePrior = resolve; }) });
+    expect(priorQueue).toHaveBeenCalledTimes(1);
+    const confirmed = Object.assign(new EventEmitter(), { pid: 88, unref() {} }); let args: string[] = [];
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true,
+      spawn: (_command: string, values: string[]) => { args = values; recordReadyWatcher(values, 88); return confirmed; } } });
+    let delayed!: { name: string; value: unknown };
     const failed = Object.assign(new EventEmitter(), { pid: undefined, unref() {} });
-    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => failed } });
-    const queued: string[] = [];
-    await watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig,
-      queue: (text: string) => { queued.push(text); return { ok: true }; },
-      sleep: async () => {
-        expect(() => failed.emit("error", new Error("fixture spawn failure"))).not.toThrow();
-        expect(JSON.parse(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).file).toBe(priorOwner);
-        bridge.codexEnd({ input: startInput, deps: { env: env() } });
+    // Pause the old launcher's publication after it derived A as fallback, before its atomic rename.
+    bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => failed,
+      publish: (name: string, value: unknown) => { delayed = { name, value }; return { ok: true }; } } });
+    confirmed.emit("spawn");
+    resumePrior(); await priorRun; // A observes confirmed B and retires before the delayed publication.
+    const pending = [question({ qitemId: "qitem-before-late-publication" })]; const queued: string[] = [];
+    let resumeServing!: () => void; let waits = 0;
+    const servingRun = watchStarted({ pid: 88, server: newServer, args }, {
+      rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending }).rig,
+      queue: (text: string) => { queued.push(text); return { ok: true }; }, sleep: () => {
+        if (++waits === 1) return new Promise<void>(resolve => { resumeServing = resolve; });
+        bridge.codexEnd({ input: startInput, deps: { env: env() } }); return Promise.resolve();
       } });
     expect(queued).toHaveLength(1);
-    expect(readFileSync(stateFile("wake.log", "codex"), "utf8")).toContain("watcher spawn failed: fixture spawn failure");
+    writeFileSync(stateFile(delayed.name, "codex"), JSON.stringify(delayed.value));
+    expect(() => failed.emit("error", new Error("late failed launch"))).not.toThrow();
+    pending[0] = question({ qitemId: "qitem-after-late-failure" });
+    resumeServing(); await servingRun;
+    expect(queued).toHaveLength(2);
+    expect(queued[1]).toContain("qitem-after-late-failure");
   });
 
   it("CR spawn error: a failed older attempt never overwrites a newer owner", () => {
@@ -876,14 +911,16 @@ describe("restart recovery:", () => {
     expect(currentWatcher().pid).toBe(99);
   });
 
-  it("CR spawn confirmation: a successful replacement commits ownership and an older confirmation cannot displace it", () => {
-    started(77, oldServer);
+  it("CR spawn confirmation: a successful replacement commits ownership and an older confirmation cannot displace it", async () => {
+    const prior = started(77, oldServer);
     const child = Object.assign(new EventEmitter(), { pid: 88, unref() {} });
     bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true, spawn: () => child } });
-    expect(JSON.parse(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).pending).toBe(true);
     child.emit("spawn");
-    expect(JSON.parse(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).pending).toBeUndefined();
-    expect(JSON.parse(readFileSync(stateFile("watcher.json", "codex"), "utf8")).pid).toBe(88);
+    const queue = vi.fn(() => ({ ok: true })); let waits = 0;
+    await watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig, queue,
+      sleep: async () => { waits++; bridge.codexEnd({ input: startInput, deps: { env: env() } }); } });
+    expect(queue).not.toHaveBeenCalled();
+    expect(waits).toBe(0);
     const late = Object.assign(new EventEmitter(), { pid: 89, unref() {} });
     bridge.codexStart({ input: startInput, deps: { env: env(), codex: oldServer, alive: () => false, spawn: () => late } });
     started(99, newServer);
@@ -893,12 +930,14 @@ describe("restart recovery:", () => {
     expect(currentWatcher().pid).toBe(99);
   });
 
-  it("CR spawn error: a synchronous spawn failure restores the prior owner", () => {
-    started(77, oldServer);
-    const owner = readFileSync(stateFile("watcher-owner.json", "codex"), "utf8");
+  it("CR spawn error: a synchronous spawn failure leaves the prior helper serving", async () => {
+    const prior = started(77, oldServer);
     expect(() => bridge.codexStart({ input: startInput, deps: { env: env(), codex: newServer, alive: () => true,
       spawn: () => { throw new Error("synchronous failure"); } } })).not.toThrow();
-    expect(readFileSync(stateFile("watcher-owner.json", "codex"), "utf8")).toBe(owner);
+    const queue = vi.fn(() => ({ ok: true }));
+    await watchStarted(prior, { rig: fakeRig({ goals: [goal(`codex:${SESSION}`)], pending: [question()] }).rig, queue,
+      sleep: async () => { bridge.codexEnd({ input: startInput, deps: { env: env() } }); } });
+    expect(queue).toHaveBeenCalledTimes(1);
   });
 
   it("CR ownership: an old heartbeat cannot overwrite a replacement published during its process check", async () => {
