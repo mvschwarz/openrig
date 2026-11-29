@@ -311,7 +311,7 @@ function stopWorld() {
   const launchOne = (rigId: string, logicalId: string, opts: ComebackLaunchOpts) =>
     restorer.launchSingleNode(rigId, logicalId, { ...opts, adapters: { "claude-code": claude } });
   return {
-    db, bus, rigRepo, jobsRepo, slots, sessions, panes, tmux, upTmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback, clock, snapshotRepo,
+    db, bus, rigRepo, jobsRepo, slots, sessions, panes, tmux, upTmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback, clock, snapshotRepo, snapshotCapture,
     model, notesOf, slotsOf, nodeOf, events, down, up, launchOne, runningAgents, restart, composeComeback, sessionOf, latestOf, attemptResult, room, everyStopExpected,
     deps: () => proc.deps, executor: () => proc.executor,
   };
@@ -452,6 +452,332 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     expect(w.runningAgents(m.rigId)).toBe(1);
     expect((await w.notesOf(m.jobId)).held).toBeUndefined();
     expect(w.everyStopExpected()).toBe(true);
+  });
+
+  /** An agent's session ends outside the pool, with no `rig down`: its latest session `exited` and, unless `keepPane` (its
+   *  process exited, its tmux session still there), its pane gone. */
+  function endOutsideThePool(w: ReturnType<typeof stopWorld>, nodeId: string, keepPane = false) {
+    const session = w.latestOf(nodeId)!;
+    if (!keepPane) w.panes.delete(session.name);
+    w.db.prepare("UPDATE sessions SET status = 'exited' WHERE id = ?").run(session.id);
+    return session.id;
+  }
+
+  /** The pool's one agent added and settled `live` and running, then its session ended outside the pool (see
+   *  endOutsideThePool). With `snapshot`, a capture while it ran holds it for a comeback. */
+  async function agentGoneOutsideThePool(w: ReturnType<typeof stopWorld>, m: { rigId: string; nodeId: string; jobId: string }, snapshot: boolean, keepPane = false) {
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+    if (snapshot) w.snapshotCapture.captureSnapshot(m.rigId, "manual");
+    return { agent, sessionId: endOutsideThePool(w, agent.id, keepPane) };
+  }
+
+  /** The comeback's real select and launch (`launchSingleNode` with the chosen snapshot), composed. */
+  function realComeback(w: ReturnType<typeof stopWorld>) {
+    w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId));
+    w.comeback.launch.mockImplementation((rigId: string, logicalId: string, opts: ComebackLaunchOpts) => w.launchOne(rigId, logicalId, opts));
+    w.composeComeback();
+  }
+
+  /** Each slot's number, phase and reuse hold code. */
+  const rowsOf = (w: ReturnType<typeof stopWorld>, m: { nodeId: string }) =>
+    w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold === null ? null : JSON.parse(s.reuseHold).code]);
+
+  /** The block re-applied with `drain` set, as a re-apply stores it. */
+  const setDrain = (w: ReturnType<typeof stopWorld>, m: { nodeId: string }, drain: boolean) => {
+    const stored = w.rigRepo.getNodePool(m.nodeId);
+    if (!stored || !("spec" in stored)) throw new Error("no stored spec");
+    w.rigRepo.setNodePool(m.nodeId, { spec: { ...stored.spec, drain } });
+    reconcileSeatPoolNode({ db: w.db, rigRepo: w.rigRepo, jobsRepo: w.jobsRepo, warn: vi.fn() }, m.nodeId);
+  };
+
+  /** The clock once the cooldown (`cooldown_s`, 60 by default) since slot `n`'s last change has passed. */
+  const pastCooldownOf = (w: ReturnType<typeof stopWorld>, m: { nodeId: string }, n: number) => {
+    w.clock.now = new Date(Date.parse(w.slots.forModel(m.nodeId).find((s) => s.slotNumber === n)!.phaseChangedAt) + 60_000);
+  };
+
+  it("A pool of one whose only agent's session ends outside the pool, with no `rig down`, gets back to one agent: the slot is `drained` by the confirmed absence, takes no room, and once the cooldown since that drain has passed the pool brings the agent back from a capture that holds its node.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId));
+    w.comeback.launch.mockImplementation((rigId: string, logicalId: string, opts: ComebackLaunchOpts) => w.launchOne(rigId, logicalId, opts));
+    w.composeComeback();
+    const { agent, sessionId } = await agentGoneOutsideThePool(w, m, true);
+    expect(w.room(m.nodeId, 1)).toBe(0);
+
+    // the next evaluation confirms the absence with the checked stop for the recorded session, and frees the room
+    const drained = await w.notesOf(m.jobId);
+    expect(drained.drains).toEqual([expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) })]);
+    expect(w.stopSeat).toHaveBeenCalledTimes(1);
+    expect(w.stopSeat.mock.calls[0]![0].expected).toEqual({ nodeId: agent.id, sessionId });
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
+    expect(w.room(m.nodeId, 1)).toBe(1);
+    // the `drained` change is the step the cooldown (`cooldown_s`, 60 by default) counts from
+    const stepMs = Date.parse(w.slots.forModel(m.nodeId)[0]!.phaseChangedAt);
+    w.clock.now = new Date(stepMs + 59_000);
+    const cooling = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(cooling.add).toBeUndefined();
+    expect(w.runningAgents(m.rigId)).toBe(0);
+    // once it has passed, the pool is back at its `min`: a comeback of slot 1, from the capture that holds its node
+    w.clock.now = new Date(stepMs + 60_000);
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.nodeId === agent.id, s.reuseHold])).toEqual([[1, "live", true, null]]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+    expect(w.everyStopExpected()).toBe(true);
+  });
+
+  it("An agent whose session ended outside the pool, drained with no snapshot to bring it back, keeps its room under `max` for a new number, as the `live` slot it was did on main: once the cooldown has passed the add takes `-s2`, and once `-s2` ends the same way, no `-s3` is taken and the notes name the slot.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 2, min: 1 });
+    realComeback(w);
+    const { agent } = await agentGoneOutsideThePool(w, m, false);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+
+    // the comeback of slot 1 finds no snapshot that holds its node; slot 1 keeps one room of two, so `-s2` is taken
+    pastCooldownOf(w, m, 1);
+    const first = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    expect((first.add as Record<string, unknown>).goneAgent).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"], [2, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+
+    // `-s2` ends outside the pool too, with no snapshot: the two gone slots fill `max`
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s2")!.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"], [2, "drained", null]]);
+    pastCooldownOf(w, m, 2);
+    const held = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"], [2, "drained", "no_qualifying_snapshot"]]);
+    expect((held.add as Record<string, unknown>).held).toBe("held: slot 1 drained after its session ended outside the pool, with no snapshot to bring it back, keeps its room under max");
+    expect((held.add as Record<string, unknown>).goneAgent).toMatchObject({ slotNumber: 1, nodeId: agent.id, stop: { result: "absent", code: "session_not_live" }, reuseHold: { code: "no_qualifying_snapshot" } });
+    expect(w.nodeOf(m.rigId, "dev.impl-s3")).toBeUndefined();
+    // and keeps holding it in the next evaluation
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(w.nodeOf(m.rigId, "dev.impl-s3")).toBeUndefined();
+    expect(w.runningAgents(m.rigId)).toBe(0);
+  });
+
+  it("A pool below its `min` whose agent's session ended outside the pool, with no snapshot to bring it back, still takes a new number within `max`: on `max: 3`, `min: 2`, once the cooldown has passed the add takes `-s3`, and two agents run, as on main, where `-s3` was taken in the evaluation that found `-s2` gone, with no cooldown.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 3, min: 2 });
+    realComeback(w);
+    for (let i = 0; i < 4 && w.runningAgents(m.rigId) < 2; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(2);
+
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s2")!.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", null]]);
+    pastCooldownOf(w, m, 2);
+    const notes = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    expect((notes.add as Record<string, unknown>).held).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", "no_qualifying_snapshot"], [3, "live", null]]);
+    expect(w.nodeOf(m.rigId, "dev.impl-s3")).toBeDefined();
+    expect(w.runningAgents(m.rigId)).toBe(2);
+  });
+
+  it("A gone slot's room under `max` counts with the slots that take room: on `max: 2`, `min: 2`, with `-s1` running and `-s2` ended outside the pool with no snapshot to bring it back, no `-s3` is taken, so the gone slot and the running agent fill `max` together, as the dead `-s2` did while `live` on main.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 2, min: 2 });
+    realComeback(w);
+    for (let i = 0; i < 4 && w.runningAgents(m.rigId) < 2; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null]]);
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s2")!.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", null]]);
+    pastCooldownOf(w, m, 2);
+    const held = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", "no_qualifying_snapshot"]]);
+    expect((held.add as Record<string, unknown>).held).toBe("held: slot 2 drained after its session ended outside the pool, with no snapshot to bring it back, keeps its room under max");
+    expect(w.nodeOf(m.rigId, "dev.impl-s3")).toBeUndefined();
+    expect(w.runningAgents(m.rigId)).toBe(1);
+  });
+
+  it("Gone slots with no snapshot count with the slots an add reserves in the same evaluation: on `max: 4`, `min: 3`, once `-s2` and `-s3` end with no snapshot, the add takes `-s4` and never `-s5`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 4, min: 3 });
+    realComeback(w);
+    for (let i = 0; i < 6 && w.runningAgents(m.rigId) < 3; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null], [3, "live", null]]);
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s2")!.id);
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s3")!.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", null], [3, "drained", null]]);
+    pastCooldownOf(w, m, 3);
+    for (let i = 0; i < 3; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    expect(w.nodeOf(m.rigId, "dev.impl-s4")).toBeDefined();
+    expect(w.nodeOf(m.rigId, "dev.impl-s5")).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", "no_qualifying_snapshot"], [3, "drained", "no_qualifying_snapshot"], [4, "live", null]]);
+  });
+
+  it("Under `drain`, an agent whose session ends outside the pool is drained as any other, with no gone mark, as on main: once the drain is lifted and the cooldown has passed, a `max: 1` pool with no snapshot to bring it back takes `-s2`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    setDrain(w, m, true);
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s1")!.id);
+    await w.notesOf(m.jobId);
+    const slot = w.slots.forModel(m.nodeId)[0]!;
+    expect(slot.phase).toBe("drained");
+    expect(w.slots.stopOutcome(slot.slotId)?.["gone"]).toBeUndefined();
+
+    setDrain(w, m, false);
+    pastCooldownOf(w, m, 1);
+    for (let i = 0; i < 4; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeDefined();
+    expect(w.runningAgents(m.rigId)).toBe(1);
+  });
+
+  it("A drain clears the gone mark an earlier drain wrote: an agent that ended outside the pool with no snapshot holds the only room of a `max: 1` pool until `drain: true` is applied and lifted; then, once the cooldown has passed, the pool takes `-s2`, as on main.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s1")!.id);
+    for (let i = 0; i < 2; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    pastCooldownOf(w, m, 1);
+    for (let i = 0; i < 2; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeUndefined();
+
+    setDrain(w, m, true);
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    setDrain(w, m, false);
+    pastCooldownOf(w, m, 1);
+    for (let i = 0; i < 4; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeDefined();
+    expect(w.runningAgents(m.rigId)).toBe(1);
+  });
+
+  it("A gone agent's slot whose comeback was held for another reason (`conflicting_occupants`) keeps no room under `max` for a new number: only `no_qualifying_snapshot` does, so on `max: 1`, once the cooldown has passed, the add takes `-s2`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => {
+      const s = w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId);
+      return { ...s, chosen: null, conflict: { snapshotId: "snap-x", candidateIds: ["a", "b"] } };
+    });
+    w.comeback.launch.mockImplementation((rigId: string, logicalId: string, opts: ComebackLaunchOpts) => w.launchOne(rigId, logicalId, opts));
+    w.composeComeback();
+    await agentGoneOutsideThePool(w, m, false);
+    await w.notesOf(m.jobId);
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase])).toEqual([[1, "drained"]]);
+    w.clock.now = new Date(Date.parse(w.slots.forModel(m.nodeId)[0]!.phaseChangedAt) + 60_000);
+    const notes = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(JSON.parse(w.slots.forModel(m.nodeId)[0]!.reuseHold!).code).toBe("conflicting_occupants");
+    expect((notes.add as Record<string, unknown> | undefined)?.goneAgent).toBeUndefined();
+    expect(w.slots.forModel(m.nodeId)).toHaveLength(2);
+  });
+
+  it("A gone agent whose first stop is unconfirmed after a kill attempt keeps its mark through the stop again: its slot is `drained` with its stop marked gone, and with no snapshot to bring it back it keeps the only room under `max: 1`, so no `-s2` is taken.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    const uncertain = { ok: false as const, code: "stop_uncertain", message: "Checked stop did not complete: the kill was not confirmed.", partialEffect: true };
+    let once = true;
+    w.stopHooks.result = () => { if (!once) return undefined; once = false; return uncertain; };
+    // its process exited, its tmux session still there: the stop tries the kill
+    const { agent } = await agentGoneOutsideThePool(w, m, false, true);
+    await w.notesOf(m.jobId);
+    const slot = w.slots.forModel(m.nodeId)[0]!;
+    expect(slot.phase).toBe("draining");
+    expect(w.slots.stopOutcome(slot.slotId)).toMatchObject({ result: "unconfirmed", code: "stop_uncertain", partialEffect: true, gone: true });
+
+    // the next cycle stops the same session again, and the kill succeeds
+    await w.notesOf(m.jobId);
+    expect(w.stopSeat).toHaveBeenCalledTimes(2);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+    expect(w.slots.stopOutcome(slot.slotId)).toMatchObject({ result: "stopped", gone: true });
+
+    pastCooldownOf(w, m, 1);
+    const held = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"]]);
+    expect((held.add as Record<string, unknown>).goneAgent).toMatchObject({ slotNumber: 1, nodeId: agent.id, stop: { result: "stopped" } });
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeUndefined();
+    expect(w.everyStopExpected()).toBe(true);
+  });
+
+  it("A gone agent whose unconfirmed stop is tried again after `drain: true` was applied is drained with no gone mark: once the drain is lifted and the cooldown has passed, a `max: 1` pool with no snapshot to bring it back takes `-s2`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    const uncertain = { ok: false as const, code: "stop_uncertain", message: "Checked stop did not complete: the kill was not confirmed.", partialEffect: true };
+    let once = true;
+    w.stopHooks.result = () => { if (!once) return undefined; once = false; return uncertain; };
+    await agentGoneOutsideThePool(w, m, false, true);
+    await w.notesOf(m.jobId);
+    const slot = w.slots.forModel(m.nodeId)[0]!;
+    expect(slot.phase).toBe("draining");
+    expect(w.slots.stopOutcome(slot.slotId)).toMatchObject({ result: "unconfirmed", partialEffect: true, gone: true });
+
+    // the drain is applied, and the stop again under it succeeds
+    setDrain(w, m, true);
+    await w.notesOf(m.jobId);
+    expect(w.stopSeat).toHaveBeenCalledTimes(2);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+    expect(w.slots.stopOutcome(slot.slotId)).toMatchObject({ result: "stopped" });
+    expect(w.slots.stopOutcome(slot.slotId)?.["gone"]).toBeUndefined();
+
+    setDrain(w, m, false);
+    pastCooldownOf(w, m, 1);
+    for (let i = 0; i < 4; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeDefined();
+    expect(w.runningAgents(m.rigId)).toBe(1);
   });
 
   it("Variant with the node already created: the down waits for the launch's lease and kills the session first, the pool's stop gets `session_not_live`, and the slot is `drained`, its session stopped on purpose by the down, and is reported `absent`, not as a successful stop.", async () => {

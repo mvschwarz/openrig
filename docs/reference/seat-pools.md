@@ -137,7 +137,10 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
     slot and its reuse hold, with no limit on how many; when no add runs (the pool is at its target or at `max`, or
     inside a cooldown), the hold shows only in that slot's `reuseHold` under `slots`. Rows still move, and the other
     eligible `drained` slots still come back, outside a cooldown. An ordinary `drained` slot, a comeback's reuse hold
-    and an `unknown` add hold no new number.
+    and an `unknown` add hold no new number. The one exception, unless a drain (`drain: true` or `pool: {}`) drained
+    it or has run since: a slot drained after its agent's session ended outside the pool whose comeback found no
+    qualifying snapshot keeps its room under `max` for a new number (see *A `live` agent whose session ended outside
+    the pool*).
 - **Latency.** The job runs every 60 seconds, so a row that has waited `dispatch_after_s` is considered by the next
   evaluation, up to one more interval later, before it is moved and before an agent is added. That is not a dispatch
   deadline: a row moves only to an agent that is
@@ -261,11 +264,41 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
   - every evaluation reports a slot's reuse hold with the slot;
   - a held `live` slot takes room under `max` like any agent: when held `live` agents take all the room under `max`,
     the pool adds nothing and moves no row until a later change on one of them ends its hold.
+- **A `live` agent whose session ended outside the pool.** In any pool, draining or not, a `live` agent with no reuse
+  hold and no work (no open row, no held message) whose latest session ended without the pool stopping it (it
+  `exited`, or someone killed it and its node's executor is confirmed stopped), and that no restore relaunched, gives
+  its room back. Under the model's custody lease its slot goes to `draining`; then, under the agent's lifecycle lease,
+  the checked stop for the session the evaluation read, with no capture, confirms it. The result is reported under
+  `stop.result` as for a drain: `absent` when tmux confirms the session gone (a confirmed absence, not a stop; the
+  pool does not say what ended it), or `stopped` when the stop succeeded. Either leaves the slot `drained` and
+  eligible, with no hold: it no longer takes room under `max` (on a `max: 1` pool, the only room), the pool can bring
+  it back or add another agent within `max`, and the change counts as a drain step for `cooldown_s`, so the pool's
+  next comeback or new number waits for that cooldown (on main, with room left under `max`, the evaluation that found
+  the agent gone already took a new number). That drain captures nothing, so when no snapshot qualifies for a comeback
+  of the slot, the slot is held `no_qualifying_snapshot` and keeps its room under `max` for a new number, as the
+  `live` slot it was did (a drain, `drain: true` or `pool: {}`, drains that slot as any slot, as on main): while such
+  slots and the slots that take room fill `max`, no new number is taken, and the add reports `add.held` (`held: slot
+  <n> drained after its session ended outside the pool, with no snapshot to bring it back, keeps its room under max`)
+  and `add.goneAgent` (the slot, its node, the stop's result and its reuse hold). An agent that keeps exiting after it
+  starts, with no snapshot to bring it back, therefore takes at most `max` nodes. A later change on its node ends the
+  hold (see *A held slot and a later change*), and only an operator makes one: `rig up` keeps a drained pool agent
+  down, so the hold lasts until someone relaunches that agent by hand or removes its node. With a qualifying snapshot,
+  the same agent is brought back after each cooldown instead; a comeback clears the gone mark, so one that is refused,
+  or settles not running with nothing running, leaves the slot `drained` under its own hold, which gives its room back
+  as a planner-drained slot does, and the pool can take a new number for it. This includes a free agent an operator
+  stopped with `rig seat stop`: the stop marks its session `exited`, so its slot is drained like any other here (on
+  main it stayed `live` and waited for the agent), and when the pool's target calls for an agent the comeback can
+  relaunch it. To keep a pool agent down, stop the job or lower `max` so no room is left for it; a lower `min` keeps
+  it down only while demand stays below it. A row or a held message that reaches it, a relaunch, or its recorded
+  status back to running before the stop leaves the slot `live`, and nothing is stopped. A status that doesn't prove
+  the session gone (for example `unknown`, or a session still starting) is not gone: nothing is stopped, the slot
+  stays `live` and keeps its room, and each evaluation reports it under `drains` with `outcome: skipped` and the code
+  `not_confirmed_gone`. A held `live` slot is not read this way: only a later change on its node ends its hold (see *A
+  held slot and a later change*).
 - **After `pool: {}`.** Clearing the block on re-apply leaves the job running: it drains the free agents with the
   block it was last ensured with (`context.pool`), leaves busy agents `live` until they are free, and ends
-  (`terminal`) once every agent is `drained` and the block is still absent. A `live` agent positively gone (its latest
-  session `exited`, or its node confirmed stopped) with no work is drained by the checked stop for its recorded session,
-  with no capture; an unknown or stale status is not gone.
+  (`terminal`) once every agent is `drained` and the block is still absent. A `live` agent whose session ended outside
+  the pool is drained as in any pool, above; an unknown or stale status is not gone.
 - **Holds.** The whole pool is held, and nothing is moved, drained, added or brought back, while:
   - the job is not `active` (stopped by an operator, or ended);
   - the stored block can't be read (the notes carry an advisory; nothing is removed);

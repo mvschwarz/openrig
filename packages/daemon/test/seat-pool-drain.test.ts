@@ -15,7 +15,8 @@ import type { SeatPoolSpec } from "../src/domain/seat-pool-spec.js";
 import { WatchdogJobsRepository, type WatchdogJob } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
-import { makeSeatPoolPolicy } from "../src/domain/policies/seat-pool.js";
+import { makeSeatPoolPolicy, seatPoolRoom, type SeatPoolAgentFacts } from "../src/domain/policies/seat-pool.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { reconcileSeatPoolNode } from "../src/domain/seat-pool-registration.js";
 import {
   makeSeatPoolExecutor,
@@ -704,6 +705,8 @@ describe("seat-pool drain: the capture and the confirmed stop (#3395 Piece 1)", 
       expect(w.phases(m)).toEqual(["drained"]);
       expect(w.stopSeat).toHaveBeenCalledTimes(2);
       expect(w.stopSeat.mock.calls[1]![0]).toMatchObject({ seatRef: s1.session, expected: { nodeId: s1.nodeId, sessionId: session.id } });
+      // a planner drain's stop again carries no gone mark
+      expect(w.slots.stopOutcome(w.slots.forModel(m.nodeId)[0]!.slotId)?.["gone"]).toBeUndefined();
       // stopped again, never captured again
       expect(w.captures).toHaveLength(1);
     } finally {
@@ -939,6 +942,147 @@ describe("seat-pool drain: after `pool: {}` (#3395 Piece 1)", () => {
       expect((out.outcome as { notes: Record<string, unknown> }).notes).toMatchObject({ block: "stored" });
       expect((out.outcome as { notes: Record<string, unknown> }).notes).not.toHaveProperty("removal");
       expect(w.jobsRepo.getByIdOrThrow(job.jobId).state).toBe("active");
+    } finally {
+      w.db.close();
+    }
+  });
+});
+
+describe("seat-pool: a live agent whose session ended outside the pool (#3395 Piece 1)", () => {
+  const ONE: SeatPoolSpec = { ...SPEC, max: 1, min: 1 };
+  /** The room left under `max`, as the planner counts it: every slot but a `drained` one takes room. */
+  const roomOf = (w: ReturnType<typeof drainWorld>, m: Model) =>
+    seatPoolRoom(ONE, w.slots.forModel(m.nodeId).map((s) => ({ phase: s.phase }) as SeatPoolAgentFacts));
+
+  it("In a pool that isn't draining, a `live` agent with no hold whose session exited outside the pool is stopped by the checked stop for its recorded session, with no capture: `absent` is reported, the slot is `drained` and no longer takes the only room under `max: 1`.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      w.sessions.updateStatus(sessionId, "exited");
+      w.stopResults.push({ ok: false, code: "session_not_live", message: "The session is not live." });
+      expect(roomOf(w, m)).toBe(0);
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, session: s1.session, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) }),
+      ]);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      expect(w.stopSeat.mock.calls[0]![0].expected).toEqual({ nodeId: s1.nodeId, sessionId });
+      expect(w.captures).toHaveLength(0);
+      expect(w.phases(m)).toEqual(["drained"]);
+      expect(w.slots.forModel(m.nodeId)[0]!.reuseHold).toBeNull();
+      expect(roomOf(w, m)).toBe(1);
+      expect(w.jobsRepo.getByIdOrThrow(job.jobId).state).toBe("active");
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent with no hold whose session exited outside the pool but whose checked stop succeeds is reported `stopped`, not `absent`, and its slot is `drained` and frees the only room under `max: 1`.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      w.sessions.updateStatus(sessionId, "exited");
+      // no queued result: the stop finds the recorded session and stops it
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, session: s1.session, outcome: "drained", phase: "drained", stop: { cause: "drain", result: "stopped" } }),
+      ]);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      expect(w.stopSeat.mock.calls[0]![0].expected).toEqual({ nodeId: s1.nodeId, sessionId });
+      expect(w.captures).toHaveLength(0);
+      expect(w.phases(m)).toEqual(["drained"]);
+      expect(roomOf(w, m)).toBe(1);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent with no hold whose node's executor is confirmed stopped, its recorded status still running, is drained the same way: the stop confirms the absence and the slot frees its room.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      new SeatIdentityStore(w.db).upsert({
+        nodeId: s1.nodeId, sessionName: s1.session, verdict: "pane_missing", reason: "pane_exited", evidenceSource: "tmux_session",
+        evidence: { registeredPane: null, observedPid: null, observedCommand: null, matchedLayer: null },
+        observedAt: new Date(Date.now() + 1000).toISOString(),
+      });
+      w.stopResults.push({ ok: false, code: "session_not_live", message: "The session is not live." });
+
+      const notes = await w.cycle(job.jobId);
+      expect(w.latestOf(s1.nodeId)!.status).toBe("running");
+      expect(notes.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, session: s1.session, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) }),
+      ]);
+      expect(w.stopSeat.mock.calls[0]![0].expected).toEqual({ nodeId: s1.nodeId, sessionId });
+      expect(w.captures).toHaveLength(0);
+      expect(w.phases(m)).toEqual(["drained"]);
+      expect(roomOf(w, m)).toBe(1);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent with no hold whose status is unknown is not confirmed gone: nothing is stopped, the slot stays `live` and keeps its room, and the evaluation reports it as `not_confirmed_gone`.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      w.sessions.updateStatus(w.latestOf(s1.nodeId)!.id, "unknown");
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.drains).toEqual([{ slotNumber: 1, session: s1.session, phase: "live", outcome: "skipped", code: "not_confirmed_gone" }]);
+      expect(w.stopSeat).not.toHaveBeenCalled();
+      expect(w.phases(m)).toEqual(["live"]);
+      expect(roomOf(w, m)).toBe(0);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent whose session exited but that still has an open row is not read as gone: nothing is stopped, the slot never leaves `live`, and nothing is reported under `drains`.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      w.sessions.updateStatus(w.latestOf(s1.nodeId)!.id, "exited");
+      const q = await w.row(s1.session);
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.drains).toBeUndefined();
+      expect(w.stopSeat).not.toHaveBeenCalled();
+      expect(w.phases(m)).toEqual(["live"]);
+      expect(w.queue.getById(q)).toMatchObject({ state: "pending", destinationSession: s1.session });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent with an unknown status and an open row is not reported as `not_confirmed_gone`: only an agent with no work is read for gone.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      w.sessions.updateStatus(w.latestOf(s1.nodeId)!.id, "unknown");
+      await w.row(s1.session);
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.drains).toBeUndefined();
+      expect(w.stopSeat).not.toHaveBeenCalled();
+      expect(w.phases(m)).toEqual(["live"]);
     } finally {
       w.db.close();
     }

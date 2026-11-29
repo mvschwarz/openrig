@@ -51,7 +51,10 @@ import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 // and `absent` mark the slot `drained`, `changed_owner` sends it back to `live`, and `unconfirmed` leaves it `draining`,
 // to be stopped again (never captured again) by the next cycle when a kill was attempted, and only while the agent is
 // free; an unconfirmed stop known to have had no effect gives the slot back to `live`. After `pool: {}` the job drains
-// with the last spec stored on its row and ends once every agent is drained.
+// with the last spec stored on its row and ends once every agent is drained. In any pool, a `live` agent with no hold
+// and no work whose session ended outside the pool (its latest session `exited`, or its node confirmed stopped) is
+// stopped by the checked stop for that session, with no capture, so its slot is `drained` and frees its room under
+// `max`; an unknown or stale status keeps the slot `live`, reported as `not_confirmed_gone`.
 //
 // Each unit of an add first brings back the lowest eligible `drained` slot (one with no reuse hold): the comeback. It
 // picks the newest snapshot that is restore-usable, holds the slot's node with its logical id, and recorded exactly one
@@ -106,7 +109,10 @@ import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 //
 // While an add that settled `not_running` keeps its slot `drained` with its reuse hold, a unit with no eligible drained
 // slot left to bring back takes no new number, and the add's notes name that attempt and what was observed. An ordinary
-// drained slot, a comeback's reuse hold and an `unknown` add (still `adding`) hold no new number.
+// drained slot, a comeback's reuse hold and an `unknown` add (still `adding`) hold no new number. A slot drained after its
+// agent's session ended outside the pool whose comeback found no qualifying snapshot keeps its room under `max` for a
+// new number, as the `live` slot it was did: while such slots and the slots that take room fill `max`, no new number is
+// taken. Under `drain` such a slot is drained as any other, with no gone mark, as on main.
 
 /** What one move returns: moved, or refused with the queue's code. */
 export type SeatPoolMoveResult = { ok: true } | { ok: false; code: string; message: string };
@@ -740,6 +746,27 @@ function failedAddHeld(slot: SeatPoolSlot): Record<string, unknown> {
   };
 }
 
+/** A slot the pool drained because its agent's session ended outside the pool (with no capture, `gone` on its stop),
+ *  whose comeback then found no qualifying snapshot: the agent ran, and ended on its own. For a new number it keeps its
+ *  room under `max`, as the `live` slot it was did: an agent that keeps exiting after it starts would otherwise take
+ *  another number after each cooldown, with no bound. Its later change (see *A held slot and a later change*) ends it. */
+function goneWithoutSnapshot(slot: SeatPoolSlot, stop: Record<string, unknown> | null): boolean {
+  return slot.phase === "drained" && stop !== null && stop["gone"] === true
+    && slotRecord(slot.reuseHold)?.["code"] === "no_qualifying_snapshot";
+}
+
+/** The add's notes while such slots fill the room left for a new number: the slot, how its stop ended and its hold. */
+function goneWithoutSnapshotHeld(slot: SeatPoolSlot, stop: Record<string, unknown>): Record<string, unknown> {
+  return {
+    held: `held: slot ${slot.slotNumber} drained after its session ended outside the pool, with no snapshot to bring it back, keeps its room under max`,
+    goneAgent: {
+      slotNumber: slot.slotNumber, nodeId: slot.nodeId,
+      stop: { result: stop["result"], ...(typeof stop["code"] === "string" ? { code: stop["code"] } : {}) },
+      reuseHold: slotRecord(slot.reuseHold) ?? { unreadable: slot.reuseHold },
+    },
+  };
+}
+
 /** The refusals a comeback's launch returns before any launch: the slot goes back to `drained` with the code as its
  *  reuse hold, and the same snapshot is never sent again. */
 const COMEBACK_REFUSALS: ReadonlySet<string> = new Set([
@@ -911,7 +938,11 @@ interface DrainReport {
 interface DrainStep { slot: SeatPoolSlot; nodeId: string; session: string; sessionId: string; idleSince: string }
 
 /** A drain whose stop came back unconfirmed after a kill was attempted: stopped again, never captured again. */
-interface Restop { slot: SeatPoolSlot; nodeId: string; session: string; sessionId: string }
+interface Restop {
+  slot: SeatPoolSlot; nodeId: string; session: string; sessionId: string;
+  /** The draining stop was the gone path's (see goneWithoutSnapshot): its stop again keeps the mark. */
+  gone?: boolean;
+}
 
 /** A node's logical id; null when the node is gone. */
 function nodeLogicalId(db: Database.Database, nodeId: string): string | null {
@@ -2113,28 +2144,44 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
             const stop = deps.slots.stopOutcome(slot.slotId);
             if (stop?.result === "unconfirmed" && stop.partialEffect === true && typeof stop.sessionId === "string"
               && slot.nodeId !== null && agent?.nodeId && session) {
-              restops.push({ slot, nodeId: slot.nodeId, session, sessionId: stop.sessionId });
+              restops.push({ slot, nodeId: slot.nodeId, session, sessionId: stop.sessionId, gone: stop.gone === true });
             } else if (deps.slots.setPhase({ slotId: slot.slotId, from: "draining", to: "live", at: at() })) {
               drains.push({ slotNumber: slot.slotNumber, session, phase: "live", outcome: "returned", code: "drain_not_finished" });
             }
           }
-          // Under `drain` (after `pool: {}`, or a block with `drain: true`), a `live` agent positively gone (its latest
-          // session `exited`, or its node confirmed stopped) with no work: the planner never picks it, since only running
-          // agents drain, so it would keep the job from ending. Its slot goes to `draining`, and the checked stop below
-          // confirms the session is absent before the slot is `drained`. An unknown or stale status is not gone.
-          if (spec.drain && deps.drain && !held && !blockChangedNow()) {
+          // A `live` agent with no hold whose session ended outside the pool (it exited, or someone killed it) and that no
+          // restore relaunched, with no work: the planner never picks it, since only running agents drain, so it would
+          // keep its room under `max` (on a `max: 1` pool, the only room) and, under `drain` (after `pool: {}`, or a block
+          // with `drain: true`), keep the job from ending. Gone is its latest session `exited`, or its node confirmed
+          // stopped. Its slot goes to `draining`, and the checked stop below confirms the session is absent before the slot
+          // is `drained`. An unknown or stale status is not gone: the slot stays `live` and keeps its room, and the
+          // evaluation reports it as `not_confirmed_gone`.
+          if (deps.drain && !held && !blockChangedNow()) {
             const current = deps.slots.forModel(modelNodeId);
+            // Under `drain`, a slot drained as gone is drained as any other, as main drained it: no gone mark is written,
+            // and one written before the drain is cleared (the phase's time stays).
+            if (spec.drain) {
+              for (const slot of current.filter((s) => s.phase === "drained")) {
+                const stop = deps.slots.stopOutcome(slot.slotId);
+                if (stop?.["gone"] !== true) continue;
+                const { gone: _gone, ...kept } = stop;
+                deps.slots.setPhase({ slotId: slot.slotId, from: "drained", to: "drained", at: at(), stop: kept });
+              }
+            }
             const agentsNow = readSeatPoolAgents(deps, current);
             // A held `live` slot is never drained by the pool: only a later change on its node ends its hold.
             for (const slot of current.filter((s) => s.phase === "live" && s.nodeId !== null && s.reuseHold === null)) {
               const agent = agentsNow.find((a) => a.slotNumber === slot.slotNumber);
               if (!agent || agent.nodeId === null || agent.sessionName === null || agent.running) continue;
               if (agent.openRows > 0 || agent.heldCount > 0) continue;
-              if (agent.latestSessionStatus !== "exited" && !deps.confirmedStopped(agent.nodeId)) continue;
+              if (agent.latestSessionStatus !== "exited" && !deps.confirmedStopped(agent.nodeId)) {
+                drains.push({ slotNumber: slot.slotNumber, session: agent.sessionName, phase: "live", outcome: "skipped", code: "not_confirmed_gone" });
+                continue;
+              }
               const sessionId = planSession.get(slot.slotNumber) ?? null;
               if (sessionId === null || latestSession(deps.db, agent.nodeId)?.id !== sessionId) continue;
               if (!deps.slots.setPhase({ slotId: slot.slotId, from: "live", to: "draining", at: at(), stop: null })) continue;
-              gone.push({ slot, nodeId: agent.nodeId, session: agent.sessionName, sessionId });
+              gone.push({ slot, nodeId: agent.nodeId, session: agent.sessionName, sessionId, gone: !spec.drain });
             }
           }
           /** The block changed since the plan: this move and the rest are skipped. */
@@ -2243,8 +2290,9 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
           const issuedView: Array<{ slotNumber: number; logicalId: string; attempt: AttemptView }> = [];
           const notIssued: Array<{ slotNumber: number; logicalId: string; code: string }> = [];
           const cancelled: Array<{ slotNumber: number; logicalId: string; attempt: AttemptView }> = [];
-          /** A confirmed failed add met where a unit would take a new number: the add's notes name it. */
-          let failedAddNote: Record<string, unknown> | undefined;
+          /** What held a new number where a unit would take one (a confirmed failed add, or gone slots that fill the
+           *  room under `max`): the add's notes name it. */
+          let newNumberHeldNote: Record<string, unknown> | undefined;
           /**
            * The re-check of a reservation just before its issue, add or comeback, with nothing awaited since it was made:
            * the job, the holds and the stored block again, then a new plan with the reservation counted. The cause that
@@ -2353,7 +2401,19 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
             if (!deps.add) break;
             // An add that settled `not_running` holds every new number while its slot stays; the comebacks above still ran.
             const failedAdd = deps.slots.forModel(modelNodeId).find(confirmedFailedAdd);
-            if (failedAdd) { failedAddNote = failedAddHeld(failedAdd); break; }
+            if (failedAdd) { newNumberHeldNote = failedAddHeld(failedAdd); break; }
+            // A slot drained after its agent's session ended outside the pool, with no snapshot to bring it back, keeps its
+            // room under `max` for a new number, as the `live` slot it was did on main: an agent that keeps exiting with no
+            // snapshot to bring it back takes at most `max` nodes, and, once the cooldown that drain starts has passed, no
+            // pool takes fewer new numbers than on main (under `drain` no slot carries the gone mark). Read again for each
+            // unit, since a reservation changes a phase. A slot takes room as the planner counts it (`takesRoom`): any but
+            // `drained`.
+            const slotsNow = deps.slots.forModel(modelNodeId);
+            const gone = slotsNow.filter((s) => goneWithoutSnapshot(s, deps.slots.stopOutcome(s.slotId)));
+            if (gone.length > 0 && slotsNow.filter((s) => s.phase !== "drained").length + gone.length >= spec.max) {
+              newNumberHeldNote = goneWithoutSnapshotHeld(gone[0]!, deps.slots.stopOutcome(gone[0]!.slotId)!);
+              break;
+            }
             inputs ??= newNumberInputs();
             if (typeof inputs === "string") { refused = inputs; break; }
             const { raw, inherited, pod, rigRoot, launchAdditionsFrom } = inputs;
@@ -2420,7 +2480,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
           addNotes = {
             ...(refused !== undefined ? { refused } : {}),
             ...(comebackNotes.length ? { comebacks: comebackNotes } : {}),
-            ...(failedAddNote ?? {}),
+            ...(newNumberHeldNote ?? {}),
             ...(issuedView.length ? { issued: issuedView } : {}),
             ...(notIssued.length ? { failed: notIssued } : {}),
             ...(cancelled.length ? { cancelled } : {}),
@@ -2453,13 +2513,15 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
          *  `unconfirmed` keeps it `draining`, recorded with the session it stopped so the next cycle stops it again. */
         const settle = (
           s: { slot: SeatPoolSlot; session: string; sessionId: string }, stop: SeatPoolSeatStop, snapshotId?: string, attemptedBefore = false,
+          gone = false,
         ): DrainReport => {
           const reported = seatPoolStopReport(stop);
           const to: SeatPoolPhase = reported.result === "stopped" || reported.result === "absent" ? "drained"
             : reported.result === "changed_owner" ? "live" : "draining";
           // A kill attempted by an earlier stop of the same session stays on record until a stop is confirmed.
           const partial = !stop.ok && (stop.partialEffect === true || attemptedBefore) ? { partialEffect: true } : {};
-          const phase = moveTo(s.slot, to, { ...reported, ...partial, sessionId: s.sessionId, at: at() });
+          // `gone`: drained because the agent's session ended outside the pool, with no capture (goneWithoutSnapshot).
+          const phase = moveTo(s.slot, to, { ...reported, ...partial, ...(gone ? { gone: true } : {}), sessionId: s.sessionId, at: at() });
           return {
             slotNumber: s.slot.slotNumber, session: s.session, phase,
             outcome: to === "drained" ? "drained" : to === "live" ? "left" : "draining",
@@ -2552,7 +2614,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               if (refused.code !== null && !stop.ok && stop.partialEffect !== true) {
                 return { ...step, phase: phaseNow(r.slot), outcome: "draining", code: refused.code };
               }
-              return settle(r, stop, undefined, true);
+              // Under `drain` the stop again writes no gone mark, as the gone path's first stop does not.
+              return settle(r, stop, undefined, true, r.gone === true && !spec.drain);
             }));
           } catch (error) {
             // The guard refused the lease. A stop was already tried, so the slot stays `draining` until one is confirmed.
@@ -2609,7 +2672,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
                   return { ...step, phase: moveTo(g.slot, "live", null), outcome: after === "work_arrived" ? "returned" : "left", code: after };
                 }
               }
-              return settle(g, stop);
+              return settle(g, stop, undefined, false, g.gone === true);
             }));
           } catch (error) {
             // The guard refused the lease: nothing was stopped, and the slot is `live` again.
