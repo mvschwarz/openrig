@@ -224,7 +224,6 @@ export class DaemonClient {
   private fetchImpl: typeof fetch = fetch;
   private longFetchImpl: typeof fetch = nodeHttpFetch;
   private timeoutMs = 5_000;
-  private readonly explicitTimeoutMs?: number;
   private ownerProbe: NonNullable<DaemonClientOptions["ownerProbe"]>;
   /** Set by remoteDaemonClient; absent origin is labelled explicitly on remote requests. */
   originSelfHostId?: string;
@@ -357,7 +356,6 @@ export class DaemonClient {
     this.longFetchImpl = options?.longFetchImpl ?? options?.fetchImpl ?? daemonFetch(this.baseUrl, nodeHttpFetch);
     this.ownerProbe = options?.ownerProbe ?? ((url, timeoutMs, signal) => assessLocalDaemonOwner(url, { fetchImpl: this.fetchImpl, timeoutMs, signal }));
     this.timeoutMs = options?.timeoutMs ?? 5_000;
-    this.explicitTimeoutMs = options?.timeoutMs;
     this.sessionName = options?.sessionName;
     this.principal = options?.principal;
     this.fileRoots = options?.fileRoots;
@@ -432,11 +430,9 @@ export class DaemonClient {
   private async fetch(path: string, init: RequestInit, options?: DaemonRequestOptions, consumeResponse?: (response: Response) => Promise<void>): Promise<Response> {
     const start = performance.now();
     const policy = new ConfigStore().resolveTransport();
-    const callerBudgetMs = options?.timeoutMs ?? this.explicitTimeoutMs;
-    const attemptLimitMs = options?.timeoutMs ?? this.timeoutMs;
-    // A caller that deliberately waits longer than the retry budget keeps its single long request.
-    const retry = policy.retryEnabled && (callerBudgetMs === undefined || callerBudgetMs <= policy.retryBudgetMs);
-    const budgetMs = retry ? (callerBudgetMs ?? policy.retryBudgetMs) : attemptLimitMs;
+    // One budget per call: its own deadline. A caller that wants a longer retry window asks for a longer timeout.
+    const retry = policy.retryEnabled;
+    const budgetMs = options?.timeoutMs ?? this.timeoutMs;
     const attempts = retry ? policy.retryAttempts : 1;
     const remaining = () => Math.floor(start + budgetMs - performance.now());
     const url = `${this.baseUrl}${path}`;
@@ -448,13 +444,18 @@ export class DaemonClient {
     const signal = caller ? AbortSignal.any([caller, deadline.signal]) : deadline.signal;
     const read = init.method === "GET" || init.method === "HEAD";
     let lastError: DaemonConnectionError | undefined;
+    let attemptsMade = 0;
+    const gaveUp = () => {
+      if (attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s; the last error follows.\n`);
+    };
     try {
       const identity = await untilAborted(signal, () => this.identity ??= this.identityHeaders());
       const headers = { ...(init.headers as Record<string, string> ?? {}), ...options?.headers, ...identity };
       const request = { ...init, headers, signal };
-      const fetchImpl = attemptLimitMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl;
+      const fetchImpl = budgetMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl;
 
       for (let attempt = 1; ; attempt++) {
+        attemptsMade = attempt;
         if (remaining() <= 0) deadline.abort(deadlineError);
         signal.throwIfAborted();
         // Diagnostic health/status remains reachable even for a known foreign listener.
@@ -463,7 +464,7 @@ export class DaemonClient {
         }
         if (remaining() <= 0) deadline.abort(deadlineError);
         signal.throwIfAborted();
-        const attemptMs = Math.min(attemptLimitMs, remaining());
+        const attemptMs = remaining();
         let receivedHeaders = false;
         try {
           return await this.fetchAttempt(fetchImpl, url, request, {
@@ -480,8 +481,8 @@ export class DaemonClient {
             err instanceof DaemonTimeoutError || err.causeCode === "EHOSTUNREACH" || err.causeCode === "ENETUNREACH"
           ));
           if (!retryable) throw err;
-          if (remaining() <= 0 || deadline.signal.aborted) {
-            if (attempts > 1) process.stderr.write("[openrig] Daemon retry budget exhausted.\n");
+          if (remaining() <= 0 || deadline.signal.aborted || attempt >= attempts) {
+            gaveUp();
             throw err;
           }
           if (attempt >= attempts) throw err;
@@ -502,7 +503,7 @@ export class DaemonClient {
       }
     } catch (err) {
       if (lastError && signal.aborted && err === signal.reason) {
-        if (!caller?.aborted) process.stderr.write("[openrig] Daemon retry budget exhausted.\n");
+        if (!caller?.aborted) gaveUp();
         throw lastError;
       }
       if (err instanceof FetchTimeoutError) throw new DaemonTimeoutError(`The OpenRig daemon at ${this.baseUrl} did not respond in time: ${err.message}`);

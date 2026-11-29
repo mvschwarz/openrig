@@ -165,20 +165,6 @@ it("turns retries off in the transport config", async () => {
   expect(fetchImpl).toHaveBeenCalledTimes(1);
 });
 
-it("retries a read that times out before headers", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
-  configure({ retryBaseMs: 2 });
-  const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(async (_input, init) => new Promise((_resolve, reject) => {
-    init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
-  })).mockImplementation(async () => reply());
-  const result = new DaemonClient(url, { fetchImpl }).get("/read");
-
-  await vi.advanceTimersByTimeAsync(5_001);
-
-  await expect(result).resolves.toMatchObject({ status: 200 });
-  expect(fetchImpl).toHaveBeenCalledTimes(2);
-});
-
 it("caps the jitter window and total number of attempts", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   configure({ retryBaseMs: 20, retryCapMs: 25, retryAttempts: 3 });
@@ -193,11 +179,40 @@ it("caps the jitter window and total number of attempts", async () => {
   expect(stderr.mock.calls.map(([line]) => line)).toEqual([
     expect.stringContaining("attempt 2/3, waiting 10ms"),
     expect.stringContaining("attempt 3/3, waiting 12ms"),
+    expect.stringMatching(/\[openrig\] Gave up after 3 attempts over \d+(\.\d+)?s; the last error follows\./),
   ]);
 });
 
-it("does not retry an explicitly long call beyond the retry budget", async () => {
-  const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(refused());
-  await expect(new DaemonClient(url, { fetchImpl }).get("/read", { timeoutMs: 405_000 })).rejects.toBeInstanceOf(DaemonConnectionError);
+it("retries a refused read inside the default deadline of a client built with no timeout", async () => {
+  configure({ retryBaseMs: 2 });
+  const fetchImpl = vi.fn<typeof fetch>().mockRejectedValueOnce(refused()).mockImplementation(async () => reply());
+
+  await expect(new DaemonClient(url, { fetchImpl }).get("/read")).resolves.toMatchObject({ status: 200 });
+
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+});
+
+it("retries a call that names a longer timeout inside that timeout", async () => {
+  configure({ retryBaseMs: 2 });
+  const fetchImpl = vi.fn<typeof fetch>().mockRejectedValueOnce(refused()).mockImplementation(async () => reply());
+
+  await expect(new DaemonClient(url, { fetchImpl }).get("/read", { timeoutMs: 405_000 })).resolves.toMatchObject({ status: 200 });
+
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+});
+
+it("ends a call that names no timeout at the client's default, with one closing line", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_input, init) => new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+  }));
+  const result = new DaemonClient(url, { fetchImpl }).get("/read").catch((err: unknown) => err);
+
+  await vi.advanceTimersByTimeAsync(4_999);
   expect(fetchImpl).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(2);
+
+  expect(await result).toBeInstanceOf(DaemonTimeoutError);
+  expect(stderr.mock.calls.map(([line]) => line)).toEqual(["[openrig] Gave up after 1 attempt over 5s; the last error follows.\n"]);
 });
