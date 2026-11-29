@@ -6841,7 +6841,8 @@ export class QueueRepository {
       isIssuedConversation: (dest) => this.isIssuedConversation(dest),
       isExternalCliSeat: (dest) => this.isExternalCliSeat(dest),
       stoppedSeat: (dest) => this.stoppedSeat(dest),
-      isSelfRoutedConversation: (dest) => registriesRead() && this.isSelfRoutedConversation(dest),
+      // The predicate's cheap exits and indexed row lookup first, so only an address that routed work to itself reads the rosters.
+      isSelfRoutedConversation: (dest) => this.isSelfRoutedConversation(dest) && registriesRead(),
     });
   }
 
