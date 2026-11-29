@@ -16,7 +16,7 @@ import type Database from "better-sqlite3";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { createHash } from "node:crypto";
 import { isHumanSeatSessionRef } from "./session-name.js";
-import { routeOnThisHost } from "./return-route.js";
+import { handedOnRoutedRow, routeOnThisHost } from "./return-route.js";
 import { redactTranscriptContent } from "./transcript-redaction.js";
 import { resolveRegisteredHumanAddress, type LoadResult } from "./gateway/human-registry.js";
 import { resolveDefaultPerson } from "./gateway/participants.js";
@@ -595,6 +595,8 @@ export class RunnerPermissions {
       chosenProblem = chosen.message;
     }
     const route = this.seatReturnRoute(seat.sessionName);
+    if (route?.handedOnMinutesAgo !== undefined) return { ok: true, address: route.address, source: "return-route",
+      why: `your conversation's work (${route.row}) was handed on by ${seat.sessionName} ${route.handedOnMinutesAgo} min ago, and this address is that work's return route; the seat holds no open work with a route and nothing in progress, so its prompt comes to the conversation it last worked for` };
     if (route) return { ok: true, address: route.address, source: "return-route",
       why: route.routes > 1 && !route.inProgress
         ? `your conversation handed ${seat.sessionName} its newest open work (${route.row}), and this address is that work's return route; it holds open work from ${route.routes} conversations, and none is in progress`
@@ -610,7 +612,8 @@ export class RunnerPermissions {
    *  the work in its hands, and an older row it never claimed (a review's result, say) doesn't silence the conversation
    *  that handed it that work. A route that is the seat's own address is never one; when the chosen work's route names
    *  another host, there's none. */
-  private seatReturnRoute(sessionName: string): { address: string; row: string; routes: number; inProgress: boolean } | null {
+  private seatReturnRoute(sessionName: string):
+    { address: string; row: string; routes: number; inProgress: boolean; handedOnMinutesAgo?: number } | null {
     let rows: Array<{ qitem_id: string; return_route: string; state: string }>;
     try {
       rows = this.deps.db.prepare(`SELECT qitem_id, return_route, state FROM queue_items WHERE destination_session = ?
@@ -619,9 +622,17 @@ export class RunnerPermissions {
     } catch { return null; }
     const routed = rows.filter((row) => routeOnThisHost(row.return_route) !== sessionName);
     const chosen = routed[0];
-    const address = chosen ? routeOnThisHost(chosen.return_route) : null;
-    if (!chosen || !address) return null;
+    if (!chosen) return this.handedOnRoute(sessionName);
+    const address = routeOnThisHost(chosen.return_route);
+    if (!address) return null;
     return { address, row: chosen.qitem_id, routes: new Set(routed.map((row) => row.return_route)).size, inProgress: chosen.state === "in-progress" };
+  }
+
+  /** With no open routed work, the route of the routed work this seat just handed on (handedOnRoutedRow). */
+  private handedOnRoute(sessionName: string): { address: string; row: string; routes: number; inProgress: boolean; handedOnMinutesAgo: number } | null {
+    const handed = handedOnRoutedRow(this.deps.db, sessionName);
+    const address = handed ? routeOnThisHost(handed.route) : null;
+    return handed && address ? { address, row: handed.qitemId, routes: 1, inProgress: false, handedOnMinutesAgo: handed.minutes } : null;
   }
 
   /** A grant's seat carries its launch generation: it reads only its own launch's requests. Only the current
