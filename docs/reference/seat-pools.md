@@ -346,7 +346,8 @@ attempt settles running and the rig's latest `rig.stopped` is newer than what th
 A `rig up` run straight after `rig down` waits for the pool's attempts already in flight to settle, including their
 compensating stops, before restore takes the lifecycle leases. It does not wait for later attempts or an empty pool.
 The wait does not turn an uncertain stop into a confirmed absence: an `unconfirmed` stop, an attempt reported
-`own_session_unknown`, or an owner still unknown after an exit can leave restore refused with `rig_not_stopped`.
+`own_session_unknown`, an attempt whose result is unknown, or one no process runs any more after a daemon restart
+can leave restore refused with `rig_not_stopped`.
 Inspect the reported stop result; another `rig down` can stop a remaining session before `rig up`.
 
 The slot reports the stop under `stop`, with `cause: rig_down` and the `seq` of that `rig.stopped`; the stop's result
