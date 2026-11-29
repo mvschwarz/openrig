@@ -223,7 +223,8 @@ host in front of you.
 4. Create and verify the SQLite backup.
 5. Build or stage the target runtime separately. Prove its version and source
    identity before touching the live daemon.
-6. Run `rig daemon stop`. Verify both the listener and the identified daemon
+6. Run `rig daemon stop` (for a daemon that systemd or launchd runs, see
+   below). Verify both the listener and the identified daemon
    process are gone. If the command returns while either remains, stop: inspect
    identity and use the host's authorized recovery procedure. Do not blindly
    signal a PID.
@@ -249,6 +250,31 @@ host in front of you.
     exact rollback runtime and backup.
 12. Read what changed in the new version, `rig context get reference/whats-new.md`,
     and tell your user anything in it that changes how they work.
+
+### A daemon that systemd or launchd runs
+
+When a service manager runs the daemon entry itself (a systemd user unit or a
+launchd agent, as in
+`rig context get reference/getting-started.md#run-the-daemon-under-a-supervisor`),
+stop and start it through that manager in steps 6 and 7. The commands below use
+that section's sample names; use the host's own.
+
+- **Stop:** `systemctl --user stop openrig-daemon`, or
+  `launchctl bootout gui/$(id -u)/local.openrig.daemon`. Then verify the listener
+  and process are gone, as in step 6. `rig daemon stop` finds a daemon that
+  records itself and stops it, but a unit with `Restart=always`, or a job whose
+  `KeepAlive` is `true`, starts it again during the backup. A daemon that doesn't
+  record itself isn't found at all: `rig daemon stop` prints
+  `No daemon target recorded`.
+- **Back up the database the unit names:** the unit's environment sets
+  `OPENRIG_DB` (default `$OPENRIG_HOME/openrig.sqlite`), which
+  `rig config get db.path` doesn't read.
+- **Start:** `systemctl --user start openrig-daemon`, or
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`.
+  Not `rig daemon start`: a daemon it starts holds the port, and the unit's next
+  start exits 69. The samples run the entry inside the global npm install, so the
+  install updates what the unit runs; check the unit's entry path if it names
+  another one.
 
 ## Stop and hand back when
 
