@@ -589,6 +589,18 @@ function heldLiveView(attemptId: string, hold: Record<string, unknown>): Attempt
   };
 }
 
+/** A settled attempt that ran, as reported from the outcome kept on its slot, so later reports and one after a daemon
+ *  restart say the same: with the `snapshotSelection` a comeback was launched from, and `own_session_unknown` when it
+ *  settled running after `rig down` with no session of its own told (nothing was stopped). */
+function ranView(attemptId: string, outcome: Record<string, unknown>): AttemptView {
+  const selection = outcome["snapshotSelection"] as AttemptView["snapshotSelection"] | undefined;
+  return {
+    id: attemptId, status: "running",
+    ...(outcome["ownSession"] === "unknown" ? OWN_SESSION_UNKNOWN : {}),
+    ...(selection ? { snapshotSelection: selection } : {}),
+  };
+}
+
 /** A slot's attempt as its row records it. A `live` slot that is held is reported from its hold. A comeback: in flight
  *  while its call runs in this process (`inFlightIds`; without it, every issued one), `unknown` once no call runs it,
  *  then by how it settled. An add: an issued one with an `unknown` outcome is reported so, and a settled one by the
@@ -598,12 +610,12 @@ function attemptView(slot: SeatPoolSlot, inFlightIds?: ReadonlySet<string>): Att
   const outcome = readAttemptOutcome(slot.attemptOutcome);
   const text = (key: string) => (typeof outcome[key] === "string" ? { [key]: outcome[key] as string } : {});
   // A `live` slot settled running after `rig down` with the pool's compensating stop on record (held while the stop is
-  // unconfirmed or `changed_owner`, or with no hold): the attempt ran; what the stop did is reported in `stop`, not from
-  // the hold. Any other hold (one a later change or a restore set on the slot since) is reported from that hold below. A
-  // slot the confirmed stop made `drained` reads as running below.
+  // unconfirmed or `changed_owner`, or with no hold): the attempt ran, and is reported as any attempt that ran; what the
+  // stop did is reported in `stop`, not from the hold. Any other hold (one a later change or a restore set on the slot
+  // since) is reported from that hold below. A slot the confirmed stop made `drained` reads as running below.
   if (slot.attemptState === "settled" && slot.phase === "live" && downStopOf(outcome) !== null
     && (slot.reuseHold === null || holdCode(slot) === COMPENSATING_STOP || holdCode(slot) === "changed_owner")) {
-    return { id: slot.attemptId, status: "running" };
+    return ranView(slot.attemptId, outcome);
   }
   if (slot.attemptState === "settled" && slot.phase === "live" && slot.reuseHold !== null) {
     return heldLiveView(slot.attemptId, slotRecord(slot.reuseHold) ?? {});
@@ -653,14 +665,13 @@ function attemptView(slot: SeatPoolSlot, inFlightIds?: ReadonlySet<string>): Att
     if (outcome["ok"] === false) {
       return { id: slot.attemptId, status: "refused", ...(typeof outcome["code"] === "string" ? { code: outcome["code"] } : {}) };
     }
-    const selection = outcome["snapshotSelection"] as AttemptView["snapshotSelection"] | undefined;
-    return { id: slot.attemptId, status: "running", ...(selection ? { snapshotSelection: selection } : {}) };
+    return ranView(slot.attemptId, outcome);
   }
   if (slot.attemptState === "settled") {
     if (outcome["status"] === "attention_required" || outcome["status"] === "left_attached") {
       return heldLiveView(slot.attemptId, { code: typeof outcome["code"] === "string" ? outcome["code"] : outcome["status"], ...(typeof outcome["message"] === "string" ? { error: outcome["message"] } : {}) });
     }
-    if (outcome["status"] !== "not_running") return { id: slot.attemptId, status: "running" };
+    if (outcome["status"] !== "not_running") return ranView(slot.attemptId, outcome);
     return {
       id: slot.attemptId, status: "not_running",
       ...(outcome["observed"] === "exited" || outcome["observed"] === "probe_absent" ? { observed: outcome["observed"] } : {}),

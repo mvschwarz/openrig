@@ -312,20 +312,26 @@ attempt settles running and the rig's latest `rig.stopped` is newer than what th
 - the stop is the checked stop, `stopSeat({ seatRef, reason, expected: attempt_result })`. The pool never calls it
   without `expected`, and never stops a slot with no `attempt_result`: a comeback that found the agent already running
   (`already_running`) is not stopped. An attempt whose launch told no session of its own is not stopped either: it
-  settles `live` with no `attempt_result`, and its report carries `own_session_unknown`;
+  settles `live` with no `attempt_result`, and its attempt is reported `running` with `own_session_unknown`, after the
+  settled report too and after a daemon restart;
 - an add whose call launched it and whose own session is marked stopped on purpose (`intentionally_stopped`, which any
   checked stop sets, the down's included; the pool reads only the mark, not who set it) settles running with that
   session, so the stop confirms the absence;
 - a `restore.completed` after that `rig.stopped`, read before the stop, again once the node's lifecycle lease is had
   or refused (a `rig up` that held it and relaunched the node changes the guard's target), and at the stop's final
-  step, stops nothing: the hold goes, and the agent stays as any `live` one. An attempt whose result is unknown is not
-  stopped; it is read again as any unknown attempt;
+  step, stops nothing: the hold goes, and the agent stays as any `live` one. A stop that finds the session absent
+  returns before that final step, and its `absent` result stands even with a `restore.completed` recorded meanwhile:
+  nothing of the attempt runs to stay, so the slot is `drained` as for any confirmed absence. An attempt whose result
+  is unknown is not stopped; it is read again as any unknown attempt;
 - an attempt no process runs any more (its call cut off by a daemon restart) is read again only while the pool is not
   held, so it is never stopped this way: while the down's hold stands it stays as it is, and once a `rig up` completes
   that `rig up` ends the reason to stop it.
 
-The slot reports the stop under `stop`, with `cause: rig_down` and the `seq` of that `rig.stopped`, never in
-`attempt.status`:
+The slot reports the stop under `stop`, with `cause: rig_down` and the `seq` of that `rig.stopped`; the stop's result
+is never an `attempt.status`. The attempt is reported `running`, as any attempt that ran (a comeback with the
+`snapshotSelection` it was launched from), while the slot has no hold or the stop's own (`compensating_stop` or
+`changed_owner`); a hold that a later change on the node or a restore set since is reported in the attempt, as for any
+held `live` slot:
 
 | `stop.result` | When | The slot |
 | --- | --- | --- |
