@@ -174,10 +174,12 @@ describe("SessionTransport stage timing", () => {
         { verify: true },
       );
       expect(result.ok, JSON.stringify({ reason: result.reason, error: result.error }).slice(0, 1000)).toBe(true);
+      // #14: after Enter, one look at the box (this seat's hooks don't report, so it's the only look), then the post capture.
       expect(timer.records.map((record) => record.site)).toEqual([
         "session_transport.pre_capture",
         "session_transport.send_text",
         "session_transport.submit",
+        "session_transport.submit_confirm_capture",
         "session_transport.post_capture",
       ]);
     } finally {

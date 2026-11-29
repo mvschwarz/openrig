@@ -23,7 +23,7 @@ import { readSeatClaudeMcp } from "./claude-mcp.js";
 import { isLaunchWrapperRuntime, readSeatLaunchWrapper } from "./launch-wrapper.js";
 import { RigRepository } from "./rig-repository.js";
 import { SessionTransport, inspectStartupStagedText } from "./session-transport.js";
-import { occupantRuntimeHookRecorded } from "./agent-activity-store.js";
+import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch.js";
 import { settleOwnStartupPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
@@ -305,9 +305,6 @@ interface StartupOrchestratorDeps {
  * The caller creates session + binding first via NodeLauncher,
  * then calls startNode() with the full startup payload.
  */
-/** Claude's own report that it took a startup prompt, watched from just before its Enter (watchPromptSubmit). */
-type PromptSubmitWatch = { readonly hooked: boolean; readonly submitted: boolean; wait(ms: number): Promise<boolean>; stop(): void };
-
 export class StartupOrchestrator {
   readonly db: Database.Database;
   private sessionRegistry: SessionRegistry;
@@ -1681,33 +1678,7 @@ export class StartupOrchestrator {
    *  occupant's hooks have reported at all, before or since listening began: with none, an empty input box can't be told
    *  apart this way, and keeps the reading it had. Observation only. */
   private watchPromptSubmit(nodeId: string, sessionName: string): PromptSubmitWatch {
-    const generation = this.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid;
-    let submitted = false;
-    let hooked = false;
-    const stop = this.eventBus.subscribe((event) => {
-      if (event.type !== "agent.activity" || event.sessionName !== sessionName || event.activity.evidenceSource !== "runtime_hook") return;
-      // Historical hooks are retained on the bus. A same-name relaunch must not use a prior occupant's report;
-      // preserve legacy hooks and the same process continued by adoption, as the activity route does.
-      if (generation && event.activity.generation && event.activity.generation !== generation
-        && !this.sessionRegistry.isOccupantContinuedByAdoption(nodeId, event.activity.generation)) return;
-      hooked = true;
-      if (event.activity.rawEvent === "UserPromptSubmit") submitted = true;
-    });
-    // Consult retained hooks only when a decision needs them and no live hook has answered. A stored hook shows this
-    // occupant's hooks run; it never says it took this prompt. Avoid scanning old history on the ordinary reported start.
-    let checked: boolean | undefined;
-    const recorded = () => !!generation && occupantRuntimeHookRecorded(this.db, nodeId,
-      (reported) => reported === generation || this.sessionRegistry.isOccupantContinuedByAdoption(nodeId, reported));
-    const sleep = this.sleep;
-    return {
-      get hooked() { return hooked || (checked ??= recorded()); },
-      get submitted() { return submitted; },
-      async wait(ms: number) {
-        for (let waited = 0; !submitted && waited < ms; waited += 100) await sleep(100);
-        return submitted;
-      },
-      stop,
-    };
+    return watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, nodeId, sessionName);
   }
 }
 

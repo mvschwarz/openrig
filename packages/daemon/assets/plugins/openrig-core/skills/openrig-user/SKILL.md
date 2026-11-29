@@ -890,18 +890,30 @@ queue-side surface, not `rig send`.
 
 `--verify` delivery outcomes (v0.3.3+):
 - `delivered` — text + Enter both succeeded and capture re-confirmed the body landed.
-- `rendered-unconfirmed` — text + Enter both succeeded but capture could not re-confirm the body (TUI redraw race or scroll). The message landed; the post-send re-check could not prove it. Treat as landed-but-unconfirmable, NOT failure.
+- `rendered-unconfirmed` — text + Enter both succeeded but capture could not re-confirm the body (TUI redraw race or scroll). The message landed; the post-send re-check could not prove it. Treat as landed-but-unconfirmable, NOT failure. A Claude seat's send whose result says `submission: "unconfirmed"` (printed as `Typed into …, unconfirmed`) may not have landed: it can still be in the input box, or lost. Look with `rig capture` before any resend.
 - `failed` — the send transport itself failed.
 
 The legacy `Verified: yes/no` line is preserved verbatim (parser/test
 compatibility). A new `Delivery: <outcome>` line carries the named outcome
 above.
 
+A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's
+own report that it took the prompt (#14). The JSON result's `submission` says `reported` (with
+`verified: true`, except under `transport.verify_input_box` with `--verify`, whose own rule
+decides) or `unconfirmed` (the reason is in `warning`). An unconfirmed plain send reads `outcome: "rendered-unconfirmed"`. So does a `--verify` send, unless its own check verified that the text left the input box; then it reads `delivered`. If the first Enter never reached Claude, OpenRig pressed Enter again on
+its own message, at most twice, and the warning says so. An unconfirmed send, with or without `--verify`, prints
+`Typed into <seat>, unconfirmed: OpenRig couldn't confirm the agent took it.` instead of
+`Sent to <seat>`. A plain one still exits 0. The message may be there, so look with `rig capture` before
+any resend. `ownPasteSubmitted: true` means OpenRig first submitted its own earlier message that
+was still in that seat's input box. A seat whose hooks don't report has no `submission` field,
+unless OpenRig's own text was still in its input box after the retries (then `unconfirmed`).
+
 Observed operator nuance for `--verify`:
 - `Sent to ...` + `Verified: yes` (`Delivery: delivered`) = strong positive delivery evidence.
 - `Sent to ...` + `Verified: no` + `Delivery: rendered-unconfirmed` = the message landed; capture could not re-prove it. Don't blind-retry — check reply / `rig capture` / transcript before sending again.
 - `Sent to ...` + `Verified: no` + `Delivery: failed` = send-transport failure.
-- no `Sent to ...` line or a hard error = send failure.
+- `Typed into ..., unconfirmed` = a Claude seat may not have taken it. It can be in the input box, taken without a report, or lost. Check with `rig capture <session>` before any resend.
+- no `Sent to ...` or `Typed into ...` line, or a hard error = send failure.
 
 When you get `Verified: no`, do not immediately retry blindly. First check one of:
 - a direct reply from the target

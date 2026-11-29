@@ -616,7 +616,9 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
         return;
       }
 
-      console.log(`Sent to ${session}`);
+      // #14: a typed message the daemon couldn't confirm the agent took says so first; the advisory below says why.
+      console.log(res.data["submission"] === "unconfirmed"
+        ? `Typed into ${session}, unconfirmed: OpenRig couldn't confirm the agent took it.` : `Sent to ${session}`);
       if (res.data["envelopeOmitted"]) console.log(exactTextNote(session));
       printContextNotices(console.log);
       // OPR.0.4.3.28 correction — an `unknown`-telemetry send now PROCEEDS with a non-blocking
