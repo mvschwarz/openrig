@@ -284,8 +284,8 @@ function stillRunning(pid, start, { read = processReader(), isAlive = alive } = 
   return proc ? proc.start === start : isAlive(pid);
 }
 
-/** When a conversation's folder last changed: the newest time of the folder and its files. A live watcher's heartbeat
- *  rewrites a file that's already there, which changes that file's time and leaves the folder's alone. */
+/** When a conversation's folder last changed: the newest time of the folder and its files.
+ *  Atomic watcher publications also change the folder's time. */
 function touchedAt(folder) {
   let newest = fs.statSync(folder).mtimeMs;
   for (const name of fs.readdirSync(folder)) {
@@ -810,9 +810,11 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
     if (codexPid <= 0 && now() - grewAt > CODEX_IDLE_EXIT_MS) return finish("stopped: the session's rollout went idle");
     if (!rig) {
       // The person may install OpenRig here. Announce only after the live/owner checks, and keep looking as before.
-      await sayNoRigOnce(state, (text) => queue(text).ok, now);
-      if (!noRigLogged) state.log(`no rig yet: looking again every ${NO_RIG_RETRY_MS / 1000} s while this session runs`);
-      noRigLogged = true;
+      if (!noRigLogged) {
+        await sayNoRigOnce(state, (text) => queue(text).ok, now);
+        state.log(`no rig yet: looking again every ${NO_RIG_RETRY_MS / 1000} s while this session runs`);
+        noRigLogged = true;
+      }
       await wait(NO_RIG_RETRY_MS);
       rig = lookForRig();
       continue; // The session's checks above run again before the first read.

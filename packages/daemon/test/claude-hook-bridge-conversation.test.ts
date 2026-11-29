@@ -865,6 +865,24 @@ describe("restart recovery:", () => {
     writeFileSync(stateFile("watcher.json", "codex"), JSON.stringify({ pid: 77, beat: Date.now(), codexPid: oldServer.pid, codexPidStart: oldServer.start }));
     expect(currentWatcher().pid).toBe(88);
   });
+  it("W1 no-rig: a failed notice is attempted only once across two polls", async () => {
+    const recorder = recordCodex();
+    const cli = join(recorder.env.PATH, "codex");
+    writeFileSync(cli, readFileSync(cli, "utf8") + "\nprocess.exit(1);\n");
+    const child = started(77, oldServer);
+    const c = clock(30_000);
+    let polls = 0;
+    expect(await watchStarted(child, { env: recorder.env, rig: null, now: c.now, sleep: async () => {
+      polls += 1;
+      if (polls === 2) bridge.codexEnd({ input: startInput, deps: { env: recorder.env } });
+      await c.sleep();
+    } })).toBe(0);
+    expect(polls).toBe(2);
+    expect(recorder.calls()).toHaveLength(1);
+    expect(recorder.calls()[0]![0]).toBe("queue");
+    expect(readFileSync(stateFile("wake.log", "codex"), "utf8").match(/no rig: the notice couldn't be written/g)).toHaveLength(1);
+  });
+
   it("CR no-rig: a superseded child neither queues nor claims the install's notice", async () => {
     const recorder = recordCodex();
     const old = started(77, oldServer);
