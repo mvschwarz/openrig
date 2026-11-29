@@ -261,9 +261,9 @@ export async function isTrustedLocalOrTailnetBind(host: string): Promise<boolean
 
 /** Whether each of the daemon's two bearer checks has a token to compare against, never the token itself. */
 export interface BearerChecks {
-  /** The operator check: `configured` when OPENRIG_AUTH_BEARER_TOKEN is set, an empty value included, since the check
-   *  then compares against it. */
-  operator: "configured" | "absent";
+  /** The operator check: `configured` when OPENRIG_AUTH_BEARER_TOKEN is set, `empty` when it's set to an empty or
+   *  blank value (the check still runs, comparing against that value), `absent` when it's unset. */
+  operator: "configured" | "empty" | "absent";
   /** The terminal check: its own OPENRIG_TERMINAL_BEARER_TOKEN, the operator token (an explicit bind outside loopback
    *  and tailnet with no terminal token), or none. */
   terminal: "configured" | "operator" | "absent";
@@ -284,7 +284,7 @@ export async function resolveBearerChecks(
     operatorToken,
     terminalToken,
     checks: {
-      operator: operatorToken === null ? "absent" : "configured",
+      operator: operatorToken === null ? "absent" : operatorToken.trim() === "" ? "empty" : "configured",
       terminal: ownTerminalToken ? "configured" : terminalToken !== null ? "operator" : "absent",
     },
   };

@@ -671,6 +671,15 @@ describe("rig status --json", () => {
         bearerChecks: { operator: "configured", terminal: "absent" } });
     });
 
+    it("gives an empty operator token as empty, not configured (#4181)", async () => {
+      const deps = runningDeps(port);
+      const state = { ...runningState(port), bearerChecks: { operator: "empty", terminal: "absent" } };
+      deps.lifecycleDeps.readFile = vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(state) : null));
+      deps.lifecycleDeps.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ pid: 123 }) }));
+      const parsed = JSON.parse(await run(deps, ["--json"]));
+      expect(parsed.daemon.bearerChecks).toEqual({ operator: "empty", terminal: "absent" });
+    });
+
     it("leaves the text output without --json unchanged", async () => {
       const out = await run(runningDeps(port), []);
       expect(out).toContain(`Daemon running on port ${port}`);

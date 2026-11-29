@@ -47,7 +47,7 @@ function readBearerChecks(value: unknown): BearerChecks | undefined {
   const checks = value as Partial<Record<keyof BearerChecks, unknown>> | null | undefined;
   if (!checks || typeof checks !== "object") return undefined;
   const { operator, terminal } = checks;
-  if (operator !== "configured" && operator !== "absent") return undefined;
+  if (operator !== "configured" && operator !== "empty" && operator !== "absent") return undefined;
   if (terminal !== "configured" && terminal !== "operator" && terminal !== "absent") return undefined;
   return { operator, terminal };
 }
@@ -67,9 +67,10 @@ export function statusBearerChecks(status: DaemonStatus): DaemonBearerChecks {
 export function bearerChecksPhrase(checks: DaemonBearerChecks | undefined): string {
   const { operator, terminal } = checks ?? UNKNOWN_BEARER_CHECKS;
   if (operator === "unknown" || terminal === "unknown") return "unknown (no daemon.json record of them is confirmed for this daemon)";
-  const word = (state: DaemonBearerChecks["terminal"]): string =>
-    state === "absent" ? "not configured" : state === "operator" ? "uses the operator token" : state;
-  const open = operator === "absent" || terminal === "absent" ? " (a check with no token lets its routes' requests through)" : "";
+  const word = (state: DaemonBearerChecks["operator"] | DaemonBearerChecks["terminal"]): string =>
+    state === "absent" ? "not configured" : state === "operator" ? "uses the operator token"
+      : state === "empty" ? "set to an empty value" : state;
+  const open = operator === "absent" || terminal === "absent" ? " (a check with no token lets its routes' requests through this check)" : "";
   return `operator ${word(operator)}, terminal ${word(terminal)}${open}`;
 }
 

@@ -410,9 +410,13 @@ describe("resolveBearerChecks (#4181)", () => {
     expect(JSON.stringify(result.checks)).not.toContain(TERMINAL);
   });
 
-  it("an empty operator token is a configured check, which still answers 401 without a bearer, as the middleware has", async () => {
-    const result = await resolveBearerChecks({ OPENRIG_AUTH_BEARER_TOKEN: "" }, undefined);
-    expect(result.checks.operator).toBe("configured");
+  it.each([
+    ["an empty", ""],
+    ["a blank", "   "],
+  ] as const)("%s operator token reads empty, and its check still answers 401 without a bearer, as the middleware has", async (_case, value) => {
+    const result = await resolveBearerChecks({ OPENRIG_AUTH_BEARER_TOKEN: value }, undefined);
+    expect(result.checks.operator).toBe("empty");
+    expect(result.operatorToken).toBe(value);
     const app = new Hono();
     app.use("/guarded", authBearerTokenMiddleware({ expectedToken: result.operatorToken }));
     app.get("/guarded", (c) => c.text("ok"));

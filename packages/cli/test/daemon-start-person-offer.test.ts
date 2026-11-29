@@ -15,7 +15,7 @@ vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = as
 // What a start prints first: its daemon, then the bearer checks it gave that daemon (#4181).
 const STARTED = [
   "Daemon started on port 7433 (pid 4242)",
-  "Bearer checks, from this start's environment: operator not configured, terminal not configured (a check with no token lets its routes' requests through).",
+  "Bearer checks, from this start's environment: operator not configured, terminal not configured (a check with no token lets its routes' requests through this check).",
 ];
 
 const OFFER = [

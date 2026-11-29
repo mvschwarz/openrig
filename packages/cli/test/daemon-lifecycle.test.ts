@@ -3251,6 +3251,7 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
   it.each([
     ["no token", {}, undefined, { operator: "absent", terminal: "absent" }],
     ["the operator token on the default bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, undefined, { operator: "configured", terminal: "absent" }],
+    ["an empty operator token", { OPENRIG_AUTH_BEARER_TOKEN: "" }, undefined, { operator: "empty", terminal: "absent" }],
     ["both tokens", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR, OPENRIG_TERMINAL_BEARER_TOKEN: TERMINAL }, "127.0.0.1", { operator: "configured", terminal: "configured" }],
     ["the operator token on an explicit loopback bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "127.0.0.1", { operator: "configured", terminal: "absent" }],
     ["the operator token on an explicit bind outside loopback and tailnet", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "0.0.0.0", { operator: "configured", terminal: "operator" }],
@@ -3297,9 +3298,10 @@ describe("#4181 — the bearer checks a start records and status shows", () => {
     expect(statusBearerChecks(status)).toEqual({ operator: "unknown", terminal: "unknown" });
   });
 
-  it("says a check with no token lets its routes' requests through", () => {
+  it("says a check with no token lets its routes' requests through this check, and names an empty operator token", () => {
     expect(bearerChecksPhrase({ operator: "absent", terminal: "absent" }))
-      .toBe("operator not configured, terminal not configured (a check with no token lets its routes' requests through)");
+      .toBe("operator not configured, terminal not configured (a check with no token lets its routes' requests through this check)");
     expect(bearerChecksPhrase({ operator: "configured", terminal: "configured" })).toBe("operator configured, terminal configured");
+    expect(bearerChecksPhrase({ operator: "empty", terminal: "configured" })).toBe("operator set to an empty value, terminal configured");
   });
 });
