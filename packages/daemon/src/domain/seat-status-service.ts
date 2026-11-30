@@ -1,4 +1,5 @@
 import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-mode.js";
+import { readObservedCompactions, type ObservedCompactionsStatus } from "./compaction-observations.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
 import path from "node:path";
 import { TerminalPolicyStore } from "./terminal-policy.js";
@@ -26,6 +27,9 @@ export interface SeatStatus {
   /** Latest bounded observation across actors, not aggregate pending state or proof a guard ran.
    * Completion applies only to the displayed actor; other actors' pending state is unknown. */
   permission_stop?: PermissionStopStatus;
+  /** #4219: compactions the runtime itself reported, by occupant, with the context size before and after each. Unknown
+   *  (never 0) for a runtime with no confirmed signal. */
+  observed_compactions?: ObservedCompactionsStatus;
   compaction?: ObservedCompaction & { owedRestore: ReturnType<ClaudeCompactionEnforcer["getOwedRestore"]> };
   /** Claude and Codex seats: what OpenRig's own refocus hook has recorded for this seat, from its state files. Evidence
    *  of what ran, not readiness from configuration. */
@@ -191,6 +195,7 @@ export class SeatStatusService {
     return {
       permission_stop: this.permissionStopStatus(entry),
       ...this.compactionStatus(entry),
+      observed_compactions: readObservedCompactions(this.rigRepo.db, entry.nodeId, entry.runtime),
       ...this.refocusStatus(entry),
       seat_ref: seatRef,
       inputRoute: this.rigRepo.getNodeInputRoute(entry.nodeId),

@@ -39,6 +39,9 @@ interface SeatStatusResponse {
   /** Slice 16: an open runtime switch, or one recovery stopped short of finishing. */
   runtimeSwitch?: { id: string; phase: string; from: string; to: string; committed: boolean; startedAt: string; attention: string | null; outcome: string | null };
   compaction?: { stage: string; detail: string };
+  /** #4219: compactions the runtime reported, by occupant; unknown for a runtime with no confirmed signal. */
+  observed_compactions?: { status: "unknown"; reason: string } | { status: "known"; reader: string;
+    occupants: Array<{ occupantGeneration: string | null; count: number }> };
   /** #4003: launched by OpenRig, or adopted (claimed); absent from older daemons. */
   origin?: "launched" | "claimed" | null;
   current_occupant: string | null;
@@ -380,6 +383,10 @@ function printHuman(status: SeatStatusResponse): void {
     if (rules?.size_cut) console.log("  Suggested-rule evidence is incomplete because of size bounds.");
   }
   if (status.compaction) console.log(`Managed compaction (${status.compaction.stage}): ${status.compaction.detail}`);
+  const observed = status.observed_compactions;
+  if (observed?.status === "known") {
+    console.log(`Observed compactions: ${observed.occupants.length === 0 ? "none" : observed.occupants.map((o) => `${o.count} (occupant ${o.occupantGeneration ?? "unknown"})`).join(", ")}; details in --json`);
+  } else if (observed) console.log(`Observed compactions: unknown (${observed.reason})`);
   if (status.refocus) console.log(`Refocus: ${status.refocus.detail}`);
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);

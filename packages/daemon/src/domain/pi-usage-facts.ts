@@ -44,6 +44,8 @@ export interface PiUsageFact {
    *  Pi recorded for it; null otherwise. They tie the turn to a provider's own record of the request. */
   api?: string | null;
   responseId?: string | null;
+  /** A `compaction` entry's own `tokensBefore` (the context size Pi compacted); absent for other entries. */
+  tokensBefore?: number | null;
   origin: PiUsageOrigin;
 }
 
@@ -180,6 +182,7 @@ export function extractPiUsageFacts(entries: unknown[], boundary: PiSessionBound
       stopReason,
       api,
       responseId,
+      ...(kind === "compaction" ? { tokensBefore: num(entry["tokensBefore"]) } : {}),
       origin: piEntryOrigin(id, timestamp, boundary),
     });
   }

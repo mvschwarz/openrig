@@ -1,4 +1,5 @@
 import { FRESHNESS_THRESHOLD_MS } from "./context-usage-store.js";
+import { recordClaudeCompaction } from "./compaction-observations.js";
 import { ActivityGrantStore, type ActivityGrant } from "./activity-grants.js";
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
@@ -239,6 +240,11 @@ export class AgentActivityStore {
       runtime: activity.runtime ?? session.runtime,
       activity,
     });
+
+    // #4219: the seat's own SessionStart(compact) report is an observed compaction; recorded once, durably.
+    if (session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact") {
+      recordClaudeCompaction(this.db, { nodeId: session.node_id, generation, observedAt: eventAt }, sampledAt);
+    }
 
     return { ok: true, activity, event };
   }
