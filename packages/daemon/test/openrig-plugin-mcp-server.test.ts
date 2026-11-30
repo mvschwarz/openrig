@@ -1,6 +1,7 @@
 // Slice 15: the openrig plugin's MCP server in Claude Code starts through the plugin's launcher, scripts/run-rig.cjs, which
 // runs the `rig` the plugin's hooks run (the bridge's sessionRig: OPENRIG_RIG_BIN, `rig` on PATH, the project's own
-// node_modules/.bin/rig, then a login shell's PATH) with the server's arguments. An OpenRig installed only inside the project
+// node_modules/.bin/rig, then a login shell's PATH, then the `rig` OpenRig's home records) with the server's arguments. An
+// OpenRig installed only inside the project
 // then still serves, and with no `rig` at all the launcher prints one stderr line saying why, which Claude Code logs as the
 // server's stderr.
 import { spawnSync } from "node:child_process";
@@ -77,16 +78,48 @@ describe("the openrig plugin's MCP server in Claude Code", () => {
     expect(readFileSync(log, "utf8")).toBe("-lc\n");
   });
 
-  it.skipIf(process.platform === "win32")("with no `rig` anywhere, a login shell's PATH included, prints one stderr line naming the cause and how to fix it, and exits 1", () => {
+  // Claude Desktop's Code tab, with OpenRig in a folder that only a terminal's own profile adds: no PATH has `rig`, a login
+  // shell's included, but OpenRig's daemon started from that terminal recorded its `rig` in OpenRig's home. The server runs
+  // that one, as its own node with the file to run, so it starts instead of failing into the app's retry wait.
+  it.skipIf(process.platform === "win32")("runs the `rig` OpenRig's home records, as its node with the file to run, when no PATH has one", () => {
+    const home = join(root, "openrig-home");
+    const node = script(join(root, "install", "node"), 'echo "node: $*"\n/bin/cat\nexit 5\n');
+    const entry = join(root, "install", "lib", "bin-wrapper.js");
+    mkdirSync(dirname(entry), { recursive: true });
+    writeFileSync(entry, "");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "activity-endpoint.json"), JSON.stringify({ baseUrl: "http://127.0.0.1:7433", token: "t", rigCommand: [node, entry] }));
     const { shell, log } = loginShell(["/usr/bin", "/bin"].join(":"));
-    const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: join(root, "project"), SHELL: shell });
+    const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: join(root, "project"), SHELL: shell, OPENRIG_HOME: home },
+      '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
+    expect(run.stderr).toBe("");
+    expect(run.stdout).toBe(`node: ${entry} mcp serve --front-door\n{"jsonrpc":"2.0","id":1,"method":"initialize"}\n`);
+    expect(run.status).toBe(5);
+    // The login shell is still asked first: the record is the last place looked.
+    expect(readFileSync(log, "utf8")).toBe("-lc\n");
+  });
+
+  it.skipIf(process.platform === "win32")("with no `rig` anywhere, a login shell's PATH and OpenRig's home included, prints one stderr line naming the cause and how to fix it, and exits 1", () => {
+    const { shell, log } = loginShell(["/usr/bin", "/bin"].join(":"));
+    // A record whose install is gone names no `rig`.
+    const home = join(root, "openrig-home");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "activity-endpoint.json"), JSON.stringify({ rigCommand: [join(root, "gone", "node"), join(root, "gone", "bin-wrapper.js")] }));
+    const run = serve({ PATH: join(root, "no-bin"), CLAUDE_PROJECT_DIR: join(root, "project"), SHELL: shell, OPENRIG_HOME: home });
     expect(run.status).toBe(1);
     expect(run.stdout).toBe("");
     const lines = run.stderr.split("\n").filter(Boolean);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/^openrig plugin: OpenRig's MCP server can't start: no `rig` found/);
-    expect(lines[0]).toContain("npm install -g @openrig/cli");
-    expect(lines[0]).toContain("login profile (~/.zprofile for zsh, ~/.bash_profile or ~/.profile for bash)");
+    expect(lines[0]).toContain("OpenRig's home records none");
+    // An existing install is never sent to a second one, or to npm's current prefix.
+    expect(lines[0]).toContain("If OpenRig is installed, don't install it again: run `rig daemon start` with it");
+    expect(lines[0]).not.toContain("npm prefix");
+    expect(lines[0]).toContain("If it isn't installed: npm install -g @openrig/cli, then rig daemon start.");
+    // A restart doesn't retry Claude Code's failed plugin server; a reconnect does.
+    expect(lines[0]).toContain("reconnect this server (/mcp, openrig, Reconnect)");
+    expect(lines[0]).toContain("for about 15 minutes, even after a restart");
+    expect(lines[0]).not.toContain("start a new session");
     expect(lines[0]).toContain("OPENRIG_RIG_BIN");
     expect(readFileSync(log, "utf8")).toBe("-lc\n");
   });

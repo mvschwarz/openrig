@@ -1035,14 +1035,18 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     runDoctorChecks(makeDeps({ env: { SHELL: "/bin/zsh", HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, ...overrides }))
       .checks.find((c) => c.name === "rig_login_shell");
 
-  it("rig runs in this shell but a login shell doesn't find it: a warning, never a failure, with the zsh login-file line, the restart and OPENRIG_RIG_BIN", () => {
+  it("rig runs in this shell but a login shell doesn't find it, with no record: a warning, never a failure, with the daemon start, the zsh login-file line, OPENRIG_RIG_BIN and the reconnect", () => {
     const row = check({ rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
     expect(row).toMatchObject({ status: "warn" });
-    expect(row?.message).toContain(`rig runs in this shell (${RIG}), but a login shell (zsh -l) doesn't find it`);
+    expect(row?.message).toContain(`rig runs in this shell (${RIG}), but a login shell (zsh -l) doesn't find it, and OpenRig's home records no rig`);
     expect(row?.message).toContain("Claude Desktop's Code tab");
+    // Starting the daemon with this rig records it, and that's what the plugin runs.
+    expect(row?.fix).toMatch(/^Start OpenRig's daemon with this rig \(rig daemon start; if one is already running, stop it first with daemon stop, and the team's agents keep running\)/);
     expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${NPM_BIN}:$PATH"`);
-    expect(row?.fix).toContain("then restart the app");
     expect(row?.fix).toContain(`or set OPENRIG_RIG_BIN to ${RIG} in the environment the app starts with`);
+    // A restart doesn't retry the plugin's failed server; a reconnect does.
+    expect(row?.fix).toContain("Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect)");
+    expect(row?.fix).not.toContain("restart the app");
     // The check starts from the app's PATH, as this row does: a login shell run from this terminal inherits rig's folder.
     expect(row?.fix).toContain("Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here).");
     expect(row?.fix).not.toContain("-lc 'command -v");
@@ -1119,8 +1123,31 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     const row = check({ env: { SHELL: "/bin/zsh", HOME: "/home/sam", PATH: "/usr/bin:/bin" }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [] }) });
     expect(row).toMatchObject({ status: "warn" });
     expect(row?.message).toContain("Neither this shell's PATH nor a login shell's (zsh -l) has rig");
+    // The folder is the one the person installed into, never guessed from npm's current prefix.
+    expect(row?.fix).toContain("Start OpenRig's daemon with this rig (<the full path of the rig you just ran> daemon start;");
+    expect(row?.fix).toContain('export PATH="<the folder that holds rig>:$PATH"');
+    expect(row?.fix).not.toContain("npm prefix");
     expect(row?.fix).toContain("Check with: <the full path of the rig you just ran> doctor (after the PATH change");
     expect(row?.fix).not.toContain("Check with: rig doctor");
+  });
+
+  // A delivered install: OpenRig in ~/.npm-global, which neither the app's PATH nor a login shell's has. Its daemon, started
+  // from a terminal where rig works, recorded its rig in OpenRig's home, and the openrig plugin runs that one.
+  it("a login shell doesn't find rig, but OpenRig's home records its daemon's rig: a pass naming it, read from this shell's environment", () => {
+    const command = ["/opt/homebrew/bin/node", "/home/sam/.npm-global/lib/node_modules/@openrig/cli/dist/bin-wrapper.js"];
+    const seen: NodeJS.ProcessEnv[] = [];
+    const row = check({ rigLookup: { ...lookup({ login: "/usr/bin:/bin", rigs: [RIG] }), recordedRig: ({ env }) => { seen.push(env); return command; } } });
+    expect(row).toMatchObject({ status: "pass" });
+    expect(row?.message).toContain(`A login shell (zsh -l) doesn't find rig, but OpenRig's home records the rig its daemon last started with (${command[1]}, run on ${command[0]})`);
+    expect(row?.message).toContain("the openrig plugin runs that one when an app such as Claude Desktop's Code tab finds rig on no PATH");
+    expect(row?.message).toContain("This checks the lookup, not an app itself.");
+    expect(row?.fix).toBeUndefined();
+    expect(seen).toEqual([{ SHELL: "/bin/zsh", HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }]);
+  });
+
+  it("a login shell that finds rig is still the answer when there's a record too: the record is the plugin's last place to look", () => {
+    const row = check({ rigLookup: { ...lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }), recordedRig: () => ["/n", "/e"] } });
+    expect(row).toMatchObject({ status: "pass", message: expect.stringContaining(`finds rig at ${RIG}`) });
   });
 
   it.each([null, "/usr/local/bin:/usr/bin:/bin", `${NPM_BIN}:/usr/bin:/bin`])(

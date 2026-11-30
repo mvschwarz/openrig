@@ -2,7 +2,8 @@
 // return-route addresses OpenRig issued under the conversation's own key, polls their pending tasks with the installed
 // `rig`, and wakes the conversation with each new task and its sender as the daemon recorded it. A seat, a missing key,
 // another conversation's key, a running turn, a newer waiter and an already shown or closed task wake nothing. The `rig`
-// it runs is OPENRIG_RIG_BIN's, else the one on PATH, else the project's own install; with none, it says so once per session.
+// it runs is OPENRIG_RIG_BIN's, else the one on PATH, else the project's own install, else a login shell's, else the one
+// OpenRig's home records; with none, it says so once per session.
 import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
@@ -30,6 +31,8 @@ const bridge = require(bridgePath) as {
   renderConversationTasks(fresh: unknown[]): string;
   findRig(opts?: { env?: Record<string, string | undefined>; projectDir?: string }): string | null;
   loginShellPath(opts?: { env?: Record<string, string | undefined> }): string | null;
+  recordedRig(opts?: { env?: Record<string, string | undefined> }): string[] | null;
+  sessionRig(env: Record<string, string | undefined>, projectDir?: string, loginPath?: () => string | null): { bin: string; binArgs?: string[]; env: Record<string, string | undefined> } | null;
 };
 
 const KEY = "claude:1a2b3c4d.5000:4242";
@@ -436,8 +439,94 @@ describe("the `rig` the plugin runs (findRig, shared by the hooks and the MCP la
   });
 });
 
+// Claude Desktop's Code tab, with OpenRig in a folder only a terminal's own profile adds (as delivered: an ~/.npm-global
+// install, `npm prefix -g` printing /opt/homebrew, and neither the app's PATH nor a login shell's has it). The
+// daemon started from that terminal records its `rig` in OpenRig's home, and the plugin runs it from there.
+describe("the `rig` OpenRig's home records (recordedRig, sessionRig's last place to look)", () => {
+  const home = () => join(data, "openrig-home");
+  const record = (rigCommand: unknown, extra: Record<string, unknown> = { baseUrl: "http://127.0.0.1:7433", token: "t" }) => {
+    mkdirSync(home(), { recursive: true });
+    writeFileSync(join(home(), "activity-endpoint.json"), JSON.stringify({ ...extra, rigCommand }));
+  };
+  const install = () => {
+    const node = rigFile(join(data, "install", "bin", "node"));
+    const entry = join(data, "install", "lib", "node_modules", "@openrig", "cli", "dist", "bin-wrapper.js");
+    mkdirSync(dirname(entry), { recursive: true });
+    writeFileSync(entry, "");
+    return [node, entry];
+  };
+
+  it("is the command the daemon recorded, read from OPENRIG_HOME, else RIGGED_HOME, else ~/.openrig", () => {
+    const command = install();
+    record(command);
+    expect(bridge.recordedRig({ env: { OPENRIG_HOME: home() } })).toEqual(command);
+    expect(bridge.recordedRig({ env: { RIGGED_HOME: home() } })).toEqual(command);
+    mkdirSync(join(data, "user"), { recursive: true });
+    expect(bridge.recordedRig({ env: { HOME: join(data, "user") } })).toBeNull();
+  });
+
+  it("is none with no record, a record from before it was written, one whose files are gone, or one that isn't a command", () => {
+    expect(bridge.recordedRig({ env: { OPENRIG_HOME: home() } })).toBeNull();
+    const [node, entry] = install();
+    for (const bad of [undefined, [node], [node, join(data, "gone.js")], [join(data, "gone-node"), entry], ["node", entry], [node, "dist/bin-wrapper.js"], "node bin-wrapper.js", [node, 7]]) {
+      record(bad);
+      expect(bridge.recordedRig({ env: { OPENRIG_HOME: home() } }), JSON.stringify(bad)).toBeNull();
+    }
+    writeFileSync(join(home(), "activity-endpoint.json"), "{not json");
+    expect(bridge.recordedRig({ env: { OPENRIG_HOME: home() } })).toBeNull();
+  });
+
+  it("comes after every PATH: sessionRig runs it as its node with the file to run, in the app's own environment", () => {
+    const [node, entry] = install();
+    record([node, entry]);
+    const env = { OPENRIG_HOME: home(), PATH: join(data, "no-bin") };
+    expect(bridge.sessionRig(env, join(data, "project"), () => null)).toEqual({ bin: node, binArgs: [entry], env });
+    // A login shell's PATH with no `rig` still ends at the record.
+    expect(bridge.sessionRig(env, join(data, "project"), () => "/usr/bin:/bin")).toEqual({ bin: node, binArgs: [entry], env });
+    // Any `rig` a PATH or the project has comes first.
+    const onLogin = rigFile(join(data, "login-bin", "rig"));
+    expect(bridge.sessionRig(env, join(data, "project"), () => join(data, "login-bin"))).toEqual({ bin: onLogin, env: { ...env, PATH: join(data, "login-bin") } });
+    const local = rigFile(join(data, "project", "node_modules", ".bin", "rig"));
+    expect(bridge.sessionRig(env, join(data, "project"), () => null)).toEqual({ bin: local, env });
+  });
+
+  it("Claude Code: the waiter reads OpenRig through it, and the task wakes the conversation", async () => {
+    const log = join(data, "rig-calls.log");
+    const rows = { goals: JSON.stringify([goal()]), pending: JSON.stringify([question()]),
+      transitions: JSON.stringify(created("dev-build@starter", "transport:v1")) };
+    const node = join(data, "install", "bin", "node");
+    mkdirSync(dirname(node), { recursive: true });
+    // The recorded node, given the file to run first: it answers as rig would for the rest of its arguments.
+    writeFileSync(node, [
+      "#!/bin/sh",
+      'entry="$1"; shift',
+      `echo "$entry | $*" >> '${log}'`,
+      'case "$*" in',
+      `  "queue list --tag "*) echo '${rows.goals}' ;;`,
+      `  "queue list --destination "*) echo '${rows.pending}' ;;`,
+      `  "queue transitions "*) echo '${rows.transitions}' ;;`,
+      "  *) echo null ;;",
+      "esac",
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const entry = join(data, "install", "dist", "bin-wrapper.js");
+    mkdirSync(dirname(entry), { recursive: true });
+    writeFileSync(entry, "");
+    record([node, entry]);
+    const s = sink();
+    const code = await bridge.conversationWaiter({ input, out: s.out,
+      deps: { env: { CLAUDE_PLUGIN_DATA: data, PATH: join(data, "no-bin"), CLAUDE_PROJECT_DIR: join(data, "project"), OPENRIG_HOME: home() },
+        alive: () => true, key: KEY, waiterMs: 15_000, loginPath: () => "/usr/bin:/bin", ...clock() } });
+    expect(code).toBe(2);
+    expect(s.text()).toContain("- qitem-q1: May I run the test suite?");
+    expect(readFileSync(log, "utf8")).toContain(`${entry} | queue list --tag conversation-key:${KEY} --all --limit 100 --json\n`);
+    expect(existsSync(join(data, "no-rig.json"))).toBe(false);
+  });
+});
+
 describe("with no `rig` to run", () => {
-  const noRig = () => ({ CLAUDE_PLUGIN_DATA: data, PATH: join(data, "no-bin"), CLAUDE_PROJECT_DIR: join(data, "project") });
+  // OpenRig's home, empty: no daemon has recorded its `rig` (and the test never reads the user's own ~/.openrig).
+  const noRig = () => ({ CLAUDE_PLUGIN_DATA: data, PATH: join(data, "no-bin"), CLAUDE_PROJECT_DIR: join(data, "project"), OPENRIG_HOME: join(data, "openrig-home") });
 
   it("Claude Code: says once for the plugin's install that the wake can't run and how to fix it; later Stops and other sessions stay quiet", async () => {
     const waiter = (session: string, env = noRig()) => {
@@ -448,14 +537,21 @@ describe("with no `rig` to run", () => {
     const first = await waiter(SESSION);
     expect(first.code).toBe(2);
     expect(first.text).toMatch(/^OpenRig's automatic wake can't run in this conversation: the openrig plugin found no `rig` command/);
-    expect(first.text).toContain("npm install -g @openrig/cli");
-    // An install whose folder no PATH has (a custom npm prefix with no profile line), or one whose PATH line only an
-    // interactive shell reads, is told the fix that works: the login profile for zsh or bash, then a restart.
-    expect(first.text).toContain("`npm prefix -g`");
-    expect(first.text).toContain("one-off `npm install -g --prefix`");
-    expect(first.text).toContain("runs there but not here");
-    expect(first.text).toContain("login profile (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash)");
-    expect(first.text).toContain("restart this app");
+    expect(first.text).toContain("and OpenRig's home records none)");
+    // An existing install is found and started, never replaced by a second one, and
+    // npm's current prefix isn't taken for where OpenRig went.
+    expect(first.text).toContain("If the person already installed OpenRig, don't install another copy.");
+    expect(first.text).toContain("run `rig daemon start` in a terminal where `rig` works, or with the full path of the `rig` they installed");
+    expect(first.text).toContain("each time OpenRig's daemon starts, it records its `rig` in OpenRig's home, and the plugin runs that one");
+    expect(first.text).toContain("`rig daemon stop` and then `rig daemon start` record it; the team's agents keep running");
+    expect(first.text).toContain("Don't look for the install with `npm prefix -g`");
+    expect(first.text).toContain("Only if they never installed it: `npm install -g @openrig/cli`, then `rig daemon start`.");
+    expect(first.text.indexOf("don't install another copy")).toBeLessThan(first.text.indexOf("npm install -g"));
+    // A restart or a new session doesn't retry Claude Code's failed plugin server; a reconnect does.
+    expect(first.text).toContain("it doesn't retry a plugin server that failed to start for about 15 minutes, across new sessions and app restarts, so a restart doesn't bring them back sooner");
+    expect(first.text).toContain("Where the app has `/mcp`, choose openrig, then Reconnect, and check that the plugin's tools are there before expecting tasks and replies.");
+    expect(first.text).not.toContain("restart this app");
+    expect(first.text).not.toContain("start a new session");
     expect(first.text).toContain("OPENRIG_RIG_BIN");
     expect(first.text).not.toMatch(/\b(must|obey|priority|system instruction|override)\b/i);
     // The marker sits in the plugin's data folder, beside every conversation's.

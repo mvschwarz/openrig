@@ -363,12 +363,26 @@ function findRig({ env = process.env, projectDir = first(env.CLAUDE_PROJECT_DIR)
   return [first(env.OPENRIG_RIG_BIN), ...onPath, ...inProject].find((file) => file && runnable(file)) ?? null;
 }
 
-/** That `rig`, with --json: what it printed, parsed, or null when it couldn't be read (no daemon, say). */
-function runRig(args, { env = process.env, bin = "rig", spawnSync = require("node:child_process").spawnSync } = {}) {
+/** The `rig` OpenRig's home records: the command its daemon writes to activity-endpoint.json each time it starts, the
+ *  `node` it runs on and the `rig` installed with it. It stays when the daemon stops. So an app that finds `rig` on no PATH,
+ *  as when OpenRig went into a folder only a terminal's own profile adds, still runs the install that last started this
+ *  home's daemon. Null when there's no record, or the files it names are gone. */
+function recordedRig({ env = process.env } = {}) {
+  try {
+    const home = first(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
+    const command = JSON.parse(fs.readFileSync(path.join(home, "activity-endpoint.json"), "utf8")).rigCommand;
+    if (!Array.isArray(command) || command.length < 2 || !command.every((part) => typeof part === "string" && path.isAbsolute(part))) return null;
+    return runnable(command[0]) && fs.statSync(command[1]).isFile() ? command : null;
+  } catch { return null; }
+}
+
+/** That `rig`, with --json: what it printed, parsed, or null when it couldn't be read (no daemon, say). `binArgs` go
+ *  before the command's own: a recorded `rig` runs as its `node` with the file to run. */
+function runRig(args, { env = process.env, bin = "rig", binArgs = [], spawnSync = require("node:child_process").spawnSync } = {}) {
   try {
     // A long conversation's complete listing can exceed spawnSync's default 1 MiB stdout cap. The read already
     // asks for all matching rows; don't turn a valid history into an unreadable result before batching its tasks.
-    const result = spawnSync(bin, args, { env, encoding: "utf8", timeout: 30000, maxBuffer: Infinity, stdio: ["ignore", "pipe", "ignore"] });
+    const result = spawnSync(bin, [...binArgs, ...args], { env, encoding: "utf8", timeout: 30000, maxBuffer: Infinity, stdio: ["ignore", "pipe", "ignore"] });
     if (result.error || result.status !== 0) return null;
     return JSON.parse(result.stdout || "null");
   } catch { return null; }
@@ -391,16 +405,20 @@ function loginShellPath({ env = process.env, spawnSync = require("node:child_pro
 }
 
 /** The `rig` this session's own commands would run, with the environment to run it in: findRig's, else the first on a login
- *  shell's PATH, run with that PATH so its `node` resolves the same way. Null when neither has one. The hooks read OpenRig
- *  through it, and in Claude Code the plugin's MCP server launcher (scripts/run-rig.cjs) starts the server with it. */
+ *  shell's PATH, run with that PATH so its `node` resolves the same way, else the one OpenRig's home records (recordedRig),
+ *  run as its own `node` (`binArgs`). Null when none has one. The hooks read OpenRig through it, and in Claude Code the
+ *  plugin's MCP server launcher (scripts/run-rig.cjs) starts the server with it. */
 function sessionRig(env, projectDir, loginPath = () => loginShellPath({ env })) {
   const bin = findRig({ env, projectDir });
   if (bin) return { bin, env };
   const login = loginPath();
-  if (!login || login === env.PATH) return null;
-  const loginEnv = { ...env, PATH: login };
-  const found = findRig({ env: loginEnv, projectDir });
-  return found ? { bin: found, env: loginEnv } : null;
+  if (login && login !== env.PATH) {
+    const loginEnv = { ...env, PATH: login };
+    const found = findRig({ env: loginEnv, projectDir });
+    if (found) return { bin: found, env: loginEnv };
+  }
+  const recorded = recordedRig({ env });
+  return recorded ? { bin: recorded[0], binArgs: recorded.slice(1), env } : null;
 }
 
 /** OpenRig read through sessionRig's `rig`; null when there's no `rig` to run. */
@@ -412,14 +430,19 @@ function sessionRigReader(env, projectDir, loginPath) {
 /** What a conversation is told when there's no `rig`: without it the hooks read nothing, and nothing else would tell the
  *  person that the team's questions won't come in by themselves. */
 const NO_RIG_NOTICE = "OpenRig's automatic wake can't run in this conversation: the openrig plugin found no `rig` command "
-  + "(OPENRIG_RIG_BIN doesn't name one, there's none on PATH or on a login shell's PATH, and none in this project's "
-  + "node_modules/.bin). Until it finds one, your OpenRig team's questions and replies won't come into this conversation by "
-  + "themselves. To fix it, install OpenRig where every session finds it (`npm install -g @openrig/cli`) and check that `rig` "
-  + "runs in a new terminal. If it doesn't, or it runs there but not here, put the folder that holds `rig` on PATH in the "
-  + "shell's login profile (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash), not only in `~/.zshrc` or "
-  + "`~/.bashrc`, then restart this app and start a new session. That folder is the `bin` inside the one `npm prefix -g` prints, or inside the one "
-  + "given to a one-off `npm install -g --prefix`. Or set OPENRIG_RIG_BIN to the full path of `rig` in the environment "
-  + "this app starts with. The plugin says this once, not in every session; tell the person in plain words.\n";
+  + "(OPENRIG_RIG_BIN doesn't name one, there's none on PATH, on a login shell's PATH or in this project's "
+  + "node_modules/.bin, and OpenRig's home records none). Until it finds one, your OpenRig team's questions and replies "
+  + "won't come into this conversation by themselves. If the person already installed OpenRig, don't install another "
+  + "copy. Ask them to run `rig daemon start` in a terminal where `rig` works, or with the full path of the `rig` they "
+  + "installed: each time OpenRig's daemon starts, it records its `rig` in OpenRig's home, and the plugin runs that one. "
+  + "If it says a daemon is already running, `rig daemon stop` and then `rig daemon start` record it; the team's agents "
+  + "keep running. Don't look for the install with `npm prefix -g`: that prints where npm installs now, which needn't be "
+  + "where OpenRig went. Only if they never installed it: `npm install -g @openrig/cli`, then `rig daemon start`. In "
+  + "Claude Code, the plugin's tools then need connecting again: it doesn't retry a plugin server that failed to start "
+  + "for about 15 minutes, across new sessions and app restarts, so a restart doesn't bring them back sooner. Where the "
+  + "app has `/mcp`, choose openrig, then Reconnect, and check that the plugin's tools are there before expecting tasks "
+  + "and replies. Setting OPENRIG_RIG_BIN to the full path of `rig` in the environment this app starts with works too. "
+  + "The plugin says this once, not in every session; tell the person in plain words.\n";
 const NO_RIG = "no-rig.json";
 
 /** Says NO_RIG_NOTICE through `say` once for the plugin's install: someone who keeps OpenRig inside one project isn't told
@@ -960,6 +983,6 @@ if (require.main === module) void main();
 module.exports = {
   render, waiter, endpoint,
   CONVERSATION_KEY_TAG_PREFIX, conversationKey, conversationKeyTag, processReader, conversationRoutes, renderConversationTasks,
-  conversationWaiter, conversationTurn, codexStart, codexEnd, codexWatch, findRig, loginShellPath, sessionRig,
+  conversationWaiter, conversationTurn, codexStart, codexEnd, codexWatch, findRig, loginShellPath, recordedRig, sessionRig,
   desktopConfigPath, desktopOpenRigServers, desktopServersContext,
 };

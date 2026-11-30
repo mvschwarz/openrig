@@ -65,12 +65,13 @@ export function ensureActivityHookToken(stateDir: string): string {
 }
 
 /** Snapshot the current {baseUrl, token} to activity-endpoint.json (mode 0600)
- *  for the relay file-discovery fallback (B3). Best-effort. */
-export function writeActivityEndpointFile(stateDir: string, endpoint: { baseUrl: string; token: string }): void {
+ *  for the relay file-discovery fallback (B3). Best-effort. With `rigCommand`, the command that runs this daemon's own
+ *  `rig` goes beside them: the openrig plugin runs it when an app finds `rig` on no PATH (the hook bridge's recordedRig). */
+export function writeActivityEndpointFile(stateDir: string, endpoint: { baseUrl: string; token: string; rigCommand?: string[] }): void {
   const endpointPath = nodePath.join(stateDir, ENDPOINT_FILE);
   try {
     fs.mkdirSync(stateDir, { recursive: true });
-    fs.writeFileSync(endpointPath, JSON.stringify({ baseUrl: endpoint.baseUrl, token: endpoint.token }), { mode: 0o600 });
+    fs.writeFileSync(endpointPath, JSON.stringify({ baseUrl: endpoint.baseUrl, token: endpoint.token, ...(endpoint.rigCommand ? { rigCommand: endpoint.rigCommand } : {}) }), { mode: 0o600 });
     fs.chmodSync(endpointPath, 0o600);
   } catch {
     // best-effort — reconcile/restored seats simply won't get file-discovery.

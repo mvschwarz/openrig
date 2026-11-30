@@ -17,7 +17,7 @@ import {
 import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheckFailure, probeTmuxCapture, probeTmuxControl } from "../tmux-health.js";
 import { parse as parseYaml } from "yaml";
 import { compareSpecToLive, topologyFromRigSpec, topologyFromLiveLogicalIds } from "@openrig/daemon/spec-conformance";
-import { findRig, loginShellPath } from "@openrig/daemon/rig-lookup";
+import { findRig, loginShellPath, recordedRig } from "@openrig/daemon/rig-lookup";
 import { shellQuote, shellWord } from "../cross-host-executor.js";
 import { classifyNodeVersion } from "../node-support.js";
 import { checkProviderReadiness } from "../provider-auth.js";
@@ -77,6 +77,9 @@ export interface RigLookup {
   starts?: (file: string, opts: { PATH: string }) => { ok: true } | { ok: false; detail: string };
   /** The `node` this doctor runs on, named in the repair when a login PATH lacks one (default: process.execPath). */
   nodeBin?: () => string;
+  /** The rig command OpenRig's home records (its node, then the file to run), the plugin's last place to look; null when
+   *  there's none. Default: the plugin's own reader. */
+  recordedRig?: (opts: { env: NodeJS.ProcessEnv }) => string[] | null;
 }
 
 const RIG_START_TIMEOUT_MS = 10_000;
@@ -656,6 +659,7 @@ function defaultRigLookup(deps: DoctorDeps): RigLookup {
     findRig: ({ env }) => findRig({ env }),
     loginShellPath: ({ env }) => loginShellPath({ env, spawnSync }),
     realpath: (file) => realpathSync(file),
+    recordedRig: ({ env }) => recordedRig({ env }),
   };
 }
 
@@ -744,10 +748,16 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
     return { name, status: "pass",
       message: `A login shell (${shell} -l) finds rig at ${atLogin}, and it starts with that shell's PATH, so apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, can start it too. This checks the lookup, not an app itself.` };
   }
-  const dir = here ? path.dirname(here) : "<the folder that holds rig: the bin inside the one `npm prefix -g` prints>";
+  // The plugin's last place to look: the rig OpenRig's daemon recorded in this home when it started.
+  const recorded = lookup.recordedRig?.({ env }) ?? null;
+  if (recorded) {
+    return { name, status: "pass",
+      message: `A login shell (${shell} -l) doesn't find rig, but OpenRig's home records the rig its daemon last started with (${recorded.slice(1).join(" ")}, run on ${recorded[0]}), and the openrig plugin runs that one when an app such as Claude Desktop's Code tab finds rig on no PATH. This checks the lookup, not an app itself.` };
+  }
+  const dir = here ? path.dirname(here) : "<the folder that holds rig>";
   return { name, status: "warn",
-    message: `${here ? `rig runs in this shell (${here}), but a login shell (${shell} -l) doesn't find it` : `Neither this shell's PATH nor a login shell's (${shell} -l) has rig`}. Apps that look rig up through a login shell, such as Claude Desktop's Code tab, won't find it, so the team's questions won't come into those conversations by themselves.`,
-    fix: `Put rig's folder on PATH ${loginPathLine(shell, dir)}${nodeDir !== dir ? `, and node's folder too if the login PATH lacks it (this shell's node is in ${nodeDir}), since rig runs on node` : ""}, then restart the app; or set OPENRIG_RIG_BIN to ${here ? shellWord(here) : "the full path of rig"} in the environment the app starts with. ${verify(here !== null)}` };
+    message: `${here ? `rig runs in this shell (${here}), but a login shell (${shell} -l) doesn't find it` : `Neither this shell's PATH nor a login shell's (${shell} -l) has rig`}, and OpenRig's home records no rig. Apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, won't find it, so the team's questions won't come into those conversations by themselves.`,
+    fix: `Start OpenRig's daemon with this rig (${here ? "rig" : "<the full path of the rig you just ran>"} daemon start; if one is already running, stop it first with daemon stop, and the team's agents keep running): it records its rig in OpenRig's home, and the plugin runs that one. Or put rig's folder on PATH ${loginPathLine(shell, dir)}${nodeDir !== dir ? `, and node's folder too if the login PATH lacks it (this shell's node is in ${nodeDir}), since rig runs on node` : ""}, or set OPENRIG_RIG_BIN to ${here ? shellWord(here) : "the full path of rig"} in the environment the app starts with. Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect): Claude Code doesn't retry one that failed to start for about 15 minutes, even after a restart. ${verify(here !== null)}` };
 }
 
 /** The standalone doctor's command runner. A command with `timeoutMs` is bounded (the tmux capture probe passes one); others
