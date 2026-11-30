@@ -7009,9 +7009,9 @@ export class QueueRepository {
       || physicalSessionName(this.db, actorSession) === physicalSessionName(this.db, owner)) return null;
     const parked = new Set((this.db.prepare(`SELECT qitem_id FROM queue_items WHERE blocked_on = ? AND state = 'blocked'
       AND destination_session IN (${ownerAddresses.map(() => "?").join(", ")})`).all(qitemId, ...ownerAddresses) as Array<{ qitem_id: string }>)
-      .map((r) => r.qitem_id));
+      .map((r) => r.qitem_id).filter((id) => !this.transferFence(id)));
     // The waits a note makes due are the ones refreshQueueWaits picks: active, with this row as blocker. A plain park or a
-    // one-shot timer doesn't move on a note.
+    // one-shot timer doesn't move on a note, and a wait on work fenced to another host ends without waking anyone.
     if (parked.size > 0 && (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).listActiveContaining(JSON.stringify(qitemId))
       .some((job) => {
         try {

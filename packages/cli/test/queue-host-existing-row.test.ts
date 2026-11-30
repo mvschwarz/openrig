@@ -286,11 +286,12 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
 
   // The owner's daemon computes a note's advice with commands that run there. Written with --host, the writer runs its
   // next command here, so both commands carry the same --host, in the JSON and in the compact text receipt.
-  it("a --host note's advice names commands that reach the owner from this host", async () => {
-    const advice = (to: string) => `Recorded on qitem-remote-1's history. This note does not wake ops@devbox. If they need it now, `
-      + `send them a message or create a queue item addressed to them: rig send ops@devbox "<message>"${to}, or rig queue create `
-      + `--destination ops@devbox${to} --summary "<what they need>" --body-file <file>.`;
-    // The remote records the note under the sender it was sent as, which is how the CLI proves the note landed.
+  const advice = (to: string) => `Recorded on qitem-remote-1's history. This note does not wake ops@devbox. If they need it now, `
+    + `send them a message or create a queue item addressed to them: rig send ops@devbox "<message>"${to}, or rig queue create `
+    + `--destination ops@devbox${to} --summary "<what they need>" --body-file <file>.`;
+  /** The remote answers a note with that advice, and records the note under the sender it was sent as, which is how the
+   *  CLI proves the note landed. */
+  const remoteAdvisesNotes = () => {
     const transitions: Array<Record<string, unknown>> = [{ transitionId: 1, state: "pending", transitionNote: null, actorSession: "ops@devbox" }];
     remoteAnswer = (req) => {
       if (req.path === "/healthz") return { status: 200, data: { healthy: true, selfHostId: "devbox-id" } };
@@ -303,6 +304,20 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
       }
       return { status: 200, data: ROW };
     };
+  };
+
+  it("a --host note's advice names the registry entry when the note was written with a learned self-id", async () => {
+    // rig send --host reads the registry alone, so the commands name the entry the self-id resolved to.
+    bind({ observedUrl: remote.url });
+    remoteAdvisesNotes();
+    await run("update", "qitem-remote-1", "--host", "devbox-self-id", "--note", "the answer you asked for", "--json");
+    expect(err).toEqual([]);
+    expect(JSON.parse(out.join("\n")).advisories).toEqual([
+      { code: "note_without_wake", qitemId: "qitem-remote-1", owner: "ops@devbox", host: "devbox", message: advice(" --host devbox") }]);
+  });
+
+  it("a --host note's advice names commands that reach the owner from this host", async () => {
+    remoteAdvisesNotes();
     await run("update", "qitem-remote-1", "--host", "devbox", "--note", "the answer you asked for", "--json");
     expect(err).toEqual([]);
     expect(JSON.parse(out.join("\n")).advisories).toEqual([

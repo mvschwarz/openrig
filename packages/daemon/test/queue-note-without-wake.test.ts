@@ -132,6 +132,21 @@ describe("a note on another agent seat's open row says it doesn't wake that seat
     expect(noteAdvice(await note(id, WRITER))).toEqual([]);
   });
 
+  it("still tells the writer when the owner's waiting work was transferred to another host, since that wait wakes no one here", async () => {
+    const id = await row();
+    const work = await row(OWNER, OWNER);
+    await repo.update({ qitemId: work, actorSession: OWNER, state: "blocked", blockedOn: id,
+      wakeAfterSeconds: 300, wakeMaxSeconds: 2400, wakeMessage: "the key answer" });
+    // Fenced as a transfer to another host leaves it: the row keeps its state and its wait, and its wakes go nowhere.
+    db.prepare(`INSERT INTO queue_transfer_ledger (record_id, side, kind, transfer_id, archive_digest, origin_host_id,
+      origin_minted_at, destination_host_id, authorization_digest, mapping_digest, actor, recorded_at)
+      VALUES ('rel-work', 'origin', 'relinquished', 'xfer-1', 'digest', 'origin', 'minted', 'target', 'auth', 'map', 'operator', '1')`).run();
+    db.prepare(`INSERT INTO queue_transfer_relinquished (qitem_id, record_id, archive_digest, destination_host_id, source_state)
+      VALUES (?, 'rel-work', 'digest', 'target', 'blocked')`).run(work);
+    expect(repo.transferFence(work)).toBeTruthy();
+    expect(noteAdvice(await note(id, WRITER))).toEqual([{ code: "note_without_wake", qitemId: id, owner: OWNER, message: advice(id) }]);
+  });
+
   it.each([["a plain park", {}], ["a one-shot timer", { wakeAfterSeconds: 600 }]] as const)(
     "still tells the writer when the owner's work waits on the row with %s, which a note doesn't move", async (_label, wake) => {
       const id = await row();
