@@ -89,8 +89,9 @@ export function renderShortStamp(stampISO: string): string {
  *  and a row there asks no one (it waits on Steering and in the Feed, and OpenRig reports it as undeliverable), so a reply hint never points at it. */
 const UNATTRIBUTED_PERSON = "human@host";
 
-/** Read the sender's origin store before adding a forwarding host suffix. Unknown keeps the existing hint. A sender without
- *  an issued address's shape (a seat, nearly always) was never issued one, so the database isn't opened for it. */
+/** Read the sender's origin store before adding a forwarding host suffix. Unknown keeps the existing hint. The database is
+ *  opened only for a sender with an issued address's shape, alone or carried from another host, which a seat never has. An
+ *  issued route a queue transfer mapped to another name isn't recognized, so that sender gets the ordinary reply hint. */
 export function isIssuedConversationSender(sender: string | undefined): boolean {
   if (!sender || !hasIssuedAddressShape(sender)) return false;
   try {
