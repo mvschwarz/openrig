@@ -1,3 +1,4 @@
+import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { Hono, type Context } from "hono";
 import { classifierOccupant } from "../domain/classification-sources.js";
@@ -14,13 +15,14 @@ import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, stampSelf
 import type { QueueItem, QueueCreateInput } from "../domain/queue-repository.js";
 import { NO_TIMED_BACKSTOP } from "../domain/queue-waiting.js";
 import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.js";
-import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession } from "./require-sender-identity.js";
-import { inheritedReturnRoute, issuedReturnAddress, isRouteAddress, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
-  routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
+import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient } from "./require-sender-identity.js";
+import { conversationIssuedAddress, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
+  RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
 import { hostname as osHostname } from "node:os";
 import type { InboxHandler } from "../domain/inbox-handler.js";
 import { InboxHandlerError } from "../domain/inbox-handler.js";
 import { type OutboxHandler } from "../domain/outbox-handler.js";
+import { recordRefusal, refusalReason } from "../domain/refusal-trace.js";
 import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
@@ -33,6 +35,9 @@ import {
   deriveCurrentWorkChoice,
   deriveRole,
   deriveWorkCandidates,
+  listProjectMissions,
+  resolveWorkNodeDirs,
+  tagValues,
   evaluateCreateScope,
   skippedCreateScopeAdvisory,
   toCreateScopeAdvisory,
@@ -42,7 +47,7 @@ import {
   type RoleOrientation,
 } from "../domain/current-work.js";
 import { listProjects, namesProject, projectCatalogPaths, projectIds as projectIdsOf } from "../domain/workspace/project-read.js";
-import { inferCatalogProject, ProjectReadError, readProjectCatalog, rigFromSession, selectCatalogProject } from "../domain/workspace/project-catalog.js";
+import { catalogRigClaims, inferCatalogProject, ProjectReadError, readProjectCatalog, rigFromSession, selectCatalogProject } from "../domain/workspace/project-catalog.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 import type { WhoamiService } from "../domain/whoami-service.js";
 import type Database from "better-sqlite3";
@@ -75,6 +80,12 @@ const WORK_CANDIDATE_LIST_LIMIT = 50;
 /** Private request opt-in for CLI diagnostics; its response acknowledgement is never forwarded. */
 const CLI_HANDOFF_SCOPE_ADVISORY_HEADER = "X-OpenRig-CLI-Handoff-Scope-Advisory";
 const HANDOFF_SCOPE_CHECK_ACKNOWLEDGED = "handoffScopeCheckAcknowledged";
+/** GET /list's page marker (#3572): the limit it applied, and "1" when more rows matched than it returned ("0" when not).
+ *  Headers, so the body stays a bare array for readers that don't look. */
+const LIST_LIMIT_HEADER = "X-OpenRig-Limit";
+const LIST_TRUNCATED_HEADER = "X-OpenRig-Truncated";
+/** QueueRepository's default for list and listAttention, applied here so the route can read one row past it. */
+const LIST_DEFAULT_LIMIT = 100;
 
 // OPR.0.4.6.MH3 D-4 (FR-2/R2a): the cross-host provenance shape appended to a
 // FORWARDED body's tags — a marker (`cross-host`) + the forwarding daemon's
@@ -97,6 +108,17 @@ export function hostQualifiedRoute(route: string): string | null {
 function withRouteNotCarriedTag(tags: string[] | undefined, notCarried: string | null): string[] | undefined {
   if (!notCarried) return tags;
   return [...(tags ?? []).filter(t => t !== RETURN_ROUTE_NOT_CARRIED_TAG), RETURN_ROUTE_NOT_CARRIED_TAG];
+}
+
+/** The tags a request gives a row, as this daemon keeps them. A `conversation-key:` tag names a person's own conversation
+ *  (slice 15): the openrig plugin's hooks take every address OpenRig issued beside it as that conversation's, and an `auto`
+ *  create under it reuses that address (conversationIssuedAddress). Only OpenRig writes it, through the CLI's
+ *  `--return-route auto` and the stdio MCP server, so it's kept only from a client on this machine (fromLocalClient). From
+ *  any other caller, such as another host, the MCP HTTP adapter's callers or a proxied request, it's dropped and the
+ *  request goes on, as the MCP server drops OpenRig's other provenance tags from an external caller. */
+function keptConversationKeys<T>(c: Context, tags: T): T {
+  if (!Array.isArray(tags) || !tags.some(isConversationKeyTag) || fromLocalClient(c)) return tags;
+  return tags.filter((tag) => !isConversationKeyTag(tag)) as T;
 }
 
 /** How a named route was established: a route carried from another host keeps the basis it was sent with there. */
@@ -203,6 +225,22 @@ export function handoffSuccessorsMany(repo: QueueRepository, items: ReadonlyArra
     });
   }
   return faces;
+}
+
+/** The read limit for GET /list: one row past the page, so a full page can tell a cut from an exact fit. A negative limit
+ *  doesn't bound the read in SQLite, so it's passed as is. */
+function listReadLimit(limit: number): number {
+  return limit >= 0 ? limit + 1 : limit;
+}
+
+/** Cut GET /list's read back to the page and mark it. A full page alone never says more rows exist: only the extra row
+ *  read past the limit does. */
+function cutListPage<T>(c: Context, limit: number, rows: T[]): T[] {
+  if (limit < 0) return rows;
+  const truncated = rows.length > limit;
+  c.header(LIST_LIMIT_HEADER, String(limit));
+  c.header(LIST_TRUNCATED_HEADER, truncated ? "1" : "0");
+  return truncated ? rows.slice(0, limit) : rows;
 }
 
 export function queueRoutes(): Hono {
@@ -390,8 +428,10 @@ export function queueRoutes(): Hono {
         : err.code === "reopen_not_applicable" ? 400
         : err.code === "claim_destination_mismatch" ? 403
         : err.code === "qitem_not_claimable" ? 409
+        : err.code === "qitem_fenced" ? 409
         : err.code === "qitem_not_in_progress" ? 409
         : err.code === "qitem_already_terminal" ? 409
+        : err.code === "relayed_answer_refused" ? 409
         // An update's expected state (--expect-state) no longer matches the row; nothing was written.
         : err.code === "qitem_state_changed" ? 409
         // OPR.0.4.6.MH3 Q-a: same minted id, different destination/source =
@@ -600,6 +640,7 @@ export function queueRoutes(): Hono {
       toSession: string;
       body?: string;
       transitionNote?: string;
+      resolution?: string;
       priority?: QueuePriority;
       tier?: string;
       tags?: string[];
@@ -690,6 +731,7 @@ export function queueRoutes(): Hono {
         closureTarget: closeTarget,
         terminalState,
         transitionNote: body.transitionNote,
+        resolution: body.resolution,
         identityProvenance: body.identityProvenance ?? null,
         claimedAtBeforeForward: source.claimedAt ?? null,
         successorQitemId: successorId,
@@ -765,8 +807,30 @@ export function queueRoutes(): Hono {
     };
   }
 
+  /** #3728: leaves a trace in the event log when /create refuses (a 4xx), or a forwarded write's result is unknown. It only
+   *  reads the response the handler already decided, so nothing the caller receives changes. */
+  async function traceCreateOutcome(c: Context, next: () => Promise<void>): Promise<void> {
+    await next();
+    const status = c.res.status;
+    if (status < 400) return;
+    const payload = await c.res.clone().json().catch(() => null) as Record<string, unknown> | null;
+    const sent = await c.req.json<{ destinationSession?: unknown; hostId?: unknown; qitemId?: unknown }>().catch(() => ({} as never));
+    const text = (value: unknown): string | null => typeof value === "string" && value ? value : null;
+    // The actor /create resolved (a body claim when no header came), else the transport sender.
+    const sourceSession = text(c.get("refusalSource" as never)) ?? transportSenderSession(c) ?? null;
+    const destinationSession = text(sent.destinationSession);
+    if (status === 502 && payload?.error === "remote_queue_write_failed" && payload.outcome === "indeterminate") {
+      recordRefusal(getEventBus(c), { type: "queue.create_remote_unknown", qitemId: text(c.get("refusalQitemId" as never)) ?? text(sent.qitemId), sourceSession, destinationSession,
+        hostId: text(payload.hostId) ?? text(sent.hostId) ?? "unknown", failureClass: text(payload.failureClass) ?? "unknown" });
+      return;
+    }
+    if (status >= 500 && payload?.error !== "remote_queue_write_failed") return; // a daemon fault, not a refusal
+    recordRefusal(getEventBus(c), { type: "queue.create_refused", sourceSession, destinationSession, reason: refusalReason(payload), status,
+      hostId: text(sent.hostId) });
+  }
+
   // POST /create
-  app.post("/create", async (c) => {
+  app.post("/create", traceCreateOutcome, async (c) => {
     const body = await c.req.json<{
       qitemId?: string;
       sourceSession?: string;
@@ -797,16 +861,18 @@ export function queueRoutes(): Hono {
       returnRouteBasis?: string;
     }>().catch(() => ({} as never));
 
-    // The return route, when the caller asks for one: `auto` issues a conversation address for this create (from its id, so
-    // an exact retry issues the same one), `self` takes the caller's own identity, and anything else is an address the
-    // caller named. Absent, the create is exactly as before.
+    body.tags = keptConversationKeys(c, body.tags);
+    // The return route, when the caller asks for one: `auto` issues a conversation address (the one the conversation this
+    // create names by its key was already issued, else one from this create's id, so an exact retry issues the same one),
+    // `self` takes the caller's own identity, and anything else is an address the caller named. Absent, the create is
+    // exactly as before.
     const requestedRoute = typeof body.returnRoute === "string" ? body.returnRoute.trim() : undefined;
     if (body.returnRoute !== undefined && (!requestedRoute
       || (requestedRoute !== "auto" && requestedRoute !== "self" && !isRouteAddress(canonicalSenderSession(requestedRoute))))) {
       return c.json({ error: "invalid_return_route", message: "A return route is auto, self, or an agent conversation's queue address (member@rig). A person is reached through the gateway, not a return route." }, 400);
     }
     const createId = body.qitemId ?? (requestedRoute ? newQitemId() : undefined);
-    const issued = requestedRoute === "auto" ? issuedReturnAddress(createId!) : null;
+    const issued = requestedRoute === "auto" ? conversationIssuedAddress(getRepo(c).db, body.tags) ?? issuedReturnAddress(createId!) : null;
 
     // P21 I3 — the source is the transport-derived sender (X-OpenRig-Session), NEVER the body claim.
     // P18 deliver-and-label: absent header + a body sourceSession → recorded as the claimed-era stamp
@@ -818,8 +884,9 @@ export function queueRoutes(): Hono {
     const identity: typeof derived = !derived.ok && issued ? { ok: true, session: issued, provenance: "claimed:v1" } : derived;
     if (!identity.ok) return identity.response;
     const sourceSession = identity.session;
+    c.set("refusalSource" as never, sourceSession as never); // read by traceCreateOutcome
     let route: { address: string; basis: ReturnRouteBasis } | null = requestedRoute === undefined ? null
-      : requestedRoute === "auto" ? { address: issued!, basis: sourceSession === issued ? "issued-actor" : "issued" }
+      : requestedRoute === "auto" ? { address: issued!, basis: derived.ok ? "issued" : "issued-actor" }
         : requestedRoute === "self" ? { address: sourceSession, basis: "caller" }
           : { address: canonicalSenderSession(requestedRoute), basis: carriedRouteBasis(requestedRoute, body.returnRouteBasis) };
     if (route && !isRouteAddress(route.address)) {
@@ -859,6 +926,7 @@ export function queueRoutes(): Hono {
       if (body.classificationBinding !== undefined)
         return c.json({ error: "invalid_classification_binding", message: "Classifier-bound effects belong to this daemon's local queue." }, 400);
       const mintedId = createId ?? newQitemId();
+      c.set("refusalQitemId" as never, mintedId as never); // read by traceCreateOutcome
       // The route names this host, so the receiving daemon never reads it as one of its own addresses. Without this host's id
       // the work goes without the route, and the response and the row say so.
       const carried = route ? hostQualifiedRoute(route.address) : null;
@@ -895,12 +963,23 @@ export function queueRoutes(): Hono {
     try {
       const fence = classificationRefusal(c, sourceSession, body.classificationBinding);
       if (fence) return fence;
-      // Work a seat gives out as a new row keeps the route of the one routed row it holds, so its prompts still reach the
+      // Work a seat gives out as a new row keeps the route of the routed work it holds, so its prompts still reach the
       // person's conversation (return-route.ts). A route named here, or none at all, is unchanged.
+      const repo = getRepo(c); const db = repo.db;
+      // A person's conversation: an address OpenRig issued, or one that named itself as its work's route and is no seat
+      // (QueueRepository's own reading, as the stuck sweep uses). Its own address is the person's route.
+      const isConversation = (address: string) => repo.isIssuedConversation(address) || repo.isSelfRoutedConversation(address);
       if (requestedRoute === undefined && !route) {
-        const inherited = inheritedReturnRoute(getRepo(c).db, sourceSession, body.destinationSession!);
+        const inherited = inheritedReturnRoute(db, sourceSession, body.destinationSession!, isConversation(sourceSession));
         if (inherited) route = { address: inherited, basis: "inherited" };
       }
+      // A seat that names its own address (`self`, or itself by name) while it holds a person's conversation's work keeps it,
+      // as named: that may be the person's choice. The create says whose route it isn't, so a seat that only wanted the
+      // result back can retire it with its receiver and create a replacement without one, asking for the result by handoff.
+      const ownAddressOver = route && route.address === sourceSession && !isConversation(sourceSession)
+        ? inheritedReturnRoute(db, sourceSession, body.destinationSession!, false) : null;
+      const personRouteNotTaken = ownAddressOver && isConversation(ownAddressOver) ? ownAddressOver : null;
+      let created: boolean | undefined;
       const item = await getRepo(c).create({
         qitemId: createId,
         sourceSession,
@@ -919,14 +998,19 @@ export function queueRoutes(): Hono {
         humanQuestions: body.humanQuestions,
         summary: body.summary,
         evidenceRef: body.evidenceRef,
+        evidenceRefRoots: evidenceRefRootsFrom(c),
         nudge: (body as { nudge?: boolean }).nudge,
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
         ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
-      });
+      }, undefined, (value) => { created = value; });
+      // Response metadata only: CLI row JSON and same-id retry behavior stay unchanged.
+      if (created !== undefined) c.header("X-OpenRig-Queue-Created", created ? "1" : "0");
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, item.tags) : null;
       const advisories = [destinationAdvisory(c, item.destinationSession), sharedChannelAskAdvisory(item.destinationSession, body.humanIntent), scopeAdvisory,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
-        routeNotKept && !item.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null].filter(Boolean);
+        routeNotKept && !item.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
+        personRouteNotTaken && item.returnRoute === sourceSession
+          ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null].filter(Boolean);
       return c.json({ ...item, ...(advisories.length ? { advisories } : {}) }, 201);
     } catch (err) {
       return errorResponse(c, err);
@@ -1148,6 +1232,7 @@ export function queueRoutes(): Hono {
         wakeAfterSeconds: body.wakeAfterSeconds,
         summary: body.summary,
         evidenceRef: body.evidenceRef,
+        evidenceRefRoots: evidenceRefRootsFrom(c),
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
       });
       const advisories = [body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null, ...unstoredAdvisories(body, item)]
@@ -1173,7 +1258,8 @@ export function queueRoutes(): Hono {
       return c.json({ error: "tags_required", message: "add takes one or more non-blank tags; nothing was written" }, 400);
     }
     try {
-      const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: add as string[], ...resolveRecordedIdentity(c, identity) });
+      // A conversation's key, from a caller it isn't kept from, adds nothing (and refuses nothing).
+      const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add as string[]), ...resolveRecordedIdentity(c, identity) });
       return c.json({ ...item, added });
     } catch (err) {
       return errorResponse(c, err);
@@ -1202,6 +1288,8 @@ export function queueRoutes(): Hono {
       // "" / "local" = today's local transactional path, byte-identical.
       hostId?: string;
     }>().catch(() => ({} as never));
+    // The new item keeps the work's issued address, so a conversation's key is kept only as for a create.
+    body.tags = keptConversationKeys(c, body.tags);
     // P21 I3: the handoff actor is the transport header, never body.fromSession.
     const identity = requireSenderIdentity(c, { verb: "queue handoff", bodyClaim: body.fromSession });
     if (!identity.ok) return identity.response;
@@ -1256,6 +1344,7 @@ export function queueRoutes(): Hono {
         targetRepo: body.targetRepo,
         summary: body.summary,
         evidenceRef: body.evidenceRef,
+        evidenceRefRoots: evidenceRefRootsFrom(c),
         nudge: (body as { nudge?: boolean }).nudge,
         humanAlert: body.humanAlert,
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
@@ -1287,6 +1376,7 @@ export function queueRoutes(): Hono {
       toSession?: string;
       body?: string;
       transitionNote?: string;
+      resolution?: string;
       priority?: QueuePriority;
       tier?: string;
       tags?: string[];
@@ -1298,6 +1388,7 @@ export function queueRoutes(): Hono {
       // OPR.0.4.6.MH3 FR-1: the out-of-band host envelope (BR-1).
       hostId?: string;
     }>().catch(() => ({} as never));
+    body.tags = keptConversationKeys(c, body.tags);
     // P21 I3: the handoff-and-complete actor is the transport header, never body.fromSession.
     const identity = requireSenderIdentity(c, { verb: "queue handoff-and-complete", bodyClaim: body.fromSession });
     if (!identity.ok) return identity.response;
@@ -1312,7 +1403,9 @@ export function queueRoutes(): Hono {
       if (!validation.ok) return c.json({ error: validation.error, message: validation.message, ...(validation.meta ?? {}) }, 400);
     }
 
+    const resolution = typeof body.resolution === "string" ? body.resolution : undefined;
     const crossHostBody = {
+      resolution,
       fromSession,
       toSession: body.toSession,
       body: body.body,
@@ -1344,12 +1437,14 @@ export function queueRoutes(): Hono {
         toSession: body.toSession,
         body: body.body,
         transitionNote: body.transitionNote,
+        resolution,
         priority: body.priority,
         tier: body.tier,
         tags: body.tags,
         targetRepo: body.targetRepo,
         summary: body.summary,
         evidenceRef: body.evidenceRef,
+        evidenceRefRoots: evidenceRefRootsFrom(c),
         nudge: body.nudge,
         humanAlert: body.humanAlert,
         identityProvenance: resolveRecordedProvenance(c, identity), // P21 §4 era-stamp: transport:v1 if the header named the actor here, else claimed:v1 (resolveRecordedProvenance degrades)
@@ -1365,6 +1460,28 @@ export function queueRoutes(): Hono {
       const advisories = [destination, scope].filter(Boolean);
       return c.json({ ...result, ...(advisories.length > 0 ? { advisories } : {}),
         ...(scopeCheckRequested ? { [HANDOFF_SCOPE_CHECK_ACKNOWLEDGED]: true } : {}) }, 201);
+    } catch (err) {
+      return errorResponse(c, err);
+    }
+  });
+
+  app.post("/:qitemId/relayed-answer", async (c) => {
+    const body = await c.req.json<Record<string, unknown> | null>().catch(() => null);
+    const { attributedTo, text, channel, questionId, optionId, answeredAt, actor } = body ?? {};
+    if (typeof attributedTo !== "string" || !attributedTo.trim() || typeof text !== "string" || !text.trim()
+      || typeof channel !== "string" || !channel.trim() || (questionId !== undefined && typeof questionId !== "string")
+      || (optionId !== undefined && typeof optionId !== "string")
+      || (answeredAt !== undefined && (typeof answeredAt !== "string"
+        || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(answeredAt) || !Number.isFinite(Date.parse(answeredAt))))) {
+      return c.json({ error: "invalid_relayed_answer", message: "Pass attributedTo, verbatim text and channel; name questionId/optionId as applicable, and supply answeredAt as an ISO timestamp only if known." }, 400);
+    }
+    const identity = requireSenderIdentity(c, { verb: "relay an answer", bodyClaim: typeof actor === "string" ? actor : null });
+    if (!identity.ok) return identity.response;
+    { const held = switchCustody(c, identity.session); if (held) return held; }
+    try {
+      return c.json(getRepo(c).writeRelayedAnswer({ qitemId: c.req.param("qitemId"), actorSession: identity.session,
+        identityProvenance: resolveRecordedProvenance(c, identity),
+        relay: { attributedTo, text, channel, questionId, optionId, answeredAt } }));
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -1506,21 +1623,47 @@ export function queueRoutes(): Hono {
         } else workProject = unselected(error);
       }
     }
+    // A row that names a mission but no project is read in the one healthy catalog project this seat's rig is associated
+    // with (workspace.yaml `projects[].rigs`, the rule inferCatalogProject applies), labelled as inferred, never as the
+    // row's own declaration: the project the rig selects, or the only catalog entry when that entry lists this rig. Any
+    // other selection (an only entry that doesn't list the rig, the seat's folder, the only unclaimed entry), none, or an
+    // unhealthy entry keeps the configured root, as before.
+    const rigName = rigFromSession(session);
+    const rigProject = workProject && "root" in workProject && (workProject.selectedBy === "rig"
+      || (workProject.selectedBy === "single" && rigName && catalogPath
+        && catalogRigClaims(catalogPath).claims.get(workProject.id)?.includes(rigName))) ? workProject.id : null;
+    const rigProjectRoot = rigProject ? projectMissionsRoots.get(rigProject) : undefined;
+    const inferredRoot = rigProject && rigProjectRoot?.root && !rigProjectRoot.error ? rigProjectRoot.root : null;
     const currentWorkRoot: MissionsRootResolver = (row: CurrentWorkRow) => {
-      const projectIds = [...new Set((row.tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim()))
-        .filter((tag) => tag.startsWith("project:") && tag.slice("project:".length).trim())
-        .map((tag) => tag.slice("project:".length).trim()))];
+      const projectTags = (row.tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim()))
+        .filter((tag) => tag.startsWith("project:"));
+      const projectIds = [...new Set(projectTags.map((tag) => tag.slice("project:".length).trim()).filter(Boolean))];
+      // It stands in for the row's own project, and the configured root could hold a mission of the same name: ambiguous,
+      // so a held or pending row's scope carries the label too.
+      if (projectTags.length === 0 && inferredRoot) {
+        // A row that resolves under the configured root today, and whose mission the inferred root doesn't hold, keeps
+        // the configured root, unlabelled as before: two roots in a fixed order, never a search for the mission.
+        const missions = tagValues(row.tags ?? [], "mission:");
+        if (missionsRoot && missions.length === 1 && resolveWorkNodeDirs(inferredRoot, missions[0]!).length === 0
+          && resolveWorkNodeDirs(missionsRoot, missions[0]!).length === 1) return { root: missionsRoot };
+        return { root: inferredRoot, reason: `project ${rigProject} inferred from this seat's rig; the row names no project; add project:<id> to the row to name it`, ambiguous: true };
+      }
       if (projectIds.length === 0) return { root: missionsRoot };
+      // Whether another root could hold a same-named mission when the configured root stands in for the row's project:
+      // an unreadable catalogue can't say, and a readable one can only if it lists project roots. With no catalogue
+      // configured the configured root is the only one, so the stand-in is no ambiguity (the reasons are unchanged).
+      const otherRoots = catalogStatus === "unavailable" || (catalogStatus === "usable" && projectMissionsRoots.size > 0);
       if (projectIds.length !== 1) {
-        return { root: missionsRoot, reason: `multiple project tags (${projectIds.join(", ")}); used configured root` };
+        return { root: missionsRoot, reason: `multiple project tags (${projectIds.join(", ")}); used configured root`, ambiguous: otherRoots };
       }
       const projectId = projectIds[0]!;
       if (catalogStatus !== "usable") {
-        return { root: missionsRoot, reason: `project:${projectId} could not be used because the workspace catalog is ${catalogStatus === "missing" ? "not configured" : "unavailable"}; used configured root` };
+        return { root: missionsRoot, reason: `project:${projectId} could not be used because the workspace catalog is ${catalogStatus === "missing" ? "not configured" : "unavailable"}; used configured root`, ambiguous: otherRoots };
       }
       const project = projectMissionsRoots.get(projectId);
-      if (!project) return { root: missionsRoot, reason: `project:${projectId} is not in the project catalogue; used configured root` };
-      if (project.error || !project.root) return { root: missionsRoot, reason: `project:${projectId} is unavailable in the project catalogue; used configured root` };
+      if (!project) return { root: missionsRoot, reason: `project:${projectId} is not in the project catalogue; used configured root`, ambiguous: otherRoots };
+      // The row's own project is catalogued but its root can't be read: its mission may be there.
+      if (project.error || !project.root) return { root: missionsRoot, reason: `project:${projectId} is unavailable in the project catalogue; used configured root`, ambiguous: true };
       return { root: project.root };
     };
     // Deliberately NOT position.asDestination.recent: that is a capped, mixed-state display
@@ -1543,30 +1686,44 @@ export function queueRoutes(): Hono {
         ?.resolve({ sessionName: transportSenderSession(c) ?? session, compact: true });
       role = deriveRole(c.get("db" as never) as Database.Database | undefined, identity?.identity.nodeId ?? null);
     } catch { /* Ambiguous/unavailable identity is not an absent role declaration. */ }
-    // OPR.0.7.0.12: labelled work candidates for the refocus packet, only on request, so the
-    // default answer is unchanged. In-progress rows are the candidate evidence, so they come
-    // from the same unbounded read as the derivation; held and next work are bounded display lists.
+    // Held and next work are bounded display lists, read only in blocked and pending states.
     // Each list gets its own bound, so newer pending rows can never push a set-aside row out of
     // "held" (a parked row silently missing there is the costliest miss).
-    if (c.req.query("candidates") === "1") {
+    const readHeldAndNext = () => {
       const held = repo.list({ destinationSession: session, state: ["blocked"], limit: WORK_CANDIDATE_LIST_LIMIT + 1 });
       const next = repo.list({ destinationSession: session, state: ["pending"], limit: WORK_CANDIDATE_LIST_LIMIT + 1 });
-      const heldTruncated = held.length > WORK_CANDIDATE_LIST_LIMIT;
-      const nextTruncated = next.length > WORK_CANDIDATE_LIST_LIMIT;
-      const workCandidates = deriveWorkCandidates(
-        [...inProgress, ...held.slice(0, WORK_CANDIDATE_LIST_LIMIT), ...next.slice(0, WORK_CANDIDATE_LIST_LIMIT)],
-        currentWorkRoot,
-        {
-          getRow: (qitemId) => repo.getById(qitemId) ?? null,
-          continuationOf: (qitemId) => repo.currentParkContinuation(qitemId),
-        },
-        missionsRoot,
-      );
+      return { held: held.slice(0, WORK_CANDIDATE_LIST_LIMIT), next: next.slice(0, WORK_CANDIDATE_LIST_LIMIT),
+        heldTruncated: held.length > WORK_CANDIDATE_LIST_LIMIT, nextTruncated: next.length > WORK_CANDIDATE_LIST_LIMIT };
+    };
+    // OPR.0.7.0.12: labelled work candidates for the refocus packet, only on request, so the
+    // default answer is unchanged. In-progress rows are the candidate evidence, so they come
+    // from the same unbounded read as the derivation.
+    if (c.req.query("candidates") === "1") {
+      const { held, next, heldTruncated, nextTruncated } = readHeldAndNext();
+      const workCandidates = deriveWorkCandidates([...inProgress, ...held, ...next], currentWorkRoot, lookups, missionsRoot);
+      // The selected project's own missions, by its catalog entry's missions root, which may sit outside workspace.root:
+      // the trace lists these when it orients from that project. An unhealthy entry adds none and keeps today's listing.
+      const selectedMissionsRoot = workProject && "root" in workProject ? projectMissionsRoots.get(workProject.id)?.root : null;
+      const projectMissions = workProject && "root" in workProject && selectedMissionsRoot
+        ? listProjectMissions(workProject.id, selectedMissionsRoot) : null;
       return c.json({ ...position, ...derived, ...choiceField, role, workRoots, ...(workProject ? { workProject } : {}),
         // heldAndNextTruncated stays for trace scripts that predate the per-list flags.
-        workCandidates: { ...workCandidates, heldTruncated, nextTruncated, heldAndNextTruncated: heldTruncated || nextTruncated } });
+        workCandidates: { ...workCandidates, ...(projectMissions ? { projectMissions } : {}),
+          heldTruncated, nextTruncated, heldAndNextTruncated: heldTruncated || nextTruncated } });
     }
-    return c.json({ ...position, ...derived, ...choiceField, role, workRoots, ...(workProject ? { workProject } : {}) });
+    // Nothing in progress: the seat's held and pending rows, each with its own resolved scope, so refocus can show them
+    // as context (never as current work) from its one lookup. Only on request (held=1), as candidates=1 is, so the
+    // default answer is unchanged. Absent when there are none.
+    let heldField = {};
+    if (c.req.query("held") === "1" && inProgress.length === 0) {
+      const { held, next, heldTruncated, nextTruncated } = readHeldAndNext();
+      if (held.length > 0 || next.length > 0) {
+        // No default missions root: the host's mission listing is the work packet's, not needed here.
+        const scoped = deriveWorkCandidates([...held, ...next], currentWorkRoot, lookups, null);
+        heldField = { heldAndPendingWork: { missionsRoot, held: scoped.held, next: scoped.next, heldTruncated, nextTruncated } };
+      }
+    }
+    return c.json({ ...position, ...derived, ...choiceField, ...heldField, role, workRoots, ...(workProject ? { workProject } : {}) });
   });
 
   // GET /list — list with filters. MUST precede /:qitemId so the literal path wins.
@@ -1583,7 +1740,7 @@ export function queueRoutes(): Hono {
   // `state=...`). Composable with destinationSession/sourceSession/
   // targetRepo/limit.
   // OPR.0.4.4.15 FR-1 — the aggregated attention read: ONE payload in the
-  // shared P4 fanout contract ({items, hosts}), local always included,
+  // shared P4 fanout contract ({items, hosts}); absent a host query, local is included,
   // subscribed remote hosts fanned out DAEMON-SIDE (bearer never in the
   // browser). A NEW sibling endpoint by arch ruling 3 — the existing
   // /list?attention=1 wire below stays byte-preserved (the strongest form
@@ -1601,7 +1758,7 @@ export function queueRoutes(): Hono {
       listLocalAttention: () => repo.listAttention({ state: ["pending", "in-progress", "blocked"] }) as unknown as AttentionItem[],
       listSubscriptions: () => (store ? store.listFeedHostSubscriptions() : []),
       loadRegistry: registryLoader,
-    });
+    }, c.req.query("host"));
     return c.json(payload);
   });
 
@@ -1640,7 +1797,7 @@ export function queueRoutes(): Hono {
     const targetRepo = c.req.query("targetRepo") || undefined;
     const parsedLimit = queryLimit(c);
     if (!parsedLimit.ok) return parsedLimit.response;
-    const userLimit = parsedLimit.limit;
+    const pageLimit = parsedLimit.limit ?? LIST_DEFAULT_LIMIT;
     const asSession = c.req.query("as") || undefined;
     const compact = c.req.query("compact") === "1";
     const rig = c.req.query("rig") || undefined;
@@ -1666,13 +1823,13 @@ export function queueRoutes(): Hono {
 
     if (!attention) {
       const repo = getRepo(c);
-      const items = repo.list({
+      const items = cutListPage(c, pageLimit, repo.list({
         tag: tags.length > 0 ? tags : undefined,
         destinationSession,
         sourceSession,
         state,
         targetRepo,
-        limit: userLimit,
+        limit: listReadLimit(pageLimit),
         asSession,
         compact,
         rig,
@@ -1680,7 +1837,7 @@ export function queueRoutes(): Hono {
         handedOffFrom,
         updatedSince,
         sortByUpdated: c.req.query("sort") === "updated",
-      });
+      }));
       // A seat that lists its own active inbox is checking in; the stuck sweep reads that for hosted members that pick up
       // work by polling. Another actor's read, a read with no sender, a read that can't return pending rows, a read of
       // only what the seat sent (`as` and `sourceSession` both the seat, no destination) and the attention view aren't.
@@ -1716,7 +1873,7 @@ export function queueRoutes(): Hono {
     // attention=1&destinationSession=...) return ONLY the matching
     // attention items.
     const items = getRepo(c).listAttention({
-      limit: userLimit,
+      limit: listReadLimit(pageLimit),
       state,
       tag: tags.length > 0 ? tags : undefined,
       destinationSession,
@@ -1727,10 +1884,14 @@ export function queueRoutes(): Hono {
     });
     // Defense-in-depth: refine with the JS predicate so the SQL
     // LIKE superset cannot leak a malformed destination through. An ask to a registered person addressed as a seat or
-    // an alias is a member by its classification, as listAttention selected it.
+    // an alias is a member by its classification, as listAttention selected it. The page is cut and marked after the
+    // refinement, so a row it drops never reads as more rows.
     const repo = getRepo(c);
     const filtered = items.filter((item) => isAttentionItem(item) || repo.isCurrentHumanAsk(item.qitemId));
-    return c.json(filtered);
+    // A full read that the refinement thinned to the limit or fewer can't tell whether accepted rows lie past it, so the
+    // page carries no marker rather than claim either way.
+    if (pageLimit >= 0 && items.length > pageLimit && filtered.length <= pageLimit) return c.json(filtered);
+    return c.json(cutListPage(c, pageLimit, filtered));
   });
 
   // GET /overdue — surfaces in-progress qitems past closure_required_at.
@@ -1837,12 +1998,29 @@ export function queueRoutes(): Hono {
   app.get("/watch", sseHandler);
   app.get("/sse", sseHandler);
 
+  // Ordinary queue read authority; no app request, mutation or cross-host lookup.
+  app.get("/:qitemId/lineage", (c) => {
+    const rootId = c.req.param("qitemId");
+    const graph = recordedQueueGraph(getRepo(c), rootId, { includeAncestors: true });
+    const rootAvailable = graph.nodes.has(rootId);
+    const nodes = [...graph.nodes.values()].map(item => ({
+      qitemId: item.qitemId, state: item.state, body: item.body, summary: item.summary,
+      sourceSession: item.sourceSession, destinationSession: item.destinationSession,
+      replyTo: item.replyTo ?? null, handedOffFrom: item.handedOffFrom, handedOffTo: item.handedOffTo,
+      blockedOn: item.blockedOn, closureReason: item.closureReason, evidenceRef: item.evidenceRef,
+      completion: { status: ["done", "canceled", "denied", "failed", "handed-off"].includes(item.state) ? "closed-as-recorded" : "open" },
+    }));
+    return c.json({ rootId, scope: "this-daemon", status: !rootAvailable ? "unknown" : graph.partial ? "partial" : "available",
+      nodes, edges: graph.edges, partial: graph.partial, partialReasons: graph.partialReasons, unresolved: graph.unresolved,
+      limits: graph.limits, completion: { status: "unknown" }, ...(!rootAvailable ? { error: "qitem_not_found" } : {}) }, rootAvailable ? 200 : 404);
+  });
+
   // GET /:qitemId/transitions — registered before /:qitemId so the literal
   // suffix wins over the bare param route.
   app.get("/:qitemId/transitions", (c) => {
     const qitemId = c.req.param("qitemId");
     const repo = getRepo(c);
-    if (!repo.getById(qitemId)) return c.json({ error: "qitem_not_found" }, 404);
+    if (!repo.getById(qitemId, { waiting: false })) return c.json({ error: "qitem_not_found" }, 404);
     return c.json(repo.listTransitions(qitemId));
   });
 
@@ -1862,8 +2040,10 @@ export function queueRoutes(): Hono {
     // The owner notification level is what the Slack selector keys on: a registered person who
     // is also a seat with a pane is pane-bound, yet the gateway may still post the row to them.
     const closing = repo.closingTransition(qitemId, item.state);
+    const transfer = repo.transferFence(qitemId);
     return c.json({
       ...item,
+      ...(transfer ? { transfer } : {}),
       ...(waited ? { waited } : {}),
       // #2446: what a settling Mission Control act can be guarded with (expectedRevision).
       decisionRevision: repo.decisionRevision(item),

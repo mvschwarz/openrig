@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
+import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import type BetterSqlite3 from "better-sqlite3";
 import { isStagedSendScriptPath, noticeLine, notAppliedNotice, type SeatProcessLimitsNotice, type TmuxAdapter } from "../adapters/tmux.js";
@@ -21,6 +23,10 @@ import type { RunningCodexLaunch } from "../adapters/codex-runtime-adapter.js";
 import { emittedEffortFromArgv } from "./seat-effort.js";
 import { CODEX_NETWORK_DEFAULT_OVERRIDE } from "./codex-network-default.js";
 import { CODEX_NON_LOGIN_SHELL_OVERRIDE } from "./native-resume-probe.js";
+import { readNativeProcessLaunch } from "./native-process-arguments.js";
+import { shellWords } from "../adapters/shell-quote.js";
+
+const execFileAsync = promisify(execFile);
 
 /**
  * OPR.0.7.0.5 — restart ONE Codex seat in place so it reads its Codex home's current account: the same
@@ -51,6 +57,9 @@ export interface InPlaceCodexLauncher {
   verifyResumeInPane(tmuxSession: string, resumeToken: string, nodeId?: string, home?: string): Promise<HarnessLaunchResult>;
   /** Types a built command into the pane's shell and verifies the resume, preparing nothing again. */
   sendResumeCommand(tmuxSession: string, command: string, resumeToken: string, nodeId?: string, home?: string): Promise<HarnessLaunchResult>;
+  /** #3385: with the seat's old Codex stopped, complete an openrig-core upgrade waiting in `home` before its Codex starts
+   *  again. Returns why it still waits, if it does. */
+  upgradeCorePluginForResume?(nodeId: string, home: string): Promise<string | undefined>;
 }
 
 /** What one process shows about itself, read without touching any credential: cwd, executable, and only
@@ -170,6 +179,8 @@ export interface InPlaceRestartReport {
 export interface AccountEvidence {
   verdict: "unverified";
   credentialStore: { value: string | null; state: "read" | "unset" | "unreadable"; detail: string };
+  /** `changedBeforeRestart` means the same in a plan and a result: auth.json changed after the running Codex started
+   *  (and, in a result, before its replacement started). null when the file or a start time can't be read. */
   authFile: { changedBeforeRestart: boolean | null; detail: string };
   startupGate: string | null;
   /** The native resume probe's code for that gate (for example `hook_trust_gate`), when the launch named one. */
@@ -315,6 +326,7 @@ export class CodexInPlaceRestart {
         return { ...report, outcome: "native_unknown", recoveryCommand, couldNotSee: ["whether the original Codex exited and the pane's shell is back in the foreground"],
           message: "Signals were sent, but the pane could not be observed afterwards; no resume was attempted." };
       }
+      await this.upgradeCorePlugin(target, report, progress);
       // The shell is back: type the exact resume command the checks ran on, built from the running Codex's
       // choices, and prove the resume. Preparing the launch again here would decide those choices afresh.
       progress.stage = "resume";
@@ -354,10 +366,12 @@ export class CodexInPlaceRestart {
     progress.stage = "stop";
     const terminated = await terminatePaneInPlace(this.deps.tmux, pane, this.timing, "Codex");
     if (!terminated.ok) return this.afterFailedStop(target, report, observed, held, recoveryCommand, terminated.message, progress);
+    await this.upgradeCorePlugin(target, report, progress);
     // Respawn the dead pane WITHOUT -k (scrollback stays) with the resume command as its own command.
     progress.stage = "respawn";
     const respawned = await this.deps.tmux.respawnPane(pane, relaunch.command,
-      { cwd, ...(keepPlan?.keep ? { keepLimitOf: target.seat.nodeId, processLimitsMode: "recovery" as const } : {}) });
+      { cwd, groupSeatOf: target.seat.nodeId,
+        ...(keepPlan?.keep ? { keepLimitOf: target.seat.nodeId, processLimitsMode: "recovery" as const } : {}) });
     if (!respawned.ok) {
       return this.afterFailedStop(target, report, observed, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
     }
@@ -381,6 +395,18 @@ export class CodexInPlaceRestart {
     }
     progress.paneHeld = undefined;
     return verified;
+  }
+
+  /** #3385: between the old Codex's stop and the new one's start, the one moment this seat runs no Codex, complete an
+   *  openrig-core upgrade waiting in its home. A wait (other seats still run there) or a failed check is a warning; the
+   *  restart goes on either way. */
+  private async upgradeCorePlugin(target: InPlaceRestartTarget, report: InPlaceRestartReport, progress: RestartProgress): Promise<void> {
+    if (!this.deps.codex.upgradeCorePluginForResume) return;
+    progress.stage = "plugin upgrade";
+    let waiting: string | undefined;
+    try { waiting = await this.deps.codex.upgradeCorePluginForResume(target.seat.nodeId, report.codexHome); }
+    catch (error) { waiting = `The openrig-core upgrade check didn't run before the resume: ${error instanceof Error ? error.message : String(error)}`; }
+    if (waiting) report.warnings.push(waiting);
   }
 
   /**
@@ -448,7 +474,7 @@ export class CodexInPlaceRestart {
     if (!runningArgv) return { ok: false, code: "settings_unverified", message: "The running Codex's exact arguments could not be read, so its launch settings are unverified. Nothing was stopped." };
     const startedAt = process.startedAt ?? null;
     const facts = await this.io.readProcess(process.pid);
-    if (!facts) return { ok: false, code: "settings_unverified", message: "The running Codex's working directory and Codex home could not be read (this observer reads /proc on Linux). Nothing was stopped." };
+    if (!facts) return { ok: false, code: "settings_unverified", message: "The running Codex's working directory and Codex home could not be read from the OS (Linux reads /proc; macOS reads the process's launch record and lsof; other platforms aren't supported). Nothing was stopped." };
     const codexHome = facts.env.CODEX_HOME ?? (facts.env.HOME ? nodePath.join(facts.env.HOME, ".codex") : null);
     if (!codexHome) return { ok: false, code: "settings_unverified", message: "The running Codex's home could not be determined (no CODEX_HOME or HOME). Nothing was stopped." };
 
@@ -571,8 +597,13 @@ export class CodexInPlaceRestart {
     };
     effort.changes = effort.running !== effort.relaunch;
     const applyChoice = effort.changes && effort.source === "seat_choice";
+    // Managed launches use `-c developer_instructions` for startup guidance, but observed argv doesn't prove its author:
+    // a manual resume can carry a person's override too. This restart doesn't rebuild startup guidance or preserve that
+    // override. Let the restart proceed, and name the change in its plan/result instead of claiming ownership or retention.
+    const changedSettings = settingsDrift(effective, relaunched);
+    const guidanceChanges = changedSettings.includes(DEVELOPER_INSTRUCTIONS_DRIFT);
     const drift = [
-      ...settingsDrift(effective, relaunched).filter((key) => key !== "effort" || !applyChoice),
+      ...changedSettings.filter((key) => (key !== "effort" || !applyChoice) && key !== DEVELOPER_INSTRUCTIONS_DRIFT),
       ...(facts.cwd && facts.cwd !== cwd ? ["cwd"] : []),
       ...(relaunchHome !== codexHome ? ["codex home"] : []),
     ];
@@ -597,9 +628,10 @@ export class CodexInPlaceRestart {
       activity: this.activity(seat.nodeId),
       childProcesses: descendants(rows, process.pid, chain).map((row) => ({ pid: row.pid, name: executableBase(row) })),
       settings: { effective, saved: target.saved, effort,
-        note: applyChoice
+        note: (applyChoice
           ? `The restart keeps the settings the running Codex uses (effective), except effort: it sends the seat's saved effort choice ${effort.relaunch} in place of ${effort.running ?? "no flag"}. Other saved choices are shown, not applied.`
-          : "The restart keeps the settings the running Codex uses (effective), effort included. Saved choices for the next managed launch are shown, not applied." },
+          : "The restart keeps the settings the running Codex uses (effective), effort included. Saved choices for the next managed launch are shown, not applied.")
+          + (guidanceChanges ? " The observed developer_instructions command-line override changes on restart; it is not preserved. This in-place restart does not rebuild startup guidance. Use rig down, then rig up --existing for the normal restore path." : "") },
       codexHome,
       codexNoDaemonFlag: running.daemonOptOut
         ? { present: true, detail: "Launch evidence: the running Codex was started with --no-daemon. This doesn't show whether an app-server process, its login or any lock is involved." }
@@ -817,7 +849,10 @@ export class CodexInPlaceRestart {
         : Number.isNaN(newStart)
           ? { changedBeforeRestart: Number.isNaN(oldStart) ? null : auth.mtimeMs > oldStart,
               detail: "Whether auth.json changed after the running Codex started (stat only; never read). A change is not proof of which account." }
-          : { changedBeforeRestart: auth.mtimeMs < newStart, detail: "auth.json was last modified before the replacement started (stat only; never read)." },
+          : { changedBeforeRestart: Number.isNaN(oldStart) ? null : auth.mtimeMs > oldStart && auth.mtimeMs < newStart,
+              detail: auth.mtimeMs < newStart
+                ? "Whether auth.json changed after the old Codex started and before its replacement started (stat only; never read). A change is not proof of which account."
+                : "auth.json changed at or after the replacement started, so whether the replacement read that change is unknown (stat only; never read)." },
       startupGate: null,
       startupGateKind: null,
       notVerified: NOT_VERIFIED,
@@ -1065,8 +1100,9 @@ function runningLaunch(argv: string[]): RunningCodexLaunch {
     else if ((arg === "-c" || arg === "--config") && argv[index + 1] !== undefined) configs.push(argv[++index]!);
     else if (arg.startsWith("--config=")) configs.push(arg.slice("--config=".length));
   }
+  const permissionsConfig = configs.find((entry) => entry.startsWith("permissions="));
   return { networkOverride: configs.includes(CODEX_NETWORK_DEFAULT_OVERRIDE), daemonOptOut: argv.includes("--no-daemon"),
-    nonLoginShell: configs.includes(CODEX_NON_LOGIN_SHELL_OVERRIDE), addDirs };
+    nonLoginShell: configs.includes(CODEX_NON_LOGIN_SHELL_OVERRIDE), addDirs, ...(permissionsConfig !== undefined ? { permissionsConfig } : {}) };
 }
 
 /** The settings a Codex command line runs with. cwd, add-dirs, images and the resume target are not settings. */
@@ -1090,6 +1126,9 @@ export function parseEffectiveSettings(argv: string[]): EffectiveSettings {
   return settings;
 }
 
+/** The one command-line override exempted from drift refusal; its ownership is not inferred from its key. */
+const DEVELOPER_INSTRUCTIONS_DRIFT = "config developer_instructions";
+
 /** Which settings differ. Config overrides are named by key only; their values may be paths. */
 function settingsDrift(running: EffectiveSettings, relaunch: EffectiveSettings): string[] {
   const differs: string[] = [];
@@ -1103,42 +1142,8 @@ function settingsDrift(running: EffectiveSettings, relaunch: EffectiveSettings):
   return differs;
 }
 
-/** Split a POSIX command line built with shellQuote (single quotes, double quotes, backslashes). */
-export function shellWords(command: string): string[] {
-  const words: string[] = [];
-  let current = "";
-  let has = false;
-  for (let i = 0; i < command.length; i += 1) {
-    const char = command[i]!;
-    if (char === "'") {
-      const end = command.indexOf("'", i + 1);
-      current += command.slice(i + 1, end < 0 ? command.length : end);
-      i = end < 0 ? command.length : end;
-      has = true;
-    } else if (char === '"') {
-      i += 1;
-      while (i < command.length && command[i] !== '"') {
-        if (command[i] === "\\" && i + 1 < command.length) i += 1;
-        current += command[i];
-        i += 1;
-      }
-      has = true;
-    } else if (char === "\\" && i + 1 < command.length) {
-      current += command[i + 1];
-      i += 1;
-      has = true;
-    } else if (/\s/.test(char)) {
-      if (has) words.push(current);
-      current = "";
-      has = false;
-    } else {
-      current += char;
-      has = true;
-    }
-  }
-  if (has) words.push(current);
-  return words;
-}
+// The command-line splitter lives beside shellQuote; re-exported here for this module's existing callers.
+export { shellWords };
 
 /** A NAME=value assignment in a launch wrapper (`env NAME=…` or `/usr/bin/env 'NAME=…'`), before the command. */
 function envAssignment(command: string, name: string): string | null {
@@ -1224,9 +1229,54 @@ export function procCmdlineArgv(raw: Buffer | string): string[] | null {
   return words.length > 0 ? words : null;
 }
 
+/** The OS reads behind macOS process facts; tests inject them. */
+export interface DarwinProcessReads {
+  /** The exact launch argv and environment from KERN_PROCARGS2 (readNativeProcessLaunch); null when unreadable. */
+  launch(pid: number): Promise<{ argv: string[]; env: Record<string, string> } | null>;
+  /** `lsof -a -p <pid> -d cwd,txt -Ffn` output, run in a UTF-8 locale. */
+  lsof(pid: number): Promise<string>;
+  isDirectory(path: string): boolean;
+}
+
+// lsof prints only what isprint(3)/iswprint(3) call printable in its own locale, and escapes the rest (`\xc3\xa9` for é).
+// A daemon started with no locale (launchd, a supervisor, a CI runner) would escape every accented name, so lsof is given
+// a UTF-8 locale of its own: en_US.UTF-8 ships with every macOS.
+const darwinReads: DarwinProcessReads = {
+  launch: readNativeProcessLaunch,
+  async lsof(pid) {
+    return (await execFileAsync("/usr/sbin/lsof", ["-a", "-p", String(pid), "-d", "cwd,txt", "-Ffn"],
+      { timeout: 2000, maxBuffer: 64 * 1024, env: { ...process.env, LC_ALL: "en_US.UTF-8" } })).stdout;
+  },
+  isDirectory(path) { try { return fs.statSync(path).isDirectory(); } catch { return false; } },
+};
+
+/** macOS has no /proc. The exact argv and environment are the process's own launch record (KERN_PROCARGS2, the same read
+ *  #2212's identity checks use), kept to CODEX_HOME and HOME; the cwd and the executable (the first txt file) come from
+ *  lsof. Null when the launch record can't be read; a cwd or executable lsof can't give is null. */
+export async function darwinProcessFacts(pid: number, reads: DarwinProcessReads = darwinReads): Promise<ProcessFacts | null> {
+  const launch = await reads.launch(pid);
+  if (!launch) return null;
+  const env: ProcessFacts["env"] = {};
+  for (const key of ["CODEX_HOME", "HOME"] as const) if (launch.env[key] !== undefined) env[key] = launch.env[key];
+  let cwd: string | null = null, exe: string | null = null;
+  try {
+    let fd = "";
+    for (const line of (await reads.lsof(pid)).split("\n")) {
+      if (line.startsWith("f")) fd = line.slice(1);
+      else if (line.startsWith("n") && fd === "cwd" && cwd === null) cwd = line.slice(1);
+      else if (line.startsWith("n") && fd === "txt" && exe === null) exe = line.slice(1);
+    }
+  } catch { /* unknown: the restart refuses where it needs the cwd */ }
+  // lsof still escapes a name that isn't printable UTF-8 (a control character, an invalid byte), so only a path that is
+  // that directory is the cwd.
+  if (cwd !== null && !reads.isDirectory(cwd)) cwd = null;
+  return { cwd, exe, env, argv: launch.argv };
+}
+
 export function defaultInPlaceRestartIo(): InPlaceRestartIo {
   return {
     async readProcess(pid) {
+      if (process.platform === "darwin") return darwinProcessFacts(pid);
       try {
         const environ = fs.readFileSync(`/proc/${pid}/environ`);
         const env: ProcessFacts["env"] = {};

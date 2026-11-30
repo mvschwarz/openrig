@@ -240,6 +240,18 @@ export class SeatDeliveryGuard {
 
   maybeTarget(name: string): GuardTarget | null { return this.resolve(name); }
 
+  /** When the seat's recent-client-activity hold ends (epoch ms): the same quiet window the paste checks
+   *  (quietBeforePaste), for a caller timing its next try past it. Null when no writable client is attached, the seat
+   *  isn't known, or no activity reader is attached; undefined when tmux can't report it, which a caller treats as no
+   *  wait (the guard still decides at the paste). */
+  async inputQuietUntil(name: string): Promise<number | null | undefined> {
+    const target = this.resolve(name);
+    if (!target || !this.inputActivity) return null;
+    const at = await this.inputActivity(target).catch(() => undefined);
+    if (at === undefined) return undefined;
+    return at === null ? null : at + CLIENT_ACTIVITY_PRECISION_MS + INPUT_QUIET_MS;
+  }
+
   target(name: string): GuardTarget {
     const target = this.resolve(name);
     if (!target) throw new DeliveryGuardError("guard_target_unknown", `Cannot establish managed input target ${name}; no input written.`);
@@ -269,7 +281,8 @@ export class SeatDeliveryGuard {
 
   /** `actor` is the requesting seat, or null for a request without a seat identity: that change applies the same way and
    *  the preference and its audit row record UNATTRIBUTED_GUARD_ACTOR. */
-  async set(nodeId: string, value: unknown, actor: string | null, reason: string, timeoutMs = 2000): Promise<GuardPreference> {
+  async set(nodeId: string, value: unknown, actor: string | null, reason: string, timeoutMs = 2000,
+    onHoldReleased?: () => void): Promise<GuardPreference> {
     const recordedActor = actor ?? UNATTRIBUTED_GUARD_ACTOR;
     if (!recordedActor.trim() || !reason.trim()) throw new DeliveryGuardError("guard_reason_required", "Actor and reason are required.");
     const at = new Date().toISOString();
@@ -300,14 +313,20 @@ export class SeatDeliveryGuard {
       return { change, desired };
     })();
     const activation = this.serial(nodeId, async () => {
-      this.db.transaction(() => {
+      return this.db.transaction(() => {
+        // Read the effective transition under the lease, not the caller's earlier snapshot.
+        const releasedHold = this.configuration(nodeId).effective.mode === "hold" && desired.mode !== "hold";
         // Later requests are serialized too. Apply each accepted transition, in order.
         this.db.prepare("UPDATE seat_delivery_guards SET effective = ? WHERE node_id = ?").run(Number(desired.mode !== "off"), nodeId);
         if (this.hasModeConfig) this.db.prepare("UPDATE seat_delivery_guards SET effective_config=? WHERE node_id=?").run(JSON.stringify(desired), nodeId);
         this.db.prepare("UPDATE seat_delivery_guard_changes SET effective_at = ? WHERE id = ?")
           .run(new Date().toISOString(), change);
+        return releasedHold;
       })();
     });
+    // The notification follows the effective transition, even if this request returned pending. It runs outside the
+    // lease, and its failure cannot change the saved preference. Concurrent requests for one release notify once.
+    if (onHoldReleased) void activation.then(released => { if (released) onHoldReleased(); }).catch(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([activation, new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
@@ -418,8 +437,12 @@ export class SeatDeliveryGuard {
   /** Multi-seat restore takes leases in stable order before any rig mutation.
    * Nested per-seat launch joins these leases; it must not reacquire them.
    * `custodyIds` are seats the operation only records (metadata, never input): they get a custody lease in the same sorted
-   * pass, so a paused or draft-aware seat isn't refused and its mode, draft and binding stay as they are. */
-  async lifecycle<T>(nodeIds: string[], fn: () => Promise<T>, custodyIds: readonly string[] = []): Promise<T> {
+   * pass, so a paused or draft-aware seat isn't refused and its mode, draft and binding stay as they are.
+   * `draftChecked`: managed compaction's writes (preparation, /compact, restore) go to a live seat through draft-aware's
+   * own write checks, so a draft-aware seat isn't refused for being active; a draft or an unreadable input still holds each
+   * write. Launch, snapshot restore and runtime switch don't pass it and keep the refusal. */
+  async lifecycle<T>(nodeIds: string[], fn: () => Promise<T>, custodyIds: readonly string[] = [],
+    { draftChecked = false }: { draftChecked?: boolean } = {}): Promise<T> {
     const writing = new Set(nodeIds);
     const ids = [...new Set([...nodeIds, ...custodyIds])].sort();
     const acquire = async (index: number): Promise<T> => {
@@ -428,7 +451,7 @@ export class SeatDeliveryGuard {
       if (this.ownsLifecycle(id)) return acquire(index + 1);
       return this.leased(id, async () => {
         const lease = this.scope.getStore()!.get(id)!;
-        if (lease.config?.mode === "draft-aware" && !lease.queueOnlyLifecycle) {
+        if (lease.config?.mode === "draft-aware" && !lease.queueOnlyLifecycle && !draftChecked) {
           // Only a positively absent input may receive fresh startup/resume writes.
           // An active protected seat requires an explicit guard mode change first.
           const absent = !lease.target.pane || await this.inputAbsent?.(lease.target) === true;

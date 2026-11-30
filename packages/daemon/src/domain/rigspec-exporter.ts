@@ -14,6 +14,7 @@ import { seatLaunchAdditionsForLaunch, seatLaunchAdditionsForNode } from "./seat
 import { isAbsolute, normalize } from "node:path";
 import { validateSafePath } from "./path-safety.js";
 import { SeatPoolSlotsRepository } from "./seat-pool-slots.js";
+import { RigSpecCodec } from "./rigspec-codec.js";
 
 /** The member-local id of a pod node: `impl` for `dev.impl`; a logical id without a pod is its own. */
 function memberLocalId(logicalId: string): string {
@@ -109,6 +110,16 @@ export class RigSpecExporter {
     }).map((node) => node.logicalId).sort();
   }
 
+  /** Per-seat changes to shared startup layers are not expressible in a rig export. */
+  seatStartupTextNotCarried(rigId: string): string[] {
+    const rig = this.exportableNodes(rigId);
+    if (!rig) return [];
+    return rig.nodes.filter(node => {
+      const recipe = this.rigRepo.getNodeLaunchRecipe(node.id);
+      return (recipe?.startupTextOverrides?.length ?? 0) > 0 || (recipe?.startupTextPrivateLayers?.length ?? 0) > 0;
+    }).map(node => node.logicalId).sort();
+  }
+
   /** Member declarations that cannot be honestly represented by this rig's single export root. */
   memberStartupNotCarried(rigId: string): Array<{ logicalId: string; reason: "source unavailable" | "different source root" }> {
     const rig = this.exportableNodes(rigId);
@@ -119,31 +130,43 @@ export class RigSpecExporter {
     }).sort((a, b) => a.logicalId.localeCompare(b.logicalId));
   }
 
-  private memberStartupSource(rigId: string, node: import("./types.js").NodeWithBinding): {
-    startup?: import("./types.js").StartupBlock; reason?: "source unavailable" | "different source root";
-  } {
+  /** The seat's member as its rig spec authored it: from its launch recipe, or, before a first launch creates one, from
+   *  its one materialized source. */
+  private authoredMember(rigId: string, node: import("./types.js").NodeWithBinding):
+    { root: string; member: RigSpecPodMember; pod: RigSpecPod } | null {
     const recipe = this.rigRepo.getNodeLaunchRecipe(node.id);
     // A materialized seat can be exported before its first launch creates a recipe.
     const materialized = this.rigRepo.getRigStartupLayers(rigId)?.materializedSources?.filter(source => source.nodeIds.includes(node.id)) ?? [];
-    if (!recipe && materialized.length !== 1) return { reason: "source unavailable" };
+    if (!recipe && materialized.length !== 1) return null;
     const source = recipe ? { root: recipe.rigRoot, spec: recipe.rigSpec } : materialized[0]!;
     // A malformed retained materialization cannot authorize exporting its contents.
-    if (!source.spec || !Array.isArray(source.spec.pods) || typeof source.root !== "string") return { reason: "source unavailable" };
+    if (!source.spec || !Array.isArray(source.spec.pods) || typeof source.root !== "string") return null;
     const [podId, memberId] = node.logicalId.split(".");
     const pods = source.spec.pods.filter(pod => pod && pod.id === podId);
     const members = pods.length === 1 && Array.isArray(pods[0]!.members) ? pods[0]!.members.filter(member => member && member.id === memberId) : [];
-    if (members.length !== 1) return { reason: "source unavailable" };
-    const startup = members[0]!.startup;
+    return members.length === 1 ? { root: source.root, member: members[0]!, pod: pods[0]! } : null;
+  }
+
+  /**
+   * The member's own startup and whether its files resolve from `root`. The rig export compares against the rig's one
+   * stored root; a seat pool agent compares against its model's launch root, the root its add is given (#3395).
+   */
+  private memberStartupSource(rigId: string, node: import("./types.js").NodeWithBinding, against: "export root" | "launch root" = "export root"): {
+    startup?: import("./types.js").StartupBlock; reason?: "source unavailable" | "different source root"; declared?: true;
+  } {
+    const authored = this.authoredMember(rigId, node);
+    if (!authored) return { reason: "source unavailable" };
+    const startup = authored.member.startup;
     if (!startup) return {};
     if (!Array.isArray(startup.files) || !Array.isArray(startup.actions)
-      || startup.files.some(file => !file || validateSafePath(file.path, "member startup"))) return { reason: "source unavailable" };
-    const exportRoot = this.rigRepo.getRigStartupLayers(rigId)?.root;
+      || startup.files.some(file => !file || validateSafePath(file.path, "member startup"))) return { reason: "source unavailable", declared: true };
+    const root = against === "export root" ? this.rigRepo.getRigStartupLayers(rigId)?.root : this.rigRepo.getNodeLaunchRecipe(node.id)?.rigRoot;
     // The wire format has one rig root and prohibits absolute/traversing startup paths.
     // Do not silently resolve a second source's files against the first source.
     // Without a stored original root, a non-portable legacy declaration cannot
     // honestly be exported as if its files resolved from the output folder.
-    if (startup.files.length && (!exportRoot || !isAbsolute(source.root) || !isAbsolute(exportRoot)
-      || normalize(source.root) !== normalize(exportRoot))) return { reason: "different source root" };
+    if (startup.files.length && (!root || !isAbsolute(authored.root) || !isAbsolute(root)
+      || normalize(authored.root) !== normalize(root))) return { reason: "different source root", declared: true };
     return { startup };
   }
 
@@ -278,7 +301,25 @@ export class RigSpecExporter {
     return this.memberFromNode(rigId, node, restorePolicyOf(this.sessionRegistry.getSessionsForRig(rigId), node));
   }
 
-  private memberFromNode(rigId: string, node: import("./types.js").NodeWithBinding, restorePolicy: string | undefined): RigSpecPodMember {
+  /**
+   * #3395: the same member in the spec's own keys (`agent_ref`, `claude_mcp`, ...), the fragment a pod member add takes.
+   * It goes through the rig codec's own serializer (a one-pod spec written and read back), so it has exactly the keys
+   * the export writes. Unlike the rig export, the member's startup resolves from the node's own launch root, the root
+   * the add is given; a declared startup that can't is an error.
+   */
+  exportedRawMemberFromNode(rigId: string, nodeId: string): Record<string, unknown> {
+    const node = this.rigRepo.getRig(rigId)?.nodes.find((candidate) => candidate.id === nodeId);
+    if (!node) throw new Error(`Cannot export node '${nodeId}': no such node in rig '${rigId}'`);
+    const member = this.memberFromNode(rigId, node, restorePolicyOf(this.sessionRegistry.getSessionsForRig(rigId), node), "launch root");
+    const spec: RigSpec = { version: "0.2", name: "member", pods: [{ id: "pod", label: "pod", members: [member], edges: [] }], edges: [] };
+    const written = RigSpecCodec.parse(RigSpecCodec.serialize(spec)) as { pods: Array<{ members: Array<Record<string, unknown>> }> };
+    return written.pods[0]!.members[0]!;
+  }
+
+  private memberFromNode(
+    rigId: string, node: import("./types.js").NodeWithBinding, restorePolicy: string | undefined,
+    startupFrom: "export root" | "launch root" = "export root",
+  ): RigSpecPodMember {
     if (!node.runtime) {
       throw new Error(`Cannot export node '${node.logicalId}': runtime is required but missing`);
     }
@@ -318,12 +359,31 @@ export class RigSpecExporter {
     if (envelope !== undefined) member.codexPermissions = envelope;
     if (node.env) member.env = node.env;
     if (node.sessionSource) member.sessionSource = node.sessionSource;
-    const ownStartup = this.memberStartupSource(rigId, node).startup;
-    if (ownStartup) member.startup = ownStartup;
+    const ownStartup = this.memberStartupSource(rigId, node, startupFrom);
+    // A pool agent's member startup resolves from its model's launch root. A declared startup that can't be read or
+    // carried from there is an error, never a silent drop: the add would launch an agent without it. The export names
+    // it instead. With no spec source to read (no launch recipe, or one the repository can't read), the startup can't be
+    // known and stays out, as in the export.
+    if (startupFrom === "launch root" && ownStartup.declared) {
+      throw new Error(`the member startup can't be read or its files resolved from the model's launch root`);
+    }
+    if (ownStartup.startup) member.startup = ownStartup.startup;
     // #3395: a usable stored block exports with its model; one that can't be read is left out and named by poolNotCarried.
     const pool = this.rigRepo.getNodePool(node.id);
     if (pool !== undefined && "spec" in pool) member.pool = pool.spec;
     if (restorePolicy) member.restorePolicy = restorePolicy;
+    // #2940: the seat's resolved keep_alive, written when on, so an export of a rig without it is unchanged. Off is
+    // written only when the member itself said so, in the spec last applied to it (kept in its recipe): re-imported
+    // without it, its agent spec could turn it back on.
+    const authored = this.authoredMember(rigId, node)?.member;
+    if (node.keepAlive) member.keepAlive = true;
+    else if (authored?.keepAlive === false) member.keepAlive = false;
+    // No node column holds these. The seat's continuity (seatContinuityPolicy) and its cold-start opt-in read them from
+    // its launch recipe, so the export writes them from there; without them a rebuilt seat would take its agent spec's
+    // or pod's value (#1464).
+    if (authored?.compactionStrategy) member.compactionStrategy = authored.compactionStrategy;
+    if (authored?.mechanic) member.mechanic = authored.mechanic;
+    if (authored?.coldStart !== undefined) member.coldStart = authored.coldStart;
     return member;
   }
 
@@ -377,6 +437,19 @@ export class RigSpecExporter {
         edges: podEdges,
       };
       if (pod.summary) podSpec.summary = pod.summary;
+      // A seat cold-starts on its own cold_start, else on its pod's, both as its launch recipe holds them; a seat with no
+      // recipe never does. One value every member's recipe agrees on is the pod's; otherwise a member without its own
+      // carries its pod's, so no seat's opt-in changes.
+      const savedPods = podNodes.map((node) => this.authoredMember(rigId, node)?.pod);
+      const podColdStarts = new Set(savedPods.map((saved) => saved?.coldStart));
+      if (podColdStarts.size === 1) {
+        const [coldStart] = podColdStarts;
+        if (coldStart !== undefined) podSpec.coldStart = coldStart;
+      } else {
+        members.forEach((member, i) => {
+          if (member.coldStart === undefined && savedPods[i]?.coldStart !== undefined) member.coldStart = savedPods[i]!.coldStart;
+        });
+      }
       const podFiles = startupLayers?.podStartupFiles?.[pod.namespace];
       const podActions = startupLayers?.podStartupActions?.[pod.namespace];
       if ((Array.isArray(podFiles) && podFiles.length > 0) || (Array.isArray(podActions) && podActions.length > 0)) {
@@ -421,8 +494,10 @@ export class RigSpecExporter {
       ...(cultureFile ? { cultureFile } : {}),
       ...(rigPermissionPolicy ? { permissionPolicy: rigPermissionPolicy } : {}),
       ...(this.rigRepo.getRigNonInterruptive(rigId) ? { nonInterruptive: true } : {}),
+      ...(this.rigRepo.getRigSeatSlice(rigId) ? { seatSlice: "rig" as const } : {}),
       ...(rigEnv ? { env: rigEnv } : {}),
       ...(claudeManagedBlockFile ? { managedBlocks: { "claude-code": claudeManagedBlockFile } } : {}),
+      ...(startupLayers?.defaultOnboardingPack !== undefined ? { defaultOnboardingPack: startupLayers.defaultOnboardingPack } : {}),
       ...(workspace ? { workspace } : {}),
       ...(startup ? { startup } : {}),
       pods: podSpecs,

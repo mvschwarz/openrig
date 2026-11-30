@@ -1,4 +1,4 @@
-import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, remoteDaemonClient } from "./client.js";
+import { DaemonClient, remoteDaemonClient, requestMayHaveArrived } from "./client.js";
 import { loadHostRegistry, resolveHost, resolveRemoteBearer, bearerAuthHeaders, classifyHttpFailedStep, classifyHttpError, type HttpHostEntry } from "./host-registry.js";
 import { resolveOriginSelfHostId, type LifecycleDeps } from "./daemon-lifecycle.js";
 import type { FailedStep } from "./cross-host-types.js";
@@ -24,20 +24,13 @@ export interface RemoteOpResult {
    *  connection reset or dropped mid-request, or an unreadable response. Unset when the connection provably
    *  never reached the remote. A caller whose request writes must not read such a failure as "not done". */
   outcomeUnknown?: true;
+  /** With `outcomeUnknown`: the X-OpenRig-Session value the request carried, the name the remote records the caller's
+   *  rows under (the origin triple member@rig@<origin host> when this host's id is known). Unset without a sender. */
+  sender?: string;
 }
 
-// Connection failures that prove the request never reached the target daemon. Codes the kernel can also report on a
-// socket that already sent the request (route loss, an interface going down, a firewall change mid-flow: EHOSTUNREACH,
-// ENETUNREACH, EHOSTDOWN, ENETDOWN, EPERM, EACCES) are left out, so they read as an unknown outcome.
-const NOT_CONNECTED_CODES = new Set([
-  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL",
-]);
-
-export function requestMayHaveArrived(err: unknown): boolean {
-  if (err instanceof DaemonTimeoutError) return true;
-  if (err instanceof DaemonConnectionError) return err.causeCode === undefined || !NOT_CONNECTED_CODES.has(err.causeCode);
-  return true;
-}
+// Preserve the existing imports used by command modules.
+export { requestMayHaveArrived } from "./client.js";
 
 export async function runRemoteHttpOp(
   hostId: string,
@@ -91,12 +84,25 @@ export async function runRemoteHttpOp(
     }
     return { ok: true, failedStep: "none", data: res.data };
   } catch (err) {
+    const arrived = requestMayHaveArrived(err);
+    const sender = arrived ? await carriedSender(client) : undefined;
     return {
       ok: false,
       failedStep: classifyHttpError(err),
       error: (err as Error).message,
-      ...(requestMayHaveArrived(err) ? { outcomeUnknown: true as const } : {}),
+      ...(arrived ? { outcomeUnknown: true as const, ...(sender ? { sender } : {}) } : {}),
     };
+  }
+}
+
+/** The sender a request from this client carried (the cached X-OpenRig-Session value); undefined for a client that can't
+ *  tell (a test double without senderIdentity) or when it fails to say. */
+async function carriedSender(client: DaemonClient): Promise<string | undefined> {
+  if (typeof client.senderIdentity !== "function") return undefined;
+  try {
+    return (await client.senderIdentity()).session;
+  } catch {
+    return undefined;
   }
 }
 

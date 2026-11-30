@@ -118,6 +118,7 @@ import { viewsRoutes } from "./routes/views.js";
 import { watchdogRoutes } from "./routes/watchdog.js";
 import { workflowRoutes } from "./routes/workflow.js";
 import { missionControlRoutes } from "./routes/mission-control.js";
+import { queueTransferRoutes } from "./routes/queue-transfer.js";
 import { slicesRoutes } from "./routes/slices.js";
 import { reviewRoutes } from "./routes/review.js";
 import { rigModeRoutes } from "./routes/rig-mode.js";
@@ -133,7 +134,7 @@ import { scopesRoutes } from "./routes/scopes.js";
 import { telemetryRoutes } from "./routes/telemetry.js";
 import { proofRoutes } from "./routes/proof.js";
 import { scopeApproveRoutes } from "./routes/scope-approve.js";
-import { registerTerminalAuthOnly, registerTerminalWs } from "./routes/terminal-ws.js";
+import { registerTerminalWs } from "./routes/terminal-ws.js";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { steeringRoutes } from "./routes/steering.js";
 import { healthSummaryRoutes } from "./routes/health-summary.js";
@@ -180,6 +181,8 @@ export interface AppDeps {
   nodeLauncher: NodeLauncher;
   /** Seat-scoped explicit fresh launch composes the same startup owner as rig launch. */
   startupOrchestrator?: import("./domain/startup-orchestrator.js").StartupOrchestrator;
+  /** Arms a seat's continuity notice for the occupant a fresh launch just started (the restore path has its own copy of this dep). */
+  armSeatContinuity?: (rigId: string, nodeId: string) => Promise<string | null>;
   tmuxAdapter: TmuxAdapter;
   /** Shared process census used by startup observations and native lineage checks. */
   listProcesses?: import("./domain/native-process-lineage.js").NativeProcessLister;
@@ -260,6 +263,9 @@ export interface AppDeps {
   watchdogHistoryLog?: WatchdogHistoryLog;
   watchdogPolicyEngine?: WatchdogPolicyEngine;
   watchdogScheduler?: WatchdogScheduler;
+  seatReaper?: import("./domain/seat-reaper-service.js").SeatReaperService;
+  /** #2940: relaunches a keep_alive seat that falls while the daemon runs. Started after the listener binds; stopped first. */
+  keepAliveSupervisor?: import("./domain/keep-alive-supervisor.js").KeepAliveSupervisor;
   /** The outbound network connector (`rig network`); started after the listener binds. */
   networkConnector?: import("./domain/network/network-connector.js").NetworkConnectorService;
   /** B8 / slice-07 A3 — the model-divergence monitor (effective-vs-pinned, four-channel proclaim). */
@@ -331,7 +337,7 @@ export interface AppDeps {
   missionControlBearerToken?: string | null;
   terminalBearerToken?: string | null;
   enableNodeWebSocket?: boolean;
-  /** `ui.enabled`: serve the web UI pages and its terminal WebSocket. Off unless true; /api routes are unaffected. */
+  /** `ui.enabled`: serve the web UI pages and assets. Off unless true; terminal API routes are independent. */
   webUiEnabled?: boolean;
   /** This machine's own extra names for the /api browser boundary (createDaemon wires the
    *  Tailscale MagicDNS self-name lookup). Absent: loopback, IP literals and OS names only. */
@@ -595,6 +601,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("eventBus" as never, deps.eventBus);
     c.set("nodeLauncher" as never, deps.nodeLauncher);
     c.set("startupOrchestrator" as never, deps.startupOrchestrator);
+    c.set("armSeatContinuity" as never, deps.armSeatContinuity);
     c.set("tmuxAdapter" as never, deps.tmuxAdapter);
     c.set("listProcesses" as never, deps.listProcesses);
     c.set("tmuxOptionDefaults" as never, deps.tmuxOptionDefaults);
@@ -808,8 +815,21 @@ export function createApp(deps: AppDeps): Hono {
     // #3315 — the daemon answering (status "ok") is not its terminals answering: `terminals` says whether its tmux
     // server is reachable, from memory, without calling tmux. ADDITIVE; absent = legacy body.
     const terminals = deps.terminalReachability ? { terminals: deps.terminalReachability.snapshot() } : {};
+    // Health is unauthenticated: report only a conservative executable name, never arguments or paths.
+    const backgroundWork = (() => {
+      if (!deps.seatIdentityReconciler) return {};
+      try {
+        return { backgroundWork: deps.seatIdentityReconciler.backgroundWorkUnknown()
+          .map(({ processes, ...item }) => ({ ...item, processes: processes.map(({ pid, startedAt, command }) => {
+            const executable = nodePath.basename(command.trim().split(/\s+/, 1)[0] ?? "");
+            return { pid, startedAt, command: /^[a-zA-Z0-9._+-]{1,128}$/.test(executable) ? executable : "unknown" };
+          }) })) };
+      } catch {
+        return { backgroundWorkUnavailable: true };
+      }
+    })();
     if (!monitor) {
-      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder, ...terminals });
+      return c.json({ status: "ok", ...processIdentity, ...stamp, ...selfHost, ...slowOperations, ...bind, ...stuckSweep, ...wakeLadder, ...terminals, ...backgroundWork });
     }
     const eventLoop = monitor.snapshot();
     return c.json({
@@ -823,6 +843,7 @@ export function createApp(deps: AppDeps): Hono {
       ...bind,
       ...stuckSweep,
       ...wakeLadder,
+      ...backgroundWork,
       ...terminals,
     });
   });
@@ -869,15 +890,13 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/compaction", compactionRoutes({ bearerToken: deps.terminalBearerToken ?? null }));
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let injectWebSocket: (server: any) => void = () => {};
-  // The terminal WebSocket only serves the web UI, so it exists only while the web UI is on.
-  if (deps.enableNodeWebSocket && deps.webUiEnabled === true) {
+  // Terminal API clients also run outside the daemon's web UI; keep the existing auth and browser boundary.
+  if (deps.enableNodeWebSocket) {
     const ws = createNodeWebSocket({ app });
     injectWebSocket = ws.injectWebSocket as never;
     _lastInjectWebSocket = injectWebSocket;
     registerTerminalWs(app, ws.upgradeWebSocket as never, { bearerToken: deps.terminalBearerToken ?? null,
       fixedGeometry: () => deps.settingsStore?.resolveOne("terminal.fixed_geometry").value === true });
-  } else if (deps.enableNodeWebSocket) {
-    registerTerminalAuthOnly(app, { bearerToken: deps.terminalBearerToken ?? null });
   }
   app.route("/api/activity", activityRoutes);
   app.route("/api/ask", askRoutes);
@@ -903,6 +922,8 @@ export function createApp(deps: AppDeps): Hono {
   app.route("/api/rigs/:rigId/chat", chatRoutes());
   app.route("/api/stream", streamRoutes());
   app.route("/api/queue", queueRoutes());
+  app.route("/api/queue-transfer", queueTransferRoutes({ db: deps.rigRepo.db, repo: deps.queueRepo,
+    bearerToken: deps.missionControlBearerToken ?? null }));
   app.route("/api/workspace", workspaceRoutes());
   app.route("/api/projects", projectsRoutes());
   app.route("/api/views", viewsRoutes());
@@ -1010,9 +1031,12 @@ export function createApp(deps: AppDeps): Hono {
       return c.notFound();
     }
 
-    // The page is served as built. The UI takes its tokens from its address's fragment (#termToken=…&mcToken=…), given
-    // once by the person who holds them, and keeps them in that browser.
-    return c.html(fs.readFileSync(uiIndexPath, "utf-8"));
+    const indexHtml = fs.readFileSync(uiIndexPath, "utf-8");
+    const tokenScript = deps.terminalBearerToken
+      ? `<script>if(!window.localStorage.getItem("openrig.terminalBearerToken"))window.localStorage.setItem("openrig.terminalBearerToken",${JSON.stringify(deps.terminalBearerToken)})</script>`
+      : "";
+    const injected = tokenScript ? indexHtml.replace("</head>", `${tokenScript}</head>`) : indexHtml;
+    return c.html(injected);
   });
 
   return app;

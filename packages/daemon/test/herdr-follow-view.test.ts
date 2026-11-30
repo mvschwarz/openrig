@@ -12,6 +12,9 @@ import { inspectComposerInput } from "../src/domain/session-transport.js";
 import type { ComposerSnapshot } from "../src/domain/composer-prompts.js";
 import { codexTwoRowComposer } from "./fixtures/codex-two-row-composer.js";
 import { tileAttachArgv078, tileAttachArgv079, tileAttachArgv0710 } from "../src/domain/terminal/earlier-tile-attach.js";
+import { pinnedTileAttachArgv } from "../src/domain/terminal/tile-attach.js";
+import { pinnedTileAttachArgv0723 } from "../src/domain/terminal/earlier-tile-attach-0723.js";
+import { pinnedTileAttachArgv0724 } from "../src/domain/terminal/earlier-tile-attach-0724.js";
 
 const roots: string[] = [];
 afterEach(() => { vi.useRealTimers(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -725,6 +728,33 @@ describe("follow views kept from an earlier release", () => {
       expect(JSON.parse(readFileSync(canvasFile, "utf8")).tiles.map((t: { target: { paneCommand: string } }) => t.target.paneCommand))
         .toEqual(current.map(t => t.paneCommand));
     });
+
+  it.each([
+    ["0.7.10 sizing", (seat: string) => tileAttachArgv0710("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat, false)],
+    // 0.7.23's pinned tile, before its script gave the size back itself: still OpenRig's own, so it gets the same step.
+    ["0.7.23 pinned", (seat: string) => pinnedTileAttachArgv0723("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat)],
+    // 0.7.24's pinned tile, before its script waited at start for a missing seat session.
+    ["0.7.24 pinned", (seat: string) => pinnedTileAttachArgv0724("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat)],
+  ] as const)("with Herdr's pinned tiles, a kept %s follow view is kept and names the explicit reopen step", async (_label, earlier) => {
+    const f = fixture();
+    f.setTransform(view => ({ ...view, opened: view.opened.map(p => {
+      const attachArgv = pinnedTileAttachArgv(p.attachArgv![5]!, p.attachArgv!.slice(6), p.attachArgv![4]!);
+      return { ...p, attachArgv, paneCommand: attachArgv.map(quote).join(" ") };
+    }) }));
+    expect(await f.follow()).toMatchObject({ ok: true, opened: ["a", "b", "c"] });
+    const canvasFile = path.join(path.dirname(path.dirname(f.journal())), "canvas.json");
+    const canvas = JSON.parse(readFileSync(canvasFile, "utf8"));
+    for (const tile of canvas.tiles) { tile.target.attachArgv = earlier(tile.seat); tile.target.paneCommand = tile.target.attachArgv.map(quote).join(" "); }
+    writeFileSync(canvasFile, JSON.stringify(canvas));
+    const journal = JSON.parse(readFileSync(f.journal(), "utf8"));
+    for (const [id, entry] of Object.entries<{ argv: string[]; command: string }>(journal.entries)) {
+      entry.argv = earlier(JSON.parse(id)[1]); entry.command = entry.argv.map(quote).join(" ");
+    }
+    writeFileSync(f.journal(), JSON.stringify(journal));
+    const before = f.calls.length;
+    expect(await f.follow(["a", "b", "c", "d"])).toMatchObject({ ok: false, following: { state: "retained" }, error: expect.stringContaining("Close only the owned Herdr viewer pane") });
+    expect(f.calls.slice(before).some(c => ["create", "split", "run", "close"].includes(c[1]!))).toBe(false);
+  });
 
   it("holds a kept follow view whose tile script only shares a tile script's opening, and leaves its saved tiles", async () => {
     const f = fixture(); expect(await f.follow()).toMatchObject({ ok: true, opened: ["a", "b", "c"] });

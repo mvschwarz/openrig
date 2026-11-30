@@ -1,3 +1,5 @@
+import { rosterReadyNoticeId } from "../src/domain/roster-ready-notice.js";
+import { OPENRIG_SENDER } from "../src/lib/pane-envelope.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 // #3636 — hoisted importOriginal passthrough: every export stays the real
@@ -279,6 +281,23 @@ describe("PsProjectionService", () => {
 
   // L2 rig-level lifecycleState
   describe("lifecycleState (L2)", () => {
+    it.each([true, false])("does not fold a retained standby pane as degraded (running peer: %s)", livePeer => {
+      const rigId = seedRig("standby");
+      const nodeId = seedNode(rigId, "qa");
+      const sessionId = seedSession(nodeId, "running");
+      const sessionName = `tmux-${nodeId}`;
+      const registry = new SessionRegistry(db);
+      registry.updateBinding(nodeId, { attachmentType: "tmux", tmuxSession: sessionName, tmuxPane: "%1" });
+      registry.markIntentionallyStopped(sessionId);
+      new EventBus(db).emit({ type: "session.stopped", rigId, nodeId, sessionId, sessionName,
+        operator: "daemon:seat-reaper", reason: "idle_reap", standbyPane: "$1|42|100|%1" });
+      if (livePeer) seedSession(seedNode(rigId, "dev"), "running");
+
+      expect(getNodeInventory(db, rigId).find(entry => entry.nodeId === nodeId)).toMatchObject({ standbyStopped: true });
+      expect(ps.getEntries()[0]).toMatchObject({ lifecycleState: livePeer ? "running" : "stopped",
+        status: livePeer ? "partial" : "stopped", runningCount: Number(livePeer) });
+    });
+
     function seedSnapshotForRig(rigId: string, sessions: Array<{ nodeId: string; resumeToken: string | null }>): void {
       const data = {
         rig: { id: rigId, name: "rig-name", createdAt: "2026-04-28T00:00:00Z", updatedAt: "2026-04-28T00:00:00Z" },
@@ -499,6 +518,19 @@ describe("PsProjectionService", () => {
       expect(entries[0]!.runningCount).toBe(1);
     });
 
+    it.each(["pending", "in-progress", "blocked"])("keeps roster-ready %s information out of rig ps work totals", state => {
+      const rigId = seedRig("information-only");
+      const nodeId = seedNode(rigId, "dev");
+      seedSession(nodeId, "running");
+      const destination = `tmux-${nodeId}`;
+      db.prepare(`INSERT INTO queue_items (qitem_id, source_session, destination_session, body, state, ts_created, ts_updated)
+        VALUES (?, ?, ?, 'Information only', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`)
+        .run(rosterReadyNoticeId(rigId, destination), OPENRIG_SENDER, destination, state);
+      expect(ps.getEntries()[0]).toMatchObject({ hasWorkCount: 0, runningCount: 1 });
+      seedPendingQitem(destination);
+      expect(ps.getEntries()[0]).toMatchObject({ hasWorkCount: 1, runningCount: 1 });
+    });
+
     it("HG-3 direction B — seat SILENT with queued work: terminalActive=false, hasAssignedWork=true ⇒ activeCount=0, hasWorkCount=1", () => {
       const rigId = seedRig("idle-with-work");
       const n1 = seedNode(rigId, "dev");
@@ -638,6 +670,34 @@ describe("PsProjectionService", () => {
     });
     it("#81: no arbitrated answer falls back to the hook signal (honest degrade)", () => {
       expect(seatNeedsAttention(baseEntry(), idleActivity("needs_input"), null)).toBe(true);
+    });
+
+    // #3571: a current Claude auth or billing StopFailure counts, as attention and never as a question.
+    const stopFailure = (error: string, reason: string, over: Partial<AgentActivity> = {}): AgentActivity => ({
+      ...idleActivity("unknown"), reason, rawEvent: "StopFailure", rawSubtype: error, evidence: error, runtime: "claude-code", ...over,
+    } as AgentActivity);
+    const claudeSeat = baseEntry({ runtime: "claude-code" } as Partial<NodeInventoryEntry>);
+    it("#3571: counts a current Claude auth or billing failure, which an arbitrated clear doesn't cancel", () => {
+      expect(seatNeedsAttention(claudeSeat, stopFailure("authentication_failed", "provider_auth_error"), null)).toBe(true);
+      expect(seatNeedsAttention(claudeSeat, stopFailure("billing_error", "provider_billing_error"), false)).toBe(true);
+    });
+    it.each([
+      { name: "a generic provider error", activity: stopFailure("server_error", "provider_error") },
+      { name: "an unlisted value", activity: stopFailure("auth_expired", "provider_error") },
+      { name: "a stale report", activity: stopFailure("authentication_failed", "stale_runtime_hook", { stale: true }) },
+      { name: "a generation-mismatched report", activity: stopFailure("billing_error", "generation_mismatch", { stale: true }) },
+      { name: "another runtime's report", activity: stopFailure("authentication_failed", "provider_auth_error", { runtime: "codex" }) },
+      { name: "a typed reason on another event", activity: stopFailure("authentication_failed", "provider_auth_error", { rawEvent: "Notification" }) },
+      { name: "a reason the value doesn't map to", activity: stopFailure("server_error", "provider_auth_error") },
+      { name: "the other typed reason", activity: stopFailure("authentication_failed", "provider_billing_error") },
+      { name: "a report marked stale", activity: stopFailure("authentication_failed", "provider_auth_error", { stale: true }) },
+      { name: "a fallback reading", activity: stopFailure("authentication_failed", "provider_auth_error", { fallback: true }) },
+    ])("#3571: doesn't count $name", ({ activity }) => {
+      expect(seatNeedsAttention(claudeSeat, activity, null)).toBe(false);
+    });
+    it("#3571: doesn't count a Claude failure on a seat of another runtime", () => {
+      const codexSeat = baseEntry({ runtime: "codex" } as Partial<NodeInventoryEntry>);
+      expect(seatNeedsAttention(codexSeat, stopFailure("authentication_failed", "provider_auth_error"), null)).toBe(false);
     });
 
     it("#180 review: arbitratedNeedsInputSignal is tri-state over observed needs-input evidence", () => {
