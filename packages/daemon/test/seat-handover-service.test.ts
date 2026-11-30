@@ -1674,6 +1674,23 @@ describe("SeatHandoverService", () => {
       expect(result).toMatchObject({ ok: false, code: "successor_create_failed", warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
     });
 
+  it.each([
+    ["the fresh packet's delivery", "fresh", "context_delivery_failed", "deliver-restore-packet"],
+    ["the rebuild priming's delivery", "rebuild", "context_delivery_failed", "deliver-rebuild-priming"],
+    ["continuity", "fresh", "successor_tmux_absent", "not present"],
+    ["the commit", "fresh", "handover_commit_failed", ""],
+  ] as const)("#3915: a handover keeps the launch's warnings when %s fails after a successful launch", async (_step, source, code, said) => {
+    seedSeat();
+    respawnPane.mockResolvedValue({ ok: true, warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
+    if (code === "context_delivery_failed") sendText.mockResolvedValue({ ok: false, code: "session_not_found", message: "can't find session" });
+    if (code === "successor_tmux_absent") hasSession.mockResolvedValue(false);
+    if (code === "handover_commit_failed") vi.spyOn(eventBus, "persistWithinTransaction").mockImplementationOnce(() => { throw new Error("injected commit failure"); });
+
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source });
+
+    expect(result).toMatchObject({ ok: false, code, message: expect.stringContaining(said), warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
+  });
+
   it("maps a listPanes THROW resolving the departing pane to a loud successor_create_failed (no rejection, seat untouched)", async () => {
     const { node } = seedSeat();
     // The departing-pane probe rethrows BEFORE any respawn — the live retiree is wholly untouched.

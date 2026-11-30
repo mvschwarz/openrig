@@ -1006,6 +1006,22 @@ describe("rig seat status", () => {
     expect(errors).toContain(`Warning: ${warning}`);
   });
 
+  it.each([false, true])("#3915: a handover's later failure prints its warnings plainly, and --json carries them alone (json: %s)", async (json) => {
+    const warning = "Could not reconcile EXTRA for %7 before respawn.";
+    const data = { ok: false, code: "context_delivery_failed", message: "Handover failed at step \"deliver-restore-packet\": can't find session",
+      guidance: "The successor candidate was unwound and the seat's binding is unchanged.", warnings: [warning] };
+    const deps = makeDeps({ status: 500, data }, []);
+    const { logs, errors } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "impl@seat-rig", "--reason", "context-wall", ...(json ? ["--json"] : [])]);
+    });
+    if (json) {
+      expect(JSON.parse(logs.join("\n"))).toEqual(data);
+      expect(errors.join("\n")).not.toContain("Warning:");
+    } else {
+      expect(errors).toContain(`Warning: ${warning}`);
+    }
+  });
+
   it("#3253: a plain handover failure after a recovery launch without the limit names the process-limit notice", async () => {
     const deps = makeDeps({
       status: 500,
