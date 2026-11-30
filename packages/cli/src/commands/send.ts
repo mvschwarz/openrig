@@ -318,7 +318,7 @@ automatically. A typed message to a Claude Code seat counts as sent when Claude
 reports taking it (for a seat whose hooks don't report, when its input box no
 longer shows the message). If OpenRig's own text is still in the box, it
 presses Enter again, at most twice, and --verify's check can send one more
-guarded Enter. When OpenRig can't confirm, a send on this host reads "Typed
+guarded Enter. When OpenRig can't confirm, a send reads "Typed
 into <seat>, unconfirmed: …" instead of "Sent to <seat>"; a plain send still
 exits 0. Look with rig capture before any resend. By default a send is
 REFUSED only on POSITIVE evidence the target
@@ -643,8 +643,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       }
 
       // #14: a typed message the daemon couldn't confirm the agent took says so first; the advisory below says why.
-      console.log(res.data["submission"] === "unconfirmed"
-        ? `Typed into ${session}, unconfirmed: OpenRig couldn't confirm the agent took it.` : `Sent to ${session}`);
+      console.log(submissionReceipt(session, res.data["submission"]));
       if (res.data["envelopeOmitted"]) console.log(exactTextNote(session));
       printContextNotices(console.log);
       // OPR.0.4.3.28 correction — an `unknown`-telemetry send now PROCEEDS with a non-blocking
@@ -1059,8 +1058,7 @@ async function runHttpHostSend(
     console.log(`Retained for ${session}; not delivered. ${data["warning"] ?? ""}`);
     return;
   }
-  console.log(data["submission"] === "unconfirmed"
-    ? `Typed into ${session}, unconfirmed: OpenRig couldn't confirm the agent took it.` : `Sent to ${session}`);
+  console.log(submissionReceipt(session, data["submission"]));
   if (data["envelopeOmitted"]) console.log(exactTextNote(session));
   printRemoteUsageLimit(data, console.log);
   const advisory = data["warning"] as string | undefined;
@@ -1128,6 +1126,11 @@ function printExistingInput(raw: unknown, print: (line: string) => void): void {
   if (input.suggestionRows?.length) print(`Suggestion rows (display only): ${JSON.stringify(input.suggestionRows)}`);
   if (input.cursor) print(`Cursor and dimensions: ${JSON.stringify(input.cursor)}`);
   if (!input.fullContentsVisible) print(`Full contents unavailable${input.reason ? ` (${input.reason})` : ""}; not evidence of empty input.`);
+}
+
+function submissionReceipt(session: string, submission: unknown, confirmed = `Sent to ${session}`): string {
+  return submission === "unconfirmed"
+    ? `Typed into ${session}, unconfirmed: OpenRig couldn't confirm the agent took it.` : confirmed;
 }
 
 // OPR.0.4.3.30 — fan-out send (`--to` / `--pod` / `--rig`). Reuses the DAEMON's broadcast
@@ -1246,7 +1249,7 @@ async function runFanOutSend(params: {
   }
 
   const data = res.data;
-  const results = (data["results"] as Array<{ sessionName: string; ok: boolean; error?: string; outcome?: string; runnerReceipt?: NativeSendReceipt; envelopeOmitted?: boolean; managedCompaction?: { notice?: unknown }; usageLimit?: { notice?: unknown }; inputRequest?: { notice?: unknown }; existingInput?: unknown; warning?: string }>) ?? [];
+  const results = (data["results"] as Array<{ sessionName: string; ok: boolean; error?: string; submission?: string; outcome?: string; runnerReceipt?: NativeSendReceipt; envelopeOmitted?: boolean; managedCompaction?: { notice?: unknown }; usageLimit?: { notice?: unknown }; inputRequest?: { notice?: unknown }; existingInput?: unknown; warning?: string }>) ?? [];
   // Context beside a recipient's own result: its own advisory (such as unreadable input), and whether
   // it was in a managed compaction or restore when the send ran.
   const printNotice = (r: (typeof results)[number]) => {
@@ -1258,6 +1261,7 @@ async function runFanOutSend(params: {
   // Round-2 F1 (desk-binding): ONE verdict line per recipient. A
   // staged-unresolved recipient gets its staged verdict INSTEAD of "sent" —
   // the false delivery claim is suppressed entirely, not qualified.
+  let typedUnconfirmedCount = 0;
   for (const r of results) {
     printExistingInput(r.existingInput, line => console.error(`${r.sessionName}: ${line}`));
     if (r.outcome === "retained") { console.log(`${r.sessionName}: retained, not delivered; inspect with rig seat held-messages`); printNotice(r); continue; }
@@ -1276,16 +1280,18 @@ async function runFanOutSend(params: {
       } else {
         console.log(`${r.sessionName}: staged, not consumed — ${effectHumanLines(ec, r.sessionName).slice(-1)[0]}`);
       }
-    } else if (ec && !ec.checked) {
-      console.log(`${r.sessionName}: sent (effect UNCHECKED: ${ec.why} — transport verdict only)`);
     } else {
-      console.log(`${r.sessionName}: sent${r.envelopeOmitted ? " as exact text, without the From/To envelope (terminal seat)" : ""}`);
+      const detail = ec && !ec.checked ? ` (effect UNCHECKED: ${ec.why} — transport verdict only)`
+        : r.envelopeOmitted ? " as exact text, without the From/To envelope (terminal seat)" : "";
+      console.log(submissionReceipt(r.sessionName, r.submission, `${r.sessionName}: sent${detail}`));
+      if (r.submission === "unconfirmed") typedUnconfirmedCount++;
     }
     printNotice(r);
   }
-  // The delivered count never includes a staged-unresolved recipient.
-  const deliveredCount = Math.max(0, ((data["sent"] as number) ?? 0) - unresolvedCount);
-  console.log(`${deliveredCount}/${data["total"]} delivered${unresolvedCount - unconfirmedCount > 0 ? `, ${unresolvedCount - unconfirmedCount} staged-not-consumed` : ""}${unconfirmedCount > 0 ? `, ${unconfirmedCount} submission-unconfirmed` : ""}${heldSuffix(results)}${data["pendingNative"] ? `; ${data["pendingNative"]} native pending` : ""}${data["indeterminateNative"] ? `; ${data["indeterminateNative"]} native effect unknown` : ""}`);
+  // Neither a staged-unresolved recipient nor an unconfirmed typed submission is confirmed delivery.
+  const deliveredCount = Math.max(0, ((data["sent"] as number) ?? 0) - unresolvedCount - typedUnconfirmedCount);
+  const reportedUnconfirmedCount = unconfirmedCount + typedUnconfirmedCount;
+  console.log(`${deliveredCount}/${data["total"]} delivered${unresolvedCount - unconfirmedCount > 0 ? `, ${unresolvedCount - unconfirmedCount} staged-not-consumed` : ""}${reportedUnconfirmedCount > 0 ? `, ${reportedUnconfirmedCount} submission-unconfirmed` : ""}${heldSuffix(results)}${data["pendingNative"] ? `; ${data["pendingNative"]} native pending` : ""}${data["indeterminateNative"] ? `; ${data["indeterminateNative"]} native effect unknown` : ""}`);
   // S2 (OPR.0.5.4.3): surface additive advisories (e.g. the unknown-sender
   // sign-it notice) — an env-less operator must see it, not "sent" lines alone.
   const fanoutAdvisory = data["warning"] as string | undefined;
