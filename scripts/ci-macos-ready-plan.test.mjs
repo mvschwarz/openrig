@@ -11,7 +11,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { tempDir } from "./owned-test-fixtures.mjs";
 import path from "node:path";
 import YAML from "yaml";
-import { MACOS_ENTRIES, MANUAL_ENTRIES, PLACEHOLDER_CHECK, planMacosPackageTests, reconcileMacosPackageTests, githubApi } from "./ci-macos-ready-plan.mjs";
+import { MACOS_ENTRIES, MANUAL_ENTRIES, PLACEHOLDER_CHECK, approvalOfHead, planMacosPackageTests, reconcileMacosPackageTests, githubApi } from "./ci-macos-ready-plan.mjs";
 
 const ROOT = path.join(import.meta.dirname, "..");
 const WORKFLOWS = path.join(ROOT, ".github", "workflows");
@@ -95,10 +95,12 @@ test("eligible approvals queue by PR and head without replacing pending coverage
   for (const guard of ["github.event_name == 'pull_request_review'", "github.event.review.state == 'approved'",
     `contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association)`,
     "github.event.review.commit_id == github.event.pull_request.head.sha",
-    "format('pr-{0}-{1}', github.event.pull_request.number, github.event.review.commit_id)", "format('run-{0}', github.run_id)"])
+    "format('pr-{0}-{1}', github.event.pull_request.number, github.event.review.commit_id)", "format('run-{0}', github.run_id)",
+    // A pull_request run queues with an approval of the same head.
+    "github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha)"])
     assert.ok(group.includes(guard), guard);
   assert.ok(group.startsWith("macos-package-tests-"));
-  assert.ok(doc["run-name"].includes("format('macOS package tests PR #{0}', github.event.pull_request.number)"));
+  assert.ok(doc["run-name"].includes("(github.event_name == 'pull_request_review' || github.event_name == 'pull_request') && format('macOS package tests PR #{0}', github.event.pull_request.number)"));
   for (const job of Object.values(doc.jobs)) assert.equal(job.concurrency, undefined);
 });
 
@@ -133,11 +135,13 @@ test("tests.yml no longer runs the macOS suites on a push", () => {
   assert.equal(job.strategy.matrix.include, undefined);
 });
 
-test("the macOS workflow runs only on an approval or by hand, and never skips a required-named job", () => {
+test("the macOS workflow runs on an approval, its pull request's own events or by hand, and never skips a required-named job", () => {
   const doc = workflow("macos-package-tests.yml");
   // YAML reads the bare key `on` as a string key; it holds the triggers.
-  assert.deepEqual(Object.keys(doc.on).sort(), ["pull_request_review", "workflow_dispatch"]);
+  assert.deepEqual(Object.keys(doc.on).sort(), ["pull_request", "pull_request_review", "workflow_dispatch"]);
   assert.deepEqual(doc.on.pull_request_review.types, ["submitted"]);
+  // A first-time contributor's review run can't be approved through the API; their pull_request run can.
+  assert.deepEqual(doc.on.pull_request, { branches: ["main"], types: ["opened", "synchronize", "reopened"] });
   assert.deepEqual(doc.permissions, { contents: "read" });
   assert.deepEqual(doc.jobs.plan.permissions, { contents: "read", "pull-requests": "read", actions: "write" });
   assert.equal(doc.jobs["package-tests"].permissions, undefined, "suite jobs inherit only contents:read");
@@ -179,9 +183,10 @@ test("no other job anywhere can report a macOS package check", () => {
 });
 
 const run = (id, head = HEAD, extra = {}) => ({ id, run_number: id, run_attempt: 1, workflow_id: 42,
-  updated_at: new Date(id * 1000).toISOString(), event: "pull_request_review", head_sha: head, status: "queued", conclusion: null, pull_requests: [{ number: 7 }], ...extra });
+  created_at: new Date(id * 1000).toISOString(), updated_at: new Date(id * 1000).toISOString(), event: "pull_request_review",
+  head_sha: head, status: "queued", conclusion: null, pull_requests: [{ number: 7 }], ...extra });
 const passedJobs = () => REQUIRED_MACOS.map(name => ({ name, status: "completed", conclusion: "success" }));
-function fixture({ runs = [], current = run(200), head = HEAD, review = approval().review, jobs = {}, refusal, target } = {}) {
+function fixture({ runs = [], current = run(200), head = HEAD, review = approval().review, reviews = [], jobs = {}, refusal, target } = {}) {
   const calls = [], logs = []; let reads = 0;
   const api = async (path, method = "GET") => {
     calls.push({ path, method });
@@ -196,9 +201,12 @@ function fixture({ runs = [], current = run(200), head = HEAD, review = approval
     const url = new URL(path, "http://fixture");
     const offset = (Number(url.searchParams.get("page")) - 1) * 100;
     if (url.pathname === "/actions/workflows/42/runs") {
-      const selected = runs.filter(r => r.status === url.searchParams.get("status"));
+      const [status, event, created] = ["status", "event", "created"].map(key => url.searchParams.get(key));
+      const selected = runs.filter(r => (!status || r.status === status) && (!event || r.event === event)
+        && (!created || Date.parse(r.created_at) >= Date.parse(created.replace(/^>=/, ""))));
       return { workflow_runs: selected.slice(offset, offset + 100) };
     }
+    if (url.pathname === "/pulls/7/reviews") return reviews.slice(offset, offset + 100);
     const j = url.pathname.match(/^\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs$/);
     if (j) return { jobs: (jobs[Number(j[1])] ?? []).slice(offset, offset + 100) };
     throw new Error("Unexpected API call " + path);
@@ -404,4 +412,125 @@ test("a throwing reconcile API still writes the required matrix from the real en
     assert.deepEqual(JSON.parse(output.matrix), MACOS_ENTRIES);
     assert.match(out, /::warning::.*using the plain suite plan.*HTTP 503/);
   } finally { await new Promise(resolve => server.close(resolve)); }
+});
+
+// A first-time contributor's pull_request run: GitHub holds it until a maintainer approves it, and it reports
+// pull_requests: [] with the fork as its head repository.
+const pullRequestEvent = ({ head = HEAD, action = "synchronize" } = {}) => ({ action, number: 7, repository: { full_name: "mvschwarz/openrig" },
+  pull_request: { number: 7, head: { sha: head, ref: "feature", repo: { full_name: "contrib/openrig" } }, base: { ref: "main", sha: OLDER } } });
+const prRun = (id, head = HEAD, extra = {}) => run(id, head, { event: "pull_request", pull_requests: [],
+  head_repository: { full_name: "contrib/openrig" }, head_branch: "feature", display_title: "macOS package tests PR #7", ...extra });
+// A review submitted at `seconds`; the current pull_request run below was created at 200.
+const reviewAt = (seconds, extra = {}) => ({ id: seconds, user: { id: 1 }, state: "APPROVED", author_association: "COLLABORATOR",
+  commit_id: HEAD, submitted_at: new Date(seconds * 1000).toISOString(), ...extra });
+const planPullRequest = (options, event = pullRequestEvent()) => {
+  const f = fixture({ current: prRun(200), ...options });
+  return { f, result: f.plan(event, 200, "pull_request") };
+};
+
+test("a first-time contributor's pull_request run tests its head once a maintainer approves that head after the run started", async () => {
+  for (const reviews of [[reviewAt(250)], [reviewAt(250), reviewAt(260, { state: "COMMENTED" })],
+    [reviewAt(150, { commit_id: OLDER }), reviewAt(250, { user: { id: 2 } })], [reviewAt(250, { state: "approved", author_association: "OWNER" })]]) {
+    const { result } = planPullRequest({ reviews });
+    const plan = await result;
+    assert.equal(plan.eligible, true, JSON.stringify(reviews));
+    assert.equal(plan.head, HEAD);
+    assert.deepEqual(checks(plan), REQUIRED_MACOS);
+  }
+});
+
+test("an approval from before the run, of another head, by a non-maintainer, or since withdrawn never tests a pull_request run's head", async () => {
+  const cases = [
+    // #3699: approved at an earlier head, which GitHub now reports against the head pushed after it.
+    ["approved before this run was created", [reviewAt(150)]],
+    ["approved at the same second the run was created", [reviewAt(200)]],
+    ["an approval naming another commit", [reviewAt(250, { commit_id: OLDER })]],
+    ["an approval from someone without write access", [reviewAt(250, { author_association: "CONTRIBUTOR" })]],
+    ["the reviewer then requested changes", [reviewAt(250), reviewAt(260, { state: "CHANGES_REQUESTED" })]],
+    ["the approval was dismissed", [reviewAt(250, { state: "DISMISSED" })]],
+    ["only a comment", [reviewAt(250, { state: "COMMENTED" })]],
+    ["an approval with no submission time", [reviewAt(250, { submitted_at: undefined })]],
+    ["no review at all", []],
+  ];
+  for (const [name, reviews] of cases) {
+    const { f, result } = planPullRequest({ reviews });
+    const plan = await result;
+    assert.equal(plan.eligible, false, name);
+    assert.equal(plan.head, "", name);
+    assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK], name);
+    assert.deepEqual(f.posts(), [], name);
+  }
+  assert.equal(approvalOfHead([reviewAt(250)], HEAD, "not a time"), undefined);
+});
+
+test("a pull_request run whose head moved, or that a later run for the pull request replaced, never tests", async () => {
+  const moved = planPullRequest({ reviews: [reviewAt(250)], head: OLDER });
+  assert.deepEqual(checks(await moved.result), [PLACEHOLDER_CHECK]);
+  // A later push (or a reopen) creates a later run; that run decides, after its own approval.
+  const replaced = planPullRequest({ reviews: [reviewAt(250)], runs: [prRun(300, HEAD, { status: "completed", conclusion: "success" })] });
+  const plan = await replaced.result;
+  assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK]); assert.match(plan.reason, /later run \(300\)/);
+  // Another pull request's later run, or this pull request's earlier one, doesn't replace it.
+  const other = planPullRequest({ reviews: [reviewAt(250)], runs: [prRun(301, HEAD, { display_title: "macOS package tests PR #8" }),
+    prRun(100, OLDER, { status: "completed", conclusion: "success" })] });
+  assert.deepEqual(checks(await other.result), REQUIRED_MACOS);
+  const unknownStart = fixture({ current: prRun(200, HEAD, { created_at: undefined }), reviews: [reviewAt(250)] });
+  assert.deepEqual(checks(await unknownStart.plan(pullRequestEvent(), 200, "pull_request")), [PLACEHOLDER_CHECK]);
+  // A run from another event can't stand in for this pull_request run.
+  const wrongEvent = fixture({ current: prRun(200, HEAD, { event: "pull_request_review" }), reviews: [reviewAt(250)] });
+  await assert.rejects(wrongEvent.plan(pullRequestEvent(), 200, "pull_request"), /identity/);
+});
+
+test("other pull request activity makes no API call and tests nothing", async () => {
+  for (const action of ["labeled", "edited", "closed", "ready_for_review"]) {
+    const f = fixture({ current: prRun(200), reviews: [reviewAt(250)] });
+    const plan = await f.plan(pullRequestEvent({ action }), 200, "pull_request");
+    assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK], action); assert.deepEqual(f.calls, [], action);
+  }
+});
+
+test("a fork's read-only token can't cancel older runs, and its approved head still tests", async () => {
+  const refusal = "POST /actions/runs/10/cancel: HTTP 403: Resource not accessible by integration";
+  const f = fixture({ current: prRun(200), runs: [prRun(10, OLDER, { status: "in_progress" })], reviews: [reviewAt(250)], refusal });
+  assert.deepEqual(checks(await f.plan(pullRequestEvent(), 200, "pull_request")), REQUIRED_MACOS);
+  assert.deepEqual(f.posts().map(c => c.path), ["/actions/runs/10/cancel"]);
+  assert.ok(f.logs.some(line => line.includes(refusal)));
+  // An approval run of the same head that already passed both suites is reused, as for a repeat approval.
+  const reused = fixture({ current: prRun(200), runs: [run(20, HEAD, { status: "completed", conclusion: "success", pull_requests: [],
+    head_repository: { full_name: "mvschwarz/openrig" }, head_branch: "feature", display_title: "macOS package tests PR #7" })],
+  jobs: { 20: passedJobs() }, reviews: [reviewAt(250)] });
+  assert.deepEqual(checks(await reused.plan(pullRequestEvent(), 200, "pull_request")), [PLACEHOLDER_CHECK]);
+});
+
+async function runPlanner(t, eventName, event, handler) {
+  const server = createServer(async (req, res) => {
+    try { const result = await handler(req.url.replace("/repos/owner/repo", ""), req.method); res.writeHead(req.method === "POST" ? 202 : 200); res.end(JSON.stringify(result)); }
+    catch (error) { res.writeHead(503); res.end(error.message); }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const dir = tempDir(t, "ci-macos-pr-"), eventPath = path.join(dir, "event.json"), outputPath = path.join(dir, "output");
+    writeFileSync(eventPath, JSON.stringify(event));
+    const child = spawn(process.execPath, [path.join(ROOT, "scripts", "ci-macos-ready-plan.mjs")], { env: { PATH: process.env.PATH,
+      GITHUB_EVENT_NAME: eventName, GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: outputPath,
+      GITHUB_RUN_ID: "200", GITHUB_REPOSITORY: "owner/repo", GITHUB_TOKEN: "fixture-token", GITHUB_API_URL: `http://127.0.0.1:${server.address().port}` }, stdio: ["ignore", "pipe", "pipe"] });
+    let out = ""; child.stdout.on("data", d => { out += d; }); child.stderr.on("data", d => { out += d; });
+    const code = await new Promise(resolve => child.on("close", resolve)); assert.equal(code, 0, out);
+    const output = Object.fromEntries(readFileSync(outputPath, "utf8").trim().split("\n").map(line => {
+      const at = line.indexOf("="); return [line.slice(0, at), line.slice(at + 1)];
+    }));
+    return { output, out };
+  } finally { await new Promise(resolve => server.close(resolve)); }
+}
+
+test("the real planner entry point tests an approved pull_request head, and a failed read tests nothing", async (t) => {
+  const approved = fixture({ current: prRun(200), reviews: [reviewAt(250)] });
+  const ok = await runPlanner(t, "pull_request", pullRequestEvent(), approved.api);
+  assert.equal(ok.output.eligible, "true"); assert.equal(ok.output.head, HEAD);
+  assert.deepEqual(JSON.parse(ok.output.matrix), MACOS_ENTRIES);
+  // Unlike an approval event, a pull_request run has no approval of its own to fall back on.
+  const failed = await runPlanner(t, "pull_request", pullRequestEvent(), async () => { throw new Error("fixture API unavailable"); });
+  assert.equal(failed.output.eligible, "false"); assert.equal(failed.output.head, "");
+  assert.deepEqual(JSON.parse(failed.output.matrix).map(e => e.check), [PLACEHOLDER_CHECK]);
+  assert.match(failed.out, /::warning::.*no approval was read.*HTTP 503/);
 });

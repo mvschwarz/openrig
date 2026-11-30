@@ -89,7 +89,8 @@ commands that exist, and they validate the context-pack sources;
 The UI unit-test suite is separate from `npm test`: run `npm run test:ui`. CI runs it on every pull
 request as `package-tests (ui)`, so a change has to pass it. The macOS `package-tests (daemon)` and
 `package-tests (cli)` checks start when a maintainer approves your pull request's current head, so
-they show as expected until then, and a later push needs a new approval to run them.
+they show as expected until then, and a later push needs a new approval to run them. On a first pull
+request here, GitHub also holds its workflow runs until a maintainer approves them.
 [docs/as-built/test-layers.md](docs/as-built/test-layers.md) lists every test layer, what CI runs,
 and what each layer can and cannot prove.
 
