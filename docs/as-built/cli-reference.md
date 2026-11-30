@@ -769,6 +769,7 @@ Only Claude and Codex tenures can be woken.
 | `rig specs show <name-or-id>` | — | `--kind <kind>`<br>`--json` |
 | `rig specs preview <name-or-id>` | — | `--kind <kind>`<br>`--json` |
 | `rig specs add <path>` | — | `--json` |
+| `rig specs refresh <name-or-id>` | — | `--from <path>`<br>`--json` |
 | `rig specs sync` | — | `--json` |
 | `rig specs remove <name-or-id>` | — | `--json` |
 | `rig specs rename <name-or-id> <new-name>` | — | `--json` |

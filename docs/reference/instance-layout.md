@@ -120,6 +120,10 @@ was skipped. To list it, rename its directory and run `rig specs sync`.
 `rig specs add <directory>` copies a directory under its own name, so adding a
 directory named `build` doesn't help. `rig up <path-to-rig.yaml>` still launches
 a spec by its path, without the library.
+`rig specs add` records the path it copied from in
+`$OPENRIG_HOME/specs/.openrig-spec-sources.json`. `rig specs refresh <name>`
+copies from that path again, or from `--from <path>`, and replaces the library
+copy. A spec added before this record existed needs `--from` once.
 
 Config updates publish a complete replacement file atomically where directory
 permissions and the filesystem allow it. On POSIX systems, replacement preserves
