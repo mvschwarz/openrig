@@ -56,7 +56,7 @@ export {
 
 export type HumanIntent = "decision" | "update";
 
-type LateAnswerRecipientStatus = "registered" | "ineligible" | { error: string };
+type LateAnswerRecipientStatus = "registered" | "ineligible" | Extract<LoadResult, { ok: false }>;
 
 type LateAnswerRecord = {
   question_id: string;
@@ -1359,7 +1359,6 @@ export class QueueRepository {
   private readonly hasTransitionProvenanceColumn: boolean;
   private readonly hasOwnerNotificationColumns: boolean;
   private readonly loadHumanRegistryFn: () => LoadResult;
-  private readonly loadLateAnswerRegistry: () => LoadResult;
   private readonly humanRegistryMemo = new AsyncLocalStorage<{
     closed: boolean;
     loaded?: { ok: true; result: LoadResult } | { ok: false; error: unknown };
@@ -1426,7 +1425,6 @@ export class QueueRepository {
       /** True while a managed compaction still owes this seat a post-compaction step (turn boundary, restore or audit). */
       hasPendingPostCompactStage?: (sessionName: string) => boolean;
       loadHumanRegistry?: () => LoadResult;
-      loadLateAnswerRegistry?: () => LoadResult;
       sharedChannels?: () => ReadonlyArray<{ address: string }>;
       /** #3268: the registered shared channels, or null when the participant file can't be read. Absent ⇒ read it from
        *  the OpenRig home. */
@@ -1460,7 +1458,6 @@ export class QueueRepository {
     this.resolveSessionAddresses = opts?.resolveSessionAddresses ?? ((name) => [name]);
     this.hasPendingPostCompactStage = opts?.hasPendingPostCompactStage;
     this.loadHumanRegistryFn = opts?.loadHumanRegistry ?? (() => loadHumanRegistry());
-    this.loadLateAnswerRegistry = opts?.loadLateAnswerRegistry ?? this.loadHumanRegistryFn;
     this.sharedChannelsFn = opts?.sharedChannels ?? (() => sharedChannelAddresses());
     this.readSharedChannelsFn = opts?.readSharedChannels ?? (() => readSharedChannelAddresses());
     this.hostedWakeFn = opts?.hostedWake ?? defaultHostedWake;
@@ -3617,7 +3614,7 @@ export class QueueRepository {
     if (!this.hasLateAnswers || input.identityProvenance !== "principal:v1" || !input.identityPrincipal
       || parseSessionName(input.destinationSession).kind !== "canonical" || input.destinationSession.split("@").length !== 2
       || this.isPersonAddress(input.destinationSession)
-      || this.lateAnswerRecipientStatus(recipient) === "ineligible") {
+      || this.lateAnswerRecipientStatus(recipient).status === "ineligible") {
       throw new QueueRepositoryError("late_answer_refused", "A late answer needs an authenticated caller, a selected local lead, and the grant's registered person.");
     }
     const deliveryId = LATE_ANSWER_PREFIX + createHash("sha256").update(id).digest("hex");
@@ -3628,19 +3625,25 @@ export class QueueRepository {
       .run(id, deliveryId, input.identityPrincipal, input.destinationSession, recipient);
   }
 
-  private lateAnswerRecipientStatus(recipient: string): LateAnswerRecipientStatus {
-    if (this.isSharedChannel(recipient)) return "ineligible";
+  private lateAnswerRecipientStatus(recipient: string): { status: LateAnswerRecipientStatus; registry: LoadResult } {
     let registry: LoadResult;
     try {
-      registry = this.loadLateAnswerRegistry();
+      registry = this.loadHumanRegistryFn();
     } catch (error) {
-      if (error instanceof Error && "code" in error && typeof error.code === "string" && Object.hasOwn(constants.errno, error.code)) {
-        return { error: error.message };
-      }
-      throw error;
+      if (!(error instanceof Error && "code" in error && typeof error.code === "string" && Object.hasOwn(constants.errno, error.code))) throw error;
+      registry = { ok: false, error: error.message };
     }
-    if (!registry.ok) return registry.noHumans ? "ineligible" : registry;
-    return resolveRegisteredHumanAddress(recipient, registry.entities) === recipient ? "registered" : "ineligible";
+    if (this.isSharedChannel(recipient)) return { status: "ineligible", registry };
+    if (!registry.ok) return { status: registry.noHumans ? "ineligible" : registry, registry };
+    const matches = resolveRegisteredHumanAddress(recipient, registry.entities) === recipient;
+    return { status: matches ? "registered" : "ineligible", registry };
+  }
+
+  /** The late-answer path already read this registry. Its lead follow-up uses the same result. */
+  private withLateAnswerRegistry<T>(registry: LoadResult, run: () => T): T {
+    const store = { closed: false, loaded: { ok: true as const, result: registry } };
+    try { return this.humanRegistryMemo.run(store, run); }
+    finally { store.closed = true; }
   }
 
   private originalLateAnswerClose(qitemId: string, transitionId: number): boolean {
@@ -3674,8 +3677,12 @@ export class QueueRepository {
   lateAnswerStatus(item: QueueItem) {
     const late = this.lateAnswerRecord("question_id", item.qitemId);
     if (!late) return undefined;
+    const { status, registry } = this.lateAnswerRecipientStatus(late.recipient);
+    return this.withLateAnswerRegistry(registry, () => this.projectLateAnswerStatus(item, late, status));
+  }
+
+  private projectLateAnswerStatus(item: QueueItem, late: LateAnswerRecord, recipient: LateAnswerRecipientStatus) {
     const answer = this.authorizedLateAnswer(item, late);
-    const recipient = this.lateAnswerRecipientStatus(late.recipient);
     const { queued, outcome } = this.lateAnswerDelivery(late, answer, recipient);
     const manual = (late.queued && (item.resolution !== null || !isBlockerLive(item.state)))
       || recipient !== "registered"
@@ -3725,17 +3732,23 @@ export class QueueRepository {
   recoverLateAnswerDelivery(qitemId: string): boolean {
     const late = this.lateAnswerForDelivery(qitemId);
     if (!late?.queued) return false;
-    const recipient = this.lateAnswerRecipientStatus(late.recipient);
+    const read = this.lateAnswerRecipientStatus(late.recipient);
+    const recipient = read.status;
     if (recipient === "registered") return false;
     if (recipient !== "ineligible") return true; // Defer this update until a readable registry confirms its recipient.
     const events = this.db.transaction(() =>
-      this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(late.question_id), late, true, recipient))();
+      this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(late.question_id), late, true, read))();
     this.notifyCommitted(events);
     return true;
   }
 
   private reconcileLateAnswerFollowUp(item: QueueItem, late: LateAnswerRecord, reopenSettled = false,
-    recipient = this.lateAnswerRecipientStatus(late.recipient)): PersistedEvent[] {
+    read = this.lateAnswerRecipientStatus(late.recipient)): PersistedEvent[] {
+    return this.withLateAnswerRegistry(read.registry, () => this.updateLateAnswerFollowUp(item, late, reopenSettled, read.status));
+  }
+
+  private updateLateAnswerFollowUp(item: QueueItem, late: LateAnswerRecord, reopenSettled: boolean,
+    recipient: LateAnswerRecipientStatus): PersistedEvent[] {
     const followUp = this.lateAnswerFollowUp(late);
     if (this.lateAnswerDelivery(late, this.authorizedLateAnswer(item, late), recipient).queued) {
       return followUp && isBlockerLive(followUp.state) ? this.updateInTransactionalContext({ qitemId: followUp.qitemId,
@@ -3755,7 +3768,8 @@ export class QueueRepository {
   }
 
   private reconcileLateAnswer(item: QueueItem, late: LateAnswerRecord, reopenSettled = false) {
-    const recipient = this.lateAnswerRecipientStatus(late.recipient);
+    const read = this.lateAnswerRecipientStatus(late.recipient);
+    const recipient = read.status;
     let staged: ReturnType<QueueRepository["stageLateAnswer"]>;
     if (typeof recipient === "object" && late.stopped && !late.queued) {
       this.recordNudgeAttempt(item.qitemId, `${WAKE_NOT_RETAINED}${recipient.error}`);
@@ -3768,7 +3782,7 @@ export class QueueRepository {
         this.recordNudgeAttempt(item.qitemId, `${WAKE_NOT_RETAINED}${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    const followUpEvents = this.reconcileLateAnswerFollowUp(item, staged ? { ...late, queued: 1 } : late, reopenSettled, recipient);
+    const followUpEvents = this.reconcileLateAnswerFollowUp(item, staged ? { ...late, queued: 1 } : late, reopenSettled, read);
     return { staged, followUpEvents };
   }
 

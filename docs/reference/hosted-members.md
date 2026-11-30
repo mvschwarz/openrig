@@ -74,8 +74,9 @@ An answer to a reopened question stays with the lead even when the first close h
 queue the update, it keeps the recorded answer or wait stop, records the error on the question and leaves the
 manual follow-up open.
 
-If the recipient check fails while staging a late answer, OpenRig records the failure and leaves the answer
-for the lead. A queue write that needs the registry for its own notification can still fail and be retried.
+If the recipient check fails while recording the wait stop, the stop response identifies the lead’s manual
+follow-up and OpenRig records the failure on the question. Ordinary queue reads and writes that need the registry can still
+fail during the outage. Retry them once the registry is readable.
 `lateAnswer.state` shows the follow-up's progress. `lateAnswer.deliveryOutcome` shows the
 gateway's recorded outcome when available. Queued means the matching update exists, accepted means the bridge accepted
 it, and posted means the provider posted it. If a later recipient check fails, an already queued matching update

@@ -40,7 +40,7 @@ describe("bounded rig_queue_show over HTTP", () => {
   let otherToken: string;
   let recipientRegistered: boolean;
   let recipientConnector: "slack" | "relay";
-  let onLateAnswerRegistryRead: (() => void) | undefined;
+  let onRegistryRead: (() => void) | undefined;
   let registryUnreadable: boolean;
   let useDiskRegistry: boolean;
   let interceptDaemon: ((request: Request) => Promise<Response | undefined>) | undefined;
@@ -60,7 +60,7 @@ describe("bounded rig_queue_show over HTTP", () => {
     bus = new EventBus(db);
     recipientRegistered = true;
     recipientConnector = "slack";
-    onLateAnswerRegistryRead = undefined;
+    onRegistryRead = undefined;
     registryUnreadable = false;
     useDiskRegistry = false;
     interceptDaemon = undefined;
@@ -76,6 +76,7 @@ describe("bounded rig_queue_show over HTTP", () => {
   });
 
   function loadPeople(): LoadResult {
+    onRegistryRead?.();
     if (useDiskRegistry) return loadHumanRegistry(home);
     if (registryUnreadable) return { ok: false, error: "fixture registry unreadable" };
     return { ok: true, entities: recipientRegistered
@@ -85,14 +86,7 @@ describe("bounded rig_queue_show over HTTP", () => {
   }
 
   function makeRepo() {
-    const queue = new QueueRepository(db, bus, {
-      validateRig: () => true,
-      loadHumanRegistry: loadPeople,
-      loadLateAnswerRegistry: () => {
-        onLateAnswerRegistryRead?.();
-        return loadPeople();
-      },
-    });
+    const queue = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: loadPeople });
     queue.attachOutbox(new OutboxHandler(db));
     return queue;
   }
@@ -486,26 +480,59 @@ describe("bounded rig_queue_show over HTTP", () => {
     expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, body: "The lead answer" })]);
   });
 
+  async function expectStopWithManualFollowUp(id: string, deliveryId: string, diagnostic: string): Promise<string> {
+    const response = await stop(id);
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(200);
+    expect(body).toMatchObject({ lateAnswer: { deliveryId, state: "manual-required", hasAnswer: true, followUpId: expect.any(String) } });
+    const { followUpId } = body.lateAnswer;
+    expect(db.prepare("SELECT stopped FROM queue_late_answers WHERE question_id = ?").get(id)).toEqual({ stopped: 1 });
+    expect(db.prepare("SELECT state, resolution, last_nudge_result FROM queue_items WHERE qitem_id = ?").get(id)).toMatchObject({
+      state: "done", resolution: "The lead answer", last_nudge_result: expect.stringContaining(diagnostic),
+    });
+    expect(db.prepare("SELECT state, destination_session FROM queue_items WHERE qitem_id = ?").get(followUpId))
+      .toEqual({ state: "pending", destination_session: LEAD });
+    expect(repo.getById(deliveryId)).toBeNull();
+    return followUpId;
+  }
+
   it.each(["once", "through follow-up"] as const)("keeps the stop and lead follow-up when the recipient read fails %s", async duration => {
     const id = "qitem-late-staging-registry-error";
     const deliveryId = await lateQuestion(id);
     expect((await lateAnswer(id)).status).toBe(200);
     const stopped = db.prepare("SELECT 1 FROM queue_late_answers WHERE question_id = ? AND stopped = 1");
-    onLateAnswerRegistryRead = () => {
+    onRegistryRead = () => {
       if (!stopped.get(id)) return;
-      if (duration === "once") onLateAnswerRegistryRead = undefined;
+      if (duration === "once") onRegistryRead = undefined;
       throw Object.assign(new Error("EIO: fixture recipient registry read failed"), { code: "EIO" });
     };
 
-    const response = await stop(id);
-    expect(response.status, await response.text()).toBe(200);
-    expect(stopped.get(id)).toBeDefined();
-    expect(repo.getById(id)).toMatchObject({ state: "done", resolution: "The lead answer",
-      lastNudgeResult: expect.stringContaining("EIO: fixture recipient registry read failed") });
-    const status = await lateStatus(id);
-    expect(status).toMatchObject({ deliveryId, state: "manual-required", hasAnswer: true });
-    expect(repo.getById(status.followUpId)).toMatchObject({ state: "pending", destinationSession: LEAD });
-    expect(repo.getById(deliveryId)).toBeNull();
+    const followUpId = await expectStopWithManualFollowUp(id, deliveryId, "EIO: fixture recipient registry read failed");
+    // The ordinary question and follow-up views also read the registry to classify people.
+    onRegistryRead = undefined;
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId, state: "manual-required" });
+    expect((await show(followUpId)).structuredContent).toMatchObject({ item: { state: "pending", destinationSession: LEAD } });
+  });
+
+  it("keeps the stop and lead follow-up if the registry becomes unreadable while staging the update", async () => {
+    const id = "qitem-late-registry-outage-during-staging";
+    const deliveryId = await lateQuestion(id);
+    expect((await lateAnswer(id)).status).toBe(200);
+    const delivery = db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?");
+    let outage = false;
+    onRegistryRead = () => {
+      // Start after the optional insert and keep failing even when its savepoint rolls back.
+      if (!outage && !delivery.get(deliveryId)) return;
+      outage = true;
+      throw Object.assign(new Error("EIO: registry unavailable during staging"), { code: "EIO" });
+    };
+
+    const followUpId = await expectStopWithManualFollowUp(id, deliveryId, "EIO: registry unavailable during staging");
+    onRegistryRead = undefined;
+    expect((await stop(id)).status).toBe(200);
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId, state: "queued" });
+    expect(repo.getById(followUpId)?.state).toBe("done");
+    expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, body: "The lead answer" })]);
   });
 
   it("refuses an ordinary person update during a registry read failure and classifies it on retry", async () => {
