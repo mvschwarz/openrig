@@ -90,9 +90,16 @@ function stagedRow(db: Database.Database, qitemId: string): StagedRow | undefine
   return db.prepare(`SELECT * FROM queue_pull_staged WHERE qitem_id = ?`).get(qitemId) as StagedRow | undefined;
 }
 
+/** The stage for an id, or null. The push path asks this for every retried cross-host create, so a database without the
+ *  table (an older fixture) answers null rather than failing the push. */
 export function getStagedPull(db: Database.Database, qitemId: string): StagedPullItem | null {
-  const row = stagedRow(db, qitemId);
-  return row ? toItem(row) : null;
+  try {
+    const row = stagedRow(db, qitemId);
+    return row ? toItem(row) : null;
+  } catch (err) {
+    if (err instanceof Error && /no such table: queue_pull_staged/.test(err.message)) return null;
+    throw err;
+  }
 }
 
 /**
@@ -133,9 +140,10 @@ export function stagePull(
 export type StagedPullState = "awaiting-pull" | "accepted" | "all";
 
 /**
- * One page of staged rows, oldest first. `after` continues past that row (staged_at, then id), so a receiver that keeps
- * refusing the oldest rows still reaches newer ones within one pull. `nextAfter` is the last row's id when the page is
- * full (more may follow), else null. An `after` id that was never staged here is `pull_cursor_unknown`.
+ * One page of staged rows, in the order they were staged (insertion order, so two rows staged in the same millisecond
+ * keep their order). `after` continues past that row, so a receiver that keeps refusing the oldest rows still reaches
+ * newer ones within one pull. `nextAfter` is the last row's id when the page is full (more may follow), else null. An
+ * `after` id that was never staged here, or was staged for another receiver, is `pull_cursor_unknown`.
  */
 export function listStagedPulls(
   db: Database.Database,
@@ -148,15 +156,17 @@ export function listStagedPulls(
   if (state === "awaiting-pull") where.push("accepted_at IS NULL");
   else if (state === "accepted") where.push("accepted_at IS NOT NULL");
   if (opts.after !== undefined) {
-    const cursor = stagedRow(db, opts.after);
-    if (!cursor) throw new QueueRepositoryError("pull_cursor_unknown", `no row ${opts.after} was staged on this host`);
-    where.push("(staged_at > ? OR (staged_at = ? AND qitem_id > ?))");
-    params.push(cursor.staged_at, cursor.staged_at, cursor.qitem_id);
+    const cursor = db.prepare(`SELECT rowid AS seq, receiver FROM queue_pull_staged WHERE qitem_id = ?`).get(opts.after) as { seq: number; receiver: string } | undefined;
+    if (!cursor || (opts.receiver !== undefined && cursor.receiver !== opts.receiver)) {
+      throw new QueueRepositoryError("pull_cursor_unknown", `no row ${opts.after} was staged on this host${opts.receiver !== undefined ? ` for ${opts.receiver}` : ""}`);
+    }
+    where.push("rowid > ?");
+    params.push(cursor.seq);
   }
   const limit = Math.max(1, Math.min(opts.limit ?? 200, 1000));
   const rows = db.prepare(
     `SELECT * FROM queue_pull_staged ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-      ORDER BY staged_at ASC, qitem_id ASC LIMIT ${limit}`,
+      ORDER BY rowid ASC LIMIT ${limit}`,
   ).all(...params) as StagedRow[];
   return { items: rows.map(toItem), nextAfter: rows.length === limit ? rows[rows.length - 1]!.qitem_id : null };
 }
@@ -251,6 +261,41 @@ function newPulledQitemId(): string {
   return `qitem-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(8).toString("hex")}`;
 }
 
+function pushedEarlier(
+  repo: QueueRepository,
+  input: { senderEntry: string; declaredSenderHostId?: string; remoteQitemId: string; digest: string; create: Omit<QueueCreateInput, "qitemId">; now?: Date },
+): PullAcceptResult | null {
+  // Only the host id the operator declared on this entry ties a pushed row to it: the sender's own report is provenance,
+  // never proof (another sender can report the same id). Without a declared hostId nothing is matched here.
+  const host = input.declaredSenderHostId;
+  if (!host) return null;
+  return repo.db.transaction((): PullAcceptResult | null => {
+    const receipt = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
+    if (receipt) return fromReceipt(receipt, input.digest);
+    const row = repo.db.prepare(`SELECT qitem_id, source_session, destination_session, body FROM queue_items WHERE qitem_id = ?`)
+      .get(input.remoteQitemId) as { qitem_id: string; source_session: string; destination_session: string; body: string } | undefined;
+    if (!row || row.destination_session !== input.create.destinationSession) return null;
+    const pushed = row.source_session.split("@");
+    const pulled = input.create.sourceSession.split("@");
+    // The same seat on the declared host, to the same destination: anything else is another item that reuses the id.
+    if (pushed.length !== 3 || pushed[2] !== host || pushed[0] !== pulled[0] || pushed[1] !== pulled[1]) return null;
+    // Another entry's receipt already owns that row.
+    if (repo.db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ?`).get(row.qitem_id)) return null;
+    if (row.body !== input.create.body) {
+      return {
+        outcome: "conflict",
+        localQitemId: row.qitem_id,
+        message: `remote item ${input.remoteQitemId} matches a row this sender pushed here earlier, with a different body; it is not acknowledged and stays staged on the sender`,
+      };
+    }
+    repo.db.prepare(
+      `INSERT INTO queue_pull_receipts (sender_entry, remote_qitem_id, local_qitem_id, digest, sender_host_id, accepted_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(input.senderEntry, input.remoteQitemId, row.qitem_id, input.digest, host, (input.now ?? new Date()).toISOString());
+    return { outcome: "already-accepted", localQitemId: row.qitem_id };
+  })();
+}
+
 class PullAlreadyAccepted extends Error {
   constructor(readonly receipt: PullReceipt) { super("already accepted"); }
 }
@@ -277,10 +322,24 @@ function fromReceipt(receipt: PullReceipt, digest: string): PullAcceptResult {
  */
 export async function acceptPulledItem(
   repo: QueueRepository,
-  input: { senderEntry: string; senderHostId: string | null; remoteQitemId: string; digest: string; create: Omit<QueueCreateInput, "qitemId">; now?: Date },
+  input: {
+    senderEntry: string;
+    senderHostId: string | null;
+    /** The hostId the operator declared on the entry: the only id that ties a row pushed earlier to this entry. */
+    declaredSenderHostId?: string;
+    remoteQitemId: string;
+    digest: string;
+    create: Omit<QueueCreateInput, "qitemId">;
+    now?: Date;
+  },
 ): Promise<PullAcceptResult> {
   const prior = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
   if (prior) return fromReceipt(prior, input.digest);
+  // A retry across a change of delivery mode: this entry's sender pushed this id here before (a push keeps the sender's
+  // id and stamps the sender's host on the source). That row is this item, so it gets the receipt and no second row is
+  // made. It is matched only through the entry's declared hostId, the same source seat and the same destination.
+  const pushed = pushedEarlier(repo, input);
+  if (pushed) return pushed;
   const localQitemId = newPulledQitemId();
   let created: boolean | undefined;
   try {

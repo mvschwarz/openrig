@@ -12,7 +12,7 @@ On each team daemon (the sender), name the laptop as a host that receives by pul
 rig host add --id laptop --queue-delivery pull
 ```
 
-An existing `ssh` or `http` entry for the laptop can take `queue_delivery: pull` instead (`rig host edit laptop --queue-delivery pull`). Its address stays for the other verbs; queue creates for it are staged instead of pushed. Only `rig queue create` is staged: a handoff (or any other queue write) to a pull-delivered host is refused before anything is written, never pushed to its address. In `hosts.yaml`:
+An existing `ssh` or `http` entry for the laptop can take `queue_delivery: pull` instead (`rig host edit laptop --queue-delivery pull`). Its address stays for the other verbs; queue creates for it are staged instead of pushed. Only `rig queue create` is staged. A handoff to a pull-delivered host is refused before anything is written, never pushed to its address. Verbs that name an existing row with `--host` (`show`, `update`, `claim`, `block`) still use the entry's address, as before. In `hosts.yaml`:
 
 ```yaml
 hosts:
@@ -51,7 +51,7 @@ There's no periodic pull yet. Run `rig queue pull` from your own scheduler (cron
 
 For each opted-in entry, at the same time as the others:
 
-1. It runs `rig queue staged --for <name> --json` on the sender over that entry's SSH access, one page of up to 200 rows at a time, oldest first. The next page starts after the last row listed, so rows this host keeps refusing never hide newer ones.
+1. It runs `rig queue staged --for <name> --json` on the sender over that entry's SSH access, one page of up to 200 rows at a time, in the order they were staged. The next page starts after the last row listed, so rows this host keeps refusing never hide newer ones within a pull (up to 50 pages; a larger backlog continues on the next pull from the start).
 2. It accepts each listed item on the laptop daemon: the ordinary queue create, with the same validation and the same new-item notification, plus a receipt keyed by (entry, remote item id), in one transaction.
 3. It acknowledges each page's accepted items back to the same entry (`rig queue staged-ack`). The sender clears only items it staged for that receiver, with the digest it listed.
 
@@ -67,6 +67,9 @@ An acknowledgement means the item was accepted on the laptop, not that anyone cl
 | A sender's OpenRig predates staging | Reported as `unsupported`; the others go on. Nothing there is cleared. |
 | The acknowledgement is lost after the rows were accepted | Reported. The next pull lists the items again, finds their receipts, creates no second row and no second notification, and acknowledges again. |
 | Two senders use the same remote item id | Both arrive as separate rows: the retry identity includes the entry. |
+| An entry switches between push and pull while a create is retried with the same id | One row. On the sender, an id that is already staged answers with its stage, whatever the entry's mode is now, and is never also pushed. On the laptop, a pulled id that this entry's sender pushed earlier gets the receipt, and no second row is made. That match needs the `hostId` declared on the laptop's entry (the sender's own report is never enough), the same source seat and the same destination; a different body is a conflict. Without a declared `hostId`, the pulled item becomes a second row. |
+| Two opted-in entries reach the same sender account (a LAN and a VPN target, say) | Each entry pulls the same items as its own rows, as retry identity is per entry. The pull report shows a configuration finding on both: keep `queue_pull` on one. |
+| The sender account's `rig` reaches a daemon that isn't that account's own (OPENRIG_URL, another instance) | `rig queue staged` and `staged-ack` refuse (`pull_sender_not_local`) before any request; the pull reports that entry as failed. |
 | An item can't be accepted (validation, an unknown destination, a field of the wrong type) | It isn't acknowledged and stays staged on the sender; the pull reports why. The sender's notice can't tell this from a pull that hasn't run: the reason is only in the pull report. |
 | The same entry lists an item already accepted with a different payload | Reported as a conflict, not acknowledged, and the accepted row is left as it is. |
 
@@ -77,7 +80,7 @@ An acknowledgement means the item was accepted on the laptop, not that anyone cl
 - It gets its own local id. Its destination is the seat as sent.
 - Its source, and its return route when one was carried, name the laptop's registry entry instead of the sender's own host id (`lead@team-a@team-a`), so the row is attributed to the entry it was pulled from.
 - Tags: `pulled-from:<entry>`, `pull-remote-id:<sender's id>`, `pull-sender-host:<sender's self-reported host id>`. These tags (and the stuck sweep's own) are written only by this host: the same tags in the sender's list are dropped.
-- A `replyTo` names the sender's own id. It's kept as the local row this entry's receipts map it to; an id that maps to nothing is dropped and named in the tag `pull-reply-to-unresolved:<id>`, so it's never read as an unrelated local row with the same id.
+- A `replyTo` names the sender's own id. It's kept as the local row this entry's receipts map it to; an id that maps to nothing is dropped and named in the tag `pull-reply-to-unresolved:<id>`, so it's never read as an unrelated local row with the same id. A `chainOfRecord` maps the same way; an id that maps to nothing is kept as `pulled:<entry>:<id>`.
 - An `evidenceRef` is kept as the sender wrote it, with an empty root grant: it's the sender's path, so nothing on this host attaches a local file for it.
 - A carried return route that isn't a queue address is dropped, and the row says the route wasn't carried.
 - If the entry declares a `hostId` and the sender reports a different one, the row is still delivered, with the tag `pull-sender-mismatch`, and the pull report shows a configuration finding.

@@ -384,6 +384,18 @@ function queueListPage(headers: Headers | undefined): { limit: number; truncated
   return { limit: Number(limit), truncated: truncated === "1" };
 }
 
+/** #3269: `rig queue staged` and `staged-ack` act for this account's own daemon only. A login profile or OPENRIG_URL that
+ *  selects another instance on this machine would list and clear that instance's rows for a receiver that pulled from
+ *  this account, so both refuse before any request when the daemon isn't this home's own. True when refused. */
+async function pullSenderNotLocal(client: DaemonClient, json: boolean): Promise<boolean> {
+  if (await client.isLocalInstance().catch(() => false)) return false;
+  printResult(json, {
+    error: "pull_sender_not_local",
+    message: "The daemon this command reached isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. It lists and clears nothing. Check OPENRIG_URL and this home's daemon, then pull again.",
+  }, 409);
+  return true;
+}
+
 function printResult(json: boolean, body: unknown, status: number): void {
   if (isIndeterminateRemoteWrite(status, body)) {
     console.error("The write outcome is INDETERMINATE if the request may have reached a daemon — reconcile by ID before any retry.");
@@ -2691,6 +2703,7 @@ Examples:
       if (opts.limit) params.set("limit", String(opts.limit));
       if (opts.after) params.set("after", opts.after);
       await withClient(deps, async (client) => {
+        if (await pullSenderNotLocal(client, opts.json ?? false)) return;
         const res = await client.get<Record<string, unknown>>(`/api/queue/pull/staged?${params.toString()}`);
         const data = (res.data ?? {}) as { error?: unknown; items?: unknown; nextAfter?: unknown };
         if (res.status === 404 && data.error !== "pull_receiver_unknown") {
@@ -2738,6 +2751,7 @@ Examples:
         return;
       }
       await withClient(deps, async (client) => {
+        if (await pullSenderNotLocal(client, opts.json ?? false)) return;
         const res = await client.post<Record<string, unknown>>("/api/queue/pull/ack", { for: opts.for, acks: parsed!.acks });
         const data = (res.data ?? {}) as { error?: unknown };
         if (res.status === 404 && data.error !== "pull_receiver_unknown") {

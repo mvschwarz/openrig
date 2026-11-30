@@ -111,6 +111,9 @@ function classifyRemoteFailure(result: CrossHostResult): { outcome: PullEntryOut
   }
   const code = remoteErrorCode(result);
   const text = "stderr" in result ? `${result.stderr}\n${result.stdout}` : "";
+  if (code === "pull_sender_not_local") {
+    return { outcome: "failed", error: "the sender account's rig reached a daemon that is not that account's own; nothing there was listed or cleared" };
+  }
   if (code === "pull_staging_unsupported" || /unknown command 'staged(-ack)?'|unknown option '--(after|limit)'/.test(text)) {
     return { outcome: "unsupported", error: "the sender's OpenRig does not support pull staging; nothing there was cleared" };
   }
@@ -231,8 +234,8 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
 export async function runQueuePull(deps: QueuePullDeps, opts: { hosts?: readonly string[] } = {}): Promise<QueuePullReport | { ok: false; error: string }> {
   // Accepting into another instance would let its commit clear the sender while this host's queue has no row.
   if (!await deps.isLocalDaemon().catch(() => false)) {
-    return { ok: false, error: `the daemon${deps.daemonUrl ? ` at ${deps.daemonUrl}` : " this command reached"} is not this home's own daemon. ` +
-      "A pull writes this host's queue, so it lists and clears nothing; unset OPENRIG_URL or start this home's daemon." };
+    return { ok: false, error: `the daemon${deps.daemonUrl ? ` at ${deps.daemonUrl}` : " this command reached"} isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. ` +
+      "A pull writes this host's queue, so it lists and clears nothing. Check OPENRIG_URL and this home's daemon, then run the pull again." };
   }
   const loaded = deps.loadRegistry();
   if (!loaded.ok) return { ok: false, error: loaded.error };
@@ -253,6 +256,15 @@ export async function runQueuePull(deps: QueuePullDeps, opts: { hosts?: readonly
     entry: entry.id, target: entry.target, receiver: entry.queue_pull_as ?? selfId ?? null, outcome: "failed", senderHostId: null,
     listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0, items: [], error: (err as Error).message,
   }))));
+  // Two entries that reached a sender reporting the same id (one team account on a LAN and a VPN target, say) each pull
+  // the same items as separate rows: retry identity is per entry. That's a configuration finding on both.
+  for (const e of entries) {
+    if (!e.senderHostId) continue;
+    const same = entries.filter((o) => o !== e && o.senderHostId === e.senderHostId).map((o) => o.entry);
+    if (same.length === 0) continue;
+    const finding = `entries ${[e.entry, ...same].join(", ")} reached a sender reporting the same id '${e.senderHostId}'; each pulls that sender's items as its own rows. Keep queue_pull on one of them`;
+    e.configFinding = e.configFinding ? `${e.configFinding}; ${finding}` : finding;
+  }
   return { ok: entries.every((e) => e.outcome === "pulled" && !e.error), entries };
 }
 

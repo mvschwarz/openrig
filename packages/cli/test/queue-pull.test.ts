@@ -701,8 +701,8 @@ describe("rig queue pull: only into this home's own daemon", () => {
 
     const r = await runQueuePull(w.deps);
 
-    expect(r).toEqual({ ok: false, error: "the daemon at http://127.0.0.1:7499 is not this home's own daemon. " +
-      "A pull writes this host's queue, so it lists and clears nothing; unset OPENRIG_URL or start this home's daemon." });
+    expect(r).toEqual({ ok: false, error: "the daemon at http://127.0.0.1:7499 isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. " +
+      "A pull writes this host's queue, so it lists and clears nothing. Check OPENRIG_URL and this home's daemon, then run the pull again." });
     expect(w.calls).toEqual([]);
     expect(w.local.bodies).toEqual([]);
     expect(w.selfIdCalls()).toBe(0);
@@ -794,5 +794,20 @@ describe("rig queue pull: paging past what this host doesn't accept", () => {
     expect(pages).toBe(PULL_MAX_PAGES);
     expect(e).toMatchObject({ outcome: "pulled", listed: PULL_MAX_PAGES, accepted: PULL_MAX_PAGES, acked: PULL_MAX_PAGES });
     expect(e.error).toBe(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, so run the pull again`);
+  });
+});
+
+describe("rig queue pull: two entries that reach the same sender", () => {
+  it("both get a configuration finding naming the shared sender id", async () => {
+    const lan = new FakeSender("host-team");
+    const vpn = new FakeSender("host-team");
+    const other = new FakeSender("host-other");
+    const w = world([
+      sshEntry("team-lan", { queue_pull_as: "laptop" }), sshEntry("team-vpn", { queue_pull_as: "laptop" }), sshEntry("elsewhere", { queue_pull_as: "laptop" }),
+    ], { "team-lan": lan, "team-vpn": vpn, elsewhere: other });
+    const report = asReport(await runQueuePull(w.deps));
+    expect(entryOf(report, "team-lan").configFinding).toMatch(/team-lan, team-vpn reached a sender reporting the same id 'host-team'/);
+    expect(entryOf(report, "team-vpn").configFinding).toMatch(/team-vpn, team-lan reached a sender reporting the same id 'host-team'/);
+    expect(entryOf(report, "elsewhere").configFinding).toBeUndefined();
   });
 });

@@ -26,7 +26,7 @@ import { recordRefusal, refusalReason } from "../domain/refusal-trace.js";
 import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
-import { ackStagedPulls, acceptPulledItem, attributeToEntry, listStagedPulls, pullPayloadDigest, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { ackStagedPulls, acceptPulledItem, attributeToEntry, getStagedPull, listStagedPulls, pullPayloadDigest, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -528,6 +528,23 @@ export function queueRoutes(): Hono {
     return resolved.ok && resolved.host.queue_delivery === "pull" ? resolved.host.id : null;
   }
 
+  /** #3269: the registry entry a host token names for a retried create whose id is already staged here, whatever that
+   *  entry's delivery mode is now: an address-less receiver, or a transport entry by id, hostId or learned binding. */
+  function stagedRetryReceiver(c: { get: (key: string) => unknown }, token: string): string | null {
+    const registryLoader =
+      (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ??
+      loadHostRegistry;
+    const reg = registryLoader();
+    if (!reg.ok) return null;
+    const receiver = (reg.registry.pullReceivers ?? []).find((r) => r.id === token || r.hostId === token);
+    if (receiver) return receiver.id;
+    const bindingsLoader =
+      (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ??
+      loadLearnedHostBindings;
+    const resolved = resolveHost(reg.registry, token, eligibleQueueBindings(reg.registry, bindingsLoader()));
+    return resolved.ok ? resolved.host.id : null;
+  }
+
   /** #3269: a write other than create (a handoff) for a host that receives by pull: only creates are staged, so it's
    *  refused before anything is written, never pushed to that entry's address. */
   function pullDeliveredRefusal(registry: Parameters<typeof resolvePullReceiver>[0], hostId: string, resolved: { queue_delivery?: "pull" } | null): string | null {
@@ -983,7 +1000,10 @@ export function queueRoutes(): Hono {
       };
       // #3269: a host that receives by pull is never called. The same body a push would send is staged here until that
       // host pulls and accepts it; the response says it is waiting, never that it was delivered.
-      const pullReceiver = pullReceiverFor(c, body.hostId);
+      // A retry keeps its identity across a change of delivery mode: an id already staged here answers with that stage
+      // (or qitem_id_reuse for another host), even if the entry no longer receives by pull, so it's never also pushed.
+      const alreadyStaged = createId ? getStagedPull(getRepo(c).db, createId) : null;
+      const pullReceiver = pullReceiverFor(c, body.hostId) ?? (alreadyStaged ? stagedRetryReceiver(c, body.hostId) ?? `unknown:${body.hostId}` : null);
       if (pullReceiver) {
         try {
           const staged = stagePull(getRepo(c).db, {
@@ -1208,6 +1228,9 @@ export function queueRoutes(): Hono {
     // The sender names its own ids. A replyTo is kept only as the local row this entry's receipts map it to; one that
     // maps to nothing is dropped (and named in a tag), never read as an unrelated local row with the same id.
     const replyTo = fields.replyTo ? resolvePulledReference(getRepo(c).db, entry.id, fields.replyTo) : null;
+    // The lineage names the sender's ids too. Each one maps the same way; one that maps to nothing is kept qualified by the
+    // entry (`pulled:<entry>:<id>`), so no lineage check here ever reads it as an unrelated local row with that id.
+    const chainOfRecord = fields.chainOfRecord?.map((id) => resolvePulledReference(getRepo(c).db, entry.id, id) ?? `pulled:${entry.id}:${id}`);
     // The tags this host writes for a pulled row (and the sweep's own) come only from this host.
     const reservedPrefixes = ["pulled-from:", "pull-remote-id:", "pull-sender-host:", "pull-reply-to-unresolved:", "stuck-sweep"];
     const reserved = (t: string): boolean =>
@@ -1227,6 +1250,7 @@ export function queueRoutes(): Hono {
       const result = await acceptPulledItem(getRepo(c), {
         senderEntry: entry.id,
         senderHostId,
+        ...(entry.hostId ? { declaredSenderHostId: entry.hostId } : {}),
         remoteQitemId: item.qitemId,
         digest: item.digest,
         create: {
@@ -1237,6 +1261,7 @@ export function queueRoutes(): Hono {
           body: text!,
           tags,
           replyTo: replyTo ?? undefined,
+          chainOfRecord,
           // A path the sender named is origin information: with no root grant here it never reads a file on this host.
           ...(fields.evidenceRef ? { evidenceRefRoots: [] } : {}),
           identityProvenance,

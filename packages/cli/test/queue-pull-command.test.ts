@@ -175,8 +175,8 @@ describe("rig queue pull", () => {
     await rig(deps, ["pull"]);
 
     expect(process.exitCode).toBe(1);
-    expect(stderr).toContain("the daemon at http://localhost:7433 is not this home's own daemon. " +
-      "A pull writes this host's queue, so it lists and clears nothing; unset OPENRIG_URL or start this home's daemon.");
+    expect(stderr).toContain("the daemon at http://localhost:7433 isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. " +
+      "A pull writes this host's queue, so it lists and clears nothing. Check OPENRIG_URL and this home's daemon, then run the pull again.");
     expect(stdout).toEqual([]);
     expect(remote).toEqual([]);
     expect(calls.filter((c) => c.method === "POST")).toEqual([]);
@@ -399,5 +399,42 @@ describe("rig queue create answered with a staged row", () => {
     const line = stderr.find((l) => l.startsWith("Queue create request ID: qitem-req-1"));
     expect(line).toBe(`Queue create request ID: qitem-req-1 (not proof of persistence). ${reconcile} If retrying, repeat the same create with ` +
       "--id 'qitem-req-1' and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.");
+  });
+});
+
+// #3269 round 2: the sender's protocol commands act for this account's own daemon only.
+describe("rig queue staged and staged-ack refuse a daemon that isn't this home's own", () => {
+  it("staged lists nothing: no request reaches the daemon, pull_sender_not_local, exit 1", async () => {
+    const { deps, calls } = makeDeps({ localInstance: false, get: () => ({ status: 200, data: { protocol: QUEUE_PULL_PROTOCOL, items: [] } }) });
+
+    await rig(deps, ["staged", "--for", "laptop", "--json"]);
+
+    expect(calls).toEqual([]);
+    expect(JSON.parse(stdout.join("\n"))).toMatchObject({ error: "pull_sender_not_local" });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("staged-ack clears nothing: no request reaches the daemon, pull_sender_not_local, exit 1", async () => {
+    const acks = [{ qitemId: "q1", digest: "d1", localQitemId: "ql1" }];
+    const { deps, calls } = makeDeps({ localInstance: false }, { readStdin: async () => JSON.stringify({ acks }) });
+
+    await rig(deps, ["staged-ack", "--for", "laptop", "--json"]);
+
+    expect(calls).toEqual([]);
+    expect(JSON.parse(stdout.join("\n"))).toMatchObject({ error: "pull_sender_not_local" });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("the laptop reports such a sender as failed, not unsupported, and clears nothing", async () => {
+    const { runQueuePull } = await import("../src/queue-pull.js");
+    const report = await runQueuePull({
+      isLocalDaemon: async () => true,
+      loadRegistry: () => ({ ok: true, registry: { hosts: [{ id: "team-a", transport: "ssh", target: "a", queue_pull: true, queue_pull_as: "laptop" }], pullReceivers: [] } }),
+      crossHostRun: async () => ({ ok: false, failedStep: "remote-command-failed", remoteExitCode: 1, stderr: "",
+        stdout: JSON.stringify({ error: "pull_sender_not_local", message: "x" }) }),
+      selfHostId: async () => "laptop-host",
+      accept: async () => { throw new Error("must not accept"); },
+    });
+    expect("entries" in report && report.entries[0]).toMatchObject({ entry: "team-a", outcome: "failed", acked: 0, listed: 0 });
   });
 });
