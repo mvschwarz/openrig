@@ -4,25 +4,45 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
+import { CONVERSATION_KEY_TAG_PREFIX } from "../conversation-key-surface.js";
 
 /** How a row's return route was established:
- *  - `issued`: OpenRig issued it for this create, and the caller's own identity is still the row's source;
+ *  - `issued`: OpenRig issued it for this create (or earlier, to the conversation this create names by its key), and the
+ *    caller's own identity is still the row's source;
  *  - `issued-actor`: OpenRig issued it for a caller with no identity, so it's also the row's declared source (claimed:v1);
  *  - `caller`: the caller's own identity (`self`);
  *  - `named`: an address the caller named;
- *  - `inherited`: the route of the one routed row the creating seat holds (`inheritedReturnRoute`). */
+ *  - `inherited`: the route of the routed work the creating seat holds (`inheritedReturnRoute`). */
 export type ReturnRouteBasis = "issued" | "issued-actor" | "caller" | "named" | "inherited";
 export const RETURN_ROUTE_BASES: readonly ReturnRouteBasis[] = ["issued", "issued-actor", "caller", "named", "inherited"];
 
-/** The rig an issued conversation address names: the kernel's, as the rigs skill's agreed addresses do. Nothing is launched
- *  or written for it; the queue takes tasks for any canonical address. */
-export const RETURN_ROUTE_RIG = "kernel";
+export { issuedReturnAddress, RETURN_ROUTE_RIG } from "./issued-conversation-address.js";
 
-/** The address `--return-route auto` issues for one create. It's derived from the create's own id, so an exact retry (the
- *  CLI's `--id`) and a restarted daemon issue the same address, and two creates never share one. */
-export function issuedReturnAddress(qitemId: string): string {
-  return `conversation-${createHash("sha256").update(qitemId).digest("hex").slice(0, 12)}@${RETURN_ROUTE_RIG}`;
+/** A `conversation-key:` tag: the key of a person's own conversation (Claude Code or Codex), which only OpenRig writes,
+ *  beside the address it issued that conversation. The routes keep it only from a client on this machine. */
+export function isConversationKeyTag(tag: unknown): tag is string {
+  return typeof tag === "string" && tag.startsWith(CONVERSATION_KEY_TAG_PREFIX);
 }
+
+/** The address OpenRig already issued the conversation a create names by its key (the `conversation-key:` tag that
+ *  `rig queue create --return-route auto` and the MCP server's create record beside an issued address): the first one it
+ *  was issued. So a conversation keeps one address however often it hands work over with `auto`, and its seats' prompts
+ *  and its own wait read one route. Null when the create names no conversation, or several, when that conversation has no
+ *  address yet, or when the record can't be read: the create then issues its own. */
+export function conversationIssuedAddress(db: Database.Database, tags: unknown): string | null {
+  if (!Array.isArray(tags)) return null;
+  const keys = [...new Set(tags.filter((tag): tag is string => isConversationKeyTag(tag) && tag.length > CONVERSATION_KEY_TAG_PREFIX.length))];
+  if (keys.length !== 1) return null;
+  try {
+    const row = db.prepare(`SELECT return_route FROM queue_items WHERE return_route_basis IN ('issued', 'issued-actor')
+        AND EXISTS (SELECT 1 FROM json_each(queue_items.tags) WHERE value = ?) ORDER BY ts_created, rowid LIMIT 1`)
+      .get(keys[0]) as { return_route: string | null } | undefined;
+    const route = row?.return_route ?? null;
+    return route && splitRoute(route).host === null && isRouteAddress(route) ? route : null;
+  } catch { return null; }
+}
+
+export { isIssuedConversationAddress } from "./issued-conversation-address.js";
 
 /** Every route note starts with this. They're delivery machinery, never someone picking the row up. */
 export const RETURN_ROUTE_NOTE_PREFIX = "return-route ";
@@ -46,6 +66,15 @@ export function isEpisodeRelay(row: { qitemId: string; sourceSession: string; ta
   if (!row || row.qitemId !== relayTaskId(notificationKey) || row.sourceSession !== openRigSender) return false;
   const tags = row.tags ?? [];
   return tags.includes(RELAY_TAG) && tags.includes(`${RELAY_FOR_PREFIX}${escalationId}`) && tags.includes(`${RELAY_KEY_PREFIX}${notificationKey}`);
+}
+
+/** A seat named its own address as a create's route while it holds a person's conversation's work. The route stays as
+ *  named, since that may be the person's choice; the create says whose it isn't (routes/queue.ts). */
+export const RETURN_ROUTE_OWN_ADDRESS = "return_route_own_address";
+export function ownAddressRouteMessage(own: string, personRoute: string): string {
+  return `${own} is your own address: this work's questions and its seat's prompts come to you, not to ${personRoute}, the `
+    + "person's conversation whose work you hold. If that was not their choice, coordinate with the receiver to retire this task before creating a replacement without --return-route: it keeps "
+    + `${personRoute}, and its result still comes back to you when its seat hands it back.`;
 }
 
 /** Said on a cross-host create or handoff whose return route couldn't go with it: the work goes, without the route. */
@@ -98,20 +127,57 @@ export type RouteResolution =
   | { kind: "conflict"; routes: string[]; anchors: string[] }
   | { kind: "none" };
 
-/** The route for work a seat creates without naming one: the route of the one routed row it holds (open, addressed to it),
- *  so a goal's work keeps reaching the person's conversation when the seat gives it out as a new row rather than handing the
- *  goal on. Two distinct routes are a conflict and give none, as the resolver below treats them. A row addressed to the
- *  route itself (a question to that conversation, on this host) gets none, so its own escalation can't relay back to it; a
- *  route naming another host is kept as stored, even when its address matches a local one. */
-export function inheritedReturnRoute(db: Database.Database, holder: string, destination: string): string | null {
+/** The route for work a seat creates without naming one: the route of the routed work it holds (open, addressed to it), so
+ *  a goal's work keeps reaching the person's conversation when the seat gives it out as a new row rather than handing the
+ *  goal on. With work from several conversations, it's the route of the work in the seat's hands, its in-progress rows, when
+ *  those are one conversation's: in-progress first, as runner-permissions.ts `seatReturnRoute`; unlike it, no newest-row
+ *  guess, since this route is stored on the new row. Otherwise it's none, never a guess between conversations. As there, a
+ *  route that is the seat's own address is never one (work it routed to itself and got back), except when the holder is a
+ *  person's conversation (`holderIsConversation`, the caller's reading from QueueRepository: an issued address, or a
+ *  self-routed conversation that is no seat), whose own address is the person's route. A row addressed to the route itself
+ *  (a question to that conversation, on this host) gets none, so its own escalation can't relay back to it; a route naming
+ *  another host is kept as stored, even when its address matches a local one. */
+export function inheritedReturnRoute(db: Database.Database, holder: string, destination: string, holderIsConversation: boolean): string | null {
   try {
     if (!db.prepare("SELECT 1 FROM pragma_table_info('queue_items') WHERE name = 'return_route'").get()) return null;
-    const routes = db.prepare(`SELECT DISTINCT return_route FROM queue_items WHERE destination_session = ?
-        AND state IN ('pending','in-progress','blocked') AND return_route IS NOT NULL`).all(holder) as Array<{ return_route: string }>;
-    if (routes.length !== 1) return null;
-    const route = routes[0]!.return_route;
+    const open = db.prepare(`SELECT DISTINCT return_route, state = 'in-progress' AS working FROM queue_items WHERE destination_session = ?
+        AND state IN ('pending','in-progress','blocked') AND return_route IS NOT NULL`).all(holder) as Array<{ return_route: string; working: number }>;
+    const rows = holderIsConversation ? open : open.filter((row) => routeOnThisHost(row.return_route) !== holder);
+    const held = [...new Set(rows.map((row) => row.return_route))];
+    const working = [...new Set(rows.filter((row) => row.working).map((row) => row.return_route))];
+    const route = held.length === 1 ? held[0]! : working.length === 1 ? working[0]! : null;
+    if (route === null) return null;
     const local = routeOnThisHost(route);
     return local !== null && local === (routeOnThisHost(destination) ?? destination) ? null : route;
+  } catch { return null; }
+}
+
+/** How long after a seat hands its routed work on its prompts still go to that work's route. */
+export const HANDED_ON_ROUTE_MINUTES = 60;
+
+/** A row its seat handed on: by a handoff (`handed-off`), or by handoff-and-complete (`done` with closure handed_off_to). */
+export const HANDED_ON_STATE_SQL = "(state = 'handed-off' OR (state = 'done' AND closure_reason = 'handed_off_to'))";
+export function isHandedOnRow(row: { state: string; closureReason?: string | null }): boolean {
+  return row.state === "handed-off" || (row.state === "done" && row.closureReason === "handed_off_to");
+}
+
+/** The newest routed row a seat handed on within HANDED_ON_ROUTE_MINUTES, when it holds no open routed work and nothing in
+ *  progress: a seat that just handed its work on (a builder to its reviewer, say) still works for that conversation, and its
+ *  next prompt is about that work (in the 0.7.26 walk, one came 4 minutes after the handoff). A seat's prompt is about the work
+ *  in its hands, so work it has claimed since, with a route or without, takes over. The native ask and the prompt alert's
+ *  relay both read it. */
+export function handedOnRoutedRow(db: Database.Database, seat: string, nowMs = Date.now()): { qitemId: string; route: string; minutes: number } | null {
+  try {
+    if (db.prepare(`SELECT 1 FROM queue_items WHERE destination_session = ? AND (state = 'in-progress'
+        OR (state IN ('pending','blocked') AND return_route IS NOT NULL)) LIMIT 1`).get(seat)) return null;
+    const row = db.prepare(`SELECT qitem_id, return_route, ts_updated FROM queue_items WHERE destination_session = ?
+        AND ${HANDED_ON_STATE_SQL} AND return_route IS NOT NULL ORDER BY ts_updated DESC, rowid DESC LIMIT 1`).get(seat) as
+      { qitem_id: string; return_route: string; ts_updated: string } | undefined;
+    if (!row || routeOnThisHost(row.return_route) === seat) return null;
+    // The window is exact, as the wake ladder's cutoff is; only the reported minutes are rounded.
+    const elapsedMs = nowMs - Date.parse(row.ts_updated);
+    return Number.isFinite(elapsedMs) && elapsedMs >= 0 && elapsedMs <= HANDED_ON_ROUTE_MINUTES * 60_000
+      ? { qitemId: row.qitem_id, route: row.return_route, minutes: Math.floor(elapsedMs / 60_000) } : null;
   } catch { return null; }
 }
 

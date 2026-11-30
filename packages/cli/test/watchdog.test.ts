@@ -455,6 +455,22 @@ describe("rig watchdog CLI (PL-004 Phase C)", () => {
     expect(errors.at(-1)).toMatch(/Showing 100 of 101.*--all --full/);
   });
 
+  it("list keeps a job's invalid spec in the compact output, and adds nothing to the others", async () => {
+    const invalid = { code: "spec_invalid", field: null, message: "watchdog spec must be a YAML mapping", since: "2026-11-29T05:00:00.000Z", count: 7 };
+    const job = { jobId: "bad-job", policy: "periodic-reminder", specYaml: "- not\n- a mapping\n", targetSession: "worker@rig",
+      intervalSeconds: 60, state: "active" };
+    const { deps } = makeDeps({
+      routes: { "GET /api/watchdog/list": { status: 200, data: [{ ...job, invalid }, { ...job, jobId: "good-job" }] } },
+    });
+    const program = createProgram({ watchdogDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "watchdog", "list", "--json"]);
+
+    const result = JSON.parse(logs.at(-1)!) as Array<Record<string, unknown>>;
+    expect(result.find((j) => j.jobId === "bad-job")?.invalid).toEqual(invalid);
+    expect(result.find((j) => j.jobId === "good-job")).not.toHaveProperty("invalid");
+  });
+
   it("list --all --full preserves the complete legacy record", async () => {
     const jobs = [
       {

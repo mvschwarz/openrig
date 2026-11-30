@@ -166,6 +166,9 @@ row their reply landed as. The update posts in that thread unless one of the
 cases above applies, and `--verify` reports it the same way. A message the
 human started at the top level of the channel has no thread yet, so the answer
 posts as a new message.
+That answer is an update. To ask them to decide something instead, create a new
+**decision** (`--human-intent decision`, no `--reply-to`) that names the item it
+follows: a decision keeps its own thread, so its answer is unambiguous.
 
 For unsolicited status updates, send a person what changed, not your standing
 state. After the first notice, check what you last sent them about that work:
