@@ -206,6 +206,11 @@ describe("rig queue CLI", () => {
     ["update", "actor", ["update", "q1", "--note", "x", "--actor", "me@rig"]],
     ["handoff", "from", ["handoff", "q1", "--to", "bob@rig", "--body", "next"]],
     ["claim", "destination", ["claim", "q1"]],
+    ["unclaim", "destination", ["unclaim", "q1"]],
+    ["tag", "actor", ["tag", "q1", "--add", "test"]],
+    ["block", "actor", ["block", "q1", "--on", "q2"]],
+    ["handoff-and-complete", "from", ["handoff-and-complete", "q1", "--to", "bob@rig", "--body", "next"]],
+    ["outbox-record", "sender", ["outbox-record", "--destination", "bob@rig", "--body", "next"]],
     ["relay-answer", "actor", ["relay-answer", "q1", "--attributed-to", "person@external", "--channel", "fixture", "--text", "yes"]],
     ["resolve", "actor", ["resolve", "q1", "--decision", "yes"]],
   ] as const)("unbound %s explains the actor and the person's answer route when relevant", async (verb, flag, argv) => {
@@ -220,12 +225,16 @@ describe("rig queue CLI", () => {
     expect(text).toContain(`--${flag} is ignored`);
     expect(text).not.toContain("is required when OPENRIG_SESSION_NAME is not set");
     if (verb === "relay-answer" || verb === "resolve") {
-      expect(text).toContain("person-bound MCP route");
+      expect(text).toContain("MCP connection bound to you");
       expect(text).toContain("docs/reference/hosted-members.md");
       expect(text).toContain("answer as yourself");
-      expect(text).toContain("the app, or the TUI");
+      expect(text).toContain("A person answering the team's questions through their assistant");
+      expect(text).toContain("the TUI (rig tui, then attention) or Steering");
       expect(text).toContain("Run this from a managed seat.");
       expect(text).not.toContain("set OPENRIG_SESSION_NAME");
+    } else {
+      expect(text).not.toContain("answer as yourself");
+      expect(text).not.toContain("docs/reference/hosted-members.md");
     }
   });
 
