@@ -317,10 +317,8 @@ export class SuccessorSessionLauncher {
       }
     }
 
-    // Capture the previous declaration before the incumbent exits. A failed read cannot tell us which keys to clear.
-    let seatEnvironment: SeatEnvironmentReconciliation = {
-      set: declaredEnv, remove: [],
-    };
+    // Without the previous marker, pass the declarations to this pane only; leave the saved session environment intact.
+    let seatEnvironment: SeatEnvironmentReconciliation = { set: {}, remove: [] };
     let environmentWarning: string | undefined;
     try {
       const saved = await this.tmuxAdapter.getSessionEnv(departingSession, SEAT_ENV_KEYS_VAR);

@@ -99,7 +99,6 @@ describe("a one-off --env value stays with the first launch (real tmux)", () => 
     await adapter.setSessionEnv(SEAT, "ONLY_THIS_LAUNCH", "stale-one-off");
     const previousMarker = await adapter.getSessionEnv(SEAT, "OPENRIG_SEAT_ENV_KEYS");
     await adapter.setSessionEnv(SEAT, "OPENRIG_SEAT_ENV_KEYS", `${previousMarker},ONLY_THIS_LAUNCH`);
-    rigRepo.setRigEnv(rig.id, { RIG_ONLY: "changed" });
 
     const forkedFrom: string[] = [];
     const runtime = {
@@ -129,9 +128,21 @@ describe("a one-off --env value stays with the first launch (real tmux)", () => 
       expect(env).toMatchObject({ HOME: "/openrig/home", AMBIENT: "keep", ONLY_THIS_LAUNCH: "unrelated-global" });
       expect(env.REMOVED).toBe("ordinary-global");
     };
+    const savedMarker = await adapter.getSessionEnv(SEAT, "OPENRIG_SEAT_ENV_KEYS");
+    rigRepo.setRigEnv(rig.id, { RIG_ONLY: "changed", HANDOVER_PREVIEW: "on" });
+    const failedRead = vi.spyOn(adapter, "getSessionEnv").mockRejectedValueOnce(new Error("fixture marker read failed"));
+    const temporary = await handover("unreadable-marker", "dropped environment keys may remain");
+    failedRead.mockRestore();
+    expect(temporary.HANDOVER_PREVIEW).toBe("on");
+    expect(await adapter.getSessionEnv(SEAT, "OPENRIG_SEAT_ENV_KEYS")).toBe(savedMarker);
+    expect(await adapter.getSessionEnv(SEAT, "HANDOVER_PREVIEW")).toBeUndefined();
+    await allowGracefulExit();
+
+    rigRepo.setRigEnv(rig.id, { RIG_ONLY: "changed" });
     for (const tag of ["successor", "repeat"]) {
       const env = await handover(tag);
       checkInherited(env);
+      expect(env).not.toHaveProperty("HANDOVER_PREVIEW");
       expect(env).toMatchObject({ SHARED: "from-spec", MEMBER_ONLY: "m", RIG_ONLY: "changed" });
       expect(await adapter.getSessionEnv(SEAT, "RIG_ONLY")).toBe("changed");
       expect(await adapter.getSessionEnv(SEAT, "OPENRIG_SEAT_ENV_KEYS")).toBe("RIG_ONLY,SHARED,MEMBER_ONLY");
@@ -168,7 +179,7 @@ describe("a one-off --env value stays with the first launch (real tmux)", () => 
     await expect.poll(() => adapter.isPaneDead(pane)).toBe(true);
     expect(await adapter.respawnPane(pane, "/bin/sh")).toMatchObject({ ok: true });
     expect((await paneEnviron("bare-restart")).REMOVED).toBe("declared-again");
-    expect(forkedFrom).toEqual(["synthetic-parent", "synthetic-next-1", "synthetic-next-2", "synthetic-next-3", "synthetic-next-4"]);
+    expect(forkedFrom).toEqual(["synthetic-parent", "synthetic-next-1", "synthetic-next-2", "synthetic-next-3", "synthetic-next-4", "synthetic-next-5"]);
     db.close();
   }, 60_000);
 });
