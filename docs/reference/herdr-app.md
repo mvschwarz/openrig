@@ -191,12 +191,14 @@ install or update them. They run programs and read files outside their own folde
 tools under [Install](https://github.com/dannykeane/herdr-rig-panels#install).
 
 1. **Install.** From a clone of that repository, copy the two folders into `mods/` in the app home. Keep their names,
-   and don't overwrite a mod you already have under either one:
+   and don't overwrite a mod you already have under either one. The first line finds the app home as described under
+   [Set up](#set-up):
 
    ```sh
-   cp -R mods/missions mods/team ~/.config/herdr-app/mods/
-   herdr-app check ~/.config/herdr-app/mods/missions
-   herdr-app check ~/.config/herdr-app/mods/team
+   APP_HOME="${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"
+   cp -R mods/missions mods/team "$APP_HOME/mods/"
+   herdr-app check "$APP_HOME/mods/missions"
+   herdr-app check "$APP_HOME/mods/team"
    ```
 
 2. **Add them to a layout of your own.** Copying the folders adds nothing to your window. herdr-app's shipped layouts
@@ -230,8 +232,9 @@ tools under [Install](https://github.com/dannykeane/herdr-rig-panels#install).
    covers registering yourself and what the grant allows. The panels' README covers
    [storing and serving the grant, then setting `person.key`](https://github.com/dannykeane/herdr-rig-panels#answering-through-a-person-key).
    With only `person.identity`, [Answer](https://github.com/dannykeane/herdr-rig-panels#what-answer-does) sends a new
-   task instead, and the original ask or gate stays open. It does the same on a machine with a key when the ask isn't
-   one the key lists.
+   task instead, and the original ask or gate stays open. It does the same on a machine with a key and
+   `person.identity` when the ask isn't one the key lists. With a key and no `person.identity`, nothing is sent for
+   such an ask, and it stays open for you to answer in Steering, `rig tui`, or its Slack thread if it posted one.
 
 ## Limits
 
