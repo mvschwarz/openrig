@@ -70,6 +70,9 @@ describe("activity-endpoint (OPR.0.4.3.28 B2)", () => {
     writeActivityEndpointFile(stateDir, { baseUrl: "http://127.0.0.1:7433", token: "abc123", rigCommand: ["/opt/node/bin/node", "/opt/openrig/dist/bin-wrapper.js"] });
     const raw = JSON.parse(fs.readFileSync(nodePath.join(stateDir, "activity-endpoint.json"), "utf-8"));
     expect(raw).toEqual({ baseUrl: "http://127.0.0.1:7433", token: "abc123", rigCommand: ["/opt/node/bin/node", "/opt/openrig/dist/bin-wrapper.js"] });
+    // Published whole, by rename: no temporary file is left, and the record stays owner-only.
+    expect(fs.readdirSync(stateDir)).toEqual(["activity-endpoint.json"]);
+    expect(fs.statSync(nodePath.join(stateDir, "activity-endpoint.json")).mode & 0o777).toBe(0o600);
     expect(readActivityEndpointFile(stateDir)).toEqual({ baseUrl: "http://127.0.0.1:7433", token: "abc123" });
     // Without one, as a daemon with no paired CLI writes it, the snapshot is the endpoint alone.
     writeActivityEndpointFile(stateDir, { baseUrl: "http://127.0.0.1:7433", token: "abc123" });

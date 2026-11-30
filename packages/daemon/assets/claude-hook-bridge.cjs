@@ -369,7 +369,7 @@ function findRig({ env = process.env, projectDir = first(env.CLAUDE_PROJECT_DIR)
  *  home's daemon. Null when there's no record, or the files it names are gone. */
 function recordedRig({ env = process.env } = {}) {
   try {
-    const home = first(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(os.homedir(), ".openrig");
+    const home = first(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(first(env.HOME, env.USERPROFILE) || os.homedir(), ".openrig");
     const command = JSON.parse(fs.readFileSync(path.join(home, "activity-endpoint.json"), "utf8")).rigCommand;
     if (!Array.isArray(command) || command.length < 2 || !command.every((part) => typeof part === "string" && path.isAbsolute(part))) return null;
     return runnable(command[0]) && fs.statSync(command[1]).isFile() ? command : null;
@@ -434,15 +434,19 @@ const NO_RIG_NOTICE = "OpenRig's automatic wake can't run in this conversation: 
   + "node_modules/.bin, and OpenRig's home records none). Until it finds one, your OpenRig team's questions and replies "
   + "won't come into this conversation by themselves. If the person already installed OpenRig, don't install another "
   + "copy. Ask them to run `rig daemon start` in a terminal where `rig` works, or with the full path of the `rig` they "
-  + "installed: each time OpenRig's daemon starts, it records its `rig` in OpenRig's home, and the plugin runs that one. "
-  + "If it says a daemon is already running, `rig daemon stop` and then `rig daemon start` record it; the team's agents "
-  + "keep running. Don't look for the install with `npm prefix -g`: that prints where npm installs now, which needn't be "
-  + "where OpenRig went. Only if they never installed it: `npm install -g @openrig/cli`, then `rig daemon start`. In "
+  + "installed; if it says a daemon is already running, `rig daemon stop` first (the team's agents keep running). A daemon "
+  + "whose version records its `rig` writes it as `rigCommand` in `activity-endpoint.json` in OpenRig's home "
+  + "(`OPENRIG_HOME`, else `~/.openrig`), and the plugin runs that one. An older install doesn't write it, however often "
+  + "its daemon restarts: if there's no `rigCommand` there after the start, update that same install where it is, from "
+  + "that terminal (`npm install -g --prefix <the folder above the bin folder that holds that rig> @openrig/cli`, so the "
+  + "update replaces that copy instead of adding one), then stop and start its daemon; or set OPENRIG_RIG_BIN to that "
+  + "`rig`'s full path in the environment this app starts with. Don't look for the install with `npm prefix -g`: that "
+  + "prints where npm installs now, which needn't be where OpenRig went. Only if they never installed it: `npm install -g "
+  + "@openrig/cli`, then `rig daemon start`. In "
   + "Claude Code, the plugin's tools then need connecting again: it doesn't retry a plugin server that failed to start "
   + "for about 15 minutes, across new sessions and app restarts, so a restart doesn't bring them back sooner. Where the "
   + "app has `/mcp`, choose openrig, then Reconnect, and check that the plugin's tools are there before expecting tasks "
-  + "and replies. Setting OPENRIG_RIG_BIN to the full path of `rig` in the environment this app starts with works too. "
-  + "The plugin says this once, not in every session; tell the person in plain words.\n";
+  + "and replies. The plugin says this once, not in every session; tell the person in plain words.\n";
 const NO_RIG = "no-rig.json";
 
 /** Says NO_RIG_NOTICE through `say` once for the plugin's install: someone who keeps OpenRig inside one project isn't told

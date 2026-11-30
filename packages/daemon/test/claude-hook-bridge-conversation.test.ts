@@ -461,8 +461,12 @@ describe("the `rig` OpenRig's home records (recordedRig, sessionRig's last place
     record(command);
     expect(bridge.recordedRig({ env: { OPENRIG_HOME: home() } })).toEqual(command);
     expect(bridge.recordedRig({ env: { RIGGED_HOME: home() } })).toEqual(command);
+    // With neither, the home is ~/.openrig of the HOME given: none there yet, then the same record there.
     mkdirSync(join(data, "user"), { recursive: true });
     expect(bridge.recordedRig({ env: { HOME: join(data, "user") } })).toBeNull();
+    mkdirSync(join(data, "user", ".openrig"), { recursive: true });
+    writeFileSync(join(data, "user", ".openrig", "activity-endpoint.json"), JSON.stringify({ rigCommand: command }));
+    expect(bridge.recordedRig({ env: { HOME: join(data, "user") } })).toEqual(command);
   });
 
   it("is none with no record, a record from before it was written, one whose files are gone, or one that isn't a command", () => {
@@ -542,8 +546,13 @@ describe("with no `rig` to run", () => {
     // npm's current prefix isn't taken for where OpenRig went.
     expect(first.text).toContain("If the person already installed OpenRig, don't install another copy.");
     expect(first.text).toContain("run `rig daemon start` in a terminal where `rig` works, or with the full path of the `rig` they installed");
-    expect(first.text).toContain("each time OpenRig's daemon starts, it records its `rig` in OpenRig's home, and the plugin runs that one");
-    expect(first.text).toContain("`rig daemon stop` and then `rig daemon start` record it; the team's agents keep running");
+    expect(first.text).toContain("if it says a daemon is already running, `rig daemon stop` first (the team's agents keep running)");
+    expect(first.text).toContain("A daemon whose version records its `rig` writes it as `rigCommand` in `activity-endpoint.json` in OpenRig's home");
+    // An unchanged older install never gains the record by restarting: the notice says so, and names updating that same
+    // install where it is, or OPENRIG_RIG_BIN, rather than a second install.
+    expect(first.text).toContain("An older install doesn't write it, however often its daemon restarts");
+    expect(first.text).toContain("update that same install where it is, from that terminal (`npm install -g --prefix <the folder above the bin folder that holds that rig> @openrig/cli`, so the update replaces that copy instead of adding one), then stop and start its daemon");
+    expect(first.text).toContain("or set OPENRIG_RIG_BIN to that `rig`'s full path in the environment this app starts with");
     expect(first.text).toContain("Don't look for the install with `npm prefix -g`");
     expect(first.text).toContain("Only if they never installed it: `npm install -g @openrig/cli`, then `rig daemon start`.");
     expect(first.text.indexOf("don't install another copy")).toBeLessThan(first.text.indexOf("npm install -g"));

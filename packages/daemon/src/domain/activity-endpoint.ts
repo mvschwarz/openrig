@@ -69,11 +69,16 @@ export function ensureActivityHookToken(stateDir: string): string {
  *  `rig` goes beside them: the openrig plugin runs it when an app finds `rig` on no PATH (the hook bridge's recordedRig). */
 export function writeActivityEndpointFile(stateDir: string, endpoint: { baseUrl: string; token: string; rigCommand?: string[] }): void {
   const endpointPath = nodePath.join(stateDir, ENDPOINT_FILE);
+  // A temporary file, then a rename (as daemon.json is published), so a reader never sees half a record: the openrig
+  // plugin's MCP launcher reads it at an app's start, and a failed start there isn't retried for a while.
+  const temp = `${endpointPath}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(stateDir, { recursive: true });
-    fs.writeFileSync(endpointPath, JSON.stringify({ baseUrl: endpoint.baseUrl, token: endpoint.token, ...(endpoint.rigCommand ? { rigCommand: endpoint.rigCommand } : {}) }), { mode: 0o600 });
-    fs.chmodSync(endpointPath, 0o600);
+    fs.writeFileSync(temp, JSON.stringify({ baseUrl: endpoint.baseUrl, token: endpoint.token, ...(endpoint.rigCommand ? { rigCommand: endpoint.rigCommand } : {}) }), { mode: 0o600 });
+    fs.chmodSync(temp, 0o600);
+    fs.renameSync(temp, endpointPath);
   } catch {
+    try { fs.rmSync(temp, { force: true }); } catch { /* best effort */ }
     // best-effort — reconcile/restored seats simply won't get file-discovery.
   }
 }

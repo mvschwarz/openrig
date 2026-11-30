@@ -715,11 +715,24 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
   // An app's login shell starts from the app's own PATH, not this terminal's; a login profile usually adds to the PATH it
   // starts with, so starting from this terminal's would find whatever this terminal finds.
   const loginPath = lookup.loginShellPath({ env: { ...env, PATH: appStartPath(deps.platform ?? process.platform) } });
+  // The plugin's last place to look, after any login shell: the rig OpenRig's daemon recorded in this home when it started.
+  const recordedPass = (before: string): DoctorCheck | null => {
+    const recorded = lookup.recordedRig?.({ env }) ?? null;
+    return recorded ? { name, status: "pass",
+      message: `${before}, but OpenRig's home records the rig its daemon last started with (${recorded.slice(1).join(" ")}, run on ${recorded[0]}), and the openrig plugin runs that one when an app such as Claude Desktop's Code tab finds rig on no PATH. This checks the lookup, not an app itself.` } : null;
+  };
   if (loginPath === null) {
-    return { name, status: "skipped", message: `Couldn't read a login shell's PATH (${shell} -l), so where apps find rig wasn't checked.` };
+    return recordedPass(`Couldn't read a login shell's PATH (${shell} -l)`)
+      ?? { name, status: "skipped", message: `Couldn't read a login shell's PATH (${shell} -l), so where apps find rig wasn't checked.` };
   }
   const atLogin = lookup.findRig({ env: { PATH: loginPath } });
   const here = lookup.findRig({ env: { PATH: String(env.PATH ?? "") } });
+  // This terminal's rig, only when it's the install running now: `/opt/new/bin/rig doctor` run by its path, with an old
+  // install on this terminal's PATH, would otherwise have the old one named, started or given to the app.
+  const own = openrigCliPackage(deps.baseDir, deps.readFile);
+  const running = (): string | null => {
+    try { return own && here && openrigCliPackage(path.dirname(lookup.realpath(here)), deps.readFile) === own ? here : null; } catch { return null; }
+  };
   const nodeDir = path.dirname((lookup.nodeBin ?? (() => process.execPath))());
   // A login shell run from this terminal inherits this terminal's PATH and can find rig before any repair; doctor starts
   // the login shell from the app's PATH, so the check is this row itself, run by the rig the person ran: plain `rig` only
@@ -733,14 +746,10 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
         message: `A login shell (${shell} -l) finds rig at ${atLogin}, but it doesn't start with that shell's PATH (${started.detail}). Apps that look rig up through a login shell, such as Claude Desktop's Code tab, can't start it, so the team's questions won't come into those conversations by themselves.`,
         fix: `rig runs on node, so the login PATH needs node too: put node's folder (this shell's node is in ${nodeDir}) on PATH ${loginPathLine(shell, nodeDir)}, then restart the app. ${verify(here !== null)}` };
     }
-    const own = openrigCliPackage(deps.baseDir, deps.readFile);
     let theirs: string | null = null;
     try { theirs = openrigCliPackage(path.dirname(lookup.realpath(atLogin)), deps.readFile); } catch { /* can't tell */ }
     if (own && theirs && own !== theirs) {
-      // Name this terminal's rig only when it's the install running now: `/opt/new/bin/rig doctor` run by its path, with
-      // the old install on this terminal's PATH too, would otherwise get the old one named.
-      let ran: string | null = null;
-      try { if (here && openrigCliPackage(path.dirname(lookup.realpath(here)), deps.readFile) === own) ran = here; } catch { /* can't tell */ }
+      const ran = running();
       return { name, status: "warn",
         message: `A login shell (${shell} -l) finds a different rig, ${atLogin} (from ${theirs}), from the one running now (${own}). Apps that look rig up through a login shell, such as Claude Desktop's Code tab, run that one.`,
         fix: `Put the folder that holds this rig first on PATH ${loginPathLine(shell, ran ? path.dirname(ran) : "<the folder that holds the rig you just ran>")}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with; then restart the app. ${verify(ran !== null)}` };
@@ -748,16 +757,13 @@ function buildRigLoginShellCheck(deps: DoctorDeps): DoctorCheck {
     return { name, status: "pass",
       message: `A login shell (${shell} -l) finds rig at ${atLogin}, and it starts with that shell's PATH, so apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, can start it too. This checks the lookup, not an app itself.` };
   }
-  // The plugin's last place to look: the rig OpenRig's daemon recorded in this home when it started.
-  const recorded = lookup.recordedRig?.({ env }) ?? null;
-  if (recorded) {
-    return { name, status: "pass",
-      message: `A login shell (${shell} -l) doesn't find rig, but OpenRig's home records the rig its daemon last started with (${recorded.slice(1).join(" ")}, run on ${recorded[0]}), and the openrig plugin runs that one when an app such as Claude Desktop's Code tab finds rig on no PATH. This checks the lookup, not an app itself.` };
-  }
-  const dir = here ? path.dirname(here) : "<the folder that holds rig>";
+  const fromRecord = recordedPass(`A login shell (${shell} -l) doesn't find rig`);
+  if (fromRecord) return fromRecord;
+  const ran = running();
+  const dir = ran ? path.dirname(ran) : "<the folder that holds the rig you just ran>";
   return { name, status: "warn",
     message: `${here ? `rig runs in this shell (${here}), but a login shell (${shell} -l) doesn't find it` : `Neither this shell's PATH nor a login shell's (${shell} -l) has rig`}, and OpenRig's home records no rig. Apps that look rig up the way the openrig plugin does, such as Claude Desktop's Code tab, won't find it, so the team's questions won't come into those conversations by themselves.`,
-    fix: `Start OpenRig's daemon with this rig (${here ? "rig" : "<the full path of the rig you just ran>"} daemon start; if one is already running, stop it first with daemon stop, and the team's agents keep running): it records its rig in OpenRig's home, and the plugin runs that one. Or put rig's folder on PATH ${loginPathLine(shell, dir)}${nodeDir !== dir ? `, and node's folder too if the login PATH lacks it (this shell's node is in ${nodeDir}), since rig runs on node` : ""}, or set OPENRIG_RIG_BIN to ${here ? shellWord(here) : "the full path of rig"} in the environment the app starts with. Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect): Claude Code doesn't retry one that failed to start for about 15 minutes, even after a restart. ${verify(here !== null)}` };
+    fix: `Start OpenRig's daemon with this rig (${ran ? "rig" : "<the full path of the rig you just ran>"} daemon start; if one is already running, stop it first with daemon stop, and the team's agents keep running): it records its rig in OpenRig's home, and the plugin runs that one. Or put rig's folder on PATH ${loginPathLine(shell, dir)}${nodeDir !== dir ? `, and node's folder too if the login PATH lacks it (this shell's node is in ${nodeDir}), since rig runs on node` : ""}, or set OPENRIG_RIG_BIN to ${ran ? shellWord(ran) : "the full path of the rig you just ran"} in the environment the app starts with. Then reconnect the plugin's server where the app has /mcp (openrig, Reconnect): Claude Code doesn't retry one that failed to start for about 15 minutes, even after a restart. ${verify(ran !== null)}` };
 }
 
 /** The standalone doctor's command runner. A command with `timeoutMs` is bounded (the tmux capture probe passes one); others

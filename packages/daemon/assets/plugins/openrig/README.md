@@ -77,8 +77,8 @@ new chat in the same process (after `/clear`) still gets the earlier chat's task
   folder), else the first `rig` on a login shell's PATH, run with that PATH, else the `rig` OpenRig's home records. Each
   time OpenRig's daemon starts, it writes the command that runs its own `rig` (its `node`, then the CLI's file) to
   `activity-endpoint.json` in OpenRig's home (`OPENRIG_HOME`, else `~/.openrig`), and the record stays when the daemon
-  stops. So an OpenRig installed inside one project is found only in sessions started there, one installed after the app
-  started is found once your login profile (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash, not only
+  stops. So an OpenRig installed inside one project is found only in sessions started there until its daemon has started
+  (the record then names it for every session), one installed after the app started is found once your login profile (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash, not only
   `~/.zshrc` or `~/.bashrc`) puts its folder on PATH, and one in a folder no PATH has is found once its daemon has started
   (`rig daemon start` from a terminal where `rig` works). `rig doctor`'s `rig_login_shell` row checks the `OPENRIG_RIG_BIN`,
   login-shell and record steps as this terminal sees them, not the app's own environment or a project's

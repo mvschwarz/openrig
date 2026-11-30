@@ -1034,9 +1034,17 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
   const check = (overrides: Partial<DoctorDeps>) =>
     runDoctorChecks(makeDeps({ env: { SHELL: "/bin/zsh", HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, ...overrides }))
       .checks.find((c) => c.name === "rig_login_shell");
+  // Doctor running from ~/.npm-global's install, with this terminal's `rig` (each of `rigs`) resolving into that same
+  // install: the only case where the fix may name plain `rig` or this terminal's path.
+  const PKG = "/home/sam/.npm-global/lib/node_modules/@openrig/cli";
+  const sameInstall = (rigs: string[], login: string | null = "/usr/bin:/bin") => ({
+    baseDir: `${PKG}/dist/commands`,
+    readFile: (file: string) => file === `${PKG}/package.json` ? '{"name":"@openrig/cli"}' : null,
+    rigLookup: lookup({ login, rigs, realpath: Object.fromEntries(rigs.map((rig) => [rig, `${PKG}/dist/bin-wrapper.js`])) }),
+  });
 
   it("rig runs in this shell but a login shell doesn't find it, with no record: a warning, never a failure, with the daemon start, the zsh login-file line, OPENRIG_RIG_BIN and the reconnect", () => {
-    const row = check({ rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
+    const row = check(sameInstall([RIG]));
     expect(row).toMatchObject({ status: "warn" });
     expect(row?.message).toContain(`rig runs in this shell (${RIG}), but a login shell (zsh -l) doesn't find it, and OpenRig's home records no rig`);
     expect(row?.message).toContain("Claude Desktop's Code tab");
@@ -1057,7 +1065,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     ["/usr/bin/fish", `in ~/.config/fish/config.fish: fish_add_path --path --move ${NPM_BIN}`, "Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here)."],
     ["/bin/ksh", `in ~/.profile: export PATH="${NPM_BIN}:$PATH"`, "Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here)."],
   ])("%s gets its own login-file line", (shell, line, verify) => {
-    const row = check({ env: { SHELL: shell, HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [RIG] }) });
+    const row = check({ env: { SHELL: shell, HOME: "/home/sam", PATH: `${NPM_BIN}:/usr/bin:/bin` }, ...sameInstall([RIG]) });
     expect(row?.status).toBe("warn");
     expect(row?.fix).toContain(line);
     expect(row?.fix).toContain(verify);
@@ -1125,7 +1133,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row?.message).toContain("Neither this shell's PATH nor a login shell's (zsh -l) has rig");
     // The folder is the one the person installed into, never guessed from npm's current prefix.
     expect(row?.fix).toContain("Start OpenRig's daemon with this rig (<the full path of the rig you just ran> daemon start;");
-    expect(row?.fix).toContain('export PATH="<the folder that holds rig>:$PATH"');
+    expect(row?.fix).toContain('export PATH="<the folder that holds the rig you just ran>:$PATH"');
     expect(row?.fix).not.toContain("npm prefix");
     expect(row?.fix).toContain("Check with: <the full path of the rig you just ran> doctor (after the PATH change");
     expect(row?.fix).not.toContain("Check with: rig doctor");
@@ -1150,6 +1158,31 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
     expect(row).toMatchObject({ status: "pass", message: expect.stringContaining(`finds rig at ${RIG}`) });
   });
 
+  // `/opt/new/bin/rig doctor` run by its full path, while this terminal's PATH has an older install's rig and neither the app's
+  // nor a login shell's PATH has one, with no record: plain `rig daemon start` would start the other install.
+  it("this terminal's rig is another install, with no login-shell rig and no record: the fix names the rig just run, never plain rig", () => {
+    const other = "/usr/local/bin/rig";
+    const row = check({ env: { SHELL: "/bin/zsh", HOME: "/home/sam", PATH: "/usr/local/bin:/usr/bin:/bin" },
+      baseDir: "/opt/new/lib/node_modules/@openrig/cli/dist/commands",
+      readFile: (file) => file.endsWith("/@openrig/cli/package.json") ? '{"name":"@openrig/cli"}' : null,
+      rigLookup: { ...lookup({ login: "/usr/bin:/bin", rigs: [other], realpath: { [other]: "/usr/local/lib/node_modules/@openrig/cli/dist/bin-wrapper.js" } }), recordedRig: () => null } });
+    expect(row).toMatchObject({ status: "warn" });
+    expect(row?.message).toContain(`rig runs in this shell (${other})`);
+    expect(row?.fix).toMatch(/^Start OpenRig's daemon with this rig \(<the full path of the rig you just ran> daemon start;/);
+    expect(row?.fix).toContain('export PATH="<the folder that holds the rig you just ran>:$PATH"');
+    expect(row?.fix).toContain("or set OPENRIG_RIG_BIN to the full path of the rig you just ran in the environment the app starts with");
+    expect(row?.fix).toContain("Check with: <the full path of the rig you just ran> doctor");
+    expect(row?.fix).not.toContain(other);
+    expect(row?.fix).not.toContain("(rig daemon start");
+  });
+
+  it("no login shell answers: a record is still the plugin's last place to look, so it passes; without one it's skipped", () => {
+    const row = check({ rigLookup: { ...lookup({ login: null, rigs: [RIG] }), recordedRig: () => ["/n/node", "/e/dist/bin-wrapper.js"] } });
+    expect(row).toMatchObject({ status: "pass" });
+    expect(row?.message).toContain("Couldn't read a login shell's PATH (zsh -l), but OpenRig's home records the rig its daemon last started with (/e/dist/bin-wrapper.js, run on /n/node)");
+    expect(check({ rigLookup: { ...lookup({ login: null, rigs: [RIG] }), recordedRig: () => null } })).toMatchObject({ status: "skipped" });
+  });
+
   it.each([null, "/usr/local/bin:/usr/bin:/bin", `${NPM_BIN}:/usr/bin:/bin`])(
     "a working explicit executable takes precedence even when the login path is %s", (login) => {
       const bin = "/opt/chosen rig/bin/rig";
@@ -1171,8 +1204,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
 
   it("quotes a fish repair path containing spaces", () => {
     const dir = "/home/sam/My Tools/bin";
-    const row = check({ env: { SHELL: "/usr/bin/fish", PATH: `${dir}:/usr/bin:/bin` },
-      rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [`${dir}/rig`] }) });
+    const row = check({ env: { SHELL: "/usr/bin/fish", PATH: `${dir}:/usr/bin:/bin` }, ...sameInstall([`${dir}/rig`]) });
     expect(row?.fix).toContain(`fish_add_path --path --move '${dir}'`);
   });
 
@@ -1187,7 +1219,9 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
       const dir = path.join(home, 'My Tools $v `literal` "quoted"', "bin");
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      const row = check({ env: { SHELL: "/usr/bin/fish", PATH: dir },
+      // Doctor runs from the install this rig belongs to, a package at the top of this home.
+      const row = check({ env: { SHELL: "/usr/bin/fish", PATH: dir }, baseDir: path.join(home, "dist", "commands"),
+        readFile: (file) => file === path.join(home, "package.json") ? '{"name":"@openrig/cli"}' : null,
         rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [path.join(dir, "rig")] }) });
       const repair = row?.fix?.match(/fish_add_path .*?(?=, and node|, then restart)/)?.[0];
       expect(repair).toBeDefined();
@@ -1246,8 +1280,7 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
 
   it.each(["zsh", "bash"])("the %s repair preserves literal dollar and backtick characters in the directory", (shell) => {
     const dir = '/home/sam/Tools $v `literal` "quoted"/bin';
-    const row = check({ env: { SHELL: `/bin/${shell}`, PATH: `${dir}:/usr/bin:/bin` },
-      rigLookup: lookup({ login: "/usr/bin:/bin", rigs: [`${dir}/rig`] }) });
+    const row = check({ env: { SHELL: `/bin/${shell}`, PATH: `${dir}:/usr/bin:/bin` }, ...sameInstall([`${dir}/rig`]) });
     expect(row?.fix).toContain('export PATH="/home/sam/Tools \\$v \\`literal\\` \\"quoted\\"/bin:$PATH"');
   });
 
