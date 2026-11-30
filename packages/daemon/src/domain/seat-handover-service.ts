@@ -193,17 +193,27 @@ export type SeatHandoverResult =
   | { ok: true; plan: SeatHandoverPlan }
   | { ok: true; result: SeatHandoverMutationResult }
   | { ok: false; code: "missing_reason" | "invalid_source" | "successor_creation_not_implemented" | "source_not_supported" | "resume_token_unavailable" | "fork_source_not_found"; message: string; guidance: string }
-  | { ok: false; code: "address_conflict" | "current_occupant_required" | "discovered_not_active" | "successor_tmux_absent" | "successor_already_managed" | "successor_is_current" | "runtime_mismatch"; message: string; guidance: string }
-  | { ok: false; code: "discovered_not_found"; message: string; guidance: string }
+  | { ok: false; code: "address_conflict" | "current_occupant_required" | "discovered_not_active" | "successor_tmux_absent" | "successor_already_managed" | "successor_is_current" | "runtime_mismatch"; message: string; guidance: string;
+    /** #3915: warnings the launch raised before a later failure, as a successful handover reports them. */
+    warnings?: string[] }
+  | { ok: false; code: "discovered_not_found"; message: string; guidance: string;
+    /** #3915: warnings the launch raised before a later failure, as a successful handover reports them. */
+    warnings?: string[] }
   | { ok: false; code: "tmux_probe_failed" | "handover_commit_failed" | "context_delivery_failed"; message: string; guidance: string;
     /** #3253: the successor went on without the seat's requested process limit before the failure. */
-    processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
+    processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+    /** #3915: warnings the launch raised before a later failure, as a successful handover reports them. */
+    warnings?: string[] }
   // #2985: once the successor was launched in the respawned pane, the failure says so and names the pane.
   | { ok: false; code: "successor_create_failed"; message: string; guidance: string; replacementStarted?: true; successorPane?: string;
     /** #3253: the respawned pane went on without the seat's requested process limit before the failure. */
-    processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
+    processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+    /** #3915: warnings the launch raised before it failed, as a successful handover reports them. */
+    warnings?: string[] }
   // #2985: `--recover` found nothing to adopt, or could not prove the pane's process is the failed handover's successor.
-  | { ok: false; code: "no_handover_to_recover" | "handover_attempt_superseded" | "successor_identity_unproven" | "recover_runtime_unsupported"; message: string; guidance: string }
+  | { ok: false; code: "no_handover_to_recover" | "handover_attempt_superseded" | "successor_identity_unproven" | "recover_runtime_unsupported"; message: string; guidance: string;
+    /** #3915: a recovery's own warnings, which a superseded commit carries through finalization's failure. */
+    warnings?: string[] }
   | Extract<SeatStatusResult, { ok: false }>;
 
 type ClaudeRestorePacketObservation =
@@ -727,9 +737,15 @@ export class SeatHandoverService {
         occupantGeneration, ...firstInput, consumption: "unconfirmed",
         launchCommand: launch.ok || launch.successorLaunched ? "accepted" : "unconfirmed", binding: "not_committed" });
     }
+    // #3915: the warnings this launch raised: openrig-core's copy notes (from retiring its copies before the successor
+    // starts), then the launch's own, such as an unreadable environment marker's. A failure from here on reports them
+    // as a success does.
+    const raisedWarnings = [...coreCopyNotes, ...(launch.warnings ?? [])];
     if (!launch.ok) {
       // #3253: a respawn that went on without the seat's limit says so in the failure too.
       const limitsFailure = launch.processLimits ? { processLimits: launch.processLimits } : {};
+      // #3915: and the warnings it raised.
+      const warningsFailure = raisedWarnings.length ? { warnings: raisedWarnings } : {};
       // #2985: the harness was launched into the respawned pane and only readiness failed. The previous occupant is
       // already ended and the successor may come up (or already be working) there, but the handover never commits,
       // so its generation is never registered. Retrying the handover would end it, so the guidance says what may be
@@ -756,6 +772,7 @@ export class SeatHandoverService {
           replacementStarted: true,
           ...(launch.tmuxPane ? { successorPane: launch.tmuxPane } : {}),
           ...limitsFailure,
+          ...warningsFailure,
           guidance: (recorded
             ? `${this.recoverLine(quoted)} ${unadoptedNote}`
             : unadoptedNote),
@@ -769,6 +786,7 @@ export class SeatHandoverService {
         // retiree wholly untouched; a failure after the in-place respawn leaves the seat re-wakeable from
         // its provider session file (never destroyed). Inspect tmux/daemon logs and retry.
         ...limitsFailure,
+        ...warningsFailure,
         guidance: (firstInput
           ? "The seat's registry binding is unchanged. If the failure was after the in-place respawn, the seat is re-wakeable from its provider session file. The restore packet was passed at launch, but submission and consumption are unconfirmed. Inspect the pane and launch logs; do not resend the packet or repeat the handover on that basis."
           : !launch.replacementStarted
@@ -805,6 +823,7 @@ export class SeatHandoverService {
           code: "context_delivery_failed",
           message: `Handover failed at step "deliver-restore-packet": ${delivered.message}`,
           ...(launch.processLimits ? { processLimits: launch.processLimits } : {}),
+          ...(raisedWarnings.length ? { warnings: raisedWarnings } : {}),
           guidance: recorded
             ? `${this.recoverLine(shellQuote(latestSession.session_name))} The successor candidate was unwound and the seat's binding is unchanged. The successor is live in pane "${launch.tmuxPane}" without its restore packet; ${NO_RETRY}`
             : "The successor candidate was unwound and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. Retry after tmux delivery is healthy.",
@@ -889,6 +908,7 @@ export class SeatHandoverService {
           code: "context_delivery_failed",
           message: `Handover failed at step "deliver-rebuild-priming": ${delivered.message}`,
           ...(launch.processLimits ? { processLimits: launch.processLimits } : {}),
+          ...(raisedWarnings.length ? { warnings: raisedWarnings } : {}),
           guidance: recorded
             ? `${this.recoverLine(shellQuote(latestSession.session_name))} The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; ${NO_RETRY}`
             : "The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; retry only after tmux delivery is healthy.",
@@ -926,7 +946,7 @@ export class SeatHandoverService {
       sourceOutcome,
       launchAdditionNotes,
       startedWithoutRequired,
-      launchWarnings: [...coreCopyNotes, ...(launch.warnings ?? [])],
+      launchWarnings: raisedWarnings,
       ...(launch.processLimits ? { processLimits: launch.processLimits } : {}),
       cleanup: () => this.successorLauncher.cleanup(launch.tmuxSession, launch.discoveredId, launch.activityGrantId),
       // #2861 item 2: finalization can still fail once the successor is ready in the respawned pane.
@@ -1417,7 +1437,9 @@ export class SeatHandoverService {
     const fail = async (refused: SeatHandoverResult): Promise<SeatHandoverResult> => {
       if (input.cleanup) await input.cleanup();
       // #3253: a successor that went on without the seat's limit says so, also when its finalization fails.
-      const result = !refused.ok && input.processLimits ? { ...refused, processLimits: input.processLimits } as SeatHandoverResult : refused;
+      const limited = !refused.ok && input.processLimits ? { ...refused, processLimits: input.processLimits } as SeatHandoverResult : refused;
+      // #3915: and its launch's warnings, as a successful finalization reports them.
+      const result = !limited.ok && input.launchWarnings?.length ? { ...limited, warnings: input.launchWarnings } as SeatHandoverResult : limited;
       if (!result.ok && input.recordFailure?.(result.code) && "guidance" in result) {
         // #3044 review S6: the refusal's own guidance (retry, or discovered-source advice) would end the running
         // successor; the message already says what refused, so the recovery leads.
