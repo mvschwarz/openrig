@@ -173,21 +173,17 @@ export class AgentActivityStore {
 
   /** #99: whether a hook's Claude session id is the seat's own Claude session (its current resume token). A helper
    *  Claude started from the seat's shell posts as the seat but runs its own session, possibly on another login. */
-  private isSeatOwnClaudeSession(nodeId: string, hookSessionId: string | null | undefined): boolean {
-    const token = typeof hookSessionId === "string" ? hookSessionId.trim() : "";
-    if (!token) return false;
-    const row = this.db.prepare("SELECT resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
-      .get(nodeId) as { resume_type: string | null; resume_token: string | null } | undefined;
-    return row?.resume_type === "claude_id" && row.resume_token?.trim() === token;
-  }
-
-  private isProvablyForeignClaudeSession(nodeId: string, hookSessionId: string | null | undefined): boolean {
+  private claudeSessionOwnership(nodeId: string, hookSessionId: string | null | undefined): "own" | "foreign" | "unknown" {
     const hook = typeof hookSessionId === "string" ? hookSessionId.trim() : "";
-    if (!hook) return false;
+    if (!hook) return "unknown";
     const row = this.db.prepare("SELECT resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
       .get(nodeId) as { resume_type: string | null; resume_token: string | null } | undefined;
     const own = row?.resume_type === "claude_id" ? row.resume_token?.trim() : "";
-    return !!own && own !== hook;
+    return !own ? "unknown" : own === hook ? "own" : "foreign";
+  }
+
+  private isSeatOwnClaudeSession(nodeId: string, hookSessionId: string | null | undefined): boolean {
+    return this.claudeSessionOwnership(nodeId, hookSessionId) === "own";
   }
 
   recordHookEvent(input: HookActivityInput): RecordHookActivityResult {
@@ -254,8 +250,16 @@ export class AgentActivityStore {
     // A helper Claude started inside the seat reports under the seat's name too: a report from a native session that is
     // provably not the seat's own (both ids known and different) is not the seat's compaction. Unknown ids are accepted.
     if (session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact"
-      && !this.isProvablyForeignClaudeSession(session.node_id, input.sessionId)) {
-      recordClaudeCompaction(this.db, { nodeId: session.node_id, generation, observedAt: eventAt }, sampledAt);
+      && this.claudeSessionOwnership(session.node_id, input.sessionId) !== "foreign") {
+      // After a no-launch adoption the hook still carries the launch-time generation, which the daemon treats as the same
+      // occupant (as findCompactSessionStart does): the count goes under the live generation, so one occupant has one count.
+      let counted = generation;
+      try {
+        const live = this.resolveOccupantGeneration?.(session.node_id) ?? null;
+        if (generation && live && live !== generation && this.isRegisteredOccupantGeneration?.(session.node_id, generation)
+          && this.isOccupantContinuedByAdoption?.(session.node_id, generation)) counted = live;
+      } catch { /* keep the carried generation */ }
+      recordClaudeCompaction(this.db, { nodeId: session.node_id, generation: counted, observedAt: eventAt }, sampledAt);
     }
 
     return { ok: true, activity, event };

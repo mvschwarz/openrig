@@ -94,15 +94,20 @@ export function recordClaudeCompaction(db: Database, input: { nodeId: string; ge
 /** Claude: a context sample settles `tokens_after` of every compaction still waiting for one that was reported at or before
  *  the sample's time, when the sample shows a context size. The rule: each compaction gets the first sample taken AFTER IT,
  *  so two reports before one sample both take that sample, and a sample taken before a later compaction is never that
- *  later compaction's after (it was settled by the sample that followed it, or waits). Never throws. */
-export function settleClaudeCompactionAfter(db: Database, nodeId: string, sample: { currentUsage: string | null; sampledAt: string | null; occupantGeneration?: string | null }): void {
+ *  later compaction's after (it was settled by the sample that followed it, or waits). A sample does not settle a compaction
+ *  when a newer occupant booted between them, or when it is more than six hours later: that is not "the first reading
+ *  right after", so the after stays unknown. The row's generation is not compared: an adoption keeps the live process while
+ *  the statusline keeps its launch-time generation. Never throws. */
+export function settleClaudeCompactionAfter(db: Database, nodeId: string, sample: { currentUsage: string | null; sampledAt: string | null }): void {
   try {
     const tokens = claudeContextTokens(sample.currentUsage);
     if (tokens === null || !sample.sampledAt || Number.isNaN(Date.parse(sample.sampledAt)) || !hasTable(db)) return;
     db.prepare(`UPDATE compaction_observations SET tokens_after = ?, after_at = ?, after_basis = ?
       WHERE node_id = ? AND source = 'claude_session_start_compact' AND tokens_after IS NULL AND observed_at <= ?
-        AND (occupant_generation IS NULL OR ? IS NULL OR occupant_generation = ?)`)
-      .run(tokens, sample.sampledAt, AFTER_BASIS_CLAUDE, nodeId, sample.sampledAt, sample.occupantGeneration ?? null, sample.occupantGeneration ?? null);
+        AND julianday(?) - julianday(observed_at) <= 0.25
+        AND NOT EXISTS (SELECT 1 FROM occupant_tenures t WHERE t.node_id = compaction_observations.node_id
+                          AND julianday(t.boot_at) > julianday(observed_at) AND julianday(t.boot_at) <= julianday(?))`)
+      .run(tokens, sample.sampledAt, AFTER_BASIS_CLAUDE, nodeId, sample.sampledAt, sample.sampledAt, sample.sampledAt);
   } catch { /* the record is secondary */ }
 }
 

@@ -116,6 +116,24 @@ describe("observed compactions (#4219)", () => {
     expect((read() as any).occupants[0].count).toBe(2);
   });
 
+  it("after a no-launch adoption the report counts under the live generation, so one occupant has one count", () => {
+    const adopted = new AgentActivityStore({ db, eventBus: new EventBus(db), now: () => new Date("2026-04-24T12:00:30.000Z"),
+      resolveOccupantGeneration: () => "live", isRegisteredOccupantGeneration: (_n, g) => g === "g1", isOccupantContinuedByAdoption: (_n, g) => g === "g1" });
+    adopted.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent: "SessionStart", subtype: "compact", occurredAt: T0, generation: "g1" });
+    adopted.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent: "SessionStart", subtype: "compact", occurredAt: "2026-04-24T13:00:00.000Z", generation: "live" });
+    expect((read() as any).occupants.map((o: any) => [o.occupantGeneration, o.count])).toEqual([["live", 2]]);
+  });
+
+  it("a sample more than six hours later, or after a newer occupant booted, is not the first reading after it", () => {
+    hook("SessionStart", "compact", T0);
+    ctx.persist(nodeId, sample(30000, "2026-04-24T19:00:00.000Z"));
+    expect((read() as any).occupants[0].observations[0].tokensAfter).toBeNull();
+    hook("SessionStart", "compact", "2026-04-25T00:00:00.000Z");
+    db.prepare("UPDATE occupant_tenures SET boot_at = '2026-04-25 00:30:00' WHERE node_id = ?").run(nodeId);
+    ctx.persist(nodeId, sample(31000, "2026-04-25T01:00:00.000Z"));
+    expect((read() as any).occupants[0].observations[1].tokensAfter).toBeNull();
+  });
+
   it("tokens before is unknown when the daemon only holds a reading from after the report", () => {
     ctx.persist(nodeId, sample(30000, "2026-04-24T12:00:10.000Z"));
     hook("SessionStart", "compact", T0);
