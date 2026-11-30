@@ -581,11 +581,15 @@ export class SessionRegistry {
   /** #2940: put back the request this attempt replaced, only while the row still carries this attempt and is still
    *  live or detached (running, idle, unknown or detached: a detached row tmux shows again can be stopped too). An older
    *  or concurrent stop recorded its own attempt and is left alone, a confirmed stop (exited) is kept, and a replacement
-   *  session is another row. Returns whether the row changed. */
-  revertStopRequest(sessionId: string, attemptId: string, prev: { flag: number; attempt: string | null }): boolean {
+   *  session is another row. With `retryable` (a seat pool's own stop), the request goes back whatever the row's status,
+   *  an already exited one included, while the row still carries this attempt: that stop changed nothing, so it stays
+   *  retryable, and a confirmation or another stop would have replaced the attempt. Returns whether the row changed. */
+  revertStopRequest(
+    sessionId: string, attemptId: string, prev: { flag: number; attempt: string | null }, opts?: { retryable?: boolean },
+  ): boolean {
     return this.db.prepare(
-      "UPDATE sessions SET intentionally_stopped = ?, stop_attempt = ? WHERE id = ? AND stop_attempt = ? AND status IN ('running', 'idle', 'unknown', 'detached')",
-    ).run(prev.flag, prev.attempt, sessionId, attemptId).changes > 0;
+      "UPDATE sessions SET intentionally_stopped = ?, stop_attempt = ? WHERE id = ? AND stop_attempt = ? AND (? = 1 OR status IN ('running', 'idle', 'unknown', 'detached'))",
+    ).run(prev.flag, prev.attempt, sessionId, attemptId, opts?.retryable ? 1 : 0).changes > 0;
   }
 
   /** A supported stop is distinct from an observed exit: this confirms one (status exited, request kept). Only a new

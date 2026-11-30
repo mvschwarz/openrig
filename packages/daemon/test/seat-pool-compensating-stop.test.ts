@@ -15,6 +15,9 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { nodeExecutorConfirmedStopped } from "../src/domain/node-inventory.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { tmuxUnavailableIdentity } from "../src/domain/seat-identity-reconciler.js";
 import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
@@ -40,6 +43,7 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import type { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 
 // #3395 (Piece 1): the compensating stop bound to the attempt (L15). An add or a comeback that settles running after a
 // `rig down` newer than what it was issued on is stopped through the checked stop, with `expected` equal to the
@@ -102,6 +106,12 @@ function stopWorld() {
   const checkpointStore = new CheckpointStore(db);
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry: sessions, eventBus: bus, snapshotRepo, checkpointStore });
   const clock = { now: new Date(Date.now() + 3_600_000) };
+  /** The nodes the seat activity service reads at their prompt; any other node has no arbitrated state. */
+  const idleAt = new Set<string>();
+  const seatState = (nodeId: string): ArbitratedSeatState | null => idleAt.has(nodeId) ? {
+    seatNodeId: nodeId, activity: "idle-at-prompt", needsInput: { count: 0, reason: null }, needsInputEvidence: null, backgroundWork: null,
+    decidedBy: null, seq: 1, changedAt: new Date(clock.now.getTime() - 3_600_000).toISOString(), rungs: [], lastSwap: null,
+  } as unknown as ArbitratedSeatState : null;
 
   /** The terminal: one pane per live tmux session. A kill takes the pane away; a probe reads it. */
   const panes = new Map<string, number>();
@@ -241,7 +251,7 @@ function stopWorld() {
       queue: seatPoolQueueEffects(queue),
       heldCount: (id) => outbox.heldCount(id),
       confirmedStopped: (id) => nodeExecutorConfirmedStopped(db, id),
-      seatState: () => null,
+      seatState,
       custody: (ids, fn) => guard.custody(ids, fn),
       now: () => clock.now,
       drain: {
@@ -311,7 +321,7 @@ function stopWorld() {
   const launchOne = (rigId: string, logicalId: string, opts: ComebackLaunchOpts) =>
     restorer.launchSingleNode(rigId, logicalId, { ...opts, adapters: { "claude-code": claude } });
   return {
-    db, bus, rigRepo, jobsRepo, slots, sessions, panes, tmux, upTmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback, clock, snapshotRepo,
+    db, bus, rigRepo, jobsRepo, slots, sessions, queue, idleAt, panes, tmux, upTmux, hooks, stopHooks, converge, launchHarness, stopSeat, comeback, clock, snapshotRepo, snapshotCapture,
     model, notesOf, slotsOf, nodeOf, events, down, up, launchOne, runningAgents, restart, composeComeback, sessionOf, latestOf, attemptResult, room, everyStopExpected,
     deps: () => proc.deps, executor: () => proc.executor,
   };
@@ -452,6 +462,539 @@ describe("seat-pool compensating stop bound to the attempt (#3395 Piece 1)", () 
     expect(w.runningAgents(m.rigId)).toBe(1);
     expect((await w.notesOf(m.jobId)).held).toBeUndefined();
     expect(w.everyStopExpected()).toBe(true);
+  });
+
+  /** An agent's session ends outside the pool, with no `rig down`: its latest session `exited` and, unless `keepPane` (its
+   *  process exited, its tmux session still there), its pane gone. */
+  function endOutsideThePool(w: ReturnType<typeof stopWorld>, nodeId: string, keepPane = false) {
+    const session = w.latestOf(nodeId)!;
+    if (!keepPane) w.panes.delete(session.name);
+    w.db.prepare("UPDATE sessions SET status = 'exited' WHERE id = ?").run(session.id);
+    return session.id;
+  }
+
+  /** The pool's one agent added and settled `live` and running, then its session ended outside the pool (see
+   *  endOutsideThePool). With `snapshot`, a capture while it ran holds it for a comeback. */
+  async function agentGoneOutsideThePool(w: ReturnType<typeof stopWorld>, m: { rigId: string; nodeId: string; jobId: string }, snapshot: boolean, keepPane = false) {
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+    if (snapshot) w.snapshotCapture.captureSnapshot(m.rigId, "manual");
+    return { agent, sessionId: endOutsideThePool(w, agent.id, keepPane) };
+  }
+
+  /** The comeback's real select and launch (`launchSingleNode` with the chosen snapshot), composed. */
+  function realComeback(w: ReturnType<typeof stopWorld>) {
+    w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId));
+    w.comeback.launch.mockImplementation((rigId: string, logicalId: string, opts: ComebackLaunchOpts) => w.launchOne(rigId, logicalId, opts));
+    w.composeComeback();
+  }
+
+  /** Each slot's number, phase and reuse hold code. */
+  const rowsOf = (w: ReturnType<typeof stopWorld>, m: { nodeId: string }) =>
+    w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold === null ? null : JSON.parse(s.reuseHold).code]);
+
+  /** The block re-applied with `drain` set, as a re-apply stores it. */
+  const setDrain = (w: ReturnType<typeof stopWorld>, m: { nodeId: string }, drain: boolean) => {
+    const stored = w.rigRepo.getNodePool(m.nodeId);
+    if (!stored || !("spec" in stored)) throw new Error("no stored spec");
+    w.rigRepo.setNodePool(m.nodeId, { spec: { ...stored.spec, drain } });
+    reconcileSeatPoolNode({ db: w.db, rigRepo: w.rigRepo, jobsRepo: w.jobsRepo, warn: vi.fn() }, m.nodeId);
+  };
+
+  /** The clock once the cooldown (`cooldown_s`, 60 by default) since slot `n`'s last change has passed. */
+  const pastCooldownOf = (w: ReturnType<typeof stopWorld>, m: { nodeId: string }, n: number) => {
+    w.clock.now = new Date(Date.parse(w.slots.forModel(m.nodeId).find((s) => s.slotNumber === n)!.phaseChangedAt) + 60_000);
+  };
+
+  it("A pool of one whose only agent's session ends outside the pool, with no `rig down`, gets back to one agent: the slot is `drained` by the confirmed absence, takes no room, and once the cooldown since that drain has passed the pool brings the agent back from a capture that holds its node.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId));
+    w.comeback.launch.mockImplementation((rigId: string, logicalId: string, opts: ComebackLaunchOpts) => w.launchOne(rigId, logicalId, opts));
+    w.composeComeback();
+    const { agent, sessionId } = await agentGoneOutsideThePool(w, m, true);
+    expect(w.room(m.nodeId, 1)).toBe(0);
+
+    // the next evaluation confirms the absence with the checked stop for the recorded session, and frees the room
+    const drained = await w.notesOf(m.jobId);
+    expect(drained.drains).toEqual([expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) })]);
+    expect(w.stopSeat).toHaveBeenCalledTimes(1);
+    expect(w.stopSeat.mock.calls[0]![0].expected).toEqual({ nodeId: agent.id, sessionId });
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.reuseHold])).toEqual([[1, "drained", null]]);
+    expect(w.room(m.nodeId, 1)).toBe(1);
+    // the `drained` change is the step the cooldown (`cooldown_s`, 60 by default) counts from
+    const stepMs = Date.parse(w.slots.forModel(m.nodeId)[0]!.phaseChangedAt);
+    w.clock.now = new Date(stepMs + 59_000);
+    const cooling = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(cooling.add).toBeUndefined();
+    expect(w.runningAgents(m.rigId)).toBe(0);
+    // once it has passed, the pool is back at its `min`: a comeback of slot 1, from the capture that holds its node
+    w.clock.now = new Date(stepMs + 60_000);
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase, s.nodeId === agent.id, s.reuseHold])).toEqual([[1, "live", true, null]]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+    expect(w.everyStopExpected()).toBe(true);
+  });
+
+  it("An agent whose session ended outside the pool, drained with no snapshot to bring it back, frees its room under `max` for a new number: once the cooldown has passed the add takes `-s2`, and once `-s2` ends the same way, the add takes `-s3` (`cooldown_s` paces new numbers; nothing bounds them).", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 2, min: 1 });
+    realComeback(w);
+    await agentGoneOutsideThePool(w, m, false);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+
+    // the comeback of slot 1 finds no snapshot that holds its node, and the add takes `-s2`
+    pastCooldownOf(w, m, 1);
+    const first = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    expect((first.add as Record<string, unknown>).held).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"], [2, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+
+    // `-s2` ends outside the pool too, with no snapshot: neither held slot keeps room, so the add takes `-s3`
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s2")!.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"], [2, "drained", null]]);
+    pastCooldownOf(w, m, 2);
+    const next = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    expect((next.add as Record<string, unknown>).held).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"], [2, "drained", "no_qualifying_snapshot"], [3, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+  });
+
+  it("A pool below its `min` whose agent's session ended outside the pool, with no snapshot to bring it back, still takes a new number within `max`: on `max: 3`, `min: 2`, once the cooldown has passed the add takes `-s3`, and two agents run, as on main, where `-s3` was taken in the evaluation that found `-s2` gone, with no cooldown.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 3, min: 2 });
+    realComeback(w);
+    for (let i = 0; i < 4 && w.runningAgents(m.rigId) < 2; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(2);
+
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s2")!.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", null]]);
+    pastCooldownOf(w, m, 2);
+    const notes = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    expect((notes.add as Record<string, unknown>).held).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", "no_qualifying_snapshot"], [3, "live", null]]);
+    expect(w.nodeOf(m.rigId, "dev.impl-s3")).toBeDefined();
+    expect(w.runningAgents(m.rigId)).toBe(2);
+  });
+
+  it("A gone slot with no snapshot takes no room under `max`: on `max: 2`, `min: 2`, with `-s1` running and `-s2` ended outside the pool with no snapshot to bring it back, once the cooldown has passed the add takes `-s3`, and two agents run.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 2, min: 2 });
+    realComeback(w);
+    for (let i = 0; i < 4 && w.runningAgents(m.rigId) < 2; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null]]);
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s2")!.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", null]]);
+    pastCooldownOf(w, m, 2);
+    const notes = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect((notes.add as Record<string, unknown>).held).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", "no_qualifying_snapshot"], [3, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(2);
+  });
+
+  it("Gone slots with no snapshot take no room in the same evaluation either: on `max: 4`, `min: 3`, once `-s2` and `-s3` end with no snapshot, the add takes `-s4` and `-s5`, and three agents run.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 4, min: 3 });
+    realComeback(w);
+    for (let i = 0; i < 6 && w.runningAgents(m.rigId) < 3; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null], [3, "live", null]]);
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s2")!.id);
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s3")!.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", null], [3, "drained", null]]);
+    pastCooldownOf(w, m, 3);
+    for (let i = 0; i < 3; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    expect(w.nodeOf(m.rigId, "dev.impl-s4")).toBeDefined();
+    expect(w.nodeOf(m.rigId, "dev.impl-s5")).toBeDefined();
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "drained", "no_qualifying_snapshot"], [3, "drained", "no_qualifying_snapshot"], [4, "live", null], [5, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(3);
+  });
+
+  it("Under `drain`, an agent whose session ends outside the pool is drained as any other, as on main: once the drain is lifted and the cooldown has passed, a `max: 1` pool with no snapshot to bring it back takes `-s2`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    setDrain(w, m, true);
+    endOutsideThePool(w, w.nodeOf(m.rigId, "dev.impl-s1")!.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+
+    setDrain(w, m, false);
+    pastCooldownOf(w, m, 1);
+    for (let i = 0; i < 4; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeDefined();
+    expect(w.runningAgents(m.rigId)).toBe(1);
+  });
+
+  it("A gone agent whose first stop is unconfirmed after a kill attempt is stopped again by the next cycle: its slot is `drained`, and with no snapshot to bring it back it takes no room, so once the cooldown has passed a `max: 1` pool takes `-s2`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    const uncertain = { ok: false as const, code: "stop_uncertain", message: "Checked stop did not complete: the kill was not confirmed.", partialEffect: true };
+    let once = true;
+    w.stopHooks.result = () => { if (!once) return undefined; once = false; return uncertain; };
+    // its process exited, its tmux session still there: the stop tries the kill
+    const { agent } = await agentGoneOutsideThePool(w, m, false, true);
+    await w.notesOf(m.jobId);
+    const slot = w.slots.forModel(m.nodeId)[0]!;
+    expect(slot.phase).toBe("draining");
+    expect(w.slots.stopOutcome(slot.slotId)).toMatchObject({ result: "unconfirmed", code: "stop_uncertain", partialEffect: true });
+
+    // the next cycle stops the same session again, and the kill succeeds
+    await w.notesOf(m.jobId);
+    expect(w.stopSeat).toHaveBeenCalledTimes(2);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+    expect(w.slots.stopOutcome(slot.slotId)).toMatchObject({ result: "stopped" });
+
+    pastCooldownOf(w, m, 1);
+    const next = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    await w.notesOf(m.jobId);
+    expect((next.add as Record<string, unknown>).held).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"], [2, "live", null]]);
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeDefined();
+    expect(w.latestOf(agent.id)?.status).not.toBe("running");
+    expect(w.everyStopExpected()).toBe(true);
+  });
+
+  /** What an operator's `rig seat launch` of `-s1` leaves on its node: a new session, running, with its pane, and with
+   *  `startup` as its startup status. */
+  let handPid = 50_000;
+  function relaunchByHand(w: ReturnType<typeof stopWorld>, nodeId: string, startup: "ready" | "pending" = "ready") {
+    const session = w.sessions.registerSession(nodeId, "dev-impl-s1@pool-rig");
+    w.sessions.updateStatus(session.id, "running");
+    w.sessions.updateStartupStatus(session.id, startup);
+    w.panes.set("dev-impl-s1@pool-rig", handPid += 2);
+    return session.id;
+  }
+
+  /** `n` evaluations, each followed by the settlement of what it issued. */
+  const evaluations = async (w: ReturnType<typeof stopWorld>, m: { jobId: string }, n: number) => {
+    for (let i = 0; i < n; i++) {
+      await w.notesOf(m.jobId);
+      await w.executor().idle();
+    }
+  };
+
+  it("An agent relaunched by hand during the cooldown after its session ended outside the pool, with no snapshot to bring it back, is not held from its ready session: once the cooldown has passed its slot comes back `live` with no hold and no stop (`already_running`), a later unchanged evaluation leaves it so, no `-s2` is taken, and the agent receives work moved from the model.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    const { agent } = await agentGoneOutsideThePool(w, m, false);
+    await w.notesOf(m.jobId);
+    const slot = w.slots.forModel(m.nodeId)[0]!;
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+
+    // during the cooldown, the agent is relaunched by hand: its new session reads ready, and its slot stays `drained`
+    relaunchByHand(w, agent.id);
+    await evaluations(w, m, 1);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+
+    pastCooldownOf(w, m, 1);
+    const back = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect((back.add as Record<string, unknown>).comebacks).toEqual([{ slotNumber: 1, logicalId: "dev.impl-s1", nodeId: agent.id, code: "already_running" }]);
+    expect((back.add as Record<string, unknown>).held).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    expect(w.slots.stopOutcome(slot.slotId)).toBeNull();
+    expect(w.comeback.launch).not.toHaveBeenCalled();
+    // a later evaluation with nothing changed leaves the slot `live`, with no hold
+    const unchanged = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(unchanged.add).toBeUndefined();
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeUndefined();
+    expect(w.runningAgents(m.rigId)).toBe(1);
+    // and the agent, at its prompt, receives a row sent to the model
+    w.idleAt.add(agent.id);
+    const { qitemId } = await w.queue.create({ sourceSession: "lead@pool-rig", destinationSession: "dev-impl@pool-rig", body: "work", nudge: false });
+    const work = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(work.moved).toEqual([{ qitemId, from: "dev-impl@pool-rig", to: "dev-impl-s1@pool-rig" }]);
+    expect(w.queue.getById(qitemId)!.destinationSession).toBe("dev-impl-s1@pool-rig");
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+  });
+
+  it("A gone agent's slot whose comeback is held `conflicting_occupants` stays held when its agent was relaunched by hand during the cooldown: only a slot with no qualifying snapshot comes back `live` (`already_running`), so on `max: 1` the add takes `-s2`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    w.comeback.select.mockImplementation((rigId: string, nodeId: string, logicalId: string) => {
+      const s = w.snapshotRepo.selectComebackSnapshot(rigId, nodeId, logicalId);
+      return { ...s, chosen: null, conflict: { snapshotId: "snap-x", candidateIds: ["a", "b"] } };
+    });
+    w.comeback.launch.mockImplementation((rigId: string, logicalId: string, opts: ComebackLaunchOpts) => w.launchOne(rigId, logicalId, opts));
+    w.composeComeback();
+    const { agent } = await agentGoneOutsideThePool(w, m, false);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+    relaunchByHand(w, agent.id);
+    pastCooldownOf(w, m, 1);
+    const notes = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "conflicting_occupants"], [2, "live", null]]);
+    expect(JSON.stringify((notes.add as Record<string, unknown>).comebacks)).not.toContain("already_running");
+  });
+
+  it("A drained slot whose only ready session is the one the pool's drain stopped is never brought back `live` from it: an agent drained when its executor was confirmed stopped, its session still recorded running and ready, is held `no_qualifying_snapshot` from that session once a newer identity verdict no longer confirms the stop, with no `already_running`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    await evaluations(w, m, 1);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    const session = w.latestOf(agent.id)!;
+    expect(w.db.prepare("SELECT status, startup_status AS startup FROM sessions WHERE id = ?").get(session.id)).toEqual({ status: "running", startup: "ready" });
+    const pane = (w.db.prepare("SELECT tmux_pane FROM bindings WHERE node_id = ?").get(agent.id) as { tmux_pane: string | null } | undefined)?.tmux_pane ?? null;
+    const identity = new SeatIdentityStore(w.db);
+    // its pane exits while its session is still recorded running and ready, and the identity sweep confirms its
+    // executor stopped (`pane_exited`): the gone drain's stop finds the session absent and leaves its record as it was
+    w.panes.delete(session.name);
+    identity.upsert({
+      nodeId: agent.id, sessionName: session.name, verdict: "pane_missing", reason: "pane_exited", evidenceSource: "tmux_session",
+      evidence: { registeredPane: pane, observedPid: null, observedCommand: null, matchedLayer: null },
+      observedAt: new Date(Date.now() + 1000).toISOString(),
+    });
+    expect(w.deps().confirmedStopped(agent.id)).toBe(true);
+    await w.notesOf(m.jobId);
+    const slot = w.slots.forModel(m.nodeId)[0]!;
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+    expect(w.slots.stopOutcome(slot.slotId)).toMatchObject({ result: "absent", code: "session_not_live", sessionId: session.id });
+    expect(w.db.prepare("SELECT status, startup_status AS startup FROM sessions WHERE id = ?").get(session.id)).toEqual({ status: "running", startup: "ready" });
+
+    // a newer verdict for the node no longer confirms the stop (tmux unavailable for that seat in a later sweep)
+    identity.upsert(tmuxUnavailableIdentity({
+      nodeId: agent.id, runtime: "claude-code", sessionName: session.name, registeredPane: pane,
+      observedAt: new Date(Date.now() + 2000).toISOString(), db: w.db,
+    }));
+    expect(w.deps().confirmedStopped(agent.id)).toBe(false);
+    expect(w.latestOf(agent.id)?.id).toBe(session.id);
+    pastCooldownOf(w, m, 1);
+    const notes = await w.notesOf(m.jobId);
+    await w.executor().idle();
+    expect(rowsOf(w, m)[0]).toEqual([1, "drained", "no_qualifying_snapshot"]);
+    expect(w.attemptResult(m.nodeId)).toMatchObject({ held: true, sessionId: session.id });
+    expect(JSON.stringify((notes.add as Record<string, unknown>).comebacks)).not.toContain("already_running");
+  });
+
+  it("On `max: 2`, an agent relaunched by hand during the cooldown after its session ended outside the pool, with no snapshot to bring it back, comes back `live` once the cooldown has passed, and no `-s2` is taken.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 2, min: 1 });
+    realComeback(w);
+    const { agent } = await agentGoneOutsideThePool(w, m, false);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+    relaunchByHand(w, agent.id);
+    pastCooldownOf(w, m, 1);
+    await evaluations(w, m, 3);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeUndefined();
+    expect(w.runningAgents(m.rigId)).toBe(1);
+  });
+
+  it("Under `drain`: an agent whose session ended outside the pool, drained under `drain: true` as on main, and relaunched by hand once the drain is lifted, during the cooldown, comes back `live` once the cooldown has passed, and a `max: 1` pool takes no `-s2`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    await evaluations(w, m, 1);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    setDrain(w, m, true);
+    endOutsideThePool(w, agent.id);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+
+    setDrain(w, m, false);
+    relaunchByHand(w, agent.id);
+    pastCooldownOf(w, m, 1);
+    await evaluations(w, m, 3);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeUndefined();
+    expect(w.runningAgents(m.rigId)).toBe(1);
+  });
+
+  it("A drained slot whose node's latest session reads running and ready while its executor is confirmed stopped is not brought back `live`: with no snapshot to bring it back it is held `no_qualifying_snapshot` and stays so across three evaluations.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    const { agent } = await agentGoneOutsideThePool(w, m, false);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+    // a session recorded running and ready, whose executor the identity sweep then confirms stopped (`pane_exited`)
+    relaunchByHand(w, agent.id);
+    const pane = (w.db.prepare("SELECT tmux_pane FROM bindings WHERE node_id = ?").get(agent.id) as { tmux_pane: string | null } | undefined)?.tmux_pane ?? null;
+    new SeatIdentityStore(w.db).upsert({
+      nodeId: agent.id, sessionName: "dev-impl-s1@pool-rig", verdict: "pane_missing", reason: "pane_exited", evidenceSource: "tmux_session",
+      evidence: { registeredPane: pane, observedPid: null, observedCommand: null, matchedLayer: null },
+      observedAt: new Date(Date.now() + 1000).toISOString(),
+    });
+    expect(w.deps().confirmedStopped(agent.id)).toBe(true);
+
+    pastCooldownOf(w, m, 1);
+    for (let i = 0; i < 3; i++) {
+      await evaluations(w, m, 1);
+      expect(rowsOf(w, m)[0]).toEqual([1, "drained", "no_qualifying_snapshot"]);
+    }
+  });
+
+  it("An agent relaunched by hand after its slot's comeback was held `no_qualifying_snapshot` is a later change: the next evaluation brings the slot back `live` with no hold. The held slot took no room, so a `max: 1` pool took `-s2` in the evaluation that held it, and both agents run.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    const { agent } = await agentGoneOutsideThePool(w, m, false);
+    await w.notesOf(m.jobId);
+    pastCooldownOf(w, m, 1);
+    await evaluations(w, m, 1);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"], [2, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(1);
+
+    relaunchByHand(w, agent.id);
+    await evaluations(w, m, 1);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null]]);
+    await evaluations(w, m, 2);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null]]);
+    expect(w.runningAgents(m.rigId)).toBe(2);
+  });
+
+  it("An agent relaunched by hand during the cooldown whose session is still starting when its slot's comeback finds no qualifying snapshot is held from that session: the slot stays `drained` and held (taking no room, so a `max: 1` pool takes `-s2`), and once that session reads ready the next evaluation brings it back `live` with no hold.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    const { agent } = await agentGoneOutsideThePool(w, m, false);
+    await w.notesOf(m.jobId);
+    const sessionId = relaunchByHand(w, agent.id, "pending");
+    pastCooldownOf(w, m, 1);
+    await evaluations(w, m, 2);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", "no_qualifying_snapshot"], [2, "live", null]]);
+
+    w.sessions.updateStartupStatus(sessionId, "ready");
+    await evaluations(w, m, 1);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null]]);
+    await evaluations(w, m, 2);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null], [2, "live", null]]);
+  });
+
+  it("In a pool that isn't draining, a free agent stopped on purpose (`rig seat stop`) is not gone: its slot stays `live` and keeps its room, and across evaluations past the cooldown the pool stops nothing, brings nothing back and adds nothing, so a `max: 1` pool takes no `-s2`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    await evaluations(w, m, 1);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    w.snapshotCapture.captureSnapshot(m.rigId, "manual");
+    // `rig seat stop` on it, through the real seat lifecycle service with no `expected` (the CLI's path)
+    const session = w.latestOf(agent.id)!;
+    const service = new SeatLifecycleService({ db: w.db, rigRepo: w.rigRepo, sessionRegistry: w.sessions, eventBus: w.bus, tmuxAdapter: w.tmux });
+    expect(await service.stopSeat({ seatRef: session.name, reason: "operator" })).toMatchObject({ ok: true });
+    expect(w.panes.has(session.name)).toBe(false);
+    expect(w.sessionOf(session.id)).toMatchObject({ status: "exited", onPurpose: 1 });
+
+    const notes = await w.notesOf(m.jobId);
+    expect(notes.drains).toBeUndefined();
+    expect(notes.notConfirmedGone).toBeUndefined();
+    pastCooldownOf(w, m, 1);
+    await evaluations(w, m, 3);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    expect(w.room(m.nodeId, 1)).toBe(0);
+    expect(w.stopSeat).not.toHaveBeenCalled();
+    expect(w.comeback.launch).not.toHaveBeenCalled();
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeUndefined();
+    expect(w.runningAgents(m.rigId)).toBe(0);
+  });
+
+  it("Under `drain`, a free agent stopped on purpose (`rig seat stop`) is drained as any other, as on main: its slot is `drained` by the confirmed absence.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    await evaluations(w, m, 1);
+    await w.notesOf(m.jobId);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    const agent = w.nodeOf(m.rigId, "dev.impl-s1")!;
+    setDrain(w, m, true);
+    const session = w.latestOf(agent.id)!;
+    w.panes.delete(session.name);
+    w.sessions.markIntentionallyStopped(session.id);
+    w.sessions.clearBinding(agent.id);
+
+    const notes = await w.notesOf(m.jobId);
+    expect(notes.drains).toEqual([expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) })]);
+    expect(w.stopSeat).toHaveBeenCalledTimes(1);
+    expect(rowsOf(w, m)).toEqual([[1, "drained", null]]);
+  });
+
+  it("A free agent stopped on purpose (`rig seat stop`) after an evaluation read it gone, before the pool took its lifecycle lease, is not drained: the pool stops nothing, its slot is `live` again and keeps its room, reported `left` with `stopped_on_purpose`.", async () => {
+    const w = stopWorld();
+    const m = await w.model({ max: 1, min: 1 });
+    realComeback(w);
+    // its process exited, its tmux session still there, so `rig seat stop` still has a session to kill
+    const { agent, sessionId } = await agentGoneOutsideThePool(w, m, false, true);
+    const session = w.latestOf(agent.id)!;
+    let once = true;
+    w.hooks.lifecycle = (ids) => {
+      if (!once || !ids.includes(agent.id)) return;
+      once = false;
+      // what `rig seat stop` leaves, run once the evaluation read the agent gone and before the pool holds its lease
+      w.panes.delete(session.name);
+      w.sessions.markIntentionallyStopped(sessionId);
+      w.sessions.clearBinding(agent.id);
+    };
+    const notes = await w.notesOf(m.jobId);
+    expect(once).toBe(false);
+    expect(notes.drains).toEqual([{ slotNumber: 1, session: session.name, phase: "live", outcome: "left", code: "stopped_on_purpose" }]);
+    expect(w.stopSeat).not.toHaveBeenCalled();
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    expect(w.room(m.nodeId, 1)).toBe(0);
+    pastCooldownOf(w, m, 1);
+    await evaluations(w, m, 2);
+    expect(rowsOf(w, m)).toEqual([[1, "live", null]]);
+    expect(w.stopSeat).not.toHaveBeenCalled();
+    expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeUndefined();
   });
 
   it("Variant with the node already created: the down waits for the launch's lease and kills the session first, the pool's stop gets `session_not_live`, and the slot is `drained`, its session stopped on purpose by the down, and is reported `absent`, not as a successful stop.", async () => {

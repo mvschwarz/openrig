@@ -1890,7 +1890,9 @@ Otherwise existing notices keep their destination when the topology changes.
 
 A `delegates_to` edge also decides routing. With exactly one delegation parent, a seat's stuck-row
 findings and recovery use that parent. Otherwise they use an eligible `escalates_to` destination or the
-existing fallback. A person's top-level Slack message in the rig's mapped channel goes to the rig's
+existing fallback. A finding about work the seat has claimed goes to the seat first, and on to that route when the seat
+can't act on it or leaves the task unanswered for 30 minutes by default (see
+[Edge types: Queue escalation](edge-types.md#queue-escalation)). A person's top-level Slack message in the rig's mapped channel goes to the rig's
 representative, its one delegation root, unless that channel names an `inbound` seat; with no single root it
 goes to Slack's inbound destination. When an added or removed edge changes either, the receipt says what
 moved in `routing`:

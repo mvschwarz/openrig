@@ -15,7 +15,8 @@ import type { SeatPoolSpec } from "../src/domain/seat-pool-spec.js";
 import { WatchdogJobsRepository, type WatchdogJob } from "../src/domain/watchdog-jobs-repository.js";
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
-import { makeSeatPoolPolicy } from "../src/domain/policies/seat-pool.js";
+import { makeSeatPoolPolicy, seatPoolRoom, type SeatPoolAgentFacts } from "../src/domain/policies/seat-pool.js";
+import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { reconcileSeatPoolNode } from "../src/domain/seat-pool-registration.js";
 import {
   makeSeatPoolExecutor,
@@ -178,8 +179,21 @@ function drainWorld() {
 }
 
 /** The seat lifecycle service's real checked stop, composed as the daemon composes it (startup.ts), over a tmux whose
- *  liveness probe (`has-session`) waits until the test releases it. `commands` is every tmux command it ran. */
-function realCheckedStop(w: ReturnType<typeof drainWorld>, a: Agent) {
+ *  liveness probe (`has-session`) waits until the test releases it. `commands` is every tmux command it ran. The first
+ *  `identityReadFailures` reads of the pane's terminal identity (`display-message`) fail, a transient read before any
+ *  effect, and `onIdentityFailure` runs at each. With `goneAtKill`, the session ends once the probe found it: the kill's
+ *  pane listing, before any effect, and every later probe find no session; `onGone` runs when it ends. The first
+ *  `markerMisreads` reads of the session's OPENRIG_NODE_ID give another seat's marker, a refusal before any effect
+ *  (`seat_target_unproven`). The stop passes the pool's opt-in (`retryable`) as startup.ts does, unless `retryable: false`. */
+function realCheckedStop(
+  w: ReturnType<typeof drainWorld>, a: Agent, opts: {
+    identityReadFailures?: number; onIdentityFailure?: () => void; goneAtKill?: boolean; onGone?: () => void; markerMisreads?: number;
+    retryable?: boolean;
+  } = {},
+) {
+  let identityReadFailures = opts.identityReadFailures ?? 0;
+  let markerMisreads = opts.markerMisreads ?? 0;
+  let gone = false;
   w.sessions.updateBinding(a.nodeId, { attachmentType: "tmux", tmuxSession: a.session, tmuxPane: "%1" });
   const commands: string[] = [];
   let named: string | undefined;
@@ -189,20 +203,29 @@ function realCheckedStop(w: ReturnType<typeof drainWorld>, a: Agent) {
   const released = new Promise<void>((resolve) => { release = resolve; });
   const adapter = new TmuxAdapter(async (command) => {
     commands.push(command);
-    if (command.includes("has-session")) { probing(); await released; return ""; }
+    if (command.includes("has-session")) {
+      probing(); await released;
+      if (gone) throw new Error(`can't find session: ${a.session}`);
+      return "";
+    }
+    if (command.includes("list-panes") && opts.goneAtKill) { gone = true; opts.onGone?.(); throw new Error(`can't find session: ${a.session}`); }
     if (command.includes("list-panes")) { named = /=([^:']+):/.exec(command)?.[1] ?? named; return "%1|0|/tmp|120|40|1"; }
+    if (command.startsWith("tmux show-environment") && markerMisreads > 0) { markerMisreads -= 1; return "OPENRIG_NODE_ID=another-seat"; }
     if (command.startsWith("tmux show-environment")) {
       const bound = w.db.prepare("SELECT node_id FROM bindings WHERE tmux_session = ?").get(named) as { node_id: string } | undefined;
       return `OPENRIG_NODE_ID=${bound?.node_id ?? ""}`;
     }
-    if (command.startsWith("tmux display-message")) return "$7|4242|1700000000";
+    if (command.startsWith("tmux display-message")) {
+      if (identityReadFailures > 0) { identityReadFailures -= 1; opts.onIdentityFailure?.(); return ""; }
+      return "$7|4242|1700000000";
+    }
     if (command.includes("detach-client") || command.includes("kill-session")) return "";
     throw new Error(`unexpected tmux command: ${command}`);
   });
   adapter.deliveryGuard = w.guard;
   const service = new SeatLifecycleService({ db: w.db, rigRepo: w.rigRepo, sessionRegistry: w.sessions, eventBus: w.bus, tmuxAdapter: adapter });
   w.stopSeat.mockImplementation(async ({ seatRef, reason, expected, recheck }) => {
-    const stopped = await service.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}) });
+    const stopped = await service.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), ...(opts.retryable === false ? {} : { retryable: true }) });
     if (stopped.ok) return { ok: true };
     return { ok: false, code: stopped.code, message: stopped.message, ...(stopped.partialEffect ? { partialEffect: true } : {}) };
   });
@@ -939,6 +962,343 @@ describe("seat-pool drain: after `pool: {}` (#3395 Piece 1)", () => {
       expect((out.outcome as { notes: Record<string, unknown> }).notes).toMatchObject({ block: "stored" });
       expect((out.outcome as { notes: Record<string, unknown> }).notes).not.toHaveProperty("removal");
       expect(w.jobsRepo.getByIdOrThrow(job.jobId).state).toBe("active");
+    } finally {
+      w.db.close();
+    }
+  });
+});
+
+describe("seat-pool: a live agent whose session ended outside the pool (#3395 Piece 1)", () => {
+  const ONE: SeatPoolSpec = { ...SPEC, max: 1, min: 1 };
+  /** The room left under `max`, as the planner counts it: every slot but a `drained` one takes room. */
+  const roomOf = (w: ReturnType<typeof drainWorld>, m: Model) =>
+    seatPoolRoom(ONE, w.slots.forModel(m.nodeId).map((s) => ({ phase: s.phase }) as SeatPoolAgentFacts));
+
+  it("In a pool that isn't draining, a `live` agent with no hold whose session exited outside the pool is stopped by the checked stop for its recorded session, with no capture: `absent` is reported, the slot is `drained` and no longer takes the only room under `max: 1`.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      w.sessions.updateStatus(sessionId, "exited");
+      w.stopResults.push({ ok: false, code: "session_not_live", message: "The session is not live." });
+      expect(roomOf(w, m)).toBe(0);
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, session: s1.session, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) }),
+      ]);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      expect(w.stopSeat.mock.calls[0]![0].expected).toEqual({ nodeId: s1.nodeId, sessionId });
+      expect(w.captures).toHaveLength(0);
+      expect(w.phases(m)).toEqual(["drained"]);
+      expect(w.slots.forModel(m.nodeId)[0]!.reuseHold).toBeNull();
+      expect(roomOf(w, m)).toBe(1);
+      expect(w.jobsRepo.getByIdOrThrow(job.jobId).state).toBe("active");
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent with no hold whose session exited outside the pool but whose checked stop succeeds is reported `stopped`, not `absent`, and its slot is `drained` and frees the only room under `max: 1`.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      w.sessions.updateStatus(sessionId, "exited");
+      // no queued result: the stop finds the recorded session and stops it
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, session: s1.session, outcome: "drained", phase: "drained", stop: { cause: "drain", result: "stopped" } }),
+      ]);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      expect(w.stopSeat.mock.calls[0]![0].expected).toEqual({ nodeId: s1.nodeId, sessionId });
+      expect(w.captures).toHaveLength(0);
+      expect(w.phases(m)).toEqual(["drained"]);
+      expect(roomOf(w, m)).toBe(1);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent with no hold whose node's executor is confirmed stopped, its recorded status still running, is drained the same way: the stop confirms the absence and the slot frees its room.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      new SeatIdentityStore(w.db).upsert({
+        nodeId: s1.nodeId, sessionName: s1.session, verdict: "pane_missing", reason: "pane_exited", evidenceSource: "tmux_session",
+        evidence: { registeredPane: null, observedPid: null, observedCommand: null, matchedLayer: null },
+        observedAt: new Date(Date.now() + 1000).toISOString(),
+      });
+      w.stopResults.push({ ok: false, code: "session_not_live", message: "The session is not live." });
+
+      const notes = await w.cycle(job.jobId);
+      expect(w.latestOf(s1.nodeId)!.status).toBe("running");
+      expect(notes.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, session: s1.session, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) }),
+      ]);
+      expect(w.stopSeat.mock.calls[0]![0].expected).toEqual({ nodeId: s1.nodeId, sessionId });
+      expect(w.captures).toHaveLength(0);
+      expect(w.phases(m)).toEqual(["drained"]);
+      expect(roomOf(w, m)).toBe(1);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  /** The session's stop request as the registry records it. */
+  const requestOf = (w: ReturnType<typeof drainWorld>, sessionId: string) =>
+    w.db.prepare("SELECT status, intentionally_stopped AS flag, stop_attempt AS attempt FROM sessions WHERE id = ?").get(sessionId);
+
+  it("In a pool that isn't draining, a gone agent whose checked stop fails before any effect, after the stop recorded its request (a transient read of the pane's identity), stays retryable: the request is put back, nothing reaches tmux, the slot is `live` again, and once the reads recover the next evaluation drains it.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      // its process exited, its tmux session still there, and nobody stopped it
+      w.sessions.updateStatus(sessionId, "exited");
+      let atFailure: unknown;
+      const stop = realCheckedStop(w, s1, { identityReadFailures: 1, onIdentityFailure: () => { atFailure = requestOf(w, sessionId); } });
+      stop.release();
+      expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 0, attempt: null });
+
+      const first = await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      // the read failed after the stop had recorded its request
+      expect(atFailure).toEqual({ status: "exited", flag: 1, attempt: expect.any(String) });
+      expect(stop.effectsSent()).toEqual([]);
+      expect(first.drains).toEqual([expect.objectContaining({ slotNumber: 1, phase: "live" })]);
+      expect(w.phases(m)).toEqual(["live"]);
+      expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 0, attempt: null });
+
+      const second = await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(2);
+      expect(second.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "stopped" }) }),
+      ]);
+      expect(w.phases(m)).toEqual(["drained"]);
+      expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 1, attempt: null });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("A checked stop without the pool's opt-in (the reaper's, or a stop with `expected` from the route) keeps its request on an exited session when it fails before any effect, and reports a session gone before any effect as `stop_uncertain`, as on main.", async () => {
+    for (const scenario of ["identity", "gone"] as const) {
+      const w = drainWorld();
+      try {
+        const m = w.model(ONE);
+        const s1 = w.agent(m, 1);
+        const sessionId = w.latestOf(s1.nodeId)!.id;
+        w.sessions.updateStatus(sessionId, "exited");
+        const stop = realCheckedStop(w, s1, scenario === "identity" ? { identityReadFailures: 1, retryable: false } : { goneAtKill: true, retryable: false });
+        stop.release();
+        const result = await w.stopSeat({ seatRef: s1.session, reason: "r", expected: { sessionId, nodeId: s1.nodeId } } as never);
+        expect(result).toMatchObject({ ok: false, code: scenario === "identity" ? "selection_changed" : "stop_uncertain" });
+        expect(stop.effectsSent()).toEqual([]);
+        expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 1, attempt: expect.any(String) });
+      } finally {
+        w.db.close();
+      }
+    }
+  });
+
+  it("In a pool that isn't draining, a gone agent whose checked stop is refused before any effect by something other than an identity read (its session's marker misread once, `seat_target_unproven`), after the stop recorded its request, stays retryable: the request is put back, nothing reaches tmux, and the next evaluation drains it.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      w.sessions.updateStatus(sessionId, "exited");
+      const stop = realCheckedStop(w, s1, { markerMisreads: 1 });
+      stop.release();
+
+      const first = await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      expect(stop.effectsSent()).toEqual([]);
+      expect(first.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, phase: "draining", stop: expect.objectContaining({ result: "unconfirmed", code: "tmux_probe_failed" }) }),
+      ]);
+      expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 0, attempt: null });
+
+      const second = await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(2);
+      expect(second.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, outcome: "returned", phase: "live", code: "drain_not_finished" }),
+        expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "stopped" }) }),
+      ]);
+      expect(w.phases(m)).toEqual(["drained"]);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a gone agent whose checked stop fails before any effect never puts back a request another stop recorded meanwhile: that stop's request stays, and the slot stays `live` and is not stopped again.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      w.sessions.updateStatus(sessionId, "exited");
+      // another stop of the same session records its own request while the pool's stop reads the pane's identity
+      const stop = realCheckedStop(w, s1, { identityReadFailures: 1, onIdentityFailure: () => { w.sessions.requestStop(sessionId, "operator-stop"); } });
+      stop.release();
+
+      await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      expect(stop.effectsSent()).toEqual([]);
+      expect(w.phases(m)).toEqual(["live"]);
+      expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 1, attempt: "operator-stop" });
+
+      await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      expect(w.phases(m)).toEqual(["live"]);
+      expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 1, attempt: "operator-stop" });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a gone agent whose session ends during its checked stop, after the stop recorded its request and before any effect, stays retryable: the request is put back, nothing reaches tmux, the slot stays `draining` with the stop unconfirmed, and the next evaluation gives it back to `live`, finds the session absent and drains it.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      w.sessions.updateStatus(sessionId, "exited");
+      let atGone: unknown;
+      const stop = realCheckedStop(w, s1, { goneAtKill: true, onGone: () => { atGone = requestOf(w, sessionId); } });
+      stop.release();
+
+      const first = await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      expect(atGone).toEqual({ status: "exited", flag: 1, attempt: expect.any(String) });
+      expect(stop.effectsSent()).toEqual([]);
+      // no effect: the request is back, and the stop is unconfirmed with no partial effect
+      expect(first.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, phase: "draining", stop: expect.objectContaining({ result: "unconfirmed", code: "tmux_probe_failed" }) }),
+      ]);
+      expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 0, attempt: null });
+
+      // the next evaluation gives the slot back to `live`, and the gone check, which no longer reads it stopped on
+      // purpose, drains it: tmux finds the session absent
+      const second = await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(2);
+      expect(second.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, outcome: "returned", phase: "live", code: "drain_not_finished" }),
+        expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) }),
+      ]);
+      expect(w.phases(m)).toEqual(["drained"]);
+      expect(stop.effectsSent()).toEqual([]);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a gone agent whose session is recorded `exited` during its checked stop, after the stop recorded its request, and whose stop then fails before any effect, stays retryable: the request is put back and the next evaluation drains it.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      const sessionId = w.latestOf(s1.nodeId)!.id;
+      let atFailure: unknown;
+      const stop = realCheckedStop(w, s1, { identityReadFailures: 1, onIdentityFailure: () => {
+        atFailure = requestOf(w, sessionId);
+        w.sessions.updateStatus(sessionId, "exited");
+      } });
+      stop.release();
+      // gone by its executor (its bound pane exited), its recorded status still running when the stop records its request
+      new SeatIdentityStore(w.db).upsert({
+        nodeId: s1.nodeId, sessionName: s1.session, verdict: "pane_missing", reason: "pane_exited", evidenceSource: "tmux_session",
+        evidence: { registeredPane: "%1", observedPid: null, observedCommand: null, matchedLayer: null },
+        observedAt: new Date(Date.now() + 1000).toISOString(),
+      });
+
+      const first = await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(1);
+      // the stop had recorded its request on the running row when the read failed
+      expect(atFailure).toEqual({ status: "running", flag: 1, attempt: expect.any(String) });
+      expect(stop.effectsSent()).toEqual([]);
+      expect(first.drains).toEqual([expect.objectContaining({ slotNumber: 1, phase: "live" })]);
+      expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 0, attempt: null });
+
+      const second = await w.cycle(job.jobId);
+      expect(w.stopSeat).toHaveBeenCalledTimes(2);
+      expect(second.drains).toEqual([
+        expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "stopped" }) }),
+      ]);
+      expect(w.phases(m)).toEqual(["drained"]);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent with no hold whose status is unknown is not confirmed gone: nothing is stopped, the slot stays `live` and keeps its room, and the evaluation reports it under `notConfirmedGone`.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      w.sessions.updateStatus(w.latestOf(s1.nodeId)!.id, "unknown");
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.notConfirmedGone).toEqual([{ slotNumber: 1, session: s1.session }]);
+      expect(notes.drains).toBeUndefined();
+      expect(w.stopSeat).not.toHaveBeenCalled();
+      expect(w.phases(m)).toEqual(["live"]);
+      expect(roomOf(w, m)).toBe(0);
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent whose session exited but that still has an open row is not read as gone: nothing is stopped, the slot never leaves `live`, and nothing is reported under `drains`.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      w.sessions.updateStatus(w.latestOf(s1.nodeId)!.id, "exited");
+      const q = await w.row(s1.session);
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.drains).toBeUndefined();
+      expect(notes.notConfirmedGone).toBeUndefined();
+      expect(w.stopSeat).not.toHaveBeenCalled();
+      expect(w.phases(m)).toEqual(["live"]);
+      expect(w.queue.getById(q)).toMatchObject({ state: "pending", destinationSession: s1.session });
+    } finally {
+      w.db.close();
+    }
+  });
+
+  it("In a pool that isn't draining, a `live` agent with an unknown status and an open row is not reported under `notConfirmedGone`: only an agent with no work is read for gone.", async () => {
+    const w = drainWorld();
+    try {
+      const m = w.model(ONE);
+      const s1 = w.agent(m, 1);
+      const job = w.jobFor(m);
+      w.sessions.updateStatus(w.latestOf(s1.nodeId)!.id, "unknown");
+      await w.row(s1.session);
+
+      const notes = await w.cycle(job.jobId);
+      expect(notes.notConfirmedGone).toBeUndefined();
+      expect(notes.drains).toBeUndefined();
+      expect(w.stopSeat).not.toHaveBeenCalled();
+      expect(w.phases(m)).toEqual(["live"]);
     } finally {
       w.db.close();
     }
