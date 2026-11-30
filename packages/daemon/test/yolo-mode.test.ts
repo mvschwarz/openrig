@@ -1,5 +1,5 @@
 import { mockShellCommand } from "./helpers/shell-command-mock.js";
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { afterAll, beforeAll, describe, it, expect, vi, afterEach } from "vitest";
 import { yoloEnabled, codexPostureArg, piTrust } from "../src/adapters/yolo-mode.js";
 import { buildCodexResumeCore } from "../src/domain/native-resume-probe.js";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
@@ -10,6 +10,11 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 // OPR.0.4.8.2 seam 3 — OpenRig YOLO mode (opt-in, default OFF; launch-flag surface only, zero
 // config writes). RED-first: on f81018fb yoloEnabled/the bypass flags don't exist yet.
+
+// These tests exercise the default and the opt-in flag. Keep an ambient operator override out of
+// them, and put it back when the file ends whether or not a test failed.
+beforeAll(() => { vi.stubEnv("OPENRIG_YOLO", undefined); });
+afterAll(() => { vi.unstubAllEnvs(); });
 
 afterEach(() => {
   delete process.env.OPENRIG_YOLO;

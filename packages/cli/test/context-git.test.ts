@@ -119,6 +119,15 @@ describe("Git context selections preserve author work", () => {
     expect(existsSync(join(f.root, "escape"))).toBe(false);
   });
 
+  it("explains how to update a branch without a tracking upstream", () => {
+    const f = fixture();
+    git(f.checkout, "branch", "--unset-upstream");
+    expect(() => updateGitContext(f.target)).toThrow(/Select a branch with an ordinary Git upstream/);
+    expect(readFileSync(join(f.target, "upstream.md"), "utf8")).toBe("Revision A\n");
+    git(f.checkout, "branch", "--set-upstream-to=origin/main");
+    expect(updateGitContext(f.target).served.revision).toBe(f.a);
+  });
+
   it("refuses a detached checkout for update and preserves an explicit selection", () => {
     const f = fixture(); git(f.checkout, "checkout", "--detach", "HEAD");
     expect(inspectGitContext(f.target).checkout).toMatchObject({ branch: null, upstream: null });

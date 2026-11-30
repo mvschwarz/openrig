@@ -1,3 +1,5 @@
+import { isIssuedConversationAddress } from "@openrig/daemon/conversation-key";
+import { openLocalDbReadonly } from "../local-db.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
 import { Command } from "commander";
 import { resolveEffectiveHost } from "../host-selection.js";
@@ -65,6 +67,9 @@ export interface EnvelopeMeta {
   senderReachable?: boolean;
   /** Twin of pane-envelope's field (#3268): false ⇒ an @external sender the queue would refuse gets no reply command. */
   senderRegistered?: boolean;
+  /** True when the existing issued-return-route lookup records this sender as a person's conversation.
+   *  Absent means unknown: keep the existing reply line rather than infer from the address's spelling. */
+  senderIssuedConversation?: boolean;
 }
 
 /** The To-line projection + anti-storm scale (header-alone distinguishability). */
@@ -83,6 +88,16 @@ export function renderShortStamp(stampISO: string): string {
 /** The address OpenRig records an answer typed at this machine under (the daemon's UNATTRIBUTED_ACTOR). It names nobody,
  *  and a row there asks no one (it waits on Steering and in the Feed, and OpenRig reports it as undeliverable), so a reply hint never points at it. */
 const UNATTRIBUTED_PERSON = "human@host";
+
+/** Read the sender's origin store before adding a forwarding host suffix. Unknown keeps the existing hint. */
+function isIssuedConversationSender(sender: string | undefined): boolean {
+  if (!sender) return false;
+  try {
+    const db = openLocalDbReadonly();
+    try { return isIssuedConversationAddress(db, sender); }
+    finally { db.close(); }
+  } catch { return false; }
+}
 
 export function wrapSendBody(
   sender: string | undefined,
@@ -115,11 +130,15 @@ export function wrapSendBody(
   const reply = senderLabel.endsWith("@external")
     ? meta?.senderRegistered === false
       ? `↩ No reply route: ${senderLabel} isn't a registered person (rig gateway human list lists who's registered).`
-      : `↩ Reply if needed: rig queue create --destination ${senderLabel}${meta?.replyToQitem ? ` --human-intent update --reply-to ${meta.replyToQitem}` : ""} --summary "<one line>" --body "..." --verify`
+      : meta?.replyToQitem
+        ? `↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination ${senderLabel} --human-intent update --reply-to ${meta.replyToQitem} --summary "<one line>" --body "..." --verify`
+        : `↩ Reply if needed: rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
+    : meta?.senderIssuedConversation === true
+      ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${senderLabel} --summary "<one line>" --body "..." --verify`
     : personAddress === UNATTRIBUTED_PERSON
       ? `↩ ${senderLabel} names no person: a reply there asks no one. It waits on Steering and in the Feed, and OpenRig reports it as undeliverable. To ask the person back, use their registered address (rig gateway human list lists who's registered).`
     : isHumanSeatSessionRef(personAddress)
-      ? `↩ Reply if needed: rig queue create --destination ${senderLabel} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`
+      ? `↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination ${senderLabel} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`
       : meta?.senderReachable === false
         ? `↩ No reply by rig send: ${senderLabel} has no session.`
         : `↩ Reply: rig send ${senderLabel} "..."`;
@@ -295,7 +314,14 @@ or join this shell to a seat so its sends carry the seat's name
   eval "$(rig attach --self --rig <rigId> --node <logicalId> --print-env)"
 
 The two-step send pattern (paste text, wait, submit Enter) is handled
-automatically. By default a send is REFUSED only on POSITIVE evidence the target
+automatically. A typed message to a Claude Code seat counts as sent when Claude
+reports taking it (for a seat whose hooks don't report, when its input box no
+longer shows the message). If OpenRig's own text is still in the box, it
+presses Enter again, at most twice, and --verify's check can send one more
+guarded Enter. When OpenRig can't confirm, a send on this host reads "Typed
+into <seat>, unconfirmed: …" instead of "Sent to <seat>"; a plain send still
+exits 0. Look with rig capture before any resend. By default a send is
+REFUSED only on POSITIVE evidence the target
 is at an interactive prompt or permission block (so a message can never
 select/approve another agent's prompt). When the target's activity CANNOT be
 determined (unknown / missing / stale telemetry) the send PROCEEDS with an
@@ -541,7 +567,7 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
       if (refuseEmptyMessage(payload, "send", Boolean(opts.json), Boolean(opts.dangerouslyInteract))) return;
       // Send/broadcast header (ruling 03c35295): a directed `rig send` is a DM — stamp it at send-time
       // (Sent: MM-DD HH:MMZ) so transcripts are timestamped; the To line stays the single recipient.
-      const outboundText = raw ? payload : wrapSendBody(senderSession, session, payload, { stampISO: new Date().toISOString() });
+      const outboundText = raw ? payload : wrapSendBody(senderSession, session, payload, { stampISO: new Date().toISOString(), senderIssuedConversation: isIssuedConversationSender(senderSession) });
       let res: { status: number; data: Record<string, unknown> };
       try {
         res = await client.post<Record<string, unknown>>("/api/transport/send", {
@@ -616,7 +642,9 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
         return;
       }
 
-      console.log(`Sent to ${session}`);
+      // #14: a typed message the daemon couldn't confirm the agent took says so first; the advisory below says why.
+      console.log(res.data["submission"] === "unconfirmed"
+        ? `Typed into ${session}, unconfirmed: OpenRig couldn't confirm the agent took it.` : `Sent to ${session}`);
       if (res.data["envelopeOmitted"]) console.log(exactTextNote(session));
       printContextNotices(console.log);
       // OPR.0.4.3.28 correction — an `unknown`-telemetry send now PROCEEDS with a non-blocking
@@ -971,7 +999,7 @@ async function runHttpHostSend(
       ? `${senderSession}@${selfHostId}`
       : senderSession;
   const raw = Boolean(opts.raw || opts.dangerouslyInteract);
-  const outboundText = raw ? text : wrapSendBody(originSender, session, text, { stampISO: new Date().toISOString() });
+  const outboundText = raw ? text : wrapSendBody(originSender, session, text, { stampISO: new Date().toISOString(), senderIssuedConversation: isIssuedConversationSender(senderSession) });
 
   const result = await runRemoteHttpOp(host.id, "POST", "/api/transport/send", {
     session, text: outboundText, exactText: raw ? undefined : text, verify: opts.verify, force: opts.force, waitForIdleMs,

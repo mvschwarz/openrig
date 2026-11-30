@@ -407,9 +407,11 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     const rename = vi.spyOn(fs, "renameSync");
     try {
       const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
-      adapter.ensureContextCollector({ cwd });
-      adapter.ensureContextCollector({ cwd });
       const dest = path.join(cwd, ".openrig/context-collector.cjs");
+      adapter.ensureContextCollector({ cwd });
+      // An identical copy is left alone, so the second poll copies only because the seat's copy went missing.
+      fs.rmSync(dest);
+      adapter.ensureContextCollector({ cwd });
       expect(rename).toHaveBeenCalledTimes(2);
       expect(rename).toHaveBeenCalledWith(expect.any(String), dest);
       expect(copy).toHaveBeenCalledTimes(2);

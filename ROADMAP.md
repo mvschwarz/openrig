@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.7.23
+## Released in 0.7.26
 
-[0.7.23 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.23): OpenRig 0.7.23 is a patch for teams that reach past one computer, and for recovery that says what it did. A seat connected to a hub can send requests to its peers there and get the answers back as local work. Codex seats explain sign-in and restart in place on a Mac. `rig start --last` names any rig it leaves out. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
+[0.7.26 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.26): OpenRig 0.7.26 is a patch with two aims: a person's first OpenRig team gets to its first useful result in their own Claude Code or Codex conversation, and a busy daemon keeps answering. The openrig plugin can bring team questions and results into your own Claude Code conversation; in Codex, your agent can read results sent to your conversation's address. Some questions and results still don't reach a conversation, and the release notes' known issues say when. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
 
 ## How to help
 
@@ -34,8 +34,6 @@ tie. Feel free to coordinate on the issue first.
 
 ## Reliability and everyday use
 
-- **Draft-aware delivery** (#48): automated sends wait while someone is typing in a seat, or a seat can be set to
-  inbox-only.
 - **A host-aware resource budget for seats** (#80).
 - **Predictable `rig up` over a stopped rig with the same name.**
 - **Codex seats that leave a repository's tracked `AGENTS.md` alone** (related: #64).

@@ -9,7 +9,8 @@
 // again that the seat is still opted in, that a row was queued for the arm's own occupant, and that the guard doesn't hold
 // it now; a row the bridge can't deliver goes to typed delivery, where the guard decides. A waiter's ack records that it
 // handed the message to Claude's hook, not that Claude read or acted on it. A seat whose bridge has no live arm (never
-// armed, expired, its waiter gone, or a turn past its bound) gets today's typed delivery, with a warning.
+// armed, expired, its waiter gone, or a turn past its bound) gets today's typed delivery, with a warning; a person's
+// turn its waiter expired during still waits for its Stop, within the turn bound.
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
@@ -69,6 +70,9 @@ interface BridgeReceipt {
   /** An automatic delivery (a queue wake that wasn't sent explicitly): a rig's delivery drain holds it, as it holds the
    *  typed path's. A direct send isn't automatic, and passes a drain as a typed direct send does. */
   automatic?: boolean;
+  /** OpenRig's automatic retry of a message held for a draft (#3991): a drain holds it too, as its pass does on the typed
+   *  path. It isn't a queue wake, so it doesn't end when a queue row is claimed, closed or moved. */
+  heldRetry?: boolean;
   armId?: string;
   batchId?: string;
   claimedAt?: string;
@@ -76,7 +80,7 @@ interface BridgeReceipt {
   ackedAt?: string;
 }
 interface QueuedRow { outboxId: string; body: string; senderSession: string; sessionName: string; auditPointer: string | null; queuedAt: string;
-  occupant: string | null; admission: HookBridgeAdmission | null; automatic: boolean }
+  occupant: string | null; admission: HookBridgeAdmission | null; automatic: boolean; heldRetry: boolean }
 
 export type HookBridgeEvent = Extract<RigEvent, { type: `transport.hook_bridge_${string}` }>;
 
@@ -130,6 +134,7 @@ export class HookBridge {
   /** Whether a queue wake still applies (QueueRepository's current-wake predicate, which the typed path also checks):
    *  set by the transport when the queue attaches. */
   wakeApplicable?: (entries: readonly QueueWakeFacts[]) => boolean;
+  wakeFenced?: (qitemId: string) => boolean;
 
   constructor(readonly db: Database.Database, private readonly deps: {
     now?: () => number;
@@ -197,14 +202,29 @@ export class HookBridge {
   }
 
   /** Whether the bridge can take a message now: a waiter polled within the bound and its seat is idle or its turn is
-   *  within the turn bound; or no waiter polls and the seat is in a turn the bridge waits on, within the turn bound. */
+   *  within the turn bound; or no waiter polls and the seat is in a turn the bridge waits on, within the turn bound: its
+   *  own wake's turn, one running when the daemon restarted, or a person's turn its armed waiter expired during. */
   live(nodeId: string): boolean {
     const seat = this.seats.get(nodeId);
     if (!seat) return false;
     const now = this.now();
     const turnWithinBound = now - seat.turnSince < HOOK_BRIDGE_TURN_BOUND_MS;
     if (seat.arm && now - seat.arm.lastPollAt < HOOK_BRIDGE_LIVE_BOUND_MS && (seat.turn === "idle" || turnWithinBound)) return true;
-    return (seat.turn === "woken" || seat.turn === "unknown") && turnWithinBound;
+    if ((seat.turn === "woken" || seat.turn === "unknown") && turnWithinBound) return true;
+    // A person's turn UserPromptSubmit recorded on an opted-in seat isn't handed to typing when the waiter that was armed
+    // for it expires mid-turn: the turn's Stop arms a new waiter, which delivers at the boundary (#3270). The bound still
+    // counts from the turn's start, so with no Stop the fallback types at the bound. `expiredAt` is set only while no
+    // waiter has armed since the expiry; a turn that began after it, or in the same millisecond (which can't be ordered),
+    // or an idle seat's expiry, is typed as before.
+    return turnWithinBound && this.expiredUserTurnDeadline(nodeId) !== null;
+  }
+
+  /** The original deadline of an opted-in user turn whose armed waiter expired. */
+  private expiredUserTurnDeadline(nodeId: string): number | null {
+    const seat = this.seats.get(nodeId);
+    if (!seat || seat.turn !== "user" || seat.expiredAt === null || seat.turnSince >= seat.expiredAt) return null;
+    const pref = this.preference(nodeId);
+    return pref?.desired === true && pref.armedGeneration !== null ? seat.turnSince + HOOK_BRIDGE_TURN_BOUND_MS : null;
   }
 
   /** Why the bridge can't take a message now, for the fallback's warning. */
@@ -225,11 +245,12 @@ export class HookBridge {
   /** Queue a send for the seat's bridge: outbox rows in send order, bound to the occupant, with the admission the guard
    *  decided on, delivered at its next turn boundary. Called under the seat's guard lease. */
   deposit(target: HookBridgeTarget, sessionName: string, text: string, opts: { actorSession?: string | null; auditPointer?: string; urgent?: unknown;
-    identityProvenance?: string | null; identityPrincipal?: string | null; admission?: HookBridgeAdmission; queueWake?: boolean; drainExempt?: boolean }, ids: string[]) {
+    identityProvenance?: string | null; identityPrincipal?: string | null; admission?: HookBridgeAdmission; queueWake?: boolean; drainExempt?: boolean;
+    retryAdmission?: () => boolean }, ids: string[]) {
     const outbox = new OutboxHandler(this.db);
     const queuedAt = new Date(this.now()).toISOString();
     const receipt: BridgeReceipt = { channel: HOOK_BRIDGE_CHANNEL, state: "queued", queuedAt, ...(opts.admission ? { admission: opts.admission } : {}),
-      ...(opts.queueWake && !opts.drainExempt ? { automatic: true } : {}) };
+      ...(opts.queueWake && !opts.drainExempt ? { automatic: true } : {}), ...(opts.retryAdmission ? { heldRetry: true } : {}) };
     // An id already settled (delivered, failed, held elsewhere) isn't queued again, and isn't reported queued: null, and
     // nothing changed, so the send takes the path a reused id takes without the bridge.
     const settled = this.db.prepare("SELECT 1 FROM outbox_entries WHERE outbox_id = ? AND delivery_state NOT IN ('pending', 'sending')");
@@ -259,27 +280,28 @@ export class HookBridge {
     return rows.map((r) => {
       const receipt = JSON.parse(r.guard_delivery) as BridgeReceipt;
       return { outboxId: r.outbox_id, body: r.body, senderSession: r.sender_session, sessionName: r.destination_session, auditPointer: r.audit_pointer, queuedAt: receipt.queuedAt,
-        occupant: (JSON.parse(r.guard_binding) as HookBridgeTarget).occupant ?? null, admission: receipt.admission ?? null, automatic: receipt.automatic === true };
+        occupant: (JSON.parse(r.guard_binding) as HookBridgeTarget).occupant ?? null, admission: receipt.admission ?? null, automatic: receipt.automatic === true,
+        heldRetry: receipt.heldRetry === true };
     });
   }
 
-  /** Whether a rig's delivery drain holds this queued row now: an automatic delivery to a seat whose rig is drained. A
-   *  drain read that fails delivers and says so, as the drain's own admission does. */
+  /** Whether a rig's delivery drain holds this queued row now: an automatic delivery (a wake, or a held message's retry)
+   *  to a seat whose rig is drained. A drain read that fails delivers and says so, as the drain's own admission does. */
   private drainHolds(row: QueuedRow): boolean {
-    if (!row.automatic || !this.deps.drained) return false;
+    if (!(row.automatic || row.heldRetry) || !this.deps.drained) return false;
     try { return this.deps.drained(row.sessionName); } catch (error) {
       console.error(`[hook-bridge] ${row.sessionName}'s delivery drain couldn't be read; delivering:`, error);
       return false;
     }
   }
 
-  /** An automatic wake whose queue row no longer wants it (claimed, closed, moved, superseded): the typed path refuses it
-   *  (draft_wake_superseded), so the bridge ends it not delivered rather than hand it over. An explicit notice and a
-   *  direct send aren't automatic, so this never applies to them. */
+  /** The transfer fence applies to every row-bound wake, even explicit notices. Only automatic wakes also expire
+   *  when the row is claimed, closed or moved. */
   private superseded(row: QueuedRow): boolean {
-    if (!row.automatic || !this.wakeApplicable) return false;
-    try { return !this.wakeApplicable([{ outboxId: row.outboxId, auditPointer: row.auditPointer, destinationSession: row.sessionName }]); }
-    catch (error) {
+    try {
+      if (row.auditPointer && this.wakeFenced?.(row.auditPointer)) return true;
+      return row.automatic && this.wakeApplicable?.([{ outboxId: row.outboxId, auditPointer: row.auditPointer, destinationSession: row.sessionName }]) === false;
+    } catch (error) {
       console.error(`[hook-bridge] ${row.sessionName}'s queue wake couldn't be read; delivering:`, error);
       return false;
     }
@@ -330,6 +352,7 @@ export class HookBridge {
     for (const { node_id: nodeId } of rows) {
       const generation = this.preference(nodeId)?.armedGeneration ?? null;
       const live = this.live(nodeId);
+      const turnDeadline = live ? null : this.expiredUserTurnDeadline(nodeId);
       const ids: string[] = [];
       let reason: string | null = null;
       for (const row of this.current(nodeId)) {
@@ -337,7 +360,9 @@ export class HookBridge {
         // notice) passes it, in its own order, as on the typed path.
         if (this.drainHolds(row)) continue;
         const why = this.undeliverable(nodeId, row, generation);
-        const stale = !live && this.now() - Date.parse(row.queuedAt) >= HOOK_BRIDGE_LIVE_BOUND_MS;
+        // A message admitted just before this turn's deadline must not add another live-bound wait after it.
+        const stale = !live && ((turnDeadline !== null && this.now() >= turnDeadline)
+          || this.now() - Date.parse(row.queuedAt) >= HOOK_BRIDGE_LIVE_BOUND_MS);
         if (!why && !stale) break; // keep send order: what's behind a deliverable row waits with it
         ids.push(row.outboxId);
         reason ??= why ?? this.unavailable(nodeId);

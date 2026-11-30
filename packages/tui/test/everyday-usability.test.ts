@@ -73,9 +73,10 @@ describe("registry-backed command completion", () => {
     const { snapshot, view } = fixture();
     const h = snapshot.hosts[0]!; const r = h.rigs[0]!;
     const a = r.pods[0]!.agents[0]!;
-    snapshot.hosts.push({ ...h, name: "second-host" });
+    snapshot.hosts.push({ ...h, name: "second-host", rigs: [{ ...r, pods: [{ ...r.pods[0]!, agents: [a] }] }] });
     const candidates = completeCommand("agent ", { snapshot, state: view.get() }).candidates;
     expect(candidates).not.toContain(a.name);
+    expect(candidates).toContain(r.pods[0]!.agents[1]!.name);
     for (const name of candidates) { view.dispatch(parseCommand(`agent ${name}`)); expect(view.get().lastError).toBeNull(); }
   });
   it("does not complete unavailable commands in recovery", () => {
@@ -148,6 +149,13 @@ describe("named local time", () => {
     for (const bad of [null, "", "nonsense", "2026-01-15T20:00:00", "2026-13-15T20:00:00Z", "2026-02-30T20:00:00Z", "2026-01-15T24:00:00Z"]) expect(displayTime(bad)).toBe("time unknown");
     expect(resolveTimeZone("Mars/Olympus")).toMatchObject({ timeZone: "America/Los_Angeles", warning: expect.stringContaining("invalid") });
     expect(displayTime("2026-07-15T20:00:00Z", "Mars/Olympus")).toContain("fallback");
+  });
+  it("refreshes the formatter and fallback notice when the requested zone changes", () => {
+    const stamp = "2026-01-15T20:00:00Z";
+    expect(displayTime(stamp, "UTC")).toBe("2026-01-15 20:00:00 UTC");
+    expect(displayTime(stamp, "Mars/Olympus")).toBe("2026-01-15 12:00:00 PST (timezone fallback)");
+    expect(displayTime(stamp)).toBe("2026-01-15 12:00:00 PST");
+    expect(displayTime(stamp, "UTC")).toBe("2026-01-15 20:00:00 UTC");
   });
   it("uses the chosen zone in workflow, health and Recent", () => {
     const { snapshot } = fixture(); const ts = "2026-07-15T20:00:00Z";
