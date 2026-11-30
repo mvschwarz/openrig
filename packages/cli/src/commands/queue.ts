@@ -1172,13 +1172,15 @@ function resolveCurrentSession(explicit: string | undefined, optionName: string)
 
 /** For a verb whose actor is the seat's own identity (the X-OpenRig-Session header the CLI sets from managed identity),
  *  where the named flag is deprecated and ignored: the error names what actually sets the actor, never the flag. */
-function requireSeatSession(ignoredFlag: string): string | undefined {
+function requireSeatSession(ignoredFlag: string, personAnswer = false): string | undefined {
   const session = resolveSenderSession();
   if (session) return session;
 
-  console.error(`OPENRIG_SESSION_NAME is not set, so there's no seat to act as, and reconciled tmux pane metadata does not resolve one. Run this from a managed seat, or set ` +
-    `OPENRIG_SESSION_NAME to the seat's session name (for example dev-impl@my-rig). --${ignoredFlag} is ignored: the ` +
-    "actor is the seat's own identity.");
+  console.error(`OPENRIG_SESSION_NAME is not set, so there's no seat to act as, and reconciled tmux pane metadata does not resolve one. Run this from a managed seat. --${ignoredFlag} is ignored: the ` +
+    "actor is the seat's own identity." +
+    (personAnswer ? " If the ask is addressed to you as a person, answer as yourself through an MCP connection bound to you " +
+      "(see 'A person answering the team's questions through their assistant' in docs/reference/hosted-members.md), " +
+      "the TUI (rig tui, then attention) or Steering." : ""));
   process.exitCode = 1;
   return undefined;
 }
@@ -1866,7 +1868,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
     .option("--answered-at <iso>", "When the person answered, only if known")
     .option("--json", "JSON output for agents")
     .action(async (qitemId: string, opts: { attributedTo: string; channel: string; text: string; questionId?: string; optionId?: string; answeredAt?: string; json?: boolean }) => {
-      if (!requireSeatSession("actor")) return;
+      if (!requireSeatSession("actor", true)) return;
       const { json, ...submission } = opts;
       await withClient(getDeps(), async (client) => {
         const res = await client.post<{ replyQitemId: string | null; unanswered: string[] }>(`/api/queue/${encodeURIComponent(qitemId)}/relayed-answer`, submission);
@@ -1992,7 +1994,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // P21: the resolver is DERIVED from the seat env (X-OpenRig-Session, stamped by DaemonClient) —
       // --actor is deprecated + ignored. The pre-check verifies the env (the header source); else the
       // daemon returns 400 actor_required (no seat identity to record; P18 retired the 401 refusal).
-      if (!requireSeatSession("actor")) return;
+      if (!requireSeatSession("actor", true)) return;
       const deps = getDeps();
       const bearer = opts.bearer ?? process.env.OPENRIG_AUTH_BEARER_TOKEN;
       await withClient(deps, async (client) => {
