@@ -48,7 +48,8 @@ Use when you need to ask a quick question or give a teammate context that does n
 carry handoff semantics. **NOT for durable work.** NOT for state that must survive
 across turns. The message lands in the target's pane; there is no durable queue
 record. The CLI prints `Sent to ...`, or `Typed into <seat>, unconfirmed: …` when it can't confirm a
-Claude Code seat took it (and `Verified: yes/no` with `--verify`); read
+Claude Code seat took it (and `Verified: yes/no` with `--verify`). For an unconfirmed one, look with
+`rig capture <seat>` before any resend (below); otherwise read
 the receipt and move on.
 
 Example:
