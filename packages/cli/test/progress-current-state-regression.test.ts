@@ -7,6 +7,13 @@ it("preserves an indented following heading and its body", () => {
 });
 
 describe("current-state heading", () => {
+  it.each([" ", "  ", "   "])("updates an existing heading with %j indentation", (indent) => {
+    const input = `# Progress\n\n${indent}## Current state\n\nOld\n\n## Outcomes\n\nKeep\n`;
+    const result = setCurrentState(input, "Ready");
+    expect(result.content).toBe(input.replace("Old", "Ready"));
+    expect(setCurrentState(result.content, "Ready")).toEqual({ content: result.content, changed: false });
+  });
+
   it("preserves closing hashes, unrelated sections, and repeated updates", () => {
     const input = "# Progress\n\n## Current state ##\n\nOld\n\n## Other\n\nKeep\n";
     const first = setCurrentState(input, "Ready");
