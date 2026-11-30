@@ -607,7 +607,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // it timed out while the fork ran.
       this.autoLaunches.set(binding.nodeId, {
         binding, token: forkSessionId, inPlace: opts.inPlace === true, shellInvocation,
-        executable: managed?.executable, scriptLaunch: managed?.executableIsScript,
+        executable: managed?.executable ?? binding.claudeExecutable ?? undefined, scriptLaunch: managed?.executableIsScript,
       });
       // As with a fresh launch, nothing is read back from Claude's session files: a same-name
       // file can belong to an earlier occupant or another seat sharing the config directory.
