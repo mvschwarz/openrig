@@ -1,7 +1,8 @@
 // A note another seat adds to an agent seat's open row goes into that row's history, and doesn't wake the seat. The
 // update's reply says so to whoever wrote it, and names the two routes that do reach the owner: a message, or a queue
 // item of its own. It says nothing for the owner's own notes (under any of its addresses), OpenRig's bookkeeping, a closed
-// row, a row a person's conversation, an outside address or a terminal owns, or a row the owner's own work is parked on.
+// row, a row a person's conversation, an outside address or a terminal owns, or a row the owner's own work waits on with
+// a repeating wait, which the note makes due. A real seat on a rig named `system` is told, as any writer is.
 // It speaks only about the owner: a wait another seat has parked on the row still wakes that seat.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
@@ -95,6 +96,14 @@ describe("a note on another agent seat's open row says it doesn't wake that seat
     expect(repo.noteLeavesOwnerUnwoken(id, WRITER)).toBe(OWNER);
   });
 
+  it("tells a real seat on a rig named system, which isn't OpenRig's bookkeeping", async () => {
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-system', 'system')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-ops-lead', 'rig-system', 'ops.lead', 'claude-code', '/tmp')").run();
+    const id = await row();
+    expect(noteAdvice(await note(id, "ops-lead@system"))).toEqual([{ code: "note_without_wake", qitemId: id, owner: OWNER, message: advice(id) }]);
+    for (const actor of ["stuck-sweep@system", "watchdog@system"]) expect(repo.noteLeavesOwnerUnwoken(id, actor)).toBeNull();
+  });
+
   it("says nothing on a closed row", async () => {
     const id = await row();
     repo.update({ qitemId: id, actorSession: OWNER, state: "done", closureReason: "no-follow-on" });
@@ -115,12 +124,21 @@ describe("a note on another agent seat's open row says it doesn't wake that seat
     expect(noteAdvice(await note(id, WRITER))).toEqual([]);
   });
 
-  it("says nothing when the owner's own work is parked on the row, since its park is how it hears", async () => {
+  it("says nothing when the owner's own work waits on the row with a repeating wait, which the note makes due", async () => {
     const id = await row();
     const work = await row(OWNER, OWNER);
-    repo.update({ qitemId: work, actorSession: OWNER, state: "blocked", blockedOn: id });
+    await repo.update({ qitemId: work, actorSession: OWNER, state: "blocked", blockedOn: id,
+      wakeAfterSeconds: 300, wakeMaxSeconds: 2400, wakeMessage: "the key answer" });
     expect(noteAdvice(await note(id, WRITER))).toEqual([]);
   });
+
+  it.each([["a plain park", {}], ["a one-shot timer", { wakeAfterSeconds: 600 }]] as const)(
+    "still tells the writer when the owner's work waits on the row with %s, which a note doesn't move", async (_label, wake) => {
+      const id = await row();
+      const work = await row(OWNER, OWNER);
+      await repo.update({ qitemId: work, actorSession: OWNER, state: "blocked", blockedOn: id, ...wake });
+      expect(noteAdvice(await note(id, WRITER))).toEqual([{ code: "note_without_wake", qitemId: id, owner: OWNER, message: advice(id) }]);
+    });
 
   it("says nothing for a state change or a summary alone", async () => {
     const id = await row();

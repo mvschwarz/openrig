@@ -6995,20 +6995,30 @@ export class QueueRepository {
    *  Null when there's nothing to say:
    *  - the row is closed;
    *  - its owner isn't an agent seat (a person, a conversation and a terminal each have their own routes);
-   *  - the writer is that seat under any of its addresses, or OpenRig itself;
-   *  - the owner's own work is parked on this row, since that park is how it hears about the row. */
+   *  - the writer is that seat under any of its addresses, or OpenRig itself (a seat on a rig named `system` isn't);
+   *  - the owner's own work waits on this row with a repeating wait, which a note makes due. */
   noteLeavesOwnerUnwoken(qitemId: string, actorSession: string): string | null {
     const row = this.getById(qitemId);
     if (!row || !isBlockerLive(row.state)) return null;
     const owner = row.destinationSession;
-    if (isOpenRigSender(actorSession) || actorSession.endsWith("@system")) return null;
+    if (isOpenRigSender(actorSession) || (actorSession.endsWith("@system") && !this.isTopologySeat(actorSession))) return null;
     if (this.isPersonAddress(owner) || this.isIssuedConversation(owner) || this.isSelfRoutedConversation(owner)
       || !this.isTopologySeat(owner) || isTerminalSeat(this.db, physicalSessionName(this.db, owner))) return null;
     const ownerAddresses = [...new Set([owner, ...this.resolveSessionAddresses(owner)])];
     if (ownerAddresses.includes(actorSession) || this.resolveSessionAddresses(actorSession).some((a) => ownerAddresses.includes(a))
       || physicalSessionName(this.db, actorSession) === physicalSessionName(this.db, owner)) return null;
-    if (this.db.prepare(`SELECT 1 FROM queue_items WHERE blocked_on = ? AND state = 'blocked'
-      AND destination_session IN (${ownerAddresses.map(() => "?").join(", ")}) LIMIT 1`).get(qitemId, ...ownerAddresses)) return null;
+    const parked = new Set((this.db.prepare(`SELECT qitem_id FROM queue_items WHERE blocked_on = ? AND state = 'blocked'
+      AND destination_session IN (${ownerAddresses.map(() => "?").join(", ")})`).all(qitemId, ...ownerAddresses) as Array<{ qitem_id: string }>)
+      .map((r) => r.qitem_id));
+    // The waits a note makes due are the ones refreshQueueWaits picks: active, with this row as blocker. A plain park or a
+    // one-shot timer doesn't move on a note.
+    if (parked.size > 0 && (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).listActiveContaining(JSON.stringify(qitemId))
+      .some((job) => {
+        try {
+          const wait = JSON.parse(job.specYaml).context?.queue_wait;
+          return wait?.blocker === qitemId && parked.has(wait.qitemId);
+        } catch { return false; }
+      })) return null;
     return owner;
   }
 

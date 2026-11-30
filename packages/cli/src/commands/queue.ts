@@ -14,7 +14,7 @@ import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer }
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
-import { buildWriteReceipt, compactOutputEnabled, type ReceiptContext } from "../queue-receipt.js";
+import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
@@ -1848,8 +1848,9 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
             return;
           }
           // The canonical row's fields win; the write's own advisories (a park with no wake) come only with its response.
+          // A --host note's advice names commands for that host's daemon; the writer runs them here, so they carry --host.
           const advisories = (res.data as { advisories?: unknown } | null)?.advisories;
-          const row = Array.isArray(advisories) ? { ...verified.row, advisories } : verified.row;
+          const row = Array.isArray(advisories) ? noteAdvisoriesForHost({ ...verified.row, advisories }, target.remote) : verified.row;
           await printQueueItemResult(target.client, qitemId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           return;
         }
