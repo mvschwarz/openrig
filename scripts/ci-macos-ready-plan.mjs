@@ -116,14 +116,15 @@ export async function reconcileMacosPackageTests(eventName, event, runId, api, l
     list(`/actions/workflows/${current.workflow_id}/runs?event=${runEvent}&${query}`, "workflow_runs")))).flat();
   if (pullRequestRun) {
     if (!Number.isFinite(Date.parse(current.created_at))) return placeholder("this run's start time is unknown");
-    // The latest pull_request run decides: a later one means the head changed (or the PR reopened) after this run.
-    const later = (await list(`/actions/workflows/${current.workflow_id}/runs?event=pull_request&created=${encodeURIComponent(`>=${current.created_at}`)}`,
-      "workflow_runs")).filter(run => isThisPR(run) && run.id > current.id);
-    if (later.length) return placeholder(`a later run (${later[0].id}) decides for this pull request's head`);
     const approved = approvalOfHead(await list(`/pulls/${number}/reviews`), head, current.created_at);
     if (!approved) {
       return placeholder(`no maintainer approval of ${head} came after this run was created; approve the head, then approve or re-run this run`);
     }
+    // The latest pull_request run decides: a later one means the head changed (or the PR reopened) after this run.
+    // Listed after the approval read, so a head that moved, was approved and came back created a run this list sees.
+    const later = (await list(`/actions/workflows/${current.workflow_id}/runs?event=pull_request&created=${encodeURIComponent(`>=${current.created_at}`)}`,
+      "workflow_runs")).filter(run => isThisPR(run) && run.id > current.id);
+    if (later.length) return placeholder(`a later run (${later[0].id}) decides for this pull request's head`);
     plan = { eligible: true, reason: `approval ${approved.id} of the current head ${head}`, head, matrix: MACOS_ENTRIES };
   } else {
     const review = await api(`/pulls/${number}/reviews/${event.review.id}`);

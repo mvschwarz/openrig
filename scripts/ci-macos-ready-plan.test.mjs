@@ -534,3 +534,25 @@ test("the real planner entry point tests an approved pull_request head, and a fa
   assert.deepEqual(JSON.parse(failed.output.matrix).map(e => e.check), [PLACEHOLDER_CHECK]);
   assert.match(failed.out, /::warning::.*no approval was read.*HTTP 503/);
 });
+
+test("a head that moves away, is approved and comes back while the run plans reports the placeholder", async () => {
+  // A, then B pushed and approved, then A again: GitHub can re-anchor B's approval to A. Whichever of the two reads
+  // (the reviews, or the later runs) comes first sees the world before that; every read after it sees the end state.
+  const runs = [], reviews = [];
+  const f = fixture({ current: prRun(200), runs, reviews });
+  let moved = false;
+  const api = async (path, method) => {
+    const result = await f.api(path, method);
+    if (!moved && (path.startsWith("/pulls/7/reviews") || path.includes("created="))) {
+      moved = true;
+      runs.push(prRun(300, OLDER), prRun(400, HEAD));
+      reviews.push(reviewAt(350));
+    }
+    return result;
+  };
+  const plan = await reconcileMacosPackageTests("pull_request", pullRequestEvent(), 200, api, () => {});
+  assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK]);
+  // Once the approval and B's run are both on record, the later run blocks it.
+  const settled = planPullRequest({ reviews: [reviewAt(350)], runs: [prRun(300, OLDER), prRun(400, HEAD)] });
+  assert.match((await settled.result).reason, /later run \(300\)/);
+});
