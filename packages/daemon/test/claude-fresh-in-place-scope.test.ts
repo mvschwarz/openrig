@@ -25,7 +25,7 @@ function fixture() {
   return { adapter, capturePaneScreen, capturePaneContent, getPaneCommand, getPanePid, listProcesses };
 }
 const launch = (adapter: ClaudeCodeAdapter, opts: Partial<Parameters<RuntimeAdapter["launchHarness"]>[1]> = {}) =>
-  adapter.launchHarness(binding, { name: "seat", freshInPlace: true, ...opts });
+  adapter.launchHarness(binding, { name: "seat", inPlace: true, ...opts });
 
 function ownProcess(pid = 101): NativeProcessRow[] {
   const startedAt = "Mon Oct 19 21:30:00 2026";
@@ -54,7 +54,7 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     const f = fixture();
     if (mode === "ordinary-fresh") await f.adapter.launchHarness(binding, { name: "seat" });
     if (mode === "resume") await launch(f.adapter, { resumeToken: token });
-    if (mode === "fork") await launch(f.adapter, { forkSource: { kind: "native_id", value: token } });
+    if (mode === "fork") await f.adapter.launchHarness(binding, { name: "seat", forkSource: { kind: "native_id", value: token } });
     expect(await f.adapter.checkReady(binding)).toEqual({ ready: true });
     expect(f.capturePaneScreen).not.toHaveBeenCalled();
   });
@@ -65,6 +65,25 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     const changed = { ...binding, [field]: field === "launchGeneration" ? 8 : "changed" };
     expect(await f.adapter.checkReady(changed)).toEqual({ ready: true });
     expect(f.capturePaneScreen).not.toHaveBeenCalled();
+  });
+
+  it("waits for the configured classic fork to draw its own frame", async () => {
+    const f = fixture();
+    const executable = "/opt/fixture/renamed-agent";
+    const forkBinding = { ...binding, claudeExecutable: executable };
+    const parent = "11111111-1111-4111-8111-111111111111";
+    const startedAt = "Mon Oct 19 21:30:00 2026";
+    f.listProcesses.mockReturnValue([
+      { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt },
+      { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: "renamed-agent",
+        command: `${executable} --resume ${parent} --fork-session --session-id ${token} --name seat`, startedAt },
+    ]);
+    expect(await f.adapter.launchHarness(forkBinding, {
+      name: "seat", inPlace: true, forkSource: { kind: "native_id", value: parent },
+    })).toMatchObject({ ok: true, resumeToken: token });
+    expect(await f.adapter.checkReady(forkBinding)).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    f.capturePaneScreen.mockResolvedValue("Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ accept edits on");
+    expect(await f.adapter.checkReady(forkBinding)).toEqual({ ready: true });
   });
 
   it.each([null, "", "  "])("waits for a current frame even when its own process is running (%s)", async screen => {

@@ -951,7 +951,8 @@ rig provider account remove budget --provider claude
 - A label is your name for a reference, not proof of the login a running seat uses.
 
 **The plan.** `rig provider assign my-rig --provider claude --account work` prints one row per seat of that provider,
-and changes nothing. The rig is named by its id, or by a name only one rig has: a name two rigs share is refused with
+and changes nothing. Rows are in case-sensitive seat-address order, as are a shared Codex home's peers, with rig id
+breaking ties. Codex homes use the same case-sensitive path order. The rig is named by its id, or by a name only one rig has: a name two rigs share is refused with
 both ids (`rig_ambiguous`), and nothing is done. A switch or restart reaches a seat by its session name, so a seat
 that name doesn't reach alone (another rig with the same name and member has it, or an archived one does) is refused
 with `seat_name_shared`, and no restart command is printed for it. In this run, team-dev and team-qa are running on the default login, and team-review has its own
@@ -1888,17 +1889,20 @@ later takes them at the next poll; once
 the agent can act again, the ones it kept stop saying that no capable recipient was established.
 Otherwise existing notices keep their destination when the topology changes.
 
-A `delegates_to` edge also decides routing. A seat with one `delegates_to` parent sends its stuck-row findings and
-recovery to that parent; a seat with several sends them to its declared `escalates_to` destination, or keeps the
-existing fallback. A finding about work the seat has claimed goes to the seat first, and on to that route when the seat
-can't act on it or leaves the task unanswered for 30 minutes by default (see
-[Edge types: Queue escalation](edge-types.md#queue-escalation)). A person's top-level Slack message in the rig's
-mapped channel goes to the rig's representative, its one delegation root, unless that channel names an `inbound`
-seat; with no single root it goes to Slack's inbound destination. When an added or removed edge changes either, the
-receipt says what moved in `routing`:
-`orchestrator: {seat, from, to}` and `representative: {from, to}`, where `null` is none. The plain output
-prints a `routing:` line for each. A change that moves nothing has no `routing`, and `--plan` doesn't
-preview it.
+A `delegates_to` edge also decides routing. With exactly one delegation parent, a seat's stuck-row
+findings and recovery use that parent's recorded session, or retain the existing fallback if it has
+none. Otherwise they use an eligible `escalates_to` destination or the existing fallback. A finding
+about work the seat has claimed goes to the seat first, and on to that route when the seat can't act
+on it or leaves the task unanswered for 30 minutes by default (see [Edge types: Queue
+escalation](edge-types.md#queue-escalation)). A person's top-level Slack message in the rig's mapped
+channel goes to the rig's representative, its one delegation root, unless that channel names an
+`inbound` seat; with no single root it goes to Slack's inbound destination. When an added or removed
+edge changes either, the receipt says what moved in `routing`: `orchestrator: {seat, from, to}` and
+`representative: {from, to}`. For `orchestrator`, `null` means no recovery owner resolves at that
+moment: the sole parent has no recorded session, or there is no single parent and no eligible
+`escalates_to` destination resolves. The existing fallback is retained. For `representative`, `null`
+means none. The plain output prints a `routing:` line for each. A change that moves nothing has no
+`routing`, and `--plan` doesn't preview it.
 
 Changes are persisted immediately and included in `rig export`. Existing snapshots
 remain unchanged, and restore reads the **selected snapshot's edges**. To restore

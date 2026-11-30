@@ -842,7 +842,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // single-host bind; wildcard/absent → loopback) so seats post to a reachable
   // address — a hardcoded 127.0.0.1 breaks an explicit tailnet/hostname bind.
   const resolvedActivityHookUrl = activityHookUrl ?? deriveActivityUrl(openRigHost, openRigPort);
-  writeActivityEndpointFile(OPENRIG_HOME, { baseUrl: resolvedActivityHookUrl, token: resolvedActivityHookToken });
+  // Beside them, the command that runs this daemon's own `rig`: an app whose PATH has no `rig`, such as Claude Desktop's
+  // Code tab with OpenRig in a folder only a terminal's profile adds, runs it through the openrig plugin.
+  const { pairedRigCommand } = await import("./domain/seat-launch-environment.js");
+  writeActivityEndpointFile(OPENRIG_HOME, { baseUrl: resolvedActivityHookUrl, token: resolvedActivityHookToken, rigCommand: pairedRigCommand() ?? undefined });
   const startupSettings = new ContextPackSettingsStore().resolveConfig();
   const providerAuthEnv = collectAllowlistedProviderAuthEnv(
     startupSettings.recoveryProviderAuthEnvAllowlistRaw,

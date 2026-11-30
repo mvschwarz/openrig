@@ -1,4 +1,5 @@
 import { terminalSafeText } from "../terminal-safe-text.js";
+import { columnIndex, columns } from "../visual-layout.js";
 import type { HostNode } from "../types.js";
 
 export function sanitizeHostDisplayName(value: string): string {
@@ -31,13 +32,9 @@ export function hostReachabilitySuffix(host: HostNode): string {
 export function hostExplorerLabel(host: HostNode, width: number): string {
   const suffix = hostReachabilitySuffix(host);
   const name = displayName(host);
-  const room = width - host.name.length - suffix.length - 3; // " · "
+  const room = width - columns(host.name) - columns(suffix) - 3; // " · "
   if (!name || room < 1) return host.name + suffix;
-  if (name.length <= room) return `${host.name} · ${name}${suffix}`;
-  let clipped = "";
-  for (const char of name) {
-    if (clipped.length + char.length > room - 1) break;
-    clipped += char;
-  }
+  if (columns(name) <= room) return `${host.name} · ${name}${suffix}`;
+  const clipped = name.slice(0, columnIndex(name, room - 1));
   return `${host.name} · ${clipped}…${suffix}`;
 }

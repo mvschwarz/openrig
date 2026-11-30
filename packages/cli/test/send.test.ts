@@ -601,6 +601,30 @@ describe("Send CLI", () => {
     expect(logs.join("\n")).not.toContain("typed, never submitted");
   });
 
+  it.each([false, true])("fan-out distinguishes an unconfirmed submission from a reported one (verify: %s)", async verify => {
+    const client = {
+      post: vi.fn(async (route: string) => {
+        if (route === "/api/transport/broadcast") return { status: 200, data: {
+          total: 2, sent: 2, failed: 0, results: [
+            { sessionName: "worker@test", ok: true, submission: "reported" },
+            { sessionName: "sibling@test", ok: true, submission: "unconfirmed", envelopeOmitted: true },
+          ],
+        } };
+        if (route === "/api/transport/capture") return { status: 500, data: { error: "capture unavailable" } };
+        throw new Error("unexpected request");
+      }),
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client })
+      .parseAsync(["node", "rig", "send", "--to", "worker@test,sibling@test", "hello", ...(verify ? ["--verify"] : [])]));
+    expect(logs.join("\n")).toContain("worker@test: sent");
+    const uncheckedDetail = verify ? " (effect UNCHECKED: capture unavailable — transport verdict only)" : "";
+    expect(logs).toContain("Typed into sibling@test, unconfirmed: OpenRig couldn't confirm the agent took it." + uncheckedDetail);
+    expect(logs).toContain("Note: sent as exact text, without the From/To envelope, because sibling@test is a terminal seat.");
+    expect(logs.join("\n")).not.toContain("sibling@test: sent");
+    expect(logs).toContain("1/2 delivered, 1 submission-unconfirmed");
+    expect(exitCode ?? 0).toBe(0);
+  });
+
   it("fan-out text output keeps each recipient's own advisory, such as unreadable input", async () => {
     const unreadable = "Input could not be read and was not cleared; this send may join or submit existing text.";
     const client = {
