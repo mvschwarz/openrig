@@ -13,7 +13,6 @@ import { shellQuote } from "../cross-host-executor.js";
 import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
-import { CONVERSATION_KEY_TAG_PREFIX, conversationKey, conversationKeyTag } from "@openrig/daemon/conversation-key";
 import { omittedReadField, readView } from "../read-view.js";
 import { buildWriteReceipt, compactOutputEnabled, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
@@ -44,9 +43,13 @@ export interface DeliveryVerifyDeps {
 /** Tags a caller gave for a row, less any `conversation-key:` tag: that key is OpenRig's own record of which conversation
  *  handed work over (slice 15), which the openrig plugin's hooks read, so only the key this command derives is recorded. A
  *  given one (another conversation's, copied off a row) is dropped, never refused. */
-function withoutConversationKeys(tags: string[]): string[] {
-  return tags.filter((tag) => !tag.startsWith(CONVERSATION_KEY_TAG_PREFIX));
+function withoutConversationKeys(tags: string[], prefix: string): string[] {
+  return tags.filter((tag) => !tag.startsWith(prefix));
 }
+
+/** The conversation key lives in the hook bridge script, about 60 KB of CommonJS that Node reads for its exports at every
+ *  load. Only the verbs that record or drop a key load it, so `rig queue list` and `rig queue show` start without it. */
+const conversationKeys = () => import("@openrig/daemon/conversation-key");
 
 export interface QueueDeps extends StatusDeps {
   deliveryVerify?: DeliveryVerifyDeps;
@@ -1491,8 +1494,9 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       // openrig plugin's hooks find it in OpenRig's own record and wake the conversation when a task arrives there. No key
       // (not run from Claude Code or Codex), no tag: nothing wakes, and no other conversation reads the address.
       const local = hostResolved.hostId === undefined || hostResolved.hostId === "local";
-      const key = opts.returnRoute?.trim() === "auto" && local ? (deps.conversationKey ?? conversationKey)() : null;
-      const merged = [...withoutConversationKeys([...fromFlags, ...fromTagsArg]), ...(key ? [conversationKeyTag(key)] : [])];
+      const keys = await conversationKeys();
+      const key = opts.returnRoute?.trim() === "auto" && local ? (deps.conversationKey ?? keys.conversationKey)() : null;
+      const merged = [...withoutConversationKeys([...fromFlags, ...fromTagsArg], keys.CONVERSATION_KEY_TAG_PREFIX), ...(key ? [keys.conversationKeyTag(key)] : [])];
       const seen = new Set<string>();
       const dedupedTags = merged.filter((t) => { if (seen.has(t)) return false; seen.add(t); return true; });
       const tags = dedupedTags.length > 0 ? dedupedTags : undefined;
@@ -2083,7 +2087,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       const explicitTags = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
       const gateTags = opts.gate ? [`gate:${opts.gate}`] : [];
       // The new item keeps the work's return route, so it takes no conversation's key from here (only OpenRig records one).
-      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags]);
+      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags], (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX);
       const seenTags = new Set<string>();
       const dedupedTags = mergedTags.filter((t) => { if (seenTags.has(t)) return false; seenTags.add(t); return true; });
       const tags = dedupedTags.length > 0 ? dedupedTags : undefined;
@@ -2191,7 +2195,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       const explicitTags = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
       const gateTags = opts.gate ? [`gate:${opts.gate}`] : [];
       // The new item keeps the work's return route, so it takes no conversation's key from here (only OpenRig records one).
-      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags]);
+      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags], (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX);
       const seenTags = new Set<string>();
       const dedupedTags = mergedTags.filter((t) => { if (seenTags.has(t)) return false; seenTags.add(t); return true; });
       const tags = dedupedTags.length > 0 ? dedupedTags : undefined;
