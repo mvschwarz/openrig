@@ -2297,11 +2297,18 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       // A polling member's notice goes where its rows' findings went: the person, else their creator when they share one,
       // else the operator agent. With none, it stays with the member, which reads it when it next checks. A parent's
       // notice uses the same parent/default receiver/person rule as an unclaimed reminder, without a creator override.
-      const recipientFor = (creators: string[]): string => {
-        if (parent) return unclaimedReminderRecipient(deps.db, deps.queueRepo, seat, null);
-        if (!polled) return seat;
-        const distinct = [...new Set(creators)];
-        return noWakeRecipient(seat, distinct.length === 1 ? distinct[0]! : null).seat ?? seat;
+      const recipientFor = (creators: string[]): string | null => {
+        try {
+          if (parent) return unclaimedReminderRecipient(deps.db, deps.queueRepo, seat, null);
+          if (!polled) return seat;
+          const distinct = [...new Set(creators)];
+          return noWakeRecipient(seat, distinct.length === 1 ? distinct[0]! : null).seat ?? seat;
+        } catch (err) {
+          const message = `unclaimed-backlog notice for ${parent ? `${seat}, to its delegation parent ${parent},` : seat} not routed: ${err instanceof Error ? err.message : String(err)}`;
+          log(`[stuck-sweep] ${message}`);
+          failedCreates.push(message);
+          return null;
+        }
       };
       /** Files a notice and wakes its recipient; its id, or null when deferred or when the create failed (reported in failedCreates). */
       const fileNotice = async (text: { summary: string; body: string }, recipient: string, creators: string[] = []): Promise<string | null> => {
@@ -2444,11 +2451,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // agent and the member see any of the rows.
         // Reuse this refile-before-close path when a standing parent's notice no longer reaches an acting owner.
         // A notice someone already handed elsewhere keeps that custody.
-        const parentRecipient = parent && parentNow(seat) === parent && last.destination_session === parent ? recipientFor([]) : null;
+        const selectParent = parent && parentNow(seat) === parent && last.destination_session === parent;
+        const parentRecipient = selectParent ? recipientFor([]) : null;
+        if (selectParent && parentRecipient === null) continue;
         if ((parentRecipient !== null && parentRecipient !== parent)
           || (polled && last.destination_session !== seat && !seesAnyRow(last.destination_session)
             && standsFor.some((r) => r.from !== last.destination_session))) {
           const recipient = parentRecipient ?? recipientFor(standsFor.map((r) => r.from));
+          if (recipient === null) continue;
           if (!(await fileNotice(backlogText(standsFor), recipient, standsFor.map((r) => r.from)))) continue;
           await deps.queueRepo.update({
             qitemId: last.qitem_id,
@@ -2503,7 +2513,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         heldBack.set(tag, new Set(current.map((c) => c.row.qitemId)));
         continue;
       }
-      const filed = await fileNotice(backlogText(current.map(backlogRow)), recipientFor(current.map((c) => c.row.sourceSession)),
+      const recipient = recipientFor(current.map((c) => c.row.sourceSession));
+      if (recipient === null) continue;
+      const filed = await fileNotice(backlogText(current.map(backlogRow)), recipient,
         current.map((c) => c.row.sourceSession));
       if (filed && parent) await foldInto(filed, seat, parent, current.map((c) => c.row.qitemId));
     }

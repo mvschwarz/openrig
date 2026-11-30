@@ -148,22 +148,52 @@ describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", ()
       expect(send).not.toHaveBeenCalled();
     });
 
-    it("reports unavailable person selection without creating a false notice, and retries", async () => {
-      const { send } = recipients("terminal", "terminal");
-      const human = vi.spyOn(humanSelection, "workflowHumanDestination").mockImplementation(() => {
-        throw new humanSelection.WorkflowHumanDestinationError({ state: "unavailable" }, "person selection unavailable");
-      });
+    it.each(["missing", "ambiguous", "unavailable", "registry-unavailable"].flatMap(state =>
+      [false, true].map(standing => ({ state, standing }))))("C1 isolates $state selection failure (standing: $standing) and keeps later seats working", async ({ state, standing }) => {
+      const { send } = recipients(standing ? "codex" : "terminal", "terminal");
       const row = await work("dev1@lane");
-      for (let attempt = 0; attempt < 2; attempt++) {
-        expect(await sweep()).toMatchObject({ outcome: "failed", error: expect.stringContaining("person selection unavailable") });
-        expect(queue.list({ limit: 1000 }).filter(item => item.tags?.includes(parentBacklogTag("owner@lane", "dev1@lane")))).toHaveLength(0);
+      if (standing) {
+        await sweep();
+        db.prepare("UPDATE nodes SET runtime = 'terminal' WHERE logical_id = 'coord.owner'").run();
       }
-      expect(send).not.toHaveBeenCalled();
+      const old = findingsTo("owner@lane")[0];
+      const oldStored = old ? db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(old.qitemId) : null;
+      const parent = seat("healthy", "lead", "lead@healthy");
+      const child = seat("healthy", "child", "child@healthy");
+      rigs.addEdge(parent.rig.id, parent.node.id, child.node.id, "delegates_to");
+      const sessions = new SessionRegistry(db);
+      for (const entry of [parent, child]) sessions.updateBinding(entry.node.id, { tmuxSession: entry.session });
+      await work(child.session, 80);
+      const events: string[] = [];
+      send.mockClear();
+      send.mockImplementation(async (destination: string) => { events.push(destination); return { ok: true, verified: true }; });
+      const human = vi.spyOn(humanSelection, "workflowHumanDestination").mockImplementation(() => {
+        events.push("selection failed");
+        throw new humanSelection.WorkflowHumanDestinationError({ state }, `person selection ${state}`);
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await sweep();
+        const [healthy] = findingsTo(parent.session);
+        expect(findingsTo(parent.session)).toHaveLength(1);
+        expect(healthy!.lastNudgeResult).toBe("verified");
+        expect(result).toMatchObject({ outcome: "failed", error: expect.stringContaining(
+          `unclaimed-backlog notice for dev1@lane, to its delegation parent owner@lane, not routed: person selection ${state}`) });
+        expect(result.findings).toContainEqual(expect.objectContaining({ kind: "unclaimed-backlog", findingQitemId: healthy!.qitemId }));
+        expect(findingsTo("owner@lane")).toHaveLength(standing ? 1 : 0);
+        expect(findingsTo("receiver@lane")).toHaveLength(0);
+        if (old) expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(old.qitemId)).toEqual(oldStored);
+      }
+      expect(events[0]).toBe("selection failed");
+      expect(events.indexOf(parent.session)).toBeGreaterThan(0);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]![0]).toBe(parent.session);
       expect(queue.getById(row.qitemId)!.state).toBe("pending");
       human.mockReturnValue("owner@external");
       expect((await sweep()).outcome).toBe("findings");
       await sweep();
       expect(findingsTo("owner@external")).toHaveLength(1);
+      expect(findingsTo(parent.session)).toHaveLength(1);
+      expect(send).toHaveBeenCalledTimes(1);
     });
   });
 
