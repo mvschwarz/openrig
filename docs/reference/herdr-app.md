@@ -228,8 +228,10 @@ tools under [Install](https://github.com/dannykeane/herdr-rig-panels#install).
    { "layout:my-layout": { "cmd-shift-m": "layout.toggle:missions", "cmd-shift-t": "layout.toggle:team" } }
    ```
 
-   If you open OpenRig views from this layout, the panels come along into its Rig layout: add the same keys under
-   `"layout:rig"` too, choosing keys that don't clash with the `rig-strip` keys under [Set up](#set-up).
+   OpenRig builds its Rig layout from the layout that was showing the first time you opened a view in this app home,
+   and keeps using that layout after that, even once every view is closed. If that was `my-layout`, the panels come
+   along into the Rig layout: add the same keys under `"layout:rig"` too, choosing keys that don't clash with the
+   `rig-strip` keys under [Set up](#set-up). If it was another layout, the Rig layout doesn't show the panels.
 
 3. **Optional: answer from Missions.** Without the `person.key` or `person.identity` setting, Answer is off and the
    panels change nothing in OpenRig. To have Missions record your answer on the ask itself, make a grant bound to you
