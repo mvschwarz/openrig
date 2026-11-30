@@ -1934,6 +1934,7 @@ describe("Send CLI", () => {
     // "characterization" while it is an intentional RED is exactly the kind of
     // stale label this slice keeps finding elsewhere.
     it("R7b RED: fan-out REAL down fails honestly too — target-specific connection error, exit 1, no restart line, and the same remediation as single-seat", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -1988,6 +1989,7 @@ describe("Send CLI", () => {
     });
 
     it("R7d RED: fan-out --json transport failure emits exactly one parseable stdout JSON envelope, empty stderr, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -2066,6 +2068,7 @@ describe("Send CLI", () => {
     });
 
     it("R7f: fan-out HUMAN transport failure keeps stdout empty (mirror of R7d) — stderr-only remediation, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
