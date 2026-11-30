@@ -86,6 +86,44 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     expect(await f.adapter.checkReady(forkBinding)).toEqual({ ready: true });
   });
 
+  // The continuation's other launches run the seat's configured executable too, so their records name it, as #3751's fork does.
+  const renamed = "/opt/fixture/renamed-agent";
+  const renamedProcess = (args: string): NativeProcessRow[] => {
+    const startedAt = "Mon Oct 19 21:30:00 2026";
+    return [
+      { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt },
+      { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: "renamed-agent", command: `${renamed} ${args}`, startedAt },
+    ];
+  };
+
+  it("waits for a configured classic in-place launch to draw its own frame", async () => {
+    const f = fixture();
+    const configured = { ...binding, claudeExecutable: renamed };
+    f.listProcesses.mockReturnValue(renamedProcess(`--session-id ${token} --name seat`));
+    expect(await f.adapter.launchHarness(configured, { name: "seat", inPlace: true })).toMatchObject({ ok: true, resumeToken: token });
+    expect(await f.adapter.checkReady(configured)).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    f.capturePaneScreen.mockResolvedValue("Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ accept edits on");
+    expect(await f.adapter.checkReady(configured)).toEqual({ ready: true });
+  });
+
+  it("resumes a configured classic continuation at its headerless prompt", async () => {
+    const f = fixture();
+    const configured = { ...binding, claudeExecutable: renamed };
+    f.getPaneCommand.mockResolvedValue("renamed-agent");
+    f.capturePaneContent.mockResolvedValue("Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)");
+    f.listProcesses.mockReturnValue(renamedProcess(`--resume ${token} --name seat`));
+    expect(await f.adapter.launchHarness(configured, { name: "seat", inPlace: true, resumeToken: token }))
+      .toMatchObject({ ok: true, resumeToken: token, launchedProcess: { pid: 101 } });
+  });
+
+  it.each(["fresh", "resume", "fork"] as const)("a %s launch returns the configured executable it ran, and none without one", async mode => {
+    const opts = { name: "seat", inPlace: true, ...(mode === "resume" ? { resumeToken: token } : {}),
+      ...(mode === "fork" ? { forkSource: { kind: "native_id" as const, value: "11111111-1111-4111-8111-111111111111" } } : {}) };
+    expect(await fixture().adapter.launchHarness(binding, opts)).not.toHaveProperty("launchedExecutable");
+    expect(await fixture().adapter.launchHarness({ ...binding, claudeExecutable: renamed }, opts))
+      .toMatchObject({ ok: true, launchedExecutable: { path: renamed, isScript: false } });
+  });
+
   it.each([null, "", "  "])("waits for a current frame even when its own process is running (%s)", async screen => {
     const f = fixture();
     f.listProcesses.mockReturnValue(ownProcess());

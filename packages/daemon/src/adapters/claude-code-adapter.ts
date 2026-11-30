@@ -479,8 +479,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       } catch (error) { return { ok: false, error: (error as Error).message }; }
     }
     // #2341 / #2985: the frozen executable the launch runs, so a later proof of it (the handover recovery) proves it as
-    // readiness does; a fork launch included.
-    const launchedExecutable = managed ? { launchedExecutable: { path: managed.executable, isScript: managed.executableIsScript === true } } : {};
+    // readiness does; a fork launch included. A classic launch runs the seat's configured executable when it has one
+    // (#3751): the realpath observed from the running Claude, never a script.
+    const recordedExecutable = managed?.executable ?? binding.claudeExecutable ?? undefined;
+    const launchedExecutable = recordedExecutable
+      ? { launchedExecutable: { path: recordedExecutable, isScript: managed?.executableIsScript === true } } : {};
     let wrapperPrefix = "";
     if (!managed && binding.claudeExecutable && binding.launchWrapper?.length) {
       if (!this.seatLaunchEnvironment) return { ok: false, error: "launch_wrapper support unavailable; no agent started." };
@@ -607,7 +610,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // it timed out while the fork ran.
       this.autoLaunches.set(binding.nodeId, {
         binding, token: forkSessionId, inPlace: opts.inPlace === true, shellInvocation,
-        executable: managed?.executable ?? binding.claudeExecutable ?? undefined, scriptLaunch: managed?.executableIsScript,
+        executable: recordedExecutable, scriptLaunch: managed?.executableIsScript,
       });
       // As with a fresh launch, nothing is read back from Claude's session files: a same-name
       // file can belong to an earlier occupant or another seat sharing the config directory.
@@ -658,7 +661,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
 
     const launch = { binding, token: opts.resumeToken ?? generatedSessionId!,
-      inPlace: opts.inPlace === true && !opts.resumeToken, executable: managed?.executable,
+      inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
       scriptLaunch: managed?.executableIsScript } as
       { binding: NodeBinding; token: string; inPlace?: boolean; executable?: string; scriptLaunch?: boolean; fingerprint?: string; process?: ClaudeLaunchedProcess };
     this.autoLaunches.set(binding.nodeId, launch);
