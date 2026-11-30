@@ -1888,13 +1888,15 @@ later takes them at the next poll; once
 the agent can act again, the ones it kept stop saying that no capable recipient was established.
 Otherwise existing notices keep their destination when the topology changes.
 
-A `delegates_to` edge also decides routing. A seat's stuck-row findings and recovery go to its most
-recently started parent. A person's top-level Slack message in the rig's mapped channel goes to the rig's
+A `delegates_to` edge also decides routing. With exactly one delegation parent, a seat's stuck-row
+findings and recovery use that parent. Otherwise they use an eligible `escalates_to` destination or the
+existing fallback. A person's top-level Slack message in the rig's mapped channel goes to the rig's
 representative, its one delegation root, unless that channel names an `inbound` seat; with no single root it
 goes to Slack's inbound destination. When an added or removed edge changes either, the receipt says what
 moved in `routing`:
-`orchestrator: {seat, from, to}` and `representative: {from, to}`, where `null` is none. The plain output
-prints a `routing:` line for each. A change that moves nothing has no `routing`, and `--plan` doesn't
+`orchestrator: {seat, from, to}` and `representative: {from, to}`. For `orchestrator`, `null` means no
+topology-selected recovery owner, so the existing fallback is retained; for `representative`, it means none.
+The plain output prints a `routing:` line for each. A change that moves nothing has no `routing`, and `--plan` doesn't
 preview it.
 
 Changes are persisted immediately and included in `rig export`. Existing snapshots

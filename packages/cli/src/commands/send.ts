@@ -1052,7 +1052,8 @@ async function runHttpHostSend(
     console.log(`Retained for ${session}; not delivered. ${data["warning"] ?? ""}`);
     return;
   }
-  console.log(`Sent to ${session}`);
+  console.log(data["submission"] === "unconfirmed"
+    ? `Typed into ${session}, unconfirmed: OpenRig couldn't confirm the agent took it.` : `Sent to ${session}`);
   if (data["envelopeOmitted"]) console.log(exactTextNote(session));
   printRemoteUsageLimit(data, console.log);
   const advisory = data["warning"] as string | undefined;
