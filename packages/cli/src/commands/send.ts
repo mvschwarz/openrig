@@ -1281,9 +1281,9 @@ async function runFanOutSend(params: {
         console.log(`${r.sessionName}: staged, not consumed — ${effectHumanLines(ec, r.sessionName).slice(-1)[0]}`);
       }
     } else {
-      const detail = ec && !ec.checked ? ` (effect UNCHECKED: ${ec.why} — transport verdict only)`
-        : r.envelopeOmitted ? " as exact text, without the From/To envelope (terminal seat)" : "";
-      console.log(submissionReceipt(r.sessionName, r.submission, `${r.sessionName}: sent${detail}`));
+      const detail = ec && !ec.checked ? ` (effect UNCHECKED: ${ec.why} — transport verdict only)` : "";
+      console.log(submissionReceipt(r.sessionName, r.submission, `${r.sessionName}: sent`) + detail);
+      if (r.envelopeOmitted) console.log(exactTextNote(r.sessionName));
       if (r.submission === "unconfirmed") typedUnconfirmedCount++;
     }
     printNotice(r);

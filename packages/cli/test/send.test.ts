@@ -617,7 +617,9 @@ describe("Send CLI", () => {
     const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client })
       .parseAsync(["node", "rig", "send", "--to", "worker@test,sibling@test", "hello", ...(verify ? ["--verify"] : [])]));
     expect(logs.join("\n")).toContain("worker@test: sent");
-    expect(logs).toContain("Typed into sibling@test, unconfirmed: OpenRig couldn't confirm the agent took it.");
+    const uncheckedDetail = verify ? " (effect UNCHECKED: capture unavailable — transport verdict only)" : "";
+    expect(logs).toContain("Typed into sibling@test, unconfirmed: OpenRig couldn't confirm the agent took it." + uncheckedDetail);
+    expect(logs).toContain("Note: sent as exact text, without the From/To envelope, because sibling@test is a terminal seat.");
     expect(logs.join("\n")).not.toContain("sibling@test: sent");
     expect(logs).toContain("1/2 delivered, 1 submission-unconfirmed");
     expect(exitCode ?? 0).toBe(0);
