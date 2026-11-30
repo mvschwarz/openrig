@@ -314,7 +314,12 @@ or join this shell to a seat so its sends carry the seat's name
   eval "$(rig attach --self --rig <rigId> --node <logicalId> --print-env)"
 
 The two-step send pattern (paste text, wait, submit Enter) is handled
-automatically. By default a send is REFUSED only on POSITIVE evidence the target
+automatically. A typed message to a Claude Code seat counts as sent when Claude
+reports taking it; if OpenRig's own text is still in the input box, it presses
+Enter again, at most twice. When OpenRig can't confirm, the result reads
+"Typed into <seat>, unconfirmed: …" instead of "Sent to <seat>"; a plain send
+still exits 0. Look with rig capture before any resend. By default a send is
+REFUSED only on POSITIVE evidence the target
 is at an interactive prompt or permission block (so a message can never
 select/approve another agent's prompt). When the target's activity CANNOT be
 determined (unknown / missing / stale telemetry) the send PROCEEDS with an
