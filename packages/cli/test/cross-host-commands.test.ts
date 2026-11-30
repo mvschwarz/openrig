@@ -3,8 +3,9 @@ import { sendCommand, type SendDeps } from "../src/commands/send.js";
 import { captureCommand, type CaptureDeps } from "../src/commands/capture.js";
 import { psCommand, type PsDeps } from "../src/commands/ps.js";
 import { whoamiCommand, type WhoamiDeps } from "../src/commands/whoami.js";
+import { providerCommand } from "../src/commands/provider.js";
 import type { CrossHostResult, RunCrossHostCommandOpts } from "../src/cross-host-executor.js";
-import type { HostRegistryLoadResult } from "../src/host-registry.js";
+import type { HostEntry, HostRegistryLoadResult } from "../src/host-registry.js";
 
 // Capture stdout / stderr / exitCode for command actions.
 interface CapturedOutput {
@@ -525,6 +526,43 @@ describe("ps --host (cross-host short-circuit)", () => {
     expect(process.exitCode).toBe(1);
   });
 
+  // A remote `rig ps --nodes` that couldn't read one rig exits 3 and prints the rest: that partial result is forwarded
+  // with exit 3, as a local partial read does, whichever way its stderr warning gets classified.
+  const PARTIAL_STDOUT = '{"entries":[{"canonicalSessionName":"dev-impl@alpha"}],"totalNodes":1,"truncated":false,"skippedRigs":[{"rigId":"rB","rigName":"beta","error":"HTTP 503"}]}\n';
+  const PARTIAL_STDERR = 'Warning: failed to fetch nodes for rig "beta" (HTTP 503). List rigs with: rig ps\n';
+  it.each(["remote-command-failed", "remote-daemon-unreachable"] as const)("--nodes: a remote partial read (exit 3, %s) is forwarded with exit 3", async (failedStep) => {
+    const cmd = psCommand(psDeps({
+      run: async () => ({ ok: false, failedStep, stdout: PARTIAL_STDOUT, stderr: PARTIAL_STDERR, remoteExitCode: 3 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--nodes", "-A", "--json"], { from: "user" });
+    expect(captured.stdoutWrites.join("")).toBe(PARTIAL_STDOUT);
+    expect(captured.stdoutLines.join("\n")).not.toContain("cross_host");
+    expect(captured.stderrWrites.join("")).toBe(PARTIAL_STDERR);
+    expect(process.exitCode).toBe(3);
+  });
+
+  it("--nodes: a remote partial read is forwarded in human output too, with exit 3", async () => {
+    const cmd = psCommand(psDeps({
+      run: async () => ({ ok: false, failedStep: "remote-command-failed", stdout: "RIG  SESSION\nalpha  dev-impl@alpha\n", stderr: PARTIAL_STDERR, remoteExitCode: 3 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--nodes", "-A"], { from: "user" });
+    expect(captured.stdoutLines.join("\n")).toContain("[via host=vm-a");
+    expect(captured.stdoutWrites.join("")).toContain("dev-impl@alpha");
+    expect(captured.stderrWrites.join("")).toBe(PARTIAL_STDERR);
+    expect(captured.stderrLines.join("\n")).not.toContain("remote rig command on host=vm-a failed");
+    expect(process.exitCode).toBe(3);
+  });
+
+  it("--nodes: any other remote failure (exit 2) keeps the cross-host error and exit 1", async () => {
+    const cmd = psCommand(psDeps({
+      run: async () => ({ ok: false, failedStep: "remote-command-failed", stdout: "", stderr: "Failed to fetch rig list (HTTP 503)", remoteExitCode: 2 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--nodes", "-A", "--json"], { from: "user" });
+    expect(captured.stdoutLines.join("\n")).toContain('"ok":false');
+    expect(captured.stdoutWrites.join("")).toBe("");
+    expect(process.exitCode).toBe(1);
+  });
+
   it("unknown host id surfaces friendly error with discoverability hint", async () => {
     const cmd = psCommand(psDeps());
     await cmd.parseAsync(["--host", "vm-bogus"], { from: "user" });
@@ -729,5 +767,123 @@ describe("ps --host (cross-host argv forwarding, OPR.0.4.0.34)", () => {
     const capActive: { argv?: readonly string[] } = {};
     await psWithCapture(capActive).parseAsync(["--host", "vm-a", "--active", "--json"], { from: "user" });
     expect(capActive.argv).toContain("--active");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// `rig provider account add|list|remove --host <id>` (#3625)
+// ---------------------------------------------------------------------------
+
+describe("provider account --host (runs on that machine's SSH entry)", () => {
+  const SSH_AND_HTTP: HostRegistryLoadResult = { ok: true, registry: { hosts: [
+    { id: "vm-a", transport: "ssh", target: "vm-a.local" },
+    { id: "vm-http", transport: "http", url: "http://vm-a.local:7433" },
+  ] as HostEntry[] } };
+  let ran: Array<{ host: string; argv: readonly string[]; origin?: string }>;
+  const account = (args: string[], reply: CrossHostResult = { ok: true, failedStep: "none", stdout: "", stderr: "", remoteExitCode: 0 }) => {
+    ran = [];
+    const clientFactory = vi.fn();
+    return providerCommand({ lifecycleDeps: { exists: () => false } as never, clientFactory: clientFactory as never }, {
+      env: { OPENRIG_SESSION_NAME: "dev-core@fleet" },
+      host: {
+        hostRegistryLoader: () => SSH_AND_HTTP,
+        selfHostId: async () => "host-a",
+        crossHostRun: async (entry, argv, opts) => { ran.push({ host: entry.id, argv, origin: opts?.originTriple }); return reply; },
+      },
+    }).parseAsync(["account", ...args], { from: "user" }).then(() => clientFactory);
+  };
+
+  it("add, list and remove send the same command to that machine, as this seat, and never reach the local daemon", async () => {
+    const local = await account(["add", "max-1", "--provider", "claude", "--token-file", "/keys/max-1", "--host", "vm-a"],
+      { ok: true, failedStep: "none", stdout: "Added the claude account max-1: the token file /keys/max-1.\n", stderr: "", remoteExitCode: 0 });
+    expect(ran).toEqual([{ host: "vm-a", argv: ["rig", "provider", "account", "add", "max-1", "--provider", "claude", "--token-file", "/keys/max-1"], origin: "dev-core@fleet@host-a" }]);
+    expect(local).not.toHaveBeenCalled();
+    expect(captured.stdoutWrites.join("")).toContain("Added the claude account max-1");
+    expect(captured.stderrLines).toContain("[via host=vm-a (vm-a.local)]");
+
+    await account(["add", "work", "--provider", "codex", "--codex-home", "/homes/a", "--login", "work", "--json", "--host", "vm-a"]);
+    expect(ran[0]!.argv).toEqual(["rig", "provider", "account", "add", "work", "--provider", "codex", "--codex-home", "/homes/a", "--login", "work", "--json"]);
+    await account(["list", "--provider", "codex", "--json", "--host", "vm-a"]);
+    expect(ran[0]!.argv).toEqual(["rig", "provider", "account", "list", "--provider", "codex", "--json"]);
+    await account(["remove", "max-1", "--provider", "claude", "--host", "vm-a"]);
+    expect(ran[0]!.argv).toEqual(["rig", "provider", "account", "remove", "max-1", "--provider", "claude"]);
+  });
+
+  it("the remote refusal comes back as its own output and exit status", async () => {
+    await account(["add", "open", "--provider", "claude", "--api-key-file", "/keys/open", "--host", "vm-a"],
+      { ok: false, failedStep: "remote-command-failed", stdout: "", stderr: "the API-key file must be private (0600 or 0400) and at most 8192 bytes. Nothing was stored.\n", remoteExitCode: 1 } as CrossHostResult);
+    expect(captured.stderrWrites.join("")).toContain("must be private (0600 or 0400)");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("a lost connection during add or remove is an unknown outcome naming the list to check; during list, a failure", async () => {
+    const lost = { ok: false, failedStep: "ssh-unreachable", sshStderr: "ssh: connect to host: Connection refused" } as CrossHostResult;
+    for (const verb of [["add", "max-1", "--provider", "claude", "--token-file", "/keys/max-1"], ["remove", "max-1", "--provider", "claude"]]) {
+      await account([...verb, "--host", "vm-a"], lost);
+      expect(captured.stderrLines.join("\n")).toContain("remote-outcome-unknown");
+      expect(captured.stderrLines.join("\n")).toContain("rig provider account list --host vm-a --provider claude");
+      captured.stderrLines.length = 0;
+    }
+    await account(["list", "--host", "vm-a"], lost);
+    expect(captured.stderrLines.join("\n")).not.toContain("remote-outcome-unknown");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("status runs on that machine with the same options and output; a lost connection is a plain failure, since it reads", async () => {
+    ran = [];
+    const status = (args: string[], reply?: CrossHostResult) => providerCommand({ lifecycleDeps: { exists: () => false } as never, clientFactory: vi.fn() as never }, {
+      env: { OPENRIG_SESSION_NAME: "dev-core@fleet" },
+      host: { hostRegistryLoader: () => SSH_AND_HTTP, selfHostId: async () => "host-a",
+        crossHostRun: async (entry, argv, opts) => { ran.push({ host: entry.id, argv, origin: opts?.originTriple });
+          return reply ?? { ok: true, failedStep: "none", stdout: "{\"bindings\":[]}\n", stderr: "", remoteExitCode: 0 }; } },
+    }).parseAsync(args, { from: "user" });
+    await status(["status", "--json", "--host", "vm-a"]);
+    expect(ran).toEqual([{ host: "vm-a", origin: "dev-core@fleet@host-a", argv: ["rig", "provider", "status", "--json"] }]);
+    expect(captured.stdoutWrites.join("")).toContain('{"bindings":[]}');
+    ran = [];
+    await status(["status", "--refresh", "--provider", "claude", "--host", "vm-a"]);
+    expect(ran[0]!.argv).toEqual(["rig", "provider", "status", "--refresh", "--provider", "claude"]);
+    captured.stderrLines.length = 0;
+    await status(["status", "--host", "vm-a"], { ok: false, failedStep: "ssh-unreachable", sshStderr: "ssh: connect to host: Connection refused" } as CrossHostResult);
+    expect(captured.stderrLines.join("\n")).not.toContain("remote-outcome-unknown");
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("assign plans on that machine with the same options; a lost connection is a plain failure, since it changes nothing", async () => {
+    ran = [];
+    const plan = (args: string[], reply?: CrossHostResult) => providerCommand({ lifecycleDeps: { exists: () => false } as never, clientFactory: vi.fn() as never }, {
+      env: { OPENRIG_SESSION_NAME: "dev-core@fleet" },
+      host: { hostRegistryLoader: () => SSH_AND_HTTP, selfHostId: async () => "host-a",
+        crossHostRun: async (entry, argv, opts) => { ran.push({ host: entry.id, argv, origin: opts?.originTriple });
+          return reply ?? { ok: true, failedStep: "none", stdout: "", stderr: "", remoteExitCode: 0 }; } },
+    }).parseAsync(args, { from: "user" });
+    await plan(["assign", "fleet", "--provider", "codex", "--account", "team", "--include-overrides", "--account-home", "/prepared", "--json", "--host", "vm-a"]);
+    expect(ran).toEqual([{ host: "vm-a", origin: "dev-core@fleet@host-a",
+      argv: ["rig", "provider", "assign", "fleet", "--provider", "codex", "--account", "team", "--include-overrides", "--account-home", "/prepared", "--json"] }]);
+    captured.stderrLines.length = 0;
+    await plan(["assign", "fleet", "--provider", "claude", "--account", "max-2", "--host", "vm-a"],
+      { ok: false, failedStep: "ssh-unreachable", sshStderr: "ssh: connect to host: Connection refused" } as CrossHostResult);
+    expect(captured.stderrLines.join("\n")).not.toContain("remote-outcome-unknown");
+    expect(process.exitCode).toBe(1);
+
+    // Applying changes seats there: it forwards the digest, and a lost connection is an unknown outcome naming the plan,
+    // which shows each seat's last result.
+    ran = [];
+    await plan(["assign", "fleet", "--provider", "claude", "--account", "max-2", "--apply", "--plan", "0123456789ab", "--host", "vm-a"]);
+    expect(ran[0]!.argv).toEqual(["rig", "provider", "assign", "fleet", "--provider", "claude", "--account", "max-2", "--apply", "--plan", "0123456789ab"]);
+    captured.stderrLines.length = 0;
+    await plan(["assign", "fleet", "--provider", "claude", "--account", "max-2", "--apply", "--plan", "0123456789ab", "--host", "vm-a"],
+      { ok: false, failedStep: "ssh-unreachable", sshStderr: "ssh: connect to host: Connection refused" } as CrossHostResult);
+    expect(captured.stderrLines.join("\n")).toContain("remote-outcome-unknown");
+    expect(captured.stderrLines.join("\n")).toContain("rig provider assign fleet --provider claude --account max-2 --host vm-a");
+  });
+
+  it("an HTTP entry can't run it, and a bad option is refused here; neither runs anything", async () => {
+    await account(["list", "--host", "vm-http"]);
+    expect(ran).toEqual([]);
+    expect(captured.stderrLines.join("\n")).toContain("rig provider account list --host vm-http");
+    await account(["add", "x", "--provider", "claude", "--host", "vm-a"]);
+    expect(ran).toEqual([]);
+    expect(process.exitCode).toBe(1);
   });
 });

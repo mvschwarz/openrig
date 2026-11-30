@@ -205,4 +205,84 @@ describe("OPR.0.5.6.23 member (b) — fork-ingress memberFragment forwards every
     expect(fragment["agent_ref"]).toBe("local:agents/impl");
     expect(fragment["session_source"]).toMatchObject({ mode: "fork", ref: { kind: "native_id", value: "tok-native-1" } });
   });
+
+  async function fork(source: Parameters<RigRepository["addNode"]>[2], stored?: (nodeId: string, rigId: string) => void, status = 201):
+    Promise<{ fragment: Record<string, unknown> | undefined; body: Record<string, unknown> }> {
+    const rig = rigRepo.createRig("src-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { cwd: "/work", agentRef: "local:agents/impl", profile: "default", ...source });
+    stored?.(node.id, rig.id);
+    const sessionId = ulid();
+    db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES (?, ?, ?, 'live', ?)")
+      .run(sessionId, node.id, "dev-impl@src-rig", new Date().toISOString());
+    db.prepare("UPDATE sessions SET resume_token = 'tok-native-1', resume_type = ? WHERE id = ?")
+      .run(source?.runtime === "codex" ? "codex_id" : "claude_id", sessionId);
+    const addMember = vi.fn(async () => ({
+      ok: true as const,
+      result: { podId: "p1", podNamespace: "dev", node: { logicalId: "dev.forked", nodeId: "n2", status: "launched" as const, sessionName: "forked@dst" } },
+    }));
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("db" as never, db);
+      c.set("podInstantiator" as never, { addMemberToPod: addMember } as unknown as PodRigInstantiator);
+      await next();
+    });
+    app.route("/api/agent-images", agentImagesRoutes({ specRoots: () => [specRoot] }));
+    const res = await app.request("/api/agent-images/fork", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sourceSession: "dev-impl@src-rig", rigId: "dst-rig", pod: "dev", member: "forked" }),
+    });
+    expect(res.status, await res.clone().text()).toBe(status);
+    return { fragment: addMember.mock.calls[0]?.[2] as Record<string, unknown> | undefined, body: await res.json() as Record<string, unknown> };
+  }
+
+  it("FORK-LAUNCH-SETTINGS: a source seat's effort, advisor, MCP choice, launch wrapper, process limits, status line throttle and env ride the fork", async () => {
+    const { fragment } = await fork({
+      runtime: "claude-code", model: "claude-sonnet-5-5", effort: "high", advisor: "opus", claudeMcp: "none",
+      launchWrapper: ["rtk", "--wrap"], processLimits: { tasksMax: 64, memoryMax: 1073741824 }, statuslineThrottle: 30,
+      env: { SANDBOX_PROFILE: "strict" },
+    });
+    expect(fragment).toMatchObject({
+      model: "claude-sonnet-5-5", effort: "high", advisor: "opus", claude_mcp: "none", launch_wrapper: ["rtk", "--wrap"],
+      process_limits: { tasks_max: 64, memory_max: 1073741824 }, statusline_throttle: 30, env: { SANDBOX_PROFILE: "strict" },
+    });
+  });
+
+  it("FORK-LAUNCH-SETTINGS: a Codex source carries its effort, wrapper, limits and env, and no Claude-only key", async () => {
+    const { fragment } = await fork({
+      runtime: "codex", effort: "low", launchWrapper: ["rtk"], processLimits: { tasksMax: 32 }, env: { CI: "1" },
+      statuslineThrottle: 30,
+    });
+    expect(fragment).toMatchObject({ effort: "low", launch_wrapper: ["rtk"], process_limits: { tasks_max: 32 }, env: { CI: "1" } });
+    for (const key of ["claude_mcp", "statusline_throttle"]) expect(fragment).not.toHaveProperty(key);
+  });
+
+  it("FORK-LAUNCH-SETTINGS: a source's unreadable stored process limit is left out of the fork and named in its response", async () => {
+    const { fragment, body } = await fork({ runtime: "codex", effort: "low", processLimits: { tasksMax: 32 } },
+      (nodeId) => db.prepare("UPDATE nodes SET process_limits = 'broken' WHERE id = ?").run(nodeId));
+    expect(fragment).toMatchObject({ effort: "low" });
+    expect(fragment).not.toHaveProperty("process_limits");
+    expect(body).toMatchObject({ ok: true, processLimitsNote: expect.stringMatching(/^process_limits left out of the fork: Seat .* process_limits/) });
+  });
+
+  it("FORK-LAUNCH-SETTINGS: the successor runs at the effort the source runs at, its own seat choice over its authored effort", async () => {
+    const { fragment } = await fork({ runtime: "codex", effort: "high" },
+      (nodeId) => db.prepare("UPDATE nodes SET effort_choice = 'low' WHERE id = ?").run(nodeId));
+    expect(fragment).toMatchObject({ effort: "low" });
+  });
+
+  it("FORK-LAUNCH-SETTINGS: another seat in the source's rig whose stored record can't be read doesn't fail the fork", async () => {
+    const { fragment } = await fork({ runtime: "codex", effort: "low", env: { CI: "1" } }, (_nodeId, rigId) => {
+      const sibling = rigRepo.addNode(rigId, "dev.other", { runtime: "codex", cwd: "/work" });
+      db.prepare("UPDATE nodes SET launch_wrapper = 'not json' WHERE id = ?").run(sibling.id);
+    });
+    expect(fragment).toMatchObject({ effort: "low", env: { CI: "1" } });
+  });
+
+  it("FORK-LAUNCH-SETTINGS: a source whose own stored launch settings can't be read is refused before any launch, naming why", async () => {
+    const { fragment, body } = await fork({ runtime: "codex", effort: "low" },
+      (nodeId) => db.prepare("UPDATE nodes SET launch_wrapper = 'not json' WHERE id = ?").run(nodeId), 409);
+    expect(fragment).toBeUndefined();
+    expect(body).toMatchObject({ error: "launch_settings_unavailable", message: expect.stringMatching(/launch_wrapper: stored value is not valid JSON/) });
+  });
 });

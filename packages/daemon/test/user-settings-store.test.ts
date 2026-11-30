@@ -48,6 +48,10 @@ function clearEnv(): () => void {
     "OPENRIG_FEED_SUBSCRIPTIONS_AUDIT_LOG",
     "OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED",
     "OPENRIG_RUNTIME_READINESS_TIMEOUT_SECONDS",
+    "OPENRIG_RETENTION_EVENTS_DAYS",
+    "OPENRIG_ONBOARDING_DEFAULT_PACK_ENABLED",
+    "OPENRIG_OUTPUT_REBUILD_RECAPS",
+    "OPENRIG_BUNDLE_SERVICES_ENABLED",
     // Slice 27 — Claude auto-compaction policy env-map.
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_PREPARATION_ROOT",
     "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
@@ -86,6 +90,7 @@ describe("SettingsStore (User Settings v0)", () => {
     restoreEnv = clearEnv();
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(tmpDir, { recursive: true, force: true });
     restoreEnv();
   });
@@ -176,6 +181,12 @@ describe("SettingsStore (User Settings v0)", () => {
       // B6 founder ruling — auto-registration is not default-on.
       "policies.idle_gate_qitem.auto_register",
       "policies.idle_gate_qitem.opt_in_sessions",
+      "policies.seat_scale.enabled",
+      "policies.seat_scale.observe",
+      "policies.seat_scale.idle_threshold_minutes",
+      "policies.seat_scale.max_reaps_per_24h",
+      "policies.seat_scale.protected_rigs",
+      "policies.seat_scale.opt_in_rigs",
       "snapshots.periodic.enabled",
       "snapshots.periodic.interval_seconds",
       "snapshots.periodic.retention_keep",

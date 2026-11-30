@@ -913,6 +913,13 @@ export class RigRepository {
     this.db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), nodeId);
   }
 
+  /** One node, parsed as `getRig` parses it, without reading the rest of its rig. Throws when this node's own stored
+   *  record can't be read, as `getRig` does for it. */
+  getNode(nodeId: string): Node | undefined {
+    const row = this.db.prepare("SELECT * FROM nodes WHERE id = ?").get(nodeId) as NodeRow | undefined;
+    return row ? this.rowToNode(row) : undefined;
+  }
+
   /** Return the durable source for rebuilding a pod-aware seat, if available. */
   getNodeLaunchRecipe(nodeId: string): NodeLaunchRecipe | null {
     if (!this.hasNodeColumn("launch_recipe_json")) return null;

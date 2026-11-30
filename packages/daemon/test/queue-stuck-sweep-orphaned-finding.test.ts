@@ -74,6 +74,20 @@ describe("#3529 orphaned sweep findings", () => {
     expect(queue.getById(row.qitemId)?.state).toBe("pending");
   });
 
+  it("the system handoff preserves a scoped finding's evidence authority", async () => {
+    queue.attachOutbox(new OutboxHandler(db));
+    await work();
+    await sweep();
+    const [original] = openFindings();
+    db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ? WHERE qitem_id = ?")
+      .run("/fixture/chart.png", "[]", original.qitemId);
+    removeRig("archived");
+    await sweep();
+    expect(openFindings()).toEqual([expect.objectContaining({
+      handedOffFrom: original.qitemId, evidenceRef: "/fixture/chart.png", evidenceRefRoots: [],
+    })]);
+  });
+
   it("still selects a handed-off finding whose source rig is deleted before pickup", async () => {
     queue.attachOutbox(new OutboxHandler(db));
     await work();
@@ -161,4 +175,29 @@ describe("#3529 orphaned sweep findings", () => {
     expect(status.snapshot()).toMatchObject({ lastOutcome: "partial", lastError: null, consecutiveFailures: 0, findingsUndelivered: 1, findingsRouted: 1 });
     expect(openFindings()).toEqual([expect.objectContaining({ evidenceRef: `rig queue show ${healthy.qitemId}` })]);
   });
+  it.each([false, true])("routed recovery keeps its route through agent fallback or successor (missing initially=%s)", async (missingInitially) => {
+    queue.attachOutbox(new OutboxHandler(db));
+    const route = "conversation-0123456789ab@kernel";
+    const row = await queue.create({ sourceSession: source, destinationSession: destination, body: "routed work",
+      returnRoute: route, returnRouteBasis: "issued-actor", nudge: false });
+    queue.claim({ qitemId: row.qitemId, destinationSession: destination });
+    const past = new Date(Date.now() - 60 * 60_000).toISOString();
+    const before = new Date(Date.now() - 61 * 60_000).toISOString();
+    db.prepare("UPDATE queue_items SET claimed_at = ?, ts_created = ? WHERE qitem_id = ?").run(past, before, row.qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'").run(past, row.qitemId);
+    db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'created'").run(before, row.qitemId);
+    if (missingInitially) removeRig("archived");
+    await sweep();
+    const [first] = openFindings();
+    expect(first).toMatchObject({ destinationSession: missingInitially ? source : destination,
+      returnRoute: route, returnRouteBasis: "issued-actor" });
+    if (!missingInitially) {
+      removeRig("archived");
+      await sweep();
+      expect(openFindings()).toEqual([expect.objectContaining({ destinationSession: source, handedOffFrom: first!.qitemId,
+        returnRoute: route, returnRouteBasis: "issued-actor" })]);
+    }
+    expect(queue.getById(row.qitemId)?.state).toBe("in-progress");
+  });
+
 });
