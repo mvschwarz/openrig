@@ -36,6 +36,12 @@ without an owner.
   `rig queue block <id> --on external:<what> --wake-after <duration>
   --continuation "<what resumes>"`. It stays yours and reads parked, not
   stalled, and the timer wakes you.
+- **Asking another seat a question, or answering one.** Ask with a queue item
+  addressed to them, and park the work that waits on it (`rig queue block <id>
+  --on <question id>`): their close of that item returns your work with a wake.
+  A note added to a row someone else owns goes into its history and doesn't
+  wake them, so send an answer they need now as a message or as a queue item
+  of its own, not only as a note.
 - **Escalating to the human.** Make the escalation a durable attention
   item, not just a chat message.
 

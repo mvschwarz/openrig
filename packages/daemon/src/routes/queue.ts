@@ -330,6 +330,22 @@ export function queueRoutes(): Hono {
       message: `No wake is set for this park: nothing wakes ${item.destinationSession} on a timer while ${item.qitemId} waits on ${item.blockedOn}. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). When ${item.blockedOn} clears, rig queue resolve ${item.qitemId} --decision <evidence> unparks it.`,
     };
   }
+  /** A note added to another agent seat's open row is recorded in its history, and it doesn't wake that seat. When the
+   *  owner needs it now, a message or a row of its own reaches them, so the reply says so to whoever wrote the note. It
+   *  speaks only about the row's owner: a wait another seat has parked on this row still wakes that seat. Context, not a
+   *  refusal: the note stands, and since it's already written, a read that fails here leaves the reply without the advice
+   *  rather than reporting the note as failed. */
+  function noteWithoutWakeAdvisory(repo: QueueRepository, item: QueueItem, actorSession: string) {
+    let owner: string | null;
+    try { owner = repo.noteLeavesOwnerUnwoken(item.qitemId, actorSession); } catch { return null; }
+    if (!owner) return null;
+    return {
+      code: "note_without_wake",
+      qitemId: item.qitemId,
+      owner,
+      message: `Recorded on ${item.qitemId}'s history. This note does not wake ${owner}. If they need it now, send them a message or create a queue item addressed to them: rig send ${owner} "<message>", or rig queue create --destination ${owner} --summary "<what they need>" --body-file <file>.`,
+    };
+  }
   /** A summary or evidence ref the update asked for but the stored row doesn't carry (a blank one, which isn't stored
    *  because it would erase what the row has, or one the repository couldn't write): read from the stored row, so the
    *  caller is told whatever the reason. */
@@ -1236,7 +1252,9 @@ export function queueRoutes(): Hono {
         evidenceRefRoots: evidenceRefRootsFrom(c),
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
       });
-      const advisories = [body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null, ...unstoredAdvisories(body, item)]
+      const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
+      const advisories = [body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
+        noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item)]
         .filter((advisory) => advisory !== null);
       return c.json({ ...item, ...(advisories.length > 0 ? { advisories } : {}) });
     } catch (err) {

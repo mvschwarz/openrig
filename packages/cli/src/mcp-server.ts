@@ -17,6 +17,7 @@ import { ConfigStore } from "./config-store.js";
 import { readRosters, rosterTeamName, teamPhrase, type RosterMember } from "./commands/roster.js";
 import { mcpPresenceFilePath, readPresence } from "./mcp-presence.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "./queue-artifact.js";
+import { noteAdvisoriesForHost } from "./queue-receipt.js";
 
 /** Endpoint-owned content, delivered beside Core's caller-scoped coordination guidance. */
 export type McpInstructionExtension = {
@@ -2352,9 +2353,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const res = await hostPost(host ? target : { ...target, client: await clientFor(qitemId) }, `/api/queue/${encodeURIComponent(qitemId)}/update`, {
           state, closureReason, closureTarget, summary, evidenceRef, blockedOn, wakeAfterSeconds, transitionNote: note, resolution, reopen,
         });
+        // A note on another host's item gets that daemon's advice; its commands run from here, so they carry the host.
+        const routed = target.remote && res.status < 400 ? { ...res, data: noteAdvisoriesForHost(res.data, target.name) } : res;
         // An external caller's updated item goes through the same projection as show and list.
         const view = externalView(scope);
-        return mapResult(view && res.status < 400 ? { ...res, data: projectForExternal(res.data, view) } : res, undefined, { structured: true });
+        return mapResult(view && routed.status < 400 ? { ...routed, data: projectForExternal(routed.data, view) } : routed, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }

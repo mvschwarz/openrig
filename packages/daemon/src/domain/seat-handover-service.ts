@@ -1532,6 +1532,16 @@ export class SeatHandoverService {
     });
     if (!committed.ok) return fail(committed);
     this.tmuxAdapter.deliveryGuard?.rebindLifecycle(input.node.id);
+    // The seat's tmux session now names the occupant this handover committed, as a runtime switch's commit does,
+    // so a later pane or relaunch there starts as it, not as the predecessor. The running successor already has its
+    // generation in its own environment. Only a launched successor has one reserved (a discovered session has none).
+    // Best-effort: the handover has committed, so a failed write is a warning.
+    let sessionEnvWarning: string | undefined;
+    if (input.occupantGeneration && input.node.runtime) {
+      const written = await this.tmuxAdapter.setRuntimeSwitchEnvironment?.(discovered.tmuxSession, input.node.runtime, input.occupantGeneration)
+        .catch((error: unknown) => ({ ok: false as const, message: error instanceof Error ? error.message : String(error) }));
+      if (written && !written.ok) sessionEnvWarning = `The seat's session environment still names the previous occupant (${written.message}), so a later pane or relaunch in ${discovered.tmuxSession} may start as it.`;
+    }
 
     // B2 (discovered): the successor is an operator-prepared live session we did
     // NOT launch, so no launch token was scraped. Best-effort capture its live
@@ -1563,6 +1573,7 @@ export class SeatHandoverService {
     }
     // #2426: the successor's preparation is named on the result, as a launch names it.
     if (input.launchWarnings?.length && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), ...input.launchWarnings];
+    if (sessionEnvWarning && "result" in committed) committed.result.warnings = [...(committed.result.warnings ?? []), sessionEnvWarning];
     if (input.processLimits && "result" in committed) committed.result.processLimits = input.processLimits;
     return committed;
   }

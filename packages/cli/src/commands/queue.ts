@@ -14,7 +14,7 @@ import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer }
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
-import { buildWriteReceipt, compactOutputEnabled, type ReceiptContext } from "../queue-receipt.js";
+import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
@@ -645,7 +645,11 @@ async function queueReadTarget(deps: QueueDeps, client: DaemonClient, hostId: st
  *  selected daemon has no route that reads another host's queue, and a direct call lets the remote record the actor
  *  as `<seat>@<rig>@<this host>`, the provenance `send --host` gives. Without `--host`, `local`, or a `--host` naming
  *  the selected daemon's own host id, the selected daemon, unchanged. Explicit-only: never `rig host select`. */
-interface QueueHostTarget { client: DaemonClient; options: { headers?: Record<string, string>; timeoutMs?: number }; remote?: string }
+interface QueueHostTarget {
+  client: DaemonClient; options: { headers?: Record<string, string>; timeoutMs?: number }; remote?: string;
+  /** The registry entry `remote` resolved to: its own id, which every `--host` resolves, where `remote` may be a learned self-id. */
+  entry?: string;
+}
 
 async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: string | undefined, write: boolean): Promise<QueueHostTarget | { error: string; message: string }> {
   const remote = remoteHostOf(hostId);
@@ -671,6 +675,7 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
     client,
     options: { ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
     remote,
+    entry: match.host.id,
   };
 }
 
@@ -1848,8 +1853,11 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
             return;
           }
           // The canonical row's fields win; the write's own advisories (a park with no wake) come only with its response.
+          // A --host note's advice names commands for that host's daemon; the writer runs them here, so they carry --host,
+          // naming the registry entry, which send --host and create --host resolve as this update did (a learned self-id
+          // routes queue verbs only; send reads the registry alone).
           const advisories = (res.data as { advisories?: unknown } | null)?.advisories;
-          const row = Array.isArray(advisories) ? { ...verified.row, advisories } : verified.row;
+          const row = Array.isArray(advisories) ? noteAdvisoriesForHost({ ...verified.row, advisories }, target.entry ?? target.remote) : verified.row;
           await printQueueItemResult(target.client, qitemId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           return;
         }

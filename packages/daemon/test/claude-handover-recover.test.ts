@@ -97,6 +97,7 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
       sendKeys: vi.fn(async (...a: unknown[]) => { calls.sendKeys(...a); return { ok: true }; }),
       capturePaneScreen: vi.fn(async () => requested ? freshFrame : `${oldFrame}\n❯ `),
       capturePaneContent: vi.fn(async () => requested ? freshFrame : `${oldFrame}\n❯ `),
+      getSessionEnv: async () => undefined,
       getDefaultShell: vi.fn(async () => "/bin/zsh"),
       getPaneCommand: vi.fn(async () => running() ? "claude" : "zsh"),
       getPanePid: vi.fn(async () => 100),
@@ -247,6 +248,21 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
     expect(await sessionStart(generation)).toMatchObject({ ok: true, tokenPersisted: true });
     // And there is nothing left to recover.
     expect(await service().recover({ seatRef: SEAT, reason: "again" })).toMatchObject({ ok: false, code: "no_handover_to_recover" });
+  });
+
+  // The adopted successor's generation goes into the seat's tmux session, so a later pane or relaunch there starts
+  // as it. A failed write is a warning on the committed recovery, which stands.
+  it.each([true, false])("the recovery names the adopted successor's generation in the seat's session (write ok: %s)", async (ok) => {
+    const generation = await failedHandover();
+    const write = vi.fn(async () => ok ? { ok: true as const } : { ok: false as const, code: "tmux_error", message: "tmux unavailable" });
+    (tmuxRef as unknown as { setRuntimeSwitchEnvironment: typeof write }).setRuntimeSwitchEnvironment = write;
+    const result = await service().recover({ seatRef: SEAT, reason: "adopt the running successor" });
+    expect(result).toMatchObject({ ok: true });
+    expect(write).toHaveBeenCalledExactlyOnceWith(SEAT, "claude-code", generation);
+    if (!result.ok || !("result" in result)) throw new Error("expected a committed recovery");
+    const warned = (result.result.warnings ?? []).some((w) => w.includes("still names the previous occupant (tmux unavailable)"));
+    expect(warned).toBe(!ok);
+    expect(sessionRegistry.currentOccupantTenure(nodeId)).toMatchObject({ generationUuid: generation });
   });
 
   // CodeRabbit on #3044 (the activity grant): only a Claude successor is adopted, and the Claude launch issues no
