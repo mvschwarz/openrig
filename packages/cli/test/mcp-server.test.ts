@@ -2092,6 +2092,24 @@ describe("MCP host routing", () => {
     expect(create?.headers["X-OpenRig-Session"]).toMatch(/^impl@team(@.+)?$/);
   });
 
+  it("a remote queue_update note's advice names commands that reach the owner from here", async () => {
+    const remote = remoteMock();
+    const advice = (to: string) => `Recorded on qitem-remote's history. This note does not wake ops@devbox. If they need it now, `
+      + `send them a message or create a queue item addressed to them: rig send ops@devbox "<message>"${to}, or rig queue create `
+      + `--destination ops@devbox${to} --summary "<what they need>" --body-file <file>.`;
+    remote.post = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-remote", state: "in-progress",
+      advisories: [{ code: "note_without_wake", qitemId: "qitem-remote", owner: "ops@devbox", message: advice("") }] } }));
+    const result = await run(mockClient(), {
+      seat: "impl@team",
+      clientFactory: () => remote,
+      hostRegistryLoader: () => registryOf({ id: "unipc", transport: "http", url: "http://127.0.0.1:17433" }),
+      hostBindingsLoader: () => noBindings,
+    }, "rig_queue_update", { host: "unipc", qitemId: "qitem-remote", note: "the answer you asked for" });
+    expect(result.isError).toBeFalsy();
+    expect((result.structuredContent as { advisories?: unknown } | undefined)?.advisories).toEqual([
+      { code: "note_without_wake", qitemId: "qitem-remote", owner: "ops@devbox", host: "unipc", message: advice(" --host unipc") }]);
+  });
+
   it("checks a landed same-id retry on the selected remote host before applying new-work backoff", async () => {
     process.env.OPENRIG_TEST_HOST_TOKEN = "tok-123";
     onTestFinished(() => { delete process.env.OPENRIG_TEST_HOST_TOKEN; });
