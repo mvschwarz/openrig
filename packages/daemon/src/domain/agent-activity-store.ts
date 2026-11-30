@@ -1,5 +1,5 @@
 import { FRESHNESS_THRESHOLD_MS } from "./context-usage-store.js";
-import { recordClaudeCompaction } from "./compaction-observations.js";
+import { recordClaudeCompactionReading } from "./compaction-observations.js";
 import { ActivityGrantStore, type ActivityGrant } from "./activity-grants.js";
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
@@ -232,6 +232,14 @@ export class AgentActivityStore {
     if (input.hookAgentId !== undefined) activity.hookAgentId = input.hookAgentId;
     if (input.sourceSequence) activity.sourceSequence = input.sourceSequence;
     if (input.livenessSeconds) activity.livenessSeconds = input.livenessSeconds;
+    // #4219: a Claude SessionStart(compact) keeps the session it came from and whether that was the seat's own when it was
+    // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later.
+    const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact";
+    const ownership = compactReport ? this.claudeSessionOwnership(session.node_id, input.sessionId) : null;
+    if (compactReport && ownership) {
+      activity.hookSessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim() : null;
+      activity.sessionOwnership = ownership;
+    }
     if (input.resetsAt && isClaudeRateLimitHook(activity.runtime, input.hookEvent, input.subtype)
       && this.isSeatOwnClaudeSession(session.node_id, input.sessionId)) {
       activity.resetsAt = input.resetsAt;
@@ -246,20 +254,10 @@ export class AgentActivityStore {
       activity,
     });
 
-    // #4219: the seat's own SessionStart(compact) report is an observed compaction; recorded once, durably.
-    // A helper Claude started inside the seat reports under the seat's name too: a report from a native session that is
-    // provably not the seat's own (both ids known and different) is not the seat's compaction. Unknown ids are accepted.
-    if (session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact"
-      && this.claudeSessionOwnership(session.node_id, input.sessionId) !== "foreign") {
-      // After a no-launch adoption the hook still carries the launch-time generation, which the daemon treats as the same
-      // occupant (as findCompactSessionStart does): the count goes under the live generation, so one occupant has one count.
-      let counted = generation;
-      try {
-        const live = this.resolveOccupantGeneration?.(session.node_id) ?? null;
-        if (generation && live && live !== generation && this.isRegisteredOccupantGeneration?.(session.node_id, generation)
-          && this.isOccupantContinuedByAdoption?.(session.node_id, generation)) counted = live;
-      } catch { /* keep the carried generation */ }
-      recordClaudeCompaction(this.db, { nodeId: session.node_id, generation: counted, observedAt: eventAt }, sampledAt);
+    // #4219: the readings around a compaction the seat's session reported (the event is the record; the count is derived).
+    // A report from a native session provably not the seat's own is a helper's, and is not the seat's compaction.
+    if (compactReport && ownership !== "foreign") {
+      recordClaudeCompactionReading(this.db, { nodeId: session.node_id, eventSeq: event.seq, generation, observedAt: eventAt }, sampledAt);
     }
 
     return { ok: true, activity, event };
@@ -403,6 +401,8 @@ export class AgentActivityStore {
       const observedAt = activity?.eventAt ? Date.parse(activity.eventAt) : NaN;
       const generation = activity?.generation;
       if (!(observedAt >= input.sinceMs) || typeof generation !== "string" || !fromThisOccupant(generation)) continue;
+      // A helper Claude's report is not the seat's compaction (the same attribution the count reads); unknown stays accepted.
+      if (activity?.sessionOwnership === "foreign") continue;
       if (!earliest || observedAt < earliest.observedAt) earliest = { observedAt, generation };
     }
     return earliest;

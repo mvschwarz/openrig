@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { recordCompactionObservation } from "../src/domain/compaction-observations.js";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -188,7 +187,8 @@ describe("SeatStatusService", () => {
     const observer = { recoverSeat: () => {}, observedCompaction: () => ({ stage: "compacting" as const, detail: "being compacted: /compact was submitted" }),
       getOwedRestore: () => ({ stage: "turn_boundary" as const, held: false, detail: "" }) };
     const status = new SeatStatusService({ rigRepo, compactionEnforcer: observer }).getStatus(session.sessionName);
-    expect(status.ok && status.status.observed_compactions).toEqual({ status: "known", reader: "claude_session_start_compact", occupants: [],
+    expect(status.ok && status.status.observed_compactions).toMatchObject({ status: "known", reader: "claude_session_start_compact",
+      occupants: [{ current: true, count: 0, unattributedCount: 0, observations: [] }],
       managedAttemptContext: { stage: "compacting", detail: "being compacted: /compact was submitted", counted: false } });
   });
 
@@ -197,8 +197,9 @@ describe("SeatStatusService", () => {
     const node = rigRepo.addNode(rig.id, "writer", { runtime: "claude-code" });
     const session = sessionRegistry.registerSession(node.id, "writer@observed-count");
     sessionRegistry.updateStatus(session.id, "running");
-    recordCompactionObservation(db, { nodeId: node.id, generation: "g1", runtime: "claude-code", source: "claude_session_start_compact",
-      sourceKey: "k1", observedAt: "2026-04-24T12:00:00.000Z", tokensBefore: null }, "2026-04-24T12:00:01.000Z");
+    db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'own-session' WHERE id = ?").run(session.id);
+    new AgentActivityStore({ db, eventBus: new EventBus(db) }).recordHookEvent({ runtime: "claude-code", sessionName: session.sessionName, hookEvent: "SessionStart",
+      subtype: "compact", occurredAt: "2026-04-24T12:00:00.000Z", generation: sessionRegistry.currentOccupantTenure(node.id)!.generationUuid, sessionId: "own-session" });
     const read = (observer: unknown) => {
       const status = new SeatStatusService({ rigRepo, compactionEnforcer: observer as never }).getStatus(session.sessionName);
       return status.ok ? status.status.observed_compactions as any : null;
@@ -206,7 +207,7 @@ describe("SeatStatusService", () => {
     const idle = read({ recoverSeat: () => {}, observedCompaction: () => null, getOwedRestore: () => ({ stage: "turn_boundary", held: false, detail: "" }) });
     const attempt = read({ recoverSeat: () => {}, observedCompaction: () => ({ stage: "preparing", detail: "preparing for a managed compaction" }),
       getOwedRestore: () => ({ stage: "turn_boundary", held: false, detail: "" }) });
-    expect(idle.occupants[0].count).toBe(1);
+    expect(idle.occupants[0]).toMatchObject({ current: true, count: 1 });
     expect(idle.managedAttemptContext).toBeUndefined();
     expect(attempt.occupants[0].count).toBe(1);
     expect(attempt.managedAttemptContext).toMatchObject({ stage: "preparing", counted: false });

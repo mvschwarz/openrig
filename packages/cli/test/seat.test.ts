@@ -327,16 +327,22 @@ describe("seat typing guard commands", () => {
       data: { ...STATUS, observed_compactions } }, [])).parseAsync(["node", "rig", "seat", "status", "worker@test"]).then(() => undefined))).logs;
     const bound = "Pi compaction entries without usage are not counted";
     expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound, occupants: [] }))
-      .toContain(`Observed compactions: none (lower bound: ${bound}); details in --json`);
-    expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound, occupants: [{ occupantGeneration: "g1", count: 2 }] }))
-      .toContain(`Observed compactions: 2 (occupant g1) (lower bound: ${bound}); details in --json`);
-    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", count: 1 }] }))
-      .toContain("Observed compactions: 1 (occupant g1); details in --json");
+      .toContain(`Observed compactions: current occupant unknown (lower bound: ${bound}); details in --json`);
+    expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound,
+      occupants: [{ occupantGeneration: "g1", current: true, count: 2 }] }))
+      .toContain(`Observed compactions: current occupant 2 (lower bound: ${bound}); details in --json`);
+    // the current occupant is its own figure; earlier occupants and unconfirmed sessions stay apart
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [
+      { occupantGeneration: "g2", current: true, count: 1, unattributedCount: 2 },
+      { occupantGeneration: "g1", current: false, count: 3 }, { occupantGeneration: null, current: false, count: 0, unattributedCount: 1 }] }))
+      .toContain("Observed compactions: current occupant 1 + 2 from a session not confirmed as the seat's; earlier: 3 (occupant g1), 0 + 1 from a session not confirmed as the seat's (occupant unknown); details in --json");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", current: true, count: 0 }] }))
+      .toContain("Observed compactions: current occupant none; details in --json");
     expect(await logs({ status: "unknown", reason: "codex_signal_not_confirmed" }))
       .toContain("Observed compactions: unknown (codex_signal_not_confirmed)");
-    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [],
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", current: true, count: 0 }],
       managedAttemptContext: { stage: "compacting", detail: "being compacted: /compact was submitted" } }))
-      .toEqual(expect.arrayContaining(["Observed compactions: none; details in --json",
+      .toEqual(expect.arrayContaining(["Observed compactions: current occupant none; details in --json",
         "  Managed attempt (compacting, not counted above): being compacted: /compact was submitted"]));
   });
 

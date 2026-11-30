@@ -46,8 +46,9 @@ export interface PiUsageFact {
   responseId?: string | null;
   /** A `compaction` entry's own `tokensBefore` (the context size Pi compacted); absent for other entries. */
   tokensBefore?: number | null;
-  /** A `compaction` entry only: Pi persisted a finished result (a summary) and the entry names no abort or error. */
-  completed?: boolean;
+  /** A `compaction` entry only: Pi persisted a finished result (a summary) and the entry names no abort or error; null
+   *  from a runner that doesn't say. */
+  completed?: boolean | null;
   origin: PiUsageOrigin;
 }
 
