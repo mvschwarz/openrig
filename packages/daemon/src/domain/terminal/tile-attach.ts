@@ -2,7 +2,7 @@ import { tileAttachArgv078, tileAttachArgv079, tileAttachArgv0710 } from "./earl
 import { tileAttachArgv0711 } from "./earlier-tile-attach-0711.js";
 import { pinnedTileAttachArgv0723 } from "./earlier-tile-attach-0723.js";
 import { pinnedTileAttachArgv0724 } from "./earlier-tile-attach-0724.js";
-import { pinnedTileAttachArgv0727 } from "./earlier-tile-attach-0727.js";
+import { pinnedTileAttachArgv0726 } from "./earlier-tile-attach-0726.js";
 import { WINDOW_SIZE_PRIOR_OPTION } from "../../terminal/window-pin.js";
 
 /** The window options recording a seat's standing size pin, as a writable tile sets it: the seat's width and height. */
@@ -11,7 +11,8 @@ export const SEAT_PIN_HEIGHT_OPTION = "@openrig-pin-height";
 /** OpenRig's index in each of the seat session's hook arrays, so a person's own hooks on it are kept. */
 export const SEAT_PIN_HOOK_INDEX = 93;
 
-/** Writable tiles are native sizing clients: tmux's latest active client controls the PTY, including on resize.
+/** Every view's writable tiles and observers use UTF-8, local and SSH, including when the tile shell has no locale.
+ * Writable tiles are native sizing clients: tmux's latest active client controls the PTY, including on resize.
  * Once attached, tmux handles keys/paste directly; no capture mirror, replay buffer or idle detacher.
  * A Herdr view's writable tiles pin their seat instead (`pinnedTileAttachArgv`).
  * Cross-rig read-only tiles retain their observer view and never type into or resize the source seat. */
@@ -19,7 +20,7 @@ export function tileAttachArgv(
   tmux: string, server: readonly string[], session: string, readOnly: boolean,
   retrySeconds = 30, idleSeconds = 30,
 ): string[] {
-  // Herdr is UTF-8 even when the tile shell has no locale. Keep the frozen generators unchanged.
+  // Every view's local and SSH tiles are UTF-8 even without a locale. Keep the frozen generators unchanged.
   const argv = readOnly ? tileAttachArgv0711(tmux, server, session, true, retrySeconds, idleSeconds)
     : tileAttachArgv0710(tmux, server, session, false, retrySeconds);
   // Session names must survive the exact-name probes, including in capture-only observers.
@@ -28,17 +29,17 @@ export function tileAttachArgv(
   return argv;
 }
 
-/** Whether a kept tile is the one an earlier release generated for the same seat: exactly the command 0.7.27's, 0.7.24's or
+/** Whether a kept tile is the one an earlier release generated for the same seat: exactly the command 0.7.26's, 0.7.24's or
  * 0.7.23's pinned writable tile, pre-reflow 0.7.11's, 0.7.10's, 0.7.9's, or 0.7.5-0.7.8's, script makes for the current
  * tile's session, tmux, server and read-only intent. An upgrade changes only OpenRig's own script; any other difference,
  * an edited script included, is a different attachment. */
 export function earlierTileAttachment(kept: readonly string[], current: readonly string[], readOnly: boolean): boolean {
   if (current.length < 6) return false;
   const [session, tmux, ...server] = current.slice(4) as [string, string, ...string[]];
-  const pinned0727 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0727(t, s, n);
+  const pinned0726 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0726(t, s, n);
   const pinned0724 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0724(t, s, n);
   const pinned0723 = (t: string, s: readonly string[], n: string, ro: boolean) => ro ? [] : pinnedTileAttachArgv0723(t, s, n);
-  return [pinned0727, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
+  return [pinned0726, pinned0724, pinned0723, tileAttachArgv0711, tileAttachArgv0710, tileAttachArgv079, tileAttachArgv078].some((make) => {
     const earlier = make(tmux, server, session, readOnly);
     return earlier.length === kept.length && earlier.every((word, i) => word === kept[i]);
   });

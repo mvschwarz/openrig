@@ -1,6 +1,6 @@
-// Frozen no-UTF-8 pinned tile for exact upgrade recognition, as v0.7.26 and 0.7.27 generated it
-// (tile-attach.ts at 4be3acf7). Literal options keep future live constants from changing historical commands.
-export function pinnedTileAttachArgv0727(
+// Frozen no-UTF-8 pinned tile for exact upgrade recognition, as 0.7.26 generated it (tile-attach.ts at v0.7.26).
+// Literal options keep future live constants from changing historical commands.
+export function pinnedTileAttachArgv0726(
   tmux: string, server: readonly string[], session: string,
   retrySeconds = 30,
 ): string[] {

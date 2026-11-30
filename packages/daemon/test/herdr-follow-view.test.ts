@@ -15,7 +15,7 @@ import { tileAttachArgv078, tileAttachArgv079, tileAttachArgv0710 } from "../src
 import { pinnedTileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { pinnedTileAttachArgv0723 } from "../src/domain/terminal/earlier-tile-attach-0723.js";
 import { pinnedTileAttachArgv0724 } from "../src/domain/terminal/earlier-tile-attach-0724.js";
-import { pinnedTileAttachArgv0727 } from "../src/domain/terminal/earlier-tile-attach-0727.js";
+import { pinnedTileAttachArgv0726 } from "../src/domain/terminal/earlier-tile-attach-0726.js";
 
 const roots: string[] = [];
 afterEach(() => { vi.useRealTimers(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -728,7 +728,7 @@ describe("follow views kept from an earlier release", () => {
     ["0.7.23 pinned", (seat: string) => pinnedTileAttachArgv0723("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat)],
     // 0.7.24's pinned tile, before its script waited at start for a missing seat session.
     ["0.7.24 pinned", (seat: string) => pinnedTileAttachArgv0724("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat)],
-    ["0.7.26/0.7.27 pinned", (seat: string) => pinnedTileAttachArgv0727("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat)],
+    ["0.7.26 pinned", (seat: string) => pinnedTileAttachArgv0726("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat)],
   ] as const)("with Herdr's pinned tiles, a kept %s follow view is kept and names the explicit reopen step", async (_label, earlier) => {
     const f = fixture();
     f.setTransform(view => ({ ...view, opened: view.opened.map(p => {
