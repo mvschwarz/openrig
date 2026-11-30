@@ -60,9 +60,10 @@ What an open does, in order:
    or read-only as that view composes it. If the seat's session ends, the viewer says so and waits; it never leaves a
    shell in the cell.
 2. One atomic write of `layouts/rig.json`: your layout, with OpenRig's stack beside your tab block. OpenRig builds its
-   Rig layout from the layout that was showing the first time you opened a view in this app home, and keeps using that
-   layout after that, even once every view is closed. It reads that layout's file again on each write, so later changes
-   to it carry over. Your own layout file is never written. A `rig.json` OpenRig didn't write is never overwritten.
+   Rig layout from the layout that was showing the first time you opened a view in this app home (or from herdr-app's
+   `main`, when that was the Rig layout itself or herdr-app didn't say which was showing), and keeps using that layout
+   after that, even once every view is closed. It reads that layout's file again on each write, so later changes to it
+   carry over. Your own layout file is never written. A `rig.json` OpenRig didn't write is never overwritten.
 3. The Rig layout is shown, the view is selected once herdr-app confirms it shows the new file, and the keyboard
    goes to the first live cell. Once herdr-app has acknowledged the layout with the view, OpenRig writes the gate file
    of each local interactive cell, on every page (including pages the strip hasn't shown yet, since the strip moves
