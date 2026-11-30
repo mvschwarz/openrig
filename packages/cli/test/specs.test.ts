@@ -1,5 +1,8 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import http from "node:http";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Command } from "commander";
 import { specsCommand } from "../src/commands/specs.js";
 import { DaemonClient } from "../src/client.js";
@@ -544,5 +547,275 @@ describe("Specs CLI", () => {
     expect(exitCode).toBeUndefined();
     expect(logs.join("\n")).toContain("Renamed");
     expect(logs.join("\n")).toContain("renamed-rig");
+  });
+});
+
+interface RefreshFixture {
+  tmpDir: string;
+  userRoot: string;
+  requests: string[];
+  /** Installed bytes seen by the daemon at each library sync, keyed by path relative to userRoot. */
+  syncReads: Array<Record<string, string>>;
+  setEntries(entries: Array<Record<string, string>>, readOnSync?: string[]): void;
+  run(args: string[]): Promise<{ stdout: string[]; stderr: string[]; exitCode: number | undefined }>;
+  close(): Promise<void>;
+}
+
+async function startRefreshFixture(): Promise<RefreshFixture> {
+  const tmpDir = mkdtempSync(join(tmpdir(), "specs-refresh-"));
+  const userRoot = join(tmpDir, ".openrig", "specs");
+  const savedHome = process.env["HOME"];
+  const savedOpenRigHome = process.env["OPENRIG_HOME"];
+  process.env["HOME"] = tmpDir;
+  process.env["OPENRIG_HOME"] = join(tmpDir, ".openrig");
+
+  const requests: string[] = [];
+  const syncReads: Array<Record<string, string>> = [];
+  let entries: Array<Record<string, string>> = [];
+  let readOnSync: string[] = [];
+  const server = http.createServer((req, res) => {
+    const url = decodeURIComponent(req.url ?? "");
+    let body = "";
+    req.on("data", (chunk: Buffer) => { body += chunk; });
+    req.on("end", () => {
+      requests.push(`${req.method} ${url}`);
+      res.setHeader("Content-Type", "application/json");
+      if (url === "/api/specs/library" || url.startsWith("/api/specs/library?")) {
+        res.end(JSON.stringify(entries));
+      } else if (url === "/api/specs/review/rig" && req.method === "POST") {
+        const yaml = (JSON.parse(body) as { yaml: string }).yaml;
+        if (yaml.includes("invalid: true")) {
+          res.writeHead(400).end(JSON.stringify({ errors: ["invalid"] }));
+          return;
+        }
+        res.end(JSON.stringify({ kind: "rig", name: /^name:\s*(\S+)/m.exec(yaml)?.[1] }));
+      } else if (url === "/api/specs/review/agent" && req.method === "POST") {
+        res.writeHead(400).end(JSON.stringify({ errors: ["not an agent"] }));
+      } else if (url === "/api/specs/library/sync" && req.method === "POST") {
+        syncReads.push(Object.fromEntries(readOnSync.map((rel) => [rel, readFileSync(join(userRoot, rel), "utf-8")])));
+        res.end(JSON.stringify(entries));
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, resolve);
+  });
+  const port = (server.address() as { port: number }).port;
+
+  return {
+    tmpDir,
+    userRoot,
+    requests,
+    syncReads,
+    setEntries(next, nextReadOnSync = []) {
+      entries = next;
+      readOnSync = nextReadOnSync;
+    },
+    run(args) {
+      const prog = new Command();
+      prog.exitOverride();
+      prog.addCommand(specsCommand(runningDeps(port)));
+      return captureOutputs(async () => {
+        await prog.parseAsync(["node", "rig", "specs", ...args]);
+      });
+    },
+    async close() {
+      await new Promise<void>((resolve) => { server.close(() => resolve()); });
+      if (savedHome !== undefined) process.env["HOME"] = savedHome;
+      else delete process.env["HOME"];
+      if (savedOpenRigHome !== undefined) process.env["OPENRIG_HOME"] = savedOpenRigHome;
+      else delete process.env["OPENRIG_HOME"];
+      rmSync(tmpDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function userEntry(userRoot: string, rel: string, name: string): Record<string, string> {
+  return {
+    id: `id-${name}`, kind: "rig", name, version: "0.2", sourceType: "user_file",
+    sourcePath: join(userRoot, rel), relativePath: rel, updatedAt: "2026-11-30T00:00:00Z",
+  };
+}
+
+const rigYaml = (name: string, marker: string) => `name: ${name}\nversion: "0.2"\n# ${marker}\npods: []\nedges: []\n`;
+
+describe("Specs refresh", () => {
+  let fx: RefreshFixture;
+  beforeEach(async () => { fx = await startRefreshFixture(); });
+  afterEach(async () => { await fx.close(); });
+
+  const reviewOrSyncRequests = () => fx.requests.filter((r) => r.startsWith("POST /api/specs/library/sync") || r.startsWith("POST /api/specs/review"));
+
+  it("specs add records the original path, and refresh copies the edited file again before the library rescan", async () => {
+    const sourcePath = join(fx.tmpDir, "repo", "team.yaml");
+    mkdirSync(join(fx.tmpDir, "repo"));
+    writeFileSync(sourcePath, rigYaml("team", "v1"));
+    fx.setEntries([userEntry(fx.userRoot, "team.yaml", "team")], ["team.yaml"]);
+
+    expect((await fx.run(["add", sourcePath])).exitCode).toBeUndefined();
+    expect(JSON.parse(readFileSync(join(fx.userRoot, ".openrig-spec-sources.json"), "utf-8"))).toEqual({
+      "team.yaml": { path: sourcePath },
+    });
+
+    writeFileSync(sourcePath, rigYaml("team", "v2"));
+    const refreshed = await fx.run(["refresh", "team"]);
+
+    expect(refreshed.exitCode).toBeUndefined();
+    expect(refreshed.stdout.join("\n")).toContain(`Refreshed rig spec 'team' at ${join(fx.userRoot, "team.yaml")} from ${sourcePath}`);
+    expect(refreshed.stdout.join("\n")).toContain("ID: id-team");
+    expect(readFileSync(join(fx.userRoot, "team.yaml"), "utf-8")).toBe(rigYaml("team", "v2"));
+    // The rescan after refresh is the same sync call and sees the new bytes.
+    expect(fx.syncReads.at(-1)).toEqual({ "team.yaml": rigYaml("team", "v2") });
+  });
+
+  it("specs refresh replaces a whole spec directory from its recorded path", async () => {
+    const sourceDir = join(fx.tmpDir, "repo", "crew");
+    mkdirSync(join(sourceDir, "guidance"), { recursive: true });
+    writeFileSync(join(sourceDir, "rig.yaml"), rigYaml("crew", "v1"));
+    writeFileSync(join(sourceDir, "guidance", "old.md"), "# Old\n");
+    fx.setEntries([userEntry(fx.userRoot, join("crew", "rig.yaml"), "crew")]);
+    expect((await fx.run(["add", sourceDir])).exitCode).toBeUndefined();
+
+    rmSync(join(sourceDir, "guidance", "old.md"));
+    writeFileSync(join(sourceDir, "guidance", "new.md"), "# New\n");
+    writeFileSync(join(sourceDir, "rig.yaml"), rigYaml("crew", "v2"));
+    const refreshed = await fx.run(["refresh", "crew", "--json"]);
+
+    expect(refreshed.exitCode).toBeUndefined();
+    expect(JSON.parse(refreshed.stdout.join("\n"))).toMatchObject({
+      name: "crew", kind: "rig", path: join(fx.userRoot, "crew"), from: sourceDir, id: "id-crew",
+    });
+    expect(readFileSync(join(fx.userRoot, "crew", "rig.yaml"), "utf-8")).toBe(rigYaml("crew", "v2"));
+    expect(readFileSync(join(fx.userRoot, "crew", "guidance", "new.md"), "utf-8")).toBe("# New\n");
+    expect(existsSync(join(fx.userRoot, "crew", "guidance", "old.md"))).toBe(false);
+    expect(readdirSync(fx.userRoot).sort()).toEqual([".openrig-spec-sources.json", "crew"]);
+  });
+
+  it("specs refresh needs --from once for a spec with no recorded path, then reuses it", async () => {
+    mkdirSync(fx.userRoot, { recursive: true });
+    writeFileSync(join(fx.userRoot, "legacy.yaml"), rigYaml("legacy", "installed"));
+    const sourcePath = join(fx.tmpDir, "legacy-source.yaml");
+    writeFileSync(sourcePath, rigYaml("legacy", "v2"));
+    fx.setEntries([userEntry(fx.userRoot, "legacy.yaml", "legacy")]);
+
+    const refused = await fx.run(["refresh", "legacy"]);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr.join("\n")).toContain("No original path is recorded for 'legacy'. Run 'rig specs refresh legacy --from <path>'");
+    expect(readFileSync(join(fx.userRoot, "legacy.yaml"), "utf-8")).toBe(rigYaml("legacy", "installed"));
+    expect(reviewOrSyncRequests()).toEqual([]);
+
+    expect((await fx.run(["refresh", "legacy", "--from", sourcePath])).exitCode).toBeUndefined();
+    expect(readFileSync(join(fx.userRoot, "legacy.yaml"), "utf-8")).toBe(rigYaml("legacy", "v2"));
+
+    writeFileSync(sourcePath, rigYaml("legacy", "v3"));
+    expect((await fx.run(["refresh", "legacy"])).exitCode).toBeUndefined();
+    expect(readFileSync(join(fx.userRoot, "legacy.yaml"), "utf-8")).toBe(rigYaml("legacy", "v3"));
+  });
+
+  it.each([
+    {
+      scenario: "the source path is a symlink",
+      arrange: (root: string, tmp: string) => {
+        writeFileSync(join(tmp, "real.yaml"), rigYaml("team", "v2"));
+        symlinkSync(join(tmp, "real.yaml"), join(tmp, "link.yaml"));
+        return ["refresh", "team", "--from", join(tmp, "link.yaml")];
+      },
+      expected: "Spec path must not be a symlink",
+    },
+    {
+      scenario: "the source directory contains a symlink",
+      arrange: (root: string, tmp: string) => {
+        mkdirSync(join(root, "crew"), { recursive: true });
+        writeFileSync(join(root, "crew", "rig.yaml"), rigYaml("team", "installed"));
+        mkdirSync(join(tmp, "crew"));
+        writeFileSync(join(tmp, "crew", "rig.yaml"), rigYaml("team", "v2"));
+        writeFileSync(join(tmp, "secret.txt"), "outside\n");
+        symlinkSync(join(tmp, "secret.txt"), join(tmp, "crew", "notes.md"));
+        return ["refresh", "team", "--from", join(tmp, "crew")];
+      },
+      installed: join("crew", "rig.yaml"),
+      expected: "Spec directories must not contain symlinks",
+    },
+    {
+      scenario: "the installed library copy is a symlink",
+      arrange: (root: string, tmp: string) => {
+        rmSync(join(root, "team.yaml"));
+        writeFileSync(join(tmp, "elsewhere.yaml"), rigYaml("team", "installed"));
+        symlinkSync(join(tmp, "elsewhere.yaml"), join(root, "team.yaml"));
+        writeFileSync(join(tmp, "source.yaml"), rigYaml("team", "v2"));
+        return ["refresh", "team", "--from", join(tmp, "source.yaml")];
+      },
+      expected: "Installed spec must not be a symlink",
+    },
+  ])("specs refresh refuses when $scenario and leaves the library copy unchanged", async ({ arrange, installed, expected }) => {
+    const rel = installed ?? "team.yaml";
+    mkdirSync(fx.userRoot, { recursive: true });
+    writeFileSync(join(fx.userRoot, "team.yaml"), rigYaml("team", "installed"));
+    const args = arrange(fx.userRoot, fx.tmpDir);
+    fx.setEntries([userEntry(fx.userRoot, rel, "team")]);
+
+    const result = await fx.run(args);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.join("\n")).toContain(expected);
+    expect(readFileSync(join(fx.userRoot, rel), "utf-8")).toBe(rigYaml("team", "installed"));
+    expect(reviewOrSyncRequests()).toEqual([]);
+  });
+
+  it.each([
+    {
+      scenario: "a built-in spec",
+      entry: (root: string) => ({ ...userEntry(root, "team.yaml", "team"), sourceType: "builtin", sourcePath: "/builtin/team.yaml" }),
+      expected: "is not in the user library",
+    },
+    {
+      scenario: "a member spec inside an installed directory",
+      entry: (root: string) => userEntry(root, join("crew", "agents", "lead", "agent.yaml"), "team"),
+      expected: "is inside the spec directory 'crew'. Refresh the directory's root spec instead.",
+    },
+  ])("specs refresh refuses $scenario", async ({ entry, expected }) => {
+    const sourcePath = join(fx.tmpDir, "source.yaml");
+    writeFileSync(sourcePath, rigYaml("team", "v2"));
+    fx.setEntries([entry(fx.userRoot)]);
+
+    const result = await fx.run(["refresh", "team", "--from", sourcePath]);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.join("\n")).toContain(expected);
+    expect(reviewOrSyncRequests()).toEqual([]);
+  });
+
+  it("specs refresh keeps the library copy when the new source fails validation", async () => {
+    mkdirSync(fx.userRoot, { recursive: true });
+    writeFileSync(join(fx.userRoot, "team.yaml"), rigYaml("team", "installed"));
+    const sourcePath = join(fx.tmpDir, "source.yaml");
+    writeFileSync(sourcePath, `${rigYaml("team", "v2")}invalid: true\n`);
+    fx.setEntries([userEntry(fx.userRoot, "team.yaml", "team")]);
+
+    const result = await fx.run(["refresh", "team", "--from", sourcePath]);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.join("\n")).toContain("not a valid RigSpec or AgentSpec");
+    expect(readFileSync(join(fx.userRoot, "team.yaml"), "utf-8")).toBe(rigYaml("team", "installed"));
+    expect(existsSync(join(fx.userRoot, ".openrig-spec-sources.json"))).toBe(false);
+    expect(fx.requests).not.toContain("POST /api/specs/library/sync");
+  });
+
+  it("specs refresh refuses a spec directory source for a single-file install", async () => {
+    mkdirSync(fx.userRoot, { recursive: true });
+    writeFileSync(join(fx.userRoot, "team.yaml"), rigYaml("team", "installed"));
+    mkdirSync(join(fx.tmpDir, "crew"));
+    writeFileSync(join(fx.tmpDir, "crew", "rig.yaml"), rigYaml("team", "v2"));
+    fx.setEntries([userEntry(fx.userRoot, "team.yaml", "team")]);
+
+    const result = await fx.run(["refresh", "team", "--from", join(fx.tmpDir, "crew")]);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.join("\n")).toContain(`Spec 'team' is installed as a file, but ${join(fx.tmpDir, "crew")} is a directory.`);
+    expect(readFileSync(join(fx.userRoot, "team.yaml"), "utf-8")).toBe(rigYaml("team", "installed"));
+    expect(reviewOrSyncRequests()).toEqual([]);
   });
 });
