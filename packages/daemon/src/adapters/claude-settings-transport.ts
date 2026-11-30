@@ -93,7 +93,11 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
   let raw = selected?.value ?? "{}";
   let settings: Record<string, unknown>;
   try {
-    if (fileBacked) raw = readSettingsFile(path.resolve(cwd, raw));
+    if (fileBacked) {
+      const file = path.resolve(cwd, raw);
+      // User-selected files may be dotfile links. Resumed launches can also replay a file staged by this seat.
+      raw = readSettingsFile(file, { followSymlinks: path.dirname(file) !== directory(seat) });
+    }
     settings = settingsObject(raw);
   } catch {
     warnings.push(`OpenRig kept the original --settings ${fileBacked ? "file" : "value"} because it could not read a settings object.`);

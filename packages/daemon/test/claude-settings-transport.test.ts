@@ -38,6 +38,40 @@ describe("Claude settings file transport", () => {
     expect(continued.join(" ")).not.toContain("operator fixture");
   });
 
+  it("composes a user settings symlink into a private file and leaves the source intact", () => {
+    const context = seat(), warnings: string[] = [];
+    const source = path.join(context.openrigHome, "dotfiles.json");
+    const link = path.join(context.openrigHome, "operator.json");
+    const original = '{"env":{"EDITOR":"fixture"}}\n';
+    fs.writeFileSync(source, original);
+    fs.symlinkSync(source, link);
+    const statusLine = { type: "command", command: "echo launcher" };
+
+    const [, composed] = composeClaudeLaunchSettings(["--settings", "operator.json"], context, context.openrigHome,
+      warnings, settings => ({ ...settings, statusLine }));
+
+    expect(warnings).toEqual([]);
+    expect(fs.statSync(composed!).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(fs.readFileSync(composed!, "utf8"))).toEqual({ env: { EDITOR: "fixture" }, statusLine });
+    expect(fs.readlinkSync(link)).toBe(source);
+    expect(fs.readFileSync(source, "utf8")).toBe(original);
+  });
+
+  it("does not follow a link in the seat's staged settings directory", () => {
+    const context = seat(), warnings: string[] = [];
+    const source = path.join(context.openrigHome, "operator.json");
+    fs.writeFileSync(source, "{}");
+    const [, staged] = composeClaudeLaunchSettings(["--settings", source], context, context.openrigHome,
+      warnings, settings => ({ ...settings, statusLine: { type: "command", command: "echo launcher" } }));
+    fs.unlinkSync(staged!);
+    fs.symlinkSync(source, staged!);
+    const args = ["--settings", staged!];
+
+    expect(composeClaudeLaunchSettings(args, context, context.openrigHome, warnings,
+      settings => ({ ...settings, idleCompaction: false }))).toEqual(args);
+    expect(warnings).toEqual([expect.stringContaining("kept the original --settings file")]);
+  });
+
   it("preserves the original file argument when a private composed value cannot be staged", () => {
     const context = seat(), warnings: string[] = [];
     const source = path.join(context.openrigHome, "operator.json");
