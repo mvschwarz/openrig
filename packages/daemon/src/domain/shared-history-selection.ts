@@ -83,7 +83,7 @@ export function listSharedHistories(
     const verdict = classifyCapturedHistory(row, seat, {
       attached: node.binding?.attachmentType === "external_cli",
       adapterCanResume,
-      declaredNodeRestorePolicy: node.restorePolicy,
+      declaredNodeRestorePolicy: node.restorePolicy ?? savedNode.restorePolicy,
     });
     if (!verdict.eligible) continue;
     histories.push({ snapshotId: snapshot.id, historySessionId: row.id,
