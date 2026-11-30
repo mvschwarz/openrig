@@ -93,7 +93,7 @@ import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, 
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
 export { TYPED_GATE_BLOCKER_PREFIXES, isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
 import { isOpenRigSender, OPENRIG_SENDER, wrapPaneEnvelope } from "../lib/pane-envelope.js";
-import { isBoundTerminalSeat } from "./terminal-seat.js";
+import { isBoundTerminalSeat, isTerminalSeat } from "./terminal-seat.js";
 import { renderQueueHandoffNudge } from "./queue-nudge-text.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { parseSessionName, isHumanSeatSessionRef } from "./session-name.js";
@@ -6988,6 +6988,28 @@ export class QueueRepository {
       return !!this.db.prepare(`SELECT 1 FROM nodes n JOIN rigs r ON r.id = n.rig_id
         WHERE r.archived_at IS NULL AND (replace(n.logical_id, '.', '-') || '@' || r.name) = ? LIMIT 1`).get(destination);
     } catch { return true; }
+  }
+
+  /** The owner a note on this open row leaves unwoken, or null. A note is the row's history and wakes nobody by itself,
+   *  so the update's receipt tells whoever wrote it, and an answer the owner needs goes by message or by a row of its own.
+   *  Null when there's nothing to say:
+   *  - the row is closed;
+   *  - its owner isn't an agent seat (a person, a conversation and a terminal each have their own routes);
+   *  - the writer is that seat under any of its addresses, or OpenRig itself;
+   *  - the owner's own work is parked on this row, since that park is how it hears about the row. */
+  noteLeavesOwnerUnwoken(qitemId: string, actorSession: string): string | null {
+    const row = this.getById(qitemId);
+    if (!row || !isBlockerLive(row.state)) return null;
+    const owner = row.destinationSession;
+    if (isOpenRigSender(actorSession) || actorSession.endsWith("@system")) return null;
+    if (this.isPersonAddress(owner) || this.isIssuedConversation(owner) || this.isSelfRoutedConversation(owner)
+      || !this.isTopologySeat(owner) || isTerminalSeat(this.db, physicalSessionName(this.db, owner))) return null;
+    const ownerAddresses = [...new Set([owner, ...this.resolveSessionAddresses(owner)])];
+    if (ownerAddresses.includes(actorSession) || this.resolveSessionAddresses(actorSession).some((a) => ownerAddresses.includes(a))
+      || physicalSessionName(this.db, actorSession) === physicalSessionName(this.db, owner)) return null;
+    if (this.db.prepare(`SELECT 1 FROM queue_items WHERE blocked_on = ? AND state = 'blocked'
+      AND destination_session IN (${ownerAddresses.map(() => "?").join(", ")}) LIMIT 1`).get(qitemId, ...ownerAddresses)) return null;
+    return owner;
   }
 
   /** OPR.0.5.6.14 — terminal transport is a CAPABILITY, not topology presence.

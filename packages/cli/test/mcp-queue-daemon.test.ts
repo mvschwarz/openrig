@@ -158,6 +158,24 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     expect(JSON.stringify(mine.data)).toContain(qitemId);
   });
 
+  it("tells a seat whose note lands on another agent seat's open row that the note doesn't wake its owner", async () => {
+    // impl is a seat in an active rig, so a note desk adds to impl's row is a note on another agent seat's row.
+    db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-team', 'team')").run();
+    db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-impl', 'rig-team', 'impl', 'claude-code', '/tmp')").run();
+    const desk = await connectAs(DESK);
+    const impl = await connectAs(IMPL);
+    const qitemId = (await desk("rig_queue_create", { destination: IMPL, body: "Name the stale fixture." })).data.qitemId as string;
+    const noted = await desk("rig_queue_update", { qitemId, note: "Answer to your question: fixtures/old.json." });
+    expect(noted.isError).toBe(false);
+    const advisory = expect.objectContaining({ code: "note_without_wake", owner: IMPL,
+      message: expect.stringContaining(`This note does not wake ${IMPL}.`) });
+    expect(noted.data.advisories).toEqual([advisory]);
+    expect(noted.structured).toMatchObject({ qitemId, state: "pending", advisories: [advisory] });
+    const own = await impl("rig_queue_update", { qitemId, note: "Looking at it." });
+    expect(own.isError).toBe(false);
+    expect(own.data.advisories).toBeUndefined();
+  });
+
   it("keeps the assignee's answer as the item's resolution, reopens the item only deliberately, and names queue errors by their code", async () => {
     const desk = await connectAs(DESK);
     const impl = await connectAs(IMPL);
