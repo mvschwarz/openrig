@@ -29,6 +29,14 @@ constraint-induced circumvention: under goal pressure, agents build shadow trans
 credentials, and weaker proof instead of the direct authorized path. Keep only explicitly stated
 external or irreversible boundaries — public push / PR / publish, and destruction of canonical data.
 
+## Running `rig` in Claude Code's Bash tool
+
+Run one plain `rig` command per Bash tool call, without shell variable assignments, command
+substitutions (`$(...)`) or loops. Put queue-row text in a file and pass `--body-file` with its
+literal absolute path. A compound command can stop at a permission prompt even when `Bash(rig:*)`
+is allowed, with nobody at the seat to answer. Prepare the file in a separate tool call, then run
+the `rig` command by itself. The send and queue examples below show this shape.
+
 ## Coordination primitives — when to use which
 
 Three coordination surfaces, used together for forward-momentum work. Internalize this
@@ -882,18 +890,30 @@ queue-side surface, not `rig send`.
 
 `--verify` delivery outcomes (v0.3.3+):
 - `delivered` — text + Enter both succeeded and capture re-confirmed the body landed.
-- `rendered-unconfirmed` — text + Enter both succeeded but capture could not re-confirm the body (TUI redraw race or scroll). The message landed; the post-send re-check could not prove it. Treat as landed-but-unconfirmable, NOT failure.
+- `rendered-unconfirmed` — text + Enter both succeeded but capture could not re-confirm the body (TUI redraw race or scroll). The message landed; the post-send re-check could not prove it. Treat as landed-but-unconfirmable, NOT failure. A Claude seat's send whose result says `submission: "unconfirmed"` (printed as `Typed into …, unconfirmed`) may not have landed: it can still be in the input box, or lost. Look with `rig capture` before any resend.
 - `failed` — the send transport itself failed.
 
 The legacy `Verified: yes/no` line is preserved verbatim (parser/test
 compatibility). A new `Delivery: <outcome>` line carries the named outcome
 above.
 
+A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's
+own report that it took the prompt (#14). The JSON result's `submission` says `reported` (with
+`verified: true`, except under `transport.verify_input_box` with `--verify`, whose own rule
+decides) or `unconfirmed` (the reason is in `warning`). An unconfirmed plain send reads `outcome: "rendered-unconfirmed"`. So does a `--verify` send, unless its own check verified that the text left the input box; then it reads `delivered`. If the first Enter never reached Claude, OpenRig pressed Enter again on
+its own message, at most twice, and the warning says so. An unconfirmed send, with or without `--verify`, prints
+`Typed into <seat>, unconfirmed: OpenRig couldn't confirm the agent took it.` instead of
+`Sent to <seat>`. A plain one still exits 0. The message may be there, so look with `rig capture` before
+any resend. `ownPasteSubmitted: true` means OpenRig first submitted its own earlier message that
+was still in that seat's input box. A seat whose hooks don't report has no `submission` field,
+unless OpenRig's own text was still in its input box after the retries (then `unconfirmed`).
+
 Observed operator nuance for `--verify`:
 - `Sent to ...` + `Verified: yes` (`Delivery: delivered`) = strong positive delivery evidence.
 - `Sent to ...` + `Verified: no` + `Delivery: rendered-unconfirmed` = the message landed; capture could not re-prove it. Don't blind-retry — check reply / `rig capture` / transcript before sending again.
 - `Sent to ...` + `Verified: no` + `Delivery: failed` = send-transport failure.
-- no `Sent to ...` line or a hard error = send failure.
+- `Typed into ..., unconfirmed` = a Claude seat may not have taken it. It can be in the input box, taken without a report, or lost. Check with `rig capture <session>` before any resend.
+- no `Sent to ...` or `Typed into ...` line, or a hard error = send failure.
 
 When you get `Verified: no`, do not immediately retry blindly. First check one of:
 - a direct reply from the target
@@ -1007,6 +1027,7 @@ rig auth list --runtime codex            # saved profiles
 rig auth save <profile> --runtime codex  # snapshot the auth FILE (mode-guarded), never echoes contents
 rig auth switch <profile> --runtime codex
 rig auth validate <profile> --runtime codex
+rig auth sign-out --runtime codex [--profile <p>] [--codex-home <home>]  # remove that login's matching auth.json and auth-profiles/*.json from one home (not the OS keyring; can end incomplete, exit 1); revokes nothing at OpenAI
 rig auth seats … --runtime codex         # seat -> profile registry (metadata only; NOT proof of a live account)
 ```
 
@@ -1033,9 +1054,10 @@ first-run trust settings) into the seat's home.
 
 ### Move one Codex seat to another login
 
-For a Codex seat on Linux. The login must already be saved in the Codex home the seat runs on (`rig seat status <seat>`
-shows it). Other operating systems, and moving a seat to another home, aren't supported by this command yet: say so instead
-of improvising. A Claude seat moves differently; see the next section.
+For a Codex seat on Linux or macOS. The login must already be saved in the Codex home the seat runs on (`rig seat status
+<seat>` shows it), and the seat stays on that home. Other operating systems aren't supported by this command yet: say so
+instead of improvising. Moving a seat to another home is a different change (`--account-home <path>` starts a fresh
+successor there with a handover). A Claude seat moves differently; see the next section.
 
 1. **Save each login once, in that home:** `CODEX_HOME=<home> codex login` (the person signs in), then
    `CODEX_HOME=<home> rig auth save <name>`. `rig auth list --codex-home <home>` lists them.
@@ -1067,9 +1089,17 @@ the file's path and your label, never the token.
    resumes the seat's conversation, sets the reference, and relaunches the seat from that snapshot in its own pane: the pane
    and its scrollback stay, but work in flight when Claude ended doesn't carry over. Seats sharing the config dir keep their
    own login. `--stored-login` moves the seat back; if the seat still receives a `CLAUDE_CODE_OAUTH_TOKEN`, Claude uses that
-   instead of the stored login, and the report names it.
-4. **Confirm:** after the seat completes a real tool-using turn, its `/status` shows token auth, with no account email. The
-   label is yours, not an account Claude observed: say so. A token session can't use claude.ai connectors or Remote Control.
+   instead of the stored login. The report names one the switch's check finds (the daemon's environment, the seat's `env:` or
+   its settings files); one the pane shell exports isn't checked or named.
+4. **Confirm:** read the switch report first. When the launch couldn't apply the token file, it says the token didn't take
+   effect (`tokenApplied: false` in `--json`), and the seat runs on whatever credential it would otherwise receive (its
+   stored login, a token the daemon gives every seat, or one in the seat's `env:`), which may be another account: fix the
+   file, then relaunch the seat or switch it again. When OpenRig couldn't tell whether the token took effect, the report
+   says so and why (`tokenApplied: null`). That doesn't mean the token failed: check the seat's pane (`rig capture <seat>`),
+   where OpenRig's notice says when it didn't take effect. After the seat completes a real
+   tool-using turn, its `/status` shows the auth method; a token from the daemon reads as token auth too, so `/status` alone
+   can't show that the selected file applied. Claude doesn't report which account a token belongs to (`claude auth status` says only that a token is set), so the label is yours, not
+   an account Claude observed: say so. A token session can't use claude.ai connectors or Remote Control.
    The token is in Claude's environment, so the tools, hooks and MCP servers it starts inherit it; don't have it print its
    environment. A relaunch that didn't resume reads unknown, with its recovery command; never run the switch again for it.
    `rig seat status <seat>` shows the reference, and says when its file won't apply at the next launch.
@@ -1098,9 +1128,21 @@ and there's no threshold to obey.
   hand-off is needed.
 - **The Observatory is optional:** it can show readings, but you don't need it to rotate.
 
-**The unit is a Codex home, with every seat on it.** Moving some seats on a shared home to a different account, and
-moving Claude seats, aren't supported moves yet: say so instead of improvising. A Codex seat with a home of its own
-moves alone, with `rig provider switch --seat` (above).
+**The unit is a Codex home, with every seat on it.** Moving only some of the seats on a shared home to a different
+account isn't a supported move: say so instead of improvising. A Codex seat with a home of its own, or a Claude seat,
+moves alone with `rig provider switch --seat` (above).
+
+**A whole rig moves with `rig provider assign`.**
+- Add the account by label first, with `rig provider account add`.
+- `rig provider assign <rig> --provider <p> --account <label>` shows a plan and changes nothing. Seats with their own
+  choice of account are kept unless you add `--include-overrides`.
+- Apply exactly that plan with `--apply --plan <digest>`. Each seat's result is reported on its own, and nothing is
+  retried.
+- `rig provider status` then shows each seat against the rig's assignment.
+- `rig provider account remove` on a label a rig is assigned to warns, names those rigs and goes ahead. The seats keep
+  their credentials, and status shows the reference as missing until the label is added again or another account is
+  assigned.
+- The reference is rig-spec's "Assigning an account to a whole rig".
 
 0. **Load the person's account policy.**
    - It's the context pack named `account-policy`: check `rig context list` for it, then read it with
@@ -1189,10 +1231,11 @@ never run it as a form. "Whatever you think" or "skip" is an answer: write down 
    box uses about four times the tokens of the laptop; any I can't see?").
 3. **Ask how they want them used,** offering the common shape: the busiest machine gets its own subscription, the
    rest share, and one stays spare.
-4. **Ask what you may do on your own:** move a machine's Codex seats without asking; machines or seats to ask about
-   first or never move; sign-ins (may agents, and through which browser or profile, or always ask). Say what's
-   supported today: moves are by Codex home, Claude moves aren't supported yet, and a sign-in preference is used only
-   where a sign-in route and access exist.
+4. **Ask what you may do on your own:** move a machine's seats without asking; machines or seats to ask about first
+   or never move; sign-ins (may agents, and through which browser or profile, or always ask). Say what's supported
+   today: a Claude or Codex seat moves with `rig provider switch`, and a whole rig with `rig provider assign`; a Codex
+   seat moves in place only on Linux and macOS, with every seat on its Codex home; and a sign-in preference is used only where a
+   sign-in route and access exist.
 5. **Ask how to reach them** (their seat's queue, a chat channel, the Fleet app), for what, and what to do when they
    don't answer. A channel they name is a preference: check the route with `messaging-the-human`, and use a queue
    item to their seat if it isn't ready.
@@ -1639,12 +1682,12 @@ rig mcp token list [--json]
 rig mcp token revoke <name>
 ```
 
-The 39 shipped tools fall into four groups. Over stdio, and over HTTP with no grants, every tool but the person tools is
+The 40 shipped tools fall into four groups. Over stdio, and over HTTP with no grants, every tool but the person tools is
 offered. An HTTP grant offers the work tools; the workspace tools with `--workspace` or `--owner`; and the owner tools only
 with `--owner`, which offers every tool but the person tools. Only a grant bound to a person offers the person tools: a
 grant service's grant that names its person, or a token-file grant added with `--person`. A local caller and an unbound
 grant never get them.
-- **Work (20):** orientation, communication and the durable work loop.
+- **Work (21):** orientation, communication and the durable work loop.
   - `rig_whoami`: the seat the server acts as (rig, pod, peers, edges) and the `caller`: authenticated (an HTTP
     credential, with its principal) or declared (`OPENRIG_SESSION_NAME` where the server was configured, which nothing
     verifies).
@@ -1668,6 +1711,8 @@ grant never get them.
   - `rig_human_decision_room`, then `rig_queue_decide`: on your own pending ask to a person, read the decision room of
     the mode they have on, and record a decision you made for them inside it. Only the person tools record a person's own
     answer, and only for the person a grant names.
+  - `rig_seat_decide_permission`: answers a seat's permission ask (`qitem-runner-permission-…`) with one of its options,
+    as `rig seat decide-permission` does, with `relay`, `personSaid` and `reason`. It needs no seat.
 - **Workspace (4):** `rig_slices`, `rig_mission`, `rig_context_pack`, and `rig_context_get` (one context file or
   section, as `rig context get` reads it).
 - **Owner (13):** `rig_up`, `rig_down`, `rig_snapshot_create`, `rig_snapshot_list`, `rig_discover`, `rig_bind`,
@@ -1692,7 +1737,10 @@ grant never get them.
 - **Over stdio, and over HTTP with no grants:** the server acts as one seat, the `OPENRIG_SESSION_NAME` in its
   environment. Every request carries that identity, so no tool call names a sender. Without it, messages, new tasks and
   chat go through as an unknown sender (`unknown-mcp-` and eight hex digits, one per `rig mcp serve` process) with a
-  note at the top, and claim, update, hand off, unclaim and decide are refused with `actor_required`.
+  note at the top, and claim, update, hand off, unclaim and decide are refused with `actor_required`. The exception
+  is over stdio, for an item addressed to an address OpenRig issued this conversation: one recorded under its
+  conversation key, or one a create through the same server process was issued (`returnRoute` `auto`). The server
+  claims, updates and decides such an item as that address.
 - **Over HTTP with grants:** each caller acts as its own grant's seat.
 
 ### Over HTTP: an assistant that can't start a local process

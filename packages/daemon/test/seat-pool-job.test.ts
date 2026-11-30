@@ -32,16 +32,15 @@ import {
   reconcileSeatPoolNode,
   reconcileSeatPoolsAtStartup,
   resolveSeatPoolModel,
-  seatPoolJobInput,
   type SeatPoolReconcileResult,
 } from "../src/domain/seat-pool-registration.js";
 import type { AgentResolverFsOps } from "../src/domain/agent-resolver.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
-// #3395 (Piece 1): the seat-pool job, one per model member, registered by the registration module. Nothing in the
-// daemon calls that module or runs the policy yet, so these tests call the module themselves and evaluate the job with
-// an engine of their own that has the seat-pool policy, composed with the executor as startup composes it.
+// #3395 (Piece 1): the seat-pool job, one per model member, registered by the registration module. These tests call the
+// module themselves and evaluate the job with an engine of their own that has the seat-pool policy, composed with the
+// executor as startup composes it; the daemon's own launch, re-apply and start paths are in seat-pool-activation.test.ts.
 
 const AT = "2026-11-18T10:00:00.000Z";
 const RIG_ROOT = "/project/rigs/pool-rig";
@@ -377,55 +376,39 @@ describe("the seat-pool job and the operator's stop (#3395 Piece 1)", () => {
 });
 
 describe("seat-pool job registration: also tested, without a numbered control", () => {
-  it("At daemon start, a node with an ambiguous seat-pool job is logged and gets no job picked, and a node that throws does not stop the others.", () => {
+  // The other half of this case (more than one job for a model at daemon start) is in seat-pool-activation.test.ts.
+  it("At daemon start, a node that throws, or whose seat-pool job is in a state the resolver can't settle, is logged and does not stop the others.", () => {
     const w = world();
     try {
       const alpha = w.model("alpha");
-      const bravo = w.model("bravo");
       const charlie = w.model("charlie");
       const delta = w.model("delta");
       const noBlock = w.rigRepo.addNode(alpha.rigId, "dev.plain", { runtime: "claude-code", ...(alpha.podId ? { podId: alpha.podId } : {}) });
       const deltaJob = jobOf(reconcileSeatPoolNode(w.reg, delta.nodeId));
       w.db.prepare("UPDATE watchdog_jobs SET state = 'paused' WHERE job_id = ?").run(deltaJob.jobId);
-      const bravoModel = resolveSeatPoolModel(w.db, bravo.nodeId)!;
-      const dup1 = w.jobsRepo.register(seatPoolJobInput(bravoModel, SPEC));
-      const dup2 = w.jobsRepo.register(seatPoolJobInput(bravoModel, SPEC));
-      const ensure = w.jobsRepo.ensureAutoRegistration.bind(w.jobsRepo);
-      vi.spyOn(w.jobsRepo, "ensureAutoRegistration").mockImplementation((input, aliases) => {
-        if (input.targetSession === alpha.session) throw new Error("disk I/O error");
-        return ensure(input, aliases);
+      const read = w.rigRepo.getNodePool.bind(w.rigRepo);
+      vi.spyOn(w.rigRepo, "getNodePool").mockImplementation((nodeId) => {
+        if (nodeId === alpha.nodeId) throw new Error("disk I/O error");
+        return read(nodeId);
       });
 
       const results = reconcileSeatPoolsAtStartup(w.reg);
       expect(results.map((r) => [r.nodeId, r.outcome])).toEqual([
         [alpha.nodeId, "failed"],
-        [bravo.nodeId, "ambiguous"],
         [charlie.nodeId, "registered"],
-        [delta.nodeId, "ambiguous"],
+        [delta.nodeId, "unresolved"],
       ]);
       expect(results.map((r) => r.nodeId)).not.toContain(noBlock.id);
-      expect(results[1]).toMatchObject({ code: "auto_registration_ambiguous" });
-      expect(results[3]).toMatchObject({ code: "auto_registration_state_invalid" });
       expect(w.jobRows(delta.session)).toEqual([{ jobId: deltaJob.jobId, state: "paused" }]);
-      // no row picked: both stay as they were, neither retired. Compared as a set: the two IDs can share a ULID
-      // millisecond while their registered_at differs, so neither registration order nor ID order is fixed.
-      const byJobId = (a: { jobId: string }, b: { jobId: string }) => (a.jobId < b.jobId ? -1 : a.jobId > b.jobId ? 1 : 0);
-      expect([...w.jobRows(bravo.session)].sort(byJobId)).toEqual(
-        [{ jobId: dup1.jobId, state: "active" }, { jobId: dup2.jobId, state: "active" }].sort(byJobId),
-      );
       expect(w.nonterminal(alpha.session)).toEqual([]);
       expect(w.nonterminal(charlie.session)).toHaveLength(1);
       const warnings = w.warn.mock.calls.map((call) => call[0]);
-      expect(warnings).toHaveLength(3);
+      expect(warnings).toHaveLength(2);
       expect(warnings[0]).toContain(`node_id="${alpha.nodeId}"`);
       expect(warnings[0]).toContain("disk I/O error");
-      expect(warnings[1]).toContain(`node_id="${bravo.nodeId}"`);
-      expect(warnings[1]).toContain("auto_registration_ambiguous");
-      expect(warnings[1]).toContain(dup1.jobId);
-      expect(warnings[1]).toContain(dup2.jobId);
-      expect(warnings[2]).toContain(`node_id="${delta.nodeId}"`);
-      expect(warnings[2]).toContain("auto_registration_state_invalid");
-      expect(warnings[2]).toContain(deltaJob.jobId);
+      expect(warnings[1]).toContain(`seat-pool/${delta.session}`);
+      expect(warnings[1]).toContain("auto_registration_state_invalid");
+      expect(warnings[1]).toContain(deltaJob.jobId);
     } finally {
       w.db.close();
     }

@@ -20,7 +20,7 @@ import { AgentActivityStore, latestHookWaitsOnPerson } from "../src/domain/agent
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
-import { activityRoutes } from "../src/routes/activity.js";
+import { activityRoutes, RUNNER_STREAM_KEEPALIVE_MS } from "../src/routes/activity.js";
 
 const RUNNER = resolve(__dirname, "fixtures/runner-conformance/minimal-acp-runner.mjs");
 const AGENT = resolve(__dirname, "../../../docs/reference/runner-conformance/fake-acp-agent.mjs");
@@ -714,6 +714,63 @@ describe("run-bound native channel custody", () => {
         runId: "run-one", nativeTurnId: "E", nativeRef: "native", turnId: "1", requestId: "still-live",
         toolCall: { title: "edit" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] }) });
     expect(response.status).toBe(200); expect(await response.json()).toMatchObject({ state: "permitted", optionId: "allow" });
+  });
+  // An idle stream sends no bytes, so the runner's fetch would end it at its 300-second body timeout, all streams together.
+  it("an idle stream carries a comment inside the runner's body timeout, and a frame after it stays whole", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const f = await fixture(); f.channel.post(f.grant.token, f.hello);
+      const response = await f.app.request("/api/activity/runner-channel", { headers: { authorization: `Bearer ${f.grant.token}` } });
+      expect(response.status).toBe(200);
+      const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let text = "";
+      const readUntil = async (probe: () => boolean) => {
+        while (!probe()) { const part = await reader.read(); if (part.done) break; text += part.value; }
+      };
+      expect(RUNNER_STREAM_KEEPALIVE_MS).toBeLessThan(300_000);
+      vi.advanceTimersByTime(RUNNER_STREAM_KEEPALIVE_MS);
+      await readUntil(() => text.includes(": keepalive\n\n"));
+      f.admit("after-keepalive");
+      vi.advanceTimersByTime(250);
+      await readUntil(() => text.includes("after-keepalive"));
+      // As the runner reads it: the size line, then the frame whose data is exactly that long.
+      const frame = /: runner-frame-chars=(\d+)\nevent: request\ndata: ([^\n]*)\nid: \d+\n\n/.exec(text);
+      expect(frame?.[2]).toContain("after-keepalive");
+      expect(Number(frame![1])).toBe(frame![2]!.length);
+      await reader.cancel();
+    } finally { vi.useRealTimers(); }
+  });
+  // The keepalive waits for a drain to end, so it can't split a frame from its size line. Its timer fires here twice at
+  // grant rechecks while a frame is being written, and writes nothing. (Without the guard, both ticks write a comment.)
+  it("a keepalive tick while a frame is being written sends nothing", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const f = await fixture(); f.channel.post(f.grant.token, f.hello);
+      const response = await f.app.request("/api/activity/runner-channel", { headers: { authorization: `Bearer ${f.grant.token}` } });
+      expect(response.status).toBe(200);
+      const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let text = "";
+      const readUntil = async (probe: () => boolean) => {
+        while (!probe()) { const part = await reader.read(); if (part.done) break; text += part.value; }
+      };
+      const authenticate = f.channel.authenticate.bind(f.channel);
+      let armed = false, ticks = 0;
+      f.channel.authenticate = (token: string | undefined) => {
+        const grant = authenticate(token);
+        if (armed && ticks < 2) { ticks += 1; vi.advanceTimersByTime(RUNNER_STREAM_KEEPALIVE_MS); }
+        return grant;
+      };
+      armed = true;
+      f.admit("during-a-write");
+      vi.advanceTimersByTime(250);
+      await readUntil(() => text.includes("during-a-write"));
+      armed = false;
+      expect(ticks).toBe(2);
+      expect(text).not.toContain(": keepalive");
+      const frame = /: runner-frame-chars=(\d+)\nevent: request\ndata: ([^\n]*)\nid: \d+\n\n/.exec(text);
+      expect(frame?.[2]).toContain("during-a-write");
+      await reader.cancel();
+    } finally { vi.useRealTimers(); }
   });
   it("pending withdrawal has no fifth outcome, late E preserves its withdrawal evidence and wrong-run preparation has no effects", async () => {
     const f = await fixture(); f.channel.post(f.grant.token, f.hello); cleanups.push(f.channel.connect(f.grant.token));

@@ -4,6 +4,8 @@ import { askCommand } from "../src/commands/ask.js";
 import { STATE_FILE, type LifecycleDeps, type DaemonState } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
 import type { WakeRunner } from "../src/ask-wake.js";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCode: number | undefined }> {
   return new Promise(async (resolve) => {
@@ -388,4 +390,28 @@ it("refuses an explicitly selected native wake without a capable runner and neve
   expect(runner).not.toHaveBeenCalled(); expect(result.exitCode).toBe(2);
   expect(calls).toEqual(["/api/seat/status/dev%40r", "/api/seat/command/dev%40r"]);
   expect(JSON.parse(result.logs[0]!)).toMatchObject({ error: "runner_unavailable" });
+});
+
+// #4127: a seat-resolved Claude wake that didn't answer names the seat's own Claude home when it has one.
+it.each([["/seat/claude-home", true], [null, false], [join(homedir(), ".claude"), false]] as const)("a failed seat wake names the seat's Claude home %s only when it differs", async (home, named) => {
+  const runner: WakeRunner = vi.fn(async () => ({ stdout: "", stderr: "No conversation found with session ID: tok", code: 1, timedOut: false }));
+  const deps = seatDeps(runner, { resolved: true, token: "tok", runtime: "claude", sessionId: 7 });
+  const get = vi.fn(async (path: string) => path.startsWith("/api/seat/runtime-home/")
+    ? { status: 200, data: { variable: "CLAUDE_CONFIG_DIR", home, source: home ? "member" : "native_default" } }
+    : { status: 200, data: { inputRoute: "typed" } });
+  const post = (deps as unknown as { __post: unknown }).__post;
+  (deps as unknown as { clientFactory: unknown }).clientFactory = () => ({ post, get });
+  vi.stubEnv("CLAUDE_CONFIG_DIR", "");
+  try {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd(deps).parseAsync(["node", "rig", "ask", "my-rig", "q", "--wake", "dev-impl@my-rig@2"]);
+    });
+    const out = logs.join("\n");
+    expect(out).toMatch(/Wake failed \(exit 1\)/);
+    expect(exitCode).toBe(2);
+    if (named) {
+      expect(out).toContain("This seat runs Claude with CLAUDE_CONFIG_DIR=/seat/claude-home (from the member's env:)");
+      expect(get).toHaveBeenCalledWith("/api/seat/runtime-home/dev-impl%40my-rig");
+    } else expect(out).not.toContain("This seat runs Claude with");
+  } finally { vi.unstubAllEnvs(); }
 });

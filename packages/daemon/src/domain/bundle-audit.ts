@@ -45,6 +45,7 @@ export interface BundleAuditRecord {
 /** Filesystem injection point — real impl wraps node:fs. Tests substitute in-memory. */
 export interface BundleAuditFsOps {
   appendFile: (path: string, content: string) => void;
+  endsWithNewline: (path: string) => boolean;
   readFile: (path: string) => string;
   exists: (path: string) => boolean;
   mkdirp: (path: string) => void;
@@ -73,7 +74,18 @@ export class BundleAuditWriter {
    */
   append(record: BundleAuditRecord): void {
     this.fs.mkdirp(nodePath.dirname(this.opts.auditPath));
-    const line = `${JSON.stringify(record)}\n`;
+    let separator = "";
+    if (this.fs.exists(this.opts.auditPath)) {
+      try {
+        if (!this.fs.endsWithNewline(this.opts.auditPath)) separator = "\n";
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "EACCES" && code !== "EPERM") throw error;
+        // A write-only file may still accept the append; separate an unknown tail conservatively.
+        separator = "\n";
+      }
+    }
+    const line = `${separator}${JSON.stringify(record)}\n`;
     this.fs.appendFile(this.opts.auditPath, line);
   }
 }
