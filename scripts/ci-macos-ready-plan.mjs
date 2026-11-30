@@ -75,7 +75,8 @@ export function approvalsOfHead(reviews, head) {
     && review.commit_id === head);
 }
 
-// A heuristic, not a GitHub latency guarantee: a run created later than this (or never) leaves the approval untied.
+// A heuristic, not a GitHub latency guarantee or proof. An approval's own run created later than this (or never)
+// leaves it untied, and an earlier review's run created more than this late could still be the only candidate.
 export const REVIEW_RUN_WINDOW_MS = 60_000;
 
 // When the approval's own pull_request_review run was created: from its submission, for a minute or until the same
@@ -137,13 +138,31 @@ export async function reconcileMacosPackageTests(eventName, event, runId, api, l
     if (!approvals.length) return placeholder(`no maintainer approval of ${head} is on record; approve the head, then approve or re-run this run`);
     const seconds = ms => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
     let openPulls; // read once, only when a held run has to be told apart from another pull request's
+    // Other pull requests on this branch name that were open at `at`: those open now, and those updated since (a pull
+    // request closed after `at` was updated then too), created by `at` and not closed before it. A failed read throws,
+    // and a pull_request run then tests nothing.
+    async function sameBranchAt(ref, at) {
+      openPulls ??= await list("/pulls?state=open");
+      const seen = new Map(openPulls.map(pr => [pr.number, pr]));
+      for (let page = 1; ; page++) {
+        const batch = await api(`/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`);
+        for (const pr of batch) seen.set(pr.number, pr);
+        if (batch.length < 100 || Date.parse(batch.at(-1)?.updated_at) < at) break;
+      }
+      return [...seen.values()].filter(pr => pr.number !== number && pr.head?.ref === ref
+        && !(Date.parse(pr.created_at) > at) && !(Date.parse(pr.closed_at) < at));
+    }
     // The approval's own review run, matched on what GitHub sets: the reviewer, the time and this pull request. A held
     // fork run lists no pull request and carries the pull request's title, so its branch binds it, and only when no
-    // other open pull request uses that branch name. Anything ambiguous leaves the approval untied.
+    // other pull request used that branch name when the run was created. Anything ambiguous leaves the approval untied.
+    // The minute is a heuristic, not proof: a run created more than a minute late, whether the approval's own or an
+    // earlier review's, falls outside what it rules out.
     async function tie(approved) {
       const window = reviewRunWindow(reviews, approved);
       if (!window) return `approval ${approved.id} has no submission time`;
-      if (window.ambiguous) return `approval ${approved.id} came within a minute of the same reviewer's previous review`;
+      if (window.ambiguous) {
+        return `approval ${approved.id} came within a minute of the same reviewer's previous review on this pull request; wait a minute, approve the current head again, then approve or re-run this run`;
+      }
       const range = `${seconds(window.from)}..${seconds(Math.min(window.to, window.from + REVIEW_RUN_WINDOW_MS))}`;
       const runs = (await list(`/actions/workflows/${current.workflow_id}/runs?event=pull_request_review&created=${encodeURIComponent(range)}`,
         "workflow_runs")).filter(run => {
@@ -159,10 +178,9 @@ export async function reconcileMacosPackageTests(eventName, event, runId, api, l
       }
       const [own] = runs;
       if (!own.pull_requests?.length) {
-        openPulls ??= await list("/pulls?state=open");
-        const sameBranch = openPulls.filter(pr => pr.head?.ref === own.head_branch);
-        if (sameBranch.length !== 1 || sameBranch[0].number !== number) {
-          return `approval ${approved.id}'s run lists no pull request, and ${sameBranch.length} open pull requests use its branch`;
+        const others = await sameBranchAt(own.head_branch, Date.parse(own.created_at));
+        if (others.length) {
+          return `approval ${approved.id}'s run lists no pull request, and ${others.length} other pull request(s) used its branch when it was created`;
         }
       }
       return own.head_sha === head ? { own } : `approval ${approved.id} was given on ${own.head_sha}, not ${head}`;
@@ -174,7 +192,7 @@ export async function reconcileMacosPackageTests(eventName, event, runId, api, l
       plan = { eligible: true, reason: `approval ${approved.id}, given on the current head ${head} (run ${result.own.id})`, head, matrix: MACOS_ENTRIES };
       break;
     }
-    if (!plan.eligible) return placeholder(`${untied.join("; ")}; approve the head again`);
+    if (!plan.eligible) return placeholder(`${untied.join("; ")}. To tie an approval, approve the current head, then approve or re-run this run`);
   } else {
     const review = await api(`/pulls/${number}/reviews/${event.review.id}`);
     if (!planMacosPackageTests(eventName, { ...event, review }).eligible) return placeholder("the triggering approval no longer counts");

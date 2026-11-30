@@ -187,7 +187,7 @@ const run = (id, head = HEAD, extra = {}) => ({ id, run_number: id, run_attempt:
   head_sha: head, status: "queued", conclusion: null, pull_requests: [{ number: 7 }], ...extra });
 const passedJobs = () => REQUIRED_MACOS.map(name => ({ name, status: "completed", conclusion: "success" }));
 function fixture({ runs = [], current = run(200), head = HEAD, review = approval().review, reviews = [], jobs = {}, refusal, target,
-  openPulls = [{ number: 7, head: { ref: "feature", repo: { full_name: "contrib/openrig" } } }] } = {}) {
+  openPulls = [{ number: 7, head: { ref: "feature", repo: { full_name: "contrib/openrig" } } }], allPulls } = {}) {
   const calls = [], logs = []; let reads = 0;
   const api = async (path, method = "GET") => {
     calls.push({ path, method });
@@ -209,7 +209,7 @@ function fixture({ runs = [], current = run(200), head = HEAD, review = approval
       return { workflow_runs: selected.slice(offset, offset + 100) };
     }
     if (url.pathname === "/pulls/7/reviews") return reviews.slice(offset, offset + 100);
-    if (url.pathname === "/pulls" && url.searchParams.get("state") === "open") return openPulls.slice(offset, offset + 100);
+    if (url.pathname === "/pulls") return (url.searchParams.get("state") === "open" ? openPulls : allPulls ?? openPulls).slice(offset, offset + 100);
     const j = url.pathname.match(/^\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs$/);
     if (j) return { jobs: (jobs[Number(j[1])] ?? []).slice(offset, offset + 100) };
     throw new Error("Unexpected API call " + path);
@@ -513,9 +513,38 @@ test("a held run that another open pull request with the same branch could own l
   const ours = { number: 7, head: { ref: "feature", repo: { full_name: "contrib/openrig" } } };
   const onlyTheOther = await planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(253)], openPulls: [ours, other] }).result;
   assert.deepEqual(checks(onlyTheOther), [PLACEHOLDER_CHECK]);
-  assert.match(onlyTheOther.reason, /2 open pull requests use its branch/);
+  assert.match(onlyTheOther.reason, /1 other pull request\(s\) used its branch/);
   const both = await planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(252), reviewRun(253)], openPulls: [ours, other] }).result;
   assert.deepEqual(checks(both), [PLACEHOLDER_CHECK]);
+});
+
+test("a pull request on the same branch that was open when the run was created leaves it untied, even if it has closed since", async () => {
+  const ours = { number: 7, head: { ref: "feature", repo: { full_name: "contrib/openrig" } }, created_at: "1970-01-01T00:01:00Z", updated_at: "1970-01-01T00:06:00Z" };
+  const sibling = (created, closed) => ({ number: 9, head: { ref: "feature", repo: { full_name: "contrib/openrig" } },
+    created_at: new Date(created * 1000).toISOString(), closed_at: new Date(closed * 1000).toISOString(), updated_at: new Date(closed * 1000).toISOString() });
+  // The only run in the window is really #9's (a comment run, say); #9 closed at 300, after that run was created at 253.
+  const closedSince = await planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(253)], openPulls: [ours],
+    allPulls: [sibling(100, 300), ours] }).result;
+  assert.deepEqual(checks(closedSince), [PLACEHOLDER_CHECK]);
+  assert.match(closedSince.reason, /1 other pull request\(s\) used its branch when it was created/);
+  // A sibling closed before the run was created, or opened after it, couldn't own it.
+  for (const [name, other] of [["closed before the run", sibling(100, 200)], ["opened after the run", sibling(260, 300)]]) {
+    const plan = await planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(253)], openPulls: [ours], allPulls: [other, ours] }).result;
+    assert.deepEqual(checks(plan), REQUIRED_MACOS, name);
+  }
+});
+
+test("a failed read of the pull requests that shared the branch tests nothing", async (t) => {
+  const f = fixture({ current: prRun(200), reviews: [reviewAt(250)], runs: [reviewRun(253)] });
+  const failing = async (path, method) => {
+    if (path.startsWith("/pulls?state=all")) throw new Error("fixture pull request list unavailable");
+    return f.api(path, method);
+  };
+  await assert.rejects(reconcileMacosPackageTests("pull_request", pullRequestEvent(), 200, failing, () => {}), /unavailable/);
+  const { output, out } = await runPlanner(t, "pull_request", pullRequestEvent(), failing);
+  assert.equal(output.eligible, "false");
+  assert.deepEqual(JSON.parse(output.matrix).map(e => e.check), [PLACEHOLDER_CHECK]);
+  assert.match(out, /no approval was read.*HTTP 503/);
 });
 
 test("a branch name another fork reuses leaves a held run's approval untied", async () => {
@@ -534,7 +563,7 @@ test("a delayed run from the same reviewer's earlier review can't stand in for a
   const close = [reviewAt(230, { id: 230, state: "COMMENTED" }), reviewAt(250)];
   const plan = await planPullRequest({ reviews: close, runs: [reviewRun(253)] }).result;
   assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK]);
-  assert.match(plan.reason, /within a minute of the same reviewer's previous review/);
+  assert.match(plan.reason, /within a minute of the same reviewer's previous review on this pull request; wait a minute, approve the current head again/);
   // An earlier review more than a minute before doesn't cloud it.
   const apart = [reviewAt(150, { id: 150, state: "COMMENTED" }), reviewAt(250)];
   assert.deepEqual(checks(await planPullRequest({ reviews: apart, runs: [reviewRun(151), reviewRun(253)] }).result), REQUIRED_MACOS);
