@@ -79,6 +79,16 @@ describe("activity-endpoint (OPR.0.4.3.28 B2)", () => {
     expect(JSON.parse(fs.readFileSync(nodePath.join(stateDir, "activity-endpoint.json"), "utf-8"))).toEqual({ baseUrl: "http://127.0.0.1:7433", token: "abc123" });
   });
 
+  it("a file or link already at the temporary name is replaced, never followed", () => {
+    const outside = nodePath.join(stateDir, "outside.txt");
+    fs.writeFileSync(outside, "keep");
+    fs.symlinkSync(outside, nodePath.join(stateDir, `activity-endpoint.json.${process.pid}.tmp`));
+    writeActivityEndpointFile(stateDir, { baseUrl: "http://127.0.0.1:7433", token: "abc123" });
+    expect(fs.readFileSync(outside, "utf-8")).toBe("keep");
+    expect(readActivityEndpointFile(stateDir)).toEqual({ baseUrl: "http://127.0.0.1:7433", token: "abc123" });
+    expect(fs.readdirSync(stateDir).sort()).toEqual(["activity-endpoint.json", "outside.txt"]);
+  });
+
   it("the rig command is this daemon's node and its paired CLI's rig, never a rig found on PATH", () => {
     const cli = nodePath.resolve(import.meta.dirname, "../../cli");
     expect(pairedRigCommand()).toEqual([process.execPath, nodePath.join(cli, "dist", "bin-wrapper.js")]);

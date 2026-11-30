@@ -1296,13 +1296,17 @@ describe("rig_login_shell: does a login shell find rig, where apps look it up", 
   // with `rig`'s folder and no `node` (nvm loaded only in ~/.zshrc, say) passed the lookup while the app's rig couldn't start.
   it("a login shell finds rig but it doesn't start there: a warning saying what failed, with node's repair line", () => {
     const nvm = "/home/sam/.nvm/versions/node/v22.14.0/bin";
-    const row = check({ rigLookup: { ...lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }),
-      starts: () => ({ ok: false, detail: "/usr/bin/env: 'node': No such file or directory" }), nodeBin: () => `${nvm}/node` } });
+    const broken = { starts: () => ({ ok: false as const, detail: "/usr/bin/env: 'node': No such file or directory" }), nodeBin: () => `${nvm}/node` };
+    const same = sameInstall([RIG], `${NPM_BIN}:/usr/bin:/bin`);
+    const row = check({ ...same, rigLookup: { ...same.rigLookup, ...broken } });
     expect(row).toMatchObject({ status: "warn" });
     expect(row?.message).toContain(`A login shell (zsh -l) finds rig at ${RIG}, but it doesn't start with that shell's PATH (/usr/bin/env: 'node': No such file or directory)`);
     expect(row?.fix).toContain(`in ~/.zprofile: export PATH="${nvm}:$PATH"`);
     expect(row?.fix).toContain("then restart the app");
     expect(row?.fix).toContain("Check with: rig doctor (after the PATH change this row reads OK; an OPENRIG_RIG_BIN set only for the app isn't visible here).");
+    // This terminal's rig from another install than the one running doctor: the check names the rig just run instead.
+    const other = check({ rigLookup: { ...lookup({ login: `${NPM_BIN}:/usr/bin:/bin`, rigs: [RIG] }), ...broken } });
+    expect(other?.fix).toContain("Check with: <the full path of the rig you just ran> doctor");
   });
 
   it("the rig a login shell finds is started once, with that shell's PATH, before it passes", () => {

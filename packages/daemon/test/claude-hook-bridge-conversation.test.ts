@@ -551,8 +551,13 @@ describe("with no `rig` to run", () => {
     // An unchanged older install never gains the record by restarting: the notice says so, and names updating that same
     // install where it is, or OPENRIG_RIG_BIN, rather than a second install.
     expect(first.text).toContain("An older install doesn't write it, however often its daemon restarts");
-    expect(first.text).toContain("update that same install where it is, from that terminal (`npm install -g --prefix <the folder above the bin folder that holds that rig> @openrig/cli`, so the update replaces that copy instead of adding one), then stop and start its daemon");
-    expect(first.text).toContain("or set OPENRIG_RIG_BIN to that `rig`'s full path in the environment this app starts with");
+    expect(first.text).toContain("update that same install where it is, then stop and start its daemon");
+    // The in-place npm command is only for an npm global install; it would add a second copy beside a project's install.
+    expect(first.text).toContain("For an npm global install (its `rig` in a `bin` folder whose parent holds `lib/node_modules/@openrig/cli`), run `npm install -g --prefix <that parent folder> @openrig/cli` from that terminal, so the update replaces that copy instead of adding one");
+    expect(first.text).toContain("for an install in a project's `node_modules`, update that project's dependency with its own package manager");
+    expect(first.text).toContain("for any other install, use its own way of updating");
+    expect(first.text.indexOf("npm install -g --prefix")).toBeGreaterThan(first.text.indexOf("For an npm global install"));
+    expect(first.text).toContain("Or set OPENRIG_RIG_BIN to that `rig`'s full path in the environment this app starts with");
     expect(first.text).toContain("Don't look for the install with `npm prefix -g`");
     expect(first.text).toContain("Only if they never installed it: `npm install -g @openrig/cli`, then `rig daemon start`.");
     expect(first.text.indexOf("don't install another copy")).toBeLessThan(first.text.indexOf("npm install -g"));

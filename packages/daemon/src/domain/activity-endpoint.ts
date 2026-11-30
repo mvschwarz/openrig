@@ -74,7 +74,9 @@ export function writeActivityEndpointFile(stateDir: string, endpoint: { baseUrl:
   const temp = `${endpointPath}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(stateDir, { recursive: true });
-    fs.writeFileSync(temp, JSON.stringify({ baseUrl: endpoint.baseUrl, token: endpoint.token, ...(endpoint.rigCommand ? { rigCommand: endpoint.rigCommand } : {}) }), { mode: 0o600 });
+    // Created afresh (a leftover file or link at this name is removed, never followed).
+    fs.rmSync(temp, { force: true });
+    fs.writeFileSync(temp, JSON.stringify({ baseUrl: endpoint.baseUrl, token: endpoint.token, ...(endpoint.rigCommand ? { rigCommand: endpoint.rigCommand } : {}) }), { mode: 0o600, flag: "wx" });
     fs.chmodSync(temp, 0o600);
     fs.renameSync(temp, endpointPath);
   } catch {

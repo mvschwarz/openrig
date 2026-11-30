@@ -18,9 +18,11 @@ function launch(args, { env = process.env, spawnSync = require("node:child_proce
       + "or in this project's node_modules/.bin, and OpenRig's home records none). If OpenRig is installed, don't install it "
       + "again: run `rig daemon start` with it, in a terminal where `rig` works or by its full path (if a daemon is already "
       + "running, `rig daemon stop` first), and the plugin runs the `rig` that start records as rigCommand in OpenRig's "
-      + "activity-endpoint.json. An older install doesn't write that record: update that same install where it is (npm "
-      + "install -g --prefix <the folder above the bin folder that holds that rig> @openrig/cli) before stopping and starting "
-      + "its daemon, or set OPENRIG_RIG_BIN to its full path in the environment this app starts with. If it isn't installed: "
+      + "activity-endpoint.json. An older install doesn't write that record: update that same install where it is before "
+      + "stopping and starting its daemon (an npm global install, with rig in a bin folder whose parent holds "
+      + "lib/node_modules/@openrig/cli: npm install -g --prefix <that parent folder> @openrig/cli; a project's own install: "
+      + "update that project's dependency; any other: its own way of updating), or set OPENRIG_RIG_BIN to its full path in "
+      + "the environment this app starts with. If it isn't installed: "
       + "npm install -g @openrig/cli, then rig daemon start. Then reconnect this server where the app has /mcp (openrig, "
       + "Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.\n");
     return 1;

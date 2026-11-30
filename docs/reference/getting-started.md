@@ -94,11 +94,13 @@ paths must appear in the output. It starts from the PATH an app starts with on L
 to it; a login shell started from this terminal would also find what this terminal's PATH already has. Use Codex's tool
 shell for this check if it differs from Bash. For `rig`, `rig doctor`'s `rig_login_shell` row below is the same check.
 `rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
-an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. When no login shell finds it, the
-openrig plugin runs the `rig` OpenRig's daemon recorded in OpenRig's home when it last started, so starting the daemon
+an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. When none of `OPENRIG_RIG_BIN`, the
+app's PATH, the project's own install and a login shell finds it, the openrig plugin runs the `rig` OpenRig's daemon
+recorded in OpenRig's home (the one the app uses) when it last started, so starting the daemon
 with the `rig` you installed (`rig daemon start`, after `rig daemon stop` if one is already running) is enough. An
 install from before this record doesn't write it however often its daemon restarts: update that same install where it
-is, then stop and start its daemon, or use `OPENRIG_RIG_BIN`. A warning there gives the daemon step, the line for your
+is (an npm global install with `npm install -g --prefix` of its own folder, a project's install through that project's
+dependencies), then stop and start its daemon, or use `OPENRIG_RIG_BIN`. A warning there gives the daemon step, the line for your
 shell and the `OPENRIG_RIG_BIN` alternative. Then reconnect the plugin's server where the app has `/mcp` (openrig,
 Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
 

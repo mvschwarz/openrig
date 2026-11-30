@@ -116,7 +116,7 @@ describe("the openrig plugin's MCP server in Claude Code", () => {
     expect(lines[0]).toContain("If OpenRig is installed, don't install it again: run `rig daemon start` with it");
     expect(lines[0]).toContain("(if a daemon is already running, `rig daemon stop` first)");
     // An unchanged older install doesn't write the record, so restarting it alone can't help.
-    expect(lines[0]).toContain("An older install doesn't write that record: update that same install where it is (npm install -g --prefix <the folder above the bin folder that holds that rig> @openrig/cli) before stopping and starting its daemon");
+    expect(lines[0]).toContain("An older install doesn't write that record: update that same install where it is before stopping and starting its daemon (an npm global install, with rig in a bin folder whose parent holds lib/node_modules/@openrig/cli: npm install -g --prefix <that parent folder> @openrig/cli; a project's own install: update that project's dependency; any other: its own way of updating)");
     expect(lines[0]).not.toContain("npm prefix");
     expect(lines[0]).toContain("If it isn't installed: npm install -g @openrig/cli, then rig daemon start.");
     // A restart doesn't retry Claude Code's failed plugin server; a reconnect does.
