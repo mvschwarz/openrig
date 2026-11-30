@@ -1318,7 +1318,7 @@ reports launch intent, not the model actually used by the successor. Older daemo
 |---|---|---|
 | `rig scope` | — | `--workspace <path>` |
 | `rig scope slice` | — | — |
-| `rig scope slice ls` | — | `--mission <name>`<br>`--state <state>`<br>`--json` |
+| `rig scope slice ls` | — | `--mission <name>`<br>`--state <state>`<br>`--with-queue`<br>`--derived <state>`<br>`--json` |
 | `rig scope slice show <slice-path>` | — | `--mission <name>`<br>`--json` |
 | `rig scope slice create <mission> <slug>` | — | `--template <kind>`<br>`--title <text>`<br>`--intent <text>`<br>`--depends-on <dot-id...>`<br>`--execution-depends-on <dot-id...>`<br>`--readme-only`<br>`--json` |
 | `rig scope slice set <slice>` | — | `--mission <name>`<br>`--owner <component=member@rig...>`<br>`--clear-owner <component...>`<br>`--execution-depends-on <dot-id...>`<br>`--clear-execution-depends-on`<br>`--json` |
