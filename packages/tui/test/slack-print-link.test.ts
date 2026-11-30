@@ -3,6 +3,7 @@
 // printForCopy over test streams. Proves the EMITTED bytes: the exact link as one unbroken line.
 // It cannot prove what a given terminal's mouse selection copies from soft-wrapped output.
 import { describe, expect, it } from "vitest";
+import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { buildSlackAppManifest } from "../../daemon/src/domain/gateway/slack/manifest.js";
 import { createViewState, emptySnapshot, computeExplorerRows } from "../src/state.js";
@@ -144,6 +145,17 @@ describe("Print link to copy — emitted bytes and normal return", () => {
 });
 
 describe("Print link to copy — input ends, closes or fails while waiting", () => {
+  it.each(["end", "close"] as const)("returns if input already emitted %s before the prompt", async how => {
+    const f = new FakeTerminal();
+    const ended = once(f.stdin, how);
+    if (how === "end") { f.stdin.resume(); f.stdin.end(); }
+    else f.stdin.destroy();
+    await ended;
+    expect(await printForCopy(f.term, "label", bundle.url)).toBe(how);
+    expect(f.raw).toEqual([false, true]);
+    expect(listeners(f.stdin)).toBe(0);
+  });
+
   for (const [how, trigger] of [
     ["end", (s: PassThrough) => { s.end(); }],
     ["close", (s: PassThrough) => { s.emit("close"); }],

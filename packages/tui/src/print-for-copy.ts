@@ -50,7 +50,7 @@ export async function printForCopy(term: CopyTerminal, label: string, value: str
   }
 }
 
-type InputStream = Pick<NodeJS.EventEmitter, "on" | "off">;
+type InputStream = Pick<NodeJS.ReadStream, "on" | "off" | "readableEnded" | "destroyed" | "errored">;
 
 /** A terminal over given streams. Only Enter (CR or LF) counts as input; other input is ignored.
  *  End, close and error also settle the wait. Every listener is removed when it settles. */
@@ -59,6 +59,9 @@ export function streamCopyTerminal(stdin: InputStream, stdout: { write(text: str
     write: (text) => { stdout.write(text); },
     setRawMode: setRaw,
     waitForEnter: () => new Promise<CopyWaitEnd>((resolve) => {
+      if (stdin.errored) return resolve("error");
+      if (stdin.readableEnded) return resolve("end");
+      if (stdin.destroyed) return resolve("close");
       const done = (how: CopyWaitEnd) => {
         stdin.off("data", onData); stdin.off("end", onEnd); stdin.off("close", onClose); stdin.off("error", onError);
         resolve(how);
