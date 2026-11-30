@@ -92,7 +92,6 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
   it("keeps an old bridge attempt on its typed fallback after the preference switches to native", async () => {
     const pendingAtExpiry = async (s: Awaited<ReturnType<typeof seat>>) => {
       const { armId } = s.optInAndArm();
-      s.bridge.turnStarted(s.nodeId);
       const queued = await s.transport.send(s.sessionName, "pending before route switch", { actorSession: "peer@team" });
       expect(queued.outcome).toBe("bridged");
       const id = queued.outboxIds![0]!;
@@ -172,15 +171,13 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
   // #3270 proof item 2, as corrected (slice 13 SPEC:44): a message pending when the waiter expires isn't held for the
   // next turn; once it has waited the live bound it's typed through the ordinary typed path, under the typing guard, and
   // the record names the expiry as the reason.
-  it("types a message pending when its waiter expires once it has waited the live bound, under the typing guard, with the expiry as its reason (proof item 2)", async () => {
-    /** A person's turn holds the message while the waiter polls; then the waiter reaches its deadline and expires. */
+  it("types a message pending when an idle seat's waiter expires once it has waited the live bound, under the typing guard, with the expiry as its reason (proof item 2)", async () => {
+    /** The message is queued for the idle seat's waiter, which expires before it takes it. */
     const pendingAtExpiry = async (s: Awaited<ReturnType<typeof seat>>) => {
       const { armId } = s.optInAndArm();
-      s.bridge.turnStarted(s.nodeId);
       const queued = await s.transport.send(s.sessionName, "From: peer@team\n---\npending at expiry\n---", { actorSession: "peer@team" });
       expect(queued.outcome).toBe("bridged");
       const id = queued.outboxIds![0]!;
-      expect(s.bridge.poll(s.nodeId, armId)).toEqual({ action: "wait" });
       s.bridge.expired(s.nodeId, s.sessionName, armId);
       // 1. Pending at the moment the waiter expires.
       expect(s.bridge.queued(s.nodeId).map((r) => r.outboxId)).toEqual([id]);
@@ -214,6 +211,51 @@ describe("the transport's hook-bridge branch (slice 13)", () => {
     expect(held.map((t) => t.outboxId)).toEqual([heldId]);
     expect(held[0]!.result).toMatchObject({ outcome: "retained", reason: "typing_guard_enabled" });
     expect(h.writes).toEqual([]);
+  });
+
+  it("holds a message pending when its waiter expires during a person's turn for the turn's Stop, which delivers it, and types it at the turn's bound with no Stop (#3270)", async () => {
+    /** A person's turn holds the message while the waiter polls; then the waiter reaches its deadline mid-turn. */
+    const ranFor = 1000;
+    const pendingAtExpiry = async (s: Awaited<ReturnType<typeof seat>>) => {
+      const { armId } = s.optInAndArm();
+      s.bridge.turnStarted(s.nodeId);
+      const queued = await s.transport.send(s.sessionName, "From: peer@team\n---\npending at expiry\n---", { actorSession: "peer@team" });
+      expect(queued.outcome).toBe("bridged");
+      const id = queued.outboxIds![0]!;
+      expect(s.bridge.poll(s.nodeId, armId)).toEqual({ action: "wait" });
+      s.advance(ranFor); // the turn runs before the waiter expires
+      s.bridge.expired(s.nodeId, s.sessionName, armId);
+      return id;
+    };
+
+    // The turn's Stop arms a new waiter, which takes the message at the boundary: nothing is typed into the turn.
+    const s = await seat();
+    const id = await pendingAtExpiry(s);
+    s.advance(HOOK_BRIDGE_LIVE_BOUND_MS * 3);
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    const later = await s.transport.send(s.sessionName, "From: peer@team\n---\nduring the held turn\n---", { actorSession: "peer@team" });
+    expect(later.outcome).toBe("bridged");
+    expect(s.writes).toEqual([]);
+    const next = s.bridge.arm({ nodeId: s.nodeId, sessionName: s.sessionName, generation: s.occupant, hookEvent: "Stop" });
+    const handed = s.bridge.poll(s.nodeId, next.armId) as { action: string; batch?: Array<{ outboxId: string }> };
+    expect(handed.action).toBe("deliver");
+    expect(JSON.stringify(handed)).toContain(id);
+    expect(s.writes).toEqual([]);
+    expect(s.bridgeEvents.some((e) => e.type === "transport.hook_bridge_fallback")).toBe(false);
+
+    // With no Stop: typed at the turn's bound, counted from the turn's start, with the expiry as its reason.
+    const n = await seat();
+    const late = await pendingAtExpiry(n);
+    n.advance(HOOK_BRIDGE_TURN_BOUND_MS - ranFor - 1);
+    expect(await n.transport.sweepHookBridge()).toEqual([]);
+    expect(n.writes).toEqual([]);
+    n.advance(1);
+    const typed = await n.transport.sweepHookBridge();
+    expect(typed.map((t) => t.outboxId)).toEqual([late]);
+    expect(n.writes).toEqual(["paste", "keys"]);
+    expect(new OutboxHandler(n.db).getById(late)?.deliveryState).toBe("delivered");
+    expect(n.bridgeEvents.filter((e) => e.type === "transport.hook_bridge_fallback")).toEqual([
+      expect.objectContaining({ outboxIds: [late], reason: expect.stringMatching(/its waiter expired at .* and no turn has re-armed it/) })]);
   });
 
   it("types a message queued before its waiter vanished, under its own outbox id, after the bound", async () => {
@@ -799,5 +841,35 @@ describe("restart recovery and the hook bridge's queue", () => {
     s.advance(HOOK_BRIDGE_LIVE_BOUND_MS);
     expect(await s.transport.sweepHookBridge()).toEqual([]);
     expect(s.writes).toEqual([]);
+  });
+});
+
+describe("expired user turn keeps its original fallback deadline", () => {
+  it.each([false, true])("does not add a queue-age wait at the deadline (older row: %s)", async (older) => {
+    const s = await seat();
+    const { armId } = s.optInAndArm();
+    s.bridge.turnStarted(s.nodeId);
+    const ids: string[] = [];
+    if (older) {
+      const first = await s.transport.send(s.sessionName, "first", { actorSession: "peer@team" });
+      ids.push(first.outboxIds![0]!);
+    }
+    s.advance(10 * 60_000);
+    s.bridge.expired(s.nodeId, s.sessionName, armId);
+    s.advance(HOOK_BRIDGE_TURN_BOUND_MS - 10 * 60_000 - 1);
+    const late = await s.transport.send(s.sessionName, "last millisecond", { actorSession: "peer@team" });
+    expect(late.outcome).toBe("bridged");
+    ids.push(late.outboxIds![0]!);
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    expect(s.writes).toEqual([]);
+    s.advance(1);
+    const typed = await s.transport.sweepHookBridge();
+    expect(typed.map(r => r.outboxId)).toEqual(ids);
+    expect(s.writes).toEqual(ids.flatMap(() => ["paste", "keys"]));
+    for (const id of ids) expect(new OutboxHandler(s.db).getById(id)?.deliveryState).toBe("delivered");
+    expect(await s.transport.sweepHookBridge()).toEqual([]);
+    expect(s.writes).toHaveLength(ids.length * 2);
+    expect(s.bridgeEvents.filter(e => e.type === "transport.hook_bridge_fallback")).toHaveLength(ids.length);
+    expect(s.bridgeEvents.filter(e => e.type === "transport.hook_bridge_fallback").every(e => String(e.reason).includes("expired at"))).toBe(true);
   });
 });

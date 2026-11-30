@@ -61,6 +61,13 @@ function pairedCli(): { folder: string; rig: string } {
   throw new Error("Paired CLI unavailable");
 }
 
+/** The command that runs this daemon's paired `rig`: the node it runs on, then the CLI's rig file. The daemon records it
+ *  in its home's activity-endpoint.json, where the openrig plugin finds it when an app has `rig` on no PATH. Null when
+ *  there's no paired CLI. */
+export function pairedRigCommand(): string[] | null {
+  try { return [process.execPath, pairedCli().rig]; } catch { return null; }
+}
+
 /** The folders a seat's rig reads, for the Codex sandbox check (codexRigReach): the OpenRig home holding the seat's
  * rig link, the paired CLI that link resolves to, and the node running this daemon. rig in the seat runs on the first
  * node on the pane's PATH, which may be another one, so that node is a hint, never a definite gap. A folder that can't

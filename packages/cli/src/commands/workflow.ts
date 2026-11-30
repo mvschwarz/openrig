@@ -427,7 +427,7 @@ Examples:
     .option("--evidence-ref <ref>", "Record attributed progress evidence; a changed reference resets an intentional-wait reminder")
     .option("--wait-for-proof <scope>", "For waiting: watch a slice proof scope through its current attention revision")
     .option("--blocked-on <ref>", "For waiting exits: blocker reference (qitem id, gate name)")
-    .option("--next-owner <session>", "Override default next-step owner")
+    .option("--next-owner <session>", "Override the owner of the next step without a gate, including one that depends on others (a gated step keeps its gate's owner); with more than one such step it fails with next_owner_ambiguous and writes nothing")
     .option("--acceptance-candidate <identity>", "Typed acceptance candidate identity (use with verdict and evidence-ref)")
     .option("--acceptance-verdict <verdict>", "Typed acceptance verdict (use with candidate and evidence-ref)")
     .option("--acceptance-evidence-ref <path>", "Typed acceptance evidence path (use with candidate and verdict)")

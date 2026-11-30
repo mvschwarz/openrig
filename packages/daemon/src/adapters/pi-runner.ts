@@ -2972,9 +2972,30 @@ function runnerFrameBound(buffer: string): { limit: number; chars?: number } {
   return { limit: chars + overhead, chars };
 }
 
+/** How long a runner waits before it dials the daemon again after a failed attempt. The first wait stays short, so a
+ *  healthy daemon is reached at once. Repeated failures double it up to a cap, and every wait is scaled by a random factor
+ *  between 0.5 and 1.5, so runners that failed together don't redial together. It never gives up. (The doubling to a cap
+ *  with a random factor follows the network connector's backoff.) */
+export function runnerRedialDelayMs(failures: number, random: () => number = Math.random): number {
+  const base = Math.min(RUNNER_REDIAL_MAX_MS, RUNNER_REDIAL_FIRST_MS * 2 ** Math.max(0, failures - 1));
+  return Math.round(base * (0.5 + random()));
+}
+const RUNNER_REDIAL_FIRST_MS = 250, RUNNER_REDIAL_MAX_MS = 8_000;
+
+/** Waits `ms`, or ends at once when `signal` aborts, with its timer cleared: a runner that's stopping doesn't sit out a
+ *  backoff of up to 12 s, and no timer holds its exit. It never rejects. */
+function waitUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => { signal.removeEventListener("abort", stop); resolve(); }, ms);
+    const stop = () => { clearTimeout(timer); resolve(); };
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
 /** Pi's HTTP/SSE wire loop; it owns no native executor or durable receiver journal. */
 export async function connectPiRunnerChannel(core: RunnerCore, endpoint: { baseUrl: string; token: string }, runId: string, signal: AbortSignal): Promise<void> {
-  let retained = false, cursor = 0;
+  let retained = false, cursor = 0, failures = 0;
   while (!signal.aborted) {
     try {
       if (!core.isReady()) { await new Promise(resolve => setTimeout(resolve, 100)); continue; }
@@ -3000,6 +3021,7 @@ export async function connectPiRunnerChannel(core: RunnerCore, endpoint: { baseU
       try {
         for (;;) {
           const chunk = await reader.read(); if (chunk.done) break;
+          failures = 0; // The stream delivers, so a later redial starts quick again.
           buffer += chunk.value.replace(/\r/g, "");
           let end: number;
           while ((end = buffer.indexOf("\n\n")) >= 0) {
@@ -3019,11 +3041,12 @@ export async function connectPiRunnerChannel(core: RunnerCore, endpoint: { baseU
         }
       } finally { await reader.cancel().catch(() => {}); }
     } catch { /* Same live process/map reconnects; native writes never replay here. */ }
-    if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 250));
+    if (!signal.aborted) await waitUnlessAborted(runnerRedialDelayMs(++failures), signal);
   }
 }
 
 async function postPiRunnerChannel(endpoint: { baseUrl: string; token: string }, body: Record<string, unknown>, signal: AbortSignal, onPermanentRunRefusal: () => void, onContinuation?: (line: string) => void): Promise<boolean> {
+  let failures = 0;
   while (!signal.aborted) {
     try {
       const response = await fetch(new URL("/api/activity/runner-channel", endpoint.baseUrl), { method: "POST",
@@ -3041,7 +3064,7 @@ async function postPiRunnerChannel(endpoint: { baseUrl: string; token: string },
         return false;
       }
     } catch { /* A lost response retries the saved receipt, never the native operation. */ }
-    if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 250));
+    if (!signal.aborted) await waitUnlessAborted(runnerRedialDelayMs(++failures), signal);
   }
   return false;
 }

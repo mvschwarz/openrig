@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { ProviderServiceImpl } from "../src/domain/provider/provider-service-impl.js";
-import type { ClaudeSeatTokenRef } from "../src/domain/claude-seat-token.js";
+import { claudeSeatTokenUnknownNotice, type ClaudeSeatTokenRef } from "../src/domain/claude-seat-token.js";
 import type { CredentialPrecedence } from "../src/domain/claude-credential-precedence.js";
 import type { ClaudeSeatRelaunch } from "../src/domain/provider/provider-service.js";
 
@@ -313,6 +313,15 @@ describe("rig provider switch --seat moves a Claude seat to its own subscription
     const r = await h.svc.switchAccount(to("work", tokenFile()), h.seatRestart, h.claudeSeat);
     expect(r).toMatchObject({ outcome: "rebind_in_progress", message: expect.stringContaining("the token didn't take effect"),
       seat: { tokenApplied: false, warnings: [warning] } });
+    expect(r.message).not.toContain("on its own token");
+  });
+
+  it("a relaunch that couldn't tell whether the token applied reads tokenApplied null, never true, and points at the pane", async () => {
+    const warning = `dev-a@rig: ${claudeSeatTokenUnknownNotice({ label: "work", tokenFile: "/fixture/work.token" }, "the record wasn't written")}`;
+    const h = harness({ relaunch: { ok: true, status: "resumed", warnings: [warning] } });
+    const r = await h.svc.switchAccount(to("work", tokenFile()), h.seatRestart, h.claudeSeat);
+    expect(r).toMatchObject({ outcome: "rebind_in_progress", message: expect.stringContaining("couldn't tell whether the token took effect"),
+      seat: { tokenApplied: null, warnings: [warning], next: expect.stringContaining(`rig capture ${SEAT}`) } });
     expect(r.message).not.toContain("on its own token");
   });
 

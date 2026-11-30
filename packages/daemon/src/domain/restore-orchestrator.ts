@@ -282,6 +282,8 @@ export interface RestoreOrchestratorDeps {
   transcriptStore?: TranscriptStore;
   serviceOrchestrator?: import("./service-orchestrator.js").ServiceOrchestrator;
   listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
+  /** The pool's already-issued calls after rig down, before restore takes lifecycle leases. No new stop is issued. */
+  awaitSeatPoolSettlements?: (rigId: string) => Promise<void>;
   /** Rebuild a deliberate fresh pod-aware launch from its persisted recipe (in `opts.cwdOverride` when this run has one).
    *  #3253: the restore passes "recovery", so a process limit that can't be applied doesn't stop the seat; the notice
    *  comes back in `processLimits`. */
@@ -358,6 +360,7 @@ export class RestoreOrchestrator {
   private getDesiredClaudeActivityHooks: RestoreOrchestratorDeps["getDesiredClaudeActivityHooks"];
   private appliedLaunchStore: AppliedLaunchObservationStore;
   private harnessNotStartedNotice: RestoreOrchestratorDeps["harnessNotStartedNotice"];
+  private awaitSeatPoolSettlements: RestoreOrchestratorDeps["awaitSeatPoolSettlements"];
 
   constructor(deps: RestoreOrchestratorDeps) {
     if (deps.db !== deps.rigRepo.db) {
@@ -383,6 +386,7 @@ export class RestoreOrchestrator {
     }
 
     this.db = deps.db;
+    this.awaitSeatPoolSettlements = deps.awaitSeatPoolSettlements;
     this.rigRepo = deps.rigRepo;
     this.sessionRegistry = deps.sessionRegistry;
     this.eventBus = deps.eventBus;
@@ -460,9 +464,19 @@ export class RestoreOrchestrator {
     }
 
     const rigId = snapshot.rigId;
-    const rig = this.rigRepo.getRig(rigId);
+    let rig = this.rigRepo.getRig(rigId);
     if (!rig) {
       return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
+    }
+    const guard = this.tmuxAdapter.deliveryGuard;
+    // #4095's late comeback stops its own session. Wait for that existing call before taking any lifecycle lease:
+    // its compensating stop needs the same lease. The recursive leased restore must not await it again.
+    const insideLease = guard && rig.nodes.some(node => guard.ownsCustody(node.id));
+    if (this.awaitSeatPoolSettlements && !insideLease) {
+      try { await this.awaitSeatPoolSettlements(rigId); }
+      catch (error) { console.warn("[restore] pool settlement wait failed; checking current sessions", error); }
+      rig = this.rigRepo.getRig(rigId);
+      if (!rig) return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
     }
     if (!opts?.automatic && !opts?.automaticReplacements) {
       const overrides = await automaticRestoreOverrides({ rigRepo: this.rigRepo, snapshotRepo: this.snapshotRepo }, rigId, opts);
@@ -482,7 +496,6 @@ export class RestoreOrchestrator {
         active.session.resumeToken = target.resumeToken;
       }
     }
-    const guard = this.tmuxAdapter.deliveryGuard;
     const guardedIds = rig.nodes.filter(node => !replacements.length || selectedIds.has(node.id)).map(node => node.id);
     if (guard && guardedIds.some(id => !guard.ownsLifecycle(id))) {
       return guard.lifecycle(guardedIds, () => this.restore(snapshotId, opts));
@@ -847,6 +860,9 @@ export class RestoreOrchestrator {
     requireCurrentOccupant?: boolean;
     standby?: StandbyStop;
     keepAlive?: boolean | { shouldContinue?: () => boolean };
+    /** Told each session this launch registers, with its node, as soon as its row is committed (#3395: the seat pool's
+     *  comeback stops only the session its own launch produced). */
+    onSessionLaunched?: (nodeId: string, sessionId: string) => void;
   }): Promise<NarrowLaunchResult> {
     if (opts?.standby) return this.resumeStandby(rigId, logicalId, opts.standby, opts);
     return this.launchNodeTargets(rigId, [logicalId], { ...opts, namedAgent: true, nonTargetMode: "unchanged" });
@@ -891,6 +907,7 @@ export class RestoreOrchestrator {
     requireCurrentOccupant?: boolean;
     namedAgent?: boolean;
     keepAlive?: boolean | { shouldContinue?: () => boolean };
+    onSessionLaunched?: (nodeId: string, sessionId: string) => void;
     nonTargetMode: "unchanged" | "detach_and_hold";
   }): Promise<NarrowLaunchResult> {
     const rig = this.rigRepo.getRig(rigId);
@@ -965,7 +982,7 @@ export class RestoreOrchestrator {
         launched.push(await this.restoreNodeWithCompensation({ node }, rigId, snapshot.id, snapshot.data,
           { adapters: opts.adapters, fsOps: opts.fsOps, keepPane: true, keepClaudeLaunch: opts.keepClaudeLaunch, resumePeriodicCarry,
             ...(opts.keepEffort ? { keepEffort: opts.keepEffort } : {}), ...(opts.onLaunchEffort ? { onLaunchEffort: opts.onLaunchEffort } : {}),
-            ...(beforeDispatch ? { beforeDispatch } : {}) }, subsetWarnings));
+            ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings));
         // The seat's own result goes with the refusal: it says whether the relaunch left anything behind.
         if (refusedForShutdown) return { ...shuttingDown, launched };
         continue;
@@ -1072,7 +1089,7 @@ export class RestoreOrchestrator {
         effort: currentEffort?.effective ?? null, effortChoice: currentEffort?.choice ?? null } : node };
       const result = await this.restoreNodeWithCompensation(
         planEntry, rigId, snapshot.id, snapshot.data, { adapters: opts?.adapters, fsOps: opts?.fsOps, selectedHistory: opts.selectedHistory, resumePeriodicCarry, requireCurrentOccupant: opts.requireCurrentOccupant,
-          ...(beforeDispatch ? { beforeDispatch } : {}) }, subsetWarnings,
+          ...(beforeDispatch ? { beforeDispatch } : {}), ...(opts.onSessionLaunched ? { onSessionLaunched: opts.onSessionLaunched } : {}) }, subsetWarnings,
       );
       launched.push(result);
       // The seat's own result goes with the refusal: it says whether the relaunch left anything behind.

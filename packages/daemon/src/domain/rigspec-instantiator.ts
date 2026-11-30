@@ -425,6 +425,9 @@ interface PodInstantiatorDeps {
    *  registering jobs in the existing watchdog engine after startup succeeds. */
   continuityPolicyMaterializer?: Pick<ContinuityPolicyMaterializer, "arm">;
   rosterReadyNotice?: (rigId: string, sessions: string[]) => Promise<string[]>;
+  /** #3395: arms one model node's seat-pool job on launch and re-apply; returns the launch warning, or null. Not on a
+   *  member add or an expansion: a block stored there arms at the next re-apply or daemon start. */
+  seatPoolArm?: (nodeId: string) => string | null;
 }
 
 export interface MaterializeResult {
@@ -1058,10 +1061,39 @@ export class PodRigInstantiator {
 
     const rigSpec = PodRigSpecSchema.normalize(raw as Record<string, unknown>);
     const launched = await this.launchValidatedSpec(rigSpec, rigRoot, targetRigId);
-    // #3395: the pool advisories join this launch path's warnings once (the shared launch core does not add them)
+    // #3395: the pool advisories join this launch path's warnings once (the shared launch core does not add them), and
+    // the re-apply arms the seat-pool job of each member it applied
     const pool = poolAdvisories(raw);
-    if (!launched.ok || pool.length === 0) return launched;
-    return { ...launched, result: { ...launched.result, warnings: [...(launched.result.warnings ?? []), ...pool] } };
+    if (!launched.ok) return launched;
+    const logicalIds = new Set(rigSpec.pods.flatMap((pod) => pod.members.map((member) => `${pod.id}.${member.id}`)));
+    const armed = this.armSeatPools(targetRigId, logicalIds);
+    if (pool.length === 0 && armed.length === 0) return launched;
+    return { ...launched, result: { ...launched.result, warnings: [...(launched.result.warnings ?? []), ...pool, ...armed] } };
+  }
+
+  /** #3395: the seat-pool arm for the rig's nodes (or the named ones), one node at a time, each in its own try/catch so
+   *  one node never stops the others or fails the launch; returns the launch warnings. A failed read of the rig's nodes
+   *  is one warning, and no node is armed: it never fails the launch either. */
+  private armSeatPools(rigId: string, logicalIds?: ReadonlySet<string>): string[] {
+    const arm = this.deps.seatPoolArm;
+    if (!arm) return [];
+    let nodes: ReadonlyArray<{ id: string; logicalId: string }>;
+    try {
+      nodes = this.deps.rigRepo.getRig(rigId)?.nodes ?? [];
+    } catch (error) {
+      return [`rig ${rigId}: seat-pool jobs not ensured: ${error instanceof Error ? error.message : String(error)}`];
+    }
+    const warnings: string[] = [];
+    for (const node of nodes) {
+      if (logicalIds && !logicalIds.has(node.logicalId)) continue;
+      try {
+        const warning = arm(node.id);
+        if (warning) warnings.push(warning);
+      } catch (error) {
+        warnings.push(`${node.logicalId}: seat-pool job not ensured: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return warnings;
   }
 
   /**
@@ -1077,7 +1109,7 @@ export class PodRigInstantiator {
     rigRoot: string,
     targetRigId: string,
     cwdOverride?: string,
-    launchOpts?: { keepRecordedAdditions?: boolean; authoredKeepAlive?: boolean },
+    launchOpts?: { keepRecordedAdditions?: boolean; authoredKeepAlive?: boolean; onSessionRegistered?: (sessionId: string) => void },
   ): Promise<LaunchMaterializedOutcome> {
     const launchOrder = this.computePodLaunchOrder(rigSpec);
     const podWarnings: string[] = [];
@@ -1123,6 +1155,7 @@ export class PodRigInstantiator {
         nodeId: node.id,
         cwdOverride,
         ...(launchOpts?.keepRecordedAdditions ? { keepRecordedAdditions: true } : {}),
+        ...(launchOpts?.onSessionRegistered ? { onSessionRegistered: launchOpts.onSessionRegistered } : {}),
       });
 
       if (launched.warnings?.length) {
@@ -1175,7 +1208,9 @@ export class PodRigInstantiator {
     rigRoot: string,
     opts?: { cwdOverride?: string; edges?: Array<{ from: string; to: string; kind: string }>;
       /** A fork's source seat: its launch additions are copied into this new seat once it is validated, and kept. */
-      launchAdditionsFrom?: SeatSkillPaths; recordCreated?: RecordCreated },
+      launchAdditionsFrom?: SeatSkillPaths; recordCreated?: RecordCreated;
+      /** Told the new session's id as soon as its row is committed (NodeLauncher's onSessionRegistered). */
+      onSessionRegistered?: (sessionId: string) => void },
   ): Promise<AddMemberOutcome> {
     // 1. Resolve the rig.
     const rig = this.deps.rigRepo.getRig(rigId);
@@ -1334,7 +1369,9 @@ export class PodRigInstantiator {
     // 9. The shared launch effect owns startup projection + delivery +
     // readiness + `@rigged_*` for both expansion and ordinary growth.
     const launchOutcome = await this.launchValidatedSpec(rigSpec, rigRoot, rigId, opts?.cwdOverride,
-      launchAdditions?.kept ? { keepRecordedAdditions: true } : undefined);
+      launchAdditions?.kept || opts?.onSessionRegistered
+        ? { ...(launchAdditions?.kept ? { keepRecordedAdditions: true } : {}), ...(opts?.onSessionRegistered ? { onSessionRegistered: opts.onSessionRegistered } : {}) }
+        : undefined);
     if (!launchOutcome.ok) {
       const message = "message" in launchOutcome
         ? launchOutcome.message
@@ -1521,6 +1558,11 @@ export class PodRigInstantiator {
       outcome = await this.instantiateOnce(rigSpecYaml, rigRoot, { ...opts, recordCreated, recordRosterComplete: () => { rosterComplete = true; } });
     } finally {
       for (const rigId of marked) unmarkRigBuilding(this.db, rigId);
+    }
+    // #3395: the launch arms the seat-pool job of each model member with a block
+    if (outcome.ok) {
+      const armed = this.armSeatPools(outcome.result.rigId);
+      if (armed.length) outcome.result.warnings = [...(outcome.result.warnings ?? []), ...armed];
     }
     if (outcome.ok && rosterComplete && this.deps.rosterReadyNotice) {
       try {

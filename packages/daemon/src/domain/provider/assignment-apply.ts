@@ -254,7 +254,8 @@ export function switchKind(seat: string, r: ProviderSwitchResult): [AssignmentRe
   switch (r.outcome) {
     case "succeeded":
     case "rebind_in_progress": {
-      const warning = r.seat?.tokenApplied === false ? " The token didn't take effect yet; see the message." : "";
+      const warning = r.seat?.tokenApplied === false ? " The token didn't take effect yet; see the message."
+        : r.seat?.tokenApplied === null ? " Whether the token took effect is unknown; see the message." : "";
       return ["switched", `${message}${warning}`.trim() || r.outcome, undefined];
     }
     case "failed_safely":

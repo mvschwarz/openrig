@@ -1308,9 +1308,11 @@ export class SeatLifecycleService {
   }
 
   /** Stop one managed seat; an explicit expected tuple activates strict identity checks. `recheck` (in-process only, with
-   *  `expected`) is the caller's own refusal, run at the final step before each effect, after the liveness probe. */
+   *  `expected`) is the caller's own refusal, run at the final step before each effect, after the liveness probe.
+   *  `retryable` (in-process only, with `expected`; a seat pool's own stop) puts this stop's request back after a failure
+   *  proven to have had no effect also when the session was already exited, so the caller can try again. */
   async stopSeat(input: {
-    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null;
+    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null; retryable?: boolean;
   }): Promise<StopSeatResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -1361,7 +1363,7 @@ export class SeatLifecycleService {
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
   private async stopSeatChecked(
-    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null }, expected: StopPrecondition,
+    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null; retryable?: boolean }, expected: StopPrecondition,
   ): Promise<StopSeatResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (!guard) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard." };
@@ -1398,7 +1400,7 @@ export class SeatLifecycleService {
         }
         const recheck = input.recheck;
         return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
-          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}) });
+          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}), ...(input.retryable ? { retryable: true } : {}) });
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -2355,7 +2357,9 @@ export class SeatLifecycleService {
     recordStopIntent: boolean,
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
       /** Fresh evidence observed right before each effect, after the adapter's own reads; the selection follows it. */
-      prove?: () => Promise<SeatRefusal | null> },
+      prove?: () => Promise<SeatRefusal | null>;
+      /** A seat pool's own stop: a request with no effect goes back whatever the row's status, while it carries this attempt. */
+      retryable?: boolean },
   ): Promise<StopSeatResult> {
     const seat = this.describe(resolved);
     const refuse = (refusal: SeatRefusal): never => { throw Object.assign(new Error(refusal.message), { code: refusal.code }); };
@@ -2392,8 +2396,10 @@ export class SeatLifecycleService {
     }
     // Only a failure proven to have had no effect (nothing was detached or killed) puts back this attempt's request. The
     // revert is refused when the row changed meanwhile (another stop recorded its own attempt, or confirmed one): that
-    // request stays recorded, and the result says so.
-    const undoRequest = () => !request || this.sessionRegistry.revertStopRequest(session.id, request.attemptId, request.prev);
+    // request stays recorded, and the result says so. A seat pool's own stop (`retryable`) puts it back whatever the row's
+    // status, an already exited one included, so the pool can try again.
+    const undoRequest = () => !request || this.sessionRegistry.revertStopRequest(session.id, request.attemptId, request.prev,
+      checked?.retryable ? { retryable: true } : undefined);
     const keptNote = " The stop request stays recorded: the row changed meanwhile, so this attempt's request couldn't be put back.";
     const kill = target && standbyPane
       ? await this.stopStandbyPane(target, standbyPane, beforeEffect)
@@ -2410,7 +2416,11 @@ export class SeatLifecycleService {
         const kept = !partialEffect && !undoRequest();
         return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
       }
-      if (!partialEffect && kill.code !== "session_not_found") {
+      // A seat pool's own stop that found the session already gone before any effect had no effect either: its request
+      // goes back too. The absence is reported as `tmux_probe_failed` on purpose, not as a confirmed absence: tmux's
+      // "no server running" also reads as session_not_found here, and the pool's next evaluation confirms the absence
+      // with its own liveness probe.
+      if (!partialEffect && (kill.code !== "session_not_found" || checked.retryable)) {
         const kept = !undoRequest();
         return { ok: false, code: "tmux_probe_failed", message: `${kill.message}${kept ? keptNote : ""}` };
       }

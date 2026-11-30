@@ -94,6 +94,8 @@ describe("WorkflowRuntime facade + FR-1 KEEP-fence pins (OPR.0.4.6.WF1)", () => 
   let runtime: WorkflowRuntime;
   let tmp: string;
   let specPath: string;
+  // A test's own file-backed database: closed in teardown, before its directory goes.
+  let fileDb: Database.Database | undefined;
 
   beforeEach(() => {
     db = createDb();
@@ -104,6 +106,8 @@ describe("WorkflowRuntime facade + FR-1 KEEP-fence pins (OPR.0.4.6.WF1)", () => 
   });
 
   afterEach(() => {
+    fileDb?.close();
+    fileDb = undefined;
     db.close();
     rmSync(tmp, { recursive: true, force: true });
     vi.restoreAllMocks();
@@ -372,7 +376,7 @@ describe("WorkflowRuntime facade + FR-1 KEEP-fence pins (OPR.0.4.6.WF1)", () => 
     // better-sqlite3 connection (a fresh process's view of the same
     // file) must see the pre-transaction state. This is the unit-level
     // stand-in for the fr1-midtxn-process-kill VM walk.
-    const fileDb = createDb(join(tmp, "crash-shaped.db"));
+    fileDb = createDb(join(tmp, "crash-shaped.db"));
     const built = buildRuntime(fileDb);
     const inst = await built.runtime.instantiate({
       specPath,
@@ -425,7 +429,6 @@ describe("WorkflowRuntime facade + FR-1 KEEP-fence pins (OPR.0.4.6.WF1)", () => 
       expect(JSON.parse(instRow.current_frontier_json)).toEqual([inst.entryQitemId]);
     } finally {
       secondConn.close();
-      fileDb.close();
     }
   });
 

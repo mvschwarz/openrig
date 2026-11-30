@@ -6,6 +6,7 @@ import {
   getDaemonStatus,
   getDaemonUrl,
   type LifecycleDeps,
+  statusBearerChecks,
   statusGuardMessage,
   terminalsDegradedLine,
 } from "../daemon-lifecycle.js";
@@ -72,6 +73,8 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
           ? { siblingHint: { resolvedHome: status.siblingHint.resolvedHome, siblingHome: status.siblingHint.siblingHome } }
           : {}),
         ...(life ? { lifecycle: life } : {}),
+        // #4181: a daemon may be running that this read couldn't confirm, so its bearer checks are unknown, not absent.
+        ...(unverified ? { bearerChecks: statusBearerChecks(status) } : {}),
       });
       return;
     }
@@ -111,6 +114,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
         ...(status.reason ? { reason: status.reason } : {}),
         ...(status.eventLoop ? { eventLoop: status.eventLoop } : {}),
         ...(status.probeErrorCode ? { probeErrorCode: status.probeErrorCode } : {}),
+        bearerChecks: statusBearerChecks(status),
       });
       return;
     }
@@ -147,7 +151,7 @@ export function statusCommand(depsOverride?: StatusDeps): Command {
         ? { state: kernelRes.data.kernel_state, lastBootFailure: kernelRes.data.last_boot_failure ?? null,
           ...(attention && (attention.attention.length || attention.unknown.length) ? { attention } : {}) }
         : { state: kernelRes && kernelRes.status === 503 ? "not_tracked" : "unknown", lastBootFailure: null };
-      const daemon = { state: "running", reachable: true, pid: status.pid, port: status.port, healthy: true };
+      const daemon = { state: "running", reachable: true, pid: status.pid, port: status.port, healthy: true, bearerChecks: statusBearerChecks(status) };
       if (summaryRes.status !== 200) {
         emit(daemon, { kernel, workspaceRoot, cmux: { available: cmuxRes?.data?.available ?? false }, error: `Failed to fetch rig summary (HTTP ${summaryRes.status})` });
         process.exitCode = 1;

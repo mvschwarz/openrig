@@ -8,9 +8,15 @@ import { daemonCommand } from "../src/commands/daemon.js";
 
 vi.mock("../src/daemon-lifecycle.js", async (original) => {
   const actual = await original<typeof import("../src/daemon-lifecycle.js")>();
-  return { ...actual, getDaemonStatus: vi.fn(async () => ({ state: "stopped" })), startDaemon: vi.fn(async () => ({ port: 7433, pid: 4242, host: "127.0.0.1" })) };
+  return { ...actual, getDaemonStatus: vi.fn(async () => ({ state: "stopped" })), startDaemon: vi.fn(async () => ({ port: 7433, pid: 4242, host: "127.0.0.1", bearerChecks: { operator: "absent", terminal: "absent" } })) };
 });
 vi.mock("../src/system-preflight.js", () => ({ SystemPreflight: class { run = async () => ({ ready: true, checks: [] }); }, quietPreflightExec: async () => "" }));
+
+// What a start prints first: its daemon, then the bearer checks it gave that daemon (#4181).
+const STARTED = [
+  "Daemon started on port 7433 (pid 4242)",
+  "Bearer checks, from this start's environment: operator not configured, terminal not configured (a check with no token lets its routes' requests through this check).",
+];
 
 const OFFER = [
   "No person is registered yet, so OpenRig can't reach anyone with its questions to a person, such as a team seat's permission prompt or another machine asking to pair.",
@@ -35,7 +41,7 @@ const start = () => daemonCommand({} as never).parseAsync(["start"], { from: "us
 it("with nobody registered, daemon start ends with the offer to register the person, and registers no one", async () => {
   await start();
   expect(startDaemon).toHaveBeenCalled();
-  expect(logs).toEqual(["Daemon started on port 7433 (pid 4242)", ...OFFER]);
+  expect(logs).toEqual([...STARTED, ...OFFER]);
   expect(process.exitCode).toBeUndefined();
   const { participantsView } = await import("@openrig/daemon/gateway-human-registry");
   const view = participantsView(home);
@@ -45,14 +51,14 @@ it("with nobody registered, daemon start ends with the offer to register the per
 it("with a person registered, daemon start makes no offer", async () => {
   expect(addHumanFragment({ entityId: "ada", class: "human", displayName: "Ada", address: "ada@external", connectorBindings: [], prefs: { deliveryClass: "B" } }, home).ok).toBe(true);
   await start();
-  expect(logs).toEqual(["Daemon started on port 7433 (pid 4242)"]);
+  expect(logs).toEqual([...STARTED]);
 });
 
 it("an unreadable registry is not read as nobody registered: no offer, and the start still succeeds", async () => {
   mkdirSync(join(home, "gateway", "humans"), { recursive: true });
   writeFileSync(join(home, "gateway", "humans", "ada.yaml"), "entityId: [unclosed\n");
   await start();
-  expect(logs).toEqual(["Daemon started on port 7433 (pid 4242)"]);
+  expect(logs).toEqual([...STARTED]);
   expect(process.exitCode).toBeUndefined();
 });
 
@@ -64,7 +70,7 @@ it("says a workspace.root holding a project of its own was left as it is, as the
   vi.stubEnv("OPENRIG_WORKSPACE_ROOT", root);
   expect(addHumanFragment({ entityId: "ada", class: "human", displayName: "Ada", address: "ada@external", connectorBindings: [], prefs: { deliveryClass: "B" } }, home).ok).toBe(true);
   await start();
-  expect(logs).toEqual(["Daemon started on port 7433 (pid 4242)",
+  expect(logs).toEqual([...STARTED,
     `workspace.root holds a project of its own (${join(root, "project.yaml")}); OpenRig left it as it is and reads that project's own id.`]);
   expect(process.exitCode).toBeUndefined();
 });

@@ -104,8 +104,8 @@ task, without anyone asking you to check.
   while it's idle. The hooks say so once in the chat: tell the person in plain words.
 - The hooks read only the addresses recorded under this chat's key, from OpenRig's own record, and check them for new
   tasks. Claude Code wakes you with them when a turn ends. Codex gets them as a message queued for this chat. In
-  Claude Code they check for up to two hours after each turn, so for work that stays open longer, keep the background
-  wait the rigs skill gives, or check when the person comes back.
+  Claude Code they check for up to two hours after each turn, so while work you handed over is open, keep the
+  background wait the rigs skill gives running alongside them, and start it again whenever it ends.
 - Each one says it came from OpenRig's hook bridge and names its sender as OpenRig recorded it. It's a task like any
   other: show it to the person and record their words, as below.
 - A wake comes only when your turn ends, so while the team works, end your turn rather than watching its seats
@@ -147,6 +147,16 @@ task, without anyone asking you to check.
   for a terminal command. If the reply says it hasn't reached the seat's prompt, the seat's hook stopped reading the ask:
   tell the person, and that prompt waits in the seat's terminal like one with no ask. Only a prompt with no ask (a choice menu, a Codex seat's prompt, a seat on
   another machine) is answered in the seat, by whoever sent you the question about it.
+- **When your person says to stop asking,** act on what they mean, and ask back once only if the meanings stay
+  different. Don't read a lasting permission change, or a restart, into frustration.
+  - **Routine work they've already allowed** ("don't ask me about the tests"): decide later prompts in that scope under
+    their words, as above, without asking them to repeat it. When a seat asks its own question about that work, answer
+    it with their instruction, so it stops asking about it.
+  - **A lasting setting for a seat:** its own tool prompts keep coming until its settings change. Say so once, and offer
+    `rig seat set-permissions` for the seats and actions they name, after reading the seat's runtime and current
+    setting. It applies at the seat's next managed launch or resume, not to the running seat: say that, act only on
+    their explicit choice, and never restart a seat for it.
+  - **Pausing or stopping the work:** do that, rather than muting the prompts while the team carries on.
 - Some questions go to a registered person directly, outside your seat. Those wait for them where they already answer
   the team, such as the OpenRig TUI or Slack. You can mention that they're waiting; answering them isn't yours.
 

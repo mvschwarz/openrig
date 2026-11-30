@@ -28,3 +28,13 @@ describe("file heading anchors with combining marks", () => {
     expect(shownFrom(content, anchor)).toContain(`Showing from #${anchor} · source line 2`);
   });
 });
+
+describe("file heading anchor collisions", () => {
+  it.each([
+    ["# Target\n# Target\n# Target-1\n", "target-1-1", 3],
+    ["# Target\n# Target-1\n# Target\n", "target-2", 3],
+    ["# Target\n# Target-1\n# Target\n# Target-2\n# Target\n", "target-3", 5],
+  ])("resolves a unique anchor in %j", (content, anchor, line) => {
+    expect(shownFrom(content, anchor)).toContain(`Showing from #${anchor} · source line ${line}`);
+  });
+});

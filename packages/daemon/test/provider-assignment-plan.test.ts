@@ -593,6 +593,39 @@ describe("GET /api/provider/assignment-plan", () => {
     expect(everything()).toBe(before);
   });
 
+  it.each(["claude", "codex"] as const)("orders the %s plan and digest by address despite shuffled storage order", async provider => {
+    new ProviderAccountRefsRepository(db).add(provider === "claude"
+      ? { provider, label: "work", tokenFile: privateFile("token") }
+      : { provider, label: "work", codexHome, login: "team" });
+    const ids = ["x", "b", "s", "a"];
+    ids.forEach((id, index) => {
+      seat("fleet", id, provider === "claude" ? "claude-code" : "codex", `${id}@fleet`);
+      db.prepare("UPDATE nodes SET created_at = ? WHERE id = ?").run(`2026-01-01 00:00:0${index}`, id);
+    });
+    if (provider === "codex") {
+      seat("other-b", "peer-b", "codex", "peer@shared");
+      seat("other-a", "peer-a", "codex", "peer@shared");
+    }
+    const url = `/api/provider/assignment-plan?rig=fleet&provider=${provider}&account=work`;
+    const firstResponse = await app().request(url);
+    expect(firstResponse.status).toBe(200);
+    const first = (await firstResponse.json()).plan;
+    expect(first.rows.map((row: { seat: string }) => row.seat)).toEqual(["a@fleet", "b@fleet", "s@fleet", "x@fleet"]);
+    if (provider === "codex") {
+      expect(first.codexHomes[0].seats.map((row: { seat: string; rigId: string }) => [row.seat, row.rigId])).toEqual([
+        ["a@fleet", "rig-fleet"], ["b@fleet", "rig-fleet"],
+        ["peer@shared", "rig-other-a"], ["peer@shared", "rig-other-b"],
+        ["s@fleet", "rig-fleet"], ["x@fleet", "rig-fleet"],
+      ]);
+    }
+    [...ids].reverse().forEach((id, index) => {
+      db.prepare("UPDATE nodes SET created_at = ? WHERE id = ?").run(`2026-01-01 00:00:0${index}`, id);
+    });
+    const secondResponse = await app().request(url);
+    expect(secondResponse.status).toBe(200);
+    expect((await secondResponse.json()).plan).toEqual(first);
+  });
+
   it("answers the plan for a rig, and changes nothing: no seat, reference or other row, and no file", async () => {
     const token = privateFile("token");
     const other = privateFile("other-token");

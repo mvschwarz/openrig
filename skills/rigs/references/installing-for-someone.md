@@ -4,7 +4,9 @@ The agent that installed OpenRig for a person follows step 2 of the `rigs` skill
 (starting the daemon and kernel, what counts as ready and as finished) and relays the same commands; if the two ever differ, step 2 is
 right. A seat's startup text carries only a pointer to it.
 
-After setup and a working selected login, use `rig daemon start` if stopped. On a fresh instance it also starts the
+After setup and a working selected login, use `rig daemon start` if stopped. If a supervisor (systemd, launchd) runs
+the daemon, restart it there instead: `rig daemon start` gives it this shell's environment, bearer tokens included.
+On a fresh instance a start also starts the
 kernel, including the operator and advisor. They are part of installation; choosing a project team comes later.
 Keep the kernel for a normal install. `rig daemon start --no-kernel` is for automation or an explicit request to
 omit its startup, including the operator that helps the person start a team.

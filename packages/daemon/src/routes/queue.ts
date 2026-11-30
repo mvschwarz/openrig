@@ -16,8 +16,8 @@ import type { QueueItem, QueueCreateInput } from "../domain/queue-repository.js"
 import { NO_TIMED_BACKSTOP } from "../domain/queue-waiting.js";
 import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.js";
 import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient } from "./require-sender-identity.js";
-import { conversationIssuedAddress, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
-  routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
+import { conversationIssuedAddress, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
+  RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
 import { hostname as osHostname } from "node:os";
 import type { InboxHandler } from "../domain/inbox-handler.js";
 import { InboxHandlerError } from "../domain/inbox-handler.js";
@@ -963,12 +963,23 @@ export function queueRoutes(): Hono {
     try {
       const fence = classificationRefusal(c, sourceSession, body.classificationBinding);
       if (fence) return fence;
-      // Work a seat gives out as a new row keeps the route of the one routed row it holds, so its prompts still reach the
+      // Work a seat gives out as a new row keeps the route of the routed work it holds, so its prompts still reach the
       // person's conversation (return-route.ts). A route named here, or none at all, is unchanged.
+      const repo = getRepo(c); const db = repo.db;
+      // A person's conversation: an address OpenRig issued, or one that named itself as its work's route and is no seat
+      // (QueueRepository's own reading, as the stuck sweep uses). Its own address is the person's route.
+      const isConversation = (address: string) => repo.isIssuedConversation(address) || repo.isSelfRoutedConversation(address);
       if (requestedRoute === undefined && !route) {
-        const inherited = inheritedReturnRoute(getRepo(c).db, sourceSession, body.destinationSession!);
+        const inherited = inheritedReturnRoute(db, sourceSession, body.destinationSession!, isConversation(sourceSession));
         if (inherited) route = { address: inherited, basis: "inherited" };
       }
+      // A seat that names its own address (`self`, or itself by name) while it holds a person's conversation's work keeps it,
+      // as named: that may be the person's choice. The create says whose route it isn't, so a seat that only wanted the
+      // result back can retire it with its receiver and create a replacement without one, asking for the result by handoff.
+      const ownAddressOver = route && route.address === sourceSession && !isConversation(sourceSession)
+        ? inheritedReturnRoute(db, sourceSession, body.destinationSession!, false) : null;
+      const personRouteNotTaken = ownAddressOver && isConversation(ownAddressOver) ? ownAddressOver : null;
+      let created: boolean | undefined;
       const item = await getRepo(c).create({
         qitemId: createId,
         sourceSession,
@@ -991,11 +1002,15 @@ export function queueRoutes(): Hono {
         nudge: (body as { nudge?: boolean }).nudge,
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
         ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
-      });
+      }, undefined, (value) => { created = value; });
+      // Response metadata only: CLI row JSON and same-id retry behavior stay unchanged.
+      if (created !== undefined) c.header("X-OpenRig-Queue-Created", created ? "1" : "0");
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, item.tags) : null;
       const advisories = [destinationAdvisory(c, item.destinationSession), sharedChannelAskAdvisory(item.destinationSession, body.humanIntent), scopeAdvisory,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
-        routeNotKept && !item.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null].filter(Boolean);
+        routeNotKept && !item.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
+        personRouteNotTaken && item.returnRoute === sourceSession
+          ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null].filter(Boolean);
       return c.json({ ...item, ...(advisories.length ? { advisories } : {}) }, 201);
     } catch (err) {
       return errorResponse(c, err);
@@ -2005,7 +2020,7 @@ export function queueRoutes(): Hono {
   app.get("/:qitemId/transitions", (c) => {
     const qitemId = c.req.param("qitemId");
     const repo = getRepo(c);
-    if (!repo.getById(qitemId)) return c.json({ error: "qitem_not_found" }, 404);
+    if (!repo.getById(qitemId, { waiting: false })) return c.json({ error: "qitem_not_found" }, 404);
     return c.json(repo.listTransitions(qitemId));
   });
 

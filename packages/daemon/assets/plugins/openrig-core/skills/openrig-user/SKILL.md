@@ -47,7 +47,9 @@ on first read — it shapes every turn you take in a rig.
 Use when you need to ask a quick question or give a teammate context that does not
 carry handoff semantics. **NOT for durable work.** NOT for state that must survive
 across turns. The message lands in the target's pane; there is no durable queue
-record. The CLI prints `Sent to ...` (and `Verified: yes/no` with `--verify`); read
+record. The CLI prints `Sent to ...`, or `Typed into <seat>, unconfirmed: …` when it can't confirm a
+Claude Code seat took it (and `Verified: yes/no` with `--verify`). For an unconfirmed one, look with
+`rig capture <seat>` before any resend (below); otherwise read
 the receipt and move on.
 
 Example:
@@ -890,18 +892,30 @@ queue-side surface, not `rig send`.
 
 `--verify` delivery outcomes (v0.3.3+):
 - `delivered` — text + Enter both succeeded and capture re-confirmed the body landed.
-- `rendered-unconfirmed` — text + Enter both succeeded but capture could not re-confirm the body (TUI redraw race or scroll). The message landed; the post-send re-check could not prove it. Treat as landed-but-unconfirmable, NOT failure.
+- `rendered-unconfirmed` — text + Enter both succeeded but capture could not re-confirm the body (TUI redraw race or scroll). The message landed; the post-send re-check could not prove it. Treat as landed-but-unconfirmable, NOT failure. A Claude seat's send whose result says `submission: "unconfirmed"` (printed as `Typed into …, unconfirmed`) may not have landed: it can still be in the input box, or lost. Look with `rig capture` before any resend.
 - `failed` — the send transport itself failed.
 
 The legacy `Verified: yes/no` line is preserved verbatim (parser/test
 compatibility). A new `Delivery: <outcome>` line carries the named outcome
 above.
 
+A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's
+own report that it took the prompt (#14). The JSON result's `submission` says `reported` (with
+`verified: true`, except under `transport.verify_input_box` with `--verify`, whose own rule
+decides) or `unconfirmed` (the reason is in `warning`). An unconfirmed plain send reads `outcome: "rendered-unconfirmed"`. So does a `--verify` send, unless its own check verified that the text left the input box; then it reads `delivered`. If the first Enter never reached Claude, OpenRig pressed Enter again on
+its own message, at most twice, and the warning says so. An unconfirmed send, with or without `--verify`, prints
+`Typed into <seat>, unconfirmed: OpenRig couldn't confirm the agent took it.` instead of
+`Sent to <seat>`. A plain one still exits 0. The message may be there, so look with `rig capture` before
+any resend. `ownPasteSubmitted: true` means OpenRig first submitted its own earlier message that
+was still in that seat's input box. A seat whose hooks don't report has no `submission` field,
+unless OpenRig's own text was still in its input box after the retries (then `unconfirmed`).
+
 Observed operator nuance for `--verify`:
 - `Sent to ...` + `Verified: yes` (`Delivery: delivered`) = strong positive delivery evidence.
 - `Sent to ...` + `Verified: no` + `Delivery: rendered-unconfirmed` = the message landed; capture could not re-prove it. Don't blind-retry — check reply / `rig capture` / transcript before sending again.
 - `Sent to ...` + `Verified: no` + `Delivery: failed` = send-transport failure.
-- no `Sent to ...` line or a hard error = send failure.
+- `Typed into ..., unconfirmed` = a Claude seat may not have taken it. It can be in the input box, taken without a report, or lost. Check with `rig capture <session>` before any resend.
+- no `Sent to ...` or `Typed into ...` line, or a hard error = send failure.
 
 When you get `Verified: no`, do not immediately retry blindly. First check one of:
 - a direct reply from the target
@@ -1015,6 +1029,7 @@ rig auth list --runtime codex            # saved profiles
 rig auth save <profile> --runtime codex  # snapshot the auth FILE (mode-guarded), never echoes contents
 rig auth switch <profile> --runtime codex
 rig auth validate <profile> --runtime codex
+rig auth sign-out --runtime codex [--profile <p>] [--codex-home <home>]  # remove that login's matching auth.json and auth-profiles/*.json from one home (not the OS keyring; can end incomplete, exit 1); revokes nothing at OpenAI
 rig auth seats … --runtime codex         # seat -> profile registry (metadata only; NOT proof of a live account)
 ```
 
@@ -1041,9 +1056,10 @@ first-run trust settings) into the seat's home.
 
 ### Move one Codex seat to another login
 
-For a Codex seat on Linux. The login must already be saved in the Codex home the seat runs on (`rig seat status <seat>`
-shows it). Other operating systems, and moving a seat to another home, aren't supported by this command yet: say so instead
-of improvising. A Claude seat moves differently; see the next section.
+For a Codex seat on Linux or macOS. The login must already be saved in the Codex home the seat runs on (`rig seat status
+<seat>` shows it), and the seat stays on that home. Other operating systems aren't supported by this command yet: say so
+instead of improvising. Moving a seat to another home is a different change (`--account-home <path>` starts a fresh
+successor there with a handover). A Claude seat moves differently; see the next section.
 
 1. **Save each login once, in that home:** `CODEX_HOME=<home> codex login` (the person signs in), then
    `CODEX_HOME=<home> rig auth save <name>`. `rig auth list --codex-home <home>` lists them.
@@ -1078,8 +1094,11 @@ the file's path and your label, never the token.
    instead of the stored login. The report names one the switch's check finds (the daemon's environment, the seat's `env:` or
    its settings files); one the pane shell exports isn't checked or named.
 4. **Confirm:** read the switch report first. When the launch couldn't apply the token file, it says the token didn't take
-   effect (`tokenApplied: false` in `--json`), and the seat runs on its stored login or a token the daemon gives every seat,
-   which may be another account: fix the file, then relaunch the seat or switch it again. After the seat completes a real
+   effect (`tokenApplied: false` in `--json`), and the seat runs on whatever credential it would otherwise receive (its
+   stored login, a token the daemon gives every seat, or one in the seat's `env:`), which may be another account: fix the
+   file, then relaunch the seat or switch it again. When OpenRig couldn't tell whether the token took effect, the report
+   says so and why (`tokenApplied: null`). That doesn't mean the token failed: check the seat's pane (`rig capture <seat>`),
+   where OpenRig's notice says when it didn't take effect. After the seat completes a real
    tool-using turn, its `/status` shows the auth method; a token from the daemon reads as token auth too, so `/status` alone
    can't show that the selected file applied. Claude doesn't report which account a token belongs to (`claude auth status` says only that a token is set), so the label is yours, not
    an account Claude observed: say so. A token session can't use claude.ai connectors or Remote Control.

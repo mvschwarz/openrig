@@ -1,11 +1,11 @@
 import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode, type ClaudeContinuationLaunch } from "../domain/claude-continuation-launch.js";
 import type { ClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, type ClaudeAutoModeChoice } from "../domain/claude-auto-mode.js";
-import { compactionPacketLaunchEnv, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
+import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs } from "./kernel-authority.js";
 import { transportClaudeSettings } from "./claude-settings-transport.js";
 import { claudeMcpArgs, type ClaudeMcp } from "../domain/claude-mcp.js";
-import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
+import { claudeSeatTokenFallbackNotice, claudeSeatTokenUnknownNotice, isClaudeSeatTokenFallback } from "../domain/claude-seat-token.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import fs from "node:fs";
 import { throttledStatusLineForLaunch } from "../domain/claude-statusline-throttle.js";
@@ -131,14 +131,14 @@ export class ClaudeResumeAdapter {
         if (!nodeId || !this.options.claudeManagedLaunch) await unresolvedClaudePermissionModes();
         managed = await this.options.claudeManagedLaunch!.prepare({ nodeId: nodeId!, cwd, session: tmuxSessionName,
           ...(executable ? { executable } : {}), ...(launchWrapper?.length ? { launchWrapper } : {}),
-          ...(occupantGeneration ? { generation: occupantGeneration } : {}),
+          ...(occupantGeneration ? { generation: occupantGeneration } : {}), recordToken: true,
           ...(continuation?.configDir !== undefined ? { continuationConfigDir: continuation.configDir } : {}) }, selectedPermissionMode);
       } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
     }
     // A seat's own subscription token, as on a fresh launch (claude-code-adapter.ts).
     let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
     if (!managed && nodeId) {
-      try { seatToken = this.options.claudeManagedLaunch?.seatTokenLaunch?.(nodeId) ?? null; }
+      try { seatToken = this.options.claudeManagedLaunch?.seatTokenLaunch?.(nodeId, { recordFor: tmuxSessionName }) ?? null; }
       catch (error) { return { ok: false, code: "api_key_unavailable", message: (error as Error).message }; }
     }
     const requiresApiKey = seatToken?.ref.kind === "api-key";
@@ -152,10 +152,11 @@ export class ClaudeResumeAdapter {
     const autoMode = claudeAutoModeForLaunch(claudeAutoMode);
     if (autoMode.warning) tokenWarnings.push(autoMode.warning);
     const settingsSeat = { openrigHome: this.options.openrigHome, session: tmuxSessionName };
-    let launchArgs = withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), {
+    const restoreContext = {
       openrigHome: this.options.openrigHome, session: tmuxSessionName, cwd, nativeSessionId: resumeToken!,
       ...(this.options.restoreReadPolicy?.() ?? {}),
-    });
+    };
+    let launchArgs = withManagedRestoreReads(operationalLaunchArgs("claude-code", choice), restoreContext);
     let wrapperPrefix = "";
     if (!managed && executable && launchWrapper?.length) {
       if (!this.options.seatLaunchEnvironment) return { ok: false, code: "resume_failed", message: "launch_wrapper support unavailable; no agent started." };
@@ -164,7 +165,8 @@ export class ClaudeResumeAdapter {
     }
     // A seat that records Claude rules sends its composed rule lists and permission hook, not the running process's.
     const seatPolicy = claudePermissions !== undefined ? composedSeatPermissionPolicy(launchArgs) : undefined;
-    let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy);
+    let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", selectedPermissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs, "--resume", resumeToken!], resumeToken!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
+      continuation?.args ? managedRestoreReadRules(restoreContext) : []);
     const sentNative = !!managed || !!(continuation?.args && executable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     // The packet variable follows the grant this resume sends: a continuation sends the running Claude's arguments.
@@ -239,6 +241,15 @@ export class ClaudeResumeAdapter {
       code: "attention_required",
       message: `Claude resume observation unavailable; launch retained: ${error instanceof Error ? error.message : String(error)}`,
     }));
+    // The command was sent and Claude resumed, or its launch is retained at a screen that needs attention: what the token step
+    // did, not what the earlier check expected, is what's reported (unknown when no usable record says, such as a step that
+    // hasn't run yet). A launch that already says the step couldn't run reports that alone.
+    const launchedToken = managed?.seatToken ?? seatToken;
+    const retained = !result.ok && result.code === "attention_required";
+    if ((result.ok || retained) && launchedToken && launchedToken.ref.kind !== "api-key" && !tokenWarnings.some(isClaudeSeatTokenFallback)) {
+      tokenWarnings.push(...(this.options.claudeManagedLaunch?.tokenLaunchWarnings?.(nodeId!, launchedToken)
+        ?? [claudeSeatTokenUnknownNotice(launchedToken.ref, "this launch can't read its token step's record")]));
+    }
     const warnings = result.ok ? [...tokenWarnings, ...(result.warnings ?? [])] : [];
     if (result.ok) return { ...result, appliedLaunch, ...(warnings.length ? { warnings } : {}) };
     // The launch is retained while it needs attention, so its notes still describe the process that runs.

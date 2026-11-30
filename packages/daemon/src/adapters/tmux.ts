@@ -9,6 +9,7 @@ import type { ComposerSnapshot } from "../domain/composer-prompts.js";
 import type { TerminalServerObservation } from "../domain/terminal-server-reachability.js";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { parentSessionEnvKeys, removeParentSessionEnv } from "../domain/parent-session-env.js";
+import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
 import { isTmuxCredentialEnvKey, withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { addSeatRuntimeDir, seatRuntimeDir } from "../domain/seat-runtime-dir.js";
 import type { TmuxControlExec } from "./tmux-control.js";
@@ -54,6 +55,8 @@ interface TmuxShellCommandOptions {
   /** The staged script is POSIX shell only (a Claude seat's token step): with sourceInPane, a POSIX pane still sources it,
    *  but a fish pane runs it with /bin/sh instead of sourcing it. */
   posix?: boolean;
+  /** Reports the exact line about to be sent to the pane, including any staging. */
+  onInvocation?: (invocation: string) => void;
 }
 
 /**
@@ -124,6 +127,12 @@ export type TmuxResult =
 /** How a launch treats a seat's limit it can't apply (#3253): a fresh launch is not started; a recovery (a handover, a
  *  provider switch, a restart in place) goes ahead without it, with a structured warning. */
 export type ProcessLimitsMode = "fresh" | "recovery";
+
+export interface SeatEnvironmentReconciliation {
+  pendingKeys?: string;
+  set: Readonly<Record<string, string>>;
+  remove: readonly string[];
+}
 
 /** What one launch learned about the seat's scope: the warning of a recovery without it, whether the command was
  *  capped (with its requested limit and the marker its command writes once it runs inside the scope), and (for the
@@ -2480,6 +2489,7 @@ export class TmuxAdapter {
         await this.fileOps.writeFile(path, `/bin/rm -f -- ${shellQuote(path)} 2>/dev/null || command rm -f -- ${shellQuote(path)} || true\n${options.execInScript ? "exec " : ""}${command}\n`, { mode: 0o600, flag: "wx" });
         created = true;
       }
+      options.onInvocation?.(invocation);
       const text = await this.sendText(target, invocation, beforeInput);
       if (!text.ok) return text;
       const enter = await this.sendKeys(target, ["Enter"], beforeInput);
@@ -2794,15 +2804,45 @@ export class TmuxAdapter {
       groupSeatOf?: string;
       /** #3328: launch metadata (`launchDirEnv`) for the replacement process, set with `-e` like `env`. Unlike `env`, it
        *  doesn't make the respawn a seat launch: a bare respawn stays bare, and `keepLimitOf`/`groupSeatOf` keep their branch. */
-      launchEnv?: Record<string, string> },
+      launchEnv?: Record<string, string>;
+      /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
+      seatEnvironment?: SeatEnvironmentReconciliation },
   ): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
+      const warnings: string[] = [];
+      if (opts?.seatEnvironment) {
+        const { pendingKeys, remove, set } = opts.seatEnvironment;
+        const { [SEAT_ENV_KEYS_VAR]: declaredMarker, ...values } = set;
+        const retryKeys = new Set(parseSeatEnvKeys(declaredMarker));
+        const write = async (key: string, effect: () => Promise<void>) => {
+          beforeWrite();
+          try { await effect(); }
+          catch (error) {
+            if (error instanceof DeliveryGuardError) throw error;
+            if (key !== SEAT_ENV_KEYS_VAR) retryKeys.add(key);
+            warnings.push(`Could not reconcile ${key} for ${paneTarget} before respawn.`);
+          }
+        };
+        if (pendingKeys !== undefined) {
+          // A failed final marker write still leaves the names changed below available for a later retry.
+          await write(SEAT_ENV_KEYS_VAR, () => this.setSessionEnv(pane, SEAT_ENV_KEYS_VAR, pendingKeys));
+        }
+        for (const key of remove) {
+          await write(key, () => this.unsetSessionEnv(pane, key, { beforeWrite }));
+        }
+        for (const [key, value] of Object.entries(values)) {
+          await write(key, () => this.setSessionEnv(pane, key, value));
+        }
+        if (declaredMarker !== undefined) {
+          await write(SEAT_ENV_KEYS_VAR, () => this.setSessionEnv(pane, SEAT_ENV_KEYS_VAR, [...retryKeys].join(",")));
+        }
+      }
       beforeWrite();
       const result = await this.respawnPaneUnchecked(pane, command, opts);
       const guard = this.deliveryGuard;
       const target = guard?.maybeTarget(paneTarget);
       if (result.ok && target && guard!.ownsLifecycle(target.nodeId)) guard!.noteFreshLifecyclePane(target.nodeId, pane);
-      return result;
+      return result.ok && warnings.length ? { ...result, warnings: [...warnings, ...(result.warnings ?? [])] } : result;
     }, false, "respawn");
   }
 
@@ -3199,11 +3239,12 @@ export class TmuxAdapter {
   /** Remove one variable from a session's environment. Ordinary names inherit the server's value
    *  afterwards, if any. Credentials and the launching session's own identity are marked removed
    *  instead, so they cannot come back from the server's global environment. */
-  async unsetSessionEnv(session: string, key: string): Promise<void> {
+  async unsetSessionEnv(session: string, key: string, opts?: { beforeWrite?: () => void }): Promise<void> {
     if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) throw new Error("Invalid session environment key.");
     const target = exactTarget(session, "session");
     const mustNotInherit = isTmuxCredentialEnvKey(key) || parentSessionEnvKeys(await this.globalEnvironment()).includes(key);
     const flag = mustNotInherit ? "-r" : "-u";
+    opts?.beforeWrite?.();
     await this.run(["tmux", "set-environment", "-t", target, flag, key],
       `tmux set-environment -t ${shellQuote(target)} ${flag} ${shellQuote(key)}`);
   }
@@ -3414,11 +3455,15 @@ export class TmuxAdapter {
    * screen, NOT `-S -<lines>` scrollback: scrollback reintroduces the row drift
    * the absolute-paint seed exists to eliminate.
    */
-  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean }): Promise<string | null> {
+  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> {
     const target = exactTarget(paneId, "pane");
+    const flags = [
+      ...(opts?.escapeSequences ? ["-e"] : []),
+      ...(opts?.joinWrappedLines ? ["-J"] : []),
+    ];
     try {
-      const output = await this.run(["tmux", "capture-pane", "-p", ...(opts?.escapeSequences ? ["-e"] : []), "-t", target],
-        `tmux capture-pane -p${opts?.escapeSequences ? " -e" : ""} -t ${shellQuote(target)}`);
+      const output = await this.run(["tmux", "capture-pane", "-p", ...flags, "-t", target],
+        ["tmux", "capture-pane", "-p", ...flags, "-t", shellQuote(target)].join(" "));
       return output || null;
     } catch {
       return null;

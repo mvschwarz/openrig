@@ -1,14 +1,14 @@
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
-import { claudeSeatTokenStep } from "../src/domain/claude-seat-token.js";
+import { claudeSeatTokenStep, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown } from "../src/domain/claude-seat-token.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
 import { TmuxAdapter, type TmuxFileOps } from "../src/adapters/tmux.js";
@@ -159,6 +159,25 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
     await expect(f.run(command)).rejects.toMatchObject({ code: 1, stdout: "" });
   });
 
+  it("a resume whose required account token can't be read reports that no agent started, not a fallback", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "selected-claude-plan-aborted-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "plan-token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const accountHome = path.join(root, "plan-home"); mkdirSync(accountHome);
+    const f = fixture(undefined, { CLAUDE_CODE_OAUTH_TOKEN: "unselected-fixture" });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const prepared = await f.managed.prepare({ nodeId: "node", session: "seat@rig", pane: "%1", accountHome,
+      accountToken: { label: "plan", tokenFile }, recordToken: true }, "auto");
+    rmSync(tokenFile);
+    // The required token stops the launch: Claude never runs.
+    await expect(f.run(prepared.command([]))).rejects.toMatchObject({ code: 1, stdout: "" });
+    const warnings = f.managed.tokenLaunchWarnings("node", prepared.seatToken!);
+    expect(warnings).toEqual([expect.stringContaining("selected account token (plan) couldn't be read or was empty when Claude was to start, so no agent started")]);
+    expect(warnings.some(isClaudeSeatTokenFallback)).toBe(false);
+    expect(warnings.some(isClaudeSeatTokenUnknown)).toBe(false);
+    expect(f.events).toEqual([]);
+    expect(existsSync(prepared.seatToken!.record!.file)).toBe(false);
+  });
+
   it("a later managed launch restores the stored account home and its setup-token reference", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "stored-claude-plan-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
     const tokenFile = path.join(root, "plan-token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
@@ -278,6 +297,164 @@ printf '%s|%s' "\${CLAUDE_CONFIG_DIR-}" "\${CLAUDE_CODE_OAUTH_TOKEN+set}"
     // And each launch records it: the seat ran without its own token, and why.
     expect(f.events).toEqual(Array(2).fill({ type: "seat.claude_token_not_applied", rigId: "rig", nodeId: "node", label: "work", tokenFile,
       reason: `the token file ${tokenFile} doesn't exist` }));
+  });
+
+  // A resume reads what its token step did as Claude started, so a file the earlier check passed but the step couldn't use is
+  // reported as not applied, which is what the switch's tokenApplied reads (isClaudeSeatTokenFallback).
+  const resumeWith = async (contents: string | null) => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-record-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "claude-work.token");
+    writeFileSync(tokenFile, contents ?? SYNTHETIC, { mode: 0o600 });
+    const f = fixture({ label: "work", tokenFile });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const prepared = await f.managed.prepare({ nodeId: "node", session: "seat@rig", pane: "%1", recordToken: true }, "auto");
+    expect(prepared.warnings).toEqual([]);
+    // null: the file is gone by the time Claude starts.
+    if (contents === null) rmSync(tokenFile);
+    const { stdout } = await f.run(prepared.command(["--permission-mode", "auto"]));
+    return { f, stdout, warnings: f.managed.tokenLaunchWarnings("node", prepared.seatToken!), record: prepared.seatToken!.record!, tokenFile };
+  };
+
+  it("a resume reports actual fallback for empty, newline-only and missing-at-start files", async () => {
+    for (const contents of ["", "\n\n", null]) {
+      const { f, stdout, warnings, tokenFile } = await resumeWith(contents);
+      expect(JSON.parse(stdout)).toEqual({ TOKEN: "absent" });
+      expect(warnings).toEqual([expect.stringContaining(`subscription token (work) wasn't applied: ${tokenFile} couldn't be read or was empty when Claude started`)]);
+      expect(warnings.every(isClaudeSeatTokenFallback)).toBe(true);
+      expect(warnings[0]).toContain("whatever credential it would otherwise receive");
+      expect(f.events).toEqual([expect.objectContaining({ type: "seat.claude_token_not_applied", label: "work" })]);
+    }
+  });
+
+
+  it.each([
+    ["managed", "empty"], ["managed", "missing"], ["classic", "empty"], ["classic", "missing"],
+  ])("%s resume reports the actual step when an initially %s file is repaired before launch", async (shape, initial) => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-token-repaired-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "token");
+    if (initial === "empty") writeFileSync(tokenFile, "", { mode: 0o600 });
+    const f = fixture({ label: "work", tokenFile });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const prepared = shape === "managed"
+      ? await f.managed.prepare({ nodeId: "node", session: "seat@rig", pane: "%1", recordToken: true }, "auto")
+      : undefined;
+    const token = prepared?.seatToken ?? f.managed.seatTokenLaunch("node", { recordFor: "seat@rig" })!;
+    writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const command = prepared ? prepared.command([]) : `${token.step} && ${shellQuote(path.join(f.root, "bin", "claude"))}`;
+    expect(JSON.parse((await f.run(command)).stdout)).toEqual({ TOKEN: SYNTHETIC });
+    const warnings = [...(prepared?.warnings ?? token.warnings), ...f.managed.tokenLaunchWarnings("node", token)];
+    expect(warnings).toEqual([]);
+    expect(f.events).toEqual([]);
+    expect(token.record).toBeDefined();
+    expect(existsSync(token.record!.file)).toBe(false);
+  });
+
+  it("a failed record write leaves the real launch running and its token result unknown", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-token-unwritten-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const f = fixture({ label: "work", tokenFile });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const prepared = await f.managed.prepare({ nodeId: "node", session: "seat@rig", pane: "%1", recordToken: true }, "auto");
+    rmSync(prepared.seatToken!.record!.dir, { recursive: true });
+    expect(JSON.parse((await f.run(prepared.command([]))).stdout)).toEqual({ TOKEN: SYNTHETIC });
+    const warnings = f.managed.tokenLaunchWarnings("node", prepared.seatToken!);
+    expect(warnings).toHaveLength(1);
+    expect(warnings.every(isClaudeSeatTokenUnknown)).toBe(true);
+  });
+
+  it("overlapping attempts keep their own results, and a repeated or stale read stays unknown", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-token-attempts-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "token"); writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const f = fixture({ label: "work", tokenFile });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const first = f.managed.seatTokenLaunch("node", { recordFor: "seat@rig" })!;
+    const second = f.managed.seatTokenLaunch("node", { recordFor: "seat@rig" })!;
+    const run = (step: string) => f.run(`${step} && ${shellQuote(path.join(f.root, "bin", "claude"))}`);
+    expect(first.record!.attempt).not.toBe(second.record!.attempt);
+    expect(JSON.parse((await run(first.step)).stdout)).toEqual({ TOKEN: SYNTHETIC });
+    writeFileSync(tokenFile, "\n\n");
+    expect(JSON.parse((await run(second.step)).stdout)).toEqual({ TOKEN: "absent" });
+    const fallback = f.managed.tokenLaunchWarnings("node", second);
+    expect(fallback).toHaveLength(1);
+    expect(fallback.every(isClaudeSeatTokenFallback)).toBe(true);
+    expect(f.managed.tokenLaunchWarnings("node", first)).toEqual([]);
+    const repeated = f.managed.tokenLaunchWarnings("node", first);
+    expect(repeated).toHaveLength(1);
+    expect(repeated.every(isClaudeSeatTokenUnknown)).toBe(true);
+    const third = f.managed.seatTokenLaunch("node", { recordFor: "seat@rig" })!;
+    writeFileSync(third.record!.file, JSON.stringify({ format: 1, attempt: first.record!.attempt, claudeToken: "applied" }));
+    const stale = f.managed.tokenLaunchWarnings("node", third);
+    expect(stale).toHaveLength(1);
+    expect(stale.every(isClaudeSeatTokenUnknown)).toBe(true);
+  });
+
+  it("a resume whose token step applied the file reports nothing, and its record is removed once read", async () => {
+    const { stdout, warnings, record, f } = await resumeWith(`${SYNTHETIC}\n`);
+    expect(JSON.parse(stdout)).toEqual({ TOKEN: SYNTHETIC });
+    expect(warnings).toEqual([]);
+    expect(f.events).toEqual([]);
+    expect(existsSync(record.file)).toBe(false);
+  });
+
+  it("a resume with no record of its token step reads unknown, never applied", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-record-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const tokenFile = path.join(root, "claude-work.token");
+    writeFileSync(tokenFile, SYNTHETIC, { mode: 0o600 });
+    const f = fixture({ label: "work", tokenFile });
+    f.managed.launchResultRoot = path.join(root, "launch-results");
+    const prepared = await f.managed.prepare({ nodeId: "node", session: "seat@rig", pane: "%1", recordToken: true }, "auto");
+    // The command never ran, so its step wrote nothing.
+    const warnings = f.managed.tokenLaunchWarnings("node", prepared.seatToken!);
+    expect(warnings).toEqual([expect.stringContaining("subscription token (work): OpenRig couldn't tell whether it was applied when Claude started")]);
+    expect(warnings.every(isClaudeSeatTokenUnknown)).toBe(true);
+    expect(warnings.some(isClaudeSeatTokenFallback)).toBe(false);
+  });
+
+  it("the resume adapter asks for the record and reports what it read once Claude has resumed", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-resume-record-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const cli = path.join(root, "rig");
+    writeFileSync(cli, "#!/bin/sh\n", { mode: 0o700 });
+    const identity: Record<string, string> = { OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" };
+    const tmux = { getPaneCommand: vi.fn().mockResolvedValueOnce("claude.exe").mockResolvedValue("claude"), capturePaneContent: async () => "", getPanePid: async () => null,
+      getSessionEnv: async (_session: string, key: string) => identity[key], sendShellCommand: vi.fn(async () => ({ ok: true as const })),
+      sendText: vi.fn(async () => ({ ok: true as const })), sendKeys: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+    const launch = new SeatLaunchEnvironment(tmux, { PATH: "/usr/bin:/bin", HOME: root, OPENRIG_HOME: path.join(root, "instance") }, root, cli);
+    const ref = { label: "work", tokenFile: "/fixture/work.token" };
+    const token = { step: fixtureStep, ref, warnings: [], record: { attempt: "a", dir: root, file: path.join(root, "a.json") } };
+    const fellBack = `This seat's Claude subscription token (work) wasn't applied: ${ref.tokenFile} couldn't be read or was empty when Claude started.`;
+    const seatTokenLaunch = vi.fn(() => token);
+    const tokenLaunchWarnings = vi.fn(() => [fellBack]);
+    const resume = new ClaudeResumeAdapter(tmux, { seatLaunchEnvironment: launch, pollMs: 1, maxWaitMs: 2, sleep: async () => {},
+      claudeManagedLaunch: { seatTokenLaunch, tokenLaunchWarnings } as never });
+    const result = await resume.resume("seat@rig", "claude_id", "conversation", root, undefined, undefined, undefined, "node");
+    expect(result).toMatchObject({ ok: true, warnings: expect.arrayContaining([fellBack]) });
+    expect(seatTokenLaunch).toHaveBeenCalledWith("node", { recordFor: "seat@rig" });
+    expect(tokenLaunchWarnings).toHaveBeenCalledWith("node", token);
+  });
+
+  it("a resume retained for attention after its command was sent reports what its token step recorded too", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "claude-seat-token-resume-retained-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const cli = path.join(root, "rig");
+    writeFileSync(cli, "#!/bin/sh\n", { mode: 0o700 });
+    const identity: Record<string, string> = { OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" };
+    // The launch is sent, then its observation fails: the launch is retained as attention_required.
+    const tmux = { getPaneCommand: vi.fn().mockResolvedValueOnce("claude.exe").mockResolvedValue("claude"),
+      capturePaneContent: async () => { throw new Error("fixture: the pane can't be read"); }, getPanePid: async () => null,
+      getSessionEnv: async (_session: string, key: string) => identity[key], sendShellCommand: vi.fn(async () => ({ ok: true as const })),
+      sendText: vi.fn(async () => ({ ok: true as const })), sendKeys: vi.fn(async () => ({ ok: true as const })) } as unknown as TmuxAdapter;
+    const launch = new SeatLaunchEnvironment(tmux, { PATH: "/usr/bin:/bin", HOME: root, OPENRIG_HOME: path.join(root, "instance") }, root, cli);
+    const ref = { label: "work", tokenFile: "/fixture/work.token" };
+    const token = { step: fixtureStep, ref, warnings: [], record: { attempt: "a", dir: root, file: path.join(root, "a.json") } };
+    const fellBack = `This seat's Claude subscription token (work) wasn't applied: ${ref.tokenFile} couldn't be read or was empty when Claude started.`;
+    const tokenLaunchWarnings = vi.fn(() => [fellBack]);
+    const resume = new ClaudeResumeAdapter(tmux, { seatLaunchEnvironment: launch, pollMs: 1, maxWaitMs: 2, sleep: async () => {},
+      claudeManagedLaunch: { seatTokenLaunch: () => token, tokenLaunchWarnings } as never });
+    const result = await resume.resume("seat@rig", "claude_id", "conversation", root, undefined, undefined, undefined, "node");
+    expect(result).toMatchObject({ ok: false, code: "attention_required", warnings: [fellBack] });
+    expect(tokenLaunchWarnings).toHaveBeenCalledWith("node", token);
   });
 
   const classicLaunch = (shell: string | null, identity: Record<string, string> = { OPENRIG_NODE_ID: "node", OPENRIG_SESSION_NAME: "seat@rig" }, missingCli = false) => {

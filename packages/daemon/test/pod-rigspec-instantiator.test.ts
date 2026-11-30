@@ -25,7 +25,7 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { parseWatchdogSpec } from "../src/domain/watchdog-policy-engine.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
-import { reconcileSeatPoolNode } from "../src/domain/seat-pool-registration.js";
+import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, type SeatPoolArming } from "../src/domain/seat-pool-registration.js";
 import { RigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { RigSpecSchema } from "../src/domain/rigspec-schema.js";
 import { stringify as stringifyYaml } from "yaml";
@@ -1640,6 +1640,89 @@ edges: []
     db.close();
   });
 
+  it("a member's own compaction_strategy and mechanic survive rig export: the re-imported seat resolves the same continuity", async () => {
+    const { db, rigRepo, sessionRegistry, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    try {
+      const yaml = `
+version: "0.2"
+name: test-rig
+pods:
+  - id: dev
+    label: Dev
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: claude-code
+        cwd: .
+        compaction_strategy: apprentice-handover
+        mechanic: ops-mech@mech-rig
+    edges: []
+edges: []
+`;
+      const continuity = { ok: true, compactionStrategy: "apprentice-handover", mechanic: "ops-mech@mech-rig" };
+      const original = await inst.instantiate(yaml, RIG_ROOT);
+      expect(original.ok, JSON.stringify(original)).toBe(true);
+      if (!original.ok) return;
+      const originalNode = rigRepo.getRig(original.result.rigId)!.nodes[0]!.id;
+      expect(await inst.seatContinuityPolicy(original.result.rigId, originalNode)).toMatchObject(continuity);
+
+      const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+      const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(original.result.rigId) as RigSpec;
+      const imported = await inst.instantiate(RigSpecCodec.serialize({ ...exported, name: "test-rig-imported" }), RIG_ROOT);
+      expect(imported.ok, JSON.stringify(imported)).toBe(true);
+      if (!imported.ok) return;
+      const importedNode = rigRepo.getRig(imported.result.rigId)!.nodes[0]!.id;
+      expect(await inst.seatContinuityPolicy(imported.result.rigId, importedNode)).toMatchObject(continuity);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a pod's cold_start opt-in survives rig export for its seats, and a seat added later without it stays out", async () => {
+    const { db, rigRepo, sessionRegistry, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    // A seat cold-starts on its recipe's member cold_start, else on its recipe's pod cold_start.
+    const optedIn = (rigId: string) => Object.fromEntries(rigRepo.getRig(rigId)!.nodes.map((node) => {
+      const pod = rigRepo.getNodeLaunchRecipe(node.id)?.rigSpec.pods.find((p) => p.id === "dev");
+      const member = pod?.members.find((m) => m.id === node.logicalId.split(".")[1]);
+      return [node.logicalId, (member?.coldStart ?? pod?.coldStart) === true];
+    }));
+    try {
+      const yaml = `
+version: "0.2"
+name: cold-rig
+pods:
+  - id: dev
+    label: Dev
+    cold_start: true
+    members:
+      - id: impl
+        agent_ref: local:agents/impl
+        profile: default
+        runtime: claude-code
+        cwd: .
+    edges: []
+edges: []
+`;
+      const original = await inst.instantiate(yaml, RIG_ROOT);
+      expect(original.ok, JSON.stringify(original)).toBe(true);
+      if (!original.ok) return;
+      const added = await inst.addMemberToPod(original.result.rigId, "dev",
+        { id: "extra", agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
+      expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
+      expect(optedIn(original.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+
+      const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
+      const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(original.result.rigId) as RigSpec;
+      const imported = await inst.instantiate(RigSpecCodec.serialize({ ...exported, name: "cold-rig-imported" }), RIG_ROOT);
+      expect(imported.ok, JSON.stringify(imported)).toBe(true);
+      if (!imported.ok) return;
+      expect(optedIn(imported.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+    } finally {
+      db.close();
+    }
+  });
+
   it("#3579 R2: a seat that is not Claude is not resolved against its spec: no warning for a notice it never had", async () => {
     const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
     const files: Record<string, string> = { [agentPath]: agentYaml("impl") };
@@ -3120,8 +3203,8 @@ profiles:
       ...fields,
     } });
 
-    function poolSetup() {
-      const ctx = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    function poolSetup(extraDeps?: Record<string, unknown>) {
+      const ctx = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") }, undefined, undefined, undefined, undefined, extraDeps);
       ctx.tmux.startServer = vi.fn(async () => {});
       ctx.tmux.probeSession = vi.fn(async () => ({ state: "absent" as const }));
       const clearOccupancy = (rigId: string) => {
@@ -3131,6 +3214,20 @@ profiles:
         }
       };
       return { ...ctx, clearOccupancy };
+    }
+
+    /** The instantiator with the seat-pool arm the daemon composes: `armSeatPoolOnLaunch` over its own database. */
+    function armedPoolSetup(arming: SeatPoolArming = { armed: true }) {
+      const late: { fn?: (nodeId: string) => string | null } = {};
+      const arm = vi.fn((nodeId: string) => late.fn!(nodeId));
+      const ctx = poolSetup({ seatPoolArm: arm });
+      const jobsRepo = new WatchdogJobsRepository(ctx.db);
+      const reg = { db: ctx.db, rigRepo: ctx.rigRepo, jobsRepo, warn: vi.fn<(message: string) => void>() };
+      late.fn = (nodeId) => armSeatPoolOnLaunch(reg, nodeId, arming);
+      const seatPoolJobs = () => ctx.db.prepare(
+        "SELECT job_id AS jobId, state, target_session AS targetSession FROM watchdog_jobs WHERE policy = 'seat-pool' ORDER BY registered_at, job_id",
+      ).all() as Array<{ jobId: string; state: string; targetSession: string }>;
+      return { ...ctx, arm, jobsRepo, reg, seatPoolJobs };
     }
 
     it("A spec with a valid `pool` block on the model member loads, stays `valid`, and the block is stored on the model node.", async () => {
@@ -3314,33 +3411,125 @@ profiles:
       }
     });
 
-    it("A rig launched and then re-applied with a valid `pool` block registers no seat-pool job while the job is unarmed.", async () => {
-      const { db, rigRepo, inst, clearOccupancy } = poolSetup();
+    it("A rig launched and then re-applied with a valid `pool` block has one seat-pool job for the model member, refreshed with the re-applied block.", async () => {
+      const { db, rigRepo, inst, clearOccupancy, arm, seatPoolJobs } = armedPoolSetup();
       try {
-        const seatPoolJobs = () => (db.prepare("SELECT COUNT(*) AS n FROM watchdog_jobs WHERE policy = 'seat-pool'").get() as { n: number }).n;
-        const mat = await inst.materialize(yamlSpec({ max: 3, min: 1 }), RIG_ROOT);
-        expect(mat.ok, JSON.stringify(mat)).toBe(true);
-        if (!mat.ok) return;
-        const rigId = mat.result.rigId;
+        // `rig up` (import) goes through instantiate: the launch arms the job
+        const up = await inst.instantiate(yamlSpec({ max: 3, min: 1 }), RIG_ROOT);
+        expect(up.ok, JSON.stringify(up)).toBe(true);
+        if (!up.ok) return;
+        const rigId = up.result.rigId;
         const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
-        expect(rigRepo.getNodePool(nodeId)).toEqual(fullBlock({ min: 1 }));
-        expect(seatPoolJobs()).toBe(0);
+        expect(arm).toHaveBeenCalledWith(nodeId);
+        expect(JSON.stringify(up)).not.toContain("seat pool");
+        const [job] = seatPoolJobs();
+        expect(seatPoolJobs()).toEqual([{ jobId: job!.jobId, state: "active", targetSession: "dev-impl@test-rig" }]);
 
         clearOccupancy(rigId);
         const again = await inst.launchMaterialized(yamlSpec({ max: 5, min: 2 }), RIG_ROOT, rigId);
         expect(again, JSON.stringify(again)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        expect(JSON.stringify(again)).not.toContain("seat pool");
         expect(rigRepo.getNodePool(nodeId)).toEqual(fullBlock({ max: 5, min: 2 }));
-        expect(seatPoolJobs()).toBe(0);
+        expect(seatPoolJobs()).toEqual([{ jobId: job!.jobId, state: "active", targetSession: "dev-impl@test-rig" }]);
+        const spec = parseWatchdogSpec(new WatchdogJobsRepository(db).getByIdOrThrow(job!.jobId).specYaml);
+        expect(spec.context).toMatchObject({ model_node_id: nodeId, pool: { max: 5, min: 2 } });
+      } finally {
+        db.close();
+      }
+    });
 
-        // `rig up` (import) goes through instantiate: no job there either
-        const up = await inst.instantiate(yamlSpec({ max: 2 }, "up-rig"), RIG_ROOT);
-        expect(up.ok, JSON.stringify(up)).toBe(true);
-        expect(seatPoolJobs()).toBe(0);
+    it("A seat-pool arm that fails on launch is a launch warning and the launch still succeeds; the next re-apply, or daemon start, reconciles the model to one job, with no timer.", async () => {
+      for (const next of ["re-apply", "daemon start"] as const) {
+        const { db, rigRepo, inst, clearOccupancy, jobsRepo, reg, seatPoolJobs } = armedPoolSetup();
+        try {
+          const ensure = vi.spyOn(jobsRepo, "ensureAutoRegistration").mockImplementationOnce(() => {
+            throw new Error("database is locked");
+          });
+          const up = await inst.instantiate(yamlSpec({ max: 3 }), RIG_ROOT);
+          expect(up, JSON.stringify(up)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+          if (!up.ok) return;
+          const rigId = up.result.rigId;
+          const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+          expect(up.result.warnings?.filter((w) => w.includes("seat-pool"))).toEqual(["dev.impl: seat-pool job not ensured: database is locked"]);
+          ensure.mockRestore();
+          // nothing retries on its own: the model stays without a job until the next re-apply or daemon start
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(seatPoolJobs(), next).toEqual([]);
 
-        // the node is one the registration would arm: the 0 above comes from the unarmed job, not from the node
-        const jobsRepo = new WatchdogJobsRepository(db);
-        expect(reconcileSeatPoolNode({ db, rigRepo, jobsRepo }, nodeId)).toMatchObject({ outcome: "registered", job: { targetSession: "dev-impl@test-rig" } });
-        expect(seatPoolJobs()).toBe(1);
+          if (next === "re-apply") {
+            clearOccupancy(rigId);
+            const again = await inst.launchMaterialized(yamlSpec({ max: 3 }), RIG_ROOT, rigId);
+            expect(again, JSON.stringify(again)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+            expect(JSON.stringify(again)).not.toContain("seat-pool");
+          } else {
+            expect(reconcileSeatPoolsAtStartup(reg)).toEqual([expect.objectContaining({ nodeId, outcome: "registered", replaced: "none" })]);
+          }
+          expect(seatPoolJobs(), next).toHaveLength(1);
+          const [job] = seatPoolJobs();
+
+          // daemon start afterwards keeps the same one job
+          expect(reconcileSeatPoolsAtStartup(reg)).toEqual([expect.objectContaining({ nodeId, outcome: "active", job: expect.objectContaining({ jobId: job!.jobId }) })]);
+          expect(seatPoolJobs()).toEqual([job]);
+          expect(reg.warn).not.toHaveBeenCalled();
+        } finally {
+          db.close();
+        }
+      }
+    });
+
+    it("A seat-pool arm whose read of the rig's nodes fails is one launch warning, no node is armed, and the launch and the re-apply still return their result.", async () => {
+      const { db, rigRepo, inst, clearOccupancy, arm, seatPoolJobs } = armedPoolSetup();
+      try {
+        // only the read the seat-pool arm makes fails; every other read of the rig goes through
+        const getRig = rigRepo.getRig.bind(rigRepo);
+        const read = vi.spyOn(rigRepo, "getRig").mockImplementation((id: string) => {
+          if (new Error().stack?.includes("armSeatPools")) throw new Error("database is locked");
+          return getRig(id);
+        });
+        const up = await inst.instantiate(yamlSpec({ max: 3 }), RIG_ROOT);
+        expect(up, JSON.stringify(up)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        if (!up.ok) return;
+        const rigId = up.result.rigId;
+        const warning = `rig ${rigId}: seat-pool jobs not ensured: database is locked`;
+        expect(up.result.warnings?.filter((w) => w.includes("seat-pool"))).toEqual([warning]);
+
+        clearOccupancy(rigId);
+        const again = await inst.launchMaterialized(yamlSpec({ max: 3 }), RIG_ROOT, rigId);
+        expect(again, JSON.stringify(again)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        if (!again.ok) return;
+        expect(again.result.warnings?.filter((w) => w.includes("seat-pool"))).toEqual([warning]);
+        expect(arm).not.toHaveBeenCalled();
+        expect(seatPoolJobs()).toEqual([]);
+        read.mockRestore();
+      } finally {
+        db.close();
+      }
+    });
+
+    it("A spec with no `pool` block loads as today, with no seat-pool job, no slot rows and no advisory.", async () => {
+      const { db, rigRepo, inst, clearOccupancy, arm, reg, seatPoolJobs } = armedPoolSetup();
+      try {
+        const up = await inst.instantiate(yamlSpec(), RIG_ROOT);
+        expect(up, JSON.stringify(up)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+        if (!up.ok) return;
+        const rigId = up.result.rigId;
+        const nodeId = rigRepo.getRig(rigId)!.nodes[0]!.id;
+        expect(rigRepo.getNodePool(nodeId)).toBeUndefined();
+
+        clearOccupancy(rigId);
+        const again = await inst.launchMaterialized(yamlSpec(), RIG_ROOT, rigId);
+        expect(again, JSON.stringify(again)).toMatchObject({ ok: true, result: { nodes: [{ status: "launched" }] } });
+
+        // the armed arm ran for the node and found nothing to do
+        expect(arm.mock.calls.map(([id]) => id)).toEqual([nodeId, nodeId]);
+        expect(arm.mock.results.map((r) => r.value)).toEqual([null, null]);
+        for (const outcome of [up, again]) {
+          expect(JSON.stringify(outcome)).not.toMatch(/pool/i);
+        }
+        expect(reconcileSeatPoolsAtStartup(reg)).toEqual([]);
+        expect(reg.warn).not.toHaveBeenCalled();
+        expect(seatPoolJobs()).toEqual([]);
+        expect((db.prepare("SELECT COUNT(*) AS n FROM seat_pool_slots").get() as { n: number }).n).toBe(0);
       } finally {
         db.close();
       }

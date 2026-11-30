@@ -235,7 +235,8 @@ describe("the network connector against a recorded hub", () => {
     await localRepo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "ok" });
     const second = await pass(2);
     expect(second.error).toBeUndefined();
-    expect(second).toMatchObject({ taken: 0, pickupsSent: 1, resultsSent: 1 });
+    // It finished before this pass, so its result goes alone, with no late pickup note.
+    expect(second).toMatchObject({ taken: 0, pickupsSent: 0, resultsSent: 1 });
     expect(receipt("qitem-hub-1")).toMatchObject({ outcome: "done" });
     expect(receipt("qitem-hub-1")!.settled_at).not.toBeNull();
     expect(bindings.get(binding.id)!.lastError).toBeNull();
