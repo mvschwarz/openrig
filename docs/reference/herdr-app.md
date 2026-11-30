@@ -199,11 +199,15 @@ tools under [Install](https://github.com/dannykeane/herdr-rig-panels#install).
    if [ -e "$APP_HOME/mods/missions" ] || [ -e "$APP_HOME/mods/team" ]; then
      echo "missions or team is already in $APP_HOME/mods; nothing was copied" >&2
    else
+     mkdir -p "$APP_HOME/mods" &&
      cp -R mods/missions mods/team "$APP_HOME/mods/" &&
      herdr-app check "$APP_HOME/mods/missions" &&
      herdr-app check "$APP_HOME/mods/team"
    fi
    ```
+
+   If the copy fails partway, remove only the `missions` or `team` folder that attempt created, never one that was
+   already there, then run the block again.
 
 2. **Add them to a layout of your own.** Copying the folders adds nothing to your window. herdr-app's shipped layouts
    are read-only, so if you use one, clone it first:
@@ -223,6 +227,9 @@ tools under [Install](https://github.com/dannykeane/herdr-rig-panels#install).
    ```json
    { "layout:my-layout": { "cmd-shift-m": "layout.toggle:missions", "cmd-shift-t": "layout.toggle:team" } }
    ```
+
+   If you open OpenRig views from this layout, the panels come along into its Rig layout: add the same keys under
+   `"layout:rig"` too, choosing keys that don't clash with the `rig-strip` keys under [Set up](#set-up).
 
 3. **Optional: answer from Missions.** Without the `person.key` or `person.identity` setting, Answer is off and the
    panels change nothing in OpenRig. To have Missions record your answer on the ask itself, make a grant bound to you
