@@ -193,12 +193,12 @@ function seatFacts(data: SnapshotData, nodeId: string, savedRuntime: string | nu
 /** Whether an automatic periodic carry is still the seat's current resumable session when `rig launch` uses it: capture-time
  *  eligibility can have expired without another tick, and a conversation a fresh launch retired is never resumed. */
 export function periodicCarryIsCurrent(db: Database.Database, rigSessions: readonly Session[], rigId: string, nodeId: string,
-  carried: Session, liveRuntime: string | null | undefined, savedRuntime: string | null | undefined): boolean {
+  carried: Session, liveRuntime: string | null | undefined, savedRuntime: string | null | undefined, declaredRestorePolicy?: string | null): boolean {
   const newest = rigSessions.filter(row => row.nodeId === nodeId)
     .reduce<Session | null>((latest, row) => !latest || row.id > latest.id ? row : latest, null);
   const fresh = readFreshOccupantRelations(db, rigId);
-  return !(!absentSeatResumeHistory([carried], nodeId) || !newest || newest.id !== carried.id
-    || newest.restorePolicy !== "resume_if_possible" || newest.status === "superseded"
+  return !(!absentSeatResumeHistory([carried], nodeId, declaredRestorePolicy) || !newest || newest.id !== carried.id
+    || (declaredRestorePolicy ?? newest.restorePolicy ?? "resume_if_possible") !== "resume_if_possible" || newest.status === "superseded"
     || liveRuntime !== savedRuntime
     || (!!newest.resumeToken?.trim() && (newest.resumeToken !== carried.resumeToken || newest.resumeType !== carried.resumeType))
     || (Object.hasOwn(fresh, nodeId) && fresh[nodeId] !== carried.id));
@@ -217,14 +217,16 @@ export function snapshotLaunchOutcome(data: SnapshotData, nodeId: string, runtim
   const runtimeError = restoreRuntimeCompatibilityError(runtime,
     data.nodeStartupContext?.[nodeId]?.runtime);
   if (runtimeError) return { kind: "decision", why: runtimeError };
+  const facts = seatFacts(data, nodeId, savedRuntime, runtime, declaredRestorePolicy);
+  const policy = effectiveRestorePolicy(facts, session?.restorePolicy);
   if (!session) {
     // The restore's own rule for a seat stopped at capture whose earlier occupant left a token.
-    const prior = occupant.kind === "none" ? data.periodicResumeSourcesByNode?.[nodeId] ?? absentSeatResumeHistory(data.sessions, nodeId) : null;
+    const prior = occupant.kind === "none" && policy === "resume_if_possible"
+      ? data.periodicResumeSourcesByNode?.[nodeId] ?? absentSeatResumeHistory(data.sessions, nodeId, facts.declaredRestorePolicy) : null;
     return prior
       ? { kind: "decision", why: `had no running occupant for this seat when it was taken, but an earlier occupant left a '${prior.resumeType}' resume token` }
       : { kind: "fresh", why: "saves no session for this seat" };
   }
-  const policy = effectiveRestorePolicy(seatFacts(data, nodeId, savedRuntime, runtime, declaredRestorePolicy), session.restorePolicy);
   if (policy !== "resume_if_possible") return { kind: "fresh", why: `saves this seat with restore policy '${policy}'` };
   if (communityHarnessOf(session.communityHarness, runtime) && communityHarnessStopsRestore(runtime, session.resumeType, session.resumeToken)) {
     return { kind: "decision", why: "is a community harness whose preset can't resume this seat's saved conversation (launch-only, or the id isn't this harness's own)" };
@@ -1555,6 +1557,7 @@ export class RestoreOrchestrator {
     }
 
     const freshRequested = opts?.freshLogicalIds?.includes(node.logicalId) ?? false;
+    const declaredRestorePolicy = liveNode?.restorePolicy ?? node.restorePolicy;
     // R2 (#2829 review): a stale snapshot must never silently replace the seat's current
     // conversation. If the snapshot's occupant is not the agent's latest session, park for a
     // decision (an explicit history selection or --fresh deliberately overrides this).
@@ -1569,6 +1572,7 @@ export class RestoreOrchestrator {
       }
     }
     const carried = opts?.resumePeriodicCarry && !selectedHistory && !freshRequested
+      && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible"
       && occupantResolution.kind === "none" && liveNode?.id === nodeId
       ? data.periodicResumeSourcesByNode?.[nodeId] : undefined;
     if (carried && carried.nodeId !== nodeId) {
@@ -1578,7 +1582,7 @@ export class RestoreOrchestrator {
       // The launch lifecycle lease is held here, before any stale-state cleanup
       // or destination registration. Capture-time eligibility can have expired
       // without another tick; never resume a conversation a fresh launch retired.
-      if (!periodicCarryIsCurrent(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId, carried, liveNode?.runtime, node.runtime)) {
+      if (!periodicCarryIsCurrent(this.db, this.sessionRegistry.getSessionsForRig(rigId), rigId, nodeId, carried, liveNode?.runtime, node.runtime, declaredRestorePolicy)) {
         return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
           error: "The periodic resume source is no longer this seat's current resumable session. No session was started. Review its history or deliberately start this seat fresh." };
       }
@@ -1602,7 +1606,8 @@ export class RestoreOrchestrator {
       const newestSnapshotId = seatSessions.reduce<string | null>((newest, row) => !newest || row.id > newest ? row.id : newest, null);
       const ranAfterSnapshot = latestLive !== null && (newestSnapshotId === null || latestLive.id > newestSnapshotId);
       const newestSnapshotRow = seatSessions.reduce<(typeof seatSessions)[number] | null>((newest, row) => !newest || row.id > newest.id ? row : newest, null);
-      const retainedResumeHistory = newestSnapshotRow?.restorePolicy === "resume_if_possible";
+      const retainedResumeHistory = !!newestSnapshotRow
+        && (declaredRestorePolicy ?? newestSnapshotRow.restorePolicy ?? "resume_if_possible") === "resume_if_possible";
       if (ranAfterSnapshot || retainedResumeHistory) {
         const why = ranAfterSnapshot
           ? `The seat has a session newer than the snapshot's, and the snapshot records no occupant for it.`
@@ -1625,7 +1630,8 @@ export class RestoreOrchestrator {
     // Classify absent-seat history before the continuity short-circuit: a
     // restoring seat must not report fresh while its forecast awaits a decision.
     const priorWithToken = occupantResolution.kind === "none" && !freshRequested && !carried
-      ? data.periodicResumeSourcesByNode?.[nodeId] ?? absentSeatResumeHistory(data.sessions, nodeId)
+      && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible"
+      ? data.periodicResumeSourcesByNode?.[nodeId] ?? absentSeatResumeHistory(data.sessions, nodeId, declaredRestorePolicy)
       : null;
     if (priorWithToken) {
       return { nodeId, logicalId: node.logicalId, status: "awaiting-decision", error: absentSeatResumeHistoryError(node.logicalId, priorWithToken.resumeType, this.rigRepo.getRig(rigId)?.rig.name ?? data.rig.name) };

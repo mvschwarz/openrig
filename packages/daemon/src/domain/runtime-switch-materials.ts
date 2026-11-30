@@ -98,6 +98,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
     const source = findAgentSource(node, input.saved, fsOps, input.rigRoot);
     const member: RigSpecPodMember = {
       id: node.logicalId.split(".").at(-1)!, agentRef: node.agentRef, profile: node.profile ?? "default", runtime, cwd,
+      ...(node.restorePolicy ? { restorePolicy: node.restorePolicy } : {}),
       ...(input.explicit.model ? { model: input.explicit.model } : {}),
       ...(input.explicit.effort ? { effort: input.explicit.effort } : {}),
     };

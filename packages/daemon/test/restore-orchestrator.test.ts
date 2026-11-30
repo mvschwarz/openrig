@@ -1,3 +1,6 @@
+import { Hono } from "hono";
+import { providerRoutes } from "../src/routes/provider.js";
+import type { ClaudeSeatRelaunch } from "../src/domain/provider/provider-service.js";
 import { seatSkillPaths, recordSeatSkillWrite, recordSeatSkillFollowing, cleanSeatSkills } from "../src/domain/seat-skill-storage.js";
 import type { RestoreOrchestratorDeps } from "../src/domain/restore-orchestrator.js";
 import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
@@ -1134,6 +1137,37 @@ describe("RestoreOrchestrator", () => {
       if (opts.currentRuntime) db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(opts.currentRuntime, node.id);
       return absent;
     }
+
+    it.each([
+      ["relaunch_fresh", "restore"], ["resume_if_possible", "restore"],
+      ["relaunch_fresh", "launch"], ["resume_if_possible", "launch"],
+    ])("declared policy governs legacy absent history: %s via %s", async (policy, route) => {
+      const initial = absentSeat(); const node = initial.data.nodes[0]!;
+      for (const row of sessionRegistry.getSessionsForRig(initial.rigId)) sessionRegistry.updateStatus(row.id, "exited");
+      const newest = sessionRegistry.registerSession(node.id, "r99-new-worker");
+      sessionRegistry.updateStatus(newest.id, "exited");
+      const snap = snapshotCapture.captureSnapshot(initial.rigId, "auto-pre-down");
+      expect(snap.data.activeOccupantsByNode?.[node.id]).toEqual({ kind: "absent" });
+      db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, node.id);
+      const preview = buildRestorePlanPreview(rigRepo.getRig(initial.rigId)!, snap, snap.data.sessions);
+      const orch = createOrchestrator();
+      const result = route === "restore" ? await orch.restore(snap.id) : await orch.launchSingleNode(initial.rigId, "worker", { snapshotId: snap.id });
+      const status = "result" in result ? result.result.nodes[0]?.status : "launched" in result ? result.launched?.[0]?.status : "failed";
+      const expected = policy === "relaunch_fresh" ? "fresh-primed" : "awaiting-decision";
+      expect({ preview: preview.nodes[0]?.intendedAction, status }).toEqual({ preview: expected, status: expected });
+    });
+
+    it.each(["relaunch_fresh", "resume_if_possible"])("legacy periodic carry honors current declaration %s", async policy => {
+      const original = absentSeat(); const node = original.data.nodes[0]!;
+      const snap = updateSnapshotData(original, data => { data.periodicResumeSourcesByNode = { [node.id]: data.sessions[0]! }; });
+      db.prepare("UPDATE snapshots SET kind = 'auto-periodic' WHERE id = ?").run(snap.id);
+      db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, node.id);
+      for (const row of sessionRegistry.getSessionsForRig(snap.rigId)) sessionRegistry.updateStatus(row.id, "exited");
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ claude, listProcesses: nativeLineage("claude-code", "earlier-thread") }).launchSingleNode(snap.rigId, "worker");
+      expect(result.launched?.[0]?.status, JSON.stringify(result)).toBe(policy === "relaunch_fresh" ? "fresh-primed" : "resumed");
+      expect(claude.resume).toHaveBeenCalledTimes(policy === "resume_if_possible" ? 1 : 0);
+    });
 
     it("stops for a decision when an earlier occupant left a resume token", async () => {
       const tmux = mockTmux();
@@ -2849,6 +2883,27 @@ describe("RestoreOrchestrator", () => {
       policy === "relaunch_fresh" ? "fresh-primed/fresh-primed/relaunch_fresh" : "resume-original/resumed/resume_if_possible"));
     expect(claude.resume).toHaveBeenCalledTimes(policy === "resume_if_possible" ? 2 : 0);
     expect(launchHarness).toHaveBeenCalledTimes(policy === "relaunch_fresh" ? 2 : 0);
+  });
+
+  it.each(["relaunch_fresh", "resume_if_possible"])("provider nextLaunch and actual launch agree on live declaration %s over an older snapshot", async policy => {
+    const snap = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }], edges: [], resumeType: "claude_id", resumeToken: "old-conversation" });
+    const node = snap.data.nodes[0]!;
+    db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, node.id);
+    for (const row of sessionRegistry.getSessionsForRig(snap.rigId)) sessionRegistry.updateStatus(row.id, "exited");
+    let lent!: ClaudeSeatRelaunch;
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      for (const [key, value] of Object.entries({ rigRepo, sessionRegistry, snapshotRepo,
+        providerService: { precheck: async (_input: unknown, _read: unknown, relaunch: ClaudeSeatRelaunch) => { lent = relaunch; return { safe: true }; } } })) c.set(key as never, value as never);
+      await next();
+    });
+    app.route("/api/provider", providerRoutes());
+    await app.request("/api/provider/precheck?seat=r99-worker&toAccount=work&tokenFile=%2Ftokens%2Fwork");
+    const forecast = lent.nextLaunch(snap.rigId, node.id);
+    const result = await createOrchestrator({ claude: mockClaudeResume(), listProcesses: nativeLineage("claude-code", "old-conversation") })
+      .launchSingleNode(snap.rigId, "worker", { snapshotId: snap.id });
+    expect({ forecast: forecast.resumes, actual: result.launched?.[0]?.status }).toEqual({
+      forecast: policy === "resume_if_possible", actual: policy === "resume_if_possible" ? "resumed" : "fresh-primed" });
   });
 
   it("restore_policy=relaunch_fresh -> resume NOT attempted", async () => {

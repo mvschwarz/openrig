@@ -179,14 +179,14 @@ function intendedActionFor(
   if (!occupant && absentHistory.stoppedCurrent) {
     return { intendedAction: "awaiting-decision", reason: stoppedSnapshotReason(absentHistory.logicalId, absentHistory.rigName) };
   }
-  // No occupant, but an earlier one left a resume token: apply stops for the same decision.
-  if (!occupant && absentHistory.row) {
+  const policy = effectiveRestorePolicy(seat, occupant?.restorePolicy ?? absentHistory.row?.restorePolicy);
+  // No occupant, but resumable history: apply stops for the same decision.
+  if (!occupant && absentHistory.row && policy === "resume_if_possible") {
     return {
       intendedAction: "awaiting-decision",
       reason: absentSeatResumeHistoryError(absentHistory.logicalId, absentHistory.row.resumeType, absentHistory.rigName),
     };
   }
-  const policy = effectiveRestorePolicy(seat, occupant?.restorePolicy);
   // As apply: a launch-only community harness (its preset declares no resume) forecasts a decision, not a resume.
   // The snapshot's saved runtime, as apply reads it.
   const savedRuntime = seat.savedRuntime ?? seat.currentRuntime;
@@ -365,7 +365,7 @@ export function buildRestorePlanPreview(
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
         resolution.kind === "ambiguous" ? resolution : null, freshRequested, seat,
-        { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId), stoppedCurrent });
+        { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId, seat.declaredRestorePolicy), stoppedCurrent });
     // OPR.0.4.3.20 FR-6 — per-seat token state (read-only), derived from the
     // RESOLVED occupant only — never from a historical row.
     const occupant = resolution.kind === "resolved" ? resolution.session : null;
