@@ -881,7 +881,7 @@ export class RestoreOrchestrator {
     const current = readStandbyStop(this.db, standby.nodeId);
     const source = data.sessions.find(row => row.id === standby.sessionId && row.nodeId === node?.id);
     if (!node || current?.stopSeq !== standby.stopSeq || current.sessionId !== standby.sessionId || current.identity !== standby.identity
-      || !source?.resumeToken?.trim() || !source.resumeType || source.resumeType === "none" || source.restorePolicy !== "resume_if_possible") return refused;
+      || !source?.resumeToken?.trim() || !source.resumeType || source.resumeType === "none" || (node.restorePolicy ?? source.restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return refused;
     data.activeOccupantsByNode = { [node.id]: { kind: "resolved", sessionId: source.id } };
     const snapshotId = `standby:${source.id}`;
     const subsetWarnings: string[] = [];

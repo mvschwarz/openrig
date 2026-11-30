@@ -157,16 +157,20 @@ describe("live seat runtime switch", () => {
   afterEach(() => { db.close(); fs.rmSync(home, { recursive: true, force: true }); });
 
   it.each([
-    ["relaunch_fresh", "relaunch_fresh"], ["relaunch_fresh", "resume_if_possible"],
-    ["resume_if_possible", "relaunch_fresh"], ["resume_if_possible", "resume_if_possible"],
-  ])("declared policy survives a planned and committed runtime switch then restore: %s (predecessor %s)", async (policy, savedPolicy) => {
+    ["relaunch_fresh", "relaunch_fresh", "resume_if_possible", "relaunch_fresh"],
+    ["relaunch_fresh", "resume_if_possible", "resume_if_possible", "relaunch_fresh"],
+    ["resume_if_possible", "relaunch_fresh", "resume_if_possible", "resume_if_possible"],
+    ["resume_if_possible", "resume_if_possible", "resume_if_possible", "resume_if_possible"],
+    ["resume_if_possible", "resume_if_possible", "relaunch_fresh", "relaunch_fresh"],
+    ["relaunch_fresh", "relaunch_fresh", "checkpoint_only", "checkpoint_only"],
+  ])("declared policy survives a planned and committed runtime switch then restore: %s (predecessor %s, spec %s)", async (policy, savedPolicy, specPolicy, expectedPolicy) => {
     const project = path.join(home, "project"), agentDir = path.join(home, "agents", "impl");
     fs.mkdirSync(project, { recursive: true }); fs.mkdirSync(agentDir, { recursive: true });
     fs.writeFileSync(path.join(agentDir, "agent.yaml"), `name: impl
 version: "1.0.0"
 defaults:
   lifecycle:
-    restore_policy: resume_if_possible
+    restore_policy: ${specPolicy}
 profiles:
   default:
     uses:
@@ -196,8 +200,8 @@ profiles:
       listProcesses: async () => [{ pid: 1234, ppid: 1, command: "zsh" }, { pid: 1235, ppid: 1234, command: `claude --resume ${successor.resumeToken}` }] });
     const restored = await orch.restore(snap.id, { adapters: { "claude-code": adapter("claude-code") } });
     expect({ afterSwitch, status: restored.ok ? restored.result.nodes[0]?.status : "failed" }).toEqual({
-      afterSwitch: { node: policy, session: policy }, status: policy === "relaunch_fresh" ? "fresh-primed" : "resumed" });
-    expect(resume).toHaveBeenCalledTimes(policy === "resume_if_possible" ? 1 : 0);
+      afterSwitch: { node: expectedPolicy, session: expectedPolicy }, status: expectedPolicy !== "resume_if_possible" ? "fresh-primed" : "resumed" });
+    expect(resume).toHaveBeenCalledTimes(expectedPolicy === "resume_if_possible" ? 1 : 0);
   });
 
   it.each(["pi", "codex", "claude-code"])("switches %s to Pi only after confirmation and selects durable isolated state", async from => {

@@ -203,6 +203,18 @@ describe("cold start continuity on the Pi path (#2829 slice 1)", () => {
     expect(ledger()).toBeUndefined();
   });
 
+  it.each(["relaunch_fresh", "resume_if_possible"])("standby admission honors current declaration over legacy session %s", async policy => {
+    const standby = recordStandby(); db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, implNodeId);
+    const tmux = tmuxWithLivePeer(); tmux.getDefaultShell = async () => "/bin/sh";
+    tmux.standbyPaneIdentity = async () => standby.identity; tmux.respawnPane = vi.fn(async () => ({ ok: true as const })); tmux.hasSession = async () => false;
+    const resume = vi.fn<PiResumeAdapter["resume"]>(async () => ({ ok: false, code: "attention_required", message: "Needs operator" }));
+    const restore = orchestratorWith({ canResume: () => true, resume } as PiResumeAdapter, tmux);
+    const result = await deliveryGuard.lifecycle([implNodeId], () => restore.launchSingleNode(rigId, "dev.impl", { standby }));
+    if (policy === "relaunch_fresh") { expect(result).toMatchObject({ ok: false, code: "standby_changed" }); expect(tmux.respawnPane).not.toHaveBeenCalled(); }
+    else expect(result.launched?.[0]?.status).toBe("attention_required");
+    expect(resume).toHaveBeenCalledTimes(policy === "resume_if_possible" ? 1 : 0);
+  });
+
   it("records the restore attempt when standby resume needs attention", async () => {
     const standby = recordStandby();
     const tmux = tmuxWithLivePeer();

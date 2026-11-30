@@ -143,6 +143,17 @@ describe("RigSpecExporter", () => {
     expect(orch.packageRefs).toEqual(["github:example/pkg@v1"]);
   });
 
+  it.each([false, true])("export preserves declared policy over a legacy session (pod=%s)", podAware => {
+    const rig = rigRepo.createRig("policy-export"); const podRepo = new PodRepository(db);
+    const pod = podAware ? podRepo.createPod(rig.id, "dev", "Dev") : undefined;
+    const node = rigRepo.addNode(rig.id, podAware ? "dev.worker" : "worker", { runtime: "claude-code", restorePolicy: "relaunch_fresh", ...(pod ? { podId: pod.id } : {}) });
+    const row = sessionRegistry.registerSession(node.id, "dev-worker@policy-export");
+    db.prepare("UPDATE sessions SET restore_policy = 'resume_if_possible' WHERE id = ?").run(row.id);
+    const spec = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo }).exportRig(rig.id);
+    const policy = "pods" in spec ? spec.pods[0]?.members[0]?.restorePolicy : spec.nodes[0]?.restorePolicy;
+    expect(policy).toBe("relaunch_fresh");
+  });
+
   it("export includes restorePolicy from latest session (newest wins)", () => {
     const { rig, n1 } = seedRig();
     // Add two sessions with explicit timestamps and different policies

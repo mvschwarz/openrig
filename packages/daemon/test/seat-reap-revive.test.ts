@@ -50,6 +50,15 @@ function wiring(f: ReturnType<typeof fixture>, processState: "gone" | "unknown" 
   return { guard, lifecycle, tmux, paneExited: () => dead };
 }
 
+it.each(["relaunch_fresh", "resume_if_possible"])("reaper standby honors declared policy over legacy session %s", async policy => {
+  const f = fixture(); f.db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = 'a'").run(policy);
+  const { guard, lifecycle, paneExited } = wiring(f); let at = 0;
+  const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at });
+  for (let i = 0; i <= 60; i++) { at += 60_000; await service.tick(); }
+  expect(paneExited()).toBe(policy === "resume_if_possible");
+  expect(f.bus.replayAll(0).filter(e => e.type === "session.stopped")).toHaveLength(policy === "resume_if_possible" ? 1 : 0);
+});
+
 it("a reaper stop is recorded generation-exactly and classifies as revivable", async () => {
   // Given a real reaper over the real checked-stop path.
   const f = fixture();

@@ -1169,6 +1169,18 @@ describe("RestoreOrchestrator", () => {
       expect(claude.resume).toHaveBeenCalledTimes(policy === "resume_if_possible" ? 1 : 0);
     });
 
+    it.each(["relaunch_fresh", "checkpoint_only"])("preview uses newest legacy policy over an older token row with %s", async olderPolicy => {
+      const initial = absentSeat(); const node = initial.data.nodes[0]!;
+      db.prepare("UPDATE sessions SET restore_policy = ?, status = 'exited' WHERE node_id = ?").run(olderPolicy, node.id);
+      const newest = sessionRegistry.registerSession(node.id, "r99-new-worker"); sessionRegistry.updateStatus(newest.id, "exited");
+      const snap = snapshotCapture.captureSnapshot(initial.rigId, "auto-pre-down");
+      expect(rigRepo.getNode(node.id)!.restorePolicy).toBeNull();
+      const preview = buildRestorePlanPreview(rigRepo.getRig(initial.rigId)!, snap, snap.data.sessions);
+      const result = await createOrchestrator().restore(snap.id);
+      expect({ preview: preview.nodes[0]?.intendedAction, actual: result.ok ? result.result.nodes[0]?.status : "failed" })
+        .toEqual({ preview: "awaiting-decision", actual: "awaiting-decision" });
+    });
+
     it("stops for a decision when an earlier occupant left a resume token", async () => {
       const tmux = mockTmux();
       const result = await createOrchestrator({ tmux }).restore(absentSeat().id);

@@ -131,7 +131,7 @@ const YAML_CATEGORY_MAP: Record<string, ResourceCategory> = {
   runtimeResources: "runtimeResources",
 };
 
-const RESTORE_POLICY_LEVEL: Record<string, number> = {
+export const RESTORE_POLICY_LEVEL: Record<string, number> = {
   resume_if_possible: 0,
   relaunch_fresh: 1,
   checkpoint_only: 2,

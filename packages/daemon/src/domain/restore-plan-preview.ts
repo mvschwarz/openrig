@@ -179,9 +179,9 @@ function intendedActionFor(
   if (!occupant && absentHistory.stoppedCurrent) {
     return { intendedAction: "awaiting-decision", reason: stoppedSnapshotReason(absentHistory.logicalId, absentHistory.rigName) };
   }
-  const policy = effectiveRestorePolicy(seat, occupant?.restorePolicy ?? absentHistory.row?.restorePolicy);
+  const policy = effectiveRestorePolicy(seat, occupant?.restorePolicy);
   // No occupant, but resumable history: apply stops for the same decision.
-  if (!occupant && absentHistory.row && policy === "resume_if_possible") {
+  if (!occupant && absentHistory.row && (seat.declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible") {
     return {
       intendedAction: "awaiting-decision",
       reason: absentSeatResumeHistoryError(absentHistory.logicalId, absentHistory.row.resumeType, absentHistory.rigName),
