@@ -1856,6 +1856,26 @@ describe("GET /api/slices observed queue counts", () => {
     expect(entries[0]!.queueCounts).toEqual(expected);
   });
 
+  it("keeps blocked counts when another catalog project's folder is removed", async () => {
+    addSlice("alpha", "shipping", "live");
+    row("live-blocked", "blocked", ["project:alpha", "mission:shipping", "slice:live"]);
+    const beta = path.join(root, "beta");
+    const removed = path.join(root, "removed-beta");
+    fs.renameSync(beta, removed);
+    try {
+      expect(fs.existsSync(beta)).toBe(false);
+      const { app } = route();
+      const entries = await list(app);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({ name: "live", queueCounts: { ...ZERO, blocked: 1 }, derivedState: "blocked" });
+      expect((await list(app, "?derived=blocked")).map(s => s.name)).toEqual(["live"]);
+      expect(await list(app, "?derived=unknown")).toEqual([]);
+    } finally {
+      // Keep the fixture's authored-byte guard intact after either RED or GREEN.
+      fs.renameSync(removed, beta);
+    }
+  });
+
   it("reports eight zeros for known empty and legacy-display-only scopes", async () => {
     addSlice("alpha", "shipping", "empty", "placeholder");
     addSlice("alpha", "shipping", "legacy-only", "parked-with-evidence");

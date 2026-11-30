@@ -475,7 +475,7 @@ function resolveSliceProjectLookup(
         id: p.id,
         root: resolvedRoot.ok ? resolvedRoot.path : null,
         missionsRoot: resolvedMissionsRoot.ok ? resolvedMissionsRoot.path : null,
-        error: p.error,
+        error: !resolvedRoot.ok && resolvedRoot.missing ? undefined : p.error,
       };
     });
   } catch {
