@@ -34,6 +34,10 @@ const REPORT_SHARE = 0.75;
 /** Taking new work stops at this share of the deadline, so a long intake never uses up reporting's window: what finished
  *  here keeps reaching the hub while new work keeps arriving. */
 const INTAKE_SHARE = 0.5;
+/** A hub's stall findings are claimed with intake but answered after reporting, until this share of the deadline. Each
+ *  answer is two or three hub calls, and on a hub that files one for every item held a few minutes without a change,
+ *  answering them first left the seat's finished results waiting while the hub kept filing more. */
+const FINDINGS_SHARE = 0.9;
 /** How many local handoffs a hub item's local chain is followed through, for its result and its turn to report. */
 const FINAL_ITEM_HOPS = 20;
 /** A network answers a new connection `grant_authority_unavailable` on purpose until it has set the participant up. A
@@ -149,6 +153,12 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       if (!(error instanceof HubError) || error.kind === "revoked" || deadline.signal.aborted) throw error;
       discovery = error;
     }
+    // A held item that may be a hub's stall finding waits to be answered until the seat's results have been reported.
+    const findings: HubItem[] = [];
+    const takeOrDefer = async (item: HubItem) => {
+      if (item.qitemId.startsWith("qitem-recovery-")) findings.push(item);
+      else if (await ensureLocal(deps, binding, hub!, item, destination!, now, live)) result.taken++;
+    };
     if (destination && inbound) {
       // What this participant already holds (claimed before a restart, or through an earlier binding) comes first.
       const heldStates = requesterQuestions ? ["in-progress", "blocked"] as const : ["in-progress"] as const;
@@ -157,8 +167,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
         for (const held of await hub.listOwned(state, PAGE * MAX_PAGES)) {
           if (!taking()) break;
           if (held.destinationSession !== binding.hubSeat) continue;
-          if (await answerFinding(deps, binding, hub, held, live)) result.findingsAnswered++;
-          else if (await ensureLocal(deps, binding, hub, held, destination, now, live)) result.taken++;
+          await takeOrDefer(held);
         }
       }
       // New work, a page at a time: a claim moves an item out of pending, so each page is new items.
@@ -174,8 +183,7 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
             if (error instanceof HubError && error.kind === "refused") continue;
             throw error;
           }
-          if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
-          else if (await ensureLocal(deps, binding, hub, item, destination, now, live)) result.taken++;
+          await takeOrDefer(item);
         }
         if (pending.length < PAGE) break;
       }
@@ -185,6 +193,14 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.
     // `live()` includes the credential revision, so a replaced credential stops this between requests.
     const unread = live() ? await reconcileNetworkRequests(deps, binding, hub, now, live) : null;
+    // Then the findings held this pass: answered from the local item, or taken as work when they aren't ones this
+    // connector can answer, as before. Those left past their share wait, claimed, for the next pass.
+    const findingsUntil = started + timeoutMs * FINDINGS_SHARE;
+    for (const item of unread ? [] : findings) {
+      if (!live() || performance.now() >= findingsUntil) break;
+      if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
+      else if (await ensureLocal(deps, binding, hub, item, destination!, now, live)) result.taken++;
+    }
     if (!currentRevision()) return { ...result, error: "credential_changed" };
     deps.bindings.recordContact(binding.id, now());
     // The hub stopped answering while requests were read: the work done stands, and the pass reads unavailable, so the
@@ -418,16 +434,22 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         await unknown("This item's local record is gone, so whether it ran is unknown. It won't be run again.");
         continue;
       }
+      const end = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
+      // A stage note goes out only while it's still true: an item already picked up here gets no "Not picked up yet",
+      // and one that already ended goes straight to its result. Under a backlog those notes reached the hub minutes late,
+      // with the result, and were two of a result's five hub calls. A stage passed this way counts as reported.
+      const ended = !end || FINAL.has(end.state);
       if (!receipt.queued_sent_at) {
-        await hub.note(receipt.hub_qitem_id, "Queued for the connected local seat. Not picked up yet.");
+        if (!local.claimedAt && !ended) await hub.note(receipt.hub_qitem_id, "Queued for the connected local seat. Not picked up yet.");
         mark("queued_sent_at", receipt);
       }
       if (!receipt.pickup_sent_at && local.claimedAt) {
-        await hub.note(receipt.hub_qitem_id, `Picked up by the local seat at ${local.claimedAt}.`);
+        if (!ended) {
+          await hub.note(receipt.hub_qitem_id, `Picked up by the local seat at ${local.claimedAt}.`);
+          result.pickupsSent++;
+        }
         mark("pickup_sent_at", receipt);
-        result.pickupsSent++;
       }
-      const end = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
       if (!end) {
         await unknown("This item was handed on here without one successor, so its outcome is unknown. It won't be run again.");
         continue;

@@ -513,11 +513,12 @@ describe("network connector", () => {
 
     const second = bind();
     expect(second.id).not.toBe(first.id);
-    expect(await pass(second.id)).toMatchObject({ taken: 0, pickupsSent: 2, resultsSent: 1, unknown: 1 });
+    // r-picked's pickup goes out; r-done finished before the reconnect, so its result goes alone, with no late pickup note.
+    expect(await pass(second.id)).toMatchObject({ taken: 0, pickupsSent: 1, resultsSent: 1, unknown: 1 });
     for (const id of ["r-queued", "r-picked", "r-done"]) expect(runs(id)).toHaveLength(1);
     expect(runs("r-gone")).toHaveLength(0);
     expect(hub.items.get("r-picked")!.notes.at(-1)).toMatch(/^Picked up by the local seat at /);
-    expect(hub.items.get("r-done")).toMatchObject({ state: "done", resolution: "Finished before the reconnect." });
+    expect(hub.items.get("r-done")).toMatchObject({ state: "done", resolution: "Finished before the reconnect.", notes: ["Queued for the connected local seat. Not picked up yet."] });
     expect(hub.items.get("r-gone")!.notes.at(-1)).toBe("This item's local record is gone, so whether it ran is unknown. It won't be run again.");
     expect(db.prepare("SELECT DISTINCT binding_id FROM network_receipts").all()).toEqual([{ binding_id: second.id }]);
     await pass(second.id);
@@ -747,6 +748,34 @@ describe("network connector", () => {
     expect(hubStates()).toEqual({ done: 30 });
   });
 
+  it("an item that finished here before its stage notes went out gets its result alone, with no late queued or pickup note", async () => {
+    const b = bind();
+    hub.add("hub-late");
+    // Taken with no turn to report, so its queued note hasn't gone out.
+    await runNetworkBindingPass({ ...deps, reportLimit: 0 }, bindings.get(b.id)!);
+    expect(hub.items.get("hub-late")!.notes).toEqual([]);
+    const local = runs("hub-late")[0]!;
+    repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Finished before any note." });
+    expect(await pass(b.id)).toMatchObject({ resultsSent: 1, pickupsSent: 0 });
+    expect(hub.items.get("hub-late")).toMatchObject({ state: "done", resolution: "Finished before any note.", notes: [] });
+    // Its stages count as reported: a later pass sends nothing more.
+    await pass(b.id);
+    expect(hub.items.get("hub-late")!.notes).toEqual([]);
+    expect(hub.closes).toBe(1);
+  });
+
+  it("an item picked up here before its queued note went out gets the pickup note, never \"Not picked up yet\"", async () => {
+    const b = bind();
+    hub.add("hub-picked");
+    await runNetworkBindingPass({ ...deps, reportLimit: 0 }, bindings.get(b.id)!);
+    repo.claim({ qitemId: runs("hub-picked")[0]!.qitemId, destinationSession: "dev-impl@lab" });
+    expect(await pass(b.id)).toMatchObject({ pickupsSent: 1 });
+    expect(hub.items.get("hub-picked")!.notes).toEqual([expect.stringMatching(/^Picked up by the local seat at /)]);
+    await pass(b.id);
+    expect(hub.items.get("hub-picked")!.notes).toHaveLength(1);
+  });
+
   it("a long intake leaves reporting its window: what finished here reaches the hub in the same pass", async () => {
     const b = bind();
     for (let i = 0; i < 20; i++) hub.add(`hub-w${i}`);
@@ -945,6 +974,41 @@ describe("network connector", () => {
     finding("qitem-recovery-0000000000000003", "hub-elsewhere");
     expect(await pass(b.id)).toMatchObject({ taken: 1, findingsAnswered: 0 });
     expect(runs("qitem-recovery-0000000000000003")).toHaveLength(1);
+  });
+
+  it("on a slow hub, results finished here reach it before its stall findings are answered, and findings left past their share wait, claimed, for the next pass", async () => {
+    const b = bind();
+    for (let i = 0; i < 10; i++) hub.add(`hub-r${i}`);
+    for (let i = 0; i < 30; i++) hub.add(`hub-h${i}`);
+    await pass(b.id);
+    // Ten finish here. The other thirty are still open, and the hub has filed a finding about each.
+    for (let i = 0; i < 10; i++) {
+      const local = runs(`hub-r${i}`)[0]!;
+      repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+      await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: `Result ${i}.` });
+    }
+    for (let i = 0; i < 30; i++) finding(`qitem-recovery-h${String(i).padStart(2, "0")}`, `hub-h${i}`);
+    // Every hub read is slow, so one pass can't do everything.
+    hub.duringShow = () => new Promise((resolve) => setTimeout(resolve, 20));
+    const closed: string[] = [];
+    const connect: HubConnect = async (...args) => {
+      const session = await hub.connect(...args);
+      return { ...session, close: async (id, input) => { closed.push(id); return session.close(id, input); } };
+    };
+    const slow = { ...deps, connect, passTimeoutMs: 1000 };
+    const first = await runNetworkBindingPass(slow, bindings.get(b.id)!);
+    expect(first.error).toBeUndefined();
+    expect(first.resultsSent).toBe(10);
+    const lastResult = Math.max(...Array.from({ length: 10 }, (_, i) => closed.indexOf(`hub-r${i}`)));
+    const firstFinding = closed.findIndex((id) => id.startsWith("qitem-recovery-"));
+    expect(firstFinding === -1 || firstFinding > lastResult).toBe(true);
+    expect(first.findingsAnswered).toBeLessThan(30);
+    // The rest stay claimed on the hub and are answered over the next passes; none becomes local work.
+    let answered = first.findingsAnswered;
+    for (let passes = 0; answered < 30 && passes < 10; passes++) answered += (await runNetworkBindingPass(slow, bindings.get(b.id)!)).findingsAnswered;
+    expect(answered).toBe(30);
+    expect([...hub.items.values()].filter((i) => i.qitemId.startsWith("qitem-recovery-")).every((i) => i.state === "done")).toBe(true);
+    expect(repo.list({ limit: 500 }).filter((i) => (i.tags ?? []).some((t) => t.startsWith("network-hub-item:qitem-recovery-")))).toHaveLength(0);
   });
 
   it("a pass whose hub stalls is closed at its deadline before any late local work, and the next binding still gets its turn", async () => {
