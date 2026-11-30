@@ -21,6 +21,9 @@ export type CrossHostResult =
 
 export type { FailedStep } from "./cross-host-types.js";
 
+/** #3269: how long an ssh process has to close after the timeoutMs SIGTERM before it gets SIGKILL. */
+export const KILL_GRACE_MS = 2_000;
+
 /**
  * Pluggable spawn function for testing. The default uses Node's
  * `child_process.spawn` directly. Tests inject a mock that returns a
@@ -115,6 +118,13 @@ export async function runCrossHostCommand(
   const spawn = opts.spawn ?? (nodeSpawn as unknown as SpawnFn);
   const child = spawn("ssh", fullArgs);
 
+  let stdout = "";
+  let stderr = "";
+  // #3269: ssh that exits before reading stdin (a refused login) closes the pipe; the write's EPIPE is recorded with the
+  // rest of stderr, never thrown as an unhandled error. (Test doubles may give a stdin without `on`.)
+  if (child.stdin && typeof child.stdin.on === "function") {
+    child.stdin.on("error", (err: Error) => { stderr += `\n[stdin error] ${err.message}`; });
+  }
   if (opts.stdin !== undefined && child.stdin) {
     child.stdin.write(opts.stdin);
     child.stdin.end();
@@ -122,8 +132,6 @@ export async function runCrossHostCommand(
     child.stdin.end();
   }
 
-  let stdout = "";
-  let stderr = "";
   const stdoutDecoder = new StringDecoder("utf8");
   const stderrDecoder = new StringDecoder("utf8");
   if (child.stdout) {
@@ -138,8 +146,15 @@ export async function runCrossHostCommand(
   }
 
   let timedOut = false;
+  let ended = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  // SIGTERM first; an ssh that hasn't closed KILL_GRACE_MS later gets SIGKILL, so the limit really ends it.
   const timer = opts.timeoutMs !== undefined
-    ? setTimeout(() => { timedOut = true; child.kill("SIGTERM"); }, opts.timeoutMs)
+    ? setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => { if (!ended) child.kill("SIGKILL"); }, KILL_GRACE_MS);
+    }, opts.timeoutMs)
     : undefined;
   const exitCode: number = await new Promise((resolve) => {
     child.on("close", (code: number | null) => resolve(code ?? -1));
@@ -148,7 +163,9 @@ export async function runCrossHostCommand(
       resolve(-1);
     });
   });
+  ended = true;
   if (timer) clearTimeout(timer);
+  if (killTimer) clearTimeout(killTimer);
 
   stdout += stdoutDecoder.end();
   stderr += stderrDecoder.end();

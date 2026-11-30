@@ -4,6 +4,7 @@ import { spawn as spawnChild } from "node:child_process";
 import {
   runCrossHostCommand,
   classifyResult,
+  KILL_GRACE_MS,
   shellQuote,
   type SpawnFn,
 } from "../src/cross-host-executor.js";
@@ -427,6 +428,46 @@ describe("runCrossHostCommand timeoutMs (#3269)", () => {
     expect(killed).toEqual(["SIGTERM"]);
     expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable" });
     expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^timed out after 20 ms/);
+  });
+
+  it("an ssh that ignores SIGTERM gets SIGKILL after the grace period, not before", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean };
+      const killed: Array<string | undefined> = [];
+      child.kill = (signal?: string) => {
+        killed.push(signal);
+        if (signal === "SIGKILL") queueMicrotask(() => child.emit("close", null));
+        return true;
+      };
+      const spawn = (() => child) as unknown as SpawnFn;
+      const pending = runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 20 });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(killed).toEqual(["SIGTERM"]);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS - 1);
+      expect(killed).toEqual(["SIGTERM"]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(killed).toEqual(["SIGTERM", "SIGKILL"]);
+      const result = await pending;
+      expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^timed out after 20 ms/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an ssh that closes stdin early (EPIPE on the write) is a result with the error in stderr, not a crash", async () => {
+    const child = makeMockChild();
+    const stdin = new EventEmitter() as EventEmitter & { write: (s: string) => void; end: () => void };
+    stdin.write = () => { queueMicrotask(() => stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))); };
+    stdin.end = () => {};
+    (child as unknown as { stdin: typeof stdin }).stdin = stdin;
+    const spawn = (() => {
+      setImmediate(() => { child.stderr.emit("data", "Connection closed by 10.0.0.5 port 22\n"); child.emit("close", 255); });
+      return child;
+    }) as unknown as SpawnFn;
+    const result = await runCrossHostCommand(HOST, ["rig", "queue", "staged-ack", "--for", "laptop", "--json"], { spawn, stdin: "{\"acks\":[]}" });
+    expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable" });
+    expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toContain("[stdin error] write EPIPE");
   });
 
   it("a command that ends inside the limit is classified as usual", async () => {

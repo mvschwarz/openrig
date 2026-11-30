@@ -26,7 +26,7 @@ import { recordRefusal, refusalReason } from "../domain/refusal-trace.js";
 import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
-import { ackStagedPulls, acceptPulledItem, attributeToEntry, listStagedPulls, pullPayloadDigest, QUEUE_PULL_PROTOCOL, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { ackStagedPulls, acceptPulledItem, attributeToEntry, listStagedPulls, pullPayloadDigest, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -441,6 +441,9 @@ export function queueRoutes(): Hono {
         : err.code === "qitem_id_reuse" ? 409
         // Queue erasure deleted this id's row; it isn't created again.
         : err.code === "qitem_erased" ? 409
+        // #3269: a malformed stage or listing cursor is the caller's; a local id collision is retried by the next pull.
+        : err.code === "invalid_pull_stage" || err.code === "pull_cursor_unknown" ? 400
+        : err.code === "pull_local_id_collision" ? 409
         // OPR.0.4.6.MH3 FR-4 (C2): a cross-host source-close re-drive naming a
         // DIFFERENT closure_target than the recorded one — someone else closed
         // the source meanwhile; surfaced, never overwritten.
@@ -514,7 +517,24 @@ export function queueRoutes(): Hono {
       loadHostRegistry;
     const reg = registryLoader();
     if (!reg.ok) return null;
-    return resolvePullReceiver(reg.registry, token)?.id ?? null;
+    const direct = resolvePullReceiver(reg.registry, token);
+    if (direct) return direct.id;
+    // A host's self-id can also name an entry through this daemon's learned bindings, as it does for a push: a
+    // pull-delivered entry reached that way is staged too, never pushed to its address.
+    const bindingsLoader =
+      (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ??
+      loadLearnedHostBindings;
+    const resolved = resolveHost(reg.registry, token, eligibleQueueBindings(reg.registry, bindingsLoader()));
+    return resolved.ok && resolved.host.queue_delivery === "pull" ? resolved.host.id : null;
+  }
+
+  /** #3269: a write other than create (a handoff) for a host that receives by pull: only creates are staged, so it's
+   *  refused before anything is written, never pushed to that entry's address. */
+  function pullDeliveredRefusal(registry: Parameters<typeof resolvePullReceiver>[0], hostId: string, resolved: { queue_delivery?: "pull" } | null): string | null {
+    if (resolvePullReceiver(registry, hostId) || resolved?.queue_delivery === "pull") {
+      return `host '${hostId}' receives queue rows by pull (queue_delivery: pull): only rig queue create is staged for it; this write isn't sent`;
+    }
+    return null;
   }
 
   function stagedPullView(item: StagedPullItem, withPayload = false): Record<string, unknown> {
@@ -558,6 +578,8 @@ export function queueRoutes(): Hono {
       loadLearnedHostBindings;
     const learned = bindingsLoader();
     const resolved = resolveHost(reg.registry, hostId, eligibleQueueBindings(reg.registry, learned));
+    const pullOnly = pullDeliveredRefusal(reg.registry, hostId, resolved.ok ? resolved.host : null);
+    if (pullOnly) return fail(pullOnly, "unsupported-transport");
     if (!resolved.ok) {
       const unused = ineligibleBindingDetail(reg.registry, learned, hostId);
       return fail(unused ? `${resolved.error} ${unused}` : resolved.error, "unknown-host");
@@ -1080,13 +1102,19 @@ export function queueRoutes(): Hono {
       receiver = resolved;
     }
     const limit = Number(c.req.query("limit") ?? 200);
-    const items = listStagedPulls(getRepo(c).db, { receiver, state: stateParam as StagedPullState, limit: Number.isFinite(limit) ? limit : 200 });
-    return c.json({
-      protocol: QUEUE_PULL_PROTOCOL,
-      senderHostId: getSelfHostId(),
-      receiver: receiver ?? null,
-      items: items.map((item) => stagedPullView(item, receiver !== undefined)),
-    });
+    const after = c.req.query("after")?.trim() || undefined;
+    try {
+      const page = listStagedPulls(getRepo(c).db, { receiver, state: stateParam as StagedPullState, limit: Number.isFinite(limit) ? limit : 200, after });
+      return c.json({
+        protocol: QUEUE_PULL_PROTOCOL,
+        senderHostId: getSelfHostId(),
+        receiver: receiver ?? null,
+        items: page.items.map((item) => stagedPullView(item, receiver !== undefined)),
+        nextAfter: page.nextAfter,
+      });
+    } catch (err) {
+      return errorResponse(c, err);
+    }
   });
 
   // POST /pull/ack — the receiver clears rows it accepted: only rows staged for it, with the digest it was listed.
@@ -1135,27 +1163,66 @@ export function queueRoutes(): Hono {
     // Attribution is the entry this was pulled from. The sender's own name for itself is kept as provenance; when the
     // entry declares a different hostId that is a configuration finding, not a reason to refuse delivery.
     const mismatch = entry.hostId !== undefined && senderHostId !== entry.hostId;
+    // The payload crossed from another host, so each field is checked for its type here rather than trusted: a field of
+    // the wrong type refuses the item (not acknowledged, so it stays staged and the pull reports why).
     const create = payload.create;
-    const rawSource = typeof create.sourceSession === "string" ? create.sourceSession : "";
-    const sourceSession = attributeToEntry(rawSource, senderHostId, entry.id);
+    const invalid: string[] = [];
+    const optional = <T,>(key: string, ok: (v: unknown) => boolean): T | undefined => {
+      const v = create[key];
+      if (v === undefined || v === null) return undefined;
+      if (!ok(v)) { invalid.push(key); return undefined; }
+      return v as T;
+    };
+    const isString = (v: unknown) => typeof v === "string";
+    const isStringList = (v: unknown) => Array.isArray(v) && v.every((s) => typeof s === "string");
+    const rawSource = create.sourceSession;
+    if (typeof rawSource !== "string" || !/^[^@\s]+@[^@\s]+(@[^@\s]+)?$/.test(rawSource)) invalid.push("sourceSession");
+    const destination = optional<string>("destinationSession", isString);
+    const text = optional<string>("body", isString);
+    const fields = {
+      priority: optional<QueuePriority>("priority", isString),
+      tier: optional<string>("tier", isString),
+      tags: optional<string[]>("tags", isStringList),
+      expiresAt: optional<string>("expiresAt", isString),
+      chainOfRecord: optional<string[]>("chainOfRecord", isStringList),
+      targetRepo: optional<string>("targetRepo", isString),
+      humanIntent: optional<"decision" | "update">("humanIntent", (v) => v === "decision" || v === "update"),
+      humanAlert: optional<boolean>("humanAlert", (v) => typeof v === "boolean"),
+      humanDetail: optional<string>("humanDetail", isString),
+      replyTo: optional<string>("replyTo", isString),
+      humanQuestions: optional<HumanQuestion[]>("humanQuestions", Array.isArray), // shape validated by the repository
+      summary: optional<string>("summary", isString),
+      evidenceRef: optional<string>("evidenceRef", isString),
+      nudge: optional<boolean>("nudge", (v) => typeof v === "boolean"),
+      returnRoute: optional<string>("returnRoute", isString),
+    };
+    if (invalid.length > 0) {
+      return c.json({ error: "pull_payload_invalid", message: `item ${item.qitemId} has invalid ${invalid.join(", ")}; it was not accepted and stays staged on the sender.` }, 400);
+    }
+    const sourceSession = attributeToEntry(rawSource as string, senderHostId, entry.id);
     const carried = payload.carriedProvenance;
     const identityProvenance = carried === "origin-unknown:v1" ? carried : carried === "transport:v1" ? "relay:v1" : "claimed:v1";
-    const rawRoute = typeof create.returnRoute === "string" ? attributeToEntry(create.returnRoute, senderHostId, entry.id) : null;
-    const tags = [
-      ...(Array.isArray(create.tags) ? (create.tags as unknown[]).filter((t): t is string => typeof t === "string" && !isConversationKeyTag(t)) : []),
+    // A carried return route names the entry as its source does, and is kept only when it is a queue address.
+    const attributedRoute = fields.returnRoute ? attributeToEntry(fields.returnRoute, senderHostId, entry.id) : null;
+    const route = attributedRoute && isRouteAddress(attributedRoute) ? attributedRoute : null;
+    // The sender names its own ids. A replyTo is kept only as the local row this entry's receipts map it to; one that
+    // maps to nothing is dropped (and named in a tag), never read as an unrelated local row with the same id.
+    const replyTo = fields.replyTo ? resolvePulledReference(getRepo(c).db, entry.id, fields.replyTo) : null;
+    // The tags this host writes for a pulled row (and the sweep's own) come only from this host.
+    const reservedPrefixes = ["pulled-from:", "pull-remote-id:", "pull-sender-host:", "pull-reply-to-unresolved:", "stuck-sweep"];
+    const reserved = (t: string): boolean =>
+      t === "pull-sender-mismatch" || reservedPrefixes.some((p) => t.startsWith(p)) || isConversationKeyTag(t);
+    const tags = withRouteNotCarriedTag([
+      ...(fields.tags ?? []).filter((t) => !reserved(t)),
       `pulled-from:${entry.id}`,
       `pull-remote-id:${item.qitemId}`,
       ...(senderHostId ? [`pull-sender-host:${senderHostId}`] : []),
       ...(mismatch ? ["pull-sender-mismatch"] : []),
-    ];
-    const createBody = {
-      destinationSession: typeof create.destinationSession === "string" ? create.destinationSession : undefined,
-      body: typeof create.body === "string" ? create.body : undefined,
-      targetRepo: typeof create.targetRepo === "string" ? create.targetRepo : undefined,
-    };
+      ...(fields.replyTo && !replyTo ? [`pull-reply-to-unresolved:${fields.replyTo}`] : []),
+    ], attributedRoute && !route ? routeNotCarriedMessage(attributedRoute) : null)!;
+    const createBody = { destinationSession: destination, body: text, targetRepo: fields.targetRepo };
     const inputRefusal = createInputRefusal(c, sourceSession, createBody);
     if (inputRefusal) return inputRefusal;
-    const pick = <T,>(key: string): T | undefined => (create[key] === undefined || create[key] === null ? undefined : create[key] as T);
     try {
       const result = await acceptPulledItem(getRepo(c), {
         senderEntry: entry.id,
@@ -1163,25 +1230,17 @@ export function queueRoutes(): Hono {
         remoteQitemId: item.qitemId,
         digest: item.digest,
         create: {
+          ...fields,
+          returnRoute: undefined,
           sourceSession,
-          destinationSession: createBody.destinationSession!,
-          body: createBody.body!,
-          priority: pick<QueuePriority>("priority"),
-          tier: pick<string>("tier"),
+          destinationSession: destination!,
+          body: text!,
           tags,
-          expiresAt: pick<string>("expiresAt"),
-          chainOfRecord: pick<string[]>("chainOfRecord"),
-          targetRepo: createBody.targetRepo,
-          humanIntent: pick<"decision" | "update">("humanIntent"),
-          humanAlert: pick<boolean>("humanAlert"),
-          humanDetail: pick<string>("humanDetail"),
-          replyTo: pick<string>("replyTo"),
-          humanQuestions: pick<HumanQuestion[]>("humanQuestions"),
-          summary: pick<string>("summary"),
-          evidenceRef: pick<string>("evidenceRef"),
-          nudge: pick<boolean>("nudge"),
+          replyTo: replyTo ?? undefined,
+          // A path the sender named is origin information: with no root grant here it never reads a file on this host.
+          ...(fields.evidenceRef ? { evidenceRefRoots: [] } : {}),
           identityProvenance,
-          ...(rawRoute ? { returnRoute: rawRoute, returnRouteBasis: carriedRouteBasis(rawRoute, create.returnRouteBasis) } : {}),
+          ...(route ? { returnRoute: route, returnRouteBasis: carriedRouteBasis(route, create.returnRouteBasis) } : {}),
         },
       });
       const finding = mismatch

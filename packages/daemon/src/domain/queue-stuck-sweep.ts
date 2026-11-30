@@ -558,8 +558,9 @@ function pullNoticeText(kind: "pull-wait" | "pull-receiver-missing", seat: strin
     ? {
         summary: `Waiting for pull by ${receiver}: ${rows} from ${seat} since ${since}`,
         body: `STUCK SWEEP FINDING (pull-wait)\nreceiver: ${receiver}\nsource: ${seat}\ncount: ${rows}, oldest staged ${since}\n` +
-          `This is the expected wait for a host that receives by pull, not a routing failure: the rows move when ${receiver} runs ` +
-          `'rig queue pull'. If it should have pulled by now, check that its scheduler runs the pull and that it can reach this host over SSH.\n` +
+          `These rows wait here until ${receiver} runs 'rig queue pull' and accepts them. This host can't tell a pull that hasn't ` +
+          `run yet from one that runs and refuses these rows: a refusal and its reason show only in ${receiver}'s 'rig queue pull' ` +
+          `report. If it should have pulled by now, check that report, that its scheduler runs the pull, and that it can reach this host over SSH.\n` +
           `list: rig queue staged --for ${receiver}`,
       }
     : {

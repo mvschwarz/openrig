@@ -26,11 +26,13 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
 type Answer = { status: number; data: unknown };
 interface Call { method: string; path: string; body?: unknown }
 
-function makeDeps(answers: { get?: (path: string) => Answer; post?: (path: string, body: unknown) => Answer }, extra: Partial<QueueDeps> = {}) {
+function makeDeps(answers: { get?: (path: string) => Answer; post?: (path: string, body: unknown) => Answer; localInstance?: boolean }, extra: Partial<QueueDeps> = {}) {
   const calls: Call[] = [];
   const deps: QueueDeps = {
     lifecycleDeps: {} as QueueDeps["lifecycleDeps"],
-    clientFactory: () => ({
+    clientFactory: (baseUrl: string) => ({
+      baseUrl,
+      isLocalInstance: vi.fn(async () => answers.localInstance ?? true),
       get: vi.fn(async (path: string) => { calls.push({ method: "GET", path }); return answers.get?.(path) ?? { status: 200, data: {} }; }),
       getText: vi.fn(async () => ({ status: 200, data: "" })),
       post: vi.fn(async (path: string, body: unknown) => { calls.push({ method: "POST", path, body }); return answers.post?.(path, body) ?? { status: 200, data: {} }; }),
@@ -83,11 +85,12 @@ describe("rig queue pull", () => {
     { id: "vm-b", transport: "ssh", target: "vm-b.lan", queue_pull: true, queue_pull_as: "laptop-on-b" },
   ];
 
-  function pullDeps(answerFor: Record<string, (argv: readonly string[], stdin?: string) => CrossHostResult>) {
+  function pullDeps(answerFor: Record<string, (argv: readonly string[], stdin?: string) => CrossHostResult>, localInstance = true) {
     const remote: Array<{ host: string; argv: readonly string[]; stdin?: string }> = [];
     let n = 0;
     const made = makeDeps({
       post: (path) => (path === "/api/queue/pull/accept" ? { status: 200, data: { outcome: "accepted", localQitemId: `qitem-local-${++n}` } } : { status: 404, data: {} }),
+      localInstance,
     }, {
       hostRegistryLoader: () => ({ ok: true, registry: { hosts, pullReceivers: [] } }),
       selfHostId: async () => "laptop-host",
@@ -163,6 +166,46 @@ describe("rig queue pull", () => {
     expect(calls.filter((c) => c.method === "POST")).toEqual([]);
   });
 
+  it("a daemon that isn't this home's own: exit 1 with the reason, and no ssh call, accept or acknowledgement", async () => {
+    const { deps, remote, calls } = pullDeps({
+      "vm-a": (argv) => (argv[2] === "staged" ? listing("host-a", [{ qitemId: "qa", digest: "da" }]) : acked(["qa"])),
+      "vm-b": (argv) => (argv[2] === "staged" ? listing("host-b", [{ qitemId: "qb", digest: "db" }]) : acked(["qb"])),
+    }, false);
+
+    await rig(deps, ["pull"]);
+
+    expect(process.exitCode).toBe(1);
+    expect(stderr).toContain("the daemon at http://localhost:7433 is not this home's own daemon. " +
+      "A pull writes this host's queue, so it lists and clears nothing; unset OPENRIG_URL or start this home's daemon.");
+    expect(stdout).toEqual([]);
+    expect(remote).toEqual([]);
+    expect(calls.filter((c) => c.method === "POST")).toEqual([]);
+  });
+
+  it("lists each sender in pages: --limit, then --after the last page's nextAfter", async () => {
+    const page = (items: Array<{ qitemId: string; digest: string }>, nextAfter: string | null): CrossHostResult => {
+      const base = listing("host-a", items);
+      return { ...base, stdout: JSON.stringify({ ...JSON.parse((base as { stdout: string }).stdout), nextAfter }) };
+    };
+    const { deps, remote } = pullDeps({
+      "vm-a": (argv, stdin) => {
+        if (argv[2] === "staged-ack") return acked((JSON.parse(stdin!) as { acks: Array<{ qitemId: string }> }).acks.map((a) => a.qitemId));
+        return argv.includes("--after") ? page([{ qitemId: "qa2", digest: "da2" }], null) : page([{ qitemId: "qa1", digest: "da1" }], "qa1");
+      },
+    });
+
+    await rig(deps, ["pull", "--host", "vm-a", "--json"]);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(remote.map((r) => r.argv.join(" "))).toEqual([
+      "rig queue staged --for laptop-host --limit 200 --json",
+      "rig queue staged-ack --for laptop-host --json",
+      "rig queue staged --for laptop-host --limit 200 --after qa1 --json",
+      "rig queue staged-ack --for laptop-host --json",
+    ]);
+    expect((JSON.parse(stdout.join("\n")) as { entries: Array<{ acked: number }> }).entries[0].acked).toBe(2);
+  });
+
   it("--host is repeatable and limits the pull to the named entries", async () => {
     const { deps, remote } = pullDeps({
       "vm-b": (argv) => (argv[2] === "staged" ? listing("host-b", []) : acked([])),
@@ -185,6 +228,20 @@ describe("rig queue staged", () => {
     expect(calls).toEqual([{ method: "GET", path: "/api/queue/pull/staged?for=laptop&limit=200" }]);
     expect(JSON.parse(stdout.join("\n"))).toEqual(body);
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it("--after passes the page cursor through; without --json a full page says how to read the next one", async () => {
+    const { deps, calls } = makeDeps({ get: () => ({ status: 200, data: { protocol: QUEUE_PULL_PROTOCOL, nextAfter: "q2", items: [
+      { qitemId: "q2", receiver: "laptop", destinationSession: "dev@rig", state: "awaiting-pull", stagedAt: "2026-11-30T10:00:00.000Z" },
+    ] } }) });
+
+    await rig(deps, ["staged", "--for", "laptop", "--limit", "1", "--after", "q1"]);
+
+    expect(calls).toEqual([{ method: "GET", path: "/api/queue/pull/staged?for=laptop&limit=1&after=q1" }]);
+    expect(stdout).toEqual([
+      "q2  dev@rig@laptop  awaiting pull by laptop since 2026-11-30T10:00:00.000Z",
+      "More rows may follow: add --after 'q2'",
+    ]);
   });
 
   it("a plain 404 (a daemon from before #3269) reads as pull_staging_unsupported, exit 1", async () => {
@@ -298,5 +355,49 @@ describe("rig queue create answered with a staged row", () => {
     expect(line).toBe("Staged for pull: qitem-staged-1 waits on this host, awaiting laptop. It is not delivered until that host runs 'rig queue pull' " +
       "and accepts it; 'rig queue staged' lists what is waiting.");
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([false, true])("with output.compact on, a staged answer prints whole, never as a row on the receiver (json=%s)", async (json) => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    const { deps } = makeDeps({ post: (path) => (path === "/api/queue/create" ? { status: 202, data: staged } : { status: 404, data: {} }) });
+
+    await rig(deps, ["create", "--source", "orch@rig-a", "--destination", "dev@rig-b", "--host", "laptop", "--body", "do it", ...(json ? ["--json"] : [])]);
+
+    expect(JSON.parse(stdout.join("\n"))).toEqual(staged);
+    expect(stdout.join("\n")).not.toContain("the row lives on that daemon");
+    expect(stderr.some((l) => l.startsWith("Staged for pull: qitem-staged-1"))).toBe(true);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("a same-id retry answered with an accepted stage says it was already accepted, not that it waits", async () => {
+    const accepted = { ...staged, state: "accepted", acceptedLocalQitemId: "qitem-local-9" };
+    const { deps } = makeDeps({ post: (path) => (path === "/api/queue/create" ? { status: 202, data: accepted } : { status: 404, data: {} }) });
+
+    await rig(deps, ["create", "--id", "qitem-staged-1", "--source", "orch@rig-a", "--destination", "dev@rig-b", "--host", "laptop", "--body", "do it", "--json"]);
+
+    expect(stderr).toContain("Already accepted: qitem-staged-1 was staged for pull, and laptop already accepted it as qitem-local-9. Nothing new was staged.");
+    expect(stderr.some((l) => l.startsWith("Staged for pull:"))).toBe(false);
+    expect(JSON.parse(stdout[stdout.length - 1])).toEqual(accepted);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each([
+    ["names the destination as a pull receiver: the hint points at this host's stage",
+      () => ({ ok: true as const, registry: { hosts: [], pullReceivers: [{ id: "laptop", queue_delivery: "pull" as const }] } }),
+      "Destination host 'laptop' receives by pull, so this create is staged here, not sent: at the same endpoint and OPENRIG_HOME, " +
+      "run rig queue staged --state all --json and look for 'qitem-req-1'."],
+    ["can't be read: the hint keeps the destination daemon's read-back",
+      () => ({ ok: false as const, error: "host registry not found at /fixture/hosts.yaml" }),
+      "For destination host 'laptop', replace <destination-daemon-url> with its registered daemon URL and run: " +
+      "OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json."],
+  ])("the request-ID recovery hint, when this CLI's registry %s", async (_label, hostRegistryLoader, reconcile) => {
+    const { deps } = makeDeps({ post: (path) => (path === "/api/queue/create" ? { status: 202, data: { ...staged, qitemId: "qitem-req-1" } } : { status: 404, data: {} }) },
+      { hostRegistryLoader });
+
+    await rig(deps, ["create", "--id", "qitem-req-1", "--source", "orch@rig-a", "--destination", "dev@rig-b", "--host", "laptop", "--body", "do it", "--json"]);
+
+    const line = stderr.find((l) => l.startsWith("Queue create request ID: qitem-req-1"));
+    expect(line).toBe(`Queue create request ID: qitem-req-1 (not proof of persistence). ${reconcile} If retrying, repeat the same create with ` +
+      "--id 'qitem-req-1' and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.");
   });
 });

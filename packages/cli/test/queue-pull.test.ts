@@ -12,6 +12,8 @@ import type { CrossHostResult, RunCrossHostCommandOpts } from "../src/cross-host
 import type { HostEntry, HostRegistryLoadResult, SshHostEntry } from "../src/host-registry.js";
 import {
   formatQueuePullReport,
+  PULL_MAX_PAGES,
+  PULL_PAGE_LIMIT,
   QUEUE_PULL_PROTOCOL,
   runQueuePull,
   type PullEntryReport,
@@ -28,6 +30,7 @@ interface StagedRow { digest: string; payload: unknown; receiver: string; accept
 class FakeSender {
   readonly staged = new Map<string, StagedRow>();
   readonly listedFor: string[] = [];
+  readonly listCalls: Array<{ for: string; limit?: string; after?: string }> = [];
   readonly ackCalls: Array<{ for: string; acks: Array<{ qitemId: string; digest: string; localQitemId: string }> }> = [];
   /** When set, the listing returns this instead of answering. */
   listFailure: CrossHostResult | null = null;
@@ -54,18 +57,33 @@ class FakeSender {
   }
 
   async run(argv: readonly string[], opts?: RunCrossHostCommandOpts): Promise<CrossHostResult> {
-    const [rig, queue, verb, forFlag, receiver, json] = argv;
-    if (rig !== "rig" || queue !== "queue" || forFlag !== "--for" || json !== "--json" || argv.length !== 6) {
+    const [rig, queue, verb, ...rest] = argv;
+    const flags = new Map<string, string>();
+    for (let i = 0; i < rest.length - 1; i += 2) flags.set(rest[i], rest[i + 1]);
+    const allowed = verb === "staged" ? ["--for", "--limit", "--after"] : ["--for"];
+    if (rig !== "rig" || queue !== "queue" || rest[rest.length - 1] !== "--json" || rest.length % 2 !== 1
+      || !flags.has("--for") || [...flags.keys()].some((f) => !allowed.includes(f))) {
       throw new Error(`fake sender: unexpected argv ${JSON.stringify(argv)}`);
     }
+    const receiver = flags.get("--for")!;
     if (verb === "staged") {
       this.listedFor.push(receiver);
+      this.listCalls.push({ for: receiver, limit: flags.get("--limit"), after: flags.get("--after") });
       if (this.beforeList) await this.beforeList();
       if (this.listFailure) return this.listFailure;
-      const items = [...this.staged.entries()]
-        .filter(([, r]) => r.receiver === receiver && r.acceptedLocalQitemId === null)
-        .map(([qitemId, r]) => ({ qitemId, receiver, digest: r.digest, state: "awaiting-pull", staged: true, delivery: "pull", payload: r.payload }));
-      return ok({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: this.selfId, receiver, items });
+      // As listStagedPulls: staging order, strictly after the cursor row (whatever its state), up to the limit.
+      const ids = [...this.staged.keys()];
+      const after = flags.get("--after");
+      if (after !== undefined && !ids.includes(after)) return remoteFailed("", `${JSON.stringify({ error: "pull_cursor_unknown" })}\n`);
+      const limit = Number(flags.get("--limit") ?? 200);
+      const page = ids.slice(after === undefined ? 0 : ids.indexOf(after) + 1)
+        .filter((id) => this.staged.get(id)!.receiver === receiver && this.staged.get(id)!.acceptedLocalQitemId === null)
+        .slice(0, limit);
+      const items = page.map((qitemId) => {
+        const r = this.staged.get(qitemId)!;
+        return { qitemId, receiver, digest: r.digest, state: "awaiting-pull", staged: true, delivery: "pull", payload: r.payload };
+      });
+      return ok({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: this.selfId, receiver, items, nextAfter: page.length === limit ? page[page.length - 1] : null });
     }
     if (verb === "staged-ack") {
       const parsed = JSON.parse(opts?.stdin ?? "") as { acks: Array<{ qitemId: string; digest: string; localQitemId: string }> };
@@ -156,6 +174,7 @@ function world(hosts: HostEntry[], senders: Record<string, FakeSender>, opts: { 
         return typeof selfOpt === "function" ? selfOpt() : selfOpt;
       },
       accept: (body) => local.accept(body),
+      isLocalDaemon: async () => true,
     },
   };
 }
@@ -315,6 +334,7 @@ describe("rig queue pull: an entry that can't be pulled is reported and the othe
 
   it.each([
     ["commander's unknown-command error", remoteFailed("error: unknown command 'staged'\n")],
+    ["commander's unknown-option error for the page cursor", remoteFailed("error: unknown option '--after'\n")],
     ["a daemon without the staged route (pull_staging_unsupported on stdout)",
       remoteFailed("", `${JSON.stringify({ error: "pull_staging_unsupported", message: "This host's daemon does not support pull staging (it predates #3269)." })}\n`)],
     ["an answer that isn't a pull listing", ok({ items: [] })],
@@ -391,6 +411,24 @@ describe("rig queue pull: items this host does not accept are never acknowledged
     ]);
     expect(vmA.ackedIds()).toEqual(["qitem-ok"]);
     expect(vmA.awaiting().sort()).toEqual(["qitem-bare-500", "qitem-conflict", "qitem-refused", "qitem-throws"]);
+  });
+
+  it("a payload this host's daemon calls malformed (400 pull_payload_invalid) is refused with its message and stays staged", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-ok", "laptop-host");
+    vmA.stage("qitem-bad", "laptop-host", "sha256:bad", { create: "not an object" });
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.overrides.set("qitem-bad", async () => ({ status: 400, data: { error: "pull_payload_invalid", message: "item qitem-bad: payload.create must be an object" } }));
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(false);
+    expect(entryOf(report, "vm-a").items).toEqual([
+      { remoteQitemId: "qitem-ok", outcome: "accepted", localQitemId: "qitem-local-1", acked: true },
+      { remoteQitemId: "qitem-bad", outcome: "refused", reason: "pull_payload_invalid: item qitem-bad: payload.create must be an object", acked: false },
+    ]);
+    expect(vmA.ackedIds()).toEqual(["qitem-ok"]);
+    expect(vmA.awaiting()).toEqual(["qitem-bad"]);
   });
 
   it("an accept answer without a local id is not acknowledged", async () => {
@@ -647,5 +685,114 @@ describe("rig queue pull: listing items it can't use, and bounded waits", () => 
     await runQueuePull(w.deps);
     expect(limits).toHaveLength(2);
     expect(limits.every((l) => typeof l === "number" && l > 0)).toBe(true);
+  });
+});
+
+describe("rig queue pull: only into this home's own daemon", () => {
+  it.each([
+    ["answers as another instance", async () => false],
+    ["can't be checked", async () => { throw new Error("healthz unreachable"); }],
+  ])("a daemon that %s: an error before any listing, accept or acknowledgement", async (_label, isLocalDaemon) => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.deps.isLocalDaemon = isLocalDaemon;
+    w.deps.daemonUrl = "http://127.0.0.1:7499";
+
+    const r = await runQueuePull(w.deps);
+
+    expect(r).toEqual({ ok: false, error: "the daemon at http://127.0.0.1:7499 is not this home's own daemon. " +
+      "A pull writes this host's queue, so it lists and clears nothing; unset OPENRIG_URL or start this home's daemon." });
+    expect(w.calls).toEqual([]);
+    expect(w.local.bodies).toEqual([]);
+    expect(w.selfIdCalls()).toBe(0);
+    expect(vmA.awaiting()).toEqual(["qitem-a1"]);
+  });
+});
+
+describe("rig queue pull: paging past what this host doesn't accept", () => {
+  const ids = (count: number) => Array.from({ length: count }, (_, i) => `qitem-${String(i + 1).padStart(3, "0")}`);
+  const limit = String(PULL_PAGE_LIMIT);
+
+  it("a first page this host refuses doesn't hide newer items: three pages, each page's accepted items acknowledged", async () => {
+    const vmA = new FakeSender("host-a");
+    const all = ids(2 * PULL_PAGE_LIMIT + 50);
+    for (const id of all) vmA.stage(id, "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    const refused = all.slice(0, PULL_PAGE_LIMIT);
+    for (const id of refused) w.local.overrides.set(id, async () => ({ status: 400, data: { error: "pull_payload_invalid", message: `item ${id} is malformed` } }));
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    const e = entryOf(report, "vm-a");
+    expect(vmA.listCalls).toEqual([
+      { for: "laptop-host", limit, after: undefined },
+      { for: "laptop-host", limit, after: all[PULL_PAGE_LIMIT - 1] },
+      { for: "laptop-host", limit, after: all[2 * PULL_PAGE_LIMIT - 1] },
+    ]);
+    // Page 1 accepted nothing, so it sent no acknowledgement; pages 2 and 3 each acknowledged their own items.
+    expect(vmA.ackCalls.map((c) => c.acks.map((a) => a.qitemId))).toEqual([all.slice(PULL_PAGE_LIMIT, 2 * PULL_PAGE_LIMIT), all.slice(2 * PULL_PAGE_LIMIT)]);
+    expect(e).toMatchObject({ outcome: "pulled", listed: all.length, accepted: PULL_PAGE_LIMIT + 50, acked: PULL_PAGE_LIMIT + 50 });
+    expect(e.items.filter((i) => i.outcome === "refused").map((i) => i.remoteQitemId)).toEqual(refused);
+    expect(e.error).toBe("some items were not accepted or not acknowledged; they stay staged on the sender");
+    expect(report.ok).toBe(false);
+    expect(vmA.awaiting()).toEqual(refused);
+  });
+
+  it("an acknowledgement that fails stops the paging; the next pull acknowledges that page again and takes the rest", async () => {
+    const vmA = new FakeSender("host-a");
+    const all = ids(PULL_PAGE_LIMIT + 10);
+    for (const id of all) vmA.stage(id, "laptop-host");
+    vmA.ackFailures.push(sshDown);
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+
+    const first = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+
+    expect(vmA.listCalls).toHaveLength(1);
+    expect(first).toMatchObject({ outcome: "failed", listed: PULL_PAGE_LIMIT, accepted: PULL_PAGE_LIMIT, acked: 0 });
+    expect(first.error).toMatch(/^accepted here, but the acknowledgement failed \(ssh-unreachable: /);
+    expect(vmA.awaiting()).toEqual(all);
+
+    const second = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+
+    expect(second).toMatchObject({ outcome: "pulled", alreadyAccepted: PULL_PAGE_LIMIT, accepted: 10, acked: PULL_PAGE_LIMIT + 10 });
+    expect(second.error).toBeUndefined();
+    expect(w.local.rows).toHaveLength(all.length);
+    expect(vmA.awaiting()).toEqual([]);
+  });
+
+  it("a later page that can't be listed fails the entry, and says the earlier pages were handled", async () => {
+    const vmA = new FakeSender("host-a");
+    const all = ids(PULL_PAGE_LIMIT + 1);
+    for (const id of all) vmA.stage(id, "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    const real = vmA.run.bind(vmA);
+    vmA.run = async (argv, opts) => (argv.includes("--after") ? sshDown : real(argv, opts));
+
+    const e = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+
+    expect(e).toMatchObject({ outcome: "failed", accepted: PULL_PAGE_LIMIT, acked: PULL_PAGE_LIMIT });
+    expect(e.error).toBe(`the listing after ${all[PULL_PAGE_LIMIT - 1]} failed (ssh-unreachable: ssh: connect to host vm-a.lan port 22: Connection timed out); the items listed before it were handled`);
+    expect(vmA.awaiting()).toEqual([all[PULL_PAGE_LIMIT]]);
+  });
+
+  it(`stops after ${PULL_MAX_PAGES} pages and says more are staged`, async () => {
+    const w = world([sshEntry("vm-a")], {});
+    let pages = 0;
+    w.deps.crossHostRun = async (_host, argv, opts) => {
+      if (argv[2] === "staged-ack") {
+        const { acks } = JSON.parse(opts!.stdin!) as { acks: Array<{ qitemId: string }> };
+        return ok({ protocol: QUEUE_PULL_PROTOCOL, results: acks.map((a) => ({ qitemId: a.qitemId, outcome: "accepted" })) });
+      }
+      pages += 1;
+      const qitemId = `qitem-page-${pages}`;
+      return ok({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: "host-a", items: [{ qitemId, digest: `sha256:${qitemId}`, payload: {} }], nextAfter: qitemId });
+    };
+
+    const e = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+
+    expect(pages).toBe(PULL_MAX_PAGES);
+    expect(e).toMatchObject({ outcome: "pulled", listed: PULL_MAX_PAGES, accepted: PULL_MAX_PAGES, acked: PULL_MAX_PAGES });
+    expect(e.error).toBe(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, so run the pull again`);
   });
 });

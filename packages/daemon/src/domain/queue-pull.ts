@@ -21,6 +21,8 @@ export const QUEUE_PULL_PROTOCOL = "openrig.queue-pull/v1";
 export interface StagedPullPayload {
   create: Record<string, unknown>;
   carriedProvenance: string | null;
+  /** Set once the receiver accepted it: the content is gone, only the endpoints remain. */
+  scrubbed?: true;
 }
 
 export interface StagedPullItem {
@@ -130,22 +132,33 @@ export function stagePull(
 
 export type StagedPullState = "awaiting-pull" | "accepted" | "all";
 
+/**
+ * One page of staged rows, oldest first. `after` continues past that row (staged_at, then id), so a receiver that keeps
+ * refusing the oldest rows still reaches newer ones within one pull. `nextAfter` is the last row's id when the page is
+ * full (more may follow), else null. An `after` id that was never staged here is `pull_cursor_unknown`.
+ */
 export function listStagedPulls(
   db: Database.Database,
-  opts: { receiver?: string; state?: StagedPullState; limit?: number } = {},
-): StagedPullItem[] {
+  opts: { receiver?: string; state?: StagedPullState; limit?: number; after?: string } = {},
+): { items: StagedPullItem[]; nextAfter: string | null } {
   const where: string[] = [];
   const params: unknown[] = [];
   if (opts.receiver !== undefined) { where.push("receiver = ?"); params.push(opts.receiver); }
   const state = opts.state ?? "awaiting-pull";
   if (state === "awaiting-pull") where.push("accepted_at IS NULL");
   else if (state === "accepted") where.push("accepted_at IS NOT NULL");
+  if (opts.after !== undefined) {
+    const cursor = stagedRow(db, opts.after);
+    if (!cursor) throw new QueueRepositoryError("pull_cursor_unknown", `no row ${opts.after} was staged on this host`);
+    where.push("(staged_at > ? OR (staged_at = ? AND qitem_id > ?))");
+    params.push(cursor.staged_at, cursor.staged_at, cursor.qitem_id);
+  }
   const limit = Math.max(1, Math.min(opts.limit ?? 200, 1000));
   const rows = db.prepare(
     `SELECT * FROM queue_pull_staged ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
       ORDER BY staged_at ASC, qitem_id ASC LIMIT ${limit}`,
   ).all(...params) as StagedRow[];
-  return rows.map(toItem);
+  return { items: rows.map(toItem), nextAfter: rows.length === limit ? rows[rows.length - 1]!.qitem_id : null };
 }
 
 export interface PullAck {
@@ -171,8 +184,15 @@ export function ackStagedPulls(
     if (!row || row.receiver !== receiver) return { qitemId: ack.qitemId, outcome: "not-staged-for-receiver" as const };
     if (row.digest !== ack.digest) return { qitemId: ack.qitemId, outcome: "digest-mismatch" as const };
     if (row.accepted_at) return { qitemId: ack.qitemId, outcome: "already-accepted" as const };
-    db.prepare(`UPDATE queue_pull_staged SET accepted_at = ?, accepted_local_qitem_id = ? WHERE qitem_id = ?`)
-      .run(now.toISOString(), typeof ack.localQitemId === "string" ? ack.localQitemId : null, ack.qitemId);
+    // Accepted work now lives in the receiver's queue: the sender keeps only what a repeated acknowledgement needs (ids,
+    // endpoints, digest, times), so the body, details and tags aren't held here outside the queue's erasure.
+    const scrubbed: StagedPullPayload = {
+      create: { sourceSession: row.source_session, destinationSession: row.destination_session },
+      carriedProvenance: null,
+      scrubbed: true,
+    };
+    db.prepare(`UPDATE queue_pull_staged SET accepted_at = ?, accepted_local_qitem_id = ?, payload = ? WHERE qitem_id = ?`)
+      .run(now.toISOString(), typeof ack.localQitemId === "string" ? ack.localQitemId : null, JSON.stringify(scrubbed), ack.qitemId);
     return { qitemId: ack.qitemId, outcome: "accepted" as const };
   }))();
 }
@@ -201,6 +221,20 @@ export function getPullReceipt(db: Database.Database, senderEntry: string, remot
     senderEntry: row.sender_entry, remoteQitemId: row.remote_qitem_id, localQitemId: row.local_qitem_id,
     digest: row.digest, senderHostId: row.sender_host_id, acceptedAt: row.accepted_at,
   } : null;
+}
+
+/**
+ * A queue id a pulled item names (its replyTo) as this host knows it. The sender wrote its own id, so it's looked up in
+ * this entry's receipts: a remote id accepted before becomes its local row. An id that is already one of this entry's
+ * local rows (a sender that read it back from `rig queue staged`) stays. Anything else is null: it names no row here
+ * that came from this entry, and must never be read as some other local row with the same id.
+ */
+export function resolvePulledReference(db: Database.Database, senderEntry: string, id: string): string | null {
+  const byRemote = getPullReceipt(db, senderEntry, id);
+  if (byRemote) return byRemote.localQitemId;
+  const local = db.prepare(`SELECT local_qitem_id FROM queue_pull_receipts WHERE sender_entry = ? AND local_qitem_id = ?`)
+    .get(senderEntry, id) as { local_qitem_id: string } | undefined;
+  return local ? local.local_qitem_id : null;
 }
 
 /** A pulled row's session on this host: the sender's own host id becomes the registry entry it was pulled from, and a
@@ -286,7 +320,9 @@ export function stagedPullGroups(db: Database.Database): StagedPullGroup[] {
          FROM queue_pull_staged WHERE accepted_at IS NULL
         GROUP BY source_session, receiver ORDER BY source_session, receiver`,
     ).all() as StagedPullGroup[];
-  } catch {
-    return [];
+  } catch (err) {
+    // Only a missing table means nothing is staged; any other failure is the sweep's to report.
+    if (err instanceof Error && /no such table: queue_pull_staged/.test(err.message)) return [];
+    throw err;
   }
 }

@@ -12,7 +12,7 @@ On each team daemon (the sender), name the laptop as a host that receives by pul
 rig host add --id laptop --queue-delivery pull
 ```
 
-An existing `ssh` or `http` entry for the laptop can take `queue_delivery: pull` instead (`rig host edit laptop --queue-delivery pull`). Its address stays for the other verbs; queue rows for it are staged instead of pushed. In `hosts.yaml`:
+An existing `ssh` or `http` entry for the laptop can take `queue_delivery: pull` instead (`rig host edit laptop --queue-delivery pull`). Its address stays for the other verbs; queue creates for it are staged instead of pushed. Only `rig queue create` is staged: a handoff (or any other queue write) to a pull-delivered host is refused before anything is written, never pushed to its address. In `hosts.yaml`:
 
 ```yaml
 hosts:
@@ -51,9 +51,11 @@ There's no periodic pull yet. Run `rig queue pull` from your own scheduler (cron
 
 For each opted-in entry, at the same time as the others:
 
-1. It runs `rig queue staged --for <name> --json` on the sender over that entry's SSH access.
+1. It runs `rig queue staged --for <name> --json` on the sender over that entry's SSH access, one page of up to 200 rows at a time, oldest first. The next page starts after the last row listed, so rows this host keeps refusing never hide newer ones.
 2. It accepts each listed item on the laptop daemon: the ordinary queue create, with the same validation and the same new-item notification, plus a receipt keyed by (entry, remote item id), in one transaction.
-3. It acknowledges the accepted items back to the same entry (`rig queue staged-ack`). The sender clears only items it staged for that receiver, with the digest it listed.
+3. It acknowledges each page's accepted items back to the same entry (`rig queue staged-ack`). The sender clears only items it staged for that receiver, with the digest it listed.
+
+Before it lists anything, `rig queue pull` checks that the daemon it accepts into is this home's own daemon. If it isn't (another instance, or a forwarded port), it stops before any SSH call.
 
 An acknowledgement means the item was accepted on the laptop, not that anyone claimed, ran or finished it.
 
@@ -65,7 +67,7 @@ An acknowledgement means the item was accepted on the laptop, not that anyone cl
 | A sender's OpenRig predates staging | Reported as `unsupported`; the others go on. Nothing there is cleared. |
 | The acknowledgement is lost after the rows were accepted | Reported. The next pull lists the items again, finds their receipts, creates no second row and no second notification, and acknowledges again. |
 | Two senders use the same remote item id | Both arrive as separate rows: the retry identity includes the entry. |
-| An item can't be accepted (validation, an unknown destination) | It isn't acknowledged and stays staged on the sender; the pull reports why. |
+| An item can't be accepted (validation, an unknown destination, a field of the wrong type) | It isn't acknowledged and stays staged on the sender; the pull reports why. The sender's notice can't tell this from a pull that hasn't run: the reason is only in the pull report. |
 | The same entry lists an item already accepted with a different payload | Reported as a conflict, not acknowledged, and the accepted row is left as it is. |
 
 `rig queue pull` exits 1 when any entry or item needs attention.
@@ -74,15 +76,22 @@ An acknowledgement means the item was accepted on the laptop, not that anyone cl
 
 - It gets its own local id. Its destination is the seat as sent.
 - Its source, and its return route when one was carried, name the laptop's registry entry instead of the sender's own host id (`lead@team-a@team-a`), so the row is attributed to the entry it was pulled from.
-- Tags: `pulled-from:<entry>`, `pull-remote-id:<sender's id>`, `pull-sender-host:<sender's self-reported host id>`.
+- Tags: `pulled-from:<entry>`, `pull-remote-id:<sender's id>`, `pull-sender-host:<sender's self-reported host id>`. These tags (and the stuck sweep's own) are written only by this host: the same tags in the sender's list are dropped.
+- A `replyTo` names the sender's own id. It's kept as the local row this entry's receipts map it to; an id that maps to nothing is dropped and named in the tag `pull-reply-to-unresolved:<id>`, so it's never read as an unrelated local row with the same id.
+- An `evidenceRef` is kept as the sender wrote it, with an empty root grant: it's the sender's path, so nothing on this host attaches a local file for it.
+- A carried return route that isn't a queue address is dropped, and the row says the route wasn't carried.
 - If the entry declares a `hostId` and the sender reports a different one, the row is still delivered, with the tag `pull-sender-mismatch`, and the pull report shows a configuration finding.
 - The sender's actor is recorded as relayed (`relay:v1`) when the sender verified it, as for a pushed create.
 
 ## On the sender
 
-A staged row is an expected wait, not a delivery failure, so the stuck sweep never reports it as undelivered or unroutable. When rows for one receiver from one seat wait past the unclaimed age (`queue.stuck_sweep_unclaimed_age_minutes`, 60 by default), the sweep sends that seat one notice and keeps it open, without a new one on each pass. It closes when the rows are accepted. If the registry stops naming the receiver as pull-delivered, the seat gets a separate notice: nothing will collect those rows.
+A staged row isn't a queue row, so the stuck sweep never reports it as undelivered or unroutable. When rows for one receiver from one seat wait past the unclaimed age (`queue.stuck_sweep_unclaimed_age_minutes`, 60 by default), the sweep sends that seat one notice and keeps it open, without a new one on each pass. The notice says the sender can't tell a pull that hasn't run from one that refuses the rows, and points at the receiver's pull report. It closes when the rows are accepted. If the registry stops naming the receiver as pull-delivered, the seat gets a separate notice: nothing will collect those rows.
 
 The listing, acknowledgement and accept routes (`/api/queue/pull/staged`, `/pull/ack`, `/pull/accept`) answer only a client on the same machine (the `rig` CLI, run there or over SSH). Staging goes through the ordinary `POST /api/queue/create` and its usual sender checks.
+
+The trust boundary is the sender account, as for `rig send --host`: anyone who can run `rig` as that account can list any receiver's staged rows, with their content, and acknowledge them. If several hosts pull from one team account, they can read and clear each other's rows; give each its own account where that matters.
+
+Once a row is acknowledged, the sender keeps only its ids, endpoints, digest and times; the body, details and tags are dropped. A row that is still staged keeps its content until it's accepted. There is no command yet to withdraw it.
 
 ## Not in this increment
 

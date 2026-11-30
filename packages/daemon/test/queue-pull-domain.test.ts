@@ -119,8 +119,8 @@ describe("ackStagedPulls (sender)", () => {
     expect(getStagedPull(db, "qitem-s1")).toMatchObject({ state: "accepted", acceptedAt: at.toISOString(), acceptedLocalQitemId: "qitem-local-1" });
     expect(getStagedPull(db, "qitem-s2")).toMatchObject({ state: "awaiting-pull", acceptedAt: null });
     expect(getStagedPull(db, "qitem-o1")).toMatchObject({ state: "awaiting-pull", acceptedAt: null });
-    expect(listStagedPulls(db, { receiver: "laptop" }).map((i) => i.qitemId)).toEqual(["qitem-s2"]);
-    expect(listStagedPulls(db, { receiver: "laptop", state: "accepted" }).map((i) => i.qitemId)).toEqual(["qitem-s1"]);
+    expect(listStagedPulls(db, { receiver: "laptop" }).items.map((i) => i.qitemId)).toEqual(["qitem-s2"]);
+    expect(listStagedPulls(db, { receiver: "laptop", state: "accepted" }).items.map((i) => i.qitemId)).toEqual(["qitem-s1"]);
   });
 
   it("a repeated acknowledgement is already-accepted and keeps the first acceptance", () => {

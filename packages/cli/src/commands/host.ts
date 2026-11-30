@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { hostname as osHostname, userInfo } from "node:os";
 import { connect } from "node:net";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { addHostEntry, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, bearerAuthHeaders, isPullReceiverEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
+import { addHostEntry, allRegistryEntries, updateHostEntry, removeHostEntry, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, hostDisplayTarget, resolveHost, resolveRemoteBearer, bearerAuthHeaders, isPullReceiverEntry, type HostEntry, type HttpHostEntry, type RegistryEntry } from "../host-registry.js";
 import { runCrossHostCommand, type CrossHostResult } from "../cross-host-executor.js";
 import { recordHostObservation, loadHostBindings, describeBindingConflict, defaultHostBindingsPath, type HostObservationOutcome } from "../host-bindings.js";
 import { DaemonClient, operatorAuthHeaders } from "../client.js";
@@ -833,7 +833,8 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
       const tokenPath = join(secretsDir, `host-${id}.token`);
       {
         const registryPath = defaultHostRegistryPath();
-        let existing: HostEntry[] = [];
+        // #3269: every entry, pull receivers too, so an id a pull receiver holds fails here and not after the approval.
+        let existing: RegistryEntry[] = [];
         if (existsSync(registryPath)) {
           const loaded = loadHostRegistry(registryPath);
           if (!loaded.ok) {
@@ -841,7 +842,7 @@ export function hostCommand(doctorDepsOverride?: DoctorDeps): Command {
             process.exitCode = 1;
             return;
           }
-          existing = loaded.registry.hosts;
+          existing = allRegistryEntries(loaded.registry);
         }
         const preflight = validateHostRegistry(
           { hosts: [...existing, { id, transport: "http", url: targetBase, bearer_file: tokenPath }] },

@@ -11,7 +11,7 @@ import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
 import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
 import { formatQueuePullReport, runQueuePull, type QueuePullDeps } from "../queue-pull.js";
-import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer } from "../host-registry.js";
+import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolvePullReceiver, resolveRemoteBearer } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
@@ -1530,8 +1530,15 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         // accidental collision is not mistaken for an intentional retry.
         const qitemId = opts.id ?? `qitem-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(8).toString("hex")}`;
         const show = `rig queue show ${shellQuote(qitemId)} --full --json`;
-        const reconcile = hostResolved.hostId && hostResolved.hostId !== "local"
-          ? `For destination host ${shellQuote(hostResolved.hostId)}, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
+        // #3269: a create for a host that receives by pull is staged on the daemon this command reached, never sent there.
+        // This CLI's registry is the hint's only evidence; an unreadable registry keeps the ordinary text.
+        const remoteToken = hostResolved.hostId && hostResolved.hostId !== "local" ? hostResolved.hostId : undefined;
+        const pullRegistry = remoteToken ? (deps.hostRegistryLoader ?? loadHostRegistry)() : undefined;
+        const pullReceiver = remoteToken && pullRegistry?.ok ? resolvePullReceiver(pullRegistry.registry, remoteToken) : null;
+        const reconcile = pullReceiver
+          ? `Destination host ${shellQuote(remoteToken!)} receives by pull, so this create is staged here, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json and look for ${shellQuote(qitemId)}.`
+          : remoteToken
+          ? `For destination host ${shellQuote(remoteToken)}, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
           : `At the same endpoint and OPENRIG_HOME, run: ${show}.`;
         const recovery = `${reconcile} If retrying, repeat the same create with --id ${shellQuote(qitemId)} and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.`;
         // stderr survives an interrupted wait without adding a second JSON
@@ -1652,11 +1659,19 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") console.error(`Note: ${advisory.message}`);
           }
           // #3269: a host that receives by pull isn't called; the row waits on this host until that host pulls it.
+          // A same-id retry after the receiver accepted it returns the stage as accepted: say that, not the wait.
           if (status < 400 && created?.staged === true) {
-            console.error(`Staged for pull: ${String(created.qitemId)} waits on this host, awaiting ${String(created.receiver)}. It is not delivered ` +
-              `until that host runs 'rig queue pull' and accepts it; 'rig queue staged' lists what is waiting.` +
-              (opts.verify ? " --verify has no delivery to wait for yet." : ""));
-            await printWriteResult(client, opts.json ?? false, created, status, receipt);
+            if (created.state === "accepted") {
+              const local = typeof created.acceptedLocalQitemId === "string" ? created.acceptedLocalQitemId : "a row whose id the sender did not record";
+              console.error(`Already accepted: ${String(created.qitemId)} was staged for pull, and ${String(created.receiver)} already accepted it ` +
+                `as ${local}. Nothing new was staged.` + (opts.verify ? " --verify can't read delivery on that host from here." : ""));
+            } else {
+              console.error(`Staged for pull: ${String(created.qitemId)} waits on this host, awaiting ${String(created.receiver)}. It is not delivered ` +
+                `until that host runs 'rig queue pull' and accepts it; 'rig queue staged' lists what is waiting.` +
+                (opts.verify ? " --verify has no delivery to wait for yet." : ""));
+            }
+            // No write receipt: a staged answer is not a queue row, and a compact receipt would show it as a row on the receiver.
+            await printWriteResult(client, opts.json ?? false, created, status, null);
             return;
           }
           if (opts.verify && status < 400) {
@@ -2645,6 +2660,8 @@ Examples:
           crossHostRun: deps.crossHostRun ?? runCrossHostCommand,
           selfHostId: deps.selfHostId ?? (() => resolveOriginSelfHostId(deps.lifecycleDeps)),
           accept: (body) => client.post("/api/queue/pull/accept", body),
+          isLocalDaemon: () => client.isLocalInstance(),
+          daemonUrl: client.baseUrl,
         }, { hosts: opts.host });
         if (!("entries" in report)) {
           if (opts.json) console.log(JSON.stringify(report));
@@ -2663,17 +2680,19 @@ Examples:
     .option("--for <host>", "Only rows for this receiver (its registry id or hostId); with --json, includes each row's payload for the receiver")
     .option("--state <state>", "awaiting-pull (default), accepted or all", enumArg(["awaiting-pull", "accepted", "all"]))
     .option("--limit <n>", "Result limit", positiveIntArg, 200)
+    .option("--after <qitemId>", "Only rows staged after this one: the previous page's nextAfter")
     .option("--json", "JSON output for agents")
     .addHelpText("after", "\nA staged row waits here until its receiver runs `rig queue pull`; awaiting-pull is that expected wait, not a delivery failure. accepted means the receiver committed it to its own queue, not that anyone claimed or finished it.")
-    .action(async (opts: { for?: string; state?: string; limit?: number; json?: boolean }) => {
+    .action(async (opts: { for?: string; state?: string; limit?: number; after?: string; json?: boolean }) => {
       const deps = getDeps();
       const params = new URLSearchParams();
       if (opts.for) params.set("for", opts.for);
       if (opts.state) params.set("state", opts.state);
       if (opts.limit) params.set("limit", String(opts.limit));
+      if (opts.after) params.set("after", opts.after);
       await withClient(deps, async (client) => {
         const res = await client.get<Record<string, unknown>>(`/api/queue/pull/staged?${params.toString()}`);
-        const data = (res.data ?? {}) as { error?: unknown; items?: unknown };
+        const data = (res.data ?? {}) as { error?: unknown; items?: unknown; nextAfter?: unknown };
         if (res.status === 404 && data.error !== "pull_receiver_unknown") {
           printResult(opts.json ?? false, { error: "pull_staging_unsupported", message: "This host's daemon does not support pull staging (it predates #3269)." }, 404);
           return;
@@ -2691,6 +2710,7 @@ Examples:
           const state = i.state === "accepted" ? `accepted as ${i.acceptedLocalQitemId ?? "?"}` : `awaiting pull by ${i.receiver} since ${i.stagedAt}`;
           console.log(`${i.qitemId}  ${i.destinationSession}@${i.receiver}  ${state}${i.summary ? `  ${i.summary}` : ""}`);
         }
+        if (typeof data.nextAfter === "string") console.log(`More rows may follow: add --after ${shellQuote(data.nextAfter)}`);
       });
     });
 
@@ -2702,9 +2722,10 @@ Examples:
     .action(async (opts: { for: string; json?: boolean }) => {
       const deps = getDeps();
       const raw = await (deps.readStdin ?? (async () => {
-        let text = "";
-        for await (const chunk of process.stdin) text += chunk;
-        return text;
+        // Whole buffers, decoded once: a multi-byte character split across two chunks stays one character.
+        const chunks: Buffer[] = [];
+        for await (const chunk of process.stdin) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk as Buffer);
+        return Buffer.concat(chunks).toString("utf8");
       }))();
       let parsed: { acks?: unknown } | undefined;
       try {

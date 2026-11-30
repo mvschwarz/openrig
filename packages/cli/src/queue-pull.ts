@@ -6,10 +6,14 @@ import type { HostEntry, HostRegistryLoadResult, SshHostEntry } from "./host-reg
  * opens every connection; a sender never reaches back. Each opted-in entry (queue_pull: true) is pulled on its own, at
  * the same time as the others, so an unreachable, older or failing sender is reported and the others carry on.
  *
- * Per entry: list what is staged for this host there (`rig queue staged --for <name> --json`, over the entry's own SSH
- * access), accept each item into the local queue (the daemon's /api/queue/pull/accept: ordinary create plus a receipt
- * in one transaction), then acknowledge only the accepted ones back to that entry (`rig queue staged-ack`). An item
- * that isn't accepted is never acknowledged, so it stays staged on its sender.
+ * Per entry, one page at a time: list what is staged for this host there (`rig queue staged --for <name> --limit 200
+ * [--after <id>] --json`, over the entry's own SSH access), accept each item into the local queue (the daemon's
+ * /api/queue/pull/accept: ordinary create plus a receipt in one transaction), then acknowledge only that page's accepted
+ * items back to that entry (`rig queue staged-ack`). An item that isn't accepted is never acknowledged, so it stays
+ * staged on its sender; the next page starts after it, so items this host keeps refusing never hide newer ones.
+ *
+ * Every item is accepted into the daemon this command reached, so a pull runs only when that daemon is this home's
+ * own: the registry and the receiver name come from this home, and a sender clears what that daemon accepted.
  */
 
 export const QUEUE_PULL_PROTOCOL = "openrig.queue-pull/v1";
@@ -17,6 +21,9 @@ export const QUEUE_PULL_PROTOCOL = "openrig.queue-pull/v1";
  *  the pull ends. */
 export const PULL_LIST_TIMEOUT_MS = 120_000;
 export const PULL_ACK_TIMEOUT_MS = 60_000;
+/** Items per listing page, and how many pages one pull takes from one sender before it stops and says so. */
+export const PULL_PAGE_LIMIT = 200;
+export const PULL_MAX_PAGES = 50;
 
 export interface QueuePullDeps {
   loadRegistry: () => HostRegistryLoadResult;
@@ -25,6 +32,10 @@ export interface QueuePullDeps {
   selfHostId: () => Promise<string | undefined>;
   /** POST /api/queue/pull/accept on this host's daemon. */
   accept: (body: Record<string, unknown>) => Promise<{ status: number; data: unknown }>;
+  /** Whether the daemon `accept` reaches is this home's own (DaemonClient.isLocalInstance). Checked before anything else. */
+  isLocalDaemon: () => Promise<boolean>;
+  /** That daemon's URL, for the refusal message. */
+  daemonUrl?: string;
 }
 
 export type PullItemOutcome = "accepted" | "already-accepted" | "conflict" | "refused";
@@ -100,7 +111,7 @@ function classifyRemoteFailure(result: CrossHostResult): { outcome: PullEntryOut
   }
   const code = remoteErrorCode(result);
   const text = "stderr" in result ? `${result.stderr}\n${result.stdout}` : "";
-  if (code === "pull_staging_unsupported" || /unknown command 'staged(-ack)?'/.test(text)) {
+  if (code === "pull_staging_unsupported" || /unknown command 'staged(-ack)?'|unknown option '--(after|limit)'/.test(text)) {
     return { outcome: "unsupported", error: "the sender's OpenRig does not support pull staging; nothing there was cleared" };
   }
   return { outcome: "failed", error: `${result.failedStep}: ${failureText(result)}` };
@@ -114,33 +125,72 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
   if (!report.receiver) {
     return { ...report, outcome: "failed", error: "this host's id is unknown, so the sender can't tell which rows are for it; set queue_pull_as on the entry" };
   }
-  const listing = await deps.crossHostRun(entry, ["rig", "queue", "staged", "--for", report.receiver, "--json"], { timeoutMs: PULL_LIST_TIMEOUT_MS });
-  if (!listing.ok) return { ...report, ...classifyRemoteFailure(listing) };
-  const parsed = parseJson(listing.stdout.trim()) as { protocol?: unknown; senderHostId?: unknown; items?: unknown } | undefined;
-  if (!parsed || parsed.protocol !== QUEUE_PULL_PROTOCOL || !Array.isArray(parsed.items)) {
-    return { ...report, outcome: "unsupported", error: "the sender's answer is not a queue pull listing; nothing there was cleared" };
+  const notes: string[] = [];
+  let cursor: string | undefined;
+  for (let page = 1; ; page += 1) {
+    const argv = ["rig", "queue", "staged", "--for", report.receiver, "--limit", String(PULL_PAGE_LIMIT), ...(cursor ? ["--after", cursor] : []), "--json"];
+    const listing = await deps.crossHostRun(entry, argv, { timeoutMs: PULL_LIST_TIMEOUT_MS });
+    const parsed = listing.ok
+      ? parseJson(listing.stdout.trim()) as { protocol?: unknown; senderHostId?: unknown; items?: unknown; nextAfter?: unknown } | undefined
+      : undefined;
+    const usable = !!parsed && parsed.protocol === QUEUE_PULL_PROTOCOL && Array.isArray(parsed.items);
+    if (!usable && cursor) {
+      // The earlier pages were accepted and acknowledged; only what follows the cursor waits for the next pull.
+      const why = listing.ok ? null : classifyRemoteFailure(listing);
+      const detail = !why || why.outcome === "unsupported" ? "the sender's answer is not a queue pull listing" : why.error;
+      return { ...report, outcome: "failed", error: `the listing after ${cursor} failed (${detail}); the items listed before it were handled` };
+    }
+    if (!listing.ok) return { ...report, ...classifyRemoteFailure(listing) };
+    if (!usable) {
+      return { ...report, outcome: "unsupported", error: "the sender's answer is not a queue pull listing; nothing there was cleared" };
+    }
+    if (page === 1) {
+      report.senderHostId = typeof parsed!.senderHostId === "string" ? parsed!.senderHostId : null;
+      if (entry.hostId !== undefined && report.senderHostId !== entry.hostId) {
+        report.configFinding = `entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${report.senderHostId ?? "no id"}'; items are still delivered and attributed to '${entry.id}'`;
+      }
+    }
+    const listed = parsed!.items as unknown[];
+    report.listed += listed.length;
+    const ackFailure = await acceptPage(deps, entry, report, listed);
+    if (ackFailure !== undefined) {
+      // Paging stops here: what follows waits on the sender, and this page is acknowledged again on the next pull.
+      return { ...report, outcome: "failed", error: `accepted here, but the acknowledgement failed (${ackFailure}); the next pull acknowledges again without a second row` };
+    }
+    // A sender from before paging sends no nextAfter: its one page is the whole pull, as before.
+    const next = typeof parsed!.nextAfter === "string" && parsed!.nextAfter !== "" ? parsed!.nextAfter : undefined;
+    if (!next) break;
+    if (page >= PULL_MAX_PAGES) {
+      notes.push(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, so run the pull again`);
+      break;
+    }
+    cursor = next;
   }
-  report.senderHostId = typeof parsed.senderHostId === "string" ? parsed.senderHostId : null;
-  if (entry.hostId !== undefined && report.senderHostId !== entry.hostId) {
-    report.configFinding = `entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${report.senderHostId ?? "no id"}'; items are still delivered and attributed to '${entry.id}'`;
-  }
+  const unsettled = report.items.some((i) => i.outcome === "conflict" || i.outcome === "refused" || ((i.outcome === "accepted" || i.outcome === "already-accepted") && !i.acked));
+  if (unsettled) notes.unshift("some items were not accepted or not acknowledged; they stay staged on the sender");
+  if (notes.length > 0) report.error = notes.join("; ");
+  return report;
+}
+
+/** Accepts one listed page here, then acknowledges that page's accepted items to the sender. Returns why the
+ *  acknowledgement failed, or undefined when it was sent or there was nothing to acknowledge. */
+async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: PullEntryReport, listed: unknown[]): Promise<string | undefined> {
   const wellFormed = (i: unknown): i is ListedItem => !!i && typeof i === "object"
     && typeof (i as ListedItem).qitemId === "string" && typeof (i as ListedItem).digest === "string";
-  const items = (parsed.items as unknown[]).filter(wellFormed);
-  report.listed = parsed.items.length;
   // An item without an id or digest can't be accepted or acknowledged: it's reported, never dropped quietly.
-  for (const bad of (parsed.items as unknown[]).filter((i) => !wellFormed(i))) {
+  for (const bad of listed.filter((i) => !wellFormed(i))) {
     const id = bad && typeof bad === "object" && typeof (bad as { qitemId?: unknown }).qitemId === "string" ? (bad as { qitemId: string }).qitemId : "(no id)";
     report.items.push({ remoteQitemId: id, outcome: "refused", reason: "the sender listed it without an id or digest", acked: false });
   }
 
+  const pageItems: PullItemReport[] = [];
   const acks: Array<{ qitemId: string; digest: string; localQitemId: string }> = [];
-  for (const item of items) {
+  for (const item of listed.filter(wellFormed)) {
     let res: { status: number; data: unknown };
     try {
       res = await deps.accept({ entry: entry.id, senderHostId: report.senderHostId, item: { qitemId: item.qitemId, digest: item.digest, payload: item.payload } });
     } catch (err) {
-      report.items.push({ remoteQitemId: item.qitemId, outcome: "refused", reason: `local daemon: ${(err as Error).message}`, acked: false });
+      pageItems.push({ remoteQitemId: item.qitemId, outcome: "refused", reason: `local daemon: ${(err as Error).message}`, acked: false });
       continue;
     }
     const data = (res.data ?? {}) as { outcome?: unknown; localQitemId?: unknown; message?: unknown; error?: unknown };
@@ -148,41 +198,42 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
     if (res.status < 300 && (data.outcome === "accepted" || data.outcome === "already-accepted") && localQitemId) {
       if (data.outcome === "accepted") report.accepted += 1;
       else report.alreadyAccepted += 1;
-      report.items.push({ remoteQitemId: item.qitemId, outcome: data.outcome, localQitemId, acked: false });
+      pageItems.push({ remoteQitemId: item.qitemId, outcome: data.outcome, localQitemId, acked: false });
       acks.push({ qitemId: item.qitemId, digest: item.digest, localQitemId });
     } else if (data.outcome === "conflict") {
-      report.items.push({ remoteQitemId: item.qitemId, outcome: "conflict", ...(localQitemId ? { localQitemId } : {}),
+      pageItems.push({ remoteQitemId: item.qitemId, outcome: "conflict", ...(localQitemId ? { localQitemId } : {}),
         reason: typeof data.message === "string" ? data.message : "conflict", acked: false });
     } else {
+      // A refusal (pull_payload_invalid, a digest mismatch, any other 4xx/5xx) keeps the daemon's own words.
       const reason = [data.error, data.message].filter((v) => typeof v === "string").join(": ") || `HTTP ${res.status}`;
-      report.items.push({ remoteQitemId: item.qitemId, outcome: "refused", reason, acked: false });
+      pageItems.push({ remoteQitemId: item.qitemId, outcome: "refused", reason, acked: false });
     }
   }
+  report.items.push(...pageItems);
+  if (acks.length === 0) return undefined;
 
-  if (acks.length > 0) {
-    const ack = await deps.crossHostRun(entry, ["rig", "queue", "staged-ack", "--for", report.receiver, "--json"], { stdin: JSON.stringify({ acks }), timeoutMs: PULL_ACK_TIMEOUT_MS });
-    if (!ack.ok) {
-      const failed = classifyRemoteFailure(ack);
-      return { ...report, outcome: "failed", error: `accepted here, but the acknowledgement failed (${failed.error}); the next pull acknowledges again without a second row` };
-    }
-    const results = (parseJson(ack.stdout.trim()) as { results?: unknown } | undefined)?.results;
-    const cleared = new Set(Array.isArray(results)
-      ? results.filter((r) => r && typeof r === "object" && ["accepted", "already-accepted"].includes((r as { outcome?: string }).outcome ?? ""))
-        .map((r) => (r as { qitemId: string }).qitemId)
-      : []);
-    for (const item of report.items) {
-      if (cleared.has(item.remoteQitemId)) {
-        item.acked = true;
-        report.acked += 1;
-      }
+  const ack = await deps.crossHostRun(entry, ["rig", "queue", "staged-ack", "--for", report.receiver!, "--json"], { stdin: JSON.stringify({ acks }), timeoutMs: PULL_ACK_TIMEOUT_MS });
+  if (!ack.ok) return classifyRemoteFailure(ack).error;
+  const results = (parseJson(ack.stdout.trim()) as { results?: unknown } | undefined)?.results;
+  const cleared = new Set(Array.isArray(results)
+    ? results.filter((r) => r && typeof r === "object" && ["accepted", "already-accepted"].includes((r as { outcome?: string }).outcome ?? ""))
+      .map((r) => (r as { qitemId: string }).qitemId)
+    : []);
+  for (const item of pageItems) {
+    if (cleared.has(item.remoteQitemId)) {
+      item.acked = true;
+      report.acked += 1;
     }
   }
-  const unsettled = report.items.some((i) => i.outcome === "conflict" || i.outcome === "refused" || ((i.outcome === "accepted" || i.outcome === "already-accepted") && !i.acked));
-  if (unsettled) report.error = "some items were not accepted or not acknowledged; they stay staged on the sender";
-  return report;
+  return undefined;
 }
 
 export async function runQueuePull(deps: QueuePullDeps, opts: { hosts?: readonly string[] } = {}): Promise<QueuePullReport | { ok: false; error: string }> {
+  // Accepting into another instance would let its commit clear the sender while this host's queue has no row.
+  if (!await deps.isLocalDaemon().catch(() => false)) {
+    return { ok: false, error: `the daemon${deps.daemonUrl ? ` at ${deps.daemonUrl}` : " this command reached"} is not this home's own daemon. ` +
+      "A pull writes this host's queue, so it lists and clears nothing; unset OPENRIG_URL or start this home's daemon." };
+  }
   const loaded = deps.loadRegistry();
   if (!loaded.ok) return { ok: false, error: loaded.error };
   const optedIn = loaded.registry.hosts.filter((h): h is SshHostEntry => h.transport === "ssh" && h.queue_pull === true);
