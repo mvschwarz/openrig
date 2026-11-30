@@ -8,11 +8,12 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getDefaultOpenRigPath } from "../openrig-compat.js";
 import { DaemonClient } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , statusGuardMessage } from "../daemon-lifecycle.js";
@@ -83,7 +84,9 @@ function assertTreeHasNoSymlinks(root: string): void {
   }
 }
 
-function resolveAddSpecSource(inputPath: string): AddSpecSource {
+function resolveAddSpecSource(givenPath: string): AddSpecSource {
+  // resolve() drops a trailing separator, which would make lstat follow a directory symlink.
+  const inputPath = resolve(givenPath);
   if (!existsSync(inputPath)) {
     throw new Error(`File not found: ${inputPath}`);
   }
@@ -158,11 +161,21 @@ type SpecSources = Record<string, { path: string }>;
 function readSpecSources(userRoot: string): SpecSources {
   const recordPath = join(userRoot, SPEC_SOURCES_FILE);
   if (!existsSync(recordPath)) return {};
-  const parsed = JSON.parse(readFileSync(recordPath, "utf-8")) as unknown;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`Spec source record is not a JSON object: ${recordPath}`);
+  const unreadable = `Spec source record ${recordPath} is not valid. Fix or delete it, then pass --from <path>.`;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(recordPath, "utf-8"));
+  } catch {
+    throw new Error(unreadable);
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(unreadable);
   return parsed as SpecSources;
+}
+
+function recordedSourcePath(sources: SpecSources, installName: string): string | undefined {
+  if (!Object.hasOwn(sources, installName)) return undefined;
+  const path = (sources[installName] as { path?: unknown } | null)?.path;
+  return typeof path === "string" && isAbsolute(path) ? path : undefined;
 }
 
 function recordSpecSource(userRoot: string, installName: string, sourcePath: string): void {
@@ -170,8 +183,18 @@ function recordSpecSource(userRoot: string, installName: string, sourcePath: str
   const sources = readSpecSources(userRoot);
   sources[installName] = { path: resolve(sourcePath) };
   const tempPath = `${recordPath}.${process.pid}.tmp`;
-  writeFileSync(tempPath, `${JSON.stringify(sources, null, 2)}\n`, "utf-8");
-  renameSync(tempPath, recordPath);
+  try {
+    writeFileSync(tempPath, `${JSON.stringify(sources, null, 2)}\n`, "utf-8");
+    renameSync(tempPath, recordPath);
+  } catch (err) {
+    rmSync(tempPath, { force: true });
+    throw err;
+  }
+}
+
+function isWithin(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 function warnIfSourceNotRecorded(userRoot: string, installName: string, sourcePath: string): void {
@@ -201,14 +224,22 @@ async function validateSpecYaml(client: DaemonClient, yaml: string, action: "add
  */
 function locateUserInstall(entry: LibraryEntry, userRoot: string): { installName: string; installKind: "file" | "directory" } {
   const rel = relative(userRoot, entry.sourcePath);
-  if (entry.sourceType !== "user_file" || rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  if (entry.sourceType !== "user_file" || rel === "" || !isWithin(userRoot, entry.sourcePath)) {
     throw new Error(
       `Spec '${entry.name}' is not in the user library at ${userRoot}. Only specs installed with 'rig specs add' can be refreshed.`
     );
   }
   const parts = rel.split(sep);
-  if (parts.length === 1) return { installName: parts[0]!, installKind: "file" };
-  if (parts.length === 2 && ROOT_SPEC_FILES.includes(parts[1]!)) {
+  const installed = lstatSync(join(userRoot, parts[0]!));
+  if (installed.isSymbolicLink()) {
+    throw new Error(`Installed spec must not be a symlink: ${join(userRoot, parts[0]!)}`);
+  }
+  if (parts.length === 1 && installed.isFile()) return { installName: parts[0]!, installKind: "file" };
+  // The directory's root spec is the one `specs add` picks: the first of ROOT_SPEC_FILES present.
+  const rootSpec = installed.isDirectory()
+    ? ROOT_SPEC_FILES.find((candidate) => existsSync(join(userRoot, parts[0]!, candidate)))
+    : undefined;
+  if (parts.length === 2 && parts[1] === rootSpec) {
     return { installName: parts[0]!, installKind: "directory" };
   }
   throw new Error(
@@ -216,21 +247,38 @@ function locateUserInstall(entry: LibraryEntry, userRoot: string): { installName
   );
 }
 
-function replaceInstalledSpec(source: AddSpecSource, userRoot: string, installName: string): string {
-  const dest = join(userRoot, installName);
-  const tempParent = mkdtempSync(join(userRoot, ".spec-refresh-"));
-  const tempDest = join(tempParent, installName);
+/**
+ * Copies the source once into staging next to `dest`, validates the staged root
+ * spec, and installs that same staged copy, so the installed bytes are the
+ * validated bytes. The library copy is untouched until validation succeeds.
+ */
+async function stageValidateAndInstall(
+  client: DaemonClient,
+  source: AddSpecSource,
+  dest: string,
+): Promise<{ kind: string; name: string | undefined; installedSpecPath: string }> {
+  const tempParent = mkdtempSync(join(dirname(dest), ".spec-refresh-"));
+  const staged = join(tempParent, basename(dest));
   const previous = join(tempParent, ".previous");
   let keepTempParent = false;
   try {
     if (source.installKind === "file") {
-      copyFileSync(source.inputPath, tempDest);
-      renameSync(tempDest, dest);
+      copyFileSync(source.inputPath, staged);
     } else {
-      cpSync(source.inputPath, tempDest, { recursive: true, errorOnExist: true, force: false });
+      cpSync(source.inputPath, staged, { recursive: true, errorOnExist: true, force: false });
+      assertTreeHasNoSymlinks(staged);
+    }
+    const rootFile = source.installKind === "file" ? undefined : basename(source.yamlPath);
+    const stagedSpec = rootFile ? join(staged, rootFile) : staged;
+    requireRegularFile(stagedSpec, "Root spec file");
+    const validated = await validateSpecYaml(client, readFileSync(stagedSpec, "utf-8"), "refreshing");
+
+    if (source.installKind === "file") {
+      renameSync(staged, dest);
+    } else {
       renameSync(dest, previous);
       try {
-        renameSync(tempDest, dest);
+        renameSync(staged, dest);
       } catch (err) {
         try {
           renameSync(previous, dest);
@@ -241,10 +289,10 @@ function replaceInstalledSpec(source: AddSpecSource, userRoot: string, installNa
         throw err;
       }
     }
+    return { ...validated, installedSpecPath: rootFile ? join(dest, rootFile) : dest };
   } finally {
     if (!keepTempParent) rmSync(tempParent, { recursive: true, force: true });
   }
-  return dest;
 }
 
 /**
@@ -498,15 +546,18 @@ Examples:
     .action(async (nameOrId: string, opts: { from?: string; json?: boolean }) => {
       try {
         const client = await getClient();
+        // Refresh writes this machine's library, so the daemon must be this home's own daemon.
+        if (!(await client.isLocalInstance())) {
+          throw new Error(
+            "rig specs refresh changes this home's spec library, but the selected daemon could not be confirmed as this home's own daemon. Run it on the daemon's host."
+          );
+        }
         const entry = await resolveLibrarySpec(client, nameOrId);
         const userRoot = getDefaultOpenRigPath("specs");
         const install = locateUserInstall(entry, userRoot);
-        const installed = lstatSync(join(userRoot, install.installName));
-        if (installed.isSymbolicLink()) {
-          throw new Error(`Installed spec must not be a symlink: ${join(userRoot, install.installName)}`);
-        }
+        const dest = join(userRoot, install.installName);
 
-        const sourcePath = opts.from ?? readSpecSources(userRoot)[install.installName]?.path;
+        const sourcePath = opts.from ?? recordedSourcePath(readSpecSources(userRoot), install.installName);
         if (!sourcePath) {
           throw new Error(
             `No original path is recorded for '${entry.name}'. Run 'rig specs refresh ${nameOrId} --from <path>' once to set it.`
@@ -518,32 +569,34 @@ Examples:
             `Spec '${entry.name}' is installed as a ${install.installKind}, but ${sourcePath} is a ${source.installKind}.`
           );
         }
+        const realSource = realpathSync(source.inputPath);
+        const realDest = realpathSync(dest);
+        if (isWithin(realSource, realDest) || isWithin(realDest, realSource)) {
+          throw new Error(`The source ${source.inputPath} overlaps the library copy ${dest}. Refresh from a path outside the library copy.`);
+        }
         if (source.installKind === "directory") assertTreeHasNoSymlinks(source.inputPath);
 
-        const validated = await validateSpecYaml(client, readFileSync(source.yamlPath, "utf-8"), "refreshing");
-        const dest = replaceInstalledSpec(source, userRoot, install.installName);
+        const refreshed = await stageValidateAndInstall(client, source, dest);
         warnIfSourceNotRecorded(userRoot, install.installName, source.inputPath);
 
         const syncRes = await client.post<LibraryEntry[]>("/api/specs/library/sync");
-        const entries = syncRes.data ?? [];
-        const name = validated.name ?? install.installName;
-        const entrySuffix = install.installKind === "file"
-          ? install.installName
-          : normalizePathForMatch(join(install.installName, basename(source.yamlPath)));
-        const refreshed = entries.find((e) => (
-          e.name === name &&
-          normalizePathForMatch(e.sourcePath).endsWith(entrySuffix)
+        if (syncRes.status >= 400 || !Array.isArray(syncRes.data)) {
+          throw new Error(`Refreshed ${dest}, but the library rescan failed (HTTP ${syncRes.status}). Run 'rig specs sync'.`);
+        }
+        const expectedPath = normalizePathForMatch(refreshed.installedSpecPath);
+        const newEntry = syncRes.data.find((e) => (
+          e.sourceType === "user_file" && normalizePathForMatch(e.sourcePath) === expectedPath
         ));
-        const from = resolve(source.inputPath);
+        const name = newEntry?.name ?? refreshed.name ?? install.installName;
 
         if (opts.json) {
-          console.log(JSON.stringify({ name, kind: validated.kind, path: dest, from, id: refreshed?.id ?? null, entry: refreshed ?? null }));
+          console.log(JSON.stringify({ name, kind: refreshed.kind, path: dest, from: source.inputPath, id: newEntry?.id ?? null, entry: newEntry ?? null }));
           return;
         }
 
-        console.log(`Refreshed ${validated.kind} spec '${name}' at ${dest} from ${from}`);
-        if (refreshed) {
-          console.log(`  ID: ${refreshed.id}`);
+        console.log(`Refreshed ${refreshed.kind} spec '${name}' at ${dest} from ${source.inputPath}`);
+        if (newEntry) {
+          console.log(`  ID: ${newEntry.id}`);
         }
       } catch (err) {
         if (!renderCaughtTransportError(err)) console.error((err as Error).message);
