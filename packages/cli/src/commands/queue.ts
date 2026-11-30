@@ -1173,9 +1173,9 @@ function requireSeatSession(ignoredFlag: string): string | undefined {
   const session = resolveSenderSession();
   if (session) return session;
 
-  console.error(`OPENRIG_SESSION_NAME is not set, so there's no seat to act as, and reconciled tmux pane metadata does not resolve one. Run this from a managed seat, or set ` +
-    `OPENRIG_SESSION_NAME to the seat's session name (for example dev-impl@my-rig). --${ignoredFlag} is ignored: the ` +
-    "actor is the seat's own identity.");
+  console.error(`OPENRIG_SESSION_NAME is not set, so there's no seat to act as, and reconciled tmux pane metadata does not resolve one. Run this from a managed seat. --${ignoredFlag} is ignored: the ` +
+    "actor is the seat's own identity. If the ask is addressed to you as a person, answer as yourself through the person-bound MCP route " +
+    "(see docs/reference/hosted-members.md), the app, or the TUI.");
   process.exitCode = 1;
   return undefined;
 }

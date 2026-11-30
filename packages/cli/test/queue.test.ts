@@ -202,21 +202,30 @@ describe("rig queue CLI", () => {
     expect(errors.join("\n")).toContain("--source is required");
   });
 
-  it("verbs whose actor is the seat's identity name OPENRIG_SESSION_NAME outside a managed seat, never their ignored flag", async () => {
+  it.each([
+    ["update", "actor", ["update", "q1", "--note", "x", "--actor", "me@rig"]],
+    ["handoff", "from", ["handoff", "q1", "--to", "bob@rig", "--body", "next"]],
+    ["claim", "destination", ["claim", "q1"]],
+    ["relay-answer", "actor", ["relay-answer", "q1", "--attributed-to", "person@external", "--channel", "fixture", "--text", "yes"]],
+    ["resolve", "actor", ["resolve", "q1", "--decision", "yes"]],
+  ] as const)("unbound %s explains the actor and the person's answer route when relevant", async (verb, flag, argv) => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "");
     vi.stubEnv("RIGGED_SESSION_NAME", "");
-    for (const [flag, argv] of [["actor", ["update", "q1", "--note", "x", "--actor", "me@rig"]], ["from", ["handoff", "q1", "--to", "bob@rig", "--body", "next"]],
-      ["destination", ["claim", "q1"]]] as const) {
-      errors.length = 0;
-      process.exitCode = undefined;
-      const { deps, calls } = makeDeps();
-      await createProgram({ queueDeps: deps }).parseAsync(["node", "rig", "queue", ...argv]);
-      expect(process.exitCode, argv[0]).toBe(1);
-      expect(calls, argv[0]).toEqual([]);
-      const text = errors.join("\n");
-      expect(text, argv[0]).toContain("OPENRIG_SESSION_NAME is not set");
-      expect(text, argv[0]).toContain(`--${flag} is ignored`);
-      expect(text, argv[0]).not.toContain("is required when OPENRIG_SESSION_NAME is not set");
+    const { deps, calls } = makeDeps();
+    await createProgram({ queueDeps: deps }).parseAsync(["node", "rig", "queue", ...argv]);
+    expect(process.exitCode).toBe(1);
+    expect(calls).toEqual([]);
+    const text = errors.join("\n");
+    expect(text).toContain("OPENRIG_SESSION_NAME is not set");
+    expect(text).toContain(`--${flag} is ignored`);
+    expect(text).not.toContain("is required when OPENRIG_SESSION_NAME is not set");
+    if (verb === "relay-answer" || verb === "resolve") {
+      expect(text).toContain("person-bound MCP route");
+      expect(text).toContain("docs/reference/hosted-members.md");
+      expect(text).toContain("answer as yourself");
+      expect(text).toContain("the app, or the TUI");
+      expect(text).toContain("Run this from a managed seat.");
+      expect(text).not.toContain("set OPENRIG_SESSION_NAME");
     }
   });
 
