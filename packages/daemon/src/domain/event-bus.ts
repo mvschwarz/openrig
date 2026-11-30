@@ -144,7 +144,14 @@ export class EventBus {
   withNotifyEnvelope<T>(callback: (register: NotifyRegister) => T): T {
     if (this.activeEnvelope) {
       const envelope = this.activeEnvelope;
-      return this.discardOnThrow(() => callback((token) => envelope.registered.add(token)));
+      const queuedBefore = this.pendingTransient.length;
+      try {
+        return this.discardOnThrow(() => callback((token) => envelope.registered.add(token)));
+      } catch (err) {
+        // The savepoint rolled back: drop the transients it published, as the outer envelope does.
+        this.pendingTransient.length = queuedBefore;
+        throw err;
+      }
     }
 
     const envelope: ActiveEnvelope = { persisted: new Set(), registered: new Set() };

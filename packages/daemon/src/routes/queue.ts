@@ -1119,8 +1119,10 @@ export function queueRoutes(): Hono {
               ...(item.parkWarning ? { parkWarning: item.parkWarning } : {}),
             };
             const requestedBlocker = typeof body.blockedOn === "string" ? body.blockedOn : null;
+            // Only a live one-shot timer confirms --wake-after: a re-park can replace it with a repeating timer
+            // (owned by the stuck sweep) on the same blocker and interval before this snapshot.
             const timerConfirmed = body.wakeAfterSeconds == null
-              || (snapshot.wake?.kind === "timer" && snapshot.wake.live
+              || (snapshot.wake?.kind === "timer" && snapshot.wake.live && snapshot.wake.recoveryOwner === undefined
                 && snapshot.wake.intervalSeconds === body.wakeAfterSeconds);
             parkConfirmed = item.createWarning?.code !== "qitem_body_not_saved"
               && responseItem.state === "blocked"

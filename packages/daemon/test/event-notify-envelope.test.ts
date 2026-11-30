@@ -203,6 +203,19 @@ describe("W2b exact-set notify envelope", () => {
     expect(first.map((event) => event.qitemId)).toEqual(second.map((event) => event.qitemId));
   });
 
+  it("drops a transient published inside a nested envelope that rolls back", () => {
+    const seen: string[] = [];
+    bus.subscribe((event) => { if (event.type === "view.changed") seen.push(event.viewName); });
+    bus.withNotifyEnvelope((register) => {
+      register(persisted("outer"));
+      expect(() => bus.withNotifyEnvelope(() => {
+        bus.publishTransient({ type: "view.changed", viewName: "rolled_back", cause: "test" });
+        throw new Error("abort inner");
+      })).toThrow("abort inner");
+    });
+    expect(seen).toEqual(["outer"]);
+  });
+
   it("fails a validation that examined zero envelope transactions", () => {
     expect(() => bus.assertNotifyEnvelopeExercised()).toThrow(/zero notify envelope transactions/i);
     bus.withNotifyEnvelope(() => undefined);

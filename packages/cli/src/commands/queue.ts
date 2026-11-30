@@ -70,6 +70,8 @@ interface DeliveryResultBase {
   /** A blocked create whose reply was lost and whose row was read back by its ID: the receipt is as
    *  recorded and may come from an earlier attempt with this ID. */
   recovered?: true;
+  /** The recovered row's receipt couldn't be read again: the result is the receipt the read-back row recorded. */
+  refreshFailed?: true;
 }
 
 /** The gateway (Slack connector) owns delivery; its ledger is the receipt. */
@@ -114,6 +116,8 @@ export interface DeliveryVerifyTarget {
   existingRow?: boolean;
   /** A blocked create's row came from the read-back after its reply was lost, not from the create's reply. */
   recovered?: boolean;
+  /** That read-back row: when the receipt can't be read again, the result reports from it. */
+  recoveredRow?: QueueRow;
 }
 
 type QueueRow = Record<string, unknown>;
@@ -308,8 +312,18 @@ export async function waitForDeliveryOutcome(
       if (response.status !== 200) throw new Error(`receipt lookup returned HTTP ${response.status}`);
       row = response.data ?? {};
     } catch (error) {
+      const reason = `delivery receipt could not be read: ${(error as Error).message}`;
+      // A recovered blocked create already holds the row its read-back returned: report the receipt that row recorded,
+      // still flagged as recovered, and say the refresh failed, rather than classify an empty row.
+      if (target.parked === true && target.recovered === true && target.recoveredRow) {
+        const recorded = target.recoveredRow;
+        const result = await waitForDeliveryOutcome({ get: async () => ({ status: 200, data: recorded }) } as unknown as Pick<DaemonClient, "get">,
+          qitemId, { ...deps, timeoutMs: 0 }, { ...target, recoveredRow: undefined });
+        return { ...result, refreshFailed: true, detail: `${result.detail ?? ""} The receipt couldn't be read again (${reason}); this is the receipt the read-back row recorded.`.trim(),
+          nextAction: `rig queue show ${qitemId} --json` };
+      }
       return unreadableDeliveryResult(qitemId, target.destinationSession ?? stringField(row, "destinationSession"), row,
-        `delivery receipt could not be read: ${(error as Error).message}`, target.parked === true);
+        reason, target.parked === true);
     }
     const destination = target.destinationSession ?? stringField(row, "destinationSession");
     const timedOut = now() - started >= timeoutMs;
@@ -1733,7 +1747,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             const createdId = typeof created.qitemId === "string" ? created.qitemId : null;
             const delivery = createdId
               ? await waitForDeliveryOutcome(createReceiptReader(deps, client, hostResolved.hostId, qitemId, sent), createdId, deps.deliveryVerify, { destinationSession: hostResolved.destination,
-                nudge: requestNudge, parked: parkRequested, existingRow: parkRequested && isAbsorbedParkedRetry(created), recovered: recovered !== undefined })
+                nudge: requestNudge, parked: parkRequested, existingRow: parkRequested && isAbsorbedParkedRetry(created), recovered: recovered !== undefined,
+                ...(recovered !== undefined ? { recoveredRow: created } : {}) })
               : unreadableDeliveryResult(null, hostResolved.destination, {}, "create response did not include a qitem id; delivery cannot be correlated");
             await printWriteResult(client, opts.json ?? false, { ...created, qitemId: createdId, persisted: true, delivery }, status, resultReceipt);
             return;

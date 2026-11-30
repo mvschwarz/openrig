@@ -137,6 +137,34 @@ describe("queue routes", () => {
       advisories: [expect.objectContaining({ code: "park_without_wake" })] });
   });
 
+  it("does not confirm a repeating timer that replaced the one-shot timer before the create response", async () => {
+    // A re-park after the create commits swaps the requested one-shot timer for a repeating one on the same blocker and interval.
+    let replacedWithRepeating = false;
+    bus.subscribe((event) => {
+      if (event.type !== "queue.created" || event.qitemId !== "qitem-create-repeating-timer" || replacedWithRepeating) return;
+      queueRepo.update({ qitemId: event.qitemId, actorSession: "worker@rig", state: "blocked",
+        blockedOn: "external:condition", wakeAfterSeconds: 90, wakeMaxSeconds: 360 });
+      replacedWithRepeating = queueRepo.getParkSnapshot(event.qitemId).wake?.recoveryOwner === "queue-stuck-sweep";
+    });
+
+    const response = await app.request("/api/queue/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig" },
+      body: JSON.stringify({
+        qitemId: "qitem-create-repeating-timer",
+        destinationSession: "worker@rig",
+        body: "Wait for the timer",
+        blockedOn: "external:condition",
+        wakeAfterSeconds: 90,
+        nudge: false,
+      }),
+    });
+
+    expect(replacedWithRepeating).toBe(true);
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({ state: "blocked", blockedOn: "external:condition", parkWarning: { code: "qitem_park_not_confirmed" } });
+  });
+
   it("does not confirm a stopped timer in the create response", async () => {
     const getParkSnapshot = queueRepo.getParkSnapshot.bind(queueRepo);
     let suppliedLiveTimer = false;
