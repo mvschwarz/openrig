@@ -13,7 +13,6 @@ import { shellQuote } from "../cross-host-executor.js";
 import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
-import { CONVERSATION_KEY_TAG_PREFIX, conversationKey, conversationKeyTag } from "@openrig/daemon/conversation-key";
 import { omittedReadField, readView } from "../read-view.js";
 import { buildWriteReceipt, compactOutputEnabled, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
@@ -44,9 +43,13 @@ export interface DeliveryVerifyDeps {
 /** Tags a caller gave for a row, less any `conversation-key:` tag: that key is OpenRig's own record of which conversation
  *  handed work over (slice 15), which the openrig plugin's hooks read, so only the key this command derives is recorded. A
  *  given one (another conversation's, copied off a row) is dropped, never refused. */
-function withoutConversationKeys(tags: string[]): string[] {
-  return tags.filter((tag) => !tag.startsWith(CONVERSATION_KEY_TAG_PREFIX));
+function withoutConversationKeys(tags: string[], prefix: string): string[] {
+  return tags.filter((tag) => !tag.startsWith(prefix));
 }
+
+/** The conversation key lives in the hook bridge script, about 60 KB of CommonJS that Node reads for its exports at every
+ *  load. Only the verbs that record or drop a key load it, so `rig queue list` and `rig queue show` start without it. */
+const conversationKeys = () => import("@openrig/daemon/conversation-key");
 
 export interface QueueDeps extends StatusDeps {
   deliveryVerify?: DeliveryVerifyDeps;
@@ -1169,13 +1172,15 @@ function resolveCurrentSession(explicit: string | undefined, optionName: string)
 
 /** For a verb whose actor is the seat's own identity (the X-OpenRig-Session header the CLI sets from managed identity),
  *  where the named flag is deprecated and ignored: the error names what actually sets the actor, never the flag. */
-function requireSeatSession(ignoredFlag: string): string | undefined {
+function requireSeatSession(ignoredFlag: string, personAnswer = false): string | undefined {
   const session = resolveSenderSession();
   if (session) return session;
 
-  console.error(`OPENRIG_SESSION_NAME is not set, so there's no seat to act as, and reconciled tmux pane metadata does not resolve one. Run this from a managed seat, or set ` +
-    `OPENRIG_SESSION_NAME to the seat's session name (for example dev-impl@my-rig). --${ignoredFlag} is ignored: the ` +
-    "actor is the seat's own identity.");
+  console.error(`OPENRIG_SESSION_NAME is not set, so there's no seat to act as, and reconciled tmux pane metadata does not resolve one. Run this from a managed seat. --${ignoredFlag} is ignored: the ` +
+    "actor is the seat's own identity." +
+    (personAnswer ? " If the ask is addressed to you as a person, answer as yourself through an MCP connection bound to you " +
+      "(see 'A person answering the team's questions through their assistant' in docs/reference/hosted-members.md), " +
+      "the TUI (rig tui, then attention) or Steering." : ""));
   process.exitCode = 1;
   return undefined;
 }
@@ -1491,8 +1496,9 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
       // openrig plugin's hooks find it in OpenRig's own record and wake the conversation when a task arrives there. No key
       // (not run from Claude Code or Codex), no tag: nothing wakes, and no other conversation reads the address.
       const local = hostResolved.hostId === undefined || hostResolved.hostId === "local";
-      const key = opts.returnRoute?.trim() === "auto" && local ? (deps.conversationKey ?? conversationKey)() : null;
-      const merged = [...withoutConversationKeys([...fromFlags, ...fromTagsArg]), ...(key ? [conversationKeyTag(key)] : [])];
+      const keys = await conversationKeys();
+      const key = opts.returnRoute?.trim() === "auto" && local ? (deps.conversationKey ?? keys.conversationKey)() : null;
+      const merged = [...withoutConversationKeys([...fromFlags, ...fromTagsArg], keys.CONVERSATION_KEY_TAG_PREFIX), ...(key ? [keys.conversationKeyTag(key)] : [])];
       const seen = new Set<string>();
       const dedupedTags = merged.filter((t) => { if (seen.has(t)) return false; seen.add(t); return true; });
       const tags = dedupedTags.length > 0 ? dedupedTags : undefined;
@@ -1862,7 +1868,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
     .option("--answered-at <iso>", "When the person answered, only if known")
     .option("--json", "JSON output for agents")
     .action(async (qitemId: string, opts: { attributedTo: string; channel: string; text: string; questionId?: string; optionId?: string; answeredAt?: string; json?: boolean }) => {
-      if (!requireSeatSession("actor")) return;
+      if (!requireSeatSession("actor", true)) return;
       const { json, ...submission } = opts;
       await withClient(getDeps(), async (client) => {
         const res = await client.post<{ replyQitemId: string | null; unanswered: string[] }>(`/api/queue/${encodeURIComponent(qitemId)}/relayed-answer`, submission);
@@ -1988,7 +1994,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       // P21: the resolver is DERIVED from the seat env (X-OpenRig-Session, stamped by DaemonClient) —
       // --actor is deprecated + ignored. The pre-check verifies the env (the header source); else the
       // daemon returns 400 actor_required (no seat identity to record; P18 retired the 401 refusal).
-      if (!requireSeatSession("actor")) return;
+      if (!requireSeatSession("actor", true)) return;
       const deps = getDeps();
       const bearer = opts.bearer ?? process.env.OPENRIG_AUTH_BEARER_TOKEN;
       await withClient(deps, async (client) => {
@@ -2083,7 +2089,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       const explicitTags = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
       const gateTags = opts.gate ? [`gate:${opts.gate}`] : [];
       // The new item keeps the work's return route, so it takes no conversation's key from here (only OpenRig records one).
-      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags]);
+      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags], (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX);
       const seenTags = new Set<string>();
       const dedupedTags = mergedTags.filter((t) => { if (seenTags.has(t)) return false; seenTags.add(t); return true; });
       const tags = dedupedTags.length > 0 ? dedupedTags : undefined;
@@ -2191,7 +2197,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       const explicitTags = opts.tags ? opts.tags.split(",").map((s) => s.trim()).filter(Boolean) : [];
       const gateTags = opts.gate ? [`gate:${opts.gate}`] : [];
       // The new item keeps the work's return route, so it takes no conversation's key from here (only OpenRig records one).
-      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags]);
+      const mergedTags = withoutConversationKeys([...gateTags, ...explicitTags], (await conversationKeys()).CONVERSATION_KEY_TAG_PREFIX);
       const seenTags = new Set<string>();
       const dedupedTags = mergedTags.filter((t) => { if (seenTags.has(t)) return false; seenTags.add(t); return true; });
       const tags = dedupedTags.length > 0 ? dedupedTags : undefined;
