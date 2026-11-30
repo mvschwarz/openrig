@@ -600,8 +600,11 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
           `${observation} ${namedIds.length} open ` +
           `obligation${namedIds.length === 1 ? "" : "s"}: ${namedIds.join(", ")}. ` +
           `Resume the work or update each row honestly (close, park-with-wake, or hand off). ` +
-          `If you're waiting on a person's answer, don't ask again; hold the row with rig queue block <id> --on <who> --wake-after <duration> ` +
-          `(a hold on a person also needs --summary and --evidence-ref unless the row has them). ` +
+          `If you're waiting on a person's answer to a question you sent them as a row, don't ask again: read that question first ` +
+          `(rig queue show <question id>), and if it's answered, carry on with their words; otherwise hold the row on that question with ` +
+          `rig queue block <id> --on <question id> --wake-after <duration>, so their answer resumes it and the timer is only a backstop. ` +
+          `Hold on a person's own address (--on <who>) only to ask a registered person you haven't asked yet; that hold also needs ` +
+          `--summary and --evidence-ref unless the row has them. ` +
           `After a recorded delivery to this occupant, this check waits for your rows to change. An interrupted or unconfirmed attempt may repeat; interactive-prompt recovery stays with the wake-or-escalate ladder. ` +
           `Held rows stay listed in rig view show held; for a claimed in-progress row, the wake-or-escalate ladder also retries a failed wake.` +
           (!last ? "" :

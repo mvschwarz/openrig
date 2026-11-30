@@ -430,6 +430,8 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     expect(decided.structuredContent).toMatchObject({ ok: true, state: "answered", optionId: "allow",
       native: { answeredAs: "relayed", by: first.askedOf, reported: "yes",
         message: `Allowed once: ${first.askedOf} relayed this as the person's answer (unconfirmed: OpenRig didn't get this answer from them). ${first.askedOf} reports they said: "yes"` } });
+    // The seat's hook reads that decision on the ask itself: no row, and so no wake, goes back to the seat for it.
+    expect((db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE reply_to = ?").get(first.askId) as { n: number }).n).toBe(0);
     // Another conversation's server can't take this conversation's address: it decides as before, outside a seat.
     const second = await ask("invocation-2");
     expect((await other.callTool({ name: "rig_seat_decide_permission", arguments: { askId: second.askId, option: "deny", reason: "not this one" } })).structuredContent)
@@ -475,6 +477,20 @@ describe("MCP queue tools on the daemon's queue routes", () => {
     expect(repo.getById(question.qitemId)).toMatchObject({ state: "done", resolution: "Yes, exclude all four" });
     expect(repo.listTransitions(question.qitemId).slice(-2).map((t) => t.actorSession)).toEqual([address, address]);
     expect(repo.getById(work.qitemId)?.state).toBe("pending");
+    // That release is the seat's return: no row is added beside it.
+    const answersTo = (id: string) => repo.list({ limit: 100 }).filter((row) => row.replyTo === id);
+    expect(answersTo(question.qitemId)).toHaveLength(0);
+
+    // A question nothing waits on goes back to the seat that asked, as one row with the words it was closed with, when the
+    // conversation closes it with the same tools.
+    const unparked = await repo.create({ sourceSession: "dev-build@team", destinationSession: address, body: "Which author should the commit use?" });
+    expect((await mine.callTool({ name: "rig_queue_claim", arguments: { qitemId: unparked.qitemId } })).isError).toBeFalsy();
+    expect((await mine.callTool({ name: "rig_queue_update",
+      arguments: { qitemId: unparked.qitemId, state: "done", closureReason: "no-follow-on", resolution: "Sam Rivera" } })).isError).toBeFalsy();
+    const [reply, ...more] = answersTo(unparked.qitemId);
+    expect(more).toHaveLength(0);
+    expect(reply).toMatchObject({ sourceSession: address, destinationSession: "dev-build@team", state: "pending" });
+    expect(reply!.body!.split("\n\n---\n")[0]).toBe("Sam Rivera");
   });
 
   /** The plugin's stdio server in a conversation whose key is `key`, as `rig mcp serve` derives it. */

@@ -54,7 +54,11 @@ a person's address. When you finish work that has a `returnRoute` yourself, send
 as a task before you close it: a close by itself doesn't reach that conversation.
 When the team's work needs something only the person can give (a choice that's theirs to make,
 such as a commit identity), ask them with a question row to that return address before you hold the
-work, and say what's waiting on them. Don't hold it silently or decide it for them.
+work, and say what's waiting on them. Hold the work on that question
+(`rig queue block <work id> --on <question id>`), never on their address: when their agent records
+their answer, it closes the question, and that wakes you. If the block is refused because they've
+already answered, read their answer on the question and carry on. Don't hold it silently or decide
+it for them.
 
 A registered person who writes to you (a row from their `<id>@external` address,
 however it reached you) is one of the people you work for. Answer them where
