@@ -11,6 +11,8 @@ import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { PiUsageEntriesStore, validPiUsageFact } from "../src/domain/pi-usage-entries-store.js";
 import { extractPiUsageFacts } from "../src/domain/pi-usage-facts.js";
 import { claudeContextTokens, readObservedCompactions, recordPiCompactions, AFTER_BASIS_CLAUDE } from "../src/domain/compaction-observations.js";
+import { Hono } from "hono";
+import { activityRoutes } from "../src/routes/activity.js";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
@@ -121,6 +123,42 @@ describe("observed compactions (#4219)", () => {
       expect(r.occupants[0].count).toBe(1);
       expect(r.occupants[0].observations[0]).toMatchObject({ tokensBefore: 120000, tokensAfter: 23100 });
       expect(r.occupants[0].observations[0].afterBasis).toContain("may_include_restore_work");
+    });
+
+    it("a later post carrying only the next assistant turn settles tokens_after of the earlier compaction", () => {
+      post(entries.slice(0, 2));
+      post([entries[2]!]);
+      const r = readObservedCompactions(db, nodeId, "pi") as any;
+      expect(r.occupants[0].count).toBe(1);
+      expect(r.occupants[0].observations[0].tokensAfter).toBe(23100);
+    });
+
+    it("reads unknown, not none, until the seat has reported any Pi usage fact; known counts say they are a lower bound", () => {
+      expect(readObservedCompactions(db, nodeId, "pi")).toEqual({ status: "unknown", reader: null, reason: "pi_usage_facts_not_reported" });
+      post([entries[0]!]);
+      expect(readObservedCompactions(db, nodeId, "pi")).toMatchObject({ status: "known", occupants: [], lowerBound: expect.stringContaining("without usage") });
+    });
+
+    it("POST /pi-usage records own compaction entries only, with tokensBefore, once", async () => {
+      const hono = new Hono();
+      hono.use("*", async (c, next) => {
+        c.set("agentActivityStore" as never, { resolveSession: () => ({ sessionId: "sid", rigId: "r", nodeId, sessionName: "p@r", runtime: "pi" }) } as never);
+        c.set("activityHookToken" as never, "tok" as never);
+        c.set("sessionRegistry" as never, { db } as never);
+        await next();
+      });
+      hono.route("/api/activity", activityRoutes);
+      const own = extractPiUsageFacts(entries, { createdAt: "2026-04-24T09:00:00.000Z", parentSession: null }).facts;
+      const inherited = extractPiUsageFacts([{ ...entries[1], id: "c0", timestamp: "2026-04-24T10:00:00.000Z" }],
+        { createdAt: "2026-04-24T11:30:00.000Z", parentSession: "/p.jsonl" }).facts;
+      const post = (facts: unknown[]) => hono.request("/api/activity/pi-usage", { method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer tok" },
+        body: JSON.stringify({ sessionName: "p@r", nodeId, generation: "g1", piSessionId: "ps", facts }) });
+      expect((await post([...own, ...inherited])).status).toBe(200);
+      expect((await post([...own, ...inherited])).status).toBe(200); // a replay
+      const r = readObservedCompactions(db, nodeId, "pi") as any;
+      expect(r.occupants[0].count).toBe(1);
+      expect(r.occupants[0].observations[0]).toMatchObject({ tokensBefore: 120000, tokensAfter: 23100 });
     });
 
     it("a compaction entry without tokensBefore reads unknown, not 0", () => {

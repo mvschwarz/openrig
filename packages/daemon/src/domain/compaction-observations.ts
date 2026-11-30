@@ -26,7 +26,7 @@ export interface CompactionObservation {
 }
 
 export type ObservedCompactionsStatus =
-  | { status: "known"; reader: CompactionSource; occupants: Array<{ occupantGeneration: string | null; count: number; observations: CompactionObservation[] }> }
+  | { status: "known"; reader: CompactionSource; /** Set when the count can miss compactions the runtime did report. */ lowerBound?: string; occupants: Array<{ occupantGeneration: string | null; count: number; observations: CompactionObservation[] }> }
   | { status: "unknown"; reader: null; reason: string };
 
 /** Context tokens of a Claude statusline `current_usage` sample (input + cache creation + cache read); null when any
@@ -44,8 +44,13 @@ export function claudeContextTokens(currentUsage: unknown): number | null {
   return total > 0 ? total : null;
 }
 
+const tableSeen = new WeakSet<Database>();
+/** The table ships in a migration, so once seen it stays; checked once per database, not on every context sample. */
 function hasTable(db: Database): boolean {
-  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compaction_observations'").get();
+  if (tableSeen.has(db)) return true;
+  const present = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compaction_observations'").get();
+  if (present) tableSeen.add(db);
+  return present;
 }
 
 /** Record one observed compaction once (a replay of the same source key changes nothing). Never throws: the record is
@@ -99,14 +104,15 @@ export function settleClaudeCompactionAfter(db: Database, nodeId: string, sample
 /** Pi: a persisted `compaction` entry. `tokensAfter` is the prompt size of the first assistant turn stored after it. */
 export function recordPiCompactions(db: Database, input: { seatSession: string; nodeId: string | null; generation: string | null; piSessionId: string;
   compactions: Array<{ entryId: string; entryTimestamp: string; tokensBefore: number | null }> }, recordedAt: string): void {
-  if (!input.nodeId || input.compactions.length === 0) return;
+  if (!input.nodeId) return;
   try {
     if (!hasTable(db)) return;
     for (const c of input.compactions) {
       recordCompactionObservation(db, { nodeId: input.nodeId, generation: input.generation, runtime: "pi", source: "pi_compaction_entry",
         sourceKey: `pi:${input.piSessionId}:${c.entryId}`, observedAt: c.entryTimestamp, tokensBefore: c.tokensBefore }, recordedAt);
     }
-    // Settle any Pi compaction of this session still without an after reading from the stored assistant turns.
+    // Settle any Pi compaction of this session still without an after reading from the stored assistant turns. This
+    // runs on every post: the turn that answers a compaction usually arrives in a later post than the entry itself.
     const waiting = db.prepare("SELECT id, source_key, observed_at FROM compaction_observations WHERE node_id = ? AND source = 'pi_compaction_entry' AND tokens_after IS NULL AND source_key LIKE ?")
       .all(input.nodeId, `pi:${input.piSessionId}:%`) as Array<{ id: number; source_key: string; observed_at: string }>;
     const turn = db.prepare(`SELECT entry_timestamp, input_tokens + cache_read_tokens + cache_write_tokens AS prompt FROM pi_usage_entries
@@ -125,6 +131,13 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
   if (!reader) return { status: "unknown", reader: null, reason: runtime === "codex" ? "codex_signal_not_confirmed" : "runtime_not_integrated" };
   try {
     if (!hasTable(db)) return { status: "unknown", reader: null, reason: "record_unavailable" };
+    // Pi compactions arrive through the usage-facts pipeline, which is off unless the seat runs with it: without any
+    // stored Pi usage fact for the seat, "none" would be a false zero, so it reads unknown.
+    if (reader === "pi_compaction_entry") {
+      const reporting = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pi_usage_entries'").get()
+        && db.prepare("SELECT 1 FROM pi_usage_entries WHERE node_id = ? LIMIT 1").get(nodeId);
+      if (!reporting) return { status: "unknown", reader: null, reason: "pi_usage_facts_not_reported" };
+    }
     const rows = db.prepare(`SELECT occupant_generation AS gen, observed_at, source, tokens_before, tokens_after, after_at, after_basis
       FROM compaction_observations WHERE node_id = ? AND source = ? ORDER BY observed_at ASC, id ASC`).all(nodeId, reader) as Array<{
       gen: string | null; observed_at: string; source: CompactionSource; tokens_before: number | null; tokens_after: number | null; after_at: string | null; after_basis: string | null }>;
@@ -134,6 +147,8 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
       list.push({ observedAt: r.observed_at, source: r.source, tokensBefore: r.tokens_before, tokensAfter: r.tokens_after, afterAt: r.after_at, afterBasis: r.after_basis });
       byGen.set(r.gen, list);
     }
-    return { status: "known", reader, occupants: [...byGen].map(([occupantGeneration, observations]) => ({ occupantGeneration, count: observations.length, observations })) };
+    return { status: "known", reader,
+      ...(reader === "pi_compaction_entry" ? { lowerBound: "Pi compaction entries without usage are not counted" } : {}),
+      occupants: [...byGen].map(([occupantGeneration, observations]) => ({ occupantGeneration, count: observations.length, observations })) };
   } catch { return { status: "unknown", reader: null, reason: "record_unavailable" }; }
 }
