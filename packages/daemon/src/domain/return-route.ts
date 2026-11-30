@@ -5,6 +5,7 @@ import type Database from "better-sqlite3";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
 import { CONVERSATION_KEY_TAG_PREFIX } from "../conversation-key-surface.js";
+import { ISSUED_ADDRESS_HASH_LENGTH, RETURN_ROUTE_RIG } from "./issued-conversation-address.js";
 
 /** How a row's return route was established:
  *  - `issued`: OpenRig issued it for this create (or earlier, to the conversation this create names by its key), and the
@@ -16,15 +17,13 @@ import { CONVERSATION_KEY_TAG_PREFIX } from "../conversation-key-surface.js";
 export type ReturnRouteBasis = "issued" | "issued-actor" | "caller" | "named" | "inherited";
 export const RETURN_ROUTE_BASES: readonly ReturnRouteBasis[] = ["issued", "issued-actor", "caller", "named", "inherited"];
 
-/** The rig an issued conversation address names: the kernel's, as the rigs skill's agreed addresses do. Nothing is launched
- *  or written for it; the queue takes tasks for any canonical address. */
-export const RETURN_ROUTE_RIG = "kernel";
+export { RETURN_ROUTE_RIG } from "./issued-conversation-address.js";
 
 /** The address `--return-route auto` issues for one create. It's derived from the create's own id, so an exact retry (the
  *  CLI's `--id`) and a restarted daemon issue the same address, and two creates never share one, unless they're one
  *  conversation's (`conversationIssuedAddress`). */
 export function issuedReturnAddress(qitemId: string): string {
-  return `conversation-${createHash("sha256").update(qitemId).digest("hex").slice(0, 12)}@${RETURN_ROUTE_RIG}`;
+  return `conversation-${createHash("sha256").update(qitemId).digest("hex").slice(0, ISSUED_ADDRESS_HASH_LENGTH)}@${RETURN_ROUTE_RIG}`;
 }
 
 /** A `conversation-key:` tag: the key of a person's own conversation (Claude Code or Codex), which only OpenRig writes,

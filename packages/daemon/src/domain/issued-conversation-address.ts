@@ -1,5 +1,18 @@
 import type Database from "better-sqlite3";
 
+/** The rig an issued conversation address names: the kernel's, as the rigs skill's agreed addresses do. Nothing is launched
+ *  or written for it; the queue takes tasks for any canonical address. */
+export const RETURN_ROUTE_RIG = "kernel";
+/** How many hex characters of the create's hash an issued address carries (return-route.ts's issuedReturnAddress). */
+export const ISSUED_ADDRESS_HASH_LENGTH = 12;
+const ISSUED_ADDRESS_SHAPE = new RegExp(`^conversation-[0-9a-f]{${ISSUED_ADDRESS_HASH_LENGTH}}@${RETURN_ROUTE_RIG}$`);
+
+/** Whether an address has the shape of every address OpenRig issues (`conversation-<hash>@kernel`). Any other name, such as
+ *  a seat's, was never issued, so a caller can skip reading the queue for it. */
+export function hasIssuedAddressShape(address: string): boolean {
+  return ISSUED_ADDRESS_SHAPE.test(address);
+}
+
 /** Whether OpenRig issued this address to a person's own conversation on this daemon: a row records it as its `issued` or
  *  `issued-actor` return route (one carried from another host keeps that host in its route, so it never matches). Nothing
  *  pushes work there; the conversation reads its own queue. False when no row records it, or the record can't be read. */
