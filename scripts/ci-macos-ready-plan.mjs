@@ -62,29 +62,35 @@ export function planMacosPackageTests(eventName, event) {
 
 const ACTIVE = ["queued", "in_progress", "waiting", "pending", "requested"];
 
-// A maintainer's approval GitHub now reports against `head`: one reviewer's latest decisive review. Reviews come in
-// chronological order. Which head it was given on is a separate question (reviewRunWindow).
-export function approvalOfHead(reviews, head) {
+// The maintainers' approvals GitHub now reports against `head`: each reviewer's latest decisive review, if it's one.
+// Reviews come in chronological order. Which head each was given on is a separate question, asked of each on its
+// own, so an approval that can't be tied to the head never hides another that can.
+export function approvalsOfHead(reviews, head) {
   const latest = new Map();
   for (const review of reviews) {
     const state = String(review?.state ?? "").toUpperCase();
     if (DECISIVE.has(state) && review.user?.id != null) latest.set(review.user.id, { ...review, state });
   }
-  return [...latest.values()].find(review => review.state === "APPROVED" && COUNTING_ASSOCIATIONS.has(review.author_association)
+  return [...latest.values()].filter(review => review.state === "APPROVED" && COUNTING_ASSOCIATIONS.has(review.author_association)
     && review.commit_id === head);
 }
 
+// A heuristic, not a GitHub latency guarantee: a run created later than this (or never) leaves the approval untied.
 export const REVIEW_RUN_WINDOW_MS = 60_000;
 
 // When the approval's own pull_request_review run was created: from its submission, for a minute or until the same
-// reviewer's next review, whichever comes first, so another review's run can't stand in for it.
+// reviewer's next review on this pull request, whichever comes first. A previous review by the same reviewer within
+// the minute before makes it ambiguous, because that review's run could be created late, inside this window.
 export function reviewRunWindow(reviews, approved) {
   const from = Date.parse(approved?.submitted_at);
   if (!Number.isFinite(from)) return undefined;
   const at = reviews.findIndex(review => review.id === approved.id);
-  const next = reviews.slice(at + 1).find(review => review.user?.id === approved.user?.id);
-  const nextAt = Date.parse(next?.submitted_at);
-  return { from, to: Math.min(from + REVIEW_RUN_WINDOW_MS, Number.isFinite(nextAt) ? nextAt : Infinity) };
+  const mine = review => review.user?.id === approved.user?.id;
+  const next = reviews.slice(at + 1).find(mine);
+  const previous = reviews.slice(0, Math.max(at, 0)).filter(mine).at(-1);
+  const nextAt = Date.parse(next?.submitted_at), previousAt = Date.parse(previous?.submitted_at);
+  return { from, to: Math.min(from + REVIEW_RUN_WINDOW_MS, Number.isFinite(nextAt) ? nextAt : Infinity),
+    ambiguous: !!previous && !(previousAt < from - REVIEW_RUN_WINDOW_MS) };
 }
 
 // Kept in this workflow's planner: GitHub's native per-head queue owns ordering, not another scheduler.
@@ -97,8 +103,9 @@ export async function reconcileMacosPackageTests(eventName, event, runId, api, l
   const head = plan.eligible ? plan.head : event.pull_request.head.sha;
   const number = event.pull_request.number;
   const current = await api(`/actions/runs/${runId}`);
-  // Fork runs may omit pull_requests. The current event binds its own run; peers also need the workflow's immutable
-  // PR-number title: one fork branch can open PRs against different bases. Unmarked legacy peers stay unknown.
+  // Fork runs may omit pull_requests. The current event binds its own run; peers also need the PR-number title this
+  // workflow gives a run it starts: one fork branch can open PRs against different bases. A held run carries the
+  // pull request's own title instead, and unmarked legacy peers stay unknown too.
   const forkRepo = event.pull_request.head?.repo?.full_name;
   const fromFork = !!forkRepo && !!event.repository?.full_name && forkRepo !== event.repository.full_name;
   const isThisPR = run => run.workflow_id === current.workflow_id && RUN_EVENTS.includes(run.event)
@@ -126,29 +133,48 @@ export async function reconcileMacosPackageTests(eventName, event, runId, api, l
     list(`/actions/workflows/${current.workflow_id}/runs?event=${runEvent}&${query}`, "workflow_runs")))).flat();
   if (pullRequestRun) {
     const reviews = await list(`/pulls/${number}/reviews`);
-    const approved = approvalOfHead(reviews, head);
-    if (!approved) return placeholder(`no maintainer approval of ${head} is on record; approve the head, then approve or re-run this run`);
-    const window = reviewRunWindow(reviews, approved);
-    if (!window) return placeholder(`approval ${approved.id} has no submission time`);
-    // The approval's own review run, matched on what GitHub sets: the reviewer, the time and this pull request. A held
-    // fork run lists no pull request and carries the pull request's title, so its branch and repository bind it.
+    const approvals = approvalsOfHead(reviews, head);
+    if (!approvals.length) return placeholder(`no maintainer approval of ${head} is on record; approve the head, then approve or re-run this run`);
     const seconds = ms => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
-    const range = `${seconds(window.from)}..${seconds(Math.min(window.to, window.from + REVIEW_RUN_WINDOW_MS))}`;
-    const own = (await list(`/actions/workflows/${current.workflow_id}/runs?event=pull_request_review&created=${encodeURIComponent(range)}`,
-      "workflow_runs")).filter(run => {
-      const created = Date.parse(run.created_at);
-      return run.workflow_id === current.workflow_id && run.event === "pull_request_review" && run.actor?.login === approved.user?.login
-        && created >= window.from && created < window.to
-        && (run.pull_requests?.some(pr => pr.number === number) || (fromFork && !run.pull_requests?.length
-          && [forkRepo, event.repository.full_name].includes(run.head_repository?.full_name)
-          && run.head_branch === event.pull_request.head.ref));
-    });
-    const given = [...new Set(own.map(run => run.head_sha))];
-    if (given.length !== 1 || given[0] !== head) {
-      return placeholder(given.length ? `approval ${approved.id} was given on ${given.join(", ")}, not ${head}`
-        : `no run records the head approval ${approved.id} was given on; approve the head again`);
+    let openPulls; // read once, only when a held run has to be told apart from another pull request's
+    // The approval's own review run, matched on what GitHub sets: the reviewer, the time and this pull request. A held
+    // fork run lists no pull request and carries the pull request's title, so its branch binds it, and only when no
+    // other open pull request uses that branch name. Anything ambiguous leaves the approval untied.
+    async function tie(approved) {
+      const window = reviewRunWindow(reviews, approved);
+      if (!window) return `approval ${approved.id} has no submission time`;
+      if (window.ambiguous) return `approval ${approved.id} came within a minute of the same reviewer's previous review`;
+      const range = `${seconds(window.from)}..${seconds(Math.min(window.to, window.from + REVIEW_RUN_WINDOW_MS))}`;
+      const runs = (await list(`/actions/workflows/${current.workflow_id}/runs?event=pull_request_review&created=${encodeURIComponent(range)}`,
+        "workflow_runs")).filter(run => {
+        const created = Date.parse(run.created_at);
+        return run.workflow_id === current.workflow_id && run.event === "pull_request_review" && run.actor?.login === approved.user?.login
+          && created >= window.from && created < window.to
+          && (run.pull_requests?.some(pr => pr.number === number) || (fromFork && !run.pull_requests?.length
+            && [forkRepo, event.repository.full_name].includes(run.head_repository?.full_name)
+            && run.head_branch === event.pull_request.head.ref));
+      });
+      if (runs.length !== 1) {
+        return runs.length ? `approval ${approved.id} has ${runs.length} candidate review runs` : `no run records the head approval ${approved.id} was given on`;
+      }
+      const [own] = runs;
+      if (!own.pull_requests?.length) {
+        openPulls ??= await list("/pulls?state=open");
+        const sameBranch = openPulls.filter(pr => pr.head?.ref === own.head_branch);
+        if (sameBranch.length !== 1 || sameBranch[0].number !== number) {
+          return `approval ${approved.id}'s run lists no pull request, and ${sameBranch.length} open pull requests use its branch`;
+        }
+      }
+      return own.head_sha === head ? { own } : `approval ${approved.id} was given on ${own.head_sha}, not ${head}`;
     }
-    plan = { eligible: true, reason: `approval ${approved.id}, given on the current head ${head}`, head, matrix: MACOS_ENTRIES };
+    const untied = [];
+    for (const approved of approvals) {
+      const result = await tie(approved);
+      if (typeof result === "string") { untied.push(result); continue; }
+      plan = { eligible: true, reason: `approval ${approved.id}, given on the current head ${head} (run ${result.own.id})`, head, matrix: MACOS_ENTRIES };
+      break;
+    }
+    if (!plan.eligible) return placeholder(`${untied.join("; ")}; approve the head again`);
   } else {
     const review = await api(`/pulls/${number}/reviews/${event.review.id}`);
     if (!planMacosPackageTests(eventName, { ...event, review }).eligible) return placeholder("the triggering approval no longer counts");

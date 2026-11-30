@@ -11,7 +11,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { tempDir } from "./owned-test-fixtures.mjs";
 import path from "node:path";
 import YAML from "yaml";
-import { MACOS_ENTRIES, MANUAL_ENTRIES, PLACEHOLDER_CHECK, approvalOfHead, planMacosPackageTests, reconcileMacosPackageTests, reviewRunWindow, githubApi } from "./ci-macos-ready-plan.mjs";
+import { MACOS_ENTRIES, MANUAL_ENTRIES, PLACEHOLDER_CHECK, approvalsOfHead, planMacosPackageTests, reconcileMacosPackageTests, reviewRunWindow, githubApi } from "./ci-macos-ready-plan.mjs";
 
 const ROOT = path.join(import.meta.dirname, "..");
 const WORKFLOWS = path.join(ROOT, ".github", "workflows");
@@ -186,7 +186,8 @@ const run = (id, head = HEAD, extra = {}) => ({ id, run_number: id, run_attempt:
   created_at: new Date(id * 1000).toISOString(), updated_at: new Date(id * 1000).toISOString(), event: "pull_request_review",
   head_sha: head, status: "queued", conclusion: null, pull_requests: [{ number: 7 }], ...extra });
 const passedJobs = () => REQUIRED_MACOS.map(name => ({ name, status: "completed", conclusion: "success" }));
-function fixture({ runs = [], current = run(200), head = HEAD, review = approval().review, reviews = [], jobs = {}, refusal, target } = {}) {
+function fixture({ runs = [], current = run(200), head = HEAD, review = approval().review, reviews = [], jobs = {}, refusal, target,
+  openPulls = [{ number: 7, head: { ref: "feature", repo: { full_name: "contrib/openrig" } } }] } = {}) {
   const calls = [], logs = []; let reads = 0;
   const api = async (path, method = "GET") => {
     calls.push({ path, method });
@@ -208,6 +209,7 @@ function fixture({ runs = [], current = run(200), head = HEAD, review = approval
       return { workflow_runs: selected.slice(offset, offset + 100) };
     }
     if (url.pathname === "/pulls/7/reviews") return reviews.slice(offset, offset + 100);
+    if (url.pathname === "/pulls" && url.searchParams.get("state") === "open") return openPulls.slice(offset, offset + 100);
     const j = url.pathname.match(/^\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs$/);
     if (j) return { jobs: (jobs[Number(j[1])] ?? []).slice(offset, offset + 100) };
     throw new Error("Unexpected API call " + path);
@@ -493,12 +495,62 @@ test("A, then B approved while the pull request conflicted, then A again, never 
   assert.deepEqual(f.posts(), []);
 });
 
+test("an approval that can't be tied to the head doesn't hide another maintainer's approval that can", async () => {
+  // Reviewer 1 approved B; GitHub now reports it against A. Reviewer 2 approved A, and its run records A.
+  const second = reviewAt(250, { user: { id: 2, login: "other" } });
+  for (const [name, runs] of [["reviewer 1's run records another head", [reviewRun(152, OLDER), reviewRun(253, HEAD, { actor: { login: "other" } })]],
+    ["reviewer 1 has no run", [reviewRun(253, HEAD, { actor: { login: "other" } })]]]) {
+    const plan = await planPullRequest({ reviews: [reviewAt(150), second], runs }).result;
+    assert.deepEqual(checks(plan), REQUIRED_MACOS, name);
+    assert.match(plan.reason, /approval 250/, name);
+  }
+});
+
+test("a held run that another open pull request with the same branch could own leaves the approval untied", async () => {
+  // Another held pull request (9) on the same branch name: its review run lists no pull request and names the base
+  // repository, exactly like this one's would.
+  const other = { number: 9, head: { ref: "feature", repo: { full_name: "contrib/openrig" } } };
+  const ours = { number: 7, head: { ref: "feature", repo: { full_name: "contrib/openrig" } } };
+  const onlyTheOther = await planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(253)], openPulls: [ours, other] }).result;
+  assert.deepEqual(checks(onlyTheOther), [PLACEHOLDER_CHECK]);
+  assert.match(onlyTheOther.reason, /2 open pull requests use its branch/);
+  const both = await planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(252), reviewRun(253)], openPulls: [ours, other] }).result;
+  assert.deepEqual(checks(both), [PLACEHOLDER_CHECK]);
+});
+
+test("a branch name another fork reuses leaves a held run's approval untied", async () => {
+  const ours = { number: 7, head: { ref: "feature", repo: { full_name: "contrib/openrig" } } };
+  const reused = { number: 9, head: { ref: "feature", repo: { full_name: "someone-else/openrig" } } };
+  const plan = await planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(253)], openPulls: [ours, reused] }).result;
+  assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK]);
+  // A run that lists this pull request doesn't depend on the branch name.
+  const listed = await planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(253, HEAD, { pull_requests: [{ number: 7 }] })],
+    openPulls: [ours, reused] }).result;
+  assert.deepEqual(checks(listed), REQUIRED_MACOS);
+});
+
+test("a delayed run from the same reviewer's earlier review can't stand in for an approval's own run", async () => {
+  // The reviewer commented at 230 and approved at 250; the comment's run, created late at 253, records the head.
+  const close = [reviewAt(230, { id: 230, state: "COMMENTED" }), reviewAt(250)];
+  const plan = await planPullRequest({ reviews: close, runs: [reviewRun(253)] }).result;
+  assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK]);
+  assert.match(plan.reason, /within a minute of the same reviewer's previous review/);
+  // An earlier review more than a minute before doesn't cloud it.
+  const apart = [reviewAt(150, { id: 150, state: "COMMENTED" }), reviewAt(250)];
+  assert.deepEqual(checks(await planPullRequest({ reviews: apart, runs: [reviewRun(151), reviewRun(253)] }).result), REQUIRED_MACOS);
+});
+
 test("the window for an approval's own run ends at a minute or at the reviewer's next review", () => {
   const reviews = [reviewAt(250), reviewAt(255, { id: 255, user: { id: 2, login: "other" } }), reviewAt(280, { id: 280, state: "COMMENTED" })];
-  assert.deepEqual(reviewRunWindow(reviews, reviews[0]), { from: 250_000, to: 280_000 });
-  assert.deepEqual(reviewRunWindow([reviewAt(250)], reviewAt(250)), { from: 250_000, to: 310_000 });
+  assert.deepEqual(reviewRunWindow(reviews, reviews[0]), { from: 250_000, to: 280_000, ambiguous: false });
+  assert.deepEqual(reviewRunWindow([reviewAt(250)], reviewAt(250)), { from: 250_000, to: 310_000, ambiguous: false });
   assert.equal(reviewRunWindow([reviewAt(250)], reviewAt(250, { submitted_at: "not a time" })), undefined);
-  assert.equal(approvalOfHead([reviewAt(250)], OLDER), undefined);
+  // The same reviewer's previous review within the minute before: its run could be created late, inside this window.
+  const close = [reviewAt(220, { id: 220, state: "COMMENTED" }), reviewAt(250)];
+  assert.equal(reviewRunWindow(close, close[1]).ambiguous, true);
+  const earlier = [reviewAt(150, { id: 150, state: "COMMENTED" }), reviewAt(250)];
+  assert.equal(reviewRunWindow(earlier, earlier[1]).ambiguous, false);
+  assert.deepEqual(approvalsOfHead([reviewAt(250)], OLDER), []);
 });
 
 test("a pull_request run whose head moved, or whose identity doesn't match, never tests", async () => {
