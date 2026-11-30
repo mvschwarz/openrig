@@ -1209,7 +1209,7 @@ describe("queue routes", () => {
         expect((await update(row.qitemId, "c@r", { transitionNote: latest })).status).toBe(200);
         expect((await update(row.qitemId, "b@r", { transitionNote: "holder progress" })).status).toBe(200);
         queueRepo.transitionLog.append({
-          qitemId: row.qitemId, state: "in-progress", actorSession: "daemon@system", transitionNote: "internal audit receipt",
+          qitemId: row.qitemId, state: "in-progress", actorSession: "system:queue-audit", transitionNote: "internal audit receipt",
         });
         const before = queueRepo.listTransitions(row.qitemId);
         expect(await show(row.qitemId)).toMatchObject({
@@ -1267,7 +1267,7 @@ describe("queue routes", () => {
       ["relay failed", "relay-owner-notification-transport-failed "],
       ["Slack posted", "slack-owner-notification-posted "],
       ["Slack failed", "slack-owner-notification-transport-failed "],
-    ])("shows a %s receipt as ambiguous after an outside note", async (scenario, prefix) => {
+    ])("omits a system %s receipt and keeps matching notes ambiguous", async (scenario, prefix) => {
       const row = await create();
       const id = row.qitemId;
       queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
@@ -1289,12 +1289,13 @@ describe("queue routes", () => {
 
       const receipt = queueRepo.listTransitions(id).at(-1)?.transitionNote;
       expect(receipt).toMatch(new RegExp(`^${prefix}`));
+      expect((await show(id)).notesSinceClaim).not.toHaveProperty("ambiguous");
       // A real note with the same text still appears, even under a different actor.
       expect((await update(id, "a@r", { transitionNote: receipt })).status).toBe(200);
       expect((await show(id)).notesSinceClaim).toMatchObject({
         count: 1, latest: { actorSession: "a@r", excerpt: "check the revised plan" },
         ambiguous: {
-          kind: "note-or-receipt", count: 2,
+          kind: "note-or-receipt", count: 1,
           latest: { actorSession: "a@r", excerpt: expect.stringContaining(prefix) },
         },
       });

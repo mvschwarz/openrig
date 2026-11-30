@@ -15,9 +15,13 @@ import { MissionControlActionLog } from "../src/domain/mission-control/mission-c
 import { queueRoutes } from "../src/routes/queue.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 
-const person = "reader@external", asker = "author@rig", relaySeat = "reviewer@rig";
-const registry = { ok: true as const, entities: [{ entityId: "reader", class: "human" as const, displayName: "Reader", address: person,
-  connectorBindings: [], prefs: { deliveryClass: "A" as const } }] };
+const person = "reader@external", secondPerson = "second-reader@external", asker = "author@rig", relaySeat = "reviewer@rig";
+const registry = { ok: true as const, entities: [
+  { entityId: "reader", class: "human" as const, displayName: "Reader", address: person,
+    connectorBindings: [], prefs: { deliveryClass: "A" as const } },
+  { entityId: "second-reader", class: "human" as const, displayName: "Second Reader", address: secondPerson,
+    connectorBindings: [], prefs: { deliveryClass: "A" as const } },
+] };
 const questions = ["first", "second"].map(id => ({ id, question: id,
   options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }));
 const closes: (() => void)[] = [];
@@ -50,8 +54,9 @@ async function fixture(structured = false, extraQuestion = false, sharedChannel?
     headers: { "Content-Type": "application/json", "X-OpenRig-Session": actor }, body: JSON.stringify(body) });
   const relay = (fields: object = {}) => post(`/api/queue/${ask.qitemId}/relayed-answer`, relaySeat,
     { attributedTo: person, channel: "voice call", text: "  Not this week.\n", ...fields });
-  const correct = (fields: object) => post("/api/mission-control/action", person, { actorSession: person, verb: "answer", qitemId: ask.qitemId, ...fields });
-  return { db, bus, repo, contract, ask, relay, correct, post, history: () => repo.answersForAsk(ask.qitemId) };
+  const correct = (fields: object, actorSession = person) => post("/api/mission-control/action", actorSession,
+    { actorSession, verb: "answer", qitemId: ask.qitemId, ...fields });
+  return { app, db, bus, repo, contract, ask, relay, correct, post, history: () => repo.answersForAsk(ask.qitemId) };
 }
 
 it("returns an ordinary relay from a different seat with the verbatim words and honest provenance", async () => {
@@ -166,6 +171,29 @@ it("returns an unplaced app reply verbatim without settling an ambiguous questio
     body: expect.stringContaining(text) });
   const body = f.repo.getById(replies[0]?.qitemId ?? "")?.body;
   for (const question of ["first: first", "second: second", "third: third"]) expect(body).toContain(question);
+});
+
+it("shows an unplaced direct reply receipt as ambiguous on a claimed ask", async () => {
+  const f = await fixture(true);
+  const { qitemId } = f.ask;
+  expect((await f.relay({ questionId: "first" })).status).toBe(200);
+  f.repo.claim({ qitemId, destinationSession: person });
+  const note = "Check the revised schedule.";
+  expect((await f.post(`/api/queue/${qitemId}/update`, asker, { transitionNote: note })).status).toBe(200);
+
+  const reply = "I need more time.";
+  expect((await f.correct({ decision: reply }, secondPerson)).status).toBe(200);
+  expect(f.history()).toContainEqual(expect.objectContaining({ kind: "unplaced-reply", by: secondPerson, text: reply }));
+  const shown = await f.app.request(`/api/queue/${qitemId}`);
+  expect(shown.status).toBe(200);
+  expect(await shown.json()).toMatchObject({
+    state: "in-progress",
+    notesSinceClaim: {
+      count: 1, latest: { actorSession: asker, excerpt: note },
+      ambiguous: { kind: "note-or-receipt", count: 1,
+        latest: { actorSession: secondPerson, excerpt: "Direct reply returned without placing it" } },
+    },
+  });
 });
 
 it("keeps the actual person's earlier click in the history when the first relay is written", async () => {

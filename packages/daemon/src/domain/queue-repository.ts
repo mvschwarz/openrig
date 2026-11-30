@@ -269,8 +269,7 @@ function notePreview({ actorSession, ts, transitionNote }: QueueNote) {
 
 /** Older transitions store supplied text and generated receipts in the same column. */
 function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): boolean {
-  // The delivery gateway also writes under a session-like actor name.
-  if (actorSession === "daemon@kernel" || transitionNote === "summary updated"
+  if (transitionNote === "summary updated" || transitionNote === "Direct reply returned without placing it"
     || parseRelayOwnerNotificationAccepted(transitionNote) || parseRelayOwnerNotificationTransportFailed(transitionNote)
     || /^slack-owner-notification-(?:posted|marked|transport-failed) notification_key=\S+/.test(transitionNote)) return true;
   if (/^blocker custody moved from .+ to .+$/.test(transitionNote)
@@ -5436,7 +5435,7 @@ export class QueueRepository {
         continue;
       }
       if (!claimed || state !== from || closureReason !== null || !transitionNote?.trim()
-        || actorSession === "system" || actorSession.startsWith("system:") || actorSession.endsWith("@system")
+        || actorSession === "system" || this.isQueueBookkeepingActor(actorSession)
         || this.isSameSession(actorSession, item.destinationSession)) continue;
 
       const note = { actorSession, ts, transitionNote };
@@ -7084,6 +7083,10 @@ export class QueueRepository {
     } catch { return true; }
   }
 
+  private isQueueBookkeepingActor(actorSession: string): boolean {
+    return isOpenRigSender(actorSession) || (actorSession.endsWith("@system") && !this.isTopologySeat(actorSession));
+  }
+
   /** The owner a note on this open row leaves unwoken, or null. A note is the row's history and wakes nobody by itself,
    *  so the update's receipt tells whoever wrote it, and an answer the owner needs goes by message or by a row of its own.
    *  Null when there's nothing to say:
@@ -7095,7 +7098,7 @@ export class QueueRepository {
     const row = this.getById(qitemId);
     if (!row || !isBlockerLive(row.state)) return null;
     const owner = row.destinationSession;
-    if (isOpenRigSender(actorSession) || (actorSession.endsWith("@system") && !this.isTopologySeat(actorSession))) return null;
+    if (this.isQueueBookkeepingActor(actorSession)) return null;
     if (this.isPersonAddress(owner) || this.isIssuedConversation(owner) || this.isSelfRoutedConversation(owner)
       || !this.isTopologySeat(owner) || isTerminalSeat(this.db, physicalSessionName(this.db, owner))) return null;
     const ownerAddresses = [...new Set([owner, ...this.resolveSessionAddresses(owner)])];
