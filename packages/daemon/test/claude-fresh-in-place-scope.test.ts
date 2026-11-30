@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
@@ -122,6 +124,47 @@ describe("fresh in-place readiness requires current launch evidence", () => {
     expect(await fixture().adapter.launchHarness(binding, opts)).not.toHaveProperty("launchedExecutable");
     expect(await fixture().adapter.launchHarness({ ...binding, claudeExecutable: renamed }, opts))
       .toMatchObject({ ok: true, launchedExecutable: { path: renamed, isScript: false } });
+  });
+
+  // The configured executable is the path the running Claude was started from, so it can be a `#!` wrapper that keeps
+  // argv[0] (as Nix's wrapProgram does). A wrapper is recorded as a script and its Claude proved as a managed script
+  // launch's is; a wrapper never makes readiness worse than recording nothing did.
+  const nixWrapper = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-claude-code-2.1.300/bin/claude";
+  const configuredKinds = () => {
+    const dir = mkdtempSync(join(tmpdir(), "configured-claude-"));
+    const write = (name: string, text: string) => { const file = join(dir, name); writeFileSync(file, text, { mode: 0o755 }); return file; };
+    const keepsArgv0 = write("claude", "#!/bin/sh\nexec -a \"$0\" /fixture/.local/share/claude/versions/2.1.300 \"$@\"\n");
+    const absoluteExec = write("claude-wrap", "#!/bin/sh\nexec /opt/fixture/bin/claude \"$@\"\n");
+    const bareExec = write("claude-bare", "#!/bin/sh\nexec claude \"$@\"\n");
+    const binary = write("renamed-agent", "\u007fELF fixture");
+    return [
+      { kind: "a wrapper that keeps argv[0] and execs a native version", executable: keepsArgv0, script: true,
+        argv0: keepsArgv0, osName: "2.1.300", osPath: "/fixture/.local/share/claude/versions/2.1.300" },
+      { kind: "a wrapper that execs Claude by absolute path", executable: absoluteExec, script: true,
+        argv0: "/opt/fixture/bin/claude", osName: "claude", osPath: "/opt/fixture/bin/claude" },
+      { kind: "a wrapper that execs a bare claude", executable: bareExec, script: true,
+        argv0: "claude", osName: "claude", osPath: "/opt/fixture/bin/claude" },
+      { kind: "a directly configured binary", executable: binary, script: false,
+        argv0: binary, osName: "renamed-agent", osPath: binary },
+      { kind: "the Nix wrapper and its wrapped sibling", executable: nixWrapper, script: false,
+        argv0: nixWrapper, osName: ".claude-wrapped", osPath: nixWrapper.replace(/claude$/, ".claude-wrapped") },
+    ];
+  };
+
+  it.each(configuredKinds().map(c => [c.kind, c] as const))("a configured in-place launch through %s reads ready on its own frame", async (_kind, c) => {
+    const f = fixture();
+    const configured = { ...binding, claudeExecutable: c.executable };
+    const startedAt = "Mon Oct 19 21:30:00 2026";
+    f.listProcesses.mockReturnValue([
+      { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt },
+      { pid: 101, ppid: 100, pgid: 101, tpgid: 101, executableName: c.osName, executablePath: c.osPath,
+        command: `${c.argv0} --session-id ${token} --name seat`, startedAt },
+    ]);
+    const launched = await f.adapter.launchHarness(configured, { name: "seat", inPlace: true });
+    expect(await f.adapter.checkReady(configured)).toMatchObject({ ready: false, code: "awaiting_runtime" });
+    f.capturePaneScreen.mockResolvedValue("Restored conversation\n─────────\n❯ \n─────────\n  ⏵⏵ accept edits on");
+    expect(await f.adapter.checkReady(configured)).toEqual({ ready: true });
+    expect(launched).toMatchObject({ ok: true, launchedExecutable: { path: c.executable, isScript: c.script } });
   });
 
   it.each([null, "", "  "])("waits for a current frame even when its own process is running (%s)", async screen => {
