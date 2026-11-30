@@ -145,6 +145,14 @@ describe("Print link to copy — emitted bytes and normal return", () => {
 });
 
 describe("Print link to copy — input ends, closes or fails while waiting", () => {
+  it("handles the pending error when input is destroyed just before the prompt", async () => {
+    const f = new FakeTerminal();
+    f.stdin.destroy(new Error("EIO"));
+    expect(await printForCopy(f.term, "label", bundle.url)).toBe("error");
+    await tick();
+    expect(listeners(f.stdin)).toBe(0);
+  });
+
   it.each(["end", "close"] as const)("returns if input already emitted %s before the prompt", async how => {
     const f = new FakeTerminal();
     const ended = once(f.stdin, how);
