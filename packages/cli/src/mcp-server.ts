@@ -2107,6 +2107,13 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           ...(lineage ? { chainOfRecord: lineage.chainOfRecord } : {}),
           ...(recipient ? { lateAnswerRecipient: `${recipient}@external` } : {}),
         });
+        if (recipient && res.status >= 200 && res.status < 300) {
+          const binding = structured(structured(res.data).lateAnswer);
+          if (binding.recipient !== `${recipient}@external` || typeof binding.deliveryId !== "string" || !binding.deliveryId) {
+            const message = `The daemon did not confirm late-answer registration. The question may already exist under qitemId ${id}. Keep this id to follow up on the same question.`;
+            return errorResult(message, "late_answer_unconfirmed", message, { qitemId: id, status: res.status });
+          }
+        }
         // The address OpenRig issued this stdio server's create on its own daemon: the team's questions about this work come
         // there, and this conversation answers them as that address (ownConversationAddress), with or without a key.
         const created = (res.status < 400 ? res.data ?? {} : {}) as { returnRoute?: unknown; returnRouteBasis?: unknown };

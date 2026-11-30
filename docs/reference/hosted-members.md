@@ -54,7 +54,9 @@ ordinary requests. `GET /api/queue/:qitemId?waitSeconds=<bound>` offers the same
 An authenticated MCP connection bound to a registered person can create a question with `lateAnswer: true` and the
 chosen lead's explicit `destination` on the same daemon. The recipient comes from the connection's person binding.
 Only opt in when the person asks for a follow-up. The lead still closes the original question as `done` with
-`no-follow-on` and puts the answer in `resolution`.
+`no-follow-on` and puts the answer in `resolution`. If an older daemon accepts the question without confirming the
+opt-in, `rig_queue_create` returns `late_answer_unconfirmed` with the `qitemId`. The question may already exist.
+Use that ID to check it.
 
 Use a positive `waitSeconds` on `rig_queue_show`. The MCP server tries to record a follow-up when the wait returns
 without the selected lead's answer, including when the question is blocked or handed off, or a daemon read returns
@@ -68,12 +70,17 @@ Use `rig queue create --human-intent update` for a manual send. Pass `--id` with
 `--destination` with `lateAnswer.recipient` from `rig queue show <question-id> --full --json`. Both paths use the
 same update ID, and the first recorded update keeps its text. If that text differs from the lead's answer or the
 question is reopened, the lead's follow-up stays open so they can check the earlier receipt and decide on a correction.
+An answer to a reopened question stays with the lead even when the first close had no answer. If the daemon fails to
+queue the update, it keeps the recorded answer or wait stop, records the error on the question and leaves the
+manual follow-up open.
 
 If the recipient registry is unreadable, OpenRig keeps the question and its recipient binding and leaves the answer
 for the lead to resolve. `lateAnswer.state` shows the follow-up's progress. `lateAnswer.deliveryOutcome` shows the
 gateway's recorded outcome when available. Queued means the matching update exists, accepted means the bridge accepted
-it, and posted means the provider posted it. Whether the person read or heard it is unknown. The gateway owns delivery
-retries after an update is queued.
+it, and posted means the provider posted it. If the recipient loses registration before acceptance, the question shows
+`manual-required` and the daemon's queue recovery reopens the lead's follow-up. The original update keeps its ID and text.
+An existing acceptance or posting receipt still counts. Whether the person read or heard it is unknown. The gateway
+owns delivery retries after an update is queued.
 
 ## Asking a person while keeping the work
 

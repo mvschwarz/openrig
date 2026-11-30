@@ -16,6 +16,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { constants } from "node:os";
 import { join, dirname, isAbsolute } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { getOpenRigHome } from "../../openrig-compat.js";
@@ -1005,6 +1006,18 @@ export type LoadResult =
   /** `noHumans`: refused because nobody is registered yet (no fragments, nothing projected), not a broken registry. */
   | { ok: false; error: string; noHumans?: true };
 
+/** A filesystem error is an unreadable registry, distinct from a registry with no people. */
+export function readRegistryResult(read: () => LoadResult): LoadResult {
+  try {
+    return read();
+  } catch (error) {
+    if (error instanceof Error && "code" in error && typeof error.code === "string" && Object.hasOwn(constants.errno, error.code)) {
+      return { ok: false, error: error.message };
+    }
+    throw error;
+  }
+}
+
 /** The people a load names, for paths that don't need a person: none when nobody is registered yet, so a registered
  *  shared channel still converses in a channel-only setup (0.7.3); null when the registry is broken (fail-closed). */
 export function registeredPeople(loaded: LoadResult): HumanFragment[] | null {
@@ -1080,6 +1093,10 @@ function canonicalProjectionSnapshot(body: string, expectedEntityBody: string): 
  *  A canonical snapshot from an adopted projection format is compatible and is
  *  rewritten atomically; malformed/non-canonical bytes remain a loud error. */
 export function loadHumanRegistry(home: string = getOpenRigHome(), opts: { readOnly?: boolean } = {}): LoadResult {
+  return readRegistryResult(() => loadProjection(home, opts));
+}
+
+function loadProjection(home: string, opts: { readOnly?: boolean }): LoadResult {
   const proj = projectHumans(home);
   if (!proj.ok) return { ok: false, error: proj.error };
   const path = projectionPath(home);

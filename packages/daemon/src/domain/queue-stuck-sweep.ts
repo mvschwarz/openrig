@@ -1553,6 +1553,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     othersMayHaveRun();
     for (const qitemId of undeliveredIds) {
       if (dueToYield()) await yieldLoop();
+      // A revoked recipient disappears from the live delivery ledger. Restore the lead's follow-up before that filter.
+      if (deps.queueRepo.recoverLateAnswerDelivery(qitemId)) {
+        othersMayHaveRun();
+        continue;
+      }
       let row = undeliveredNow(qitemId);
       if (!row || isFindingRow(row) || deliveryHeld(row)) continue;
       if (wakeToRetry(row)) {

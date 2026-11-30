@@ -10,7 +10,7 @@ import { cooperativeReadFile, readRowsCooperatively } from "./execution-candidat
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import type { EventBus, NotifyRegister } from "./event-bus.js";
-import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, slackSubscriptionFor, withHumanAlertTag, type HumanFragment, type LoadResult } from "./gateway/human-registry.js";
+import { loadHumanRegistry, readRegistryResult, registeredPeople, resolveRegisteredHumanAddress, slackSubscriptionFor, withHumanAlertTag, type HumanFragment, type LoadResult } from "./gateway/human-registry.js";
 import { DispatchBuffer } from "./gateway/dispatch-buffer.js";
 import { loadRelayProfiles, type LoadRelayProfilesResult } from "./gateway/relay-config.js";
 import { relayStatePaths, validateRelayOutboundEnvelope, type RelayPayloadCarry } from "./gateway/relay-outbound.js";
@@ -1454,7 +1454,8 @@ export class QueueRepository {
     this.isSenderSendable = opts?.isSenderSendable;
     this.resolveSessionAddresses = opts?.resolveSessionAddresses ?? ((name) => [name]);
     this.hasPendingPostCompactStage = opts?.hasPendingPostCompactStage;
-    this.loadHumanRegistryFn = opts?.loadHumanRegistry ?? (() => loadHumanRegistry());
+    const registryReader = opts?.loadHumanRegistry;
+    this.loadHumanRegistryFn = registryReader ? () => readRegistryResult(registryReader) : loadHumanRegistry;
     this.sharedChannelsFn = opts?.sharedChannels ?? (() => sharedChannelAddresses());
     this.readSharedChannelsFn = opts?.readSharedChannels ?? (() => readSharedChannelAddresses());
     this.hostedWakeFn = opts?.hostedWake ?? defaultHostedWake;
@@ -3322,7 +3323,7 @@ export class QueueRepository {
     const wakeFrom = input.wakeTrigger === "openrig" && !isOpenRigSender(input.sourceSession) ? OPENRIG_SENDER : input.sourceSession;
     const txn = this.db.transaction(() => {
       verifyBeforeCreate?.();
-      const late = input.qitemId?.startsWith(LATE_ANSWER_PREFIX) ? this.lateAnswerRecord("delivery_id", input.qitemId) : undefined;
+      const late = input.qitemId ? this.lateAnswerForDelivery(input.qitemId) : undefined;
       if (late && (input.identityProvenance !== "transport:v1" && input.identityProvenance !== "principal:v1"
         || input.sourceSession !== late.lead || input.destinationSession !== late.recipient || input.humanIntent !== "update"
         || late.queued && !this.getById(late.delivery_id))) {
@@ -3598,6 +3599,15 @@ export class QueueRepository {
     return this.db.prepare<[string], LateAnswerRecord>(`SELECT * FROM queue_late_answers WHERE ${key} = ?`).get(id);
   }
 
+  private lateAnswerForDelivery(id: string): LateAnswerRecord | undefined {
+    return id.startsWith(LATE_ANSWER_PREFIX) ? this.lateAnswerRecord("delivery_id", id) : undefined;
+  }
+
+  /** A late answer is addressed to one person, even if a shared channel later takes that address. */
+  isBoundLateAnswerDelivery(id: string): boolean {
+    return this.lateAnswerForDelivery(id) !== undefined;
+  }
+
   private registerLateAnswer(id: string, input: QueueCreateInput, recipient: string): void {
     if (!this.hasLateAnswers || input.identityProvenance !== "principal:v1" || !input.identityPrincipal
       || parseSessionName(input.destinationSession).kind !== "canonical" || input.destinationSession.split("@").length !== 2
@@ -3613,36 +3623,54 @@ export class QueueRepository {
       .run(id, deliveryId, input.identityPrincipal, input.destinationSession, recipient);
   }
 
-  private lateAnswerRecipientStatus(recipient: string): "registered" | "ineligible" | "unknown" {
+  private lateAnswerRecipientStatus(recipient: string): "registered" | "ineligible" | { error: string } {
     if (this.isSharedChannel(recipient)) return "ineligible";
-    const people = registeredPeople(this.loadHumanRegistryFn());
-    if (people === null) return "unknown";
-    return resolveRegisteredHumanAddress(recipient, people) === recipient ? "registered" : "ineligible";
+    const registry = this.loadHumanRegistryFn();
+    if (!registry.ok) return registry.noHumans ? "ineligible" : registry;
+    return resolveRegisteredHumanAddress(recipient, registry.entities) === recipient ? "registered" : "ineligible";
+  }
+
+  private originalLateAnswerClose(qitemId: string, transitionId: number): boolean {
+    const history = this.transitionLog.listForQitem(qitemId);
+    const firstClose = history.findIndex(t => !isBlockerLive(t.state));
+    return history[firstClose]?.transitionId === transitionId && history.slice(firstClose).every(t => t.state === "done");
   }
 
   /** The resolution belongs to the selected lead's recorded closing transition in the original episode. */
   private authorizedLateAnswer(item: QueueItem, late: LateAnswerRecord): string | null {
     return item.state === "done" && late.answer_transition_id !== null
-      && this.closingTransition(item.qitemId, item.state)?.transitionId === late.answer_transition_id ? item.resolution : null;
+      && this.originalLateAnswerClose(item.qitemId, late.answer_transition_id) ? item.resolution : null;
   }
 
-  private lateAnswerMatchesDelivery(late: LateAnswerRecord, answer: string | null): boolean {
-    return late.queued === 1 && answer !== null && this.getById(late.delivery_id)?.body === answer;
+  private lateAnswerDelivery(late: LateAnswerRecord, answer: string | null, registered: boolean) {
+    const id = late.delivery_id;
+    if (!late.queued || answer === null || this.getById(id, { waiting: false })?.body !== answer) {
+      return { queued: false, outcome: null };
+    }
+    // The original update's receipts survive registry changes and later notification episodes.
+    const [created] = this.transitionLog.listForQitem(id);
+    if (created?.ownerNotificationKind === "human-update") {
+      const key = `${id}:${created.transitionId}`;
+      if (this.transitionLog.getOwnerNotificationReceipt(id, key)) return { queued: true, outcome: "posted" as const };
+      if (this.transitionLog.hasRelayOwnerNotificationReceipt(id, key)) return { queued: true, outcome: "accepted" as const };
+    }
+    return { queued: registered, outcome: registered ? this.deliveryOutcomeFor(id)?.outcome ?? null : null };
   }
 
   lateAnswerStatus(item: QueueItem) {
     const late = this.lateAnswerRecord("question_id", item.qitemId);
     if (!late) return undefined;
     const answer = this.authorizedLateAnswer(item, late);
-    const queued = this.lateAnswerMatchesDelivery(late, answer);
+    const registered = this.lateAnswerRecipientStatus(late.recipient) === "registered";
+    const { queued, outcome } = this.lateAnswerDelivery(late, answer, registered);
     const manual = (late.queued && (item.resolution !== null || !isBlockerLive(item.state)))
-      || this.lateAnswerRecipientStatus(late.recipient) !== "registered"
+      || !registered
       || (late.stopped && (!isBlockerLive(item.state) || item.destinationSession !== late.lead));
     const state = queued ? "queued" : manual ? "manual-required" : late.stopped ? "waiting-for-answer" : "waiting";
     const followUp = this.lateAnswerFollowUp(late);
     return { deliveryId: late.delivery_id, recipient: late.recipient, state, hasAnswer: answer !== null,
       ...(followUp ? { followUpId: followUp.qitemId } : {}),
-      deliveryOutcome: queued ? this.deliveryOutcomeFor(late.delivery_id)?.outcome ?? null : null };
+      deliveryOutcome: outcome };
   }
 
   /** A stop is a write by the question's caller. A read alone never registers it. */
@@ -3654,7 +3682,7 @@ export class QueueRepository {
         throw new QueueRepositoryError("qitem_not_found", "No opted-in question for this caller.");
       }
       this.db.prepare("UPDATE queue_late_answers SET stopped = 1 WHERE question_id = ? AND stopped = 0").run(qitemId);
-      return { item, ...this.reconcileLateAnswer(item, { ...late, stopped: 1 }) };
+      return { item, ...this.reconcileLateAnswer(item, { ...late, stopped: 1 }, true) };
     })();
     this.notifyCommitted(followUpEvents);
     this.notifyLateAnswer(staged);
@@ -3679,9 +3707,20 @@ export class QueueRepository {
     this.db.prepare("UPDATE queue_late_answers SET queued = 1 WHERE question_id = ?").run(late.question_id);
   }
 
-  private reconcileLateAnswerFollowUp(item: QueueItem, late: LateAnswerRecord, reopenSettled = false): PersistedEvent[] {
+  /** The undelivered sweep returns a staged update with no available recipient to its lead. */
+  recoverLateAnswerDelivery(qitemId: string): boolean {
+    const late = this.lateAnswerForDelivery(qitemId);
+    if (!late?.queued || this.lateAnswerRecipientStatus(late.recipient) === "registered") return false;
+    const events = this.db.transaction(() =>
+      this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(late.question_id), late, true, false))();
+    this.notifyCommitted(events);
+    return true;
+  }
+
+  private reconcileLateAnswerFollowUp(item: QueueItem, late: LateAnswerRecord, reopenSettled = false,
+    registered = this.lateAnswerRecipientStatus(late.recipient) === "registered"): PersistedEvent[] {
     const followUp = this.lateAnswerFollowUp(late);
-    if (this.lateAnswerMatchesDelivery(late, this.authorizedLateAnswer(item, late))) {
+    if (this.lateAnswerDelivery(late, this.authorizedLateAnswer(item, late), registered).queued) {
       return followUp && isBlockerLive(followUp.state) ? this.updateInTransactionalContext({ qitemId: followUp.qitemId,
         actorSession: OPENRIG_SENDER, state: "done", closureReason: "no-follow-on",
         transitionNote: `Gateway update ${late.delivery_id} is queued. See its delivery record for later outcomes.` }).persistedEvents : [];
@@ -3692,36 +3731,44 @@ export class QueueRepository {
       return event ? [event] : [];
     }
     if (!reopenSettled || !late.queued || followUp.state !== "done") return [];
+    // Recovery can reopen our own automatic close. A lead who later finished the manual follow-up owns that decision.
+    if (!registered && this.closingTransition(followUp.qitemId, "done")?.actorSession !== OPENRIG_SENDER) return [];
     return this.updateInTransactionalContext({ qitemId: followUp.qitemId, actorSession: OPENRIG_SENDER,
-      state: "pending", reopen: true, transitionNote: "The accepted gateway update does not cover the question's current answer. Check the delivery record before sending a correction." }).persistedEvents;
+      state: "pending", reopen: true, transitionNote: "Check the gateway receipt and the current recipient before sending the answer or a correction." }).persistedEvents;
   }
 
   private reconcileLateAnswer(item: QueueItem, late: LateAnswerRecord, reopenSettled = false) {
-    const staged = this.stageLateAnswer(item, late);
-    const followUpEvents = this.reconcileLateAnswerFollowUp(item, staged ? { ...late, queued: 1 } : late, reopenSettled);
+    let registered = false;
+    let staged: ReturnType<QueueRepository["stageLateAnswer"]>;
+    try {
+      const recipient = this.lateAnswerRecipientStatus(late.recipient);
+      registered = recipient === "registered";
+      if (typeof recipient === "object" && late.stopped && !late.queued) {
+        this.recordNudgeAttempt(item.qitemId, `${WAKE_NOT_RETAINED}${recipient.error}`);
+      }
+      if (registered) staged = this.stageLateAnswer(item, late);
+    } catch (error) {
+      // An optional gateway update must not roll back the caller's stop or the lead's answer.
+      this.recordNudgeAttempt(item.qitemId, `${WAKE_NOT_RETAINED}${error instanceof Error ? error.message : String(error)}`);
+    }
+    const followUpEvents = this.reconcileLateAnswerFollowUp(item, staged ? { ...late, queued: 1 } : late, reopenSettled, registered);
     return { staged, followUpEvents };
   }
 
   /** Only the selected lead's explicit close can supply the words. The queue row owns those words. The close id
    *  fences a reopening or a later episode, whose resolution may append unrelated text. */
   private stageLateAnswer(item: QueueItem, late: LateAnswerRecord) {
-    if (!late.stopped || late.queued || !this.outbox || this.lateAnswerRecipientStatus(late.recipient) !== "registered") return undefined;
+    if (!late.stopped || late.queued || !this.outbox) return undefined;
     const answer = this.authorizedLateAnswer(item, late);
     if (answer === null) return undefined;
-    try {
-      return this.db.transaction(() => {
-        const staged = this.createWithinTransaction({ qitemId: late.delivery_id, sourceSession: late.lead,
-          destinationSession: late.recipient, humanIntent: "update", body: answer, summary: "Answer to your question",
-          chainOfRecord: [item.qitemId] });
-        this.stageWakeIntent(staged.qitemId, late.lead, late.recipient, null, undefined);
-        this.markLateAnswerQueued(late);
-        return staged;
-      })();
-    } catch (error) {
-      // The stop or answer must still land when gateway staging fails. The question shows manual-required in that case.
-      if (!(error instanceof QueueRepositoryError) && !isQitemPrimaryKeyConflict(error)) throw error;
-      return undefined;
-    }
+    return this.db.transaction(() => {
+      const staged = this.createWithinTransaction({ qitemId: late.delivery_id, sourceSession: late.lead,
+        destinationSession: late.recipient, humanIntent: "update", body: answer, summary: "Answer to your question",
+        chainOfRecord: [item.qitemId] });
+      this.stageWakeIntent(staged.qitemId, late.lead, late.recipient, null, undefined);
+      this.markLateAnswerQueued(late);
+      return staged;
+    })();
   }
 
   private notifyLateAnswer(staged: ReturnType<QueueRepository["stageLateAnswer"]>): void {
@@ -4621,7 +4668,11 @@ export class QueueRepository {
     const { result, staged, followUpEvents } = this.db.transaction(() => {
       const result = this.updateInTransactionalContext(input);
       const late = input.state === "done" || input.reopen ? this.lateAnswerRecord("question_id", input.qitemId) : undefined;
-      return { result, ...(late ? this.reconcileLateAnswer(this.getByIdOrThrow(input.qitemId), late, true) : { staged: undefined, followUpEvents: [] }) };
+      if (late) return { result, ...this.reconcileLateAnswer(this.getByIdOrThrow(input.qitemId), late, true) };
+      const delivery = this.lateAnswerForDelivery(input.qitemId);
+      const followUpEvents = delivery?.queued
+        ? this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(delivery.question_id), delivery, true) : [];
+      return { result, staged: undefined, followUpEvents };
     })();
     for (const event of result.persistedEvents) this.eventBus.notifySubscribers(event);
     this.notifyCommitted(followUpEvents);
@@ -5230,8 +5281,11 @@ export class QueueRepository {
     if (this.hasLateAnswers && nextResolution !== null && qitem.resolution === null && input.state === "done"
       && input.closureReason === "no-follow-on" && input.actorSession === qitem.destinationSession
       && (input.identityProvenance === "transport:v1" || input.identityProvenance === "principal:v1")) {
-      this.db.prepare(`UPDATE queue_late_answers SET answer_transition_id = ?
-        WHERE question_id = ? AND lead = ? AND answer_transition_id IS NULL`).run(transition.transitionId, qitem.qitemId, input.actorSession);
+      const late = this.lateAnswerRecord("question_id", qitem.qitemId);
+      if (late?.lead === input.actorSession && late.answer_transition_id === null
+        && this.originalLateAnswerClose(qitem.qitemId, transition.transitionId)) {
+        this.db.prepare("UPDATE queue_late_answers SET answer_transition_id = ? WHERE question_id = ?").run(transition.transitionId, qitem.qitemId);
+      }
     }
     if (parkWake) {
       // OPR.0.5.8.1 S1b addendum — A NEW PARK EPISODE SUPERSEDES THE OLD.
