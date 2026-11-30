@@ -737,11 +737,15 @@ export class SeatHandoverService {
         occupantGeneration, ...firstInput, consumption: "unconfirmed",
         launchCommand: launch.ok || launch.successorLaunched ? "accepted" : "unconfirmed", binding: "not_committed" });
     }
+    // #3915: the warnings this launch raised: openrig-core's copy notes (from retiring its copies before the successor
+    // starts), then the launch's own, such as an unreadable environment marker's. A failure from here on reports them
+    // as a success does.
+    const raisedWarnings = [...coreCopyNotes, ...(launch.warnings ?? [])];
     if (!launch.ok) {
       // #3253: a respawn that went on without the seat's limit says so in the failure too.
       const limitsFailure = launch.processLimits ? { processLimits: launch.processLimits } : {};
-      // #3915: and its warnings, such as an unreadable environment marker's.
-      const warningsFailure = launch.warnings?.length ? { warnings: launch.warnings } : {};
+      // #3915: and the warnings it raised.
+      const warningsFailure = raisedWarnings.length ? { warnings: raisedWarnings } : {};
       // #2985: the harness was launched into the respawned pane and only readiness failed. The previous occupant is
       // already ended and the successor may come up (or already be working) there, but the handover never commits,
       // so its generation is never registered. Retrying the handover would end it, so the guidance says what may be
@@ -819,7 +823,7 @@ export class SeatHandoverService {
           code: "context_delivery_failed",
           message: `Handover failed at step "deliver-restore-packet": ${delivered.message}`,
           ...(launch.processLimits ? { processLimits: launch.processLimits } : {}),
-          ...(launch.warnings?.length ? { warnings: launch.warnings } : {}),
+          ...(raisedWarnings.length ? { warnings: raisedWarnings } : {}),
           guidance: recorded
             ? `${this.recoverLine(shellQuote(latestSession.session_name))} The successor candidate was unwound and the seat's binding is unchanged. The successor is live in pane "${launch.tmuxPane}" without its restore packet; ${NO_RETRY}`
             : "The successor candidate was unwound and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. Retry after tmux delivery is healthy.",
@@ -904,7 +908,7 @@ export class SeatHandoverService {
           code: "context_delivery_failed",
           message: `Handover failed at step "deliver-rebuild-priming": ${delivered.message}`,
           ...(launch.processLimits ? { processLimits: launch.processLimits } : {}),
-          ...(launch.warnings?.length ? { warnings: launch.warnings } : {}),
+          ...(raisedWarnings.length ? { warnings: raisedWarnings } : {}),
           guidance: recorded
             ? `${this.recoverLine(shellQuote(latestSession.session_name))} The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; ${NO_RETRY}`
             : "The discovery candidate was marked vanished and the seat's binding is unchanged; the seat is re-wakeable from its provider session file. The successor may still process the priming packet. Inspect the successor's screen and resolve its state before another attempt; retry only after tmux delivery is healthy.",
@@ -942,7 +946,7 @@ export class SeatHandoverService {
       sourceOutcome,
       launchAdditionNotes,
       startedWithoutRequired,
-      launchWarnings: [...coreCopyNotes, ...(launch.warnings ?? [])],
+      launchWarnings: raisedWarnings,
       ...(launch.processLimits ? { processLimits: launch.processLimits } : {}),
       cleanup: () => this.successorLauncher.cleanup(launch.tmuxSession, launch.discoveredId, launch.activityGrantId),
       // #2861 item 2: finalization can still fail once the successor is ready in the respawned pane.
