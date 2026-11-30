@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { Command, InvalidArgumentError } from "commander";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, DaemonResponseError, operatorAuthHeaders, remoteDaemonClient, type DaemonResponse } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, resolveOriginSelfHostId } from "../daemon-lifecycle.js";
@@ -53,8 +53,6 @@ const conversationKeys = () => import("@openrig/daemon/conversation-key");
 
 export interface QueueDeps extends StatusDeps {
   deliveryVerify?: DeliveryVerifyDeps;
-  /** Create receipt reads must not make a separate daemon identity request. */
-  receiptReadClientFactory?: (baseUrl: string) => DaemonClient;
   /** The host registry `--host` resolves against on the verbs that name an existing row; tests give their own. */
   hostRegistryLoader?: () => ReturnType<typeof loadHostRegistry>;
   /** The key of the conversation this command runs in (`@openrig/daemon/conversation-key`); tests give their own. */
@@ -69,13 +67,16 @@ interface DeliveryResultBase {
   humanReadership?: "unknown";
   detail?: string;
   nextAction: string | null;
+  /** A blocked create whose reply was lost and whose row was read back by its ID: the receipt is as
+   *  recorded and may come from an earlier attempt with this ID. */
+  recovered?: true;
 }
 
 /** The gateway (Slack connector) owns delivery; its ledger is the receipt. */
 export interface GatewayDeliveryResult extends DeliveryResultBase {
   receiptSource: "gateway";
   /** not-alerted: an ask created without --alert to a person whose Slack subscription is urgent-only, so it's on Steering and the TUI and never sent to Slack.
-   *  not-requested: a parked same-ID retry returned an existing row and started no new delivery. */
+   *  not-requested: a blocked same-ID retry returned an existing row and started no new delivery. */
   outcome: "posted" | "transport-failed" | "never-posted" | "still-pending" | "indeterminate" | "not-alerted" | "not-requested";
   /** null means no receipt can presently settle connector acceptance. */
   connectorAccepted: boolean | null;
@@ -84,16 +85,16 @@ export interface GatewayDeliveryResult extends DeliveryResultBase {
 }
 
 /** A terminal wake: the row's lastNudgeResult is the receipt, and a claim is the pickup.
- *  For parked creates, any wake or claim in the row predates this request and is history. */
+ *  For a blocked create, any wake or claim in the row predates this request and is history. */
 export interface TerminalDeliveryResult extends DeliveryResultBase {
   receiptSource: "terminal";
   /** The class of wakeResult: verified; delivered-ack-pending; claimed (a claimed row whose wake wasn't confirmed);
    *  retained:*; failed:*, unroutable:* or awaiting-pickup:* (failed); indeterminate:* or an unrecognised value (indeterminate); none yet
-   *  (still-pending); or no immediate wake requested by --no-nudge or a parked create (not-requested). */
+   *  (still-pending); or no immediate wake requested by --no-nudge or a blocked create (not-requested). */
   outcome: "verified" | "delivered-ack-pending" | "claimed" | "retained" | "failed" | "indeterminate" | "still-pending" | "not-requested";
-  /** The row's lastNudgeResult as recorded; null before any wake result. A parked create can report an earlier result. */
+  /** The row's lastNudgeResult as recorded; null before any wake result. A blocked create can report an earlier result. */
   wakeResult: string | null;
-  /** A claim shows the seat took the item; it does not prove the body was read. On a parked create it is row history.
+  /** A claim shows the seat took the item; it does not prove the body was read. On a blocked create it is row history.
    *  pickup is the daemon's derived pickup receipt state, as the row reports it. */
   claim: { observed: boolean; claimedAt: string | null; pickup: string | null };
   /** Present when the gateway may also post this row: a registered person who is also a seat with
@@ -107,43 +108,33 @@ export interface DeliveryVerifyTarget {
   destinationSession?: string;
   /** false when the create passed --no-nudge: no wake was requested, so none is awaited. */
   nudge?: boolean;
-  /** A parked create suppresses the immediate terminal wake; its blocker or timer owns the next wake. */
+  /** A blocked create suppresses the immediate terminal wake; its blocker or timer owns the next wake. */
   parked?: boolean;
-  /** True when a parked create returned an existing row (same-ID retry) and started no new delivery. */
+  /** A blocked create returned an existing row (same-ID retry) and started no new delivery. */
   existingRow?: boolean;
+  /** A blocked create's row came from the read-back after its reply was lost, not from the create's reply. */
+  recovered?: boolean;
 }
 
 type QueueRow = Record<string, unknown>;
-
-const QUEUE_STATES = new Set(["pending", "in-progress", "blocked", "done", "failed", "denied", "canceled", "handed-off"]);
 
 function isQueueRow(value: unknown): value is QueueRow {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isQueueState(value: unknown): value is string {
-  return typeof value === "string" && QUEUE_STATES.has(value);
+/** A blocked create's reply says the row already existed: the body or the park wasn't this request's. */
+function isAbsorbedParkedRetry(row: QueueRow): boolean {
+  const createWarning = isQueueRow(row.createWarning) ? row.createWarning : undefined;
+  if (createWarning?.code === "qitem_body_not_saved") return true;
+  const parkWarning = isQueueRow(row.parkWarning) ? row.parkWarning : undefined;
+  return parkWarning?.code === "qitem_park_not_confirmed"
+    && typeof parkWarning.message === "string"
+    && parkWarning.message.includes("already exists");
 }
 
-function printCreateReturnRoute(row: QueueRow): void {
-  if (typeof row.returnRoute !== "string") return;
-  const route = row.returnRoute;
-  const sessionPrefix = row.returnRouteBasis === "issued-actor"
-    ? `. Put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.`
-    : ".";
-  if (route.split("@").length === 3) {
-    console.error(`Return route: ${route} is recorded with this work. It names a conversation on another host, and the work's host sends prompts only to a route on its own host: this work's questions and its seats' prompts follow their usual path${sessionPrefix}`);
-    return;
-  }
-  if (row.returnRouteBasis === "inherited") {
-    console.error(`Return route: ${route}, carried from the routed work you hold. This work's questions and its seats' prompts `
-      + `(not choice dialogs) go to that conversation as tasks.`);
-    return;
-  }
-  console.error(`Return route: ${route}. This work's questions and its seats' prompts (not choice dialogs) come there as tasks; read them with `
-    + `OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending,in-progress`
-    + (row.returnRouteBasis === "issued-actor" ? `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : "."));
-}
+/** A read-back can't tell whether this attempt or an earlier one with the same ID committed the row. */
+const RECOVERED_RECEIPT_NOTE = "This row was read back by its ID after the create's reply was lost. "
+  + "Its receipt is as recorded and may come from an earlier attempt with this ID.";
 
 function stringField(row: QueueRow, key: string): string | null {
   return typeof row[key] === "string" ? row[key] as string : null;
@@ -177,7 +168,7 @@ function terminalDestinationKind(destination: string | null, gatewaySide: boolea
 
 /** The gateway (Slack connector) receipt on the row, in one place for both result shapes. */
 interface GatewayReceipt {
-  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending" | "not-alerted";
+  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending";
   connectorAccepted: boolean | null;
   detail?: string;
 }
@@ -188,9 +179,6 @@ function gatewayReceiptOf(row: QueueRow): GatewayReceipt {
   if (outcome === "transport-failed" || outcome === "never-posted") {
     const detail = stringField(row, "deliveryFailureDetail");
     return { outcome, connectorAccepted: false, ...(detail ? { detail } : {}) };
-  }
-  if (outcome === null && stringField(row, "ownerNotificationLevel") === "RECORD") {
-    return { outcome: "not-alerted", connectorAccepted: null };
   }
   return { outcome: "still-pending", connectorAccepted: null };
 }
@@ -209,15 +197,6 @@ function isKnownUnconfirmed(wakeResult: string | null, outcome: TerminalDelivery
   return wakeResult.startsWith("indeterminate:") || wakeResult.startsWith("retained:") || wakeResult.startsWith("wake-accepted:");
 }
 
-function isAbsorbedParkedRetry(row: QueueRow): boolean {
-  const createWarning = isQueueRow(row.createWarning) ? row.createWarning : undefined;
-  if (createWarning?.code === "qitem_body_not_saved") return true;
-  const parkWarning = isQueueRow(row.parkWarning) ? row.parkWarning : undefined;
-  return parkWarning?.code === "qitem_park_not_confirmed"
-    && typeof parkWarning.message === "string"
-    && parkWarning.message.includes("already exists");
-}
-
 function terminalDeliveryResult(
   qitemId: string,
   destination: string | null,
@@ -226,6 +205,7 @@ function terminalDeliveryResult(
   waitedMs: number | null,
   parked = false,
   gatewayHistoryOnly = false,
+  recovered = false,
 ): TerminalDeliveryResult {
   const wakeResult = stringField(row, "lastNudgeResult");
   const claimedAt = stringField(row, "claimedAt");
@@ -254,10 +234,11 @@ function terminalDeliveryResult(
   };
   const claimPrefix = parked ? "Row history: this item was claimed at " : "Claimed at ";
   const claimText = claim.observed
-    ? claimPrefix + claimedAt + (pickupState ? " (pickup " + pickupState + ")" : "") + ". A claim shows the seat took the item; it does not prove the body was read."
+    ? `${claimPrefix}${claimedAt}${pickupState ? ` (pickup ${pickupState})` : ""}. A claim shows the seat took the item; it does not prove the body was read.`
     : waitedMs === null ? "No claim observed yet." : `No claim observed within ${waitedMs}ms.`;
   const gatewaySide = gatewayAlsoPosts(row);
   const gateway = gatewaySide ? gatewayReceiptOf(row) : null;
+  // A blocked same-ID retry started no delivery: the row's Slack receipt is history, not this request's.
   const currentGateway = gatewayHistoryOnly ? null : gateway;
   const slackText = gateway === null ? ""
     : gatewayHistoryOnly
@@ -267,9 +248,8 @@ function terminalDeliveryResult(
       : gateway.outcome === "posted" ? " Slack receipt: posted."
         : gateway.outcome === "still-pending" ? (waitedMs === null ? " No Slack receipt yet." : ` No Slack receipt within ${waitedMs}ms.`)
           : ` Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
-  const gatewayFailed = currentGateway !== null && currentGateway.connectorAccepted === false;
-  const gatewayHistoryFailed = gatewayHistoryOnly && gateway !== null && gateway.connectorAccepted === false;
-  const notFailed = !claim.observed && !gatewayFailed && !gatewayHistoryFailed && isKnownUnconfirmed(wakeResult, currentOutcome) ? " This is not a failed handoff." : "";
+  const gatewayFailed = gateway !== null && gateway.connectorAccepted === false;
+  const notFailed = !claim.observed && !gatewayFailed && isKnownUnconfirmed(wakeResult, currentOutcome) ? " This is not a failed handoff." : "";
   const destinationKind = terminalDestinationKind(destination, gatewaySide);
   const settled = !parked && claim.observed && (currentGateway === null || currentGateway.outcome === "posted");
   return {
@@ -280,7 +260,8 @@ function terminalDeliveryResult(
     wakeResult,
     claim,
     ...(currentGateway ? { gateway: currentGateway } : {}),
-    detail: `The qitem is saved. ${receipt[currentOutcome]}${slackText} ${claimText}${notFailed}`,
+    ...(recovered ? { recovered: true as const } : {}),
+    detail: `The qitem is saved. ${receipt[currentOutcome]}${slackText} ${claimText}${notFailed}${recovered ? ` ${RECOVERED_RECEIPT_NOTE}` : ""}`,
     nextAction: settled ? null : currentOutcome === "retained" ? `rig seat held-messages ${seat}` : `rig queue show ${qitemId} --json`,
   };
 }
@@ -306,11 +287,7 @@ export function unreadableDeliveryResult(
     };
   }
   const result = terminalDeliveryResult(qitemId ?? "", destination, row, "indeterminate", null, parked);
-  return {
-    ...result,
-    detail: parked ? result.detail + " " + reason : reason,
-    nextAction,
-  };
+  return { ...result, detail: parked ? `${result.detail} ${reason}` : reason, nextAction };
 }
 
 export async function waitForDeliveryOutcome(
@@ -336,9 +313,14 @@ export async function waitForDeliveryOutcome(
     }
     const destination = target.destinationSession ?? stringField(row, "destinationSession");
     const timedOut = now() - started >= timeoutMs;
+    // Only a blocked create's read-back is flagged: its row may have been committed by an earlier attempt with this ID.
+    const recovered = target.parked === true && target.recovered === true;
     if (receiptSourceOf(destination, row) === "gateway") {
       const outcome = row.deliveryOutcome;
-      const gateway = { receiptSource: "gateway" as const, destinationKind: "human" as const, humanReadership: "unknown" as const };
+      const gateway = { receiptSource: "gateway" as const, destinationKind: "human" as const, humanReadership: "unknown" as const,
+        ...(recovered ? { recovered: true as const } : {}) };
+      const recoveredDetail = (detail?: string) => recovered ? { detail: detail ? `${RECOVERED_RECEIPT_NOTE} ${detail}` : RECOVERED_RECEIPT_NOTE }
+        : detail ? { detail } : {};
       if (target.parked && target.existingRow) {
         const prior = gatewayReceiptOf(row);
         const historyText = prior.outcome === "posted"
@@ -357,7 +339,7 @@ export async function waitForDeliveryOutcome(
       // An ask placed on Steering without an alert owes no post, so there's no receipt to wait for.
       if (outcome == null && stringField(row, "ownerNotificationLevel") === "RECORD") {
         return { ...gateway, outcome: "not-alerted", connectorAccepted: null,
-          detail: "created without --alert, and the person's Slack subscription is urgent-only, so it's not sent there; it's on Steering and the TUI for them", nextAction: null };
+          ...recoveredDetail("created without --alert, and the person's Slack subscription is urgent-only, so it's not sent there; it's on Steering and the TUI for them"), nextAction: null };
       }
       if (outcome === "posted") {
         // #96: a --reply-to update reports whether it joined the earlier item's thread.
@@ -368,39 +350,39 @@ export async function waitForDeliveryOutcome(
           outcome,
           connectorAccepted: true,
           ...(replyTo ? { threaded: fallback === null } : {}),
-          ...(replyTo && fallback ? { detail: `posted as a new top-level message, not in ${replyTo}'s thread: ${fallback}` } : {}),
-          nextAction: null,
+          ...recoveredDetail(replyTo && fallback ? `posted as a new top-level message, not in ${replyTo}'s thread: ${fallback}` : undefined),
+          nextAction: recovered ? `rig queue show ${qitemId} --json` : null,
         };
       }
       if (outcome === "transport-failed" || outcome === "never-posted") {
         const { detail } = gatewayReceiptOf(row);
-        return { ...gateway, outcome, connectorAccepted: false, ...(detail ? { detail } : {}), nextAction: `rig queue show ${qitemId} --json` };
+        return { ...gateway, outcome, connectorAccepted: false, ...recoveredDetail(detail), nextAction: `rig queue show ${qitemId} --json` };
       }
       if (timedOut) {
         return {
           ...gateway,
           outcome: "still-pending",
           connectorAccepted: null,
-          detail: `no terminal connector receipt within ${timeoutMs}ms; the durable qitem remains intact`,
+          ...recoveredDetail(`no terminal connector receipt within ${timeoutMs}ms; the durable qitem remains intact`),
           nextAction: `rig queue show ${qitemId} --json`,
         };
       }
     } else {
-      // --no-nudge requested no wake: there is no terminal receipt to wait for.
+      // --no-nudge requested no wake, and a blocked create sent none: there is no terminal receipt to wait for.
+      // Any earlier wake or claim in a blocked create's row is history; nothing here re-sends anything.
       const wakeResult = stringField(row, "lastNudgeResult");
-      const outcome = target.parked
-        ? "not-requested"
-        : target.nudge === false ? "not-requested" : terminalWakeOutcome(wakeResult);
-      // A parked create sent no immediate terminal wake. Any earlier wake or claim in this row is
-      // history; the receipt reports only this request's wake. Nothing here re-sends anything.
+      const outcome = target.parked || target.nudge === false ? "not-requested" : terminalWakeOutcome(wakeResult);
+      // Any recorded wake result (or an existing claim) settles the terminal side: a later pickup
+      // is `rig queue show`'s to report. When the gateway may also post the row, its receipt is
+      // awaited too. Only a missing receipt waits, up to the bound. Nothing here re-sends anything.
       const gatewaySide = gatewayAlsoPosts(row);
       const gatewayHistoryOnly = target.parked === true && target.existingRow === true;
       const terminalSettled = outcome === "not-requested" || wakeResult !== null || stringField(row, "claimedAt") !== null;
       const gatewaySettled = !gatewaySide || gatewayHistoryOnly || stringField(row, "deliveryOutcome") !== null;
       if (terminalSettled && gatewaySettled) {
-        return terminalDeliveryResult(qitemId, destination, row, outcome, null, target.parked, gatewayHistoryOnly);
+        return terminalDeliveryResult(qitemId, destination, row, outcome, null, target.parked, gatewayHistoryOnly, recovered);
       }
-      if (timedOut) return terminalDeliveryResult(qitemId, destination, row, outcome, timeoutMs, target.parked, gatewayHistoryOnly);
+      if (timedOut) return terminalDeliveryResult(qitemId, destination, row, outcome, timeoutMs, target.parked, gatewayHistoryOnly, recovered);
     }
     await sleep(intervalMs);
   }
@@ -613,7 +595,8 @@ function isIndeterminateRemoteWrite(status: number, body: unknown): boolean {
     && (body as { outcome?: unknown }).outcome === "indeterminate";
 }
 
-/** A `--host` id that may name another daemon. Empty and `local` never do. */
+/** A `--host` id that may name another daemon. Empty and `local` never do; one that
+ *  equals the selected daemon's own host id is settled by {@link settleReceiptHost}. */
 function remoteHostOf(hostId: string | undefined): string | undefined {
   return hostId && hostId !== "local" ? hostId : undefined;
 }
@@ -621,10 +604,6 @@ function remoteHostOf(hostId: string | undefined): string | undefined {
 /** A cross-host queue write waits for the selected daemon's own answer. That daemon gives the remote 10 s
  *  (`QUEUE_FORWARD_TIMEOUT_MS` in the daemon's routes/queue.ts), so waiting only the client's 5 s default
  *  turns a slow remote's answer into an unknown outcome. */
-function sameQueueEndpoint(left: string, right: string): boolean {
-  return left.replace(/\/+$/, "") === right.replace(/\/+$/, "");
-}
-
 const CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS = 15_000;
 const CLI_HANDOFF_SCOPE_ADVISORY_HEADER = "X-OpenRig-CLI-Handoff-Scope-Advisory";
 
@@ -650,18 +629,16 @@ async function settleReceiptHost(client: DaemonClient, receipt: ReceiptContext):
     const health = await client.get<{ selfHostId?: unknown }>("/healthz", { timeoutMs: 1_000 });
     if (health.status === 200 && typeof health.data?.selfHostId === "string" && health.data.selfHostId.trim()) selfHostId = health.data.selfHostId;
   } catch { /* An unreadable id must not change or fail the write's output. */ }
-  if (selfHostId === receipt.remoteHost) return { ...receipt, remoteHost: undefined, remoteHostUnconfirmed: undefined };
+  if (selfHostId === receipt.remoteHost) return { ...receipt, remoteHost: undefined };
   return selfHostId === undefined ? { ...receipt, remoteHostUnconfirmed: true } : receipt;
 }
 
 /** How long the one read-back of a create with an unknown outcome waits for its answer. */
 const CREATE_READ_BACK_TIMEOUT_MS = 10_000;
 
-/** The request values used to check the destination and body of a stored create row. */
-interface SentCreate {
-  destinationSession: string;
-  body: string;
-}
+/** What a create sent, for telling its row from another with the same ID. `claimedSource` is the body's source, which the
+ *  daemon records only when the request carries no sender; `remoteHost` is the host it was sent to with `--host`. */
+interface SentCreate { destinationSession: string; claimedSource: string | undefined; body: string; remoteHost: string | undefined }
 
 /** The daemon's host id: null when it reports none, undefined when it can't be read. */
 async function daemonSelfHostId(client: DaemonClient): Promise<string | null | undefined> {
@@ -674,39 +651,60 @@ async function daemonSelfHostId(client: DaemonClient): Promise<string | null | u
   }
 }
 
+/** The source the daemon this client reached stores for the create, by its own rules: the sender this client sent, trimmed and
+ *  without a trailing `@<that daemon's host id>` (canonicalSenderSession), or with no sender the body's claimed source, trimmed.
+ *  A forwarded create's source then gains the forwarding daemon's host id (stampSelfHostSuffix), unless its origin was marked
+ *  unknown. Undefined when that host id is needed and can't be read. */
+async function storedSourceOf(client: DaemonClient, sent: SentCreate): Promise<string | undefined> {
+  const { session, originUnknown } = await client.senderIdentity();
+  const source = (session ?? sent.claimedSource)?.trim();
+  if (!source) return undefined;
+  const parts = source.split("@");
+  const canonicalizes = session !== undefined && parts.length === 3 && parts.every(Boolean);
+  const stamps = sent.remoteHost !== undefined && !originUnknown;
+  if (!canonicalizes && !(stamps && parts.length === 2)) return source;
+  const selfId = await daemonSelfHostId(client);
+  if (selfId === undefined) return undefined;
+  const canonical = canonicalizes && parts[2] === selfId ? `${parts[0]}@${parts[1]}` : source;
+  // The daemon forwards only to another host (resolvesToLocalHost): a target naming its own id is a local create, unstamped.
+  const forwarded = stamps && sent.remoteHost !== selfId;
+  return forwarded && selfId && canonical.split("@").length === 2 ? `${canonical}@${selfId}` : canonical;
+}
+
+/** Which field shows a stored row isn't this create, by the rule the daemon applies to a create whose ID already exists
+ *  (the same destination and source, compared exactly), plus the body, which that rule reports as not saved. "unread" when
+ *  the source this create would have can't be established. Null when the row is this create. */
+function notThisCreate(row: Record<string, unknown>, sent: SentCreate, storedSource: string | undefined): "destination" | "unread" | "source" | "body" | null {
+  if (row.destinationSession !== sent.destinationSession) return "destination";
+  if (storedSource === undefined) return "unread";
+  if (row.sourceSession !== storedSource) return "source";
+  if (row.body !== sent.body) return "body";
+  return null;
+}
+
 /** Both reconciliation and --verify read the daemon that holds the row, with its own bearer. */
 async function queueReadTarget(deps: QueueDeps, client: DaemonClient, hostId: string | undefined) {
-  const remote = remoteHostOf(hostId);
+  let remote = remoteHostOf(hostId);
+  const requestedRemote = remote;
+  const selfHostId = requestedRemote ? await daemonSelfHostId(client) : undefined;
+  if (remote && selfHostId === remote) remote = undefined;
+  const remoteConfirmed = requestedRemote !== undefined && typeof selfHostId === "string"
+    && selfHostId.trim().length > 0 && selfHostId !== requestedRemote;
+  let reader = client;
   let options: { timeoutMs: number; headers?: Record<string, string> } = { timeoutMs: CREATE_READ_BACK_TIMEOUT_MS };
-  if (!remote) return { reader: client, options, remote: undefined, targetEstablished: true };
-  // Check the selected daemon's own host ID before registry lookup so a --host
-  // naming this daemon stays local even when hosts.yaml maps it to another URL.
-  const selfId = await daemonSelfHostId(client);
-  if (selfId === remote) {
-    return { reader: client, options, remote: undefined, targetEstablished: true };
-  }
-  const registry = loadHostRegistry();
-  if (registry.ok) {
-    const learned = loadHostBindings();
-    const match = resolveHost(registry.registry, remote, eligibleQueueBindings(registry.registry, learned));
-    if (match.ok) {
-      if (match.host.transport !== "http") {
-        const why = "its entry in this CLI's host registry is SSH, not a daemon URL";
-        return { error: `from host '${remote}' (${why})` };
-      }
-      if (sameQueueEndpoint(match.host.url, client.baseUrl)) {
-        if (typeof selfId === "string" && selfId.trim().length > 0) {
-          return { reader: client, options, remote: undefined, targetEstablished: false };
-        }
-        return { reader: client, options, remote: undefined, targetEstablished: true };
-      }
-      const bearer = resolveRemoteBearer(match.host);
-      if (!bearer.ok) return { error: `from host '${remote}' (${bearer.error})` };
-      if (bearer.token) options = { ...options, headers: { Authorization: `Bearer ${bearer.token}` } };
-      return { reader: (deps.receiptReadClientFactory ?? deps.clientFactory)(match.host.url), options, remote, targetEstablished: true };
+  if (remote) {
+    const registry = loadHostRegistry();
+    const match = registry.ok ? resolveHost(registry.registry, remote, loadHostBindings().bindings) : undefined;
+    if (!match?.ok || match.host.transport !== "http") {
+      const why = match?.ok ? "its entry in this CLI's host registry is SSH, not a daemon URL" : "it isn't in this CLI's host registry";
+      return { error: `from host '${remote}' (${why})` };
     }
+    const bearer = resolveRemoteBearer(match.host);
+    if (!bearer.ok) return { error: `from host '${remote}' (${bearer.error})` };
+    reader = deps.clientFactory(match.host.url);
+    if (bearer.token) options = { ...options, headers: { Authorization: `Bearer ${bearer.token}` } };
   }
-  return { reader: client, options, remote: undefined, targetEstablished: false };
+  return { reader, options, remote, remoteConfirmed };
 }
 
 /** Where a verb that names an existing row (show, transitions, list, claim, update, block) sends its request with
@@ -755,19 +753,17 @@ function hostFlag(target: QueueHostTarget): string {
 
 /** A successful forward isn't a delivery receipt. Never accept a different remote row as this create's receipt. */
 function createReceiptReader(deps: QueueDeps, client: DaemonClient, hostId: string | undefined, qitemId: string, sent: SentCreate): Pick<DaemonClient, "get"> {
+  if (!remoteHostOf(hostId)) return client;
   let target: ReturnType<typeof queueReadTarget> | undefined;
-  const hostWasRequested = remoteHostOf(hostId) !== undefined;
+  let source: ReturnType<typeof storedSourceOf> | undefined;
   return {
     get: async <T>(path: string) => {
       const selected = await (target ??= queueReadTarget(deps, client, hostId));
       if ("error" in selected) throw new Error(`receipt could not be read ${selected.error}`);
-      if (!selected.targetEstablished) throw new Error("the requested host is not established by this CLI's host registry");
       const response = await selected.reader.get<T>(path, selected.options);
       const row = response.data as Record<string, unknown> | undefined;
-      const bodyMatches = typeof row?.body === "string"
-        && createHash("sha256").update(row.body, "utf8").digest("hex") === createHash("sha256").update(sent.body, "utf8").digest("hex");
-      if (hostWasRequested && response.status === 200 && (!row || row.qitemId !== qitemId || !isQueueState(row.state)
-        || row.destinationSession !== sent.destinationSession || !bodyMatches)) {
+      if (response.status === 200 && (!row || row.qitemId !== qitemId
+        || notThisCreate(row, sent, await (source ??= storedSourceOf(client, sent))) !== null)) {
         throw new Error("receipt row does not match the created qitem");
       }
       return response;
@@ -777,55 +773,23 @@ function createReceiptReader(deps: QueueDeps, client: DaemonClient, hostId: stri
 
 /** A create whose answer didn't arrive, or arrived unreadable, may still have committed. Read the row back once by the ID it
  *  was sent with, from the daemon that holds it. Only this create's row counts; it never sends the create again. */
-async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: string | undefined, qitemId: string, sent: SentCreate): Promise<{
-  row: Record<string, unknown> | null;
-  note: string;
-  remote?: boolean;
-}> {
-  const expectedBodyHash = createHash("sha256").update(sent.body, "utf8").digest("hex");
-  const target = await queueReadTarget(deps, client, hostId);
-  if ("error" in target) {
-    return { row: null, note: `This CLI couldn't read the row back ${target.error}.` };
-  }
-  if (!target.targetEstablished) {
-    const requestedHost = remoteHostOf(hostId);
-    return {
-      row: null,
-      note: `The CLI could not establish the queue for requested host '${requestedHost}'. The write outcome is still unknown. Keep this ID for recovery.`,
-    };
-  }
-  const remote = target.remote;
+async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: string | undefined, qitemId: string, sent: SentCreate): Promise<{ row: Record<string, unknown> | null; note: string; remoteConfirmed?: boolean }> {
+  const remote = remoteHostOf(hostId);
   const where = remote ? ` on host '${remote}'` : "";
+  const target = await queueReadTarget(deps, client, hostId);
+  if ("error" in target) return { row: null, note: `This CLI couldn't read the row back ${target.error}.` };
   try {
     const res = await target.reader.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}`, target.options);
-    if (res.status === 200 && isQueueRow(res.data)) {
-      if (typeof res.data.qitemId !== "string" || res.data.qitemId.length === 0) {
-        return { row: null, note: `Row ${qitemId}${where} exists but the read did not include a valid ID, so the outcome is still unknown. Keep this ID for recovery.` };
+    if (res.status === 200 && res.data?.qitemId === qitemId) {
+      const differs = notThisCreate(res.data, sent, await storedSourceOf(client, sent));
+      if (differs === "unread") {
+        return { row: null, note: `Row ${qitemId}${where} exists, but this CLI couldn't read this daemon's host id to tell whether its source is this create's, so the outcome is still unknown.` };
       }
-      if (res.data.qitemId !== qitemId) {
-        return { row: null, note: `Row ${qitemId}${where} exists but the read returned a different ID, so the outcome is still unknown. Keep this ID for recovery.` };
+      if (differs) {
+        return { row: null, note: `Row ${qitemId}${where} exists but isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.` };
       }
-      const unreadableFields: string[] = [];
-      if (!isQueueState(res.data.state)) unreadableFields.push("state");
-      const destinationMatches = typeof res.data.destinationSession === "string"
-        ? res.data.destinationSession === sent.destinationSession
-        : undefined;
-      const bodyHashMatches = typeof res.data.body === "string"
-        ? createHash("sha256").update(res.data.body, "utf8").digest("hex") === expectedBodyHash
-        : undefined;
-      if (destinationMatches === undefined) unreadableFields.push("destinationSession");
-      if (bodyHashMatches === undefined) unreadableFields.push("body");
-      if (destinationMatches === false || bodyHashMatches === false) {
-        return { row: null, note: `The row ID ${qitemId}${where} exists, but its destination or body hash contradicts this request. The write outcome stays unknown. Keep this ID for recovery.` };
-      }
-      if (unreadableFields.length > 0) {
-        return { row: null, note: `Row ${qitemId}${where} exists, but the read back lacks valid ${unreadableFields.join(", ")} evidence. The outcome stays unknown. Keep this ID for recovery.` };
-      }
-      return {
-        row: res.data,
-        note: `The create committed after all: row ${qitemId}${where} (read back by its ID).`,
-        remote: target.remote !== undefined,
-      };
+      return { row: res.data, note: `The create committed after all: row ${qitemId}${where} (read back by its ID).`,
+        remoteConfirmed: target.remoteConfirmed };
     }
     if (res.status === 404) return { row: null, note: `No row ${qitemId}${where} yet (read back once by its ID); it may still commit.` };
     return { row: null, note: `Reading row ${qitemId}${where} back answered ${res.status}, so the outcome is still unknown.` };
@@ -835,9 +799,9 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
 }
 
 async function printWriteResult(client: DaemonClient, json: boolean, body: unknown, status: number, receipt: ReceiptContext | null, hostUsed = false): Promise<void> {
-  const settled = receipt && status < 400
-    ? (hostUsed ? receipt : await settleReceiptHost(client, receipt))
-    : null;
+  // A direct --host write already settled its host when it chose the target: its receipt keeps the host it used.
+  // create and handoff, which the selected daemon forwards, are settled here as before.
+  const settled = receipt && status < 400 ? (hostUsed ? receipt : await settleReceiptHost(client, receipt)) : null;
   const projected = settled ? buildWriteReceipt(body, settled) : null;
   if (!projected) {
     printResult(json, body, status);
@@ -1441,7 +1405,6 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
   const getDeps = (): QueueDeps => depsOverride ?? {
     lifecycleDeps: realDeps(),
     clientFactory: (url: string) => new DaemonClient(url),
-    receiptReadClientFactory: (url: string) => remoteDaemonClient((base) => new DaemonClient(base), url),
   };
   cmd.addCommand(queueTransferCommand(({ path, body, host }) => {
     const deps = getDeps();
@@ -1643,15 +1606,12 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         // stderr survives an interrupted wait without adding a second JSON
         // document to stdout. This is a request identity, NOT a commit receipt.
         console.error(`Queue create request ID: ${qitemId} (not proof of persistence). ${recovery}`);
+        // A blocked create sends no immediate wake: its blocker or timer owns the next one.
         const parkRequested = opts.blockedOn !== undefined || opts.wakeAfter !== undefined;
         const requestNudge = parkRequested ? false : opts.nudge;
         const receipt = writeReceipt(opts.full, {
           verb: "create", nudgeSuppressed: opts.nudge === false, parked: parkRequested, idGiven: opts.id !== undefined, remoteHost: remoteHostOf(hostResolved.hostId),
         });
-        const sent: SentCreate = {
-          destinationSession: hostResolved.destination,
-          body: resolvedBody,
-        };
         const res: DaemonResponse<Record<string, unknown>> | Error = await client.post<Record<string, unknown>>("/api/queue/create", {
           ...(managedSource === undefined ? { sourceSession: source } : {}),
           qitemId,
@@ -1677,6 +1637,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           // plain local writes — the local path stays byte-identical).
           ...(hostResolved.hostId !== undefined ? { hostId: hostResolved.hostId } : {}),
         }, crossHostWriteOptions(hostResolved.hostId)).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
+        const sent: SentCreate = { destinationSession: hostResolved.destination, claimedSource: managedSource === undefined ? source : undefined, body: resolvedBody,
+          remoteHost: remoteHostOf(hostResolved.hostId) };
         const emitScopeAdvisories = (created: Record<string, unknown>) => {
           const advisories = Array.isArray(created?.advisories) ? created.advisories : [];
           for (const value of advisories) {
@@ -1722,48 +1684,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           }
         };
         // Every create that's answered with a row ends here: its warning, --verify's delivery, and the output.
-        const finish = async (
-          created: Record<string, unknown>,
-          status: number,
-          recovered?: "neutral" | "remote",
-        ) => {
-          const resultReceipt = receipt && recovered !== undefined
-            ? (() => {
-                const resolved: ReceiptContext = { ...receipt, recovered: true };
-                delete resolved.remoteHostUnconfirmed;
-                if (recovered === "remote") {
-                  const remote = remoteHostOf(hostResolved.hostId);
-                  if (remote) resolved.remoteHost = remote;
-                  else delete resolved.remoteHost;
-                } else {
-                  delete resolved.remoteHost;
-                }
-                return resolved;
-              })()
-            : receipt;
-          if (status < 400 && parkRequested) {
-            const outputCreated: QueueRow = { ...created };
-
-            if (recovered) emitRecoveredScopeAdvisory(recovered === "remote");
-            else emitScopeAdvisories(created);
-            const createWarning = created.createWarning as { message?: unknown } | undefined;
-            if (typeof createWarning?.message === "string") console.error(`Warning: ${createWarning.message}`);
-            const parkWarning = created.parkWarning as { message?: unknown } | undefined;
-            if (typeof parkWarning?.message === "string") console.error(`Warning: ${parkWarning.message}`);
-            printCreateReturnRoute(created);
-            const advisories = Array.isArray(created.advisories) ? created.advisories as Array<{ code?: unknown; message?: unknown }> : [];
-            for (const advisory of advisories) {
-              if (advisory.code === "shared_channel_correspondence" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
-            }
-            if (opts.verify) {
-              const delivery = await waitForDeliveryOutcome(createReceiptReader(deps, client, hostResolved.hostId, qitemId, sent), qitemId, deps.deliveryVerify,
-                { destinationSession: hostResolved.destination, nudge: requestNudge, parked: true, existingRow: isAbsorbedParkedRetry(outputCreated) });
-              await printWriteResult(client, opts.json ?? false, { ...outputCreated, qitemId, persisted: true, delivery }, status, resultReceipt, recovered !== undefined);
-              return;
-            }
-            await printWriteResult(client, opts.json ?? false, outputCreated, status, resultReceipt, recovered !== undefined);
-            return;
-          }
+        const finish = async (created: Record<string, unknown>, status: number, recovered?: "neutral" | "remote") => {
           if (status < 400) {
             if (recovered) emitRecoveredScopeAdvisory(recovered === "remote");
             else emitScopeAdvisories(created);
@@ -1772,9 +1693,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           if (status < 400 && createWarning?.code === "qitem_body_not_saved" && typeof createWarning.message === "string") {
             console.error(`Warning: ${createWarning.message}`);
           }
-          const parkWarning = created.parkWarning as { message?: unknown } | undefined;
+          const parkWarning = created?.parkWarning as { message?: unknown } | undefined;
           if (status < 400 && typeof parkWarning?.message === "string") console.error(`Warning: ${parkWarning.message}`);
-          const outputCreated: QueueRow = { ...created };
+          // A row read back after a lost reply never confirms a park, and may come from an earlier attempt with this ID.
+          const resultReceipt = receipt && recovered ? { ...receipt, recovered: true } : receipt;
           // The address this work's questions come to, and the line to read them by.
           if (status < 400 && typeof created?.returnRoute === "string") {
             const route = created.returnRoute;
@@ -1808,21 +1730,19 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") console.error(`Note: ${advisory.message}`);
           }
           if (opts.verify && status < 400) {
-            const createdId = typeof outputCreated.qitemId === "string" ? outputCreated.qitemId : null;
+            const createdId = typeof created.qitemId === "string" ? created.qitemId : null;
             const delivery = createdId
-              ? await waitForDeliveryOutcome(createReceiptReader(deps, client, hostResolved.hostId, qitemId, sent), createdId, deps.deliveryVerify,
-                { destinationSession: hostResolved.destination, nudge: requestNudge, parked: parkRequested })
+              ? await waitForDeliveryOutcome(createReceiptReader(deps, client, hostResolved.hostId, qitemId, sent), createdId, deps.deliveryVerify, { destinationSession: hostResolved.destination,
+                nudge: requestNudge, parked: parkRequested, existingRow: parkRequested && isAbsorbedParkedRetry(created), recovered: recovered !== undefined })
               : unreadableDeliveryResult(null, hostResolved.destination, {}, "create response did not include a qitem id; delivery cannot be correlated");
-            await printWriteResult(client, opts.json ?? false, { ...outputCreated, qitemId: createdId, persisted: true, delivery }, status, resultReceipt, recovered !== undefined);
+            await printWriteResult(client, opts.json ?? false, { ...created, qitemId: createdId, persisted: true, delivery }, status, resultReceipt);
             return;
           }
-          await printWriteResult(client, opts.json ?? false, outputCreated, status, resultReceipt, recovered !== undefined);
+          await printWriteResult(client, opts.json ?? false, created, status, resultReceipt);
         };
-        const usableCreateRow = (value: unknown): value is QueueRow =>
-          isQueueRow(value) && value.qitemId === qitemId && isQueueState(value.state);
         if (res instanceof Error) {
-          // A pre-header disconnect can follow a committed create. Preserve the typed error,
-          // but do not let the shared renderer assert nondelivery.
+          // A pre-header disconnect can follow a committed create. Preserve the
+          // typed error, but do not let the shared renderer assert nondelivery.
           if (res instanceof DaemonConnectionError) res.writeOutcome = "unknown";
           // No answer in time, a lost connection, or a response lost or unreadable after its headers: the create may have
           // committed, so read it back once by its ID.
@@ -1830,12 +1750,13 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             const late = await readBackCreate(deps, client, hostResolved.hostId, qitemId, sent);
             console.error(late.note);
             if (late.row) {
-              await finish(late.row, 200, late.remote ? "remote" : "neutral");
+              await finish(late.row, 200, late.remoteConfirmed ? "remote" : "neutral");
               return;
             }
           }
           if (res instanceof DaemonConnectionError || res instanceof DaemonResponseError) {
-            // Keep the sent ID available when the shared typed error renderer reports this failure.
+            // Keep the shared typed error/exit path, including --json, while
+            // supplying the identity missing from an unreadable/late response.
             res.message += ` ${recovery}`;
           }
           throw res;
@@ -1846,27 +1767,12 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           const late = await readBackCreate(deps, client, hostResolved.hostId, qitemId, sent);
           console.error(late.note);
           if (late.row) {
-            await finish(late.row, 200, late.remote ? "remote" : "neutral");
+            await finish(late.row, 200, late.remoteConfirmed ? "remote" : "neutral");
             return;
           }
+          // Preserve that failure and expose the same recovery ID.
           printResult(opts.json ?? false, { ...res.data, qitemId, recovery }, res.status);
           return;
-        }
-        if (res.status < 400 && !usableCreateRow(res.data)) {
-          const late = await readBackCreate(deps, client, hostResolved.hostId, qitemId, sent);
-          console.error(late.note);
-          if (late.row) {
-            await finish(late.row, 200, late.remote ? "remote" : "neutral");
-            return;
-          }
-          const received: QueueRow = isQueueRow(res.data) ? res.data : {};
-          for (const key of ["createWarning", "parkWarning"] as const) {
-            const warning = received[key];
-            if (isQueueRow(warning) && typeof warning.message === "string") console.error(`Warning: ${warning.message}`);
-          }
-          const error = new DaemonResponseError(res.status, "");
-          error.message += ` ${recovery}`;
-          throw error;
         }
         const refusal = res.status >= 400 ? provenCreateRefusal(res.status, res.data) : null;
         if (refusal) console.error(`No row was created: ${refusal}`);

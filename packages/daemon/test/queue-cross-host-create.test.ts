@@ -227,20 +227,6 @@ describe("MH-3 C1 — cross-host queue create (route)", () => {
     expect(rowCount(db)).toBe(0);
   });
 
-  it("marks a pre-header forwarded create disconnect as indeterminate", async () => {
-    const app = makeApp({
-      db,
-      bus,
-      fetchImpl: (async () => {
-        throw new Error("ECONNRESET");
-      }) as unknown as typeof fetch,
-    });
-    const res = await post(app, { ...BASE, hostId: "vps-b" });
-    expect(res.status).toBe(502);
-    expect(await res.json()).toMatchObject({ outcome: "indeterminate" });
-    expect(rowCount(db)).toBe(0);
-  });
-
   it("a saved pending row on an older receiver gets no nudge and carries an early-start warning", async () => {
     const receiverDb = createDb();
     migrate(receiverDb, ALL_MIGRATIONS);

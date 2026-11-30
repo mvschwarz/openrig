@@ -132,7 +132,7 @@ describe("queue create --return-route", () => {
       clientFactory: () => ({
         post: async (_url: string, body: Record<string, unknown>) => {
           posted.push(body);
-          const row = { qitemId: String(body.qitemId), sourceSession: "front@kernel", destinationSession: "dev-build@starter", state: "pending", body: "goal" };
+          const row = { qitemId: "qitem-x", sourceSession: "front@kernel", destinationSession: "dev-build@starter", state: "pending", body: "goal" };
           const advisories = [{ code: "return_route_not_carried", message }];
           return { status: 201, data: verb === "create" ? { ...row, advisories } : { closed: { ...row, state: "handed-off" }, created: row, advisories } };
         },
@@ -151,7 +151,7 @@ describe("queue create --return-route", () => {
       clientFactory: () => ({
         post: async (_url: string, body: Record<string, unknown>) => {
           posted.push(body);
-          return { status: 201, data: { qitemId: String(body.qitemId), sourceSession: "front@kernel@host-a", destinationSession: "dev-build@starter",
+          return { status: 201, data: { qitemId: "qitem-x", sourceSession: "front@kernel@host-a", destinationSession: "dev-build@starter",
             state: "pending", body: "goal", returnRoute, returnRouteBasis: "caller" } };
         },
       }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
@@ -198,13 +198,6 @@ describe("queue create --return-route", () => {
       + "prompts follow their usual path."]);
   });
 
-  it("prints a period before the session hint for a 3-part issued-actor return route", async () => {
-    await create(deps("conversation-3f2a9c1b7e44@kernel@host-a"), ["--return-route", "auto", "--host", "host-b"]);
-    expect(stderr.filter(line => line.startsWith("Return route: "))).toEqual(["Return route: conversation-3f2a9c1b7e44@kernel@host-a is recorded with this work. "
-      + "It names a conversation on another host, and the work's host sends prompts only to a route on its own host: this work's questions and its seats' "
-      + "prompts follow their usual path. Put OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel@host-a' in front of your other queue commands for this work."]);
-  });
-
   it("a local create whose named route is a registered person's prints the daemon's reason and no route line", async () => {
     const message = "The return route sam@kernel wasn't kept: it's a registered person's address, and a person is reached through the gateway, not a return route.";
     const d: QueueDeps = {
@@ -212,7 +205,7 @@ describe("queue create --return-route", () => {
       clientFactory: () => ({
         post: async (_url: string, body: Record<string, unknown>) => {
           posted.push(body);
-          return { status: 201, data: { qitemId: String(body.qitemId), sourceSession: "front@kernel", destinationSession: body.destinationSession, state: "pending",
+          return { status: 201, data: { qitemId: "qitem-x", sourceSession: "front@kernel", destinationSession: body.destinationSession, state: "pending",
             body: body.body, tags: ["return-route-not-carried"], advisories: [{ code: "return_route_not_carried", message }] } };
         },
       }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
