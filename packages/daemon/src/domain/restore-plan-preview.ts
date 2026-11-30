@@ -216,11 +216,11 @@ function intendedActionFor(
 export function classifyCapturedHistory(
   candidate: PreviewSessionRow,
   seat: RestoreSeatFacts,
-  options: { attached: boolean; adapterCanResume: boolean; nowMs?: number },
+  options: { attached: boolean; adapterCanResume: boolean; nowMs?: number; declaredNodeRestorePolicy?: string | null },
 ): { eligible: boolean; tokenState: ResumeTokenState } {
   const tokenState = tokenStateFor(candidate, options.nowMs ?? Date.now()).tokenState;
   if (options.attached || !options.adapterCanResume || !candidate.resumeToken?.trim()) return { eligible: false, tokenState };
-  const action = intendedActionFor(candidate, null, false, seat, { logicalId: "", rigName: "", row: null, stoppedCurrent: false });
+  const action = intendedActionFor(candidate, null, false, seat, { logicalId: "", rigName: "", row: null, stoppedCurrent: false }, options.declaredNodeRestorePolicy);
   return { eligible: action.intendedAction === "resume-original", tokenState };
 }
 
@@ -360,6 +360,7 @@ export function buildRestorePlanPreview(
     const stoppedCurrent = selectedHistory?.nodeId !== node.id && sessionRows.some(row => row.nodeId === savedNodeId && row.stoppedCurrent);
     // Restore checks the live binding before anything else (restoreNodeWithCompensation), and so does its forecast.
     const attached = seatProcessOwner(resolveSeatKind(node.binding?.attachmentType)) === "external";
+    const declaredPolicy = node.restorePolicy ?? snapshot?.data.nodes?.find(saved => saved.id === savedNodeId)?.restorePolicy;
     const { intendedAction, reason } = attached
       ? { intendedAction: "leave-attached" as const, reason: leftAttachedReason(node.binding?.externalSessionName ?? node.logicalId) }
       : runtimeError
@@ -367,7 +368,7 @@ export function buildRestorePlanPreview(
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
         resolution.kind === "ambiguous" ? resolution : null, freshRequested, seat,
         { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId), stoppedCurrent },
-        node.restorePolicy ?? snapshot?.data.nodes?.find(saved => saved.id === savedNodeId)?.restorePolicy);
+        declaredPolicy);
     // OPR.0.4.3.20 FR-6 — per-seat token state (read-only), derived from the
     // RESOLVED occupant only — never from a historical row.
     const occupant = resolution.kind === "resolved" ? resolution.session : null;
@@ -386,7 +387,8 @@ export function buildRestorePlanPreview(
       // silent); runtime mismatches and broken relations cannot be resolved
       // by a fresh request, so --fresh must not be suggested as their remedy.
       // A terminal has no token to find and relaunches fresh on its own.
-      freshRequired: attached || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat),
+      freshRequired: attached || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat)
+        && effectiveRestorePolicy(seat, declaredPolicy ?? (resolution.kind === "resolved" ? resolution.session.restorePolicy : undefined)) === "resume_if_possible",
       ...(runtimePrompt ? { runtimePrompt } : {}),
       ...(permissionOf && !attached ? { permission: permissionOf(restorePermissionSeat(rig.rig.name, node, snapshot, savedNodeId)) } : {}),
     };

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildRestorePlanPreview, collectPreviewSessionRows, type PreviewSessionRow, type RestorePermissionSeat } from "../src/domain/restore-plan-preview.js";
+import { buildRestorePlanPreview, classifyCapturedHistory, collectPreviewSessionRows, type PreviewSessionRow, type RestorePermissionSeat } from "../src/domain/restore-plan-preview.js";
 import type { RigWithRelations, Snapshot } from "../src/domain/types.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -7,10 +7,10 @@ import { planRestorePermission } from "../src/domain/permission-account.js";
 
 // OPR.0.4.3.20 FR-6 — restore-plan per-seat token state (read-only forecast).
 
-function rigWith(nodes: Array<{ id: string; logicalId: string; runtime: string | null }>): RigWithRelations {
+function rigWith(nodes: Array<{ id: string; logicalId: string; runtime: string | null; restorePolicy?: string }>): RigWithRelations {
   return {
     rig: { id: "rig-1", name: "test-rig" },
-    nodes: nodes.map((n) => ({ id: n.id, logicalId: n.logicalId, runtime: n.runtime })),
+    nodes: nodes.map((n) => ({ id: n.id, logicalId: n.logicalId, runtime: n.runtime, restorePolicy: n.restorePolicy })),
     edges: [],
   } as unknown as RigWithRelations;
 }
@@ -152,6 +152,20 @@ describe("FR-6 restore-plan token state", () => {
     expect(p.nodes[0]!.tokenState).toBe("missing");
     expect(p.nodes[0]!.freshRequired).toBe(true);
     expect(p.mutated).toBe(false);
+  });
+
+  it("a tokenless seat declared relaunch_fresh forecasts fresh-primed and needs no --fresh (#4233 review)", () => {
+    const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "claude-code", restorePolicy: "relaunch_fresh" }]);
+    const p = buildRestorePlanPreview(rig, null, [row("n1", { resumeToken: null, resumeType: null, resumeProvenance: null, restorePolicy: "resume_if_possible" })], undefined, NOW);
+    expect(p.nodes[0]).toMatchObject({ intendedAction: "fresh-primed", freshRequired: false });
+  });
+
+  it("does not admit a captured history for a seat declared relaunch_fresh (#4233 review)", () => {
+    const seat = { savedRuntime: "claude-code", currentRuntime: "claude-code", recordedSessions: [] };
+    const cand = row("n1", { resumeType: "claude_id", restorePolicy: "resume_if_possible" });
+    const opts = { attached: false, adapterCanResume: true, nowMs: NOW };
+    expect(classifyCapturedHistory(cand, seat, opts).eligible).toBe(true);
+    expect(classifyCapturedHistory(cand, seat, { ...opts, declaredNodeRestorePolicy: "relaunch_fresh" }).eligible).toBe(false);
   });
 
   it("unverified: a present token that was never probed", () => {
