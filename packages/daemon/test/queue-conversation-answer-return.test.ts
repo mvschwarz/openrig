@@ -1,9 +1,10 @@
 // A person's own conversation (an address OpenRig issued it, #3964) records its answer to a seat's question the way the
-// front door says: claim the question, then close it done, no-follow-on, with the person's words as its resolution.
-// Before, that close woke nobody: the seat that asked sat idle until a timer it may never have set. Now the close goes
-// back to that seat as one answer row, linked to the question, with its wake, in the close's own transaction, as a
-// person's answer from Slack or Mission Control does. When the asker's own work is parked on the question, its release
-// is the return, and nothing is added beside it.
+// front door says: claim the question, then close it done, no-follow-on, with the person's words as its resolution. It
+// may close a result or notice a seat sent it the same way. Before, that close woke nobody: the seat that asked sat idle
+// until a timer it may never have set. Now the close goes back to that seat as one row, linked to the row it closed, with
+// its wake, in the close's own transaction, saying what happened: the conversation closed it, with these words. The seat
+// judges what they mean. When the seat's own work is parked on the row, its release is the return, and nothing is added
+// beside it. A runner's permission ask and a host pairing ask keep their answer on the ask, as they do from Slack.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
@@ -18,7 +19,7 @@ const SEAT = "operator-agent@kernel";
 const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
 const WORDS = "Launch the starter team. Commit as Sam Rivera <sam@example.com>.";
 
-describe("a conversation's answer to a seat's question goes back to the seat that asked", () => {
+describe("a conversation's close of a seat's row, with its words, goes back to the seat that sent it", () => {
   let db: Database.Database;
   let bus: EventBus;
   let repo: QueueRepository;
@@ -82,11 +83,10 @@ describe("a conversation's answer to a seat's question goes back to the seat tha
     const [reply, ...more] = answersTo(question.qitemId);
     expect(more).toHaveLength(0);
     expect(reply).toMatchObject({ sourceSession: address, destinationSession: SEAT, state: "pending",
-      summary: `${address} answered: need Sam's yes to launch the starter team` });
-    expect(reply!.body!.split("\n\n---\n")[0]).toBe(WORDS);
-    expect(reply!.body).toContain(`In reply to: ${question.qitemId}`);
-    expect(reply!.tags).toEqual(expect.arrayContaining(["human-answer", "project:openrig"]));
-    expect(reply!.tags).not.toContain("first-run");
+      summary: `${address} closed: need Sam's yes to launch the starter team` });
+    expect(reply!.body).toBe(`${WORDS}\n\n---\nIn reply to: ${question.qitemId}\nClosed by ${address} in that conversation with these words.`);
+    // The queue can't know these words answer a question, so the row doesn't say they do.
+    expect(reply!.tags).toEqual(["project:openrig"]);
     // Its wake is durable, and it reached the asker's terminal, naming the answer row.
     expect(outbox.getById(`wake-intent-${reply!.qitemId}`)).toMatchObject({ destinationSession: SEAT, auditPointer: reply!.qitemId });
     expect(typed.filter((t) => t.destination === SEAT)).toHaveLength(1);
@@ -107,6 +107,58 @@ describe("a conversation's answer to a seat's question goes back to the seat tha
     expect(repo.getById(work.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
     expect(answersTo(question.qitemId)).toHaveLength(0);
     expect(typed.filter((t) => t.destination === SEAT)).toHaveLength(1);
+  });
+
+  it.each([["the canonical address", "the physical session"], ["the physical session", "the canonical address"]] as const)(
+    "a row sent under %s, with the sender's work parked on it under %s: only the release, no returned row", async (sentAs, parkedAs) => {
+      const PHYSICAL = "kernel-operator-agent";
+      const spelled = (which: string) => which === "the canonical address" ? SEAT : PHYSICAL;
+      const aliased = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }),
+        resolveSessionAddresses: (name) => [SEAT, PHYSICAL].includes(name) ? [SEAT, PHYSICAL] : [name] });
+      aliased.attachOutbox(outbox);
+      const address = await conversation();
+      const question = await aliased.create({ sourceSession: spelled(sentAs), destinationSession: address, body: "which author?", summary: "author" });
+      const work = await aliased.create({ sourceSession: SEAT, destinationSession: spelled(parkedAs), body: "launch", summary: "launch", nudge: false });
+      aliased.update({ qitemId: work.qitemId, actorSession: spelled(parkedAs), state: "blocked", blockedOn: question.qitemId });
+      aliased.claim({ qitemId: question.qitemId, destinationSession: address });
+      aliased.update({ qitemId: question.qitemId, actorSession: address, state: "done", closureReason: "no-follow-on", resolution: WORDS });
+      expect(aliased.getById(work.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+      expect(answersTo(question.qitemId)).toHaveLength(0);
+    });
+
+  it("another seat's work parked on the row doesn't stand in for the sender's return: that seat is released, and the sender gets its row", async () => {
+    const address = await conversation();
+    const question = await ask(address);
+    const theirs = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: "dev-impl@lab", body: "waits too", summary: "waits", nudge: false });
+    repo.update({ qitemId: theirs.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: question.qitemId });
+    expect((await answer(address, question.qitemId)).status).toBe(200);
+    expect(repo.getById(theirs.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+    expect(answersTo(question.qitemId)).toHaveLength(1);
+  });
+
+  it("a result the seat sent the conversation, closed there with words: the row says it was closed with those words, never that they answer a question", async () => {
+    const address = await conversation();
+    const result = await repo.create({ sourceSession: SEAT, destinationSession: address, body: "Done: word counts are in the status bar.",
+      summary: "result: word counts are in the status bar" });
+    expect((await answer(address, result.qitemId, "Thanks")).status).toBe(200);
+    const [reply, ...more] = answersTo(result.qitemId);
+    expect(more).toHaveLength(0);
+    expect(reply).toMatchObject({ sourceSession: address, destinationSession: SEAT, summary: `${address} closed: result: word counts are in the status bar` });
+    expect(reply!.body).toBe(`Thanks\n\n---\nIn reply to: ${result.qitemId}\nClosed by ${address} in that conversation with these words.`);
+    expect(`${reply!.summary}\n${reply!.body}`).not.toMatch(/answer/i);
+  });
+
+  it("a question a transfer fenced here returns no answer, and its close stands", async () => {
+    const address = await conversation();
+    const question = await ask(address);
+    db.prepare(`INSERT INTO queue_transfer_ledger (record_id, side, kind, transfer_id, archive_digest, origin_host_id,
+      origin_minted_at, destination_host_id, authorization_digest, mapping_digest, actor, recorded_at)
+      VALUES (?, 'origin', 'relinquished', 'xfer-1', 'digest', 'origin', 'minted', 'target', 'auth', 'map', 'operator', '1')`).run(`rel-${question.qitemId}`);
+    db.prepare(`INSERT INTO queue_transfer_relinquished (qitem_id, record_id, archive_digest, destination_host_id, source_state)
+      VALUES (?, ?, 'digest', 'target', 'pending')`).run(question.qitemId, `rel-${question.qitemId}`);
+    repo.update({ qitemId: question.qitemId, actorSession: address, state: "done", closureReason: "no-follow-on", resolution: WORDS });
+    expect(repo.getById(question.qitemId)!.state).toBe("done");
+    expect(answersTo(question.qitemId)).toHaveLength(0);
   });
 
   it("answer before the asker parks: the answer row is already there, and a park on the closed question is refused as before", async () => {
