@@ -74,11 +74,17 @@ new chat in the same process (after `/clear`) still gets the earlier chat's task
   `rig`. A chat that never handed work over this way has nothing to read beyond that one read, and they do nothing in OpenRig's own seats.
 - **Which `rig`:** the hooks, and in Claude Code the MCP server, run the file `OPENRIG_RIG_BIN` names, else `rig` on your
   PATH, else the project's own `node_modules/.bin/rig` (in Claude Code, the session's project; in Codex, the session's
-  folder), else the first `rig` on a login shell's PATH, run with that PATH. So an OpenRig installed inside one project is
-  found only in sessions started there, and one installed after the app started is found once your login profile
-  (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash, not only `~/.zshrc` or `~/.bashrc`) puts its
-  folder on PATH. `rig doctor`'s `rig_login_shell` row checks the `OPENRIG_RIG_BIN` and login-shell steps as this terminal sees them, not
-  the app's own environment or a project's `node_modules/.bin`, and gives the line to add. With no `rig`, the hooks say once in a chat that the team's questions won't come in by themselves: once for the plugin's install, not in every
+  folder), else the first `rig` on a login shell's PATH, run with that PATH, else, only when none of those finds one, the
+  `rig` OpenRig's home records, for sessions that use that same home. Each
+  time OpenRig's daemon starts, it writes the command that runs its own `rig` (its `node`, then the CLI's file) to
+  `activity-endpoint.json` in OpenRig's home (`OPENRIG_HOME`, else `~/.openrig`), and the record stays when the daemon
+  stops. So an OpenRig installed inside one project is found only in sessions started there until its daemon has started
+  (the record then names it for every session), one installed after the app started is found once your login profile (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash, not only
+  `~/.zshrc` or `~/.bashrc`) puts its folder on PATH, and one in a folder no PATH has is found once its daemon has started
+  (`rig daemon start` from a terminal where `rig` works). `rig doctor`'s `rig_login_shell` row checks the `OPENRIG_RIG_BIN`,
+  login-shell and record steps as this terminal sees them, not the app's own environment or a project's
+  `node_modules/.bin`, and gives the line to add. In Codex, the plugin's MCP server runs `rig` from Codex's PATH, so the
+  record helps its hooks only. With no `rig`, the hooks say once in a chat that the team's questions won't come in by themselves: once for the plugin's install, not in every
   session, and again only after a `rig` was found and then lost. Claude Code logs the MCP server's one line saying why it
   didn't start. The hooks themselves start with the `node` on the app's PATH, or the file `OPENRIG_NODE` names: set it
   in the environment the app starts with when `node` isn't on that PATH (a `node` from nvm, say).
