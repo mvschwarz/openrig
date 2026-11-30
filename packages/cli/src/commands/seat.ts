@@ -2220,6 +2220,8 @@ async function runSeatHandoverRecover(seat: string, opts: HandoverActionOpts, cl
   }
   if (res.status >= 400) {
     printSeatError(res.data as SeatStatusError, `Seat handover recovery failed (HTTP ${res.status})`);
+    // #3915: the recovery's own warnings (an unread current conversation, a held note), as a failed handover prints its.
+    for (const warning of (res.data as SeatStatusError).warnings ?? []) console.error(`Warning: ${warning}`);
     process.exitCode = res.status >= 500 ? 2 : 1;
     return;
   }

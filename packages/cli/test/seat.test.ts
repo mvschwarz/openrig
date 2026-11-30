@@ -1022,6 +1022,23 @@ describe("rig seat status", () => {
     }
   });
 
+  it.each([false, true])("#3915: a failed --recover prints its warning once, and --json carries it alone (json: %s)", async (json) => {
+    const warning = "The conversation the successor's process holds now couldn't be read, so the one its launch named is recorded as the seat's resume target.";
+    const data = { ok: false, code: "handover_commit_failed", message: "Handover commit failed: the generation is already registered",
+      guidance: "Inspect the seat with: rig seat status dev-impl@seat-rig", warnings: [warning] };
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 500, data }, [])).parseAsync([
+        "node", "rig", "seat", "handover", "dev-impl@seat-rig", "--recover", "--reason", "adopt", ...(json ? ["--json"] : [])]);
+    });
+    expect(exitCode).toBe(2);
+    if (json) {
+      expect(JSON.parse(logs.join("\n"))).toEqual(data);
+      expect(errors.join("\n")).not.toContain("Warning:");
+    } else {
+      expect(errors.filter(line => line === `Warning: ${warning}`)).toHaveLength(1);
+    }
+  });
+
   it("#3253: a plain handover failure after a recovery launch without the limit names the process-limit notice", async () => {
     const deps = makeDeps({
       status: 500,

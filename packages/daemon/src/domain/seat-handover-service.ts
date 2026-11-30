@@ -211,7 +211,9 @@ export type SeatHandoverResult =
     /** #3915: warnings the launch raised before it failed, as a successful handover reports them. */
     warnings?: string[] }
   // #2985: `--recover` found nothing to adopt, or could not prove the pane's process is the failed handover's successor.
-  | { ok: false; code: "no_handover_to_recover" | "handover_attempt_superseded" | "successor_identity_unproven" | "recover_runtime_unsupported"; message: string; guidance: string }
+  | { ok: false; code: "no_handover_to_recover" | "handover_attempt_superseded" | "successor_identity_unproven" | "recover_runtime_unsupported"; message: string; guidance: string;
+    /** #3915: a recovery's own warnings, which a superseded commit carries through finalization's failure. */
+    warnings?: string[] }
   | Extract<SeatStatusResult, { ok: false }>;
 
 type ClaudeRestorePacketObservation =
