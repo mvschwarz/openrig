@@ -9,6 +9,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import type { Duplex } from "node:stream";
 import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
+import { followInstance } from "../src/commands/workflow-follow.js";
 import { daemonFetch } from "../src/daemon-transport.js";
 import { getDaemonStatus } from "../src/daemon-lifecycle.js";
 import { realDeps } from "../src/commands/daemon.js";
@@ -54,6 +55,16 @@ async function fixture(mode: "allow" | "deny" | "deny-html" | "hang-connect" | "
     for await (const chunk of req) body += String(chunk);
     requests.push({ method: req.method, url: req.url, auth: req.headers.authorization,
       sender: req.headers["x-openrig-session"], principal: req.headers["x-openrig-principal"], body });
+    if (req.url === "/api/workflow/sse") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end('data: {"type":"workflow.completed","instanceId":"example"}\n\n');
+      return;
+    }
+    if (req.url === "/api/workflow/example/trace") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ instance: { instanceId: "example", status: "active" }, trail: [] }));
+      return;
+    }
     if (req.url === "/hang") return;
     if (req.url === "/stream") {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -138,6 +149,16 @@ describe("daemon requests through the sandbox's supplied HTTP proxy", () => {
     expect(f.connects.every((r) => r.destination === new URL(f.target).host)).toBe(true);
     expect(process.env.NO_PROXY).toBe("localhost,127.0.0.1,::1");
     expect(process.env.no_proxy).toBe("localhost,127.0.0.1,::1");
+  });
+
+  it("opens the workflow event stream through the same proxy as its trace", async () => {
+    const f = await fixture();
+    f.configure();
+    const output = vi.spyOn(console, "log").mockImplementation(() => {});
+    expect(await followInstance(new DaemonClient(f.target), "example", { json: true })).toBe(0);
+    expect(JSON.parse(output.mock.calls.at(-1)![0])).toMatchObject({ type: "workflow.completed" });
+    expect(f.requests.map(request => request.url)).toEqual(["/api/workflow/sse", "/api/workflow/example/trace"]);
+    expect(f.connects).toHaveLength(2);
   });
 
   it("retains direct routing outside the sandbox context", async () => {
@@ -377,5 +398,22 @@ describe("daemon requests through the sandbox's supplied HTTP proxy", () => {
     expect(f.requests.filter((r) => r.url === "/write")).toHaveLength(2);
     expect(f.requests.every((r) => r.auth === "Bearer fixture-tls" && r.sender === "builder@fixture")).toBe(true);
     expect(f.connects).toHaveLength(6);
+  });
+});
+
+// #3957: every lifecycle health probe asks for a connection of its own, including a read that brings its own abort signal
+// (the missing-record stop's identity read), so the first probe after a stop signal never reuses a socket the daemon closed.
+describe("lifecycle health probes on a connection of their own", () => {
+  it.each([false, true])("sends connection: close (with a caller's abort signal: %s)", async (withSignal) => {
+    for (const name of ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]) vi.stubEnv(name, "");
+    const seen: Array<string | undefined> = [];
+    const url = await listen(http.createServer((req, res) => {
+      seen.push(req.headers.connection);
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ pid: 4242 }));
+    }));
+    const res = await realDeps().fetch(`${url}/healthz`, withSignal ? { signal: new AbortController().signal } : undefined);
+    expect(await res.json?.()).toEqual({ pid: 4242 });
+    expect(seen).toEqual(["close"]);
   });
 });

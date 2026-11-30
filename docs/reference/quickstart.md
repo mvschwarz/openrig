@@ -12,14 +12,14 @@ In your project folder, add OpenRig's `rigs` skill to the agent you use:
 
 ```sh
 # Claude Code
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.23/skills/rigs --skill rigs --agent claude-code
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs --skill rigs --agent claude-code
 # Codex
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.23/skills/rigs --skill rigs --agent codex
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.23/skills/rigs --skill rigs --agent pi
+npx skills add https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.23` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.26` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in.
 
@@ -29,6 +29,11 @@ installed or isn't on your PATH yet (see [What you need](#what-you-need)). Then 
 in Codex, or `/skill:rigs` in OMP (after `/reload-plugins` if OMP was already open), and say what you want built.
 If Claude Code was already running when you added the skill, type `/reload-skills` first, or start a new
 session: a session doesn't see a skills folder created after it started.
+
+**Agents: if you ran that command yourself, in the session that's running now,** your skill tool may not list the
+skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the command just wrote (it prints the
+folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
+install, the OpenRig view and the handoff to the operator, so adding it isn't the last setup step: it's the first.
 
 The skill has your agent work through the steps below in order. It says what it will run and change before it runs
 it, and it asks before installing anything on your system. It finishes when you're talking to the operator.

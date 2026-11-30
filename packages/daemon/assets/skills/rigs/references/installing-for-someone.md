@@ -4,7 +4,9 @@ The agent that installed OpenRig for a person follows step 2 of the `rigs` skill
 (starting the daemon and kernel, what counts as ready and as finished) and relays the same commands; if the two ever differ, step 2 is
 right. A seat's startup text carries only a pointer to it.
 
-After setup and a working selected login, use `rig daemon start` if stopped. On a fresh instance it also starts the
+After setup and a working selected login, use `rig daemon start` if stopped. If a supervisor (systemd, launchd) runs
+the daemon, restart it there instead: `rig daemon start` gives it this shell's environment, bearer tokens included.
+On a fresh instance a start also starts the
 kernel, including the operator and advisor. They are part of installation; choosing a project team comes later.
 Keep the kernel for a normal install. `rig daemon start --no-kernel` is for automation or an explicit request to
 omit its startup, including the operator that helps the person start a team.
@@ -33,7 +35,7 @@ one), for a new terminal on the same host and user (over SSH, connect there firs
 Ask the person's goal, project folder and branch unless they've said, then hand them to the ready operator; do not implement the project yourself.
 Find the `operator.agent` row with `rig ps --nodes --rig kernel --json` and use its `canonicalSessionName`. By default the
 person stays with you: hand the goal over as a queue task with a return route, so most of the team's questions come back
-to you (choice dialogs and other hosts keep their path), and the result is in the handed-over task's resolution. Write
+to you (choice dialogs and other hosts keep their path), and the team sends its result there as a task. Write
 the task as the skill's step 2 says ("If the person stays with you"):
 `rig queue create --destination <canonicalSessionName> --return-route auto --summary "<the goal in a sentence>" --body-file <file> --verify`
 (if this session joined, `--return-route self` with your `OPENRIG_SESSION_NAME` in front). Only if the person chose to answer

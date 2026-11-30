@@ -736,6 +736,32 @@ describe("SessionTransport", () => {
     expect(sendKeys).not.toHaveBeenCalled();
   });
 
+  // A preset's own hook script (`activity_hooks`) can post PreToolUse and then show a dialog it posts no Notification
+  // for; a fresh hook mustn't let a send type into that dialog.
+  it.each([
+    ["PreToolUse", "Bash", " Do you want to proceed?\n❯ 1. Yes\n  2. No, and tell the agent what to do differently", false],
+    ["Stop", "end_turn", "› 1. Yes, continue\n  2. No, cancel\n\nPress enter to continue", false],
+    ["PreToolUse", "Bash", "  · working 3/20\n❯ ", true],
+  ])("community contract: a fresh %s/%s hook from the preset's own script doesn't let a send type into a dialog (case %#)", async (hookEvent, subtype, screen, delivers) => {
+    const { session } = seedCanonicalRig("synth");
+    sessionRegistry.recordCommunityHarnessSelection(session.id, "synth", false, ["PostToolUse", "PreToolUse", "Stop"]);
+    const agentActivityStore = new AgentActivityStore({ db, eventBus: new EventBus(db) });
+    agentActivityStore.recordHookEvent({ runtime: "synth", sessionName: "dev-impl@my-rig", hookEvent, subtype });
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const sendKeys = vi.fn(async () => ({ ok: true as const }));
+    const transport = createTransport(mockTmux({ getPaneCommand: async () => "node", capturePaneContent: async () => screen, sendText, sendKeys }),
+      { agentActivityStore, sleep: async () => {} });
+    const result = await transport.send("dev-impl@my-rig", "ordinary work");
+    if (delivers) {
+      expect(result.ok).toBe(true);
+      expect(sendText).toHaveBeenCalledOnce();
+    } else {
+      expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    }
+  });
+
   function seedExternalCliRig() {
     const rig = rigRepo.createRig("rigged-buildout");
     const node = rigRepo.addNode(rig.id, "orch1.lead", {
@@ -3171,6 +3197,21 @@ describe("SessionTransport", () => {
       expect(text).toContain("status");
     }
   });
+
+  it("an issued conversation's broadcast offers its queue reply instead of a missing-session line", async () => {
+    migrate(db, ALL_MIGRATIONS);
+    seedCanonicalRig();
+    const sender = "conversation-0123456789ab@kernel";
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    await queue.create({ sourceSession: "operator@kernel", destinationSession: "dev-impl@my-rig", body: "goal",
+      nudge: false, returnRoute: sender, returnRouteBasis: "issued-actor" });
+    const sent: string[] = [];
+    const transport = createTransport(mockTmux({ sendText: async (_t, text) => { sent.push(text); return { ok: true }; } }));
+    await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "status", { envelopeSender: sender });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.split("\n").at(-1)).toBe(`↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify`);
+  });
+
 
   it("#2895 (a): a fan-out from a sender with no session here ends with the plain note; a known sender keeps the rig send line", async () => {
     seedCanonicalRig(); // dev-impl@my-rig

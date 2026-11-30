@@ -4,6 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { shellWord } from "../src/adapters/shell-quote.js";
 import { deriveCurrentWork, deriveWorkCandidates, frontmatterIntent, type WorkCandidateLookups } from "../src/domain/current-work.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
@@ -619,7 +620,7 @@ describe("trace-to-root with nothing in progress — held and pending work as co
   const CONTEXT = "CONTEXT FROM HELD AND PENDING WORK — nothing is in progress";
   /** The command a listed choice prints for reading its folder, run as the agent's own call. */
   const route = (folder: string, workRoot?: string) =>
-    `python3 ${TRACE} --trees work --packet${workRoot ? ` --work-root ${workRoot}` : ""} --work-start ${folder}`;
+    `python3 ${shellWord(TRACE)} --trees work --packet${workRoot ? ` --work-root ${shellWord(workRoot)}` : ""} --work-start ${shellWord(folder)}`;
 
   it("traces the one slice a held row resolves to, labelled as context with the row listed as held (held-only)", () => {
     const w = world();
@@ -877,7 +878,7 @@ describe("trace-to-root with nothing in progress — held and pending work as co
 
   it("gives a choice outside workspace.root a command that names the root holding it, and runs as the agent's own call", () => {
     const w = world();
-    const projectB = join(w.root, "project-b");
+    const projectB = join(w.root, "project b");
     const outside = join(projectB, "missions");
     mkdirSync(join(outside, "m1"), { recursive: true });
     writeFileSync(join(projectB, "SPEC.md"), "---\nintent: ship project b\n---\n", "utf8");
@@ -890,7 +891,7 @@ describe("trace-to-root with nothing in progress — held and pending work as co
     expect(result.stdout).toContain(`- m1 — ${join(outside, "m1")}\n  ${route(join(outside, "m1"), projectB)}`);
     expect(result.stdout).not.toContain("<mission>");
     // The printed command, in a fresh process with none of this run's roots, reads the mission's intent.
-    const command = result.stdout.split("\n").find((line) => line.includes(`--work-start ${join(outside, "m1")}`))!.trim();
+    const command = result.stdout.split("\n").find((line) => line.includes(`--work-start ${shellWord(join(outside, "m1"))}`))!.trim();
     const followed = spawnSync("/bin/sh", ["-c", command], { encoding: "utf8",
       env: { PATH: process.env.PATH, HOME: w.root, OPENRIG_WORKSPACE_ROOT: w.workspace } });
     expect(followed.status, followed.stdout + followed.stderr).toBe(0);
@@ -899,7 +900,7 @@ describe("trace-to-root with nothing in progress — held and pending work as co
     // A mission without a folder has no command of its own, so the generic route comes back for it.
     const withUnresolved = plain(w, heldWork(w, [...rows, pending(["mission:release"], "q-gone")], {}, byProject), ["--work-root", projectB]);
     expect(withUnresolved.stdout).toContain(`- release — UNRESOLVED ON THIS HOST: mission release resolves to 0 directories on this host\n`
-      + `Then read that mission's current intent as text:\n  python3 ${TRACE} --trees work --packet --work-start ${w.missions}/<mission>`);
+      + `Then read that mission's current intent as text:\n  ${route(w.missions)}/<mission>`);
     // The work-packet path prints the same per-choice command.
     const evidence = deriveWorkCandidates(rows, byProject, nothingElse, w.missions);
     const packed = w.trace(["--trees", "work", "--check", "--packet", "--work-root", projectB, "--work-candidates", "-"],
