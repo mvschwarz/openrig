@@ -1160,7 +1160,8 @@ export function queueRoutes(): Hono {
         routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
         personRouteNotTaken && responseItem.returnRoute === sourceSession
           ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null].filter(Boolean);
-      const lateAnswer = getRepo(c).lateAnswerStatus(item);
+      // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
+      const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);
       return c.json({
         ...responseItem,
         ...(lateAnswer ? { lateAnswer } : {}),
