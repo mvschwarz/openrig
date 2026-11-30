@@ -559,7 +559,10 @@ export class ProviderServiceImpl implements ProviderService {
       return { ...facts[index]!,
         running: seat.runtime === "claude-code" && readable ? claudeSeat?.seat(seat.seatSession)?.running ?? null : null,
         activity: readable ? this.activityOf(seat.seatSession) : "unknown" };
-    });
+    }).sort((a, b) =>
+      // Plan rows and shared-home peers must not inherit timestamp ties or the host's collation.
+      a.session < b.session ? -1 : a.session > b.session ? 1
+        : a.rigId < b.rigId ? -1 : a.rigId > b.rigId ? 1 : 0);
     const plan = await planAssignment({ daemon: input.daemon, rig: rig.name, rigId, account, seats, includeOverrides: input.includeOverrides,
       ...(input.accountHome ? { accountHome: input.accountHome } : {}), platform: this.deps.platform ?? process.platform,
       resolveHome: resolvedHome,

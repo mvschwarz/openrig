@@ -951,7 +951,8 @@ rig provider account remove budget --provider claude
 - A label is your name for a reference, not proof of the login a running seat uses.
 
 **The plan.** `rig provider assign my-rig --provider claude --account work` prints one row per seat of that provider,
-and changes nothing. The rig is named by its id, or by a name only one rig has: a name two rigs share is refused with
+and changes nothing. Rows are in case-sensitive seat-address order, as are a shared Codex home's peers, with rig id
+breaking ties. Codex homes use the same case-sensitive path order. The rig is named by its id, or by a name only one rig has: a name two rigs share is refused with
 both ids (`rig_ambiguous`), and nothing is done. A switch or restart reaches a seat by its session name, so a seat
 that name doesn't reach alone (another rig with the same name and member has it, or an archived one does) is refused
 with `seat_name_shared`, and no restart command is printed for it. In this run, team-dev and team-qa are running on the default login, and team-review has its own

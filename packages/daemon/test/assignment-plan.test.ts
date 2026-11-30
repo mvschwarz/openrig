@@ -25,6 +25,20 @@ function plan(input: Partial<AssignmentPlanInput> & Pick<AssignmentPlanInput, "a
 }
 
 describe("the assignment plan", () => {
+  it("#4214 keeps case-only home paths distinct and switches only the registered home", async () => {
+    const seats = [
+      seat("lower@fleet", { runtime: "codex", codexHome: "/homes/a" }),
+      seat("upper@fleet", { runtime: "codex", codexHome: "/homes/A" }),
+    ];
+    // Each account names one canonical home, so two distinct homes never switch together in one plan.
+    const lower = await plan({ account: CODEX, seats }).result;
+    expect(lower.codexHomes.map(home => home.home)).toEqual(["/homes/a"]);
+    expect(lower.rows.find(row => row.seat === "upper@fleet")!.continuity).toMatch(/^unsupported in place:/);
+    const upper = await plan({ account: { ...CODEX, codexHome: "/homes/A" }, seats }).result;
+    expect(upper.codexHomes.map(home => home.home)).toEqual(["/homes/A"]);
+    expect(upper.rows.find(row => row.seat === "lower@fleet")!.continuity).toMatch(/^unsupported in place:/);
+  });
+
   it("a mixed rig: only the provider's seats change; the other runtime and a terminal are listed as not affected", async () => {
     const { result, precheck } = plan({ account: CLAUDE, seats: [seat("a@fleet"), seat("b@fleet", { runtime: "codex" }), seat("t@fleet", { runtime: "terminal" })] });
     const p = await result;
