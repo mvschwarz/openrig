@@ -322,6 +322,24 @@ describe("seat typing guard commands", () => {
     expect(result.logs).toContain(`Managed compaction (compacting): ${detail}`);
   });
 
+  it("#4219: prints observed compactions, the Pi lower-bound note (also for none) and the managed attempt as not counted", async () => {
+    const logs = async (observed_compactions: Record<string, unknown>) => (await captureLogs(() => makeCommand(makeDeps({ status: 200,
+      data: { ...STATUS, observed_compactions } }, [])).parseAsync(["node", "rig", "seat", "status", "worker@test"]).then(() => undefined))).logs;
+    const bound = "Pi compaction entries without usage are not counted";
+    expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound, occupants: [] }))
+      .toContain(`Observed compactions: none (lower bound: ${bound}); details in --json`);
+    expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound, occupants: [{ occupantGeneration: "g1", count: 2 }] }))
+      .toContain(`Observed compactions: 2 (occupant g1) (lower bound: ${bound}); details in --json`);
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", count: 1 }] }))
+      .toContain("Observed compactions: 1 (occupant g1); details in --json");
+    expect(await logs({ status: "unknown", reason: "codex_signal_not_confirmed" }))
+      .toContain("Observed compactions: unknown (codex_signal_not_confirmed)");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [],
+      managedAttemptContext: { stage: "compacting", detail: "being compacted: /compact was submitted" } }))
+      .toEqual(expect.arrayContaining(["Observed compactions: none; details in --json",
+        "  Managed attempt (compacting, not counted above): being compacted: /compact was submitted"]));
+  });
+
   it("keeps the legacy on prefix when status reports hold", async () => {
     const paths: string[] = [];
     const deps = makeDeps({ status: 200, data: { ...STATUS, typingGuard: { desired: true, effective: true, effectiveMode: "hold", pending: false, heldCount: 0 } } }, paths);
