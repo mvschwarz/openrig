@@ -328,12 +328,12 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
         return;
       }
       if (named === "orca" && !opts.all) {
-        if (!view || opts.window || session !== undefined || opts.appHome !== undefined || opts.expectedPlan !== undefined || opts.follow !== undefined || hasControls) {
-          printResult(opts.json ?? false, { ok: false, provider: "orca", code: "invalid_arguments", error: "Use <view> --provider orca [--orca-workspace <selector>] without window, session, app-home, expected-plan or following options." }, 400);
+        if (!view || opts.window || session !== undefined || opts.appHome !== undefined || opts.follow !== undefined || hasControls) {
+          printResult(opts.json ?? false, { ok: false, provider: "orca", code: "invalid_arguments", error: "Use <view> --provider orca [--orca-workspace <selector>] without window, session, app-home or following options." }, 400);
           return;
         }
         await withClient(deps, async client => {
-          printOpen(opts.json ?? false, await openOrcaView(client, view, opts.orcaWorkspace, deps.windowDeps), 200);
+          printOpen(opts.json ?? false, await openOrcaView(client, view, opts.orcaWorkspace, deps.windowDeps, opts.expectedPlan), 200);
         });
         return;
       }

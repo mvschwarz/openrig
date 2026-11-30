@@ -13,6 +13,7 @@ interface Terminal {
 interface OrcaStatus { app?: { running?: boolean; desktopWindowStatus?: string }; runtime?: { reachable?: boolean } }
 interface Tile { seat: string; paneCommand: string; host?: string }
 interface Preview {
+  planId?: string;
   composed: { pages: Tile[][]; columns?: number; absent: OpenViewResult["absent"]; degraded: OpenViewResult["degraded"] };
 }
 
@@ -51,7 +52,7 @@ async function missingTerminalCommand(deps: OrcaDeps, orca: string, split: boole
 }
 
 /** CLI-local: the daemon only composes the view. It cannot launch terminals in an Orca profile. */
-export async function openOrcaView(client: DaemonClient, view: string, selector?: string, deps: OrcaDeps = defaultWindowDeps()): Promise<OpenViewResult> {
+export async function openOrcaView(client: DaemonClient, view: string, selector?: string, deps: OrcaDeps = defaultWindowDeps(), expectedPlan?: string): Promise<OpenViewResult> {
   const result: OpenViewResult = { provider: "orca", ok: false, opened: [], remote: [], absent: [], degraded: [], pages: 0 };
   const fail = (code: string, error: string) => ({ ...result, code, error });
   if (deps.platform !== "darwin") return fail("orca_unsupported_platform", "The experimental Orca provider supports macOS only.");
@@ -70,7 +71,10 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
   if (preview.status >= 400 || !preview.data || !("composed" in preview.data)) {
     return fail("orca_preview_failed", (preview.data as OpenViewResult | undefined)?.error ?? "The daemon did not return a terminal view.");
   }
-  // The ordinary desktop launcher uses this same provider-neutral preview even when Herdr is absent.
+  // The TUI binds the same provider-neutral preview before projecting its local-only Orca layout.
+  if (expectedPlan !== undefined && (!preview.data.planId || expectedPlan !== preview.data.planId)) {
+    return fail("preview_changed", "The terminal view changed since preview or the daemon did not confirm its plan. Refresh the preview before opening.");
+  }
   const { composed } = preview.data;
   result.absent.push(...composed.absent);
   result.degraded.push(...composed.degraded);

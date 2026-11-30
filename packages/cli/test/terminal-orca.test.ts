@@ -15,20 +15,21 @@ const workspaceId = "repo::/work/project";
 const localView = [[pane("a"), pane("b"), pane("c"), pane("d")]];
 
 interface Options {
-  pages?: typeof localView; host?: string; baseUrl?: string; local?: boolean; env?: NodeJS.ProcessEnv;
+  pages?: typeof localView; planId?: string | null; host?: string; baseUrl?: string; local?: boolean; env?: NodeJS.ProcessEnv;
   id?: string; cwdWorkspaceId?: string; noWorkspace?: boolean; noIdentity?: boolean; noDesktop?: boolean; splitTimeout?: boolean; switchRuntime?: boolean;
   disconnected?: boolean; remount?: boolean; platform?: OrcaDeps["platform"];
   noRuntimeIdentity?: boolean; missingCommand?: "create" | "show" | "split";
   localSelector?: "missing-from-help" | "status-rejects" | "workspace-rejects";
 }
 
-function fixture({ pages = localView, host = "local", baseUrl = "http://localhost:7433", local = true,
+function fixture({ pages = localView, planId = "fresh", host = "local", baseUrl = "http://localhost:7433", local = true,
   env = { ORCA_WORKTREE_ID: workspaceId, ORCA_CLI_COMMAND: "/Applications/Orca Dev.app/bin/orca", ORCA_USER_DATA_PATH: "/profiles/dev" },
   id = workspaceId, cwdWorkspaceId = id, noWorkspace = false, noIdentity = false, noDesktop = false, splitTimeout = false, switchRuntime = false,
   disconnected = false, remount = false, platform = "darwin", noRuntimeIdentity = false, missingCommand, localSelector,
 }: Options = {}) {
   const absent = [{ seat: "stopped@demo", host: null, reason: "stopped" }];
   const get = vi.fn(async () => ({ status: 200, data: {
+    ...(planId === null ? {} : { planId }),
     composed: { pages, absent, degraded: [{ seat: "http@demo", host: "http", reason: "requires SSH" }] },
   } }));
   const isLocalInstance = vi.fn(async () => local);
@@ -254,7 +255,20 @@ describe("rig terminal open --provider orca", () => {
     expect(f.workspaceLookup()?.[3]).toBe("path:/work/project");
   });
 
-  it.each([["demo", "--window"], ["demo", "--follow"], ["demo", "--expected-plan", "old"], ["--all"]])("rejects unsupported combinations before reading or changing Orca (%s)", async (...args) => {
+  it("opens when the expected plan matches the current daemon preview", async () => {
+    const f = fixture();
+    await expect(cli(f)("demo", "--provider", "orca", "--expected-plan", "fresh")).resolves.toMatchObject({ provider: "orca", ok: true });
+    expect(f.mutations()).toHaveLength(4);
+  });
+
+  it.each(["changed", null])("rejects stale or unconfirmed preview plans before calling Orca (daemon plan: %s)", async planId => {
+    const f = fixture({ planId });
+    await expect(cli(f)("demo", "--provider", "orca", "--expected-plan", "fresh")).resolves.toMatchObject({ provider: "orca", ok: false, code: "preview_changed", opened: [] });
+    expect(f.get).toHaveBeenCalledOnce();
+    expect(f.exec).not.toHaveBeenCalled();
+  });
+
+  it.each([["demo", "--window"], ["demo", "--follow"], ["--all"]])("rejects unsupported combinations before reading or changing Orca (%s)", async (...args) => {
     const f = fixture();
     await expect(cli(f)(...args, "--provider", "orca")).resolves.toMatchObject({ provider: "orca", ok: false });
     expect(f.get).not.toHaveBeenCalled();

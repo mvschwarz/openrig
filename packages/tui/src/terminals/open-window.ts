@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { helperCwd } from "../helper-cwd.js";
 import type { TerminalOpenResult } from "../daemon-client.js";
+import { inOrcaTerminal, orcaDaemonMayBeLocal } from "./orca.js";
 
 export function terminalWindowNotice(view: string, result: TerminalOpenResult): string {
   const core = result.ok && result.placement?.mode === "core" ? result.placement : null;
@@ -44,7 +45,7 @@ export function inHerdrCoreOnly(env: NodeJS.ProcessEnv, exists: (path: string) =
 
 /** Where a terminal view opens from this TUI, so a preview's plan matches the open. `placement: "core"`: there's no window
  *  here, so the daemon places the view in this machine's herdr-core. */
-export type WindowTarget = { provider: "rex" | "herdr" | "cmux" } | { provider: "herdr-app"; appHome: string; placement?: "core" };
+export type WindowTarget = { provider: "rex" | "herdr" | "cmux" } | { provider: "herdr-app"; appHome: string; placement?: "core" } | { provider: "orca" };
 
 const herdrAppTarget = (env: NodeJS.ProcessEnv): WindowTarget => ({
   provider: "herdr-app", appHome: herdrAppHome(env),
@@ -111,7 +112,7 @@ export async function viewerTerminalEnv(): Promise<NodeJS.ProcessEnv | undefined
 
 /** The viewer markers the window opener is given, or undefined when this TUI's own environment decides. */
 async function viewedFrom(viewer: () => Promise<NodeJS.ProcessEnv | undefined>): Promise<NodeJS.ProcessEnv | undefined> {
-  return inHerdr(process.env) || inRex(process.env) || inCmux(process.env) || inHerdrApp(process.env) || inHerdrCoreOnly(process.env)
+  return inHerdr(process.env) || inRex(process.env) || inCmux(process.env) || inHerdrApp(process.env) || inHerdrCoreOnly(process.env) || inOrcaTerminal(process.env)
     ? undefined : await viewer();
 }
 
@@ -119,6 +120,7 @@ async function viewedFrom(viewer: () => Promise<NodeJS.ProcessEnv | undefined>):
  * The provider a terminal action uses from this TUI, for its preview and its open alike: Rex or cmux around this TUI;
  * else herdr-app when this TUI runs in a herdr-core terminal with a herdr-app window on this machine, or in a herdr-core
  * terminal with no window here (the daemon places the view in this machine's core, for a herdr-app connected to it).
+ * A direct macOS Orca terminal opens in its own workspace through the CLI.
  * A shared TUI does the same for the herdr-core terminal of the client viewing it. Else Herdr. `--provider herdr-app` opens the view in the herdr-app window you
  * run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering.
  * `--window` always asks for a new desktop window.
@@ -128,6 +130,7 @@ export async function windowTarget(viewer: () => Promise<NodeJS.ProcessEnv | und
   if (inCmux(process.env)) return { provider: "cmux" };
   if (!inHerdrPane(process.env) && inHerdrApp(process.env)) return herdrAppTarget(process.env);
   if (!inHerdrPane(process.env) && inHerdrCoreOnly(process.env)) return { provider: "herdr-app", appHome: herdrAppHome(process.env), placement: "core" };
+  if (!inHerdrPane(process.env) && inOrcaTerminal(process.env)) return { provider: "orca" };
   const viewed = await viewedFrom(viewer);
   if (viewed && inRex(viewed)) return { provider: "rex" };
   if (viewed && !inHerdrPane(viewed) && inHerdrApp(viewed)) return herdrAppTarget(viewed);
@@ -140,20 +143,25 @@ export async function windowProvider(viewer: () => Promise<NodeJS.ProcessEnv | u
   return (await windowTarget(viewer)).provider;
 }
 
-/** Reuse the installed CLI's desktop selection and fallback, preserving this TUI's daemon. In cmux, the view opens in that
- *  cmux, as `rig terminal open --provider cmux` does; cmux has no desktop window for `--window` to open. */
+/** Reuse the installed CLI, preserving this TUI's daemon. In cmux or Orca, request that provider explicitly instead
+ *  of `--window`. An unconfirmed provider open is never retried as a desktop window. */
 export async function openTerminalInWindow(view: string, endpoint: string, cliEntry?: string, expectedPlan?: string, onUnavailable?: () => void,
   viewer: () => Promise<NodeJS.ProcessEnv | undefined> = viewerTerminalEnv): Promise<TerminalOpenResult> {
-  // Already in a Herdr, Rex or cmux itself: nothing to carry. Otherwise hand the child the one this TUI is being viewed from.
+  // Carry the viewer environment only when this TUI has no terminal provider of its own.
   const viewed = await viewedFrom(viewer);
   const base = { ...process.env };
   if (viewed) for (const key of MARKER_KEYS) delete base[key];
   const cmux = inCmux(process.env);
   const target = await windowTarget(viewer);
+  if (target.provider === "orca" && !orcaDaemonMayBeLocal(endpoint)) {
+    onUnavailable?.(); // Passive recovery: no CLI or other terminal app was launched.
+    throw new Error("Orca can only open views from a local OpenRig daemon. Use the preview for manual attach commands.");
+  }
   // herdr-app opens in that client's own window, through the daemon: no desktop window, no display needed.
   const placement = target.provider === "herdr-app"
     ? ["--provider", "herdr-app", "--app-home", target.appHome]
-    : cmux ? ["--provider", "cmux"] : ["--window"];
+    : target.provider === "orca" ? ["--provider", "orca"]
+      : cmux ? ["--provider", "cmux"] : ["--window"];
   const args = ["terminal", "open", ...placement, "--json", ...(expectedPlan !== undefined ? ["--expected-plan", expectedPlan] : []), "--", view];
   let stdout: string;
   let executionError: string | undefined;
@@ -176,7 +184,8 @@ export async function openTerminalInWindow(view: string, endpoint: string, cliEn
   }
   if (executionError || (!result.opened.length && !(result.ok && result.reusedWorkspace))) {
     // Only a definite pre-launch failure can reveal passive recovery; unknown outcomes stay put.
-    if (result.code === "terminal_window_failed" && result.windowAttempted === false && !result.window && !result.opened.length) onUnavailable?.();
+    if (!result.window && !result.opened.length && ((result.code === "terminal_window_failed" && result.windowAttempted === false)
+      || (target.provider === "orca" && result.code === "orca_local_daemon_required"))) onUnavailable?.();
     throw new Error([result.error ?? executionError ?? "No terminals were confirmed open.",
       ...(cmux && result.code === "cmux_unavailable" ? [CMUX_SOCKET_HINT] : []), ...(result.notes ?? []),
       ...result.absent.map(member => `Absent: ${member.seat} — ${member.reason}`),
