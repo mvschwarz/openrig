@@ -144,6 +144,17 @@ describe("live visual regressions", () => {
     expect(screen.contentTargets).toHaveLength(0);
   });
 
+  it("keeps the filename in a source row when the basename alone exceeds the path budget", () => {
+    const snap = demoSnapshot();
+    const filename = "release-verification-for-the-cross-host-integration-environment.yaml";
+    snap.specs = [{ kind: "rig", name: "release", sourcePath: `/work/specs/${filename}`, sourceType: "user_file" }];
+    const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    view.dispatch({ type: "drill", resource: "spec", name: "release" });
+    view.dispatch({ type: "tab", tab: "configuration" });
+    const screen = renderScreen(view.get(), snap, { cols: 160, rows: 34 });
+    expect(screen.lines.join("\n")).toContain(`…/${filename}`);
+  });
+
   it("renders the locked rig-spec structure with clickable agent refs", () => {
     const base = demoSnapshot();
     const snap: FleetSnapshot = {
