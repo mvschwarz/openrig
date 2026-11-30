@@ -1,4 +1,4 @@
-import { isIssuedConversationAddress } from "@openrig/daemon/conversation-key";
+import { hasIssuedAddressShape, isIssuedConversationAddress } from "@openrig/daemon/issued-conversation-address";
 import { openLocalDbReadonly } from "../local-db.js";
 import { isHumanSeatSessionRef } from "../session-name.js";
 import { Command } from "commander";
@@ -89,9 +89,11 @@ export function renderShortStamp(stampISO: string): string {
  *  and a row there asks no one (it waits on Steering and in the Feed, and OpenRig reports it as undeliverable), so a reply hint never points at it. */
 const UNATTRIBUTED_PERSON = "human@host";
 
-/** Read the sender's origin store before adding a forwarding host suffix. Unknown keeps the existing hint. */
-function isIssuedConversationSender(sender: string | undefined): boolean {
-  if (!sender) return false;
+/** Read the sender's origin store before adding a forwarding host suffix. Unknown keeps the existing hint. The database is
+ *  opened only for a sender with an issued address's shape, alone or carried from another host, which a seat never has. An
+ *  issued route a queue transfer mapped to another name isn't recognized, so that sender gets the ordinary reply hint. */
+export function isIssuedConversationSender(sender: string | undefined): boolean {
+  if (!sender || !hasIssuedAddressShape(sender)) return false;
   try {
     const db = openLocalDbReadonly();
     try { return isIssuedConversationAddress(db, sender); }
