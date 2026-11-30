@@ -5136,9 +5136,10 @@ export class QueueRepository {
    *  judges what they mean, as it would for any reply; nothing here decides that they answer a question. One row to the
    *  sender, under the fixed id of an answer to that row, linked to it, with its wake, in the close's own transaction.
    *  None when the sender's own work is parked on the row, under any of the sender's addresses, since its release already
-   *  wakes it; none for a row OpenRig sent, a runner's permission ask or a host pairing ask (both read their answer on the
-   *  ask itself, as createHumanAnswer leaves them), or a row a transfer fenced here (its custody went to another host). A
-   *  return that can't be written is said on the row, and the close stands. */
+   *  wakes it, unless a transfer fenced all of that work (its release wakes nobody here); none for a row OpenRig sent, a
+   *  runner's permission ask or a host pairing ask (both read their answer on the ask itself, as createHumanAnswer leaves
+   *  them), or a row a transfer fenced here (its custody went to another host). A return that can't be written is said
+   *  on the row, and the close stands. */
   private returnConversationClose(question: QueueItem, input: QueueUpdateInput, closureReason: string | null): PersistedEvent[] {
     const words = input.resolution?.trim();
     const conversation = question.destinationSession;
@@ -5149,8 +5150,10 @@ export class QueueRepository {
       || !(this.isIssuedConversation(conversation) || this.isSelfRoutedConversation(conversation))
       || this.transferFence(question.qitemId)) return [];
     const askerAddresses = [...new Set([asker, ...this.resolveSessionAddresses(asker)])];
-    if (this.db.prepare(`SELECT 1 FROM queue_items WHERE blocked_on = ? AND state = 'blocked'
-      AND destination_session IN (${askerAddresses.map(() => "?").join(", ")})`).get(question.qitemId, ...askerAddresses)) return [];
+    const parked = this.db.prepare(`SELECT qitem_id AS qitemId FROM queue_items WHERE blocked_on = ? AND state = 'blocked'
+      AND destination_session IN (${askerAddresses.map(() => "?").join(", ")})`)
+      .all(question.qitemId, ...askerAddresses) as Array<{ qitemId: string }>;
+    if (parked.some(({ qitemId }) => !this.transferFence(qitemId))) return [];
     const answerId = humanAnswerId(question.qitemId);
     if (this.getById(answerId)) return [];
     try {

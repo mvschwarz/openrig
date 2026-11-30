@@ -71,6 +71,15 @@ describe("a conversation's close of a seat's row, with its words, goes back to t
   }
   const answersTo = (questionId: string) => repo.list({ limit: 100 }).filter((row) => row.replyTo === questionId);
   const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  /** A transfer relinquished this row to another host; it stays here as a fenced local record. */
+  const fence = (qitemId: string, sourceState: string) => {
+    db.prepare(`INSERT INTO queue_transfer_ledger (record_id, side, kind, transfer_id, archive_digest, origin_host_id,
+      origin_minted_at, destination_host_id, authorization_digest, mapping_digest, actor, recorded_at)
+      VALUES (?, 'origin', 'relinquished', ?, ?, 'origin', 'minted', 'target', 'auth', 'map', 'operator', '1')`)
+      .run(`rel-${qitemId}`, `xfer-${qitemId}`, `digest-${qitemId}`);
+    db.prepare(`INSERT INTO queue_transfer_relinquished (qitem_id, record_id, archive_digest, destination_host_id, source_state)
+      VALUES (?, ?, ?, 'target', ?)`).run(qitemId, `rel-${qitemId}`, `digest-${qitemId}`, sourceState);
+  };
 
   it("with no return route and nothing parked: one answer row to the asker with the person's words, linked to the question, and its wake", async () => {
     const address = await conversation();
@@ -151,14 +160,57 @@ describe("a conversation's close of a seat's row, with its words, goes back to t
   it("a question a transfer fenced here returns no answer, and its close stands", async () => {
     const address = await conversation();
     const question = await ask(address);
-    db.prepare(`INSERT INTO queue_transfer_ledger (record_id, side, kind, transfer_id, archive_digest, origin_host_id,
-      origin_minted_at, destination_host_id, authorization_digest, mapping_digest, actor, recorded_at)
-      VALUES (?, 'origin', 'relinquished', 'xfer-1', 'digest', 'origin', 'minted', 'target', 'auth', 'map', 'operator', '1')`).run(`rel-${question.qitemId}`);
-    db.prepare(`INSERT INTO queue_transfer_relinquished (qitem_id, record_id, archive_digest, destination_host_id, source_state)
-      VALUES (?, ?, 'digest', 'target', 'pending')`).run(question.qitemId, `rel-${question.qitemId}`);
+    fence(question.qitemId, "pending");
     repo.update({ qitemId: question.qitemId, actorSession: address, state: "done", closureReason: "no-follow-on", resolution: WORDS });
     expect(repo.getById(question.qitemId)!.state).toBe("done");
     expect(answersTo(question.qitemId)).toHaveLength(0);
+  });
+
+  /** The sender's work, parked on the question. */
+  async function park(on: QueueItem, summary = "launch"): Promise<QueueItem> {
+    const work = await repo.create({ sourceSession: SEAT, destinationSession: SEAT, body: summary, summary, nudge: false });
+    repo.update({ qitemId: work.qitemId, actorSession: SEAT, state: "blocked", blockedOn: on.qitemId });
+    return work;
+  }
+
+  it("the sender's work parked on the row, all of it fenced by a transfer: its release wakes nobody here, so the sender gets its row and its wake", async () => {
+    const address = await conversation();
+    const question = await ask(address);
+    const moved = await park(question);
+    fence(moved.qitemId, "blocked");
+    await settle();
+    typed.length = 0;
+    expect((await answer(address, question.qitemId)).status).toBe(200);
+    await settle();
+    const [reply, ...more] = answersTo(question.qitemId);
+    expect(more).toHaveLength(0);
+    expect(reply).toMatchObject({ sourceSession: address, destinationSession: SEAT, state: "pending" });
+    const toSeat = typed.filter((t) => t.destination === SEAT).map((t) => t.text).join("\n");
+    expect(toSeat).toContain(reply!.qitemId);
+    expect(toSeat).not.toContain(moved.qitemId);
+  });
+
+  it("the sender's work parked on the row, some fenced and some not: the unfenced work's release wakes it, and no row is added beside it", async () => {
+    const address = await conversation();
+    const question = await ask(address);
+    const moved = await park(question, "moved");
+    const kept = await park(question, "kept");
+    fence(moved.qitemId, "blocked");
+    expect((await answer(address, question.qitemId)).status).toBe(200);
+    expect(repo.getById(kept.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+    expect(answersTo(question.qitemId)).toHaveLength(0);
+  });
+
+  it("another seat's unfenced work beside the sender's fenced work doesn't stand in for the sender's return", async () => {
+    const address = await conversation();
+    const question = await ask(address);
+    const moved = await park(question);
+    fence(moved.qitemId, "blocked");
+    const theirs = await repo.create({ sourceSession: "dev-impl@lab", destinationSession: "dev-impl@lab", body: "waits too", summary: "waits", nudge: false });
+    repo.update({ qitemId: theirs.qitemId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: question.qitemId });
+    expect((await answer(address, question.qitemId)).status).toBe(200);
+    expect(repo.getById(theirs.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+    expect(answersTo(question.qitemId)).toHaveLength(1);
   });
 
   it("answer before the asker parks: the answer row is already there, and a park on the closed question is refused as before", async () => {
