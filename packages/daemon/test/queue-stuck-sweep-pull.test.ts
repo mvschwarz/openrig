@@ -1,0 +1,147 @@
+// #3269 — the stuck sweep and rows staged for a pull receiver. A staged row is not a queue row, so no
+// undelivered/unroutable finding is made for it. One pull-wait notice goes to the source seat per (seat, receiver)
+// while rows wait past the unclaimed age, and it closes once they are acknowledged. A receiver the registry no longer
+// names gives a distinct pull-receiver-missing notice. No registry verdict leaves an open notice as it is.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import Database from "better-sqlite3";
+import { migrate } from "../src/db/migrate.js";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { QueueRepository, type QueueItem } from "../src/domain/queue-repository.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
+import { ackStagedPulls, getStagedPull, stagePull } from "../src/domain/queue-pull.js";
+import { createStuckSweepStatus, findingDedupTag, runStuckSweep, STUCK_SWEEP_FINDING_TAG } from "../src/domain/queue-stuck-sweep.js";
+
+let db: Database.Database;
+let repo: QueueRepository;
+const NOW = new Date("2026-11-30T12:00:00.000Z");
+const KEY = "orch@rig-a~>laptop";
+const WAIT_TAG = findingDedupTag("pull-wait", KEY);
+const MISSING_TAG = findingDedupTag("pull-receiver-missing", KEY);
+
+beforeEach(() => {
+  db = new Database(":memory:");
+  migrate(db, ALL_MIGRATIONS);
+  repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+  repo.attachTransport({ send: async () => ({ ok: true, verified: true, sent: true, inputPhase: "written" }) });
+  setSelfHostId("host-sender");
+});
+afterEach(async () => {
+  setSelfHostId(null);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  db.close();
+});
+
+function stage(qitemId: string, ageMinutes: number, receiver = "laptop") {
+  return stagePull(db, {
+    qitemId, receiver, now: new Date(NOW.getTime() - ageMinutes * 60_000),
+    payload: { create: { qitemId, sourceSession: "orch@rig-a@host-sender", destinationSession: "dev@rig-b", body: "work" }, carriedProvenance: "transport:v1" },
+  }).item;
+}
+
+function sweep(isPullReceiver: (receiver: string) => boolean | null) {
+  return runStuckSweep({
+    db, queueRepo: repo, status: createStuckSweepStatus(), now: NOW, unclaimedAgeMinutes: 60, log: () => {},
+    isRegisteredHost: () => false, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+    isPullReceiver,
+  });
+}
+
+const notices = (tag: string): QueueItem[] =>
+  repo.list({ limit: 500 }).filter((r) => (r.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG) && (r.tags ?? []).includes(tag));
+const isOpen = (r: QueueItem) => ["pending", "in-progress", "blocked"].includes(r.state);
+const allFindingRows = () => repo.list({ limit: 500 }).filter((r) => (r.tags ?? []).includes(STUCK_SWEEP_FINDING_TAG));
+
+describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
+  it("one pull-wait notice to the source seat across two passes; no other finding; closes after the ack", async () => {
+    const a = stage("qitem-s1", 90);
+    stage("qitem-s2", 70);
+
+    const first = await sweep(() => true);
+    expect(first.findings).toEqual([{ kind: "pull-wait", qitemId: KEY, findingQitemId: expect.any(String), action: "created" }]);
+    const [notice] = notices(WAIT_TAG);
+    expect(notice).toMatchObject({ destinationSession: "orch@rig-a", sourceSession: expect.stringContaining("stuck-sweep"), state: "pending" });
+    expect(notice!.body).toContain("STUCK SWEEP FINDING (pull-wait)");
+    expect(notice!.body).toContain("2 staged rows");
+
+    const second = await sweep(() => true);
+    expect(second.findings).toEqual([{ kind: "pull-wait", qitemId: KEY, findingQitemId: notice!.qitemId, action: "refreshed" }]);
+    expect(notices(WAIT_TAG)).toHaveLength(1);
+    expect(allFindingRows()).toHaveLength(1);
+
+    ackStagedPulls(db, "laptop", [{ qitemId: "qitem-s1", digest: a.digest }, { qitemId: "qitem-s2", digest: getStagedPull(db, "qitem-s2")!.digest }]);
+    const third = await sweep(() => true);
+    expect(third.findings).toEqual([{ kind: "pull-wait", qitemId: KEY, findingQitemId: notice!.qitemId, action: "closed" }]);
+    expect(isOpen(repo.getById(notice!.qitemId)!)).toBe(false);
+    expect((await sweep(() => true)).findings).toEqual([]);
+  });
+
+  it("rows younger than the unclaimed age make no notice", async () => {
+    stage("qitem-young", 10);
+    expect((await sweep(() => true)).findings).toEqual([]);
+    expect(allFindingRows()).toHaveLength(0);
+  });
+
+  it("a receiver the registry no longer names gives pull-receiver-missing and closes the pull-wait notice", async () => {
+    stage("qitem-s1", 90);
+    await sweep(() => true);
+    const [wait] = notices(WAIT_TAG);
+    const asked: string[] = [];
+
+    const result = await sweep((receiver) => { asked.push(receiver); return false; });
+    expect(asked).toEqual(["laptop"]);
+    expect(result.findings).toEqual(expect.arrayContaining([
+      { kind: "pull-receiver-missing", qitemId: KEY, findingQitemId: expect.any(String), action: "created" },
+      { kind: "pull-wait", qitemId: KEY, findingQitemId: wait!.qitemId, action: "closed" },
+    ]));
+    expect(result.findings).toHaveLength(2);
+    const [missing] = notices(MISSING_TAG);
+    expect(missing).toMatchObject({ destinationSession: "orch@rig-a", state: "pending" });
+    expect(missing!.body).toContain("STUCK SWEEP FINDING (pull-receiver-missing)");
+  });
+
+  it("a missing receiver is reported for young rows too, since nothing will collect them", async () => {
+    stage("qitem-young", 5);
+    const result = await sweep(() => false);
+    expect(result.findings).toEqual([{ kind: "pull-receiver-missing", qitemId: KEY, findingQitemId: expect.any(String), action: "created" }]);
+  });
+
+  it("no registry verdict (null) leaves an open notice open and creates none", async () => {
+    stage("qitem-s1", 90);
+    await sweep(() => true);
+    const [wait] = notices(WAIT_TAG);
+    const result = await sweep(() => null);
+    expect(result.findings).toEqual([]);
+    expect(repo.getById(wait!.qitemId)!.state).toBe("pending");
+    expect(allFindingRows()).toHaveLength(1);
+  });
+
+  it("a pull-wait notice someone closed comes back only for rows staged after it closed", async () => {
+    stage("qitem-s1", 90);
+    await sweep(() => true);
+    const [wait] = notices(WAIT_TAG);
+    await repo.update({ qitemId: wait!.qitemId, actorSession: "orch@rig-a", state: "done", closureReason: "no-follow-on" });
+
+    expect((await sweep(() => true)).findings).toEqual([]);
+    expect(notices(WAIT_TAG).filter(isOpen)).toHaveLength(0);
+
+    // A row staged after the close (the closed notice's ts_updated is wall-clock now) brings it back.
+    stagePull(db, {
+      qitemId: "qitem-later", receiver: "laptop", now: new Date(Date.now() + 60_000),
+      payload: { create: { qitemId: "qitem-later", sourceSession: "orch@rig-a@host-sender", destinationSession: "dev@rig-b", body: "more" }, carriedProvenance: null },
+    });
+    const back = await sweep(() => true);
+    expect(back.findings).toEqual([{ kind: "pull-wait", qitemId: KEY, findingQitemId: expect.any(String), action: "created" }]);
+    expect(notices(WAIT_TAG).filter(isOpen)).toHaveLength(1);
+  });
+
+  it("groups by (source seat, receiver): two receivers give two notices", async () => {
+    stage("qitem-l", 90, "laptop");
+    stage("qitem-o", 90, "other");
+    const result = await sweep(() => true);
+    expect(result.findings.map((f) => [f.kind, f.qitemId, f.action])).toEqual([
+      ["pull-wait", KEY, "created"],
+      ["pull-wait", "orch@rig-a~>other", "created"],
+    ]);
+  });
+});

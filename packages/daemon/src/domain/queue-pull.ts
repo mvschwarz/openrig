@@ -1,0 +1,292 @@
+import { createHash, randomBytes } from "node:crypto";
+import type Database from "better-sqlite3";
+import { QueueRepositoryError, type QueueCreateInput, type QueueItem, type QueueRepository } from "./queue-repository.js";
+
+/**
+ * #3269 — queue delivery pulled over SSH.
+ *
+ * A sender daemon whose registry says a host receives queue rows by pull keeps each row for that host here, staged,
+ * instead of pushing it. The receiving host opens every connection: it lists what is staged for it, accepts each item
+ * into its own queue, and only then acknowledges it. The sender never reaches back.
+ *
+ * Retry identity on the receiver is (registry entry it pulled from, remote item id). The receipt that records it is
+ * written in the same transaction as the local row, so a lost acknowledgement, a crash after acceptance or a repeated
+ * pull ends with one row, and the next pull acknowledges again. An acknowledgement means accepted, not claimed or done.
+ */
+
+export const QUEUE_PULL_PROTOCOL = "openrig.queue-pull/v1";
+
+/** What a sender stores for one staged row: the create body a push would have sent, and the identity marker that push
+ *  would have carried in its relay header (resolveRecordedProvenance reads the same value on the receiving side). */
+export interface StagedPullPayload {
+  create: Record<string, unknown>;
+  carriedProvenance: string | null;
+}
+
+export interface StagedPullItem {
+  qitemId: string;
+  receiver: string;
+  sourceSession: string;
+  destinationSession: string;
+  digest: string;
+  stagedAt: string;
+  /** awaiting-pull until the receiver acknowledges; never "delivered": the sender can't see past acceptance. */
+  state: "awaiting-pull" | "accepted";
+  acceptedAt: string | null;
+  acceptedLocalQitemId: string | null;
+  summary: string | null;
+  payload: StagedPullPayload;
+}
+
+interface StagedRow {
+  qitem_id: string;
+  receiver: string;
+  source_session: string;
+  destination_session: string;
+  payload: string;
+  digest: string;
+  staged_at: string;
+  accepted_at: string | null;
+  accepted_local_qitem_id: string | null;
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/** The digest both sides compute over a staged payload; key order and absent fields never change it. */
+export function pullPayloadDigest(payload: StagedPullPayload): string {
+  return `sha256:${createHash("sha256").update(canonicalJson(payload)).digest("hex")}`;
+}
+
+function toItem(row: StagedRow): StagedPullItem {
+  const payload = JSON.parse(row.payload) as StagedPullPayload;
+  const summary = payload.create["summary"];
+  return {
+    qitemId: row.qitem_id,
+    receiver: row.receiver,
+    sourceSession: row.source_session,
+    destinationSession: row.destination_session,
+    digest: row.digest,
+    stagedAt: row.staged_at,
+    state: row.accepted_at ? "accepted" : "awaiting-pull",
+    acceptedAt: row.accepted_at,
+    acceptedLocalQitemId: row.accepted_local_qitem_id,
+    summary: typeof summary === "string" ? summary : null,
+    payload,
+  };
+}
+
+function stagedRow(db: Database.Database, qitemId: string): StagedRow | undefined {
+  return db.prepare(`SELECT * FROM queue_pull_staged WHERE qitem_id = ?`).get(qitemId) as StagedRow | undefined;
+}
+
+export function getStagedPull(db: Database.Database, qitemId: string): StagedPullItem | null {
+  const row = stagedRow(db, qitemId);
+  return row ? toItem(row) : null;
+}
+
+/**
+ * Stage one row for a pull receiver. A retry with the same id, receiver, source and destination returns the stored
+ * stage (the create's own retry rule); `bodyNotSaved` says a different payload was not saved. Any other reuse of the id
+ * is `qitem_id_reuse`, as it is for a pushed create.
+ */
+export function stagePull(
+  db: Database.Database,
+  input: { qitemId: string; receiver: string; payload: StagedPullPayload; now?: Date },
+): { item: StagedPullItem; created: boolean; bodyNotSaved: boolean } {
+  const source = input.payload.create["sourceSession"];
+  const destination = input.payload.create["destinationSession"];
+  if (typeof source !== "string" || typeof destination !== "string") {
+    throw new QueueRepositoryError("invalid_pull_stage", "a staged row needs a source and a destination session");
+  }
+  const digest = pullPayloadDigest(input.payload);
+  return db.transaction(() => {
+    const existing = stagedRow(db, input.qitemId);
+    if (existing) {
+      if (existing.receiver === input.receiver && existing.source_session === source && existing.destination_session === destination) {
+        return { item: toItem(existing), created: false, bodyNotSaved: existing.digest !== digest };
+      }
+      throw new QueueRepositoryError(
+        "qitem_id_reuse",
+        `qitem ${input.qitemId} is already staged with a different receiver/source/destination — id reuse is a caller bug, not an idempotent retry`,
+        { qitemId: input.qitemId, existingReceiver: existing.receiver, existingDestination: existing.destination_session, existingSource: existing.source_session },
+      );
+    }
+    db.prepare(
+      `INSERT INTO queue_pull_staged (qitem_id, receiver, source_session, destination_session, payload, digest, staged_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(input.qitemId, input.receiver, source, destination, JSON.stringify(input.payload), digest, (input.now ?? new Date()).toISOString());
+    return { item: toItem(stagedRow(db, input.qitemId)!), created: true, bodyNotSaved: false };
+  })();
+}
+
+export type StagedPullState = "awaiting-pull" | "accepted" | "all";
+
+export function listStagedPulls(
+  db: Database.Database,
+  opts: { receiver?: string; state?: StagedPullState; limit?: number } = {},
+): StagedPullItem[] {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (opts.receiver !== undefined) { where.push("receiver = ?"); params.push(opts.receiver); }
+  const state = opts.state ?? "awaiting-pull";
+  if (state === "awaiting-pull") where.push("accepted_at IS NULL");
+  else if (state === "accepted") where.push("accepted_at IS NOT NULL");
+  const limit = Math.max(1, Math.min(opts.limit ?? 200, 1000));
+  const rows = db.prepare(
+    `SELECT * FROM queue_pull_staged ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+      ORDER BY staged_at ASC, qitem_id ASC LIMIT ${limit}`,
+  ).all(...params) as StagedRow[];
+  return rows.map(toItem);
+}
+
+export interface PullAck {
+  qitemId: string;
+  digest: string;
+  localQitemId?: string;
+}
+
+export type PullAckOutcome = "accepted" | "already-accepted" | "not-staged-for-receiver" | "digest-mismatch";
+
+/**
+ * Clear staged rows the receiver has accepted. Only a row staged for this receiver, with the digest that was listed,
+ * is cleared; a repeated acknowledgement is harmless. Nothing else changes.
+ */
+export function ackStagedPulls(
+  db: Database.Database,
+  receiver: string,
+  acks: readonly PullAck[],
+  now: Date = new Date(),
+): Array<{ qitemId: string; outcome: PullAckOutcome }> {
+  return db.transaction(() => acks.map((ack) => {
+    const row = stagedRow(db, ack.qitemId);
+    if (!row || row.receiver !== receiver) return { qitemId: ack.qitemId, outcome: "not-staged-for-receiver" as const };
+    if (row.digest !== ack.digest) return { qitemId: ack.qitemId, outcome: "digest-mismatch" as const };
+    if (row.accepted_at) return { qitemId: ack.qitemId, outcome: "already-accepted" as const };
+    db.prepare(`UPDATE queue_pull_staged SET accepted_at = ?, accepted_local_qitem_id = ? WHERE qitem_id = ?`)
+      .run(now.toISOString(), typeof ack.localQitemId === "string" ? ack.localQitemId : null, ack.qitemId);
+    return { qitemId: ack.qitemId, outcome: "accepted" as const };
+  }))();
+}
+
+// ---------------------------------------------------------------------------
+// Receiving side
+// ---------------------------------------------------------------------------
+
+export interface PullReceipt {
+  senderEntry: string;
+  remoteQitemId: string;
+  localQitemId: string;
+  digest: string;
+  senderHostId: string | null;
+  acceptedAt: string;
+}
+
+export function getPullReceipt(db: Database.Database, senderEntry: string, remoteQitemId: string): PullReceipt | null {
+  const row = db.prepare(
+    `SELECT sender_entry, remote_qitem_id, local_qitem_id, digest, sender_host_id, accepted_at
+       FROM queue_pull_receipts WHERE sender_entry = ? AND remote_qitem_id = ?`,
+  ).get(senderEntry, remoteQitemId) as {
+    sender_entry: string; remote_qitem_id: string; local_qitem_id: string; digest: string; sender_host_id: string | null; accepted_at: string;
+  } | undefined;
+  return row ? {
+    senderEntry: row.sender_entry, remoteQitemId: row.remote_qitem_id, localQitemId: row.local_qitem_id,
+    digest: row.digest, senderHostId: row.sender_host_id, acceptedAt: row.accepted_at,
+  } : null;
+}
+
+/** A pulled row's session on this host: the sender's own host id becomes the registry entry it was pulled from, and a
+ *  bare session (a sender that didn't know its id) gets that entry too. A session naming a third host is kept. */
+export function attributeToEntry(session: string, senderHostId: string | null, entryId: string): string {
+  const parts = session.split("@");
+  if (parts.length === 2 && parts.every(Boolean)) return `${session}@${entryId}`;
+  if (parts.length === 3 && parts.every(Boolean) && senderHostId !== null && parts[2] === senderHostId) return `${parts[0]}@${parts[1]}@${entryId}`;
+  return session;
+}
+
+/** A local id with 64 random bits, so an accidental collision is never read as a create retry. */
+function newPulledQitemId(): string {
+  return `qitem-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(8).toString("hex")}`;
+}
+
+class PullAlreadyAccepted extends Error {
+  constructor(readonly receipt: PullReceipt) { super("already accepted"); }
+}
+
+export type PullAcceptResult =
+  | { outcome: "accepted"; localQitemId: string; item: QueueItem }
+  | { outcome: "already-accepted"; localQitemId: string }
+  | { outcome: "conflict"; localQitemId: string; message: string };
+
+function fromReceipt(receipt: PullReceipt, digest: string): PullAcceptResult {
+  return receipt.digest === digest
+    ? { outcome: "already-accepted", localQitemId: receipt.localQitemId }
+    : {
+        outcome: "conflict",
+        localQitemId: receipt.localQitemId,
+        message: `remote item was already accepted as ${receipt.localQitemId} with a different payload; it is not acknowledged and stays staged on the sender`,
+      };
+}
+
+/**
+ * Accept one pulled item with the ordinary queue create (its validation, event and wake). The receipt is inserted inside
+ * the create's own transaction, before the row, so both commit or neither does. A receipt that already exists means
+ * the item was accepted before: no row and no notification, and the caller acknowledges again.
+ */
+export async function acceptPulledItem(
+  repo: QueueRepository,
+  input: { senderEntry: string; senderHostId: string | null; remoteQitemId: string; digest: string; create: Omit<QueueCreateInput, "qitemId">; now?: Date },
+): Promise<PullAcceptResult> {
+  const prior = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
+  if (prior) return fromReceipt(prior, input.digest);
+  const localQitemId = newPulledQitemId();
+  let created: boolean | undefined;
+  try {
+    const item = await repo.create({ ...input.create, qitemId: localQitemId }, () => {
+      const receipt = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
+      if (receipt) throw new PullAlreadyAccepted(receipt);
+      repo.db.prepare(
+        `INSERT INTO queue_pull_receipts (sender_entry, remote_qitem_id, local_qitem_id, digest, sender_host_id, accepted_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(input.senderEntry, input.remoteQitemId, localQitemId, input.digest, input.senderHostId, (input.now ?? new Date()).toISOString());
+    }, (value) => { created = value; });
+    if (created !== true) {
+      // A primary-key absorb returned some other row: nothing of ours was written (the receipt rolled back with it).
+      throw new QueueRepositoryError("pull_local_id_collision", `local id ${localQitemId} already existed; nothing was accepted, retry the pull`);
+    }
+    return { outcome: "accepted", localQitemId, item };
+  } catch (err) {
+    if (err instanceof PullAlreadyAccepted) return fromReceipt(err.receipt, input.digest);
+    throw err;
+  }
+}
+
+export interface StagedPullGroup {
+  sourceSession: string;
+  receiver: string;
+  count: number;
+  oldestStagedAt: string;
+  newestStagedAt: string;
+}
+
+/** Rows still awaiting their receiver's pull, grouped by (source, receiver), for the stuck sweep. A database without the
+ *  table (an older fixture) has none. */
+export function stagedPullGroups(db: Database.Database): StagedPullGroup[] {
+  try {
+    return db.prepare(
+      `SELECT source_session AS sourceSession, receiver, COUNT(*) AS count, MIN(staged_at) AS oldestStagedAt, MAX(staged_at) AS newestStagedAt
+         FROM queue_pull_staged WHERE accepted_at IS NULL
+        GROUP BY source_session, receiver ORDER BY source_session, receiver`,
+    ).all() as StagedPullGroup[];
+  } catch {
+    return [];
+  }
+}

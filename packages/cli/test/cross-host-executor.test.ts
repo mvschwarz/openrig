@@ -416,3 +416,24 @@ describe("remote output byte boundaries", () => {
     expect(result.failedStep).toBe(exitCode === 0 ? "none" : "remote-command-failed");
   });
 });
+
+describe("runCrossHostCommand timeoutMs (#3269)", () => {
+  it("kills an ssh process that outlives the limit and reports it as timed out", async () => {
+    const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean };
+    const killed: Array<string | undefined> = [];
+    child.kill = (signal?: string) => { killed.push(signal); setImmediate(() => child.emit("close", null)); return true; };
+    const spawn = (() => child) as unknown as SpawnFn;
+    const result = await runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 20 });
+    expect(killed).toEqual(["SIGTERM"]);
+    expect(result).toMatchObject({ ok: false, failedStep: "ssh-unreachable" });
+    expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^timed out after 20 ms/);
+  });
+
+  it("a command that ends inside the limit is classified as usual", async () => {
+    const child = makeMockChild() as MockChild & { kill: () => boolean };
+    child.kill = () => { throw new Error("must not be killed"); };
+    const spawn = (() => { setImmediate(() => { child.stdout.emit("data", "{}\n"); child.emit("close", 0); }); return child; }) as unknown as SpawnFn;
+    const result = await runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 5_000 });
+    expect(result).toMatchObject({ ok: true, stdout: "{}\n" });
+  });
+});

@@ -1,0 +1,651 @@
+// #3269 — `rig queue pull`, the receiving side's loop (src/queue-pull.ts). runQueuePull takes its edges as deps, so these
+// cases run with no daemon and no ssh: a fake sender answers the two remote commands the pull runs over an entry's SSH
+// access (`rig queue staged --for <name> --json` and `rig queue staged-ack --for <name> --json` with the acks on stdin),
+// and a fake local accept keeps receipts keyed by (entry, remote id) the way the daemon's /api/queue/pull/accept does.
+//
+// What each case pins: which items are accepted here, which are acknowledged to which sender (an item is acknowledged
+// only after it is accepted, and only to the sender it came from), and how an entry that can't be pulled is reported
+// without stopping the others.
+
+import { describe, it, expect } from "vitest";
+import type { CrossHostResult, RunCrossHostCommandOpts } from "../src/cross-host-executor.js";
+import type { HostEntry, HostRegistryLoadResult, SshHostEntry } from "../src/host-registry.js";
+import {
+  formatQueuePullReport,
+  QUEUE_PULL_PROTOCOL,
+  runQueuePull,
+  type PullEntryReport,
+  type QueuePullDeps,
+  type QueuePullReport,
+} from "../src/queue-pull.js";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fixtures
+
+interface StagedRow { digest: string; payload: unknown; receiver: string; acceptedLocalQitemId: string | null }
+
+/** One sender host, as `rig` on it answers over SSH. */
+class FakeSender {
+  readonly staged = new Map<string, StagedRow>();
+  readonly listedFor: string[] = [];
+  readonly ackCalls: Array<{ for: string; acks: Array<{ qitemId: string; digest: string; localQitemId: string }> }> = [];
+  /** When set, the listing returns this instead of answering. */
+  listFailure: CrossHostResult | null = null;
+  /** Failures for the next staged-ack calls, in order; an empty queue answers normally. */
+  readonly ackFailures: CrossHostResult[] = [];
+  /** Runs before the listing answers (a slow link). */
+  beforeList: (() => Promise<void>) | null = null;
+  /** Runs when a staged-ack arrives. */
+  onAck: (() => void) | null = null;
+
+  constructor(readonly selfId: string | null) {}
+
+  stage(qitemId: string, receiver: string, digest = `sha256:${qitemId}`, payload: unknown = { create: { body: qitemId } }): void {
+    this.staged.set(qitemId, { digest, payload, receiver, acceptedLocalQitemId: null });
+  }
+
+  /** Remote ids still awaiting pull. */
+  awaiting(): string[] {
+    return [...this.staged.entries()].filter(([, r]) => r.acceptedLocalQitemId === null).map(([id]) => id);
+  }
+
+  ackedIds(): string[] {
+    return this.ackCalls.flatMap((c) => c.acks.map((a) => a.qitemId));
+  }
+
+  async run(argv: readonly string[], opts?: RunCrossHostCommandOpts): Promise<CrossHostResult> {
+    const [rig, queue, verb, forFlag, receiver, json] = argv;
+    if (rig !== "rig" || queue !== "queue" || forFlag !== "--for" || json !== "--json" || argv.length !== 6) {
+      throw new Error(`fake sender: unexpected argv ${JSON.stringify(argv)}`);
+    }
+    if (verb === "staged") {
+      this.listedFor.push(receiver);
+      if (this.beforeList) await this.beforeList();
+      if (this.listFailure) return this.listFailure;
+      const items = [...this.staged.entries()]
+        .filter(([, r]) => r.receiver === receiver && r.acceptedLocalQitemId === null)
+        .map(([qitemId, r]) => ({ qitemId, receiver, digest: r.digest, state: "awaiting-pull", staged: true, delivery: "pull", payload: r.payload }));
+      return ok({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: this.selfId, receiver, items });
+    }
+    if (verb === "staged-ack") {
+      const parsed = JSON.parse(opts?.stdin ?? "") as { acks: Array<{ qitemId: string; digest: string; localQitemId: string }> };
+      this.ackCalls.push({ for: receiver, acks: parsed.acks });
+      this.onAck?.();
+      const failure = this.ackFailures.shift();
+      if (failure) return failure;
+      // As ackStagedPulls on the sender's daemon: only rows staged for this receiver with the listed digest.
+      const results = parsed.acks.map((a) => {
+        const row = this.staged.get(a.qitemId);
+        if (!row || row.receiver !== receiver) return { qitemId: a.qitemId, outcome: "not-staged-for-receiver" };
+        if (row.digest !== a.digest) return { qitemId: a.qitemId, outcome: "digest-mismatch" };
+        if (row.acceptedLocalQitemId) return { qitemId: a.qitemId, outcome: "already-accepted" };
+        row.acceptedLocalQitemId = a.localQitemId;
+        return { qitemId: a.qitemId, outcome: "accepted" };
+      });
+      return ok({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: this.selfId, receiver, results });
+    }
+    throw new Error(`fake sender: unexpected verb ${verb}`);
+  }
+}
+
+function ok(body: unknown): CrossHostResult {
+  return { ok: true, failedStep: "none", stdout: `${JSON.stringify(body)}\n`, stderr: "", remoteExitCode: 0 };
+}
+
+/** This host's daemon: one receipt per (entry, remote id), as acceptPulledItem keeps them. */
+class FakeLocal {
+  readonly receipts = new Map<string, { digest: string; localQitemId: string }>();
+  readonly rows: Array<{ localQitemId: string; entry: string; remoteQitemId: string; senderHostId: unknown }> = [];
+  readonly bodies: Array<Record<string, unknown>> = [];
+  /** Answers instead of the receipt logic for a remote id. */
+  readonly overrides = new Map<string, () => Promise<{ status: number; data: unknown }>>();
+
+  async accept(body: Record<string, unknown>): Promise<{ status: number; data: unknown }> {
+    this.bodies.push(body);
+    const entry = body.entry as string;
+    const item = body.item as { qitemId: string; digest: string };
+    const override = this.overrides.get(item.qitemId);
+    if (override) return override();
+    const key = `${entry}\u0000${item.qitemId}`;
+    const receipt = this.receipts.get(key);
+    if (receipt) {
+      return receipt.digest === item.digest
+        ? { status: 200, data: { outcome: "already-accepted", localQitemId: receipt.localQitemId } }
+        : { status: 409, data: { outcome: "conflict", localQitemId: receipt.localQitemId, message: `item ${item.qitemId} was accepted before with different content` } };
+    }
+    const localQitemId = `qitem-local-${this.rows.length + 1}`;
+    this.receipts.set(key, { digest: item.digest, localQitemId });
+    this.rows.push({ localQitemId, entry, remoteQitemId: item.qitemId, senderHostId: body.senderHostId });
+    return { status: 200, data: { outcome: "accepted", localQitemId } };
+  }
+}
+
+function sshEntry(id: string, extra: Partial<SshHostEntry> = {}): SshHostEntry {
+  return { id, transport: "ssh", target: `${id}.lan`, queue_pull: true, ...extra };
+}
+
+interface World {
+  deps: QueuePullDeps;
+  local: FakeLocal;
+  senders: Record<string, FakeSender>;
+  calls: Array<{ host: string; argv: readonly string[] }>;
+  selfIdCalls: () => number;
+}
+
+function world(hosts: HostEntry[], senders: Record<string, FakeSender>, opts: { selfId?: string | undefined | (() => Promise<string | undefined>) } = {}): World {
+  const local = new FakeLocal();
+  const calls: World["calls"] = [];
+  let selfIdCalls = 0;
+  const selfOpt = "selfId" in opts ? opts.selfId : "laptop-host";
+  const registry: HostRegistryLoadResult = { ok: true, registry: { hosts, pullReceivers: [] } };
+  return {
+    local,
+    senders,
+    calls,
+    selfIdCalls: () => selfIdCalls,
+    deps: {
+      loadRegistry: () => registry,
+      crossHostRun: async (host, argv, runOpts) => {
+        calls.push({ host: host.id, argv });
+        const sender = senders[host.id];
+        if (!sender) throw new Error(`no fake sender for ${host.id}`);
+        return sender.run(argv, runOpts);
+      },
+      selfHostId: async () => {
+        selfIdCalls += 1;
+        return typeof selfOpt === "function" ? selfOpt() : selfOpt;
+      },
+      accept: (body) => local.accept(body),
+    },
+  };
+}
+
+function asReport(r: Awaited<ReturnType<typeof runQueuePull>>): QueuePullReport {
+  if (!("entries" in r)) throw new Error(`expected a report, got error: ${r.error}`);
+  return r;
+}
+
+function entryOf(report: QueuePullReport, id: string): PullEntryReport {
+  const e = report.entries.find((x) => x.entry === id);
+  if (!e) throw new Error(`no entry ${id} in report`);
+  return e;
+}
+
+const sshDown: CrossHostResult = { ok: false, failedStep: "ssh-unreachable", sshStderr: "ssh: connect to host vm-a.lan port 22: Connection timed out" };
+const remoteFailed = (stderr: string, stdout = ""): CrossHostResult => ({ ok: false, failedStep: "remote-command-failed", stdout, stderr, remoteExitCode: 1 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+describe("rig queue pull: two senders that both deliver to this host", () => {
+  it("accepts every item, and acknowledges each sender only for its own items (ziadeh's case)", async () => {
+    const vmA = new FakeSender("host-a");
+    const vmB = new FakeSender("host-b");
+    vmA.stage("qitem-a1", "laptop-host");
+    vmB.stage("qitem-b1", "laptop-host");
+    vmB.stage("qitem-b2", "laptop-host");
+    vmB.stage("qitem-b-other", "phone"); // staged for another receiver: not listed for this one
+    const w = world([sshEntry("vm-a", { hostId: "host-a" }), sshEntry("vm-b", { hostId: "host-b" })], { "vm-a": vmA, "vm-b": vmB });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(true);
+    expect(entryOf(report, "vm-a")).toMatchObject({ outcome: "pulled", receiver: "laptop-host", senderHostId: "host-a", listed: 1, accepted: 1, acked: 1 });
+    expect(entryOf(report, "vm-b")).toMatchObject({ outcome: "pulled", receiver: "laptop-host", senderHostId: "host-b", listed: 2, accepted: 2, acked: 2 });
+    expect(entryOf(report, "vm-a").error).toBeUndefined();
+    expect(entryOf(report, "vm-a").configFinding).toBeUndefined();
+    expect(vmA.listedFor).toEqual(["laptop-host"]);
+    expect(vmB.listedFor).toEqual(["laptop-host"]);
+    // Each sender hears about its own items, and only those.
+    expect(vmA.ackCalls).toEqual([{ for: "laptop-host", acks: [{ qitemId: "qitem-a1", digest: "sha256:qitem-a1", localQitemId: expect.any(String) }] }]);
+    expect(vmB.ackedIds().sort()).toEqual(["qitem-b1", "qitem-b2"]);
+    expect(vmA.awaiting()).toEqual([]);
+    expect(vmB.awaiting()).toEqual(["qitem-b-other"]);
+    // Three local rows, each attributed to the entry it was pulled from, with the sender's reported id as provenance.
+    expect(w.local.rows.map((r) => [r.entry, r.remoteQitemId, r.senderHostId]).sort()).toEqual([
+      ["vm-a", "qitem-a1", "host-a"], ["vm-b", "qitem-b1", "host-b"], ["vm-b", "qitem-b2", "host-b"],
+    ]);
+    // The ack names the local row the accept made.
+    const a1Local = w.local.rows.find((r) => r.remoteQitemId === "qitem-a1")!.localQitemId;
+    expect(vmA.ackCalls[0].acks[0].localQitemId).toBe(a1Local);
+    expect(entryOf(report, "vm-a").items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "accepted", localQitemId: a1Local, acked: true }]);
+  });
+
+  it("accepts the same remote id from two senders as two local rows, each acknowledged to its own sender", async () => {
+    const vmA = new FakeSender("host-a");
+    const vmB = new FakeSender("host-b");
+    vmA.stage("qitem-same", "laptop-host", "sha256:from-a", { create: { body: "from a" } });
+    vmB.stage("qitem-same", "laptop-host", "sha256:from-b", { create: { body: "from b" } });
+    const w = world([sshEntry("vm-a"), sshEntry("vm-b")], { "vm-a": vmA, "vm-b": vmB });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(true);
+    expect(w.local.rows).toHaveLength(2);
+    const localA = w.local.rows.find((r) => r.entry === "vm-a")!.localQitemId;
+    const localB = w.local.rows.find((r) => r.entry === "vm-b")!.localQitemId;
+    expect(localA).not.toBe(localB);
+    expect(vmA.ackCalls).toEqual([{ for: "laptop-host", acks: [{ qitemId: "qitem-same", digest: "sha256:from-a", localQitemId: localA }] }]);
+    expect(vmB.ackCalls).toEqual([{ for: "laptop-host", acks: [{ qitemId: "qitem-same", digest: "sha256:from-b", localQitemId: localB }] }]);
+    expect(entryOf(report, "vm-a").items[0]).toMatchObject({ outcome: "accepted", localQitemId: localA, acked: true });
+    expect(entryOf(report, "vm-b").items[0]).toMatchObject({ outcome: "accepted", localQitemId: localB, acked: true });
+  });
+});
+
+describe("rig queue pull: a lost acknowledgement", () => {
+  it.each([
+    ["ssh dropped before the ack", sshDown],
+    ["the remote staged-ack command failed", remoteFailed("error: daemon request failed")],
+  ])("%s: the first pull reports it unacknowledged; the next pull acknowledges it with no second row", async (_label, failure) => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    vmA.ackFailures.push(failure);
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+
+    const first = asReport(await runQueuePull(w.deps));
+    expect(first.ok).toBe(false);
+    const e1 = entryOf(first, "vm-a");
+    expect(e1.outcome).toBe("failed");
+    expect(e1.error).toMatch(/^accepted here, but the acknowledgement failed \(/);
+    expect(e1.error).toContain("the next pull acknowledges again without a second row");
+    expect(e1).toMatchObject({ accepted: 1, acked: 0 });
+    expect(e1.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "accepted", localQitemId: "qitem-local-1", acked: false }]);
+    expect(formatQueuePullReport(first)).toContain("  qitem-a1 -> qitem-local-1, not acknowledged yet");
+    expect(vmA.awaiting()).toEqual(["qitem-a1"]);
+
+    const second = asReport(await runQueuePull(w.deps));
+    expect(second.ok).toBe(true);
+    const e2 = entryOf(second, "vm-a");
+    expect(e2).toMatchObject({ outcome: "pulled", listed: 1, accepted: 0, alreadyAccepted: 1, acked: 1 });
+    expect(e2.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "already-accepted", localQitemId: "qitem-local-1", acked: true }]);
+    expect(w.local.rows).toHaveLength(1);
+    expect(vmA.ackCalls.map((c) => c.acks)).toEqual([
+      [{ qitemId: "qitem-a1", digest: "sha256:qitem-a1", localQitemId: "qitem-local-1" }],
+      [{ qitemId: "qitem-a1", digest: "sha256:qitem-a1", localQitemId: "qitem-local-1" }],
+    ]);
+    expect(vmA.awaiting()).toEqual([]);
+  });
+
+  it("an item the sender refuses to clear stays unacknowledged and the entry needs attention", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    vmA.stage("qitem-a2", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    // The sender's row changed between listing and ack: its ack check refuses that one by digest.
+    const original = vmA.run.bind(vmA);
+    vmA.run = async (argv, opts) => {
+      if (argv[2] === "staged-ack") vmA.staged.get("qitem-a2")!.digest = "sha256:changed";
+      return original(argv, opts);
+    };
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    const e = entryOf(report, "vm-a");
+    expect(report.ok).toBe(false);
+    expect(e).toMatchObject({ outcome: "pulled", accepted: 2, acked: 1 });
+    expect(e.items.map((i) => [i.remoteQitemId, i.acked])).toEqual([["qitem-a1", true], ["qitem-a2", false]]);
+    expect(e.error).toBe("some items were not accepted or not acknowledged; they stay staged on the sender");
+  });
+});
+
+describe("rig queue pull: an entry that can't be pulled is reported and the others go on", () => {
+  it.each([
+    ["ssh unreachable", sshDown, /^ssh-unreachable: ssh: connect to host/],
+    ["permission gate", { ok: false, failedStep: "permission-gate", sshStderr: "Permission denied (publickey)." } as CrossHostResult, /^permission-gate: Permission denied/],
+    ["the sender's daemon is down", { ok: false, failedStep: "remote-daemon-unreachable", stdout: "", stderr: "Daemon not running", remoteExitCode: 1 } as CrossHostResult, /^the sender's daemon is not running: Daemon not running/],
+  ])("%s: reported unreachable; the other sender is still pulled and acknowledged", async (_label, failure, errorPattern) => {
+    const vmA = new FakeSender("host-a");
+    const vmB = new FakeSender("host-b");
+    vmA.stage("qitem-a1", "laptop-host");
+    vmB.stage("qitem-b1", "laptop-host");
+    vmA.listFailure = failure;
+    const w = world([sshEntry("vm-a"), sshEntry("vm-b")], { "vm-a": vmA, "vm-b": vmB });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(false);
+    const a = entryOf(report, "vm-a");
+    expect(a).toMatchObject({ outcome: "unreachable", listed: 0, accepted: 0, acked: 0, items: [] });
+    expect(a.error).toMatch(errorPattern);
+    expect(vmA.ackCalls).toEqual([]);
+    expect(vmA.awaiting()).toEqual(["qitem-a1"]);
+    expect(entryOf(report, "vm-b")).toMatchObject({ outcome: "pulled", accepted: 1, acked: 1 });
+    expect(vmB.ackedIds()).toEqual(["qitem-b1"]);
+    expect(w.local.rows.map((r) => r.entry)).toEqual(["vm-b"]);
+  });
+
+  it.each([
+    ["commander's unknown-command error", remoteFailed("error: unknown command 'staged'\n")],
+    ["a daemon without the staged route (pull_staging_unsupported on stdout)",
+      remoteFailed("", `${JSON.stringify({ error: "pull_staging_unsupported", message: "This host's daemon does not support pull staging (it predates #3269)." })}\n`)],
+    ["an answer that isn't a pull listing", ok({ items: [] })],
+    ["a listing from another protocol version", ok({ protocol: "openrig.queue-pull/v2", senderHostId: "host-a", items: [] })],
+  ])("an older sender (%s) is unsupported: nothing accepted or acknowledged there; the other sender goes on", async (_label, answer) => {
+    const vmA = new FakeSender("host-a");
+    const vmB = new FakeSender("host-b");
+    vmA.stage("qitem-a1", "laptop-host");
+    vmB.stage("qitem-b1", "laptop-host");
+    vmA.listFailure = answer;
+    const w = world([sshEntry("vm-a"), sshEntry("vm-b")], { "vm-a": vmA, "vm-b": vmB });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(false);
+    const a = entryOf(report, "vm-a");
+    expect(a.outcome).toBe("unsupported");
+    expect(a.error).toMatch(/nothing there was cleared$/);
+    expect(w.calls.filter((c) => c.host === "vm-a").map((c) => c.argv[2])).toEqual(["staged"]);
+    expect(w.local.bodies.filter((b) => b.entry === "vm-a")).toEqual([]);
+    expect(entryOf(report, "vm-b")).toMatchObject({ outcome: "pulled", accepted: 1, acked: 1 });
+  });
+
+  it("any other remote failure is reported as failed with the remote's last lines", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.listFailure = remoteFailed("line 1\nline 2\nline 3\nerror: pull_receiver_unknown\n");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+
+    const e = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+
+    expect(e.outcome).toBe("failed");
+    expect(e.error).toBe("remote-command-failed: line 2 line 3 error: pull_receiver_unknown");
+  });
+
+  it("a crossHostRun that throws fails only that entry", async () => {
+    const vmB = new FakeSender("host-b");
+    vmB.stage("qitem-b1", "laptop-host");
+    const w = world([sshEntry("vm-a"), sshEntry("vm-b")], { "vm-b": vmB });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(false);
+    expect(entryOf(report, "vm-a")).toMatchObject({ outcome: "failed", error: "no fake sender for vm-a", receiver: "laptop-host" });
+    expect(entryOf(report, "vm-b")).toMatchObject({ outcome: "pulled", acked: 1 });
+  });
+});
+
+describe("rig queue pull: items this host does not accept are never acknowledged", () => {
+  it("a refused item (4xx with an error) and a conflict stay staged; the accepted one is acknowledged", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-ok", "laptop-host");
+    vmA.stage("qitem-refused", "laptop-host");
+    vmA.stage("qitem-conflict", "laptop-host");
+    vmA.stage("qitem-throws", "laptop-host");
+    vmA.stage("qitem-bare-500", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.overrides.set("qitem-refused", async () => ({ status: 400, data: { error: "pull_digest_mismatch", message: "item qitem-refused does not match its digest; it was not accepted." } }));
+    w.local.overrides.set("qitem-conflict", async () => ({ status: 409, data: { outcome: "conflict", localQitemId: "qitem-local-old", message: "accepted before with different content" } }));
+    w.local.overrides.set("qitem-throws", async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:7433"); });
+    w.local.overrides.set("qitem-bare-500", async () => ({ status: 500, data: null }));
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(false);
+    const e = entryOf(report, "vm-a");
+    expect(e).toMatchObject({ outcome: "pulled", listed: 5, accepted: 1, acked: 1 });
+    expect(e.error).toBe("some items were not accepted or not acknowledged; they stay staged on the sender");
+    expect(e.items).toEqual([
+      { remoteQitemId: "qitem-ok", outcome: "accepted", localQitemId: "qitem-local-1", acked: true },
+      { remoteQitemId: "qitem-refused", outcome: "refused", reason: "pull_digest_mismatch: item qitem-refused does not match its digest; it was not accepted.", acked: false },
+      { remoteQitemId: "qitem-conflict", outcome: "conflict", localQitemId: "qitem-local-old", reason: "accepted before with different content", acked: false },
+      { remoteQitemId: "qitem-throws", outcome: "refused", reason: "local daemon: connect ECONNREFUSED 127.0.0.1:7433", acked: false },
+      { remoteQitemId: "qitem-bare-500", outcome: "refused", reason: "HTTP 500", acked: false },
+    ]);
+    expect(vmA.ackedIds()).toEqual(["qitem-ok"]);
+    expect(vmA.awaiting().sort()).toEqual(["qitem-bare-500", "qitem-conflict", "qitem-refused", "qitem-throws"]);
+  });
+
+  it("an accept answer without a local id is not acknowledged", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.overrides.set("qitem-a1", async () => ({ status: 200, data: { outcome: "accepted" } }));
+
+    const e = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+
+    expect(e.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "refused", reason: "HTTP 200", acked: false }]);
+    expect(vmA.ackCalls).toEqual([]);
+  });
+
+  it("when nothing is accepted, no staged-ack is sent at all", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.overrides.set("qitem-a1", async () => ({ status: 400, data: { error: "pull_entry_not_opted_in" } }));
+
+    await runQueuePull(w.deps);
+
+    expect(w.calls.map((c) => c.argv[2])).toEqual(["staged"]);
+  });
+});
+
+describe("rig queue pull: the sender's reported id", () => {
+  it.each([
+    ["reports a different id", "host-x", "entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; items are still delivered and attributed to 'vm-a'"],
+    ["reports no id", null, "entry 'vm-a' declares hostId 'host-a', but the sender reported 'no id'; items are still delivered and attributed to 'vm-a'"],
+  ])("a sender that %s is a configuration finding; its items are still accepted and acknowledged", async (_label, reported, finding) => {
+    const vmA = new FakeSender(reported);
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a", { hostId: "host-a" })], { "vm-a": vmA });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    const e = entryOf(report, "vm-a");
+    expect(e.configFinding).toBe(finding);
+    expect(e.senderHostId).toBe(reported);
+    expect(e).toMatchObject({ outcome: "pulled", accepted: 1, acked: 1 });
+    expect(w.local.bodies[0]).toMatchObject({ entry: "vm-a", senderHostId: reported });
+    expect(report.ok).toBe(true);
+    expect(formatQueuePullReport(report).split("\n")[1]).toBe(`  configuration: ${finding}`);
+  });
+
+  it("an entry without a hostId makes no finding, whatever the sender reports", async () => {
+    const vmA = new FakeSender("host-x");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+
+    const e = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+
+    expect(e.configFinding).toBeUndefined();
+    expect(e.senderHostId).toBe("host-x");
+  });
+});
+
+describe("rig queue pull: which entries, and which receiver name", () => {
+  const hosts = (): HostEntry[] => [
+    sshEntry("vm-a"),
+    sshEntry("vm-b"),
+    { id: "vm-plain", transport: "ssh", target: "plain.lan" },
+    { id: "vps", transport: "http", url: "http://vps:7433" },
+  ];
+
+  it("--host pulls only the named entries", async () => {
+    const w = world(hosts(), { "vm-a": new FakeSender("host-a"), "vm-b": new FakeSender("host-b") });
+
+    const report = asReport(await runQueuePull(w.deps, { hosts: ["vm-b"] }));
+
+    expect(report.entries.map((e) => e.entry)).toEqual(["vm-b"]);
+    expect(w.calls.map((c) => c.host)).toEqual(["vm-b"]);
+  });
+
+  it("with no --host, pulls every ssh entry with queue_pull: true and nothing else", async () => {
+    const w = world(hosts(), { "vm-a": new FakeSender("host-a"), "vm-b": new FakeSender("host-b") });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.entries.map((e) => e.entry)).toEqual(["vm-a", "vm-b"]);
+    expect(w.calls.map((c) => c.host).sort()).toEqual(["vm-a", "vm-b"]);
+  });
+
+  it.each([
+    ["an unknown id", ["vm-z"], "vm-z"],
+    ["an ssh entry without queue_pull", ["vm-plain"], "vm-plain"],
+    ["an http entry", ["vps"], "vps"],
+    ["one good id and one bad one", ["vm-a", "vm-plain"], "vm-plain"],
+  ])("--host naming %s is an error before any connection", async (_label, ids, named) => {
+    const w = world(hosts(), {});
+
+    const r = await runQueuePull(w.deps, { hosts: ids });
+
+    expect(r).toEqual({ ok: false, error: `not an ssh entry with queue_pull: true: ${named}. Opt an entry in with: rig host edit <id> --queue-pull` });
+    expect(w.calls).toEqual([]);
+  });
+
+  it("no opted-in entry is an error", async () => {
+    const w = world([{ id: "vm-plain", transport: "ssh", target: "plain.lan" }], {});
+
+    expect(await runQueuePull(w.deps)).toEqual({ ok: false, error: "no ssh entry in hosts.yaml has queue_pull: true. Opt a sender in with: rig host edit <id> --queue-pull" });
+    expect(w.calls).toEqual([]);
+  });
+
+  it("an unreadable registry is an error", async () => {
+    const w = world([], {});
+    w.deps.loadRegistry = () => ({ ok: false, error: "host registry not found at /fixture/hosts.yaml" });
+
+    expect(await runQueuePull(w.deps)).toEqual({ ok: false, error: "host registry not found at /fixture/hosts.yaml" });
+  });
+
+  it("queue_pull_as is the --for name on that sender, and this host's id isn't looked up when every entry sets it", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-on-a");
+    vmA.stage("qitem-a-self", "laptop-host");
+    const w = world([sshEntry("vm-a", { queue_pull_as: "laptop-on-a" })], { "vm-a": vmA });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(vmA.listedFor).toEqual(["laptop-on-a"]);
+    expect(vmA.ackCalls.map((c) => c.for)).toEqual(["laptop-on-a"]);
+    expect(entryOf(report, "vm-a")).toMatchObject({ receiver: "laptop-on-a", accepted: 1 });
+    expect(vmA.awaiting()).toEqual(["qitem-a-self"]);
+    expect(w.selfIdCalls()).toBe(0);
+  });
+
+  it("without queue_pull_as, the receiver name is this host's self id", async () => {
+    const vmA = new FakeSender("host-a");
+    const vmB = new FakeSender("host-b");
+    const w = world([sshEntry("vm-a", { queue_pull_as: "laptop-on-a" }), sshEntry("vm-b")], { "vm-a": vmA, "vm-b": vmB });
+
+    await runQueuePull(w.deps);
+
+    expect(vmA.listedFor).toEqual(["laptop-on-a"]);
+    expect(vmB.listedFor).toEqual(["laptop-host"]);
+    expect(w.selfIdCalls()).toBe(1);
+  });
+
+  it.each([
+    ["is unknown", undefined],
+    ["can't be read", () => Promise.reject(new Error("daemon unreachable"))],
+  ])("when this host's id %s, an entry without queue_pull_as fails with a message and is never contacted", async (_label, selfId) => {
+    const vmA = new FakeSender("host-a");
+    const vmB = new FakeSender("host-b");
+    vmB.stage("qitem-b1", "laptop-on-b");
+    const w = world([sshEntry("vm-a"), sshEntry("vm-b", { queue_pull_as: "laptop-on-b" })], { "vm-a": vmA, "vm-b": vmB }, { selfId });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(false);
+    expect(entryOf(report, "vm-a")).toMatchObject({
+      outcome: "failed", receiver: null,
+      error: "this host's id is unknown, so the sender can't tell which rows are for it; set queue_pull_as on the entry",
+    });
+    expect(vmA.listedFor).toEqual([]);
+    expect(entryOf(report, "vm-b")).toMatchObject({ outcome: "pulled", accepted: 1, acked: 1 });
+  });
+});
+
+describe("rig queue pull: entries run at the same time", () => {
+  it("a slow sender does not hold up the others: the fast one is acknowledged while the slow one is still listing", async () => {
+    const slow = new FakeSender("host-slow");
+    const fast = new FakeSender("host-fast");
+    slow.stage("qitem-s1", "laptop-host");
+    fast.stage("qitem-f1", "laptop-host");
+    const events: string[] = [];
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+    // The slow listing answers only after the fast sender's ack arrives. Run one after the other, this would never
+    // finish; a fallback timer keeps a sequential implementation from hanging the suite and the order check fails it.
+    const fallback = setTimeout(() => { events.push("fallback"); releaseSlow(); }, 2_000);
+    slow.beforeList = async () => { events.push("slow:list-start"); await slowGate; events.push("slow:list-end"); };
+    fast.onAck = () => { events.push("fast:ack"); releaseSlow(); };
+    const w = world([sshEntry("slow"), sshEntry("fast")], { slow, fast });
+
+    const report = asReport(await runQueuePull(w.deps));
+    clearTimeout(fallback);
+
+    expect(events).toEqual(["slow:list-start", "fast:ack", "slow:list-end"]);
+    expect(report.ok).toBe(true);
+    // Report order follows the registry, not completion order.
+    expect(report.entries.map((e) => [e.entry, e.outcome, e.acked])).toEqual([["slow", "pulled", 1], ["fast", "pulled", 1]]);
+  });
+});
+
+describe("formatQueuePullReport", () => {
+  it("prints one line per entry, then one per item that needs attention or was accepted", () => {
+    const report: QueuePullReport = {
+      ok: false,
+      entries: [
+        {
+          entry: "vm-a", target: "vm-a.lan", receiver: "laptop", outcome: "pulled", senderHostId: "host-x",
+          configFinding: "entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; items are still delivered and attributed to 'vm-a'",
+          listed: 4, accepted: 2, alreadyAccepted: 1, acked: 2,
+          items: [
+            { remoteQitemId: "r1", outcome: "accepted", localQitemId: "l1", acked: true },
+            { remoteQitemId: "r2", outcome: "already-accepted", localQitemId: "l2", acked: true },
+            { remoteQitemId: "r3", outcome: "accepted", localQitemId: "l3", acked: false },
+            { remoteQitemId: "r4", outcome: "conflict", localQitemId: "l0", reason: "accepted before with different content", acked: false },
+          ],
+          error: "some items were not accepted or not acknowledged; they stay staged on the sender",
+        },
+        { entry: "vm-b", target: "vm-b.lan", receiver: "laptop", outcome: "unreachable", senderHostId: null, listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0, items: [], error: "ssh-unreachable: timed out" },
+        { entry: "vm-c", target: "vm-c.lan", receiver: "laptop", outcome: "unsupported", senderHostId: null, listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0, items: [], error: "the sender's OpenRig does not support pull staging; nothing there was cleared" },
+        { entry: "vm-d", target: "vm-d.lan", receiver: "laptop", outcome: "pulled", senderHostId: "host-d", listed: 1, accepted: 0, alreadyAccepted: 0, acked: 0,
+          items: [{ remoteQitemId: "r9", outcome: "refused", reason: "HTTP 500", acked: false }] },
+        { entry: "vm-e", target: "vm-e.lan", receiver: "laptop", outcome: "pulled", senderHostId: "host-e", listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0, items: [] },
+      ],
+    };
+
+    expect(formatQueuePullReport(report).split("\n")).toEqual([
+      "vm-a: listed 4, accepted 2, already here 1, acknowledged 2 (some items were not accepted or not acknowledged; they stay staged on the sender)",
+      "  configuration: entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; items are still delivered and attributed to 'vm-a'",
+      "  r1 -> l1",
+      "  r2 -> l2 (already here)",
+      "  r3 -> l3, not acknowledged yet",
+      "  r4: conflict: accepted before with different content",
+      "vm-b: unreachable (ssh-unreachable: timed out)",
+      "vm-c: unsupported (the sender's OpenRig does not support pull staging; nothing there was cleared)",
+      "vm-d: listed 1, accepted 0, already here 0, acknowledged 0",
+      "  r9: refused: HTTP 500",
+      "vm-e: listed 0, accepted 0, already here 0, acknowledged 0",
+    ]);
+  });
+});
+
+describe("rig queue pull: listing items it can't use, and bounded waits", () => {
+  it("an item listed without an id or digest is reported as refused, never dropped quietly", async () => {
+    const a = new FakeSender("host-a");
+    a.stage("qitem-a-1", "laptop");
+    const w = world([sshEntry("team-a", { queue_pull_as: "laptop" })], { "team-a": a });
+    const real = a.run.bind(a);
+    a.run = async (argv, opts) => {
+      const res = await real(argv, opts);
+      if (argv[2] !== "staged" || !res.ok) return res;
+      const body = JSON.parse(res.stdout) as { items: unknown[] };
+      body.items.push({ qitemId: "qitem-a-bad" }, { digest: "sha256:x" });
+      return ok(body);
+    };
+    const e = entryOf(asReport(await runQueuePull(w.deps)), "team-a");
+    expect(e.listed).toBe(3);
+    expect(e.accepted).toBe(1);
+    expect(e.items.filter((i) => i.outcome === "refused").map((i) => i.remoteQitemId).sort()).toEqual(["(no id)", "qitem-a-bad"]);
+    expect(e.error).toMatch(/stay staged on the sender/);
+  });
+
+  it("passes a time limit to both remote commands", async () => {
+    const a = new FakeSender("host-a");
+    a.stage("qitem-a-1", "laptop");
+    const limits: Array<number | undefined> = [];
+    const w = world([sshEntry("team-a", { queue_pull_as: "laptop" })], { "team-a": a });
+    const run = w.deps.crossHostRun;
+    w.deps.crossHostRun = (host, argv, opts) => { limits.push(opts?.timeoutMs); return run(host, argv, opts); };
+    await runQueuePull(w.deps);
+    expect(limits).toHaveLength(2);
+    expect(limits.every((l) => typeof l === "number" && l > 0)).toBe(true);
+  });
+});

@@ -25,7 +25,8 @@ import { type OutboxHandler } from "../domain/outbox-handler.js";
 import { recordRefusal, refusalReason } from "../domain/refusal-trace.js";
 import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
-import { loadHostRegistry, resolveHost } from "../domain/hosts/hosts-registry-reader.js";
+import { loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
+import { ackStagedPulls, acceptPulledItem, attributeToEntry, listStagedPulls, pullPayloadDigest, QUEUE_PULL_PROTOCOL, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -505,6 +506,22 @@ export function queueRoutes(): Hono {
   // choreography (C2) can compose: on success it needs the origin's verbatim
   // payload to pair with the local source-close result; /create just unwraps.
   // Either way the origin's row is THE record — no local write in here, ever.
+  /** #3269: the registry entry id of the host this token names when that host receives queue rows by pull; null for an
+   *  ordinary entry, an unknown token or an unreadable registry (the push path then reports it as before). */
+  function pullReceiverFor(c: { get: (key: string) => unknown }, token: string): string | null {
+    const registryLoader =
+      (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ??
+      loadHostRegistry;
+    const reg = registryLoader();
+    if (!reg.ok) return null;
+    return resolvePullReceiver(reg.registry, token)?.id ?? null;
+  }
+
+  function stagedPullView(item: StagedPullItem, withPayload = false): Record<string, unknown> {
+    const { payload, ...view } = item;
+    return { ...view, staged: true, delivery: "pull", ...(withPayload ? { payload } : {}) };
+  }
+
   async function forwardQueueWrite(
     c: {
       get: (key: string) => unknown;
@@ -942,6 +959,28 @@ export function queueRoutes(): Hono {
         sourceSession: c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? sourceSession : stampSelfHostSuffix(sourceSession),
         tags: crossHostProvenanceTags(withRouteNotCarriedTag(body.tags, routeNotCarried)),
       };
+      // #3269: a host that receives by pull is never called. The same body a push would send is staged here until that
+      // host pulls and accepts it; the response says it is waiting, never that it was delivered.
+      const pullReceiver = pullReceiverFor(c, body.hostId);
+      if (pullReceiver) {
+        try {
+          const staged = stagePull(getRepo(c).db, {
+            qitemId: mintedId,
+            receiver: pullReceiver,
+            payload: { create: forwardBody, carriedProvenance: relayedSenderHeaders(c)?.[IDENTITY_PROVENANCE_HEADER] ?? null },
+          });
+          const skippedScope = skippedCreateScopeAdvisory(body.tags);
+          const advisories = [...(skippedScope ? [toCreateScopeAdvisory(skippedScope)] : []),
+            ...(routeNotCarried ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : [])];
+          return c.json({
+            ...stagedPullView(staged.item),
+            ...(staged.bodyNotSaved ? { createWarning: { code: "qitem_body_not_saved", message: `qitem ${mintedId} is already staged with a different body. The supplied body was not saved; the existing stage is returned unchanged.` } } : {}),
+            ...(advisories.length ? { advisories } : {}),
+          }, 202);
+        } catch (err) {
+          return errorResponse(c, err);
+        }
+      }
       // #3018: relay this daemon's resolved sender (relayedSenderHeaders), so the host that keeps the
       // record writes a relayed actor instead of falling back to a bare body claim.
       const fwd = await forwardQueueWrite(c, body.hostId, "/api/queue/create", forwardBody, true);
@@ -1012,6 +1051,143 @@ export function queueRoutes(): Hono {
         personRouteNotTaken && item.returnRoute === sourceSession
           ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null].filter(Boolean);
       return c.json({ ...item, ...(advisories.length ? { advisories } : {}) }, 201);
+    } catch (err) {
+      return errorResponse(c, err);
+    }
+  });
+
+  // #3269 — queue delivery pulled over SSH (domain/queue-pull.ts; docs/reference/queue-pull.md). The receiving host
+  // reaches a sender only through `rig` run over its own SSH access, so all three routes take a client on this
+  // machine only: another host's daemon, a proxy or an MCP HTTP caller can't list, clear or inject pulled work.
+  const localPullClient = (c: Context): Response | null => fromLocalClient(c) ? null
+    : c.json({ error: "pull_local_client_required", message: "Queue pull routes take a client on this machine (the rig CLI, run here or over SSH)." }, 403);
+
+  // GET /pull/staged — rows staged on this host for a pull receiver (for=<entry id or hostId>), or all of them.
+  app.get("/pull/staged", (c) => {
+    const refused = localPullClient(c);
+    if (refused) return refused;
+    const token = c.req.query("for")?.trim();
+    const stateParam = c.req.query("state") ?? "awaiting-pull";
+    if (!["awaiting-pull", "accepted", "all"].includes(stateParam)) {
+      return c.json({ error: "invalid_state", message: "state is awaiting-pull, accepted or all" }, 400);
+    }
+    let receiver: string | undefined;
+    if (token) {
+      const resolved = pullReceiverFor(c, token);
+      if (!resolved) {
+        return c.json({ error: "pull_receiver_unknown", message: `No host in this host's registry named '${token}' receives queue rows by pull (queue_delivery: pull).` }, 404);
+      }
+      receiver = resolved;
+    }
+    const limit = Number(c.req.query("limit") ?? 200);
+    const items = listStagedPulls(getRepo(c).db, { receiver, state: stateParam as StagedPullState, limit: Number.isFinite(limit) ? limit : 200 });
+    return c.json({
+      protocol: QUEUE_PULL_PROTOCOL,
+      senderHostId: getSelfHostId(),
+      receiver: receiver ?? null,
+      items: items.map((item) => stagedPullView(item, receiver !== undefined)),
+    });
+  });
+
+  // POST /pull/ack — the receiver clears rows it accepted: only rows staged for it, with the digest it was listed.
+  app.post("/pull/ack", async (c) => {
+    const refused = localPullClient(c);
+    if (refused) return refused;
+    const body = await c.req.json<{ for?: unknown; acks?: unknown }>().catch(() => ({} as { for?: unknown; acks?: unknown }));
+    if (typeof body.for !== "string" || !body.for.trim()) return c.json({ error: "for is required" }, 400);
+    const receiver = pullReceiverFor(c, body.for.trim());
+    if (!receiver) {
+      return c.json({ error: "pull_receiver_unknown", message: `No host in this host's registry named '${body.for}' receives queue rows by pull (queue_delivery: pull).` }, 404);
+    }
+    const acks = Array.isArray(body.acks) ? body.acks : null;
+    if (!acks || acks.some((a) => !a || typeof a !== "object" || typeof (a as PullAck).qitemId !== "string" || typeof (a as PullAck).digest !== "string")) {
+      return c.json({ error: "acks must be a list of {qitemId, digest, localQitemId?}" }, 400);
+    }
+    const results = ackStagedPulls(getRepo(c).db, receiver, acks as PullAck[]);
+    return c.json({ protocol: QUEUE_PULL_PROTOCOL, senderHostId: getSelfHostId(), receiver, results });
+  });
+
+  // POST /pull/accept — on the receiving host: accept one item `rig queue pull` listed from a registered SSH entry.
+  app.post("/pull/accept", async (c) => {
+    const refused = localPullClient(c);
+    if (refused) return refused;
+    const body = await c.req.json<{ entry?: unknown; senderHostId?: unknown; item?: unknown }>()
+      .catch(() => ({} as { entry?: unknown; senderHostId?: unknown; item?: unknown }));
+    const item = body.item as { qitemId?: unknown; digest?: unknown; payload?: unknown } | undefined;
+    const payload = item?.payload as StagedPullPayload | undefined;
+    if (typeof body.entry !== "string" || !item || typeof item.qitemId !== "string" || typeof item.digest !== "string"
+      || !payload || typeof payload !== "object" || !payload.create || typeof payload.create !== "object") {
+      return c.json({ error: "entry and item {qitemId, digest, payload} are required" }, 400);
+    }
+    const registryLoader =
+      (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ??
+      loadHostRegistry;
+    const reg = registryLoader();
+    if (!reg.ok) return c.json({ error: "registry", message: reg.error }, 500);
+    const entry = reg.registry.hosts.find((h) => h.id === body.entry);
+    if (!entry || entry.transport !== "ssh" || entry.queue_pull !== true) {
+      return c.json({ error: "pull_entry_not_opted_in", message: `'${body.entry}' is not an ssh entry with queue_pull: true in this host's registry.` }, 400);
+    }
+    if (pullPayloadDigest(payload) !== item.digest) {
+      return c.json({ error: "pull_digest_mismatch", message: `item ${item.qitemId} does not match its digest; it was not accepted.` }, 400);
+    }
+    const senderHostId = typeof body.senderHostId === "string" && body.senderHostId ? body.senderHostId : null;
+    // Attribution is the entry this was pulled from. The sender's own name for itself is kept as provenance; when the
+    // entry declares a different hostId that is a configuration finding, not a reason to refuse delivery.
+    const mismatch = entry.hostId !== undefined && senderHostId !== entry.hostId;
+    const create = payload.create;
+    const rawSource = typeof create.sourceSession === "string" ? create.sourceSession : "";
+    const sourceSession = attributeToEntry(rawSource, senderHostId, entry.id);
+    const carried = payload.carriedProvenance;
+    const identityProvenance = carried === "origin-unknown:v1" ? carried : carried === "transport:v1" ? "relay:v1" : "claimed:v1";
+    const rawRoute = typeof create.returnRoute === "string" ? attributeToEntry(create.returnRoute, senderHostId, entry.id) : null;
+    const tags = [
+      ...(Array.isArray(create.tags) ? (create.tags as unknown[]).filter((t): t is string => typeof t === "string" && !isConversationKeyTag(t)) : []),
+      `pulled-from:${entry.id}`,
+      `pull-remote-id:${item.qitemId}`,
+      ...(senderHostId ? [`pull-sender-host:${senderHostId}`] : []),
+      ...(mismatch ? ["pull-sender-mismatch"] : []),
+    ];
+    const createBody = {
+      destinationSession: typeof create.destinationSession === "string" ? create.destinationSession : undefined,
+      body: typeof create.body === "string" ? create.body : undefined,
+      targetRepo: typeof create.targetRepo === "string" ? create.targetRepo : undefined,
+    };
+    const inputRefusal = createInputRefusal(c, sourceSession, createBody);
+    if (inputRefusal) return inputRefusal;
+    const pick = <T,>(key: string): T | undefined => (create[key] === undefined || create[key] === null ? undefined : create[key] as T);
+    try {
+      const result = await acceptPulledItem(getRepo(c), {
+        senderEntry: entry.id,
+        senderHostId,
+        remoteQitemId: item.qitemId,
+        digest: item.digest,
+        create: {
+          sourceSession,
+          destinationSession: createBody.destinationSession!,
+          body: createBody.body!,
+          priority: pick<QueuePriority>("priority"),
+          tier: pick<string>("tier"),
+          tags,
+          expiresAt: pick<string>("expiresAt"),
+          chainOfRecord: pick<string[]>("chainOfRecord"),
+          targetRepo: createBody.targetRepo,
+          humanIntent: pick<"decision" | "update">("humanIntent"),
+          humanAlert: pick<boolean>("humanAlert"),
+          humanDetail: pick<string>("humanDetail"),
+          replyTo: pick<string>("replyTo"),
+          humanQuestions: pick<HumanQuestion[]>("humanQuestions"),
+          summary: pick<string>("summary"),
+          evidenceRef: pick<string>("evidenceRef"),
+          nudge: pick<boolean>("nudge"),
+          identityProvenance,
+          ...(rawRoute ? { returnRoute: rawRoute, returnRouteBasis: carriedRouteBasis(rawRoute, create.returnRouteBasis) } : {}),
+        },
+      });
+      const finding = mismatch
+        ? { code: "pull_sender_mismatch", message: `Entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${senderHostId ?? "no id"}'. The item was delivered and attributed to '${entry.id}'; check the entry.` }
+        : null;
+      return c.json({ ...result, ...(finding ? { configFinding: finding } : {}) }, result.outcome === "conflict" ? 409 : 200);
     } catch (err) {
       return errorResponse(c, err);
     }

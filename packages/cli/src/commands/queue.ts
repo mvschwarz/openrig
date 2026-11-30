@@ -9,7 +9,8 @@ import { realDeps } from "./daemon.js";
 import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
-import { shellQuote } from "../cross-host-executor.js";
+import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
+import { formatQueuePullReport, runQueuePull, type QueuePullDeps } from "../queue-pull.js";
 import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
@@ -57,6 +58,12 @@ export interface QueueDeps extends StatusDeps {
   hostRegistryLoader?: () => ReturnType<typeof loadHostRegistry>;
   /** The key of the conversation this command runs in (`@openrig/daemon/conversation-key`); tests give their own. */
   conversationKey?: () => string | null;
+  /** `rig queue pull` runs `rig` on each sender over its SSH entry; tests give their own. */
+  crossHostRun?: QueuePullDeps["crossHostRun"];
+  /** This host's id for `rig queue pull`; tests give their own. */
+  selfHostId?: () => Promise<string | undefined>;
+  /** stdin for `rig queue staged-ack`; tests give their own. */
+  readStdin?: () => Promise<string>;
 }
 
 interface DeliveryResultBase {
@@ -1644,6 +1651,14 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             // Last, after the route's own lines: a seat that named itself reads whose route this isn't.
             if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") console.error(`Note: ${advisory.message}`);
           }
+          // #3269: a host that receives by pull isn't called; the row waits on this host until that host pulls it.
+          if (status < 400 && created?.staged === true) {
+            console.error(`Staged for pull: ${String(created.qitemId)} waits on this host, awaiting ${String(created.receiver)}. It is not delivered ` +
+              `until that host runs 'rig queue pull' and accepts it; 'rig queue staged' lists what is waiting.` +
+              (opts.verify ? " --verify has no delivery to wait for yet." : ""));
+            await printWriteResult(client, opts.json ?? false, created, status, receipt);
+            return;
+          }
           if (opts.verify && status < 400) {
             const createdId = typeof created.qitemId === "string" ? created.qitemId : null;
             const delivery = createdId
@@ -2604,6 +2619,110 @@ Examples:
       if (opts.limit) params.set("limit", String(opts.limit));
       await withClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/undelivered?${params.toString()}`);
+        printResult(opts.json ?? false, res.data, res.status);
+      });
+    });
+
+  // #3269 — queue delivery pulled over SSH (docs/reference/queue-pull.md).
+  cmd
+    .command("pull")
+    .description("Collect the queue rows that registered SSH senders staged for this host, accept them here, and acknowledge them")
+    .option("--host <id>", "Pull only this entry (repeatable); default: every ssh entry with queue_pull: true", (v: string, prev: string[] = []) => [...prev, v])
+    .option("--json", "JSON output for agents")
+    .addHelpText("after", [
+      "",
+      "This host opens every connection, over each entry's own SSH access; a sender never reaches back. Entries are pulled",
+      "at the same time, so an unreachable or older sender is reported and the others go on. An item is acknowledged only",
+      "after its row is committed here; a lost acknowledgement is acknowledged again on the next pull, with no second row.",
+      "There is no periodic pull yet: run this from your own scheduler (cron, launchd, a systemd timer).",
+      "Exit 1 when any entry or item needs attention.",
+    ].join("\n"))
+    .action(async (opts: { host?: string[]; json?: boolean }) => {
+      const deps = getDeps();
+      await withClient(deps, async (client) => {
+        const report = await runQueuePull({
+          loadRegistry: deps.hostRegistryLoader ?? loadHostRegistry,
+          crossHostRun: deps.crossHostRun ?? runCrossHostCommand,
+          selfHostId: deps.selfHostId ?? (() => resolveOriginSelfHostId(deps.lifecycleDeps)),
+          accept: (body) => client.post("/api/queue/pull/accept", body),
+        }, { hosts: opts.host });
+        if (!("entries" in report)) {
+          if (opts.json) console.log(JSON.stringify(report));
+          else console.error(report.error);
+          process.exitCode = 1;
+          return;
+        }
+        console.log(opts.json ? JSON.stringify(report) : formatQueuePullReport(report));
+        if (!report.ok) process.exitCode = 1;
+      });
+    });
+
+  cmd
+    .command("staged")
+    .description("List the rows this host staged for hosts that receive by pull (queue_delivery: pull), awaiting their pull")
+    .option("--for <host>", "Only rows for this receiver (its registry id or hostId); with --json, includes each row's payload for the receiver")
+    .option("--state <state>", "awaiting-pull (default), accepted or all", enumArg(["awaiting-pull", "accepted", "all"]))
+    .option("--limit <n>", "Result limit", positiveIntArg, 200)
+    .option("--json", "JSON output for agents")
+    .addHelpText("after", "\nA staged row waits here until its receiver runs `rig queue pull`; awaiting-pull is that expected wait, not a delivery failure. accepted means the receiver committed it to its own queue, not that anyone claimed or finished it.")
+    .action(async (opts: { for?: string; state?: string; limit?: number; json?: boolean }) => {
+      const deps = getDeps();
+      const params = new URLSearchParams();
+      if (opts.for) params.set("for", opts.for);
+      if (opts.state) params.set("state", opts.state);
+      if (opts.limit) params.set("limit", String(opts.limit));
+      await withClient(deps, async (client) => {
+        const res = await client.get<Record<string, unknown>>(`/api/queue/pull/staged?${params.toString()}`);
+        const data = (res.data ?? {}) as { error?: unknown; items?: unknown };
+        if (res.status === 404 && data.error !== "pull_receiver_unknown") {
+          printResult(opts.json ?? false, { error: "pull_staging_unsupported", message: "This host's daemon does not support pull staging (it predates #3269)." }, 404);
+          return;
+        }
+        if (opts.json || res.status >= 400 || !Array.isArray(data.items)) {
+          printResult(opts.json ?? false, res.data, res.status);
+          return;
+        }
+        const items = data.items as Array<{ qitemId: string; receiver: string; destinationSession: string; state: string; stagedAt: string; acceptedLocalQitemId?: string | null; summary?: string | null }>;
+        if (items.length === 0) {
+          console.log("Nothing staged.");
+          return;
+        }
+        for (const i of items) {
+          const state = i.state === "accepted" ? `accepted as ${i.acceptedLocalQitemId ?? "?"}` : `awaiting pull by ${i.receiver} since ${i.stagedAt}`;
+          console.log(`${i.qitemId}  ${i.destinationSession}@${i.receiver}  ${state}${i.summary ? `  ${i.summary}` : ""}`);
+        }
+      });
+    });
+
+  cmd
+    .command("staged-ack")
+    .description("Clear staged rows a pull receiver accepted (run by `rig queue pull` over SSH; reads {acks} JSON on stdin)")
+    .requiredOption("--for <host>", "The receiver (its registry id or hostId)")
+    .option("--json", "JSON output for agents")
+    .action(async (opts: { for: string; json?: boolean }) => {
+      const deps = getDeps();
+      const raw = await (deps.readStdin ?? (async () => {
+        let text = "";
+        for await (const chunk of process.stdin) text += chunk;
+        return text;
+      }))();
+      let parsed: { acks?: unknown } | undefined;
+      try {
+        parsed = JSON.parse(raw) as { acks?: unknown };
+      } catch {
+        parsed = undefined;
+      }
+      if (!parsed || !Array.isArray(parsed.acks)) {
+        printResult(opts.json ?? false, { error: "stdin must be JSON {\"acks\": [{\"qitemId\", \"digest\", \"localQitemId\"}]}" }, 400);
+        return;
+      }
+      await withClient(deps, async (client) => {
+        const res = await client.post<Record<string, unknown>>("/api/queue/pull/ack", { for: opts.for, acks: parsed!.acks });
+        const data = (res.data ?? {}) as { error?: unknown };
+        if (res.status === 404 && data.error !== "pull_receiver_unknown") {
+          printResult(opts.json ?? false, { error: "pull_staging_unsupported", message: "This host's daemon does not support pull staging (it predates #3269)." }, 404);
+          return;
+        }
         printResult(opts.json ?? false, res.data, res.status);
       });
     });

@@ -47,6 +47,10 @@ export interface RunCrossHostCommandOpts {
    * (byte-unchanged). This is a DERIVED origin, never a caller-supplied identity claim.
    */
   originTriple?: string;
+  /** #3269: stop the ssh process after this long and report `ssh-unreachable` (timed out), for a caller that must not
+   *  wait on one host for ever. Absent: no limit beyond the connect timeout (unchanged). A remote command that changed
+   *  something before the limit may still have done so. */
+  timeoutMs?: number;
 }
 
 /**
@@ -133,6 +137,10 @@ export async function runCrossHostCommand(
     });
   }
 
+  let timedOut = false;
+  const timer = opts.timeoutMs !== undefined
+    ? setTimeout(() => { timedOut = true; child.kill("SIGTERM"); }, opts.timeoutMs)
+    : undefined;
   const exitCode: number = await new Promise((resolve) => {
     child.on("close", (code: number | null) => resolve(code ?? -1));
     child.on("error", (err: Error) => {
@@ -140,9 +148,13 @@ export async function runCrossHostCommand(
       resolve(-1);
     });
   });
+  if (timer) clearTimeout(timer);
 
   stdout += stdoutDecoder.end();
   stderr += stderrDecoder.end();
+  if (timedOut) {
+    return { ok: false, failedStep: "ssh-unreachable", sshStderr: `timed out after ${opts.timeoutMs} ms; the remote command may still have run${stderr.trim() ? `\n${stderr.trim()}` : ""}` };
+  }
   return classifyResult(exitCode, stdout, stderr);
 }
 
