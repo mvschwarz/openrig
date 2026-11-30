@@ -406,6 +406,13 @@ const OUT_OF_SCOPE_NOTE: Readonly<Record<string, string>> = {
   blocked_on: "parked (out of scope)",
 };
 
+function externalNoteGroup(value: unknown) {
+  const group = structured(value);
+  if (typeof group.count !== "number") return undefined;
+  const { ts } = structured(group.latest);
+  return { count: group.count, ...(typeof ts === "string" ? { latest: { ts } } : {}) };
+}
+
 /**
  * One projection for every row an external caller receives (show's item and transitions, list rows, create's return).
  * The row's facts stay (state, closure reason); a party it names that the external caller may not see goes, whatever put
@@ -419,6 +426,15 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   const { shows, names } = view;
   const fields = { ...(row as Record<string, unknown>) };
   if (typeof fields.transitionNote === "string") fields.transitionNote = maskNote(fields.transitionNote, fields.qitemId, names);
+  // The daemon clips previews before this projection. Keep only counts and timestamps here.
+  if ("notesSinceClaim" in fields) {
+    const notes = structured(fields.notesSinceClaim);
+    const definite = externalNoteGroup(notes);
+    const ambiguous = externalNoteGroup(notes.ambiguous);
+    if (definite) {
+      fields.notesSinceClaim = { ...definite, ...(ambiguous ? { ambiguous: { kind: "note-or-receipt", ...ambiguous } } : {}) };
+    } else delete fields.notesSinceClaim;
+  }
   // A transition's wake arrangement names what it waits on (a blocker's id).
   const wake = fields.wake as { ref?: unknown } | null | undefined;
   if (wake && typeof wake === "object" && wake.ref != null && !shows(wake.ref)) delete fields.wake;
