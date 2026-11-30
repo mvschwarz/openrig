@@ -57,10 +57,11 @@ Only opt in when the person asks for a follow-up. The lead still closes the orig
 `no-follow-on` and puts the answer in `resolution`.
 
 Use a positive `waitSeconds` on `rig_queue_show`. The MCP server tries to record a follow-up when the wait returns
-without the selected lead's answer, including when the question is blocked or handed off. It also tries if the wait
-is canceled or the response disconnects. A normal response with the lead's answer needs no follow-up. The MCP server
-retries a transient stop failure a few times. If it stops before recording the follow-up, or all attempts to reach
-the daemon fail, the lead can still send the answer by hand.
+without the selected lead's answer, including when the question is blocked or handed off, or a daemon read returns
+an error. It also tries if the wait is canceled or the response disconnects. A normal response with the lead's answer
+needs no follow-up. The MCP server retries a transient stop failure a few times. A read error stays in the response
+along with the follow-up status. An `unconfirmed` status means the server could not confirm the write. If the server
+stops before recording the follow-up, or all attempts to reach the daemon fail, the lead can still send the answer by hand.
 
 When the daemon has the follow-up and the selected lead's recorded answer, it can queue a `human-intent update`.
 Use `rig queue create --human-intent update` for a manual send. Pass `--id` with `lateAnswer.deliveryId` and

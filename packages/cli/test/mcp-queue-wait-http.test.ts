@@ -236,6 +236,47 @@ describe("bounded rig_queue_show over HTTP", () => {
     }
   });
 
+  it("keeps the ready answer when reading its transitions fails", async () => {
+    const id = "qitem-late-transitions-error";
+    const deliveryId = await lateQuestion(id);
+    interceptDaemon = async request => {
+      if (new URL(request.url).pathname === `/api/queue/${id}/transitions`) {
+        return Response.json({ error: "transitions_unavailable", message: "Transitions unavailable" }, { status: 503 });
+      }
+    };
+    const subscriptions = bus.subscriberCount;
+    const waiting = show(id, 5);
+    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    const answered = await lateAnswer(id);
+    expect(answered.status, await answered.text()).toBe(200);
+
+    expect(await waiting).toMatchObject({
+      isError: true,
+      structuredContent: { code: "transitions_unavailable", message: "Transitions unavailable", status: 503, followUp: "recorded" },
+    });
+    expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, body: "The lead answer" })]);
+  });
+
+  it.each(["recorded", "unconfirmed"] as const)("keeps the failed waited GET's error with a %s follow-up", async followUp => {
+    const id = "qitem-late-waited-get-error";
+    await lateQuestion(id);
+    interceptDaemon = async request => {
+      const url = new URL(request.url);
+      if (url.pathname === `/api/queue/${id}` && url.searchParams.has("waitSeconds")) {
+        return Response.json({ error: "wait_unavailable", message: "Wait unavailable" }, { status: 503 });
+      }
+      if (followUp === "unconfirmed" && url.pathname === `/api/queue/${id}/wait-stopped`) {
+        return new Response(null, { status: 503 });
+      }
+    };
+
+    expect(await show(id, 5)).toMatchObject({
+      isError: true,
+      structuredContent: { code: "wait_unavailable", message: "Wait unavailable", status: 503, followUp },
+    });
+    expect(await lateStatus(id)).toMatchObject({ state: followUp === "recorded" ? "waiting-for-answer" : "waiting" });
+  });
+
   it("recovers a timed-out wait after reopening the daemon database and gives the gateway one stable update", async () => {
     const id = "qitem-late-restart";
     const deliveryId = await lateQuestion(id);

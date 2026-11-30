@@ -2157,6 +2157,19 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       }),
     },
     async ({ qitemId, host, waitSeconds }, ctx) => {
+      let recordStop: (() => Promise<DaemonResponse<unknown> | undefined>) | undefined;
+      const withFollowUpOnError = async (failure: TextResult): Promise<TextResult> => {
+        if (!recordStop) return failure;
+        const stop = await recordStop();
+        const followUp = stop && stop.status < 400 ? "recorded" : "unconfirmed";
+        return {
+          ...failure,
+          content: followUp === "unconfirmed"
+            ? [...failure.content, { type: "text", text: "The follow-up could not be confirmed." }]
+            : failure.content,
+          structuredContent: { ...failure.structuredContent, followUp },
+        };
+      };
       try {
         const target = hostTarget(host);
         if ("content" in target) return target;
@@ -2170,7 +2183,6 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const signal = httpSignal ? AbortSignal.any([ctx.mcpReq.signal, httpSignal]) : ctx.mcpReq.signal;
         const question = structured(item.data);
         const person = personOf(access);
-        let recordStop: (() => Promise<DaemonResponse<unknown> | undefined>) | undefined;
         if (waitSeconds && httpSignal && !target.remote && options.principalSource && !access?.readOnly && person
           && structured(question.lateAnswer).recipient === `${person}@external` && question.sourceSession === seatOf()) {
           let stopped: Promise<DaemonResponse<unknown> | undefined> | undefined;
@@ -2200,7 +2212,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
             timeoutMs: waitSeconds * 1000 + WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS,
             signal,
           });
-          if (item.status >= 400) return mapResult(item);
+          if (item.status >= 400) return withFollowUpOnError(mapResult(item));
           if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
           const { waited: marker, ...row } = structured(item.data);
           waited = marker;
@@ -2216,7 +2228,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           }
         }
         const transitions = await hostGet(target, `/api/queue/${id}/transitions`);
-        if (transitions.status >= 400) return mapResult(transitions);
+        if (transitions.status >= 400) return withFollowUpOnError(mapResult(transitions));
         const row = (item.data ?? {}) as { state?: unknown; closureReason?: unknown; closureTarget?: unknown };
         const handedOn = row.state === "handed-off" || row.closureReason === "handed_off_to";
         const view = externalView(scope);
@@ -2229,7 +2241,7 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           : { item: shownItem, transitions: transitions.data };
         return mapResult({ status: 200, data: { ...data, ...(handedOn ? { successor } : {}), ...(waited ? { waited } : {}), ...(followUp ? { followUp } : {}) } }, undefined, { structured: true });
       } catch (err) {
-        return caught(err);
+        return withFollowUpOnError(caught(err));
       }
     },
   );
