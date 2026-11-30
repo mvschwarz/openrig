@@ -35,7 +35,7 @@ import { claudeStrictTrustRoot } from "../domain/claude-git-trust-root.js";
 import { observeClaudePermission } from "../domain/permission-drift.js";
 import { claudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
 import { unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
-import type { ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
+import { fileStartsWithShebang, type ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
 import { contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs } from "../domain/seat-launch-additions.js";
 import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal } from "../domain/seat-skill-storage.js";
@@ -479,8 +479,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       } catch (error) { return { ok: false, error: (error as Error).message }; }
     }
     // #2341 / #2985: the frozen executable the launch runs, so a later proof of it (the handover recovery) proves it as
-    // readiness does; a fork launch included.
-    const launchedExecutable = managed ? { launchedExecutable: { path: managed.executable, isScript: managed.executableIsScript === true } } : {};
+    // readiness does; a fork launch included. A classic launch runs the seat's configured executable when it has one
+    // (#3751): the verified continuation launch path (claudeContinuationExecutable). That path can be a `#!` wrapper (one
+    // that keeps argv[0]); it's then recorded as a script, and its Claude is proved as a managed script launch's is, so a
+    // wrapper never makes readiness worse than recording nothing did.
+    const recordedExecutable = managed?.executable ?? binding.claudeExecutable ?? undefined;
+    const recordedIsScript = managed ? managed.executableIsScript === true : !!recordedExecutable && fileStartsWithShebang(recordedExecutable);
+    const launchedExecutable = recordedExecutable
+      ? { launchedExecutable: { path: recordedExecutable, isScript: recordedIsScript } } : {};
     let wrapperPrefix = "";
     if (!managed && binding.claudeExecutable && binding.launchWrapper?.length) {
       if (!this.seatLaunchEnvironment) return { ok: false, error: "launch_wrapper support unavailable; no agent started." };
@@ -607,7 +613,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // it timed out while the fork ran.
       this.autoLaunches.set(binding.nodeId, {
         binding, token: forkSessionId, inPlace: opts.inPlace === true, shellInvocation,
-        executable: managed?.executable ?? binding.claudeExecutable ?? undefined, scriptLaunch: managed?.executableIsScript,
+        executable: recordedExecutable, scriptLaunch: recordedIsScript,
       });
       // As with a fresh launch, nothing is read back from Claude's session files: a same-name
       // file can belong to an earlier occupant or another seat sharing the config directory.
@@ -658,8 +664,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
 
     const launch = { binding, token: opts.resumeToken ?? generatedSessionId!,
-      inPlace: opts.inPlace === true && !opts.resumeToken, executable: managed?.executable,
-      scriptLaunch: managed?.executableIsScript } as
+      inPlace: opts.inPlace === true && !opts.resumeToken, executable: recordedExecutable,
+      scriptLaunch: recordedIsScript } as
       { binding: NodeBinding; token: string; inPlace?: boolean; executable?: string; scriptLaunch?: boolean; fingerprint?: string; process?: ClaudeLaunchedProcess };
     this.autoLaunches.set(binding.nodeId, launch);
     if (opts.resumeToken) {
