@@ -146,6 +146,13 @@ describe("a one-off --env value stays with the first launch (real tmux)", () => 
       expect(env).toMatchObject({ SHARED: "from-spec", MEMBER_ONLY: "m", RIG_ONLY: "changed" });
       expect(await adapter.getSessionEnv(SEAT, "RIG_ONLY")).toBe("changed");
       expect(await adapter.getSessionEnv(SEAT, "OPENRIG_SEAT_ENV_KEYS")).toBe("RIG_ONLY,SHARED,MEMBER_ONLY");
+      // The session names the occupant the handover committed, as its pane does, so a later pane or relaunch
+      // there starts as it, not as the predecessor.
+      const generation = sessionRegistry.currentOccupantTenure(node.id)?.generationUuid;
+      expect(generation).toBeTruthy();
+      expect(env.OPENRIG_OCCUPANT_GENERATION).toBe(generation);
+      expect(await adapter.getSessionEnv(SEAT, "OPENRIG_OCCUPANT_GENERATION")).toBe(generation);
+      expect(await adapter.getSessionEnv(SEAT, "OPENRIG_RUNTIME")).toBe("codex");
       await allowGracefulExit();
     }
     rigRepo.setRigEnv(rig.id, null);
