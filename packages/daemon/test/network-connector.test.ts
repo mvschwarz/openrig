@@ -60,6 +60,8 @@ class FakeHub {
   readonly teamCalls: Array<string | undefined> = [];
   /** The hub's tool list can't be read. */
   failToolList = false;
+  /** Lists newest first before the limit, as the hub's queue orders them; otherwise oldest first. */
+  newestFirst = false;
 
   add(qitemId: string, body = "Summarize the release notes", destination = PARTICIPANT): void {
     this.items.set(qitemId, { qitemId, sourceSession: "assistant@team", destinationSession: destination, state: "pending", body, summary: body, resolution: null, closureReason: null, notes: [] });
@@ -78,8 +80,10 @@ class FakeHub {
       return item;
     };
     const session: HubSession = {
-      listOwned: async (state, limit) => [...this.items.values()].filter((i) => i.destinationSession === PARTICIPANT && i.state === state).slice(0, limit)
-        .map(({ notes: _notes, ...item }) => ({ ...item, body: null })),
+      listOwned: async (state, limit) => {
+        const owned = [...this.items.values()].filter((i) => i.destinationSession === PARTICIPANT && i.state === state);
+        return (this.newestFirst ? owned.reverse() : owned).slice(0, limit).map(({ notes: _notes, ...item }) => ({ ...item, body: null }));
+      },
       claim: async (id) => {
         await this.duringClaim?.(id);
         const item = get(id);
@@ -1009,6 +1013,78 @@ describe("network connector", () => {
     expect(answered).toBe(30);
     expect([...hub.items.values()].filter((i) => i.qitemId.startsWith("qitem-recovery-")).every((i) => i.state === "done")).toBe(true);
     expect(repo.list({ limit: 500 }).filter((i) => (i.tags ?? []).some((t) => t.startsWith("network-hub-item:qitem-recovery-")))).toHaveLength(0);
+  });
+
+  // The hub lists held items newest first, 200 at most. Items claimed in a pass that stopped before answering them are
+  // older than the 200 the participant holds since, so no later list shows them. Only the database carries them over.
+  it("findings claimed in a pass that stopped before answering them are reached later behind 200 newer held items: a finding is answered, a recovery-named item becomes local work once", async () => {
+    const b = bind();
+    hub.newestFirst = true;
+    hub.add("hub-a");
+    await pass(b.id);
+    finding("qitem-recovery-old", "hub-a");
+    hub.add("qitem-recovery-plain", "Rerun the import");
+    for (let i = 0; i < 200; i++) hub.add(`hub-n${String(i).padStart(3, "0")}`);
+    // The 200 newer items are taken first, and stay open here and held on the hub.
+    expect(await pass(b.id)).toMatchObject({ taken: 200, findingsAnswered: 0 });
+    expect(hub.items.get("qitem-recovery-old")!.state).toBe("pending");
+    // hub-a finishes here. Reporting it meets a hub that stops answering, after the pass claimed both older items.
+    await repo.update({ qitemId: runs("hub-a")[0]!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Done." });
+    let dropped = false;
+    hub.duringShow = (id) => {
+      if (id === "hub-a" && !dropped) { dropped = true; throw new HubError("unavailable", "The hub couldn't be reached: socket hang up"); }
+    };
+    expect(await pass(b.id)).toMatchObject({ error: "unavailable", findingsAnswered: 0, taken: 0 });
+    expect(hub.items.get("qitem-recovery-old")!.state).toBe("in-progress");
+    expect(hub.items.get("qitem-recovery-plain")!.state).toBe("in-progress");
+    // Healthy passes: the hub's held list shows only the 200 newer items, and both older ones are still reached.
+    expect(await pass(b.id)).toMatchObject({ resultsSent: 1, findingsAnswered: 1, taken: 1 });
+    expect(hub.items.get("qitem-recovery-old")).toMatchObject({ state: "done",
+      resolution: "alex@team holds hub-a through a connected OpenRig: it has finished there, and its result is on hub-a." });
+    expect(runs("qitem-recovery-old")).toHaveLength(0);
+    expect(runs("qitem-recovery-plain")).toHaveLength(1);
+    expect(await pass(b.id)).toMatchObject({ findingsAnswered: 0, taken: 0 });
+    expect(runs("qitem-recovery-plain")).toHaveLength(1);
+  });
+
+  const requestsRead = () => (db.prepare("SELECT COUNT(*) AS n FROM network_requests WHERE checked_at IS NOT NULL").get() as { n: number }).n;
+  const sendRequests = async (bindingId: string, count: number) => {
+    for (let i = 0; i < count; i++) {
+      await originateNetworkRequest(deps, bindings.get(bindingId)!, { peer: PEER, requestId: `ask-${i}`, body: "Review the release notes", summary: "Release notes review" });
+    }
+  };
+
+  it("slow reads of the seat's open requests, longer than a pass, don't hold back the findings it holds; every request is still read over the next passes", async () => {
+    const b = bind();
+    hub.add("hub-held");
+    await pass(b.id);
+    await sendRequests(b.id, 50);
+    finding("qitem-recovery-answerable", "hub-held");
+    hub.add("qitem-recovery-other", "Rerun the import");
+    // Reading a request's hub item takes 30 ms, so reading all 50 takes longer than the 1 s pass, every pass.
+    hub.duringShow = (id) => hub.items.get(id)?.sourceSession === PARTICIPANT ? new Promise((resolve) => setTimeout(resolve, 30)) : undefined;
+    const slow = { ...deps, passTimeoutMs: 1000 };
+    expect(await runNetworkBindingPass(slow, bindings.get(b.id)!)).toMatchObject({ findingsAnswered: 1, taken: 1 });
+    expect(hub.items.get("qitem-recovery-answerable")!.state).toBe("done");
+    expect(runs("qitem-recovery-other")).toHaveLength(1);
+    expect(requestsRead()).toBeGreaterThan(0);
+    for (let passes = 0; requestsRead() < 50 && passes < 5; passes++) await runNetworkBindingPass(slow, bindings.get(b.id)!);
+    expect(requestsRead()).toBe(50);
+    expect(runs("qitem-recovery-other")).toHaveLength(1);
+  });
+
+  it("findings stop at their share of a pass, so the answers to the seat's requests are still read in it", async () => {
+    const b = bind();
+    hub.add("hub-held");
+    await pass(b.id);
+    await sendRequests(b.id, 5);
+    for (let i = 0; i < 60; i++) finding(`qitem-recovery-s${String(i).padStart(2, "0")}`, "hub-held");
+    // Reading a finding takes 40 ms, so answering all 60 takes longer than the 2 s pass.
+    hub.duringShow = (id) => id.startsWith("qitem-recovery-") ? new Promise((resolve) => setTimeout(resolve, 40)) : undefined;
+    const first = await runNetworkBindingPass({ ...deps, passTimeoutMs: 2000 }, bindings.get(b.id)!);
+    expect(first.findingsAnswered).toBeGreaterThan(0);
+    expect(first.findingsAnswered).toBeLessThan(60);
+    expect(requestsRead()).toBe(5);
   });
 
   it("a pass whose hub stalls is closed at its deadline before any late local work, and the next binding still gets its turn", async () => {

@@ -126,8 +126,10 @@ a deadline of 60 seconds, so one slow hub doesn't hold the others. With no activ
    or finished here, or that its result stayed here because the hub item was closed elsewhere first) and doesn't queue it
    for the seat. If the hub refuses the close and it cannot be confirmed, the finding is taken as ordinary work.
    A finding about anything else is also taken like any other item. Findings are claimed with the rest of the pass's
-   intake but answered after its results are reported, until nine tenths of the pass's deadline. One left over stays
-   claimed and is answered in a later pass.
+   intake but answered after its results are reported and before the answers to the seat's own requests are read, until
+   nine tenths of the pass's deadline, so those reads keep the rest of the pass. One left over stays claimed and is
+   answered in a later pass: its receipt keeps it owed, so it isn't missed when the hub's list of held items, which is
+   bounded, doesn't show it.
 
 To answer, close the local item with your result:
 

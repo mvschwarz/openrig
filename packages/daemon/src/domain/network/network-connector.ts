@@ -36,8 +36,13 @@ const REPORT_SHARE = 0.75;
 const INTAKE_SHARE = 0.5;
 /** A hub's stall findings are claimed with intake but answered after reporting, until this share of the deadline. Each
  *  answer is two or three hub calls, and on a hub that files one for every item held a few minutes without a change,
- *  answering them first left the seat's finished results waiting while the hub kept filing more. */
+ *  answering them first left the seat's finished results waiting while the hub kept filing more. They go before the
+ *  requests the seat sent, which keep the rest of the pass, so neither can use up the other's turn. */
 const FINDINGS_SHARE = 0.9;
+/** The outcome a receipt carries while it only keeps a claimed finding (or another `qitem-recovery-` item) owed its
+ *  answer: there's no local item yet. It's how a later pass finds the item again, whatever the hub's held list, which is
+ *  bounded, shows. Answering the finding removes it; taking the item as work makes it that work's receipt. */
+const FINDING = "finding";
 /** How many local handoffs a hub item's local chain is followed through, for its result and its turn to report. */
 const FINAL_ITEM_HOPS = 20;
 /** A network answers a new connection `grant_authority_unavailable` on purpose until it has set the participant up. A
@@ -88,6 +93,9 @@ function currentSession(db: Database.Database, nodeId: string): string | null {
   return row?.session_name ?? null;
 }
 
+/** `queued_sent_at` and `pickup_sent_at` say a stage is reported, which isn't always that its note was sent: a stage the
+ *  item had already passed when its turn came is marked with no note. `outcome` is FINDING while the receipt only keeps a
+ *  claimed finding owed its answer. */
 interface Receipt {
   local_qitem_id: string; binding_id: string; hub_qitem_id: string; queued_sent_at: string | null; pickup_sent_at: string | null;
   settled_at: string | null; outcome: string | null;
@@ -153,10 +161,11 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
       if (!(error instanceof HubError) || error.kind === "revoked" || deadline.signal.aborted) throw error;
       discovery = error;
     }
-    // A held item that may be a hub's stall finding waits to be answered until the seat's results have been reported.
-    const findings: HubItem[] = [];
+    // A held item that may be a hub's stall finding waits to be answered until the seat's results have been reported. Its
+    // receipt keeps it owed until then, across passes; this pass's listing saves reading it again.
+    const listed = new Map<string, HubItem>();
     const takeOrDefer = async (item: HubItem) => {
-      if (item.qitemId.startsWith("qitem-recovery-")) findings.push(item);
+      if (item.qitemId.startsWith("qitem-recovery-") && deferFinding(deps, binding, item, now)) listed.set(item.qitemId, item);
       else if (await ensureLocal(deps, binding, hub!, item, destination!, now, live)) result.taken++;
     };
     if (destination && inbound) {
@@ -190,17 +199,33 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
     }
     // Report back what happened locally, for the items this binding holds. A revoked binding never gets here.
     if (live()) await reportBack(deps, binding, hub, now, result, live, started + timeoutMs * REPORT_SHARE);
+    // Then the findings this binding holds, this pass's and any an earlier pass claimed and didn't reach, the least
+    // recently looked at first: answered from the local item, or taken as work when they aren't ones this connector can
+    // answer, as before. Those left past their share wait, claimed, for the next pass.
+    if (destination && inbound) {
+      const findingsUntil = started + timeoutMs * FINDINGS_SHARE;
+      const owed = deps.db.prepare(`SELECT local_qitem_id, hub_qitem_id FROM network_receipts WHERE binding_id = ? AND outcome = ?
+        AND settled_at IS NULL ORDER BY COALESCE(checked_at, ''), created_at LIMIT ?`).all(binding.id, FINDING, REPORT_LIMIT) as Receipt[];
+      const forget = (receipt: Receipt) => deps.db.prepare("DELETE FROM network_receipts WHERE local_qitem_id = ? AND outcome = ?").run(receipt.local_qitem_id, FINDING);
+      for (const receipt of owed) {
+        if (!live() || performance.now() >= findingsUntil) break;
+        deps.db.prepare("UPDATE network_receipts SET checked_at = ? WHERE local_qitem_id = ?").run(now().toISOString(), receipt.local_qitem_id);
+        try {
+          const item = listed.get(receipt.hub_qitem_id) ?? await hub.show(receipt.hub_qitem_id);
+          // Closed there, or no longer this participant's: nothing is owed.
+          if (HUB_CLOSED.has(item.state) || item.destinationSession !== binding.hubSeat) forget(receipt);
+          else if (await answerFinding(deps, binding, hub, item, live)) { forget(receipt); result.findingsAnswered++; }
+          else if (await ensureLocal(deps, binding, hub, item, destination, now, live)) result.taken++;
+        } catch (error) {
+          // As in reporting: a refusal is recorded on the receipt, and the next pass tries again.
+          if (!(error instanceof HubError) || error.kind !== "refused") throw error;
+          deps.db.prepare("UPDATE network_receipts SET last_error = ? WHERE local_qitem_id = ?").run(error.message.slice(0, 500), receipt.local_qitem_id);
+        }
+      }
+    }
     // Then the requests this seat sent through the hub: a create whose answer was lost, and each answer that arrived.
     // `live()` includes the credential revision, so a replaced credential stops this between requests.
     const unread = live() ? await reconcileNetworkRequests(deps, binding, hub, now, live) : null;
-    // Then the findings held this pass: answered from the local item, or taken as work when they aren't ones this
-    // connector can answer, as before. Those left past their share wait, claimed, for the next pass.
-    const findingsUntil = started + timeoutMs * FINDINGS_SHARE;
-    for (const item of unread ? [] : findings) {
-      if (!live() || performance.now() >= findingsUntil) break;
-      if (await answerFinding(deps, binding, hub, item, live)) result.findingsAnswered++;
-      else if (await ensureLocal(deps, binding, hub, item, destination!, now, live)) result.taken++;
-    }
     if (!currentRevision()) return { ...result, error: "credential_changed" };
     deps.bindings.recordContact(binding.id, now());
     // The hub stopped answering while requests were read: the work done stands, and the pass reads unavailable, so the
@@ -255,11 +280,23 @@ export async function runNetworkBindingPass(deps: NetworkConnectorDeps, binding:
   }
 }
 
+/** Keeps a claimed `qitem-recovery-` item owed its answer, on the receipt its local item would have. False when it already
+ *  has a local item (an earlier version took it as work), which then reports as any other. */
+function deferFinding(deps: NetworkConnectorDeps, binding: NetworkBinding, item: HubItem, now: () => Date): boolean {
+  const localId = networkLocalItemId(binding, item.qitemId);
+  // A new binding for the same seat, hub and participant takes it over, as ensureLocal takes over a receipt.
+  deps.db.prepare(`INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, outcome) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(local_qitem_id) DO UPDATE SET binding_id = excluded.binding_id WHERE network_receipts.outcome = ?`)
+    .run(localId, binding.id, item.qitemId, now().toISOString(), FINDING, FINDING);
+  return (deps.db.prepare("SELECT outcome FROM network_receipts WHERE local_qitem_id = ?").get(localId) as { outcome: string | null }).outcome === FINDING;
+}
+
 /** The local item for a hub item this participant holds: created once, or found again. Returns true when it was new. */
 async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, item: HubItem, destination: string,
   now: () => Date, live: () => boolean): Promise<boolean> {
   const localId = networkLocalItemId(binding, item.qitemId);
-  const taken = deps.db.prepare("SELECT binding_id FROM network_receipts WHERE local_qitem_id = ?").get(localId) as { binding_id: string } | undefined;
+  // A receipt that only keeps a finding owed isn't a local item: this one becomes that item's receipt.
+  const taken = deps.db.prepare("SELECT binding_id FROM network_receipts WHERE local_qitem_id = ? AND outcome IS NOT ?").get(localId, FINDING) as { binding_id: string } | undefined;
   if (taken) {
     // Taken already, perhaps through an earlier binding for this seat, hub and participant: this binding reports it now,
     // with what was already sent and its outcome, unknown included, kept.
@@ -300,7 +337,9 @@ async function ensureLocal(deps: NetworkConnectorDeps, binding: NetworkBinding, 
     else if (code !== "qitem_id_reuse" || !deps.queueRepo.getById(localId)) throw error;
   }
   const inserted = deps.db.prepare(`INSERT INTO network_receipts (local_qitem_id, binding_id, hub_qitem_id, created_at, outcome)
-    VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(localId, binding.id, item.qitemId, now().toISOString(), outcome).changes > 0;
+    VALUES (?, ?, ?, ?, ?) ON CONFLICT(local_qitem_id) DO UPDATE SET binding_id = excluded.binding_id, created_at = excluded.created_at,
+      outcome = excluded.outcome, checked_at = NULL, last_error = NULL WHERE network_receipts.outcome = ?`)
+    .run(localId, binding.id, item.qitemId, now().toISOString(), outcome, FINDING).changes > 0;
   // Every stage note, queued included, goes out from reportBack, which marks it sent only once it lands.
   return inserted && outcome === null;
 }
@@ -318,7 +357,7 @@ const SWEEP_FINDING = /^STUCK SWEEP FINDING \([a-z-]+\)\nrow: (\S+)\n/;
 async function answerFinding(deps: NetworkConnectorDeps, binding: NetworkBinding, hub: HubSession, item: HubItem,
   live: () => boolean): Promise<boolean> {
   if (!item.qitemId.startsWith("qitem-recovery-")) return false;
-  if (deps.db.prepare("SELECT 1 FROM network_receipts WHERE local_qitem_id = ?").get(networkLocalItemId(binding, item.qitemId))) return false;
+  if (deps.db.prepare("SELECT 1 FROM network_receipts WHERE local_qitem_id = ? AND outcome IS NOT ?").get(networkLocalItemId(binding, item.qitemId), FINDING)) return false;
   const full = item.body == null ? await hub.show(item.qitemId) : item;
   const about = full.body?.match(SWEEP_FINDING)?.[1];
   if (!about || !live()) return false;
@@ -406,14 +445,14 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
     held(root) AS (SELECT DISTINCT root FROM chain WHERE state IN ('pending', 'in-progress', 'blocked'))
     SELECT r.* FROM network_receipts r LEFT JOIN queue_items q ON q.qitem_id = r.local_qitem_id
       LEFT JOIN held h ON h.root = r.local_qitem_id
-    WHERE r.binding_id = ? AND r.settled_at IS NULL
+    WHERE r.binding_id = ? AND r.settled_at IS NULL AND r.outcome IS NOT ?
     ORDER BY CASE
       WHEN q.qitem_id IS NULL OR r.outcome = 'unknown' OR q.state IN ('done', 'canceled', 'denied', 'failed') THEN 0
       WHEN q.state = 'handed-off' AND h.root IS NULL THEN 0
       WHEN r.pickup_sent_at IS NULL AND q.claimed_at IS NOT NULL THEN 1
       WHEN r.queued_sent_at IS NULL THEN 2
       ELSE 3 END,
-      COALESCE(r.checked_at, ''), r.created_at LIMIT ?`).all(binding.id, binding.id, deps.reportLimit ?? REPORT_LIMIT) as Receipt[];
+      COALESCE(r.checked_at, ''), r.created_at LIMIT ?`).all(binding.id, binding.id, FINDING, deps.reportLimit ?? REPORT_LIMIT) as Receipt[];
   const mark = (column: "queued_sent_at" | "pickup_sent_at" | "settled_at", receipt: Receipt, outcome?: string, lastError: string | null = null) =>
     deps.db.prepare(`UPDATE network_receipts SET ${column} = ?, outcome = COALESCE(?, outcome), last_error = ? WHERE local_qitem_id = ?`)
       .run(now().toISOString(), outcome ?? null, lastError, receipt.local_qitem_id);
