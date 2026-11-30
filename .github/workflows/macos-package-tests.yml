@@ -10,8 +10,9 @@ run-name: >-
 # tests it. The Linux suites stay in tests.yml and run on every push.
 # A first-time contributor's review run is held by GitHub and can't be approved through its API, so this workflow also
 # runs on the pull request's own events. That run (held for a first-time contributor until a maintainer approves it)
-# tests the head only when a maintainer's approval of it, read live, came after the run was created: approve the head,
-# then approve the held run. Without that approval it reports only the placeholder.
+# tests the head only when a maintainer's approval was given on that head, as the approval's own review run records
+# (GitHub keeps the head there even while it holds that run): approve the head, then approve the held run. Without that
+# approval it reports only the placeholder.
 # An eligible current-head approval cancels this PR's older-head review runs; other PRs and manuals are isolated.
 # A repeat approval of the same head reuses its last passing pair; the merge desk's CI-base check covers later main
 # changes. An explicit retry runs both suites again. API reconciliation errors fall back to the plain suite plan.

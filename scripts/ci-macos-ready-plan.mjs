@@ -8,10 +8,9 @@
 //
 // A first-time contributor's review run is held by GitHub until a maintainer approves it, and GitHub's approval
 // endpoint refuses a review run. Their pull_request run is held too, but it can be approved. So a pull_request run
-// also tests the head, but only when a maintainer's approval of that head is on record, read live. The approval must
-// name the head and come after this pull request's latest pull_request run was created (after the head last
-// changed), while the head is still that commit. A review's commit_id can't decide alone: GitHub re-anchors it to a
-// moved head.
+// also tests the head, but only when a maintainer's approval was given on that head, read live. A review's commit_id
+// can't show that, because GitHub re-anchors it to a moved head. The approval's own pull_request_review run can: GitHub
+// records the head at submission on it, even while it holds the run.
 //
 // The matrix is never empty and no entry is ever skipped by a job-level condition, because GitHub reports a skipped
 // job as successful and that would satisfy a required check without a test. When the event isn't an approval of the
@@ -63,18 +62,29 @@ export function planMacosPackageTests(eventName, event) {
 
 const ACTIVE = ["queued", "in_progress", "waiting", "pending", "requested"];
 
-// The approval that lets a pull_request run created at `since` test `head`: one reviewer's latest decisive review is
-// a maintainer's approval naming the head, submitted after the run was created. Reviews come in chronological order.
-export function approvalOfHead(reviews, head, since) {
+// A maintainer's approval GitHub now reports against `head`: one reviewer's latest decisive review. Reviews come in
+// chronological order. Which head it was given on is a separate question (reviewRunWindow).
+export function approvalOfHead(reviews, head) {
   const latest = new Map();
   for (const review of reviews) {
     const state = String(review?.state ?? "").toUpperCase();
     if (DECISIVE.has(state) && review.user?.id != null) latest.set(review.user.id, { ...review, state });
   }
-  const after = Date.parse(since);
-  if (!Number.isFinite(after)) return undefined;
   return [...latest.values()].find(review => review.state === "APPROVED" && COUNTING_ASSOCIATIONS.has(review.author_association)
-    && review.commit_id === head && Date.parse(review.submitted_at) > after);
+    && review.commit_id === head);
+}
+
+export const REVIEW_RUN_WINDOW_MS = 60_000;
+
+// When the approval's own pull_request_review run was created: from its submission, for a minute or until the same
+// reviewer's next review, whichever comes first, so another review's run can't stand in for it.
+export function reviewRunWindow(reviews, approved) {
+  const from = Date.parse(approved?.submitted_at);
+  if (!Number.isFinite(from)) return undefined;
+  const at = reviews.findIndex(review => review.id === approved.id);
+  const next = reviews.slice(at + 1).find(review => review.user?.id === approved.user?.id);
+  const nextAt = Date.parse(next?.submitted_at);
+  return { from, to: Math.min(from + REVIEW_RUN_WINDOW_MS, Number.isFinite(nextAt) ? nextAt : Infinity) };
 }
 
 // Kept in this workflow's planner: GitHub's native per-head queue owns ordering, not another scheduler.
@@ -115,17 +125,30 @@ export async function reconcileMacosPackageTests(eventName, event, runId, api, l
   const runsOf = async query => (await Promise.all(RUN_EVENTS.map(runEvent =>
     list(`/actions/workflows/${current.workflow_id}/runs?event=${runEvent}&${query}`, "workflow_runs")))).flat();
   if (pullRequestRun) {
-    if (!Number.isFinite(Date.parse(current.created_at))) return placeholder("this run's start time is unknown");
-    const approved = approvalOfHead(await list(`/pulls/${number}/reviews`), head, current.created_at);
-    if (!approved) {
-      return placeholder(`no maintainer approval of ${head} came after this run was created; approve the head, then approve or re-run this run`);
+    const reviews = await list(`/pulls/${number}/reviews`);
+    const approved = approvalOfHead(reviews, head);
+    if (!approved) return placeholder(`no maintainer approval of ${head} is on record; approve the head, then approve or re-run this run`);
+    const window = reviewRunWindow(reviews, approved);
+    if (!window) return placeholder(`approval ${approved.id} has no submission time`);
+    // The approval's own review run, matched on what GitHub sets: the reviewer, the time and this pull request. A held
+    // fork run lists no pull request and carries the pull request's title, so its branch and repository bind it.
+    const seconds = ms => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const range = `${seconds(window.from)}..${seconds(Math.min(window.to, window.from + REVIEW_RUN_WINDOW_MS))}`;
+    const own = (await list(`/actions/workflows/${current.workflow_id}/runs?event=pull_request_review&created=${encodeURIComponent(range)}`,
+      "workflow_runs")).filter(run => {
+      const created = Date.parse(run.created_at);
+      return run.workflow_id === current.workflow_id && run.event === "pull_request_review" && run.actor?.login === approved.user?.login
+        && created >= window.from && created < window.to
+        && (run.pull_requests?.some(pr => pr.number === number) || (fromFork && !run.pull_requests?.length
+          && [forkRepo, event.repository.full_name].includes(run.head_repository?.full_name)
+          && run.head_branch === event.pull_request.head.ref));
+    });
+    const given = [...new Set(own.map(run => run.head_sha))];
+    if (given.length !== 1 || given[0] !== head) {
+      return placeholder(given.length ? `approval ${approved.id} was given on ${given.join(", ")}, not ${head}`
+        : `no run records the head approval ${approved.id} was given on; approve the head again`);
     }
-    // The latest pull_request run decides: a later one means the head changed (or the PR reopened) after this run.
-    // Listed after the approval read, so a head that moved, was approved and came back created a run this list sees.
-    const later = (await list(`/actions/workflows/${current.workflow_id}/runs?event=pull_request&created=${encodeURIComponent(`>=${current.created_at}`)}`,
-      "workflow_runs")).filter(run => isThisPR(run) && run.id > current.id);
-    if (later.length) return placeholder(`a later run (${later[0].id}) decides for this pull request's head`);
-    plan = { eligible: true, reason: `approval ${approved.id} of the current head ${head}`, head, matrix: MACOS_ENTRIES };
+    plan = { eligible: true, reason: `approval ${approved.id}, given on the current head ${head}`, head, matrix: MACOS_ENTRIES };
   } else {
     const review = await api(`/pulls/${number}/reviews/${event.review.id}`);
     if (!planMacosPackageTests(eventName, { ...event, review }).eligible) return placeholder("the triggering approval no longer counts");

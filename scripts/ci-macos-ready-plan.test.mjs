@@ -11,7 +11,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { tempDir } from "./owned-test-fixtures.mjs";
 import path from "node:path";
 import YAML from "yaml";
-import { MACOS_ENTRIES, MANUAL_ENTRIES, PLACEHOLDER_CHECK, approvalOfHead, planMacosPackageTests, reconcileMacosPackageTests, githubApi } from "./ci-macos-ready-plan.mjs";
+import { MACOS_ENTRIES, MANUAL_ENTRIES, PLACEHOLDER_CHECK, approvalOfHead, planMacosPackageTests, reconcileMacosPackageTests, reviewRunWindow, githubApi } from "./ci-macos-ready-plan.mjs";
 
 const ROOT = path.join(import.meta.dirname, "..");
 const WORKFLOWS = path.join(ROOT, ".github", "workflows");
@@ -203,7 +203,8 @@ function fixture({ runs = [], current = run(200), head = HEAD, review = approval
     if (url.pathname === "/actions/workflows/42/runs") {
       const [status, event, created] = ["status", "event", "created"].map(key => url.searchParams.get(key));
       const selected = runs.filter(r => (!status || r.status === status) && (!event || r.event === event)
-        && (!created || Date.parse(r.created_at) >= Date.parse(created.replace(/^>=/, ""))));
+        && (!created || ((from, to) => Date.parse(r.created_at) >= Date.parse(from) && (!to || Date.parse(r.created_at) <= Date.parse(to)))(
+          ...(created.startsWith(">=") ? [created.slice(2)] : created.split("..")))));
       return { workflow_runs: selected.slice(offset, offset + 100) };
     }
     if (url.pathname === "/pulls/7/reviews") return reviews.slice(offset, offset + 100);
@@ -420,70 +421,117 @@ const pullRequestEvent = ({ head = HEAD, action = "synchronize" } = {}) => ({ ac
   pull_request: { number: 7, head: { sha: head, ref: "feature", repo: { full_name: "contrib/openrig" } }, base: { ref: "main", sha: OLDER } } });
 const prRun = (id, head = HEAD, extra = {}) => run(id, head, { event: "pull_request", pull_requests: [],
   head_repository: { full_name: "contrib/openrig" }, head_branch: "feature", display_title: "macOS package tests PR #7", ...extra });
-// A review submitted at `seconds`; the current pull_request run below was created at 200.
-const reviewAt = (seconds, extra = {}) => ({ id: seconds, user: { id: 1 }, state: "APPROVED", author_association: "COLLABORATOR",
-  commit_id: HEAD, submitted_at: new Date(seconds * 1000).toISOString(), ...extra });
+// A review submitted at `seconds`, as GitHub lists it now: its commit is re-anchored to the current head.
+const reviewAt = (seconds, extra = {}) => ({ id: seconds, user: { id: 1, login: "maintainer" }, state: "APPROVED",
+  author_association: "COLLABORATOR", commit_id: HEAD, submitted_at: new Date(seconds * 1000).toISOString(), ...extra });
+// The review's own pull_request_review run, created a few seconds after it, held like #3699's: no pull request links,
+// the base repository, the fork's branch, the pull request's title, and the head at submission.
+const reviewRun = (seconds, head = HEAD, extra = {}) => run(seconds * 10, head, { event: "pull_request_review", pull_requests: [],
+  head_repository: { full_name: "mvschwarz/openrig" }, head_branch: "feature", display_title: "fix: the contributor's title",
+  actor: { login: "maintainer" }, status: "completed", conclusion: "action_required", created_at: new Date(seconds * 1000).toISOString(), ...extra });
 const planPullRequest = (options, event = pullRequestEvent()) => {
   const f = fixture({ current: prRun(200), ...options });
   return { f, result: f.plan(event, 200, "pull_request") };
 };
 
-test("a first-time contributor's pull_request run tests its head once a maintainer approves that head after the run started", async () => {
-  for (const reviews of [[reviewAt(250)], [reviewAt(250), reviewAt(260, { state: "COMMENTED" })],
-    [reviewAt(150, { commit_id: OLDER }), reviewAt(250, { user: { id: 2 } })], [reviewAt(250, { state: "approved", author_association: "OWNER" })]]) {
-    const { result } = planPullRequest({ reviews });
-    const plan = await result;
-    assert.equal(plan.eligible, true, JSON.stringify(reviews));
-    assert.equal(plan.head, HEAD);
-    assert.deepEqual(checks(plan), REQUIRED_MACOS);
+test("a pull_request run tests its head when a maintainer's approval was given on that head", async () => {
+  for (const [name, reviews, runs] of [
+    ["an approval and its held review run", [reviewAt(250)], [reviewRun(253)]],
+    ["a later comment doesn't undo it", [reviewAt(250), reviewAt(260, { id: 260, state: "COMMENTED" })], [reviewRun(253), reviewRun(263)]],
+    ["another maintainer's approval", [reviewAt(150, { commit_id: OLDER }), reviewAt(250, { user: { id: 2, login: "other" } })],
+      [reviewRun(153, OLDER), reviewRun(253, HEAD, { actor: { login: "other" } })]],
+    ["the webhook's lower case, from an owner", [reviewAt(250, { state: "approved", author_association: "OWNER" })], [reviewRun(253)]],
+    // The same commit is the same code: an approval given on it before this run existed counts.
+    ["given on this head before the run was created", [reviewAt(150)], [reviewRun(151)]],
+    // A same-repository pull request's review run lists the pull request.
+    ["a run that lists this pull request", [reviewAt(250)], [reviewRun(253, HEAD, { pull_requests: [{ number: 7 }] })]],
+  ]) {
+    const plan = await planPullRequest({ reviews, runs }).result;
+    assert.equal(plan.eligible, true, name);
+    assert.equal(plan.head, HEAD, name);
+    assert.deepEqual(checks(plan), REQUIRED_MACOS, name);
   }
 });
 
-test("an approval from before the run, of another head, by a non-maintainer, or since withdrawn never tests a pull_request run's head", async () => {
+test("an approval given on another head, unproven, or withdrawn never tests a pull_request run's head", async () => {
   const cases = [
-    // #3699: approved at an earlier head, which GitHub now reports against the head pushed after it.
-    ["approved before this run was created", [reviewAt(150)]],
-    ["approved at the same second the run was created", [reviewAt(200)]],
-    ["an approval naming another commit", [reviewAt(250, { commit_id: OLDER })]],
-    ["an approval from someone without write access", [reviewAt(250, { author_association: "CONTRIBUTOR" })]],
-    ["the reviewer then requested changes", [reviewAt(250), reviewAt(260, { state: "CHANGES_REQUESTED" })]],
-    ["the approval was dismissed", [reviewAt(250, { state: "DISMISSED" })]],
-    ["only a comment", [reviewAt(250, { state: "COMMENTED" })]],
-    ["an approval with no submission time", [reviewAt(250, { submitted_at: undefined })]],
-    ["no review at all", []],
+    // #3699: approved at 4c3b36a0; GitHub now reports it against 40fd1381, but its review run still records 4c3b36a0.
+    ["an approval re-anchored from an earlier head", [reviewAt(250)], [reviewRun(253, OLDER)]],
+    ["no run records the approval (GitHub made none)", [reviewAt(250)], []],
+    ["two runs in its window disagree", [reviewAt(250)], [reviewRun(252, OLDER), reviewRun(253)]],
+    ["the only run is another reviewer's", [reviewAt(250)], [reviewRun(253, HEAD, { actor: { login: "contributor" } })]],
+    ["the only run is another pull request's", [reviewAt(250)], [reviewRun(253, HEAD, { pull_requests: [{ number: 8 }] })]],
+    ["the only run is on another fork branch", [reviewAt(250)], [reviewRun(253, HEAD, { head_branch: "other" })]],
+    ["the only run came more than a minute later", [reviewAt(250)], [reviewRun(311)]],
+    ["the only run came after the reviewer's next review", [reviewAt(250), reviewAt(252, { id: 252, state: "COMMENTED" })], [reviewRun(253)]],
+    ["the only run came before the approval", [reviewAt(250)], [reviewRun(249)]],
+    ["an approval naming another commit", [reviewAt(250, { commit_id: OLDER })], [reviewRun(253)]],
+    ["an approval from someone without write access", [reviewAt(250, { author_association: "CONTRIBUTOR" })], [reviewRun(253)]],
+    ["the reviewer then requested changes", [reviewAt(250), reviewAt(260, { id: 260, state: "CHANGES_REQUESTED" })], [reviewRun(253), reviewRun(263)]],
+    ["the approval was dismissed", [reviewAt(250, { state: "DISMISSED" })], [reviewRun(253)]],
+    ["only a comment", [reviewAt(250, { state: "COMMENTED" })], [reviewRun(253)]],
+    ["an approval with no submission time", [reviewAt(250, { submitted_at: undefined })], [reviewRun(253)]],
+    ["no review at all", [], [reviewRun(253)]],
   ];
-  for (const [name, reviews] of cases) {
-    const { f, result } = planPullRequest({ reviews });
+  for (const [name, reviews, runs] of cases) {
+    const { f, result } = planPullRequest({ reviews, runs });
     const plan = await result;
     assert.equal(plan.eligible, false, name);
     assert.equal(plan.head, "", name);
     assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK], name);
     assert.deepEqual(f.posts(), [], name);
   }
-  assert.equal(approvalOfHead([reviewAt(250)], HEAD, "not a time"), undefined);
 });
 
-test("a pull_request run whose head moved, or that a later run for the pull request replaced, never tests", async () => {
-  const moved = planPullRequest({ reviews: [reviewAt(250)], head: OLDER });
+test("A, then B approved while the pull request conflicted, then A again, never tests A without a later run", async () => {
+  // GitHub runs no pull_request workflow while a pull request has a merge conflict, so neither move made a run. B's
+  // approval now reads as one of A, submitted after this run; its own review run still records B.
+  const { f, result } = planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(252, OLDER)] });
+  const plan = await result;
+  assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK]);
+  assert.match(plan.reason, new RegExp(`was given on ${OLDER}, not ${HEAD}`));
+  assert.deepEqual(f.posts(), []);
+});
+
+test("the window for an approval's own run ends at a minute or at the reviewer's next review", () => {
+  const reviews = [reviewAt(250), reviewAt(255, { id: 255, user: { id: 2, login: "other" } }), reviewAt(280, { id: 280, state: "COMMENTED" })];
+  assert.deepEqual(reviewRunWindow(reviews, reviews[0]), { from: 250_000, to: 280_000 });
+  assert.deepEqual(reviewRunWindow([reviewAt(250)], reviewAt(250)), { from: 250_000, to: 310_000 });
+  assert.equal(reviewRunWindow([reviewAt(250)], reviewAt(250, { submitted_at: "not a time" })), undefined);
+  assert.equal(approvalOfHead([reviewAt(250)], OLDER), undefined);
+});
+
+test("a pull_request run whose head moved, or whose identity doesn't match, never tests", async () => {
+  const moved = planPullRequest({ reviews: [reviewAt(250)], runs: [reviewRun(253)], head: OLDER });
   assert.deepEqual(checks(await moved.result), [PLACEHOLDER_CHECK]);
-  // A later push (or a reopen) creates a later run; that run decides, after its own approval.
-  const replaced = planPullRequest({ reviews: [reviewAt(250)], runs: [prRun(300, HEAD, { status: "completed", conclusion: "success" })] });
-  const plan = await replaced.result;
-  assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK]); assert.match(plan.reason, /later run \(300\)/);
-  // Another pull request's later run, or this pull request's earlier one, doesn't replace it.
-  const other = planPullRequest({ reviews: [reviewAt(250)], runs: [prRun(301, HEAD, { display_title: "macOS package tests PR #8" }),
-    prRun(100, OLDER, { status: "completed", conclusion: "success" })] });
-  assert.deepEqual(checks(await other.result), REQUIRED_MACOS);
-  const unknownStart = fixture({ current: prRun(200, HEAD, { created_at: undefined }), reviews: [reviewAt(250)] });
-  assert.deepEqual(checks(await unknownStart.plan(pullRequestEvent(), 200, "pull_request")), [PLACEHOLDER_CHECK]);
-  // A run from another event can't stand in for this pull_request run.
-  const wrongEvent = fixture({ current: prRun(200, HEAD, { event: "pull_request_review" }), reviews: [reviewAt(250)] });
+  const wrongEvent = fixture({ current: prRun(200, HEAD, { event: "pull_request_review" }), reviews: [reviewAt(250)], runs: [reviewRun(253)] });
   await assert.rejects(wrongEvent.plan(pullRequestEvent(), 200, "pull_request"), /identity/);
+});
+
+test("a head that moves away, is approved and comes back while the run plans reports the placeholder", async () => {
+  // A, then B pushed and approved, then A again: GitHub can re-anchor B's approval to A. The first read sees the world
+  // before that; every read after it sees the end state, where B's approval has its own run recording B.
+  const runs = [], reviews = [];
+  const f = fixture({ current: prRun(200), runs, reviews });
+  let moved = false;
+  const api = async (path, method) => {
+    const result = await f.api(path, method);
+    if (!moved && (path.startsWith("/pulls/7/reviews") || path.includes("created="))) {
+      moved = true;
+      runs.push(prRun(300, OLDER), reviewRun(352, OLDER), prRun(400, HEAD));
+      reviews.push(reviewAt(350));
+    }
+    return result;
+  };
+  assert.deepEqual(checks(await reconcileMacosPackageTests("pull_request", pullRequestEvent(), 200, api, () => {})), [PLACEHOLDER_CHECK]);
+  const settled = await planPullRequest({ reviews: [reviewAt(350)], runs: [prRun(300, OLDER), reviewRun(352, OLDER), prRun(400, HEAD)] }).result;
+  assert.deepEqual(checks(settled), [PLACEHOLDER_CHECK]);
+  assert.match(settled.reason, new RegExp(`was given on ${OLDER}, not ${HEAD}`));
 });
 
 test("other pull request activity makes no API call and tests nothing", async () => {
   for (const action of ["labeled", "edited", "closed", "ready_for_review"]) {
-    const f = fixture({ current: prRun(200), reviews: [reviewAt(250)] });
+    const f = fixture({ current: prRun(200), reviews: [reviewAt(250)], runs: [reviewRun(253)] });
     const plan = await f.plan(pullRequestEvent({ action }), 200, "pull_request");
     assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK], action); assert.deepEqual(f.calls, [], action);
   }
@@ -491,12 +539,12 @@ test("other pull request activity makes no API call and tests nothing", async ()
 
 test("a fork's read-only token can't cancel older runs, and its approved head still tests", async () => {
   const refusal = "POST /actions/runs/10/cancel: HTTP 403: Resource not accessible by integration";
-  const f = fixture({ current: prRun(200), runs: [prRun(10, OLDER, { status: "in_progress" })], reviews: [reviewAt(250)], refusal });
+  const f = fixture({ current: prRun(200), runs: [prRun(10, OLDER, { status: "in_progress" }), reviewRun(253)], reviews: [reviewAt(250)], refusal });
   assert.deepEqual(checks(await f.plan(pullRequestEvent(), 200, "pull_request")), REQUIRED_MACOS);
   assert.deepEqual(f.posts().map(c => c.path), ["/actions/runs/10/cancel"]);
   assert.ok(f.logs.some(line => line.includes(refusal)));
   // An approval run of the same head that already passed both suites is reused, as for a repeat approval.
-  const reused = fixture({ current: prRun(200), runs: [run(20, HEAD, { status: "completed", conclusion: "success", pull_requests: [],
+  const reused = fixture({ current: prRun(200), runs: [reviewRun(253), run(20, HEAD, { status: "completed", conclusion: "success", pull_requests: [],
     head_repository: { full_name: "mvschwarz/openrig" }, head_branch: "feature", display_title: "macOS package tests PR #7" })],
   jobs: { 20: passedJobs() }, reviews: [reviewAt(250)] });
   assert.deepEqual(checks(await reused.plan(pullRequestEvent(), 200, "pull_request")), [PLACEHOLDER_CHECK]);
@@ -505,7 +553,7 @@ test("a fork's read-only token can't cancel older runs, and its approved head st
 async function runPlanner(t, eventName, event, handler) {
   const server = createServer(async (req, res) => {
     try { const result = await handler(req.url.replace("/repos/owner/repo", ""), req.method); res.writeHead(req.method === "POST" ? 202 : 200); res.end(JSON.stringify(result)); }
-    catch (error) { res.writeHead(503); res.end(error.message); }
+    catch (error) { res.writeHead(503, { "content-type": "text/plain" }); res.end(error.message); }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
@@ -524,7 +572,7 @@ async function runPlanner(t, eventName, event, handler) {
 }
 
 test("the real planner entry point tests an approved pull_request head, and a failed read tests nothing", async (t) => {
-  const approved = fixture({ current: prRun(200), reviews: [reviewAt(250)] });
+  const approved = fixture({ current: prRun(200), reviews: [reviewAt(250)], runs: [reviewRun(253)] });
   const ok = await runPlanner(t, "pull_request", pullRequestEvent(), approved.api);
   assert.equal(ok.output.eligible, "true"); assert.equal(ok.output.head, HEAD);
   assert.deepEqual(JSON.parse(ok.output.matrix), MACOS_ENTRIES);
@@ -533,26 +581,4 @@ test("the real planner entry point tests an approved pull_request head, and a fa
   assert.equal(failed.output.eligible, "false"); assert.equal(failed.output.head, "");
   assert.deepEqual(JSON.parse(failed.output.matrix).map(e => e.check), [PLACEHOLDER_CHECK]);
   assert.match(failed.out, /::warning::.*no approval was read.*HTTP 503/);
-});
-
-test("a head that moves away, is approved and comes back while the run plans reports the placeholder", async () => {
-  // A, then B pushed and approved, then A again: GitHub can re-anchor B's approval to A. Whichever of the two reads
-  // (the reviews, or the later runs) comes first sees the world before that; every read after it sees the end state.
-  const runs = [], reviews = [];
-  const f = fixture({ current: prRun(200), runs, reviews });
-  let moved = false;
-  const api = async (path, method) => {
-    const result = await f.api(path, method);
-    if (!moved && (path.startsWith("/pulls/7/reviews") || path.includes("created="))) {
-      moved = true;
-      runs.push(prRun(300, OLDER), prRun(400, HEAD));
-      reviews.push(reviewAt(350));
-    }
-    return result;
-  };
-  const plan = await reconcileMacosPackageTests("pull_request", pullRequestEvent(), 200, api, () => {});
-  assert.deepEqual(checks(plan), [PLACEHOLDER_CHECK]);
-  // Once the approval and B's run are both on record, the later run blocks it.
-  const settled = planPullRequest({ reviews: [reviewAt(350)], runs: [prRun(300, OLDER), prRun(400, HEAD)] });
-  assert.match((await settled.result).reason, /later run \(300\)/);
 });

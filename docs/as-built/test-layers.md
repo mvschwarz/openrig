@@ -120,8 +120,8 @@ credentials are supplied. The macOS `package-tests (daemon)` and `package-tests 
 current head. A push after the approval leaves the new head waiting for those two required checks until
 it's approved again; `scripts/ci-macos-ready-plan.mjs` makes that decision. A first-time contributor's review
 run is held by GitHub and can't be approved through its API, so the same workflow also runs on the pull
-request's own events. That run tests the head only when a maintainer's approval of it came after the run was
-created, so a maintainer approves the head first, then the held run. A manual dispatch runs the
+request's own events. That run tests the head only when a maintainer's approval was given on that head, which the
+approval's own review run records, so a maintainer approves the head first, then the held run. A manual dispatch runs the
 same suites under names that aren't required checks.
 
 | Job | Runner | What it does |
