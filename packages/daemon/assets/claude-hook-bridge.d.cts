@@ -10,3 +10,5 @@ export function loginShellPath(opts?: {
   spawnSync?: (file: string, args: string[], options: { env?: NodeJS.ProcessEnv; encoding: "utf8"; timeout: number; stdio: unknown }) =>
     { error?: unknown; status: number | null; stdout?: string | null };
 }): string | null;
+/** The `rig` command OpenRig's home records (its `node`, then the file to run), or null when there's none or its files are gone. */
+export function recordedRig(opts?: { env?: NodeJS.ProcessEnv }): string[] | null;
