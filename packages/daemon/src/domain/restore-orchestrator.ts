@@ -224,7 +224,9 @@ export function snapshotLaunchOutcome(data: SnapshotData, nodeId: string, runtim
       ? { kind: "decision", why: `had no running occupant for this seat when it was taken, but an earlier occupant left a '${prior.resumeType}' resume token` }
       : { kind: "fresh", why: "saves no session for this seat" };
   }
-  const policy = effectiveRestorePolicy(seatFacts(data, nodeId, savedRuntime, runtime), session.restorePolicy);
+  // Prefer the node's declared policy: a restore-launched session may have carried the DB default by mistake (#4233).
+  const policy = effectiveRestorePolicy(seatFacts(data, nodeId, savedRuntime, runtime),
+    data.nodes.find((n) => n.id === nodeId)?.restorePolicy ?? session.restorePolicy);
   if (policy !== "resume_if_possible") return { kind: "fresh", why: `saves this seat with restore policy '${policy}'` };
   if (communityHarnessOf(session.communityHarness, runtime) && communityHarnessStopsRestore(runtime, session.resumeType, session.resumeToken)) {
     return { kind: "decision", why: "is a community harness whose preset can't resume this seat's saved conversation (launch-only, or the id isn't this harness's own)" };
@@ -1667,7 +1669,9 @@ export class RestoreOrchestrator {
       // this function (before the continuity consult); ambiguity already
       // returned there, so only resolved/none reach here.
       const snapSession = resumeSession;
-      const policy = effectiveRestorePolicy(seatFacts(data, nodeId, node.runtime, liveNode ? liveNode.runtime : node.runtime), snapSession?.restorePolicy);
+      // Prefer the node's declared policy: a restore-launched session may have carried the DB default by mistake (#4233).
+      const declaredRestorePolicy = liveNode?.restorePolicy ?? node.restorePolicy ?? snapSession?.restorePolicy;
+      const policy = effectiveRestorePolicy(seatFacts(data, nodeId, node.runtime, liveNode ? liveNode.runtime : node.runtime), declaredRestorePolicy);
       const resumeSourceRecorded = !!snapSession?.resumeType && snapSession.resumeType !== "none";
       // A community harness that can't resume this seat's token (launch-only, or a former runtime's id) stops here; a seat
       // with no token goes on to the "no resume token" stop below.
@@ -1932,6 +1936,12 @@ export class RestoreOrchestrator {
     // Propagate launch warnings (includes transcript attach failures)
     if (launchResult.warnings?.length) {
       warnings?.push(...launchResult.warnings);
+    }
+    // Carry the node's declared restore policy onto the relaunched session (#4233). The session row is created with the
+    // DB default (resume_if_possible), which would lose a declared relaunch_fresh on the next restore.
+    const declaredLaunchRestorePolicy = liveNode?.restorePolicy ?? node.restorePolicy;
+    if (declaredLaunchRestorePolicy) {
+      this.db.prepare("UPDATE sessions SET restore_policy = ? WHERE id = ?").run(declaredLaunchRestorePolicy, launchResult.session.id);
     }
     // Where the seat started, from its own bound pane only (boundPaneFolder): unread, the line names no folder.
     if (missingCwdAt >= 0 && warnings) {
@@ -2405,8 +2415,9 @@ export class RestoreOrchestrator {
 
     // Check restore policy. OPR.0.3.4.2: a --fresh-listed seat (operation B)
     // deliberately skips the resume attempt; its launch reports `fresh-primed`.
-    const liveRuntime = this.rigRepo.getRig(rigId)?.nodes.find(current => current.logicalId === node.logicalId
-      && (!selected || current.id === node.id))?.runtime ?? node.runtime;
+    const liveRuntimeNode = this.rigRepo.getRig(rigId)?.nodes.find(current => current.logicalId === node.logicalId
+      && (!selected || current.id === node.id));
+    const liveRuntime = liveRuntimeNode?.runtime ?? node.runtime;
     // The seat was launched in the snapshot node's cwd when set; NodeLauncher
     // otherwise falls back to the live node's cwd, and to the daemon's working
     // directory when neither is set (tmux new-session without -c inherits it;
@@ -2414,10 +2425,10 @@ export class RestoreOrchestrator {
     // with the snapshot cwd alone would write another project's settings when
     // the live node moved the seat.
     const launchCwd = node.cwd
-      ?? this.rigRepo.getRig(rigId)?.nodes.find(current => current.logicalId === node.logicalId
-        && (!selected || current.id === node.id))?.cwd
+      ?? liveRuntimeNode?.cwd
       ?? ".";
-    const restorePolicy = effectiveRestorePolicy(seatFacts(data, node.id, node.runtime, liveRuntime), session?.restorePolicy);
+    // Prefer the node's declared policy: a restore-launched session may have carried the DB default by mistake (#4233).
+    const restorePolicy = effectiveRestorePolicy(seatFacts(data, node.id, node.runtime, liveRuntime), liveRuntimeNode?.restorePolicy ?? node.restorePolicy ?? session?.restorePolicy);
     const noConversation = isOrdinaryTerminalSeat(seatFacts(data, node.id, node.runtime, liveRuntime));
     // A terminal's restore is its shell and its saved startup: one whose startup failed wasn't restored whole.
     let startupFailed = false;

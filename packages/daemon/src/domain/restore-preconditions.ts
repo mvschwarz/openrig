@@ -147,7 +147,7 @@ export function validatePreRestore(
         savedRuntime: node.runtime,
         currentRuntime: opts.currentRuntimes?.[node.logicalId] ?? node.runtime,
         recordedSessions: sessions?.filter((recorded) => recorded.nodeId === node.id) ?? [],
-      }, sess.restorePolicy);
+      }, node.restorePolicy ?? sess.restorePolicy);
       if (freshListed || policy !== "resume_if_possible") consumesReplay = true;
       else if (!sess.resumeToken) consumesReplay = false;
       else if (!!sess.resumeType && sess.resumeType !== "none") consumesReplay = false;
@@ -293,7 +293,7 @@ export function resumingConversationSeats(
         savedRuntime: node.runtime,
         currentRuntime,
         recordedSessions: sessions.filter((recorded) => recorded.nodeId === node.id),
-      }, resolution.session.restorePolicy);
+      }, node.restorePolicy ?? resolution.session.restorePolicy);
       if (policy !== "resume_if_possible") continue;
       resuming.push({
         seat: node.logicalId,

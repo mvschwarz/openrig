@@ -214,7 +214,7 @@ function tokenlessResumeOccupants(db: Database.Database, rig: RigWithRelations):
     const occupant = state?.kind === "resolved" ? rows.find((row) => row.id === state.sessionId) : undefined;
     if (!occupant || occupant.resumeToken) return false;
     const recordedSessions = rows.filter((row) => row.nodeId === node.id);
-    return effectiveRestorePolicy({ savedRuntime: node.runtime, currentRuntime: node.runtime, recordedSessions }, occupant.restorePolicy)
+    return effectiveRestorePolicy({ savedRuntime: node.runtime, currentRuntime: node.runtime, recordedSessions }, node.restorePolicy ?? occupant.restorePolicy)
       === "resume_if_possible";
   };
 }

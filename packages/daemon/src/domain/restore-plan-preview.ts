@@ -160,6 +160,7 @@ function intendedActionFor(
   freshRequested: boolean,
   seat: RestoreSeatFacts,
   absentHistory: { logicalId: string; rigName: string; row: PreviewSessionRow | null; stoppedCurrent: boolean },
+  declaredNodeRestorePolicy?: string | null,
 ): { intendedAction: RestorePlanPreviewNode["intendedAction"]; reason?: string } {
   // OPR.0.5.7.1 — a broken authoritative relation beats --fresh, exactly as
   // execution fails loudly before its fresh check: --fresh cannot override
@@ -186,7 +187,8 @@ function intendedActionFor(
       reason: absentSeatResumeHistoryError(absentHistory.logicalId, absentHistory.row.resumeType, absentHistory.rigName),
     };
   }
-  const policy = effectiveRestorePolicy(seat, occupant?.restorePolicy);
+  // Prefer the node's declared policy: a restore-launched session may have carried the DB default by mistake (#4233).
+  const policy = effectiveRestorePolicy(seat, declaredNodeRestorePolicy ?? occupant?.restorePolicy);
   // As apply: a launch-only community harness (its preset declares no resume) forecasts a decision, not a resume.
   // The snapshot's saved runtime, as apply reads it.
   const savedRuntime = seat.savedRuntime ?? seat.currentRuntime;
@@ -364,7 +366,8 @@ export function buildRestorePlanPreview(
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
         resolution.kind === "ambiguous" ? resolution : null, freshRequested, seat,
-        { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId), stoppedCurrent });
+        { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId), stoppedCurrent },
+        node.restorePolicy ?? snapshot?.data.nodes?.find(saved => saved.id === savedNodeId)?.restorePolicy);
     // OPR.0.4.3.20 FR-6 — per-seat token state (read-only), derived from the
     // RESOLVED occupant only — never from a historical row.
     const occupant = resolution.kind === "resolved" ? resolution.session : null;

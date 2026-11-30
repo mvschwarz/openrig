@@ -373,6 +373,9 @@ describe("RestoreOrchestrator", () => {
         const sess = sessionRegistry.registerSession(nodeMap[n.logicalId]!, `r99-${n.logicalId}`);
         db.prepare("UPDATE sessions SET resume_type = ?, resume_token = ?, restore_policy = ? WHERE id = ?")
           .run(opts.resumeType, opts.resumeToken ?? null, opts.restorePolicy ?? "resume_if_possible", sess.id);
+        if (opts.restorePolicy) {
+          db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(opts.restorePolicy, nodeMap[n.logicalId]);
+        }
         // OPR.0.5.7.1 repair child (desk ruling on 0ecd79a3): occupancy is a
         // premise the fixture STATES — registerSession's default 'unknown' is
         // not an occupant, and capture records the exactly-one-RUNNING row.
@@ -2819,6 +2822,89 @@ describe("RestoreOrchestrator", () => {
     await orch.restore(snap.id);
 
     expect(claude.resume).not.toHaveBeenCalled();
+  });
+
+  // #4233: a restore must carry the node's declared restore_policy onto the session it creates. The DB default is
+  // resume_if_possible, so without the copy a declared relaunch_fresh is lost on the first restore and the second
+  // restore resumes or awaits a decision instead of relaunching fresh.
+  it("relaunch_fresh survives two consecutive restores for a Claude seat (#4233)", async () => {
+    const snap = seedRigAndSnapshot({
+      nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+      edges: [],
+      resumeType: "claude_name",
+      resumeToken: "tok-before-reboot",
+      restorePolicy: "relaunch_fresh",
+    });
+    const node = snap.data.nodes[0]!;
+    const claude = mockClaudeResume();
+    const first = await createOrchestrator({ claude }).restore(snap.id);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.result.nodes[0]!.status).not.toBe("resumed");
+    expect(claude.resume).not.toHaveBeenCalled();
+
+    const afterFirst = sessionRegistry.getSessionsForRig(snap.rigId)
+      .filter((s) => s.nodeId === node.id)
+      .sort((a, b) => b.id.localeCompare(a.id))[0]!;
+    expect(afterFirst.restorePolicy).toBe("relaunch_fresh");
+
+    // A fresh launch can record a new resume token; the declared policy must still win on the next restore.
+    sessionRegistry.updateStatus(afterFirst.id, "exited");
+    sessionRegistry.updateResumeToken(afterFirst.id, "claude_name", "tok-after-first-restore");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    const snap2 = snapshotCapture.captureSnapshot(snap.rigId, "manual");
+
+    const claude2 = mockClaudeResume();
+    const second = await createOrchestrator({ claude: claude2 }).restore(snap2.id);
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.result.nodes[0]!.status).toBe("fresh-primed");
+    expect(claude2.resume).not.toHaveBeenCalled();
+  });
+
+  it("relaunch_fresh survives two consecutive restores for a launch-only community harness seat (#4233)", async () => {
+    const rig = rigRepo.createRig("test-rig");
+    db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-relaunch-fresh-4233", rig.id, "Dev");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "synth-harness", podId: "pod-relaunch-fresh-4233" });
+    const session = sessionRegistry.registerSession(node.id, "dev-impl@test-rig");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.recordCommunityHarnessSelection(session.id, "synth-harness");
+    db.prepare("UPDATE nodes SET restore_policy = 'relaunch_fresh' WHERE id = ?").run(node.id);
+    db.prepare("UPDATE sessions SET restore_policy = 'relaunch_fresh' WHERE id = ?").run(session.id);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(node.id, "[]", "[]", "[]", "synth-harness");
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+
+    const mockAdapter = {
+      runtime: "synth-harness",
+      listInstalled: vi.fn(async () => []),
+      project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+      checkReady: vi.fn(async () => ({ ready: true })),
+      launchHarness: vi.fn(async () => ({ ok: true as const })),
+    };
+
+    const first = await createOrchestrator().restore(snap.id, { adapters: { "synth-harness": mockAdapter as never } });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.result.nodes[0]!.status).toBe("fresh-primed");
+
+    const afterFirst = sessionRegistry.getSessionsForRig(rig.id)
+      .filter((s) => s.nodeId === node.id)
+      .sort((a, b) => b.id.localeCompare(a.id))[0]!;
+    expect(afterFirst.restorePolicy).toBe("relaunch_fresh");
+
+    sessionRegistry.updateStatus(afterFirst.id, "exited");
+    db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+    const snap2 = snapshotCapture.captureSnapshot(rig.id, "manual");
+
+    const second = await createOrchestrator().restore(snap2.id, { adapters: { "synth-harness": mockAdapter as never } });
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.result.nodes[0]!.status).toBe("fresh-primed");
+    expect(second.result.nodes[0]!.error).toBeUndefined();
   });
 
   it("restore_policy=checkpoint_only -> resume NOT attempted, checkpoint written", async () => {

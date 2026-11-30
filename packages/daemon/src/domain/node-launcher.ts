@@ -361,6 +361,10 @@ export class NodeLauncher {
           { keptBoundName, ...(sessionCwd ? { launchedCwd: sessionCwd } : {}) },
         );
         createdSessionId = session.id;
+        // A relaunch carries the node's declared restore policy onto the new session row; the DB default is
+        // resume_if_possible, which would lose relaunch_fresh across a second restore (#4233).
+        this.db.prepare("UPDATE sessions SET restore_policy = ? WHERE id = ?")
+          .run(node.restorePolicy ?? "resume_if_possible", session.id);
         this.sessionRegistry.updateStatus(session.id, "running");
         this.sessionRegistry.updateBinding(node.id, {
           tmuxSession: sessionName,
