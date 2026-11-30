@@ -467,7 +467,9 @@ function resolveSliceProjectLookup(
     canonicalProjectId = (id) => owners.get(id) ?? id;
     projects = listed.projects.map((p) => {
       const resolvedRoot = resolveCapturedOrRealpath(p.root);
-      const resolvedMissionsRoot = resolveCapturedOrRealpath(p.missionsRoot);
+      const resolvedMissionsRoot = !resolvedRoot.ok && resolvedRoot.missing
+        ? resolvedRoot
+        : resolveCapturedOrRealpath(p.missionsRoot);
       if ((!resolvedRoot.ok && !resolvedRoot.missing) || (!resolvedMissionsRoot.ok && !resolvedMissionsRoot.missing)) {
         rootUnreadable = true;
       }
