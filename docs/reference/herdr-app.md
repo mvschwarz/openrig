@@ -206,7 +206,7 @@ tools under [Install](https://github.com/dannykeane/herdr-rig-panels#install).
    fi
    ```
 
-   If the copy fails partway, remove only the `missions` or `team` folder that attempt created, never one that was
+   If the copy fails partway, remove only the folders that attempt created (it may have made both), never one that was
    already there, then run the block again.
 
 2. **Add them to a layout of your own.** Copying the folders adds nothing to your window. herdr-app's shipped layouts
