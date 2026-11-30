@@ -94,9 +94,14 @@ export interface MissionControlActionInput {
   /** For `resolve` of a decision parked on the person it asked, from Slack: their typed words, also stored as its answer in
    *  the same transaction as the resume. Set in process only; the route never passes it. */
   answerText?: string;
-  /** For `answer`: the question and option the person chose. Without them, `decision` is their typed answer. */
+  /** For `answer`: the question and option the person chose. Without an option, `decision` is their typed answer: to
+   *  `questionId` when given, else to the first unanswered question. On an ask with several questions it answers only that
+   *  question, and the ask stays open until every question has an answer (#3556). */
   questionId?: string;
   optionId?: string;
+  /** For `answer` with `decision`: close the whole ask with these words now, even with questions unanswered (the words go
+   *  under the first unanswered one, as before). */
+  closeAsk?: boolean;
   /** Operator-supplied audit context. */
   auditNotes?: Record<string, unknown>;
   /** `primary-user`: the person at the terminal acts (the TUI), whoever was asked. The terminal's claimed actor is the
@@ -711,8 +716,18 @@ export class MissionControlWriteContract {
           : `qitem ${input.qitemId} is ${ask.state}, not waiting on an answer (it may already be answered), so nothing was recorded or sent.`,
         { qitemId: input.qitemId, state: ask.state });
     }
-    const chose = input.questionId !== undefined || input.optionId !== undefined;
     const words = input.decision?.trim() ?? "";
+    // Typed words that answer one question rather than close the ask: words for a named question, or, on an ask with
+    // several questions and some unanswered, words with none named (they take the first unanswered one), unless the person
+    // closes the whole ask. A one-question ask's words close it as before, and a runner's permission request keeps its own
+    // path for words (they go to its receiving agent to judge).
+    const typed = input.optionId === undefined && words !== "" && questions.length > 0 && input.closeAsk !== true && !runnerPermissionOrigin(ask)
+      && (input.questionId !== undefined || (questions.length > 1 && unansweredQuestions(questions, ask.humanAnswers ?? {}).length > 0));
+    // Words that close the whole ask (closeAsk, a one-question or permission ask) take the words path below, even when the
+    // caller named the question.
+    const chose = input.optionId !== undefined || typed || (input.questionId !== undefined && !words);
+    const pick = { qitemId: input.qitemId, actorSession: input.actorSession, questionId: input.questionId ?? "",
+      optionId: input.optionId ?? "", ...(typed ? { text: words } : {}), primaryUser };
     // A complete set whose return didn't finish (it failed, or the process stopped): sending again returns exactly those
     // recorded answers, never a bare close.
     const resume = !chose && !words && questions.length > 0 && unansweredQuestions(questions, ask.humanAnswers ?? {}).length === 0;
@@ -727,14 +742,14 @@ export class MissionControlWriteContract {
     } else if (chose) {
       // A partial app choice has no asynchronous return seam: choice + immutable receipt + audit + events commit
       // under the same envelope. An injected audit failure rolls back the choice too.
-      if (input.appSubmission && unansweredQuestions(questions, { ...(ask.humanAnswers ?? {}), [input.questionId ?? ""]: input.optionId ?? "" }).length > 0) {
+      const target = typed && input.questionId === undefined ? unansweredQuestions(questions, ask.humanAnswers ?? {})[0]?.id ?? "" : input.questionId ?? "";
+      if (input.appSubmission && unansweredQuestions(questions, { ...(ask.humanAnswers ?? {}), [target]: input.optionId ?? "" }).length > 0) {
         return this.eventBus.withNotifyEnvelope(register => {
           input.appSubmission!.verify();
-          const recorded = this.queueRepo.recordHumanAnswer({ qitemId: input.qitemId, actorSession: input.actorSession,
-            questionId: input.questionId ?? "", optionId: input.optionId ?? "", primaryUser });
+          const recorded = this.queueRepo.recordHumanAnswer(pick);
           if (recorded.status !== "recorded") throw new MissionControlWriteContractError("answer_not_recorded", `The answer wasn't recorded: ${recorded.reason}.`);
-          const [just] = formatHumanAnswers(recorded.questions.filter(q => q.id === input.questionId), recorded.answers);
-          return this.recordAnswer(input, before, just ?? `answered ${input.questionId}`, {
+          const [just] = formatHumanAnswers(recorded.questions.filter(q => q.id === recorded.questionId), recorded.answers);
+          return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
             outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map(q => q.question),
           }, null, undefined, register);
         });
@@ -744,22 +759,20 @@ export class MissionControlWriteContract {
       const recorded = input.appSubmission
         ? this.eventBus.withNotifyEnvelope(this.db.transaction(() => {
           input.appSubmission!.verify();
-          const result = this.queueRepo.recordHumanAnswer({ qitemId: input.qitemId, actorSession: input.actorSession,
-            questionId: input.questionId ?? "", optionId: input.optionId ?? "", primaryUser });
+          const result = this.queueRepo.recordHumanAnswer(pick);
           if (result.status === "recorded") input.appSubmission!.checkpoint(this.queueRepo.getById(input.qitemId)!);
           return result;
         }))
-        : this.queueRepo.recordHumanAnswer({ qitemId: input.qitemId, actorSession: input.actorSession,
-          questionId: input.questionId ?? "", optionId: input.optionId ?? "", primaryUser });
+        : this.queueRepo.recordHumanAnswer(pick);
       if (recorded.status !== "recorded") {
         throw new MissionControlWriteContractError("answer_not_recorded", `The answer wasn't recorded: ${recorded.reason}.`,
           { qitemId: input.qitemId, reason: recorded.reason });
       }
       // An already-complete set (an interrupted return) comes back without a write.
       wrote = JSON.stringify(recorded.answers) !== JSON.stringify(ask.humanAnswers ?? {});
-      const [just] = formatHumanAnswers(recorded.questions.filter((q) => q.id === input.questionId), recorded.answers);
+      const [just] = formatHumanAnswers(recorded.questions.filter((q) => q.id === recorded.questionId), recorded.answers);
       if (!recorded.complete) {
-        return this.recordAnswer(input, before, just ?? `answered ${input.questionId}`, {
+        return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
           outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map((q) => q.question) });
       }
       reply = answersReply(recorded.answers);

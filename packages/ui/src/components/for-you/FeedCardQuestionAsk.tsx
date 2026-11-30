@@ -289,6 +289,7 @@ export function FeedCardQuestionAsk({
   const totalQuestions = questions.length;
   const answeredCount = questions.filter((q) => ownAnswer(mergedAnswers, q.id) !== undefined).length;
   const allAnswered = totalQuestions > 0 && answeredCount === totalQuestions;
+  const openQuestions = questions.filter((q) => ownAnswer(mergedAnswers, q.id) === undefined);
   const askerLabel = askerSession ?? "the asker";
   const requestActorSession = recipientSession && isHumanSeatSessionRef(recipientSession) ? recipientSession : actorSession;
   const identityText = `Answering as human@host (unattributed)${recipientSession && recipientSession !== "human@host" ? ` on ${recipientSession}'s ask` : ""}`;
@@ -724,7 +725,9 @@ export function FeedCardQuestionAsk({
               className="w-full px-2 py-1.5 bg-surface-container-lowest border border-outline font-body text-[12px] text-on-surface focus:outline-none focus:border-primary disabled:opacity-50"
             />
             <p className="font-mono text-[10px] text-on-surface-variant break-words">
-              Sends now and closes this request. Questions you haven&apos;t answered stay unanswered.
+              {openQuestions.length > 1
+                ? `Answers “${openQuestions[0]?.question}” only. This request stays open until every question has an answer.`
+                : "Sends now and closes this request."}
             </p>
             <div className="flex flex-col min-[360px]:flex-row min-[360px]:justify-end gap-1.5">
               <button

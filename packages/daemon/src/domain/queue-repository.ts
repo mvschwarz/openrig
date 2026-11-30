@@ -6258,12 +6258,14 @@ export class QueueRepository {
    * id, a stranger, a decision already resolved), never an error the socket must retry.
    */
   recordHumanAnswer(input: { qitemId: string; actorSession: string; questionId: string; optionId: string; primaryUser?: boolean;
+    /** A person's typed words in place of a choice: stored under `questionId`, or with none ("") the first unanswered question. */
+    text?: string;
     /** The click's Slack action_ts: a decision parked on the person it asked takes the click only from after its current question posted. */
     clickedTs?: string; onlyIfUnanswered?: boolean; identityProvenance?: string; identityPrincipal?: string }): RecordHumanAnswerResult {
     if (!this.hasHumanQuestionsColumn) return { status: "not-applicable", reason: "schema" };
     if (this.closeStaleRunnerPermission(input.qitemId)) return { status: "not-applicable", reason: "state-canceled" };
     // Set inside the transaction when this click changed the answers (a declared type, so the closure's write is seen).
-    let changed = null as { summary: string | null; answered: number } | null;
+    let changed = null as { summary: string | null; answered: number; questionId: string } | null;
     const result = this.db.transaction((): RecordHumanAnswerResult => {
       const item = this.getById(input.qitemId);
       if (!item?.humanQuestions?.length) return { status: "not-applicable" as const, reason: "no-questions" };
@@ -6285,42 +6287,51 @@ export class QueueRepository {
       const keptBy = item.state === "pending" ? this.keptAnswer(item.qitemId) : null;
       // A click cannot replace a committed typed answer, including one from the same person. The continuation below closes with it.
       if (keptBy) return { status: "not-applicable" as const, reason: "answered", answeredBy: keptBy.actorSession };
-      const question = item.humanQuestions.find((q) => q.id === input.questionId);
-      if (!question?.options.some((o) => o.id === input.optionId)) return { status: "not-applicable" as const, reason: "unknown-option" };
       const recorded = item.humanAnswers ?? {};
+      // Typed words answer the question they name, or with none named the first unanswered one (#3556): one question each.
+      const typed = input.text !== undefined;
+      const question = typed && !input.questionId ? unansweredQuestions(item.humanQuestions, recorded)[0]
+        : item.humanQuestions.find((q) => q.id === input.questionId);
+      if (typed && !question) return { status: "not-applicable" as const, reason: input.questionId ? "unknown-question" : "no-unanswered-question" };
+      if (!typed && !question?.options.some((o) => o.id === input.optionId)) return { status: "not-applicable" as const, reason: "unknown-option" };
+      const questionId = question!.id;
       // A retained click fills a missing answer; it never replaces a committed choice in this ask or park.
       // A previous park's saved values do not count as answers to the current park.
       const recordedInCurrentPark = episodeKey && this.transitionLog.listForQitem(item.qitemId).some((transition) =>
         transition.transitionId > Number(episodeKey.slice(episodeKey.lastIndexOf(":") + 1))
-        && transition.transitionNote === `human-answer-recorded: ${JSON.stringify({ questionId: input.questionId, optionId: recorded[input.questionId] })}`);
-      if (input.onlyIfUnanswered && Object.prototype.hasOwnProperty.call(recorded, input.questionId)
+        && transition.transitionNote === `human-answer-recorded: ${JSON.stringify({ questionId, optionId: recorded[questionId] })}`);
+      if (input.onlyIfUnanswered && Object.prototype.hasOwnProperty.call(recorded, questionId)
         && (item.state === "pending" || recordedInCurrentPark)) {
         return { status: "recorded" as const, answers: recorded,
-          complete: unansweredQuestions(item.humanQuestions, recorded).length === 0, questions: item.humanQuestions };
+          complete: unansweredQuestions(item.humanQuestions, recorded).length === 0, questions: item.humanQuestions, questionId };
       }
       // A park's set is final once this park has its answer: until then a complete set is an earlier park's, and a click
       // on the re-park records over it.
       if (unansweredQuestions(item.humanQuestions, recorded).length === 0
         && (item.state === "pending" || this.currentEpisodeAnswer(item.qitemId, input.actorSession))) {
-        return { status: "recorded" as const, answers: recorded, complete: true, questions: item.humanQuestions };
+        return { status: "recorded" as const, answers: recorded, complete: true, questions: item.humanQuestions, questionId };
       }
-      const answers: HumanAnswers = { ...(item.humanAnswers ?? {}), [input.questionId]: input.optionId };
+      const others = unansweredQuestions(item.humanQuestions, recorded).filter((q) => q.id !== questionId).length;
+      const answer: string | TypedHumanReply = typed
+        ? { kind: "typed-reply", text: input.text!, placement: input.questionId ? "explicit" : "first-unanswered", unansweredCount: others }
+        : input.optionId;
+      const answers: HumanAnswers = { ...(item.humanAnswers ?? {}), [questionId]: answer };
       const complete = unansweredQuestions(item.humanQuestions, answers).length === 0;
-      if (item.humanAnswers?.[input.questionId] !== input.optionId || (episodeKey && !recordedInCurrentPark)) {
+      if (JSON.stringify(item.humanAnswers?.[questionId]) !== JSON.stringify(answer) || (episodeKey && !recordedInCurrentPark)) {
         const transition = this.transitionLog.append({ qitemId: input.qitemId, state: item.state, actorSession: input.actorSession,
-          transitionNote: `human-answer-recorded: ${JSON.stringify({ questionId: input.questionId, optionId: input.optionId })}`,
+          transitionNote: `human-answer-recorded: ${JSON.stringify(typed ? { questionId, typed: true } : { questionId, optionId: input.optionId })}`,
           identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal });
         this.db.prepare("UPDATE queue_items SET human_answers = ?, ts_updated = ? WHERE qitem_id = ?")
           .run(JSON.stringify(answers), transition.ts, input.qitemId);
-        changed = { summary: item.summary ?? null, answered: item.humanQuestions.length - unansweredQuestions(item.humanQuestions, answers).length };
+        changed = { summary: item.summary ?? null, answered: item.humanQuestions.length - unansweredQuestions(item.humanQuestions, answers).length, questionId };
       }
-      return { status: "recorded" as const, answers, complete, questions: item.humanQuestions };
+      return { status: "recorded" as const, answers, complete, questions: item.humanQuestions, questionId };
     })();
     // The click is on the ask before anyone hears of it; a failed event never takes it back or holds up its return.
     if (changed && result.status === "recorded") {
       try {
         const event = this.eventBus.persistWithinTransaction({ type: "queue.answer_recorded", qitemId: input.qitemId, actorSession: input.actorSession,
-          questionId: input.questionId, answered: changed.answered, questions: result.questions.length,
+          questionId: changed.questionId, answered: changed.answered, questions: result.questions.length,
           complete: result.complete, summary: changed.summary });
         if (!this.eventBus.registerPersistedWithinActiveEnvelope(event)) this.eventBus.notifySubscribers(event);
       } catch (error) {

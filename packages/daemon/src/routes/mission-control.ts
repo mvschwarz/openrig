@@ -328,6 +328,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         decision?: string;
         questionId?: string;
         optionId?: string;
+        closeAsk?: boolean;
         notify?: boolean;
         auditNotes?: Record<string, unknown>;
         authority?: string;
@@ -438,6 +439,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         decision: body.decision,
         ...(typeof body.questionId === "string" ? { questionId: body.questionId } : {}),
         ...(typeof body.optionId === "string" ? { optionId: body.optionId } : {}),
+        ...(body.closeAsk === true ? { closeAsk: true } : {}),
         // #2446: opt-in; a request without it acts exactly as before. A forward carries it to the origin, which compares it.
         ...(typeof body.expectedRevision === "string" ? { expectedRevision: body.expectedRevision } : {}),
         notify: body.notify,

@@ -103,7 +103,7 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
               { type: "act", act: "answer", qitemId, verb, actorSession, questionId: q.id, optionId: o.id }));
         }
         if (verb !== "resolve" && (verb === "approve" || open.length)) {
-          lines.push({ text: `Or answer in your own words: reply <text>, ${as}${verb === "answer" ? " (it fills the first unanswered question and closes the request)" : ""}.` });
+          lines.push({ text: `Or answer in your own words: reply <text>, ${as}${verb === "answer" ? " (it answers the first unanswered question; the request closes once every question has an answer)" : ""}.` });
         }
       }
       // An open update addressed to a person can be dismissed here, as the terminal's act on their behalf. Opening it stays

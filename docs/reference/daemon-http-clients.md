@@ -150,12 +150,13 @@ All of them are server-sent events (`text/event-stream`):
   `?replay=all`, no `replay`, or any other value sends the whole log first. A `Last-Event-ID` header (what
   `EventSource` sends when it reconnects) sends the events after that id instead, whatever `replay` says.
   Live events that arrive during the replay follow it, without duplicates.
-  When a person clicks an answer on an ask with questions (in Steering, the Feed, Slack or an MCP client), the stream
+  When a person clicks an answer on an ask with questions (in Steering, the Feed, Slack or an MCP client), or answers
+  one of its questions in their own words through the Mission Control answer action, the stream
   carries `queue.answer_recorded`: `{ qitemId, actorSession, questionId, answered, questions, complete, summary }`.
   `complete: false` means the set is still partial: the ask stays open, and its answers haven't gone back yet. The
   event carries ids and counts, not the choice; read the ask for its `humanAnswers`. A click that changes nothing (the
-  same option again) has no event, and neither does a typed reply, which settles the ask through its own
-  `queue.updated`. The event is recorded after the answer: if it can't be recorded, the answer still stands, so a
+  same option again) has no event, and neither does a typed reply that closes the whole ask (a Slack thread reply,
+  `closeAsk`, or the words on a one-question ask), which settles it through its own `queue.updated`. The event is recorded after the answer: if it can't be recorded, the answer still stands, so a
   client that re-reads the ask after a gap still sees it.
   A queue create the daemon refuses leaves `queue.create_refused`: `{ sourceSession, destinationSession, reason, status,
   hostId }`, where `reason` is the response's own error code or text. A send to a destination that doesn't resolve, when
