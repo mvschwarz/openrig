@@ -881,7 +881,10 @@ export class RestoreOrchestrator {
     const current = readStandbyStop(this.db, standby.nodeId);
     const source = data.sessions.find(row => row.id === standby.sessionId && row.nodeId === node?.id);
     if (!node || current?.stopSeq !== standby.stopSeq || current.sessionId !== standby.sessionId || current.identity !== standby.identity
-      || !source?.resumeToken?.trim() || !source.resumeType || source.resumeType === "none" || (node.restorePolicy ?? source.restorePolicy ?? "resume_if_possible") !== "resume_if_possible") return refused;
+      || !source) return refused;
+    const policy = node.restorePolicy ?? source.restorePolicy ?? "resume_if_possible";
+    if (policy === "resume_if_possible" && (!source.resumeToken?.trim() || !source.resumeType || source.resumeType === "none")) return refused;
+    // A seat already on standby may now declare a fresh launch. Reuse the validated kept pane without resuming its old conversation.
     data.activeOccupantsByNode = { [node.id]: { kind: "resolved", sessionId: source.id } };
     const snapshotId = `standby:${source.id}`;
     const subsetWarnings: string[] = [];

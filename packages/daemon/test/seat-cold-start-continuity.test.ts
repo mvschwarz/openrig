@@ -210,9 +210,48 @@ describe("cold start continuity on the Pi path (#2829 slice 1)", () => {
     const resume = vi.fn<PiResumeAdapter["resume"]>(async () => ({ ok: false, code: "attention_required", message: "Needs operator" }));
     const restore = orchestratorWith({ canResume: () => true, resume } as PiResumeAdapter, tmux);
     const result = await deliveryGuard.lifecycle([implNodeId], () => restore.launchSingleNode(rigId, "dev.impl", { standby }));
-    if (policy === "relaunch_fresh") { expect(result).toMatchObject({ ok: false, code: "standby_changed" }); expect(tmux.respawnPane).not.toHaveBeenCalled(); }
+    if (policy === "relaunch_fresh") { expect(result.launched?.[0]?.status).toBe("fresh-primed"); expect(tmux.respawnPane).toHaveBeenCalledTimes(1); }
     else expect(result.launched?.[0]?.status).toBe("attention_required");
     expect(resume).toHaveBeenCalledTimes(policy === "resume_if_possible" ? 1 : 0);
+  });
+
+  it("work arriving on a legacy standby starts its declared fresh harness and is delivered", async () => {
+    const standby = recordStandby();
+    db.prepare("INSERT INTO pods (id,rig_id,label) VALUES ('fresh-pod', ?, 'Dev')").run(rigId);
+    db.prepare("UPDATE nodes SET restore_policy='relaunch_fresh', pod_id='fresh-pod' WHERE id=?").run(implNodeId);
+    db.prepare("INSERT INTO node_startup_context (node_id,projection_entries_json,resolved_files_json,startup_actions_json,runtime) VALUES (?, '[]', '[]', '[]', 'pi')").run(implNodeId);
+    const tmux = tmuxWithLivePeer(); tmux.probeSession = async name => ({ state: name === SEAT_SESSION || name === PEER_SESSION ? "present" : "absent" });
+    tmux.getDefaultShell = async () => "/bin/sh"; tmux.standbyPaneIdentity = async () => standby.identity;
+    tmux.respawnPane = vi.fn(async () => ({ ok: true as const }));
+    const resume = vi.fn<PiResumeAdapter["resume"]>(async () => ({ ok: true }));
+    const launchHarness = vi.fn(async (_binding: unknown, _opts: unknown) => ({ ok: true as const }));
+    const adapter = { runtime: "pi", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })), launchHarness };
+    const restore = orchestratorWith({ canResume: () => true, resume } as PiResumeAdapter, tmux);
+    const wakeLog: string[] = [];
+    const cold = new SeatColdStarter({ db, deliveryGuard, log: line => wakeLog.push(line), probeSession: tmux.probeSession, getNodeLaunchRecipe: recipeWithColdStart,
+      launchSingleNode: (id, logicalId, oldStandby) => restore.launchSingleNode(id, logicalId, { standby: oldStandby, adapters: { pi: adapter } }) });
+    const outbox = new OutboxHandler(db), deliveryTarget = (destination: string) => resolveGuardTarget(db, destination);
+    const send = vi.fn(async (destination: string, _message: string, opts?: { committedOutboxIds?: string[] }) => {
+      const current = deliveryTarget(destination);
+      const ids = opts?.committedOutboxIds ?? [];
+      const bound = ids.length > 0 && ids.every(id => JSON.stringify(outbox.getById(id)?.guardBinding) === JSON.stringify(current));
+      return ledger() === "fresh_primed" && bound ? { ok: true as const, verified: true } : { ok: false as const, sent: false, error: "fresh harness not ready" };
+    });
+    const queue = new QueueRepo(db, eventBus, { transport: { send, deliveryTarget } });
+    queue.attachOutbox(outbox);
+    let waking: Promise<boolean> | undefined;
+    queue.attachStandbyWake((destination, owed) => waking = cold.wakeStandby(destination, owed));
+    const row = await queue.create({ sourceSession: PEER_SESSION, destinationSession: SEAT_SESSION, body: "new work after upgrade" });
+    await vi.waitFor(() => expect(waking).toBeDefined());
+    expect({ woke: await waking, outcome: ledger(), launches: launchHarness.mock.calls.length },
+      JSON.stringify({ wakeLog, outcome: ledger(), events: eventBus.replayAll(0).filter(e => e.type === "restore.subset_completed") }))
+      .toEqual({ woke: true, outcome: "fresh_primed", launches: 1 });
+    await vi.waitFor(() => expect(queue.getById(row.qitemId)?.lastNudgeResult).toBe("verified"));
+    expect(ledger()).toBe("fresh_primed"); expect(launchHarness).toHaveBeenCalledTimes(1); expect(resume).not.toHaveBeenCalled();
+    expect((launchHarness.mock.calls[0]?.[1] as { resumeToken?: string }).resumeToken).toBeFalsy();
+    expect(tmux.respawnPane).toHaveBeenCalledTimes(1); expect(tmux.createSession).not.toHaveBeenCalled(); expect(tmux.killSession).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalled(); expect(sessionRegistry.getBindingForNode(implNodeId)?.tmuxPane).toBe("%1");
   });
 
   it("records the restore attempt when standby resume needs attention", async () => {
