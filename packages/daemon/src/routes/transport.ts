@@ -137,7 +137,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         }
       }
       if (resolved.code === "not_found" && destinationStatus
-        && ["missing", "archived", "hosted", "unknown"].includes(destinationStatus.status ?? "")
+        && ["missing", "archived", "hosted", "conversation", "unknown"].includes(destinationStatus.status ?? "")
         && !expectedIdentity && !body.submitOnly && !body.typeWithoutChecking) {
         // Preserve the ordinary message in the existing sender outbox. This is
         // a failed direct delivery audit, not guard-bound retention or a retry.

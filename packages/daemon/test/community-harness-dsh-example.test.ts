@@ -1,6 +1,6 @@
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { execFileSync, spawn, ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -203,6 +203,36 @@ async function fakeOpenRig(permissions: Permissions, turnReportingUnavailable = 
   return { url: `http://127.0.0.1:${address.port}`, hooks, submits, withdraws, channelRequests };
 }
 
+// Subscribe at launch time: a completed runner must not signal a stale process-group ID.
+function dshRunnerTeardown(child: ChildProcess, dir: string): () => Promise<void> {
+  let didClose = false;
+  // The stand-in inherits stderr; close proves the runner ended AND that shared pipe closed.
+  const closed = new Promise<void>((done) => child.once("close", () => { didClose = true; done(); }));
+  return async () => {
+    if (child.pid === undefined || didClose) return;
+    let permissionError: unknown;
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EPERM") permissionError = error; // Darwin can retain a zombie-only group until reaping.
+      else if (code !== "ESRCH") {
+        throw new Error(`couldn't stop the dsh runner's process group ${child.pid}; kept ${dir}`, { cause: error });
+      }
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const stuck = new Promise<"stuck">((done) => { timer = setTimeout(() => done("stuck"), 5_000); });
+    const outcome = await Promise.race([closed, stuck]);
+    clearTimeout(timer);
+    if (outcome === "stuck") {
+      if (permissionError) {
+        throw new Error(`couldn't stop the dsh runner's process group ${child.pid}; kept ${dir}`, { cause: permissionError });
+      }
+      throw new Error(`the dsh runner's stdio didn't close within 5 s of SIGKILL to its process group ${child.pid}; kept ${dir}`);
+    }
+  };
+}
+
 function start(openrig: { url: string }, env: Record<string, string> = {}, binVar = "OPENRIG_DSH") {
   const dir = mkdtempSync(join(tmpdir(), "dsh-example-"));
   const fake = join(dir, "fake-dsh.mjs");
@@ -222,26 +252,9 @@ function start(openrig: { url: string }, env: Record<string, string> = {}, binVa
   child.stdout!.on("data", (data: Buffer) => { out += data.toString(); });
   child.stderr!.on("data", (data: Buffer) => { out += data.toString(); });
   const exited = new Promise<number | null>((done) => child.on("exit", (code) => done(code)));
-  // The stand-in dsh inherits the runner's stderr, so the runner's stdio closes only once the runner has exited and the
-  // stand-in has let go of that pipe. Subscribed now, so a close before teardown isn't missed.
-  const closed = new Promise<void>((done) => child.on("close", () => done()));
+  const stop = dshRunnerTeardown(child, dir);
   cleanups.push(async () => {
-    // No pid: the runner never started, so nothing it started can be writing.
-    if (child.pid !== undefined) {
-      try {
-        process.kill(-child.pid, "SIGKILL");
-      } catch (error) {
-        // ESRCH: the group has already exited. Anything else: shutdown isn't established, so the folder is kept.
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
-          throw new Error(`couldn't stop the dsh runner's process group ${child.pid}; kept ${dir}`, { cause: error });
-        }
-      }
-      let timer: NodeJS.Timeout | undefined;
-      const stuck = new Promise<"stuck">((done) => { timer = setTimeout(() => done("stuck"), 5_000); });
-      const outcome = await Promise.race([closed, stuck]);
-      clearTimeout(timer);
-      if (outcome === "stuck") throw new Error(`the dsh runner's stdio didn't close within 5 s of SIGKILL to its process group ${child.pid}; kept ${dir}`);
-    }
+    await stop();
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   });
   return {
@@ -572,7 +585,7 @@ process.stdout.write(JSON.stringify(chunks.map((chunk) => framer.push(chunk).fil
     expect(next).toContain("Only a.txt, please.");
     expect(next).toContain("Edit a.txt");
     expect(prompts()).toHaveLength(2);
-    expect(seat.out()).toContain("Only a.txt, please.");
+    await waitFor(() => seat.out().includes("Only a.txt, please."), "the person\'s words on the runner\'s stdout");
   });
 
   // Two asks open at once: the first answer reaches the agent at once, but the seat still waits on a person for the second,
@@ -1012,5 +1025,49 @@ describe("dsh outstanding prompt ownership", () => {
     expect(peer.prepareCancellation(scope.nativeTurnId)).toBe(false);
     child.stdout.write(JSON.stringify({ id: 2, result: { stopReason: "end_turn" } }) + "\n"); await next;
     child.stdout.end(); child.stdin.end();
+  });
+});
+
+
+describe("dsh fixture teardown close proof", () => {
+  it("does not signal an already-closed launch", async () => {
+    const child = Object.assign(new ChildProcess(), { pid: 123456789 });
+    const stop = dshRunnerTeardown(child, "fixture");
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    try {
+      child.emit("close", 0, null);
+      await stop();
+      expect(kill).not.toHaveBeenCalled();
+    } finally { kill.mockRestore(); }
+  });
+
+  it("accepts EPERM only after the launch's close proof arrives", async () => {
+    const child = Object.assign(new ChildProcess(), { pid: 123456789 });
+    const stop = dshRunnerTeardown(child, "fixture");
+    const permission = Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+      queueMicrotask(() => child.emit("close", 0, null));
+      throw permission;
+    });
+    try {
+      await stop();
+      expect(kill).toHaveBeenCalledWith(-child.pid!, "SIGKILL");
+    } finally { kill.mockRestore(); }
+  });
+
+  it("keeps the fixture and original EPERM if close never arrives", async () => {
+    const child = Object.assign(new ChildProcess(), { pid: 123456789 });
+    const stop = dshRunnerTeardown(child, "fixture");
+    const permission = Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw permission; });
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const result = stop().then(() => { settled = true; return null; }, (error: Error) => { settled = true; return error; });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toMatchObject({ cause: permission, message: expect.stringContaining("kept fixture") });
+    } finally { vi.useRealTimers(); kill.mockRestore(); }
   });
 });

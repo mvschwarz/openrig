@@ -65,6 +65,8 @@ function compactWatchdogJob(job: Record<string, unknown>): Record<string, unknow
     registeredAt: job.registeredAt,
     terminalReason: job.terminalReason,
     bindingState: job.bindingState,
+    // A job whose stored spec the daemon can't use: kept in the compact list, since it's what needs fixing.
+    ...(job.invalid !== undefined ? { invalid: job.invalid } : {}),
   };
 }
 

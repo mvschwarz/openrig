@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -38,6 +38,35 @@ describe("isShippedCollectorBytes", () => {
 });
 
 describe("removeRepointedLegacyCollector", () => {
+  it("keeps a shared collector when the repointed agent's .openrig directory is a symlink", () => {
+    const root = mkdtempSync(join(tmpdir(), "shared-repointed-collector-"));
+    roots.push(root);
+    const shared = join(root, "shared");
+    const first = join(root, "first");
+    const second = join(root, "second");
+    for (const dir of [shared, first, second]) mkdirSync(dir);
+    for (const cwd of [first, second]) {
+      symlinkSync(shared, join(cwd, ".openrig"), "dir");
+      mkdirSync(join(cwd, ".claude"));
+      writeFileSync(join(cwd, ".claude", "settings.local.json"), JSON.stringify({ statusLine: {
+        type: "command", command: managedClaudeNodeCommand("node", join(cwd, ".openrig", "context-collector.cjs"), "/context", "/provider"),
+      } }));
+    }
+    const collector = join(shared, "context-collector.cjs");
+    writeFileSync(collector, "// shared collector\n");
+    const firstSettings = join(first, ".claude", "settings.local.json");
+    const previous = JSON.parse(readFileSync(firstSettings, "utf8")).statusLine.command;
+    writeFileSync(firstSettings, JSON.stringify({ statusLine: { type: "command", command:
+      managedClaudeNodeCommand("node", join(root, "state", "claude-context-collector", "context-collector.cjs"), "/context", "/provider") } }));
+
+    removeRepointedLegacyCollector(first, previous);
+
+    const secondCommand = JSON.parse(readFileSync(join(second, ".claude", "settings.local.json"), "utf8")).statusLine.command;
+    expect(collectorCommandScriptPath(secondCommand)).toBe(join(second, ".openrig", "context-collector.cjs"));
+    expect(readFileSync(collector, "utf8")).toBe("// shared collector\n");
+    expect(readFileSync(join(second, ".openrig", "context-collector.cjs"), "utf8")).toBe("// shared collector\n");
+  });
+
   it.each(["owned legacy", "relative legacy", "managed throttled", "another cwd", "instance copy", "user wrapper"])("uses only the repointed command's ownership: %s", (kind) => {
     const cwd = mkdtempSync(join(tmpdir(), "repointed-collector-"));
     roots.push(cwd);

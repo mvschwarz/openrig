@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { randomBytes } from "node:crypto";
 import { Command, InvalidArgumentError } from "commander";
-import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, DaemonResponseError, remoteDaemonClient, type DaemonResponse } from "../client.js";
+import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, DaemonResponseError, operatorAuthHeaders, remoteDaemonClient, type DaemonResponse } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard, resolveOriginSelfHostId } from "../daemon-lifecycle.js";
 import { readOpenRigEnv } from "../openrig-compat.js";
 import { sessionRigOf, isHumanSeatSessionRef, parseSessionName } from "../session-name.js";
@@ -21,6 +21,7 @@ import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "
 import { resolveSenderSession } from "../sender-identity.js";
 import { queueExportCommand } from "./queue-export.js";
 import { queueImportCommand, queueStagingCommand } from "./queue-import.js";
+import { queueTransferCommand } from "./queue-transfer.js";
 
 /**
  * `rig queue` — coordination primitive L3/inbox/outbox commands (PL-004 Phase A).
@@ -1328,6 +1329,15 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     lifecycleDeps: realDeps(),
     clientFactory: (url: string) => new DaemonClient(url),
   };
+  cmd.addCommand(queueTransferCommand(({ path, body, host }) => {
+    const deps = getDeps();
+    return withClient(deps, async local => {
+      const target = await queueHostTarget(deps, local, host, body !== undefined);
+      if ("error" in target) return { status: 400, data: target };
+      const options = { ...target.options, headers: target.remote ? target.options.headers : operatorAuthHeaders() };
+      return body === undefined ? target.client.get(path, options) : target.client.post(path, body, options);
+    }, remoteHostOf(host) !== undefined, host);
+  }));
 
   cmd
     .command("create")
@@ -1354,7 +1364,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--human-questions-file <path>", "#193: JSON array of 1-4 questions for a decision, each {id, question, options: [{id, label, recommended?}]} with 2-4 options; Slack shows them as buttons")
     .option("--evidence-ref <path>", "OPR.0.4.4.19 FR-5: pointer to the durable artifact a human judges (e.g. a PROOF.md path). Required by the daemon when the item is human-routed; optional otherwise.")
     .option("--host <id>", QUEUE_HOST_OPTION_HELP)
-    .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. Without it, nothing changes")
+    .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. Without it, work a seat gives out keeps the route of the routed work it holds, so the person still gets its questions. Naming your own address sends them to you instead. Don't do that to get a result back: ask the receiver to hand it back to you (rig queue handoff <its id> --to <you>)")
     .option("--no-nudge", "Suppress the default destination nudge (cold-queue)")
     .option("--verify", "Boundedly wait after persistence for the existing receipts: the gateway receipt for a person, or the wake result and any claim already present for a seat, plus the gateway receipt when the gateway may also post to that seat (a registered person with a pane; eligible to post, not guaranteed). Never retries the create or the wake, and never claims the message was read")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
@@ -1610,13 +1620,14 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 `(not choice dialogs) go to that conversation as tasks.`);
             } else {
               // Slice 15: the wording proven in place on real runs: check the address at each wake, first, and start the wait
-              // where the app wakes on a background command's end. Not where the openrig plugin's hooks run: they're a wake
-              // already, and the wait would be a second one for the same task (#3964).
+              // where the app wakes on a background command's end, with the openrig plugin too. #3964 left the wait out where
+              // the plugin's hooks run, to spare a second wake for the same task, but in Claude Code the hooks check only for
+              // two hours after each turn, so a later task waited for the person. A second wake costs a turn.
               console.error(`Return route: ${route}. This work's questions and its seats' prompts (not choice dialogs) come there as tasks. ` +
                 `At each wake, before anything else, check that address first: OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending,in-progress` +
                 (created.returnRouteBasis === "issued-actor" ? `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : ".") +
-                ` Where the openrig plugin's hooks run, they bring these tasks by themselves. Elsewhere, where your app wakes you when a background ` +
-                `command ends, start this wait in the background now, and again after you handle each task: ` +
+                ` Where your app wakes you when a background command ends, start this wait in the background now, and again after ` +
+                `you handle each task, with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ` +
                 `until OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`);
             }
           }
@@ -1624,6 +1635,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           const advisories = Array.isArray(created?.advisories) ? created.advisories as Array<{ code?: unknown; message?: unknown }> : [];
           for (const advisory of advisories) {
             if (status < 400 && advisory.code === "shared_channel_correspondence" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
+            // Last, after the route's own lines: a seat that named itself reads whose route this isn't.
+            if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") console.error(`Note: ${advisory.message}`);
           }
           if (opts.verify && status < 400) {
             const createdId = typeof created.qitemId === "string" ? created.qitemId : null;
@@ -2109,7 +2122,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .requiredOption("--to <session>", "Destination seat receiving the new qitem")
     .option("--body <text>", "New qitem body inline (use - to read from stdin; mutually exclusive with --body-file). Omit both to keep the source body.")
     .option("--body-file <path>", "Read the new qitem body from a file path (use - for stdin; mutually exclusive with --body). Kills the backtick-shell-corruption class.")
-    .option("--note <text>", "Transition note")
+    .option("--note <text>", "Transition note on the source row for the audit log")
+    .option("--resolution <text>", "The outcome stored on the closed source row and shown by rig queue show (requires source daemon support)")
     .option("--priority <priority>", "Override priority for the new qitem: routine | urgent | critical", queuePriorityArg)
     .option("--tier <tier>", "Override tier for the new qitem")
     .option("--tags <tags>", "Comma-separated tags for the new qitem")
@@ -2128,6 +2142,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
       body?: string;
       bodyFile?: string;
       note?: string;
+      resolution?: string;
       priority?: string;
       tier?: string;
       tags?: string;
@@ -2188,6 +2203,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           evidenceRef: opts.evidenceRef,
           ...(opts.alert ? { humanAlert: true } : {}),
           transitionNote: opts.note,
+          resolution: opts.resolution,
           priority: opts.priority,
           tier: opts.tier,
           tags,

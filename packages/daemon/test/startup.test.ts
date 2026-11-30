@@ -409,12 +409,16 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     const rename = vi.spyOn(fs, "renameSync");
     try {
       const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
-      adapter.ensureContextCollector({ cwd });
-      adapter.ensureContextCollector({ cwd });
       const dest = contextCollectorPath(OPENRIG_HOME);
+      adapter.ensureContextCollector({ cwd });
+      adapter.ensureContextCollector({ cwd });
       expect(rename).toHaveBeenCalledTimes(1);
+      // An identical instance copy is left alone; removing it makes a later poll stage a fresh copy.
+      fs.rmSync(dest);
+      adapter.ensureContextCollector({ cwd });
+      expect(rename).toHaveBeenCalledTimes(2);
       expect(rename).toHaveBeenCalledWith(expect.any(String), dest);
-      expect(copy).toHaveBeenCalledTimes(1);
+      expect(copy).toHaveBeenCalledTimes(2);
       expect(copy.mock.calls.every(call => call[1] !== dest && call[2] === fs.constants.COPYFILE_EXCL)).toBe(true);
       expect(fs.readFileSync(dest, "utf8")).toBe(fs.readFileSync(copy.mock.calls[0]![0], "utf8"));
     } finally {

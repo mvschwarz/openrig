@@ -80,6 +80,8 @@ export function removeRepointedLegacyCollector(cwd: string, command: unknown): v
   const legacy = nodePath.resolve(cwd, ".openrig", "context-collector.cjs");
   if (!script || nodePath.resolve(cwd, script) !== legacy) return;
   try {
+    // A linked .openrig can serve other seats whose settings still name this collector.
+    if (fs.lstatSync(nodePath.dirname(legacy)).isSymbolicLink()) return;
     const stat = fs.lstatSync(legacy);
     if (!stat.isFile() || stat.isSymbolicLink()) return;
     fs.unlinkSync(legacy);

@@ -275,6 +275,7 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
       exists: (p: string) => p in written,
       mkdirp: (p: string) => { dirsMade.push(p); },
       copyFile: (src: string, dest: string) => { written[dest] = `copied:${src}`; },
+      regularFileSize: (p: string) => p in written ? Buffer.byteLength(written[p]!) : null,
       homedir: "/home/tester",
     };
   }
@@ -667,9 +668,10 @@ describe("instance-owned collector provisioning", () => {
     const fsOps = {
       readFile: (p: string) => readFileSync(p, "utf8"),
       writeFile: vi.fn((p: string, text: string) => writeFileSync(p, text)),
+      regularFileSize: (p: string) => { try { const st = lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
       exists: existsSync,
       mkdirp: vi.fn((p: string) => { mkdirSync(p, { recursive: true }); }),
-      copyFile: vi.fn((src: string, dest: string) => copyFileSync(src, dest)),
+      copyFile: vi.fn(replaceFile),
     };
     const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, stateDir, collectorAssetPath: asset, fsOps });
     const dest = contextCollectorPath(stateDir);
@@ -700,6 +702,50 @@ describe("instance-owned collector provisioning", () => {
     expect(f.fsOps.writeFile).not.toHaveBeenCalled();
     expect(paths.map(p => ({ mtime: statSync(p).mtimeMs, inode: statSync(p).ino }))).toEqual(before);
     expect([readFileSync(f.dest), readFileSync(f.settings)]).toEqual(content);
+  });
+
+  it.each(["wrong size", "symlink"])("replaces an instance copy with %s unread, then verifies the regular replacement", (kind) => {
+    const f = fixture();
+    mkdirSync(dirname(f.dest), { recursive: true });
+    if (kind === "symlink") symlinkSync(f.asset, f.dest);
+    else writeFileSync(f.dest, "// stale\n");
+    const reads: string[] = [];
+    vi.spyOn(f.fsOps, "readFile").mockImplementation(p => { reads.push(p); return readFileSync(p, "utf8"); });
+    f.fsOps.copyFile.mockImplementationOnce((src, dest, options) => {
+      expect(reads).not.toContain(f.dest);
+      replaceFile(src, dest, options);
+    });
+
+    f.adapter.ensureContextCollector({ cwd: f.cwd });
+
+    expect(reads.filter(p => p === f.dest)).toHaveLength(1); // Only the guarded verification after staging.
+    expect(lstatSync(f.dest).isFile()).toBe(true);
+    expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
+    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toContain(shellQuote(f.dest));
+  });
+
+  it.each(["wrong size", "symlink", "wrong bytes", "staging failure"])("keeps legacy settings and file when the staged instance copy has %s", (kind) => {
+    const f = fixture();
+    const legacy = join(f.cwd, ".openrig", "context-collector.cjs");
+    mkdirSync(dirname(legacy));
+    writeFileSync(legacy, "// older collector\n");
+    mkdirSync(dirname(f.settings));
+    const text = JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } });
+    writeFileSync(f.settings, text);
+    const reads: string[] = [];
+    vi.spyOn(f.fsOps, "readFile").mockImplementation(p => { reads.push(p); return readFileSync(p, "utf8"); });
+    f.fsOps.copyFile.mockImplementationOnce((_src, dest) => {
+      if (kind === "staging failure") throw new Error("staging failed");
+      if (kind === "symlink") symlinkSync(f.asset, dest);
+      else writeFileSync(dest, kind === "wrong bytes" ? "x".repeat(statSync(f.asset).size) : "// stale\n");
+    });
+
+    expect(() => f.adapter.ensureContextCollector({ cwd: f.cwd })).not.toThrow();
+
+    if (kind !== "wrong bytes") expect(reads).not.toContain(f.dest);
+    expect(readFileSync(f.settings, "utf8")).toBe(text);
+    expect(readFileSync(legacy, "utf8")).toBe("// older collector\n");
+    expect(f.fsOps.writeFile).not.toHaveBeenCalled();
   });
 
   it("shares one instance copy across seats, and compares content even when mtimes match", () => {
@@ -801,7 +847,7 @@ describe("instance-owned collector provisioning", () => {
     const unreadable = {
       ...f.fsOps,
       readFile: (p: string) => { if (p === f.dest) throw new Error("EACCES"); return readFileSync(p, "utf8"); },
-      copyFile: vi.fn((src: string, dest: string) => copyFileSync(src, dest)),
+      copyFile: vi.fn(replaceFile),
     };
     const retry = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, stateDir: f.stateDir, collectorAssetPath: f.asset, fsOps: unreadable });
     expect(() => retry.ensureContextCollector({ cwd: f.cwd })).not.toThrow();
@@ -812,7 +858,7 @@ describe("instance-owned collector provisioning", () => {
     const noAsset = {
       ...f.fsOps,
       readFile: (p: string) => { if (p === f.asset) throw new Error("ENOENT"); return readFileSync(p, "utf8"); },
-      copyFile: vi.fn((src: string, dest: string) => copyFileSync(src, dest)),
+      copyFile: vi.fn(replaceFile),
       writeFile: vi.fn((p: string, text: string) => writeFileSync(p, text)),
     };
     const broken = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, stateDir: f.stateDir, collectorAssetPath: f.asset, fsOps: noAsset });
@@ -861,6 +907,7 @@ describe("provisioned collector command shell paths", () => {
       collectorAssetPath: join(import.meta.dirname, "../assets/claude-statusline-context.cjs"),
       fsOps: {
         readFile: (p) => readFileSync(p, "utf8"), writeFile: (p, text) => writeFileSync(p, text),
+        regularFileSize: (p: string) => { try { const st = lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
         exists: existsSync, mkdirp: (p) => { mkdirSync(p, { recursive: true }); }, copyFile: (src: string, dest: string) => copyFileSync(src, dest),
       },
     });
@@ -902,11 +949,12 @@ describe("re-seating the collector from a read-only asset", () => {
   afterEach(() => { rmSync(root, { recursive: true, force: true }); });
 
   /** Build a collector adapter using private real files and the supplied copy operation. */
-  function adapterFor(asset: string, copyFile: (src: string, dest: string) => void) {
+  function adapterFor(asset: string, copyFile: (src: string, dest: string, options?: { atomicOnly?: boolean }) => void) {
     return new ClaudeCodeAdapter({
       tmux: {} as TmuxAdapter, stateDir: join(root, "state"), collectorAssetPath: asset,
       fsOps: {
         readFile: (p) => readFileSync(p, "utf8"), writeFile: (p, text) => writeFileSync(p, text),
+        regularFileSize: (p: string) => { try { const st = lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
         exists: existsSync, mkdirp: (p) => { mkdirSync(p, { recursive: true }); }, copyFile,
       },
     });
@@ -958,6 +1006,7 @@ describe("re-seating the collector from a read-only asset", () => {
       tmux: {} as TmuxAdapter, stateDir, activityRelayPath: asset,
       claudeHooksManifestPath: join(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"),
       fsOps: { readFile: p => readFileSync(p, "utf8"), writeFile: (p, text) => writeFileSync(p, text),
+        regularFileSize: (p: string) => { try { const st = lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
         exists: existsSync, mkdirp: p => { mkdirSync(p, { recursive: true }); }, copyFile: replaceFile,
         statMode: p => statSync(p).mode, chmod: chmodSync },
     });

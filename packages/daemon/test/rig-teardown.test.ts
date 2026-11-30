@@ -1159,6 +1159,7 @@ describe("RigTeardownOrchestrator", () => {
         readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"),
         exists: (p: string) => fs.existsSync(p), mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
         copyFile: replaceFile, homedir: os.homedir(),
+        regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
       };
       new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, fsOps, stateDir: state, collectorAssetPath: asset })
         .ensureContextCollector({ cwd, tmuxSession: "dev@claude-rig" });

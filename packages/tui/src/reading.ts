@@ -37,8 +37,8 @@ export function referenceAction(origin: FileTarget, href: string): Action {
 export function referenceLines(text: string, origin: FileTarget): ContentLine[] {
   const links: ContentLine[] = [];
   const seen = new Set<string>();
-  for (const match of text.matchAll(/\[([^\]\n]+)\]\(<?([^\s)>]+)>?(?:\s+"[^"\n]*")?\)/g)) {
-    const href = match[2]!;
+  for (const match of text.matchAll(/\[([^\]\n]+)\]\((?:<([^<>\r\n]+)>|([^\s)<>]+))(?:\s+"[^"\n]*")?\)/g)) {
+    const href = (match[2] ?? match[3])!;
     if (seen.has(href)) continue;
     seen.add(href);
     links.push(listItem(`${match[1]} · ${/^https?:/i.test(href) ? "external URL" : href}`, referenceAction(origin, href)));

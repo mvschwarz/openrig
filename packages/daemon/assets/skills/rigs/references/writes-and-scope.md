@@ -1,0 +1,60 @@
+# What OpenRig writes, and keeping the person's scope and login
+
+SKILL.md's principle "Say what you'll run and change first" points here. Read it before setup or the first daemon start when the person wants changes kept in their project, limits a seat's access, or uses Codex.
+
+<!-- Moved verbatim from SKILL.md (main 261ff94a, lines 69-78, 80-87, 89-101, 103-112, 114-118, 120-122) when the skill was distilled into principles. "Step N" means SKILL.md's step N; "above" and "below" mean the same section as it stood there. -->
+
+Tell the person what you're about to run and why before you run it. Don't install system packages or change their
+machine without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
+already gave for that same launch counts, so don't ask twice. Starting OpenRig and a team writes files: Codex hooks and settings in
+`~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
+`~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, activity hooks in
+`.claude/settings.local.json` and a status line there unless the project already has its own, plus the team's skills
+and plugins. Unless a permission policy, a per-seat choice or (for Codex) a named profile applies, the kernel's own
+seats run with an operational default: Codex with `-s danger-full-access -a never`, and Claude Code with its file
+tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
+before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)).
+
+**If they want changes kept inside their project:** before setup or the first daemon/kernel start, name the selected
+Codex config path (`CODEX_HOME/config.toml`, default `~/.codex/config.toml`) and explain the independent writes.
+Setup adds `~/.tmux.conf`; Codex seat startup adds workspace trust and any declared config fragments, including MCP,
+even when setup was skipped or `runtime.codex.hooks_enabled` is false. That setting controls hooks, not all config
+writes. These settings can reach their other sessions using the same Codex home. Reuse a yes that already covered
+these writes; an explicit project-only request doesn't cover them. If they decline, don't launch that same path or
+remove the writes afterwards as a substitute for consent. Explain that setup has no project-only mode. A git worktree
+or project `.codex/config.toml` doesn't redirect these writes.
+
+**A seat limited to the project still needs OpenRig:** if the person wants the team's own access limited (for Codex, a
+`filesystem` list in place of the default, not `:minimal` alone), each seat sees only what that list names, and
+OpenRig adds nothing to it. The seat still has to run `rig` and reach the OpenRig home (`~/.openrig`, or their
+`OPENRIG_HOME`): without them it reports `rig: command not found` and can't read its task, ask a question, bring up a
+prompt or close its work. Say so before they choose, and include read access to the OpenRig home, the rig install
+(`@openrig/cli` under `npm root -g`) and the folder node runs from (`command -v node`). Keep network access on for the
+seat as well (the read-only sandbox never has it): `rig` talks to the OpenRig daemon on this computer, and a Codex
+sandbox without network can't reach it (seen on Linux), even with every folder listed. `rig up` and `rig up --plan`
+warn, naming what's missing, when a seat's permissions miss any of these, and the team still starts as written. After
+the team starts, check from inside one such seat that `rig whoami` returns its full identity from the daemon before you
+hand it the goal. Partial offline identity, even with exit status zero, does not prove contact. If it cannot reach the daemon, say
+so plainly and let the person choose between more access and a team that can't reach OpenRig. A warning that says read
+coverage is unverified is conditional: check `rig whoami` inside the seat before changing a policy that already works.
+
+**Keep their own login:** a team runs on the person's existing login through the home that holds it (`~/.codex` or
+their `CODEX_HOME`; for Claude Code, `~/.claude` or their `CLAUDE_CONFIG_DIR`). Keeping that home and asking once about
+these writes is how someone who wants changes kept in their project still gets a working team. Don't make a new
+`CODEX_HOME` or `CLAUDE_CONFIG_DIR` to avoid the writes, inside the project or anywhere else: a new home has no login,
+and the team can't start until someone signs it in. Never copy credentials into a new home or the project. A separate
+home helps only if they already have one that is signed in; it keeps that home's config, login and sessions together
+and doesn't relocate `~/.tmux.conf`. If they decline the writes and have no such home, say plainly that the team can't
+start here without their yes to the writes or a sign-in they choose to do, and let them choose. Don't offer a route
+that needs a new sign-in, or a large download such as a local model, without saying so first. Carry the person's scope
+constraint to the operator.
+
+**Codex individual approvals:** explain before installation that even reads may ask repeatedly during setup and
+follow-up, separately from the team's permissions. Use plain, separate commands so each request is readable.
+The one optional six-command approval offer below still applies; don't enable general network access or broaden
+other permission settings to avoid prompts. If approvals for `rig` reads are the problem, the six-command offer is the
+fix, not reading OpenRig's database file directly.
+
+When you give the person a file or a command to run in their own terminal, use a path that exists on their side. A
+file a sandboxed agent writes under `/tmp` may not exist in the person's terminal (seen with Codex), so put files the
+person needs in their project or home folder and name that path.

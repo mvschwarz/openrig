@@ -1,4 +1,5 @@
 import type { DaemonClient } from "../client.js";
+import { daemonFetch } from "../daemon-transport.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
 
 /**
@@ -79,12 +80,12 @@ export interface FollowIo {
   fetchImpl: typeof fetch;
 }
 
-export function realFollowIo(): FollowIo {
+export function realFollowIo(fetchImpl: typeof fetch = fetch): FollowIo {
   return {
     out: (line) => console.log(line),
     err: (line) => process.stderr.write(`${line}\n`),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    fetchImpl: fetch,
+    fetchImpl,
   };
 }
 
@@ -190,7 +191,7 @@ export async function followInstance(
   instanceId: string,
   opts: FollowOptions,
 ): Promise<number> {
-  const io = opts.io ?? realFollowIo();
+  const io = opts.io ?? realFollowIo(daemonFetch(client.baseUrl));
   const maxReconnects = opts.maxReconnects ?? 3;
   const pollIntervalMs = opts.pollIntervalMs ?? 3000;
   const streamConnectTimeoutMs = opts.streamConnectTimeoutMs ?? 5000;
@@ -237,6 +238,7 @@ export async function followInstance(
     const seenRows = new Set(snap.snapshot.trail.map(trailKey));
 
     let reconnectsLeft = maxReconnects;
+    let polling = false;
     // 3. Stream loop with honest degradation.
     while (true) {
       if (streamRes?.body) {
@@ -253,19 +255,18 @@ export async function followInstance(
             headers: { Accept: "text/event-stream" },
             signal: aborter.signal,
           }, { timeoutMs: streamConnectTimeoutMs, timeoutMessage: "Workflow stream connection timed out." });
-          if (retry.ok && retry.body) {
-            streamRes = retry;
-            continue;
-          }
+          if (retry.ok && retry.body) streamRes = retry;
         } catch {
           // fall through to next reconnect / poll fallback
         }
-        continue;
+        if (!streamRes) continue;
+      } else {
+        if (!polling) io.err(`stream unavailable — degrading to poll fallback every ${Math.round(pollIntervalMs / 1000)}s`);
+        polling = true;
+        await io.sleep(pollIntervalMs);
       }
-    // 4. Poll fallback — announced, never silent (the chatroom rule).
-    io.err(`stream unavailable — degrading to poll fallback every ${Math.round(pollIntervalMs / 1000)}s`);
-    while (true) {
-      await io.sleep(pollIntervalMs);
+      // A reconnected stream only carries future events. Catch up from the trace
+      // after opening it, using the same deduplication as the polling fallback.
       const poll = await fetchSnapshot(client, instanceId);
       if (!poll.ok) {
         io.out(JSON.stringify(poll.body ?? { error: "poll_failed" }, null, opts.json ? 0 : 2));
@@ -289,7 +290,6 @@ export async function followInstance(
         else io.out(`  ${glyphFor(poll.snapshot.instance.status)} workflow ${poll.snapshot.instance.status}`);
         return outcomeExitCode(poll.snapshot.instance.status);
       }
-    }
     }
   } finally {
     // Kill the SSE socket so the process exits promptly on outcome

@@ -160,6 +160,13 @@ describe("rewriteLegacyCollectorSettings", () => {
     expect(rewriteLegacyCollectorSettings(args, { cwd, stateDir })).toEqual(args);
   });
 
+  it("keeps a custom producer piped into the legacy collector byte-for-byte on continuation", () => {
+    const command = `printf '{}' | ${plainLegacy}`;
+    const args = resumedClaudeArguments({ args: ["--settings", settingsJson(command)], warnings: [] }, [], "same");
+    expect(rewriteLegacyCollectorSettings(args, { cwd, stateDir })).toEqual(args);
+    expect(rewriteLegacyCollectorCommand(command, legacy, current)).toBeNull();
+  });
+
   it("leaves arguments without a --settings value alone", () => {
     const args = ["--model", "opus", "--permission-mode", "auto"];
     expect(rewriteLegacyCollectorSettings(args, { cwd, stateDir })).toEqual(args);
@@ -171,4 +178,28 @@ describe("rewriteLegacyCollectorSettings", () => {
     expect(rewriteLegacyCollectorCommand(plainCurrent, legacy, current)).toBeNull();
     expect(rewriteLegacyCollectorCommand(`echo '${legacy}'`, legacy, current)).toBeNull();
   });
+});
+
+it("adds OpenRig's own Read grants to a captured launch with --allowedTools, just before --resume", () => {
+  const launch = { args: ["--settings", "/my rules/settings.json", "--model", "opus"], warnings: [] };
+  expect(resumedClaudeArguments(launch, [], "same", undefined, undefined, undefined, undefined, undefined, ["Read(//a/SPEC.md)", "Read(//b/LEARNED.md)"]))
+    .toEqual(["--settings", "/my rules/settings.json", "--model", "opus", "--allowedTools", "Read(//a/SPEC.md)", "Read(//b/LEARNED.md)", "--resume", "same"]);
+  // No grants, no flag; and no capture keeps the generated arguments, which carry the grants in their own --settings.
+  expect(resumedClaudeArguments(launch, [], "same")).toEqual(["--settings", "/my rules/settings.json", "--model", "opus", "--resume", "same"]);
+  expect(resumedClaudeArguments({ warnings: [] }, ["--settings", "generated", "--resume", "same"], "same", undefined, undefined, undefined, undefined, undefined, ["Read(//a/SPEC.md)"]))
+    .toEqual(["--settings", "generated", "--resume", "same"]);
+});
+
+it("a continuation adds only the Read grants its captured --allowedTools lacks, so argv doesn't grow on every continuation", () => {
+  const rules = ["Read(//a/SPEC.md)", "Read(//b/LEARNED.md)"];
+  // The running Claude was itself continued, so its argv already carries the list.
+  const continued = { args: ["--model", "opus", "--allowedTools", ...rules], warnings: [] };
+  expect(resumedClaudeArguments(continued, [], "same", undefined, undefined, undefined, undefined, undefined, rules))
+    .toEqual(["--model", "opus", "--allowedTools", ...rules, "--resume", "same"]);
+  // A rule added since that continuation still arrives, and only that one.
+  expect(resumedClaudeArguments(continued, [], "same", undefined, undefined, undefined, undefined, undefined, [...rules, "Read(//c/NOTES.md)"]))
+    .toEqual(["--model", "opus", "--allowedTools", ...rules, "--allowedTools", "Read(//c/NOTES.md)", "--resume", "same"]);
+  // Captured under the other spelling, and joined with `=`, counts too.
+  expect(resumedClaudeArguments({ args: ["--allowed-tools", rules[0]!, `--allowedTools=${rules[1]}`], warnings: [] }, [], "same",
+    undefined, undefined, undefined, undefined, undefined, rules)).toEqual(["--allowed-tools", rules[0], `--allowedTools=${rules[1]}`, "--resume", "same"]);
 });

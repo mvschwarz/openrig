@@ -35,10 +35,17 @@ command. `rig ps --nodes` shows it under "Startup details (<seat>)", and
 
 During a fresh team build, a seat can see `rosterState: "building"` in
 `rig whoami`. Once all declared seats and edges are recorded, OpenRig queues a
-roster-ready notice for each agent that started, prompting it to check again.
-The queue records the notice even when a wake cannot reach the seat; an
-unconfirmed notice appears as a launch warning. If an edge could not be recorded,
-the launch warning names it and no roster-ready notice is sent. Terminal-only seats are excluded.
+roster-ready notice for each agent that started. The notice is information only:
+`rig whoami` now shows the current peers and routes, and the row needs no claim,
+file or follow-up. The agent can close it or leave it, and the stuck sweep files
+no finding about it, pending or claimed. It does not wake the agent or send text
+to its terminal. It waits in the seat's queue (`rig queue list`; refocus lists it
+as an OpenRig notice), and `rig whoami` is current whenever the agent next reads
+it. The notice does not count as assigned work in `rig ps` or as an obligation
+for the parked-owner check.
+If the notice cannot be recorded, an unconfirmed notice appears as a launch
+warning. If an edge could not be recorded, the launch warning names it and no
+roster-ready notice is sent. Terminal-only seats are excluded.
 
 The attention codes that stop startup this way are `trust_gate`,
 `hook_trust_gate`, `update_gate`, `login_required`, `mcp_gate`,
@@ -520,6 +527,24 @@ Per harness: Claude Code's and Codex's permission choices are in the setup refer
 [setup reference](getting-started.md#move-a-seat-to-the-other-runtime).
 
 ---
+
+### Replace saved application startup text
+
+Prefer a startup file for guidance that changes regularly: adapters read its current contents when the file is eligible for delivery. An existing seat can also have application-authored `send_text` embedded in its saved startup context and its launch recipe. To replace one such action without starting the seat, first inspect its selectable positions:
+
+```bash
+rig seat set-startup-text dev-impl@my-rig --inspect
+rig seat set-startup-text dev-impl@my-rig --layer member --recipe-index 0 --context-index 2 --text-file ./replacement.txt
+rig seat set-startup-text dev-impl@my-rig --layer member --recipe-index 0 --context-index 2 --text-file ./replacement.txt --expected-revision <revision-from-preview>
+```
+
+The second command previews the old and replacement text. The last applies only if the saved context, recipe and shared rig layer still match the preview revision, then reads back the saved text. It changes only the selected seat's saved context and recipe; it does not relaunch, send to its current conversation, or change identity and queue work. An action's `applies_on` and idempotence still govern delivery. Snapshots already captured retain their own startup text; a later snapshot captures the updated context.
+
+`--inspect` lists application actions from the seat's saved context and the rig, pod and member layers of its own recipe. It omits generated identity and other platform actions. A unique action supplied by an agent/profile source or inherited shared rig layer appears as layer `context` with recipe index `0`. Its replacement is recorded for this seat; the shared source remains unchanged. At a future fresh start OpenRig matches the override against the startup actions. Recipe-resolved starts use the current source; `rig seat launch --fresh` uses the seat's saved startup context. If the override no longer matches uniquely, OpenRig keeps the replacement, uses that input text and warns. Inspection reports an override as stale when the current source cannot be matched, or as source-unverified when source resolution is unavailable. An overlapping edit is allowed and reported in preview; ambiguous overrides are skipped at start. Identical duplicate saved actions cannot be selected this way. For recipe layers, the two indexes must identify the same action. A stale revision requires a fresh preview. Inspect the saved text before retrying if the outcome of an apply is unknown.
+
+To remove a seat-only source override after its source changes, inspect its `overrideIndex`, preview `rig seat set-startup-text <seat> --clear-override --override-index <index>`, then repeat with `--expected-revision` from that preview. The earlier `--context-index` selector remains available when the saved action still identifies the override. Clearing leaves the saved context unchanged; a fresh launch resolved from the recipe uses the current source.
+
+Rig export cannot express seat-specific substitutions to shared rig, pod or source actions. Export names the affected seats as not carried; inspect those actions before importing the exported spec.
 
 ## Deterministic Configuration
 

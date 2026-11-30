@@ -249,21 +249,37 @@ Claude members can record tool rules independently, even when they share a proje
 ```yaml
 claude_permissions:
   allow: ["Bash(node lane-reader.mjs *)"]
+  ask: ["Bash(git push *)"]
   deny: ["Read(./private/**)"]
 ```
 
-This field accepts only `allow` and `deny` lists of native Claude rule strings. It is
-also supported on legacy flat Claude nodes. Other runtimes, `ask`, mode settings,
-arbitrary settings and parenthesized MCP rules are rejected. Shape validation does
-not establish support by every Claude version.
+This field accepts only `allow`, `ask` and `deny` lists of native Claude rule strings. It is
+also supported on legacy flat Claude nodes. `ask` goes into Claude's native `permissions.ask`:
+Claude checks deny rules, then ask rules, then allow rules, so a matching ask rule prompts even
+when an allow rule also matches. Which modes prompt for an ask rule, and which deny it, is
+Claude's behaviour; OpenRig records and sends the rules and doesn't verify the effect. An empty
+or absent `ask` is left out of the record, which keeps a seat without asks exactly as before.
+Other runtimes, mode settings, arbitrary settings and parenthesized MCP rules are rejected. Shape
+validation does not establish support by every Claude version.
+
+An OpenRig that reads seat rules but lacks `ask` support (such as 0.7.24) refuses to launch, fork
+or export a seat whose rules include `ask`, and refuses a spec that declares it, naming the key. An
+OpenRig from before seat rules doesn't refuse: it leaves the recorded rules out of its launches
+(see Downgrade below). Before downgrading, or before running
+such a seat from an older daemon on another machine, record its rules without `ask`:
+`rig seat set-permissions <seat> --rules <file without ask> --reason "<why>"`. The audit event
+keeps the earlier rules, asks included, so they can be recorded again after an upgrade.
 
 After composition, launches and resumes keep settings of at most 64 KiB inline, byte-identical.
 Larger JSON values go through Claude's native `--settings` file form: a content-addressed 0600
 file under OpenRig's seat-specific `state/claude-settings/` storage. OpenRig publishes the complete
 file atomically and prunes older files only when their bytes still match their digest. It keeps
 the current files and files named by captured live arguments. Continuations
-can rewrite OpenRig's own unchanged files to apply the selected auto-mode block; foreign files stay
-opaque. A failed write falls back inline with a warning naming the size and failure, never a size
+can rewrite OpenRig's own unchanged files to apply the selected auto-mode block. For a seat with
+recorded rules, cleared ones included, they also send its composed allow, ask and deny lists and the
+team or kernel default's permission hook in place of the running ones, and keep the running
+process's other permissions fields (such as `additionalDirectories`) and other hooks. Foreign files stay
+opaque, and a continuation that can't apply the rules says so. A failed write falls back inline with a warning naming the size and failure, never a size
 refusal. Rules are never truncated or dropped, and shared Claude settings are not changed.
 
 The initial spec records the rules on the stable seat. For an existing seat, put the
@@ -274,10 +290,12 @@ rig seat set-permissions dev-reader@team --rules member-rules.json --reason "Sel
 rig seat status dev-reader@team --json
 ```
 
-Choose either `--rules` or `--mode`, never both. Empty allow and deny lists clear the
+Choose either `--rules` or `--mode`, never both. Empty allow, ask and deny lists clear the
 seat's rules. Updating rules leaves the permission mode, running process and history
 unchanged; they apply at the next separately authorized managed launch or resume.
-Restore and same-seat handover read that same record. A fork copies the source's
+Restore and same-seat handover read that same record, and so does a same-conversation
+relaunch that keeps the running Claude's options, such as a provider switch: it sends the
+recorded rules instead of the permissions the running process started with. A fork copies the source's
 currently recorded rules independently, including retained-seat updates. Export
 contains the current record. An invalid or unreadable record refuses that seat's
 launch, fork or export with a repair message rather than silently omitting its denies.
@@ -426,8 +444,12 @@ The mapping accepts native `read`, `write` and `deny` values at absolute paths,
 It must be nonempty; nested subpath maps and arbitrary Codex settings are not part
 of this option. Omitted network access becomes `false`. Include the read access
 your tools and installed Codex executable need; this custom profile adds no
-workspace, temporary, queue-state, seat-folder or Git-directory write grants of
-its own. Native Codex decides whether the host can enforce the supplied rules.
+workspace, temporary, queue-state or seat-folder write grants of its own. When
+it lets the seat write its working folder, OpenRig adds a write rule for the
+seat's Git directories, the same ones a plain workspace-write seat gets through
+`--add-dir`, because Codex keeps `.git` read-only inside a writable root unless
+the profile names it. Naming a Git directory yourself, for example as `read`,
+keeps your rule and Codex's protection. Native Codex decides whether the host can enforce the supplied rules.
 Filesystem approval accepts `never` or `on-request`; the retired `untrusted`
 approval is rejected before the selection is saved.
 
@@ -545,7 +567,9 @@ Claude keeps `acceptEdits` and receives inline session settings allowing ordinar
 `rig` commands, project reads and common project test commands (for example,
 `npm test`, `pnpm test`, `pytest`, `go test` and `cargo test`). Lifecycle commands
 such as `rig up`, `rig down`, `rig restore`, `rig bundle install` and seat stop or
-handover ask through a session `PreToolUse` hook. Their literal help forms, such
+handover ask through a session `PreToolUse` hook, and so do the commands that choose
+or answer a permission (`rig seat set-permissions`, `rig seat decide-permission` and
+`rig policy apply`). Their literal help forms, such
 as `rig down --help`, `rig bundle install -h` and `rig help down`, run without
 that lifecycle prompt. Native personal, project and managed deny/ask rules still
 apply; OpenRig does not remove or override them.
@@ -687,6 +711,7 @@ pods:
 - A seat gets the rig's `env` with its own `env` laid over it, name by name.
 - The same environment is applied on first launch, on `rig up <rig-name>` restore, and to the successor of a seat handover.
 - `rig up <spec> --env KEY=VALUE` (repeatable) adds or overrides a value for one launch, except `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, which the CLI leaves out with a note (see "A seat's own account" below). A one-off value belongs to the terminal that launch creates: it stays in that terminal's environment for as long as the terminal lives, and OpenRig removes it from the tmux session's environment as soon as the terminal has started, so a terminal started later in that session does not get it. If OpenRig can't take it out, the seat keeps running and the launch warns, naming the variable and the tmux command to put it back or remove it. Until then, a terminal started later in that session would get it. A restore, a handover successor or any later launch starts from the spec's `env:` alone, so the value is not saved and does not carry forward. To keep a value, put it in `env:`. One exception to "does not carry forward", for a managed Claude seat (see below): a one-off name that the seat's spec does not declare stays on the session's list of names, `OPENRIG_SEAT_ENV_KEYS` (names only, no values), because the first launch and an in-place restart of the same terminal read that list. So if a later pane in that session gets a value for that name from the tmux server's own environment, its managed Claude launch can forward that value, where a launch without `--env` would leave it out. The first launch's one-off value itself is not passed on to that pane. This comes from reading the code and has not been measured. `--env` does not apply to `rig up <rig-name>` (a restore) or to a topology (several rigs from their own specs); the CLI refuses both. For a topology, put `env:` in each rig's spec.
+- **Daemon credentials in the launch environment.** The default scoped launch filters the daemon's own credentials from inherited values: OpenRig's activity-hook, operator bearer, terminal and relay tokens, the Slack connector's tokens, the notification target (`OPENRIG_NOTIFICATIONS_TARGET`), and the bearer variables named by a readable, parseable `hosts.yaml`. If the registry can't be read or parsed, its bearer variables aren't excluded by this filter. With `terminal.inherit_tmux_environment` on, OpenRig skips the scoped environment, so credential variables already in tmux's environment can reach a seat. Filtering the client environment when OpenRig starts a server does not remove values already held by an existing server or added later. If the scoped environment cannot be prepared, OpenRig warns that it is retaining the previous environment for that launch. For a seat that runs cross-host `rig` commands, point that host's entry at a `bearer_file` readable by the process sending the command. Don't put the token itself in the seat's `env:`: spec values travel with exports and bundles.
 - **The runtime directory, on Linux.** When the daemon runs with an absolute `XDG_RUNTIME_DIR` (usually `/run/user/<uid>`), a seat gets the same `XDG_RUNTIME_DIR`, so a tool that keeps its socket there, such as an MCP server's daemon or `gpg-agent`, works inside the seat without per-tool setup. It comes with `DBUS_SESSION_BUS_ADDRESS=disabled:`, an address that D-Bus clients refuse. sd-bus, GDBus and libdbus look for your session bus at `$XDG_RUNTIME_DIR/bus`, or start one, only when that variable is unset, so a seat doesn't find your session bus (the keyring, notifications) on its own. This is a default, not isolation: `systemctl --user` reaches your service manager through its own socket in the runtime directory, as any tool there can.
   - A seat's own value wins. Set `DBUS_SESSION_BUS_ADDRESS` in `env:` to give a seat a bus. Set `XDG_RUNTIME_DIR` there to choose the directory yourself; the seat then gets no bus address, as before, so its D-Bus clients find the bus in that directory. A name listed in tmux's `update-environment` counts as the seat's own too.
   - A shell startup file that runs in the seat's terminal can still change either name. One that sets only `XDG_RUNTIME_DIR` now leaves the seat with `disabled:`, where before its clients found your bus; set the bus address in `env:` or in that file to keep it.
@@ -729,8 +754,10 @@ The label and the absolute path are stored on the seat when the rig is created, 
 --to-account <label> --token-file <path>` stores them. Its launches run the same token step, which reads the file as
 Claude starts; a launch path that can't run it (a pane shell other than a POSIX one, for example) starts without it and
 warns. The file's contents never pass through OpenRig: validation doesn't read it, and they don't reach the spec, the
-seat's record or the launch command. A missing, empty or unreadable file doesn't refuse the spec; the seat starts on its
-config dir's stored login (or a token the daemon gives every seat) and says so. A launch also warns when a setting Claude
+seat's record or the launch command. A missing, empty or unreadable file doesn't refuse the spec; the seat starts on
+whatever credential it would otherwise receive (its config dir's stored login, a token the daemon gives every seat, or one
+in the seat's `env:`) and says so. A resume reports what the token step did as Claude started, and says when it can't tell.
+A launch also warns when a setting Claude
 Code ranks above the token would be used instead: an `apiKeyHelper`, or an outranking `env` entry in the user, project
 or local settings. Managed settings aren't inspected. `rig export` writes the seat's current reference, except for a seat
 with an account home or an API-key selection (select those again after import), so a later switch shows there, and `rig provider switch --stored-login` removes it. Only
@@ -818,9 +845,11 @@ refuses to launch if it cannot read the saved selection or the shell cannot enfo
 selection and existing subscription-login switches keep their behavior. A Claude seat using account-home mode must
 use that mode for later account changes too.
 
-User-managed provider settings can still affect authentication. After a real tool turn, check which account and billing
-identity the runtime used. Do not print tokens or the process environment. The configured home alone cannot verify the
-running account.
+User-managed provider settings can still affect authentication. After a real tool turn, check what the runtime used. For
+a login stored in the seat's home (`/login`), the seat's own `/status` shows the account that login saved. For a token
+login, Claude doesn't report which account the token belongs to (`claude auth status` says only that a token is set):
+OpenRig shows your label for it and whether the token was applied, and the account behind it is unverified. Do not print
+tokens or the process environment. The configured home alone cannot verify the running account.
 
 Before downgrading to a version without account-home switching, stop the managed seats. Select their accounts using
 that version's supported setup before resuming. Older versions ignore the saved selection and may launch with inherited
@@ -848,6 +877,12 @@ launch would use and restore's automatic periodic carry. It then prints the laun
 `rig launch <rig> <seat>` when the resume comes through the periodic carry, which naming a
 snapshot would turn off. Otherwise it refuses and changes nothing. `rig provider precheck` gives
 the same answer.
+A materialized Claude Code seat that has never launched has no conversation to resume: the switch
+saves its reference for its first launch, in the same write that checks the seat still has no
+session, records who asked (`node.claude_token_ref_changed`), and prints `rig launch <rig> <seat>`.
+A first launch that started in the meantime is left as it is. A saved label or a readable file
+isn't proof of the account: when the launch can't apply a token file, Claude starts on the login it
+would use otherwise and the launch says so.
 For Claude Code, select an API-key file, a subscription-token file, or the home's stored login:
 
 ```sh
@@ -883,6 +918,144 @@ The caller chooses subscription-first order and configures/enforces the API budg
 neither selects accounts automatically nor imposes a spending limit. Downgrade only after switching
 API-key Claude seats back to subscription credentials: older OpenRig versions cannot read the new
 credential kind correctly.
+
+### Assigning an account to a whole rig
+
+`rig provider switch` moves one seat. `rig provider assign` moves every seat of one provider in a rig to one
+account, in two steps: a plan that changes nothing, then an apply of exactly that plan. Each seat moves through the
+same switch, so it keeps its conversation the way `rig provider switch` would. The exception is `--account-home`,
+where a fresh successor takes the seat with a handover.
+
+**Accounts.** The daemon knows each account by your label and a reference on its own machine:
+
+```sh
+rig provider account add work --provider claude --token-file /home/me/keys/claude-work
+rig provider account add budget --provider claude --api-key-file /home/me/keys/claude-api
+rig provider account add team --provider codex --codex-home /home/me/.codex --login team
+rig provider account list
+rig provider account remove budget --provider claude
+```
+
+- A Claude reference is the absolute path of a file holding a subscription token or an API key. As with
+  `rig provider switch`, an API-key file must be private (0600 or 0400); a subscription token file has no mode rule, and
+  one that group or others can read is added with a warning.
+  A Codex reference is a Codex home and the name of a login saved there (`rig auth list --codex-home <home>` lists
+  them).
+- Only the reference is stored, never a credential. Adding or checking a Claude reference looks at the file's
+  permissions, not its contents, and copies nothing; the seat's own shell reads the file when Claude starts with it.
+- Adding an account checks the reference first. If the check fails, nothing is stored and the refusal says why.
+- Removing a label a rig is assigned to goes ahead with a warning naming those rigs. Their seats, the seats'
+  credentials, and the recorded assignment and results stay as they were. Status shows the reference as missing, and
+  planning or applying that label is refused until it's added again. Added again naming another reference, it's another
+  account: seats an apply put on the earlier reference aren't on it, and the next apply moves them.
+- A label is your name for a reference, not proof of the login a running seat uses.
+
+**The plan.** `rig provider assign my-rig --provider claude --account work` prints one row per seat of that provider,
+and changes nothing. The rig is named by its id, or by a name only one rig has: a name two rigs share is refused with
+both ids (`rig_ambiguous`), and nothing is done. A switch or restart reaches a seat by its session name, so a seat
+that name doesn't reach alone (another rig with the same name and member has it, or an archived one does) is refused
+with `seat_name_shared`, and no restart command is printed for it. In this run, team-dev and team-qa are running on the default login, and team-review has its own
+token file. The paths and the host id are shortened; a digest belongs to its own plan, so yours will differ:
+
+```text
+Plan a4814078dba8 on host-a: rig my-rig's claude seats to work (the token file /home/me/keys/claude-work).
+team-dev@my-rig: from the login in /home/me/.claude; precheck safe; in place: the seat is relaunched in its own pane and keeps its conversation; activity idle
+team-qa@my-rig: from the login in /home/me/.claude; precheck safe; in place: the seat is relaunched in its own pane and keeps its conversation; activity idle
+team-review@my-rig: kept (seat override): its own token file /home/me/keys/claude-own ("own"); --include-overrides moves it too
+A plan only: nothing was changed. Apply exactly this plan with: rig provider assign my-rig --provider claude --account work --apply --plan a4814078dba8
+```
+
+Applying it in the same run:
+
+```text
+Applied plan a4814078dba8 on host-a: rig my-rig's claude seats to work (the token file /home/me/keys/claude-work).
+team-dev@my-rig: switched: Relaunched team-dev@my-rig in its own pane on its own token ("work"), resuming its conversation. Work in flight when it stopped didn't carry over.
+team-qa@my-rig: switched: Relaunched team-qa@my-rig in its own pane on its own token ("work"), resuming its conversation. Work in flight when it stopped didn't carry over.
+team-review@my-rig: unchanged: kept (seat override): its own token file /home/me/keys/claude-own ("own")
+Each result is reported on its own: nothing was rolled back or retried.
+```
+
+The rows read like this:
+- **A seat that would change** shows its configured account, the switch's precheck verdict, how it keeps its
+  conversation, and what it's doing now, as `rig ps` reads it. A busy seat is noted, not refused: a switch interrupts
+  work in flight, including background commands. A Claude seat that was already switched in place reads its activity
+  as unknown until its next fresh launch: that relaunch keeps an earlier occupant generation, so its hooks aren't
+  counted (#3677).
+- **`unchanged`** means the seat is already on the account. One on a Codex home the plan switches restarts with it:
+  the row says so, and shows what the seat is doing.
+- **`kept (seat override)`** means the seat has its own choice of account: its own token or API-key file, its own home,
+  or a saved login in the Codex seat registry. It's kept unless you add `--include-overrides`. A seat you bring in that
+  way that's already on the account follows the assignment from then on.
+- **Seats of the other runtime** are listed as not affected.
+
+Codex seats have two extra cases:
+- **In place, on Linux and macOS only.** A Codex seat switches in place by changing its Codex home's active login, so every seat
+  on that home moves with it. The plan lists each home's seats: this rig's "would restart", and a seat in another rig
+  shows the `rig seat restart` it would need, whatever its rig is named. Elsewhere the row reads "unsupported in place".
+- **To a prepared home.** `--account-home <dir>` moves the seats that aren't on the account yet to that home instead,
+  as fresh successors with a handover. A seat already on the account's own saved login stays where it is. Nothing falls back to this by itself. A successor uses the login active in that home, which isn't checked
+  against the account: the plan, the result and status say so.
+
+**Applying it.** `--apply --plan <digest>` computes the plan again, and refuses without changing anything unless it's
+still the plan you reviewed. A seat's activity changing doesn't count as a change. Only one apply runs for a rig at a
+time. Seats move one at a time, and each gets one result:
+
+| Result | Meaning |
+|---|---|
+| `unchanged` | Already on the account, or kept as an override. |
+| `switched` | Moved to the account. A running seat was relaunched or restarted on it. A stopped Claude seat has the reference saved for its next launch. A Codex seat's move is confirmed at its next tool turn. The detail says when a token hasn't taken effect yet. |
+| `pending-successor` | Moved to the prepared home, where a fresh successor took the seat with a handover. |
+| `unsupported` | Can't move in place here, for example a Codex seat that isn't on Linux or macOS. |
+| `failed-before-effect` | Refused or failed before changing anything, including a seat whose precheck was unsafe (unless another seat then switched its Codex home: that's `unknown`, with its restart command). |
+| `unknown` | Something may have changed. The result names the command that recovers or checks it. |
+
+- **A failure doesn't stop the others.** Nothing is rolled back or retried.
+- **After an unknown on a Codex home,** that home's remaining seats are skipped: when the switch of the home itself
+  ends unknown, its login isn't known. A seat whose restart on a switched home doesn't confirm is unknown on its own,
+  and the home's other seats still restart, because the home's login is known.
+- **Seats in another rig** on a switched home are listed with their restart command, never restarted.
+- **A home switched again while its seats restart** (by another rig's apply, or `rig provider switch`): a seat restarted
+  after that switch, or during it, is `unknown` with its restart command, not `switched`. Only this daemon's switches
+  are seen; a `rig auth switch` run by hand isn't.
+- **Each result is stored as it lands,** with what the seat was doing when it was reached. Status `--json` shows it as
+  `applied.activity`.
+- **The rig's assignment** (label, reference, who asked, when) is stored with the first seat that's on the account or
+  may be. An apply where every seat was refused leaves the rig's earlier assignment as it was.
+- **The CLI waits about 120 seconds** for each seat that changes or restarts. If it times out, the apply may still be
+  running: don't run it again, and read the plan to see each seat's result.
+- **The exit code** is 1 when any seat's result is `failed-before-effect` or `unknown`. `unchanged` and `unsupported`
+  results leave it at 0.
+
+**Status.** `rig provider status` shows each Claude and Codex seat against its rig's assignment, beside its configured
+account. In `--json` this is `assignment` on each `bindings` row, and on each `seatAccounts` row when usage windows are on. A seat's state is one of:
+- **follows:** configured as the assigned account, or still as this assignment's apply left it. A Codex seat with no
+  login of its own reads "still as the apply of `<label>` left its home". The login active in that home isn't read,
+  so a later switch there isn't seen, whether by `rig auth switch`, `rig provider switch`, or another rig's apply on
+  the same home. Status still reads follows, and applying the assignment again doesn't move the seat; the plan says
+  so on its row. Move it with `rig provider switch --seat`.
+- **override:** configured with its own choice of another account.
+- **not applied:** the rig has an assignment, but the seat isn't on it yet. Its last result says why; a seat no apply
+  has reached yet has none.
+- **no assignment:** the rig has none for that provider.
+
+When the assigned label has been removed, `referenceMissing` is set and status says the reference is missing. With no
+reference to compare a seat's configuration with, a seat follows only when it's still as an apply of that label left it.
+
+"Configured" and "applied" describe what the seat's next launch uses and what an apply reported. They aren't proof of
+the login a running session uses.
+
+**Other machines.**
+- `--host <id>` runs `rig provider account`, `assign` or `status` on that registered machine over its SSH entry. The
+  rig, the labels and the paths are that machine's.
+- A lost connection during an add, a remove or an apply is reported as an unknown outcome, naming the read that checks
+  it.
+- `rig provider status --all-hosts` (or `--hosts`) shows each HTTP host's seats with their assignments. An SSH entry
+  there points at `rig provider status --host <id>`.
+
+**What it doesn't do.**
+- It doesn't sign in, or create or copy credentials. Signing in on another machine is tracked in #3628.
+- It doesn't assign seats added to the rig later: run the assignment again.
+- A Codex seat moves in place only on Linux and macOS.
 
 ### Choosing the Claude instruction file
 
@@ -950,7 +1123,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `codex_permissions` | mapping | no | — | Codex-only sandbox and approval envelope, emitted as explicit flags on every managed launch and resume; see [per-member Codex permissions](#per-member-codex-permissions). |
 | `claude_token` | mapping | no | — | Claude-only `{ label, file }`: the seat's own subscription token file, by absolute path, used from its first launch; see "A seat's own subscription token" under [launch environment](#launch-environment). |
 | `runtime` | string | yes | — | Agent runtime. Current supported values: `claude-code`, `codex`, `pi`, `omp`, `terminal`, `stub`. `stub` is a deterministic test harness, not an agent: a Node runner in the seat's tmux pane goes through the normal launch, skill projection, startup-file and readiness path, follows `<cwd>/.openrig/stub/script.json` when present, and calls no model. See "What a stub can and cannot prove" in `docs/as-built/test-layers.md`. |
-| `cwd` | string | yes | — | Working directory for the agent. A relative path resolves against the rig root (the directory containing the rig spec). If that path exists as written, it is used. Otherwise a leading `~` or `~/` expands to the home directory (`~user` does not) and `$VAR` / `${VAR}` expand from the daemon host's environment; a relative result still resolves against the rig root. A reference to an unset variable stays as written, so the cwd is that literal path and works only if it exists. Use `"."` for the rig root itself. Can be overridden at launch time with `rig up --cwd`. A cwd inside the OpenRig installation fails preflight unless `--cwd` is given. Editing this declaration does not update an existing seat; use [`rig seat set-cwd`](agent-startup-guide.md#change-an-existing-seats-working-directory) to save its future launch directory. |
+| `cwd` | string | yes | — | Working directory for the agent. `${project:<id>}/relative/path` (or `${project:<id>}` for its root) resolves against that named project in the workspace catalog, in any rig spec. A missing, ambiguous or malformed project reference reports a preflight error; register or correct the project, or supply `--cwd`. Bundles that carry the named project preview its destination and register it before launch ([member working directories in a carried project](rig-bundle.md#member-working-directories-in-a-carried-project)). A relative path resolves against the rig root (the directory containing the rig spec). If that path exists as written, it is used. Otherwise a leading `~` or `~/` expands to the home directory (`~user` does not) and `$VAR` / `${VAR}` expand from the daemon host's environment; a relative result still resolves against the rig root. A reference to an unset variable stays as written, so the cwd is that literal path and works only if it exists. Use `"."` for the rig root itself. Can be overridden at launch time with `rig up --cwd`. A cwd inside the OpenRig installation fails preflight unless `--cwd` is given. Editing this declaration does not update an existing seat; use [`rig seat set-cwd`](agent-startup-guide.md#change-an-existing-seats-working-directory) to save its future launch directory. |
 | `label` | string | no | — | Human-readable member name. Shown in UI when present. |
 | `model` | string | no | — | Model override. Runtime-specific (e.g., `claude-opus-4-6` for Claude Code). |
 | `effort` | string | no | — | Reasoning effort override, trimmed. Claude gets `--effort`, Codex `-c model_reasoning_effort=…`, Pi `--thinking` (see "Pi" below). A non-string value is ignored with an advisory. |
@@ -959,7 +1132,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `launch_wrapper` | string[] | no | — | Local `pi`, `codex`, `claude-code` and community-harness members; runner presets must declare wrapper support. Literal argument prefix applied to the native executable and its arguments on fresh launch, relaunch, rebuild, resume, fork, restore and handover; `[]` explicitly clears a stored wrapper when re-applying an authored spec, while omitting the key leaves an existing seat's stored choice unchanged. See [Launch wrapper](#launch-wrapper-runtime-pi-and-codex). |
 | `process_limits` | map | no | — | Linux/systemd hosts only, opt-in for this seat, each key on its own. `{ tasks_max: N }` (an integer from 1 to 4194304) and `{ memory_max: <size> }` (an integer number of bytes, or `<n>K`, `M`, `G` or `T`, base 1024; a whole number of MiB up to 2^53 − 2^20 bytes) put the seat's own processes in a systemd user scope of their own with `TasksMax=N` and `MemoryMax=<bytes>`; both keys together share that one scope. The other seats, the daemon and the terminal server stay outside it. Applies to the seat's new launches; a fresh launch the host can't cap is not started, and a recovery goes ahead with a warning. Any other key (a CPU limit) is refused. `{}` clears the stored limits when re-applying an authored spec, a mapping replaces them whole, and omitting the key leaves them unchanged. Valid on terminal members too. See [Process limits](#process-limits-linuxsystemd). |
 | `statusline_throttle` | integer | no | — | Claude members only, opt-in. Runs OpenRig's context collector from the status line at most once every N seconds (1 to 120); `0` clears a stored throttle when re-applying an authored spec, while omitting the key leaves it unchanged. Also settable with `rig seat set-statusline-throttle`. See [Status line throttle](#status-line-throttle-runtime-claude-code). |
-| `pool` | map | no | — | Makes this member the model of a seat pool: `{ max: N, … }`. Stored and validated; it has no runtime effect until the seat pool job is armed. Anything wrong inside the block is an advisory and the block is not used; the spec stays valid. `{}` clears a stored block when re-applying an authored spec, while omitting the key leaves it unchanged. A daemon from 0.7.18 or earlier refuses a spec with this key. See [Seat pool](#seat-pool-pool). |
+| `pool` | map | no | — | Makes this member the model of a seat pool: `{ max: N, … }`. Stored, validated, and acted on by the member's `seat-pool` watchdog job ([Seat pools](seat-pools.md)). Anything wrong inside the block is an advisory and the block is not used; the spec stays valid. `{}` clears a stored block when re-applying an authored spec, while omitting the key leaves it unchanged. A daemon from 0.7.18 or earlier refuses a spec with this key. See [Seat pool](#seat-pool-pool). |
 | `permission_policy` | string | no | — | Member-level permission policy; overrides the rig's. Not valid on terminal members. |
 | `env` | map | no | — | Launch environment for this seat, laid over the rig's `env`. Same rules as the rig-level field. Valid on terminal members too. See "Launch environment" below. |
 | `agent_file` | string | no | — | Claude members only. A Claude agent definition (a `.md` file with `name` in its frontmatter) for this seat. It's copied into the seat's own storage and launched as `--agent openrig:<name>`. A path beside the spec: no `..`, not absolute. |
@@ -1504,9 +1677,11 @@ members:
       dispatch_tag: role:impl
       cwd_template: /work/{rig}/{slot}
       drain: false
+      dispatch_guard: [/usr/local/bin/pool-guard, --strict]
 ```
 
-Stored and validated; it has no runtime effect until the seat pool job is armed.
+Stored and validated on the model member's seat; the daemon keeps one `seat-pool` watchdog job for it, which moves the
+model's waiting rows to free pool agents, adds agents and drains idle ones. See [Seat pools](seat-pools.md).
 
 | Field | Type and bounds | Default | Meaning |
 |-------|-----------------|---------|---------|
@@ -1517,7 +1692,8 @@ Stored and validated; it has no runtime effect until the seat pool job is armed.
 | `cooldown_s` | whole number, 0 or more | `60` | The gap between two add or drain steps. |
 | `dispatch_tag` | non-empty string | none: every row to the model | Move only the model's rows that carry this tag. |
 | `cwd_template` | absolute path; only `{rig}` and `{slot}` | none: the model's folder | Each pool agent's working folder, with `{rig}` and `{slot}` filled in. `{slot}` is optional: without it the agents share one folder. |
-| `drain` | `true` or `false` | `false` | Empties the pool. |
+| `drain` | `true` or `false` | `false` | Empties the pool: each agent is drained once it is free and has sat idle `idle_grace_s`. See [Seat pools](seat-pools.md). |
+| `dispatch_guard` | non-empty list of non-empty strings; the first an absolute path | none: no guard | A command, with its own arguments, asked once per planned move; exit 75 vetoes that move. See [Seat pools: the dispatch guard](seat-pools.md#the-dispatch-guard). Never a shell string. |
 
 - **Validation:** whatever is wrong inside the block is an advisory, never a spec error, reported as
   `<pod>.<member> pool.<field>: <reason>; pool not used`: a wrong type, a value out of bounds, `max` below `min`, a
@@ -1527,6 +1703,8 @@ Stored and validated; it has no runtime effect until the seat pool job is armed.
   seat replaces a stored block whole, clears it with `pool: {}` and leaves it unchanged when the key is absent. A block
   that can't be used is stored as written (as JSON: a number JSON can't hold, such as `.inf` or `.nan`, is stored as
   `null`, still unusable), with its error, rather than clearing the one before; it is not a removal.
+  A `dispatch_guard` written as one string (`"/usr/local/bin/pool-guard --strict"`), an empty list, a list item that
+  isn't non-empty text, or a command that isn't an absolute path is an advisory like the others.
   A fresh launch of the seat from its recorded launch keeps the stored block.
 - **Export and bundles:** `rig spec export` leaves the pool's agents out and writes the model member with its block;
   an edge touching a pool agent is left out and named in a "Not carried" line. `rig bundle create` doesn't count pool
@@ -1678,18 +1856,37 @@ Rig names resolve only among unarchived rigs, and an ambiguous name requires an
 explicit ID. These commands target the local daemon, as `rig add` does.
 
 Managed Claude compaction also uses the delegation parent for two diagnostic notices: repeated
-unsent preparation attempts and repeated restore-delivery failures. If the seat has no recorded
+automatic preparation attempts that end without `/compact` (three for one occupant, whether the
+request was never delivered or was delivered and no complete restore map followed) and repeated
+restore-delivery failures. If the seat has no recorded
 parent session (including when it is outside the recorded topology), these notices go to the
 configured registered human operator, or the default registered person when no operator is set.
-If no registered person can be selected, OpenRig creates no notice rather than inventing a
-destination: `rig compact <seat> --state` reports a restore-delivery notice failure, while a
-preparation notice is tried again on later polls. A parent is the source of a `delegates_to` edge
+If no registered person can be selected, they go to the receiving agent (`agents.operator_session`,
+else the kernel operator seat when this host has one), and the notice says it is a receiver fallback,
+not the person's selection. With neither, OpenRig creates no notice rather than inventing a
+destination: `rig compact <seat> --state` reports a restore-delivery notice failure, and for a
+preparation notice its `preparationNotice` reads `not_addressed` with the reason; later polls try
+again. A parent is the source of a `delegates_to` edge
 to the seat; declare one when an agent should receive these notices. With multiple parents, the
 parent session with the latest creation time is selected; `escalates_to` is not used for these
 notices. The restore-delivery notice to a person omits local paths and
 points to `rig compact <seat> --state` on the host; the preparation notice includes its state-file
-evidence reference and attempt details. Treat these notices and any chat relay accordingly. Existing
-notices retain their destination when the topology changes.
+evidence reference and attempt details, the latest context sample, the seat's newest complete restore
+map and the existing recovery choices (to a person, without local paths). Treat these notices and any
+chat relay accordingly.
+
+A recipient must be able to act. A parent or receiving agent whose own managed compaction OpenRig has
+recorded as failing (its own preparation notice's run: three automatic attempts ended without
+`/compact` for its current occupant, its usage still above the threshold) is passed over, with that
+named, for the next route. A notice already with an agent that becomes unable this way moves, as the
+same row with its history, to the next capable recipient: a pending notice with a wake, a claimed one
+without. Unknown or unread capacity is not inability. When no capable recipient resolves, the notice
+stays with the first agent the route reached and says plainly that no capable recipient was
+established. The notices an unable agent holds are re-checked on each of its polls, with or without
+a fresh usage sample and also when nobody can receive its own notice, so a capable recipient chosen
+later takes them at the next poll; once
+the agent can act again, the ones it kept stop saying that no capable recipient was established.
+Otherwise existing notices keep their destination when the topology changes.
 
 A `delegates_to` edge also decides routing. A seat's stuck-row findings and recovery go to its most
 recently started parent. A person's top-level Slack message in the rig's mapped channel goes to the rig's

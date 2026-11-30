@@ -336,6 +336,9 @@ export class WatchdogPolicyEngine {
   /** #3643: the quiet decisions per job since this engine started. They write no history row or event. */
   private readonly quietCounts = new Map<string, { total: number; byReason: Record<string, number>; lastReason: string }>();
   private readonly quietSince: string;
+  /** Jobs whose stored spec can't be read or used, with the spec it was found in. In memory, like the quiet counts: a
+   *  restart reports each one once more. */
+  private readonly invalidSpecs = new Map<string, WatchdogInvalidSpec & { specYaml: string }>();
 
   constructor(deps: WatchdogPolicyEngineDeps) {
     this.jobsRepo = deps.jobsRepo;
@@ -375,6 +378,27 @@ export class WatchdogPolicyEngine {
       byReason: { ...count?.byReason },
       lastReason: count?.lastReason ?? null,
     };
+  }
+
+  /** Note that this job's stored spec failed to parse or evaluate. "new" the first time for this spec (the caller reports
+   *  it), "known" after that, and null when the error isn't a spec problem. Nothing is stopped or changed: it's retried. */
+  noteInvalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">, err: unknown): "new" | "known" | null {
+    const problem = watchdogSpecProblem(err);
+    if (!problem) return null;
+    const known = this.invalidSpecs.get(job.jobId);
+    if (known && known.specYaml === job.specYaml && known.code === problem.code && known.field === problem.field) {
+      known.count += 1;
+      return "known";
+    }
+    this.invalidSpecs.set(job.jobId, { ...problem, since: this.now().toISOString(), count: 1, specYaml: job.specYaml });
+    return "new";
+  }
+
+  /** The job's spec problem, while its stored spec is still the one it was found in. */
+  invalidSpec(job: Pick<WatchdogJob, "jobId" | "specYaml">): WatchdogInvalidSpec | null {
+    const known = this.invalidSpecs.get(job.jobId);
+    if (!known || known.specYaml !== job.specYaml) return null;
+    return { code: known.code, field: known.field, message: known.message, since: known.since, count: known.count };
   }
 
   private countQuiet(jobId: string, reason: string): void {
@@ -540,6 +564,8 @@ export class WatchdogPolicyEngine {
     };
 
     const outcome = this.resolveQueueWait?.({ jobId: job.jobId }) ?? await policy.evaluate(policyJob);
+    // The spec parsed and the policy accepted it, so a problem noted earlier no longer stands.
+    this.invalidSpecs.delete(job.jobId);
 
     // Stop, park completion or seat handover may retire the job while its policy awaits I/O.
     // Discard every outcome before it can deliver or overwrite the retirement's state.
@@ -969,7 +995,10 @@ export class WatchdogPolicyEngine {
         evaluationNotes:
           delivery.error !== undefined
             ? { ...receiptNotes, deliveryReason: delivery.error }
-            : delivery.status === "retained" ? { ...receiptNotes, outboxIds: delivery.outboxIds ?? [], retainedNotDelivered: true } : receiptNotes ?? null,
+            // A held reminder names what held it: the transport's own reason, or `unknown` where the path that held it
+            // returned none (never inferred). skipReason stays `typing_guard_retained`, which readers match.
+            : delivery.status === "retained" ? { ...receiptNotes, outboxIds: delivery.outboxIds ?? [], retainedNotDelivered: true,
+              retainedReason: delivery.transportReason ?? "unknown" } : receiptNotes ?? null,
       });
       if (delivery.occurrenceTracked) this.eventBus.withNotifyEnvelope(account);
       else account();
@@ -1050,6 +1079,25 @@ export function watchdogJobTarget(
     : (specTarget ?? { session: job.targetSession });
 }
 
+/** A stored job the daemon can't use: `spec_invalid` when its spec doesn't parse, `policy_spec_invalid` when its policy
+ *  refuses it. `since` is when this daemon first found it in the current spec; `count` is the evaluations that found it. */
+export interface WatchdogInvalidSpec {
+  code: "spec_invalid" | "policy_spec_invalid";
+  field: string | null;
+  message: string;
+  since: string;
+  count: number;
+}
+
+/** The spec problem an evaluation threw, or null for any other error. */
+export function watchdogSpecProblem(err: unknown): Pick<WatchdogInvalidSpec, "code" | "field" | "message"> | null {
+  if (!(err instanceof Error)) return null;
+  const { code, field, details } = err as Error & { code?: unknown; field?: unknown; details?: { field?: unknown } };
+  if (code !== "spec_invalid" && code !== "policy_spec_invalid") return null;
+  const named = typeof field === "string" ? field : typeof details?.field === "string" ? details.field : null;
+  return { code: code as WatchdogInvalidSpec["code"], field: named, message: err.message };
+}
+
 /** Parse the operator-authored watchdog YAML before it reaches persistence. */
 export function parseWatchdogSpec(specYaml: string): {
   target: { session: string } | null;
@@ -1071,12 +1119,12 @@ export function parseWatchdogSpec(specYaml: string): {
 
   const rawMessage = parsed["message"];
   if (rawMessage !== undefined && rawMessage !== null && typeof rawMessage !== "string") {
-    throw new WatchdogJobsError("spec_invalid", "watchdog spec field 'message' must be a string");
+    throw new WatchdogJobsError("spec_invalid", "watchdog spec field 'message' must be a string", { field: "message" });
   }
 
   const rawContext = parsed["context"];
   if (rawContext !== undefined && rawContext !== null && !isRecord(rawContext)) {
-    throw new WatchdogJobsError("spec_invalid", "watchdog spec field 'context' must be a mapping");
+    throw new WatchdogJobsError("spec_invalid", "watchdog spec field 'context' must be a mapping", { field: "context" });
   }
   const context = isRecord(rawContext) ? rawContext : {};
   if (
@@ -1084,7 +1132,7 @@ export function parseWatchdogSpec(specYaml: string): {
     context["message"] !== null &&
     typeof context["message"] !== "string"
   ) {
-    throw new WatchdogJobsError("spec_invalid", "watchdog spec field 'context.message' must be a string");
+    throw new WatchdogJobsError("spec_invalid", "watchdog spec field 'context.message' must be a string", { field: "context.message" });
   }
 
   const rawTarget = parsed["target"];
@@ -1096,6 +1144,7 @@ export function parseWatchdogSpec(specYaml: string): {
       throw new WatchdogJobsError(
         "spec_invalid",
         "watchdog spec field 'target' must be a session string or mapping with string 'session'",
+        { field: "target" },
       );
     }
     target = { session: rawTarget["session"] };

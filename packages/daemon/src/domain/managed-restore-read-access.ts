@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { runningShippedSpecsRoot } from "./builtin-startup-files.js";
 
 export interface RestoreReadContext {
   openrigHome: string | null | undefined;
@@ -10,10 +11,39 @@ export interface RestoreReadContext {
   extraInstructionFile?: string | null;
   /** `policies.claude_compaction.preparation_root`: where restore maps go instead of the home's, when set. */
   preparationRoot?: string | null;
+  /** `workspace.root`: the work tree whose chain files (SPEC, NOTES, PROGRESS) the restore reads. */
+  workspaceRoot?: string | null;
+  /** `topology.root`: the topology tree whose chain files (LEARNED, and the seat's recap and maps) the restore reads. */
+  topologyRoot?: string | null;
 }
 
-/** The two compaction settings a launch passes so the restore can read the files they name. */
-export type RestoreReadPolicy = Pick<RestoreReadContext, "extraInstructionFile" | "preparationRoot">;
+/** The settings a launch passes so the restore can read the files they name. */
+export type RestoreReadPolicy = Pick<RestoreReadContext, "extraInstructionFile" | "preparationRoot" | "workspaceRoot" | "topologyRoot">;
+
+/** The chain files a managed restore reads (its skill's own reading list, and the refocus trace it consumes), at the
+ *  places they live: the work chain from the workspace root down to a slice, and the topology chain from its root to
+ *  this seat's folder. Only these names, in these places, and only this seat's topology folder. */
+function chainFileReads(context: RestoreReadContext): string[] {
+  const work = ["SPEC.md", "NOTES.md", "PROGRESS.md"];
+  const reads = context.workspaceRoot
+    ? spellings(context.workspaceRoot).flatMap(ws => work.flatMap(name => [`${ws}/${name}`, `${ws}/missions/*/${name}`,
+      `${ws}/missions/*/slices/*/${name}`]))
+    : [];
+  if (!context.topologyRoot) return reads;
+  // A session `<seat>@<rig>` has its folder at rigs/<rig>/seats/<seat>.
+  const at = context.session.lastIndexOf("@");
+  const name = (part: string) => part.replace(/[^a-zA-Z0-9_.-]/g, "_");
+  for (const topo of spellings(context.topologyRoot)) {
+    reads.push(`${topo}/LEARNED.md`);
+    if (at <= 0 || at === context.session.length - 1) continue;
+    const rig = `${topo}/rigs/${name(context.session.slice(at + 1))}`, folder = `${rig}/seats/${name(context.session.slice(0, at))}`;
+    reads.push(`${rig}/LEARNED.md`, ...["LEARNED.md", "RECAP.md", "RESTORE-MAP-*.md", "RESTORED-*.md"].map(file => `${folder}/${file}`));
+  }
+  return reads;
+}
+
+/** A preparation attempt's map, and the RESTORED note a restore writes beside it, which the next restore reads. */
+const attemptFiles = (folder: string) => [`${folder}/*/RESTORE-MAP.md`, `${folder}/*/RESTORED-*.md`];
 
 /** The configured extra instruction file as the restore request names it: trimmed, or none when blank. The enforcer's
  *  resolver reads the setting through this too, so the grant and the request name the same file. */
@@ -58,7 +88,7 @@ export function compactionPacketLaunchEnv(args: readonly string[], context: { op
 const PREVIOUS_PACKET_ROOT = "/tmp/claude-compaction-restore";
 
 // These are permission patterns, not shell arguments. Keep literal path components
-// literal; only the attempt/timestamp segment below is a wildcard.
+// literal; the attempt/timestamp segment and the packaged Markdown subtree below are wildcards.
 function literalPath(value: string): string {
   return value.replaceAll(path.sep, "/").replace(/[\\*?\[\]()!{}]/g, "\\$&");
 }
@@ -87,9 +117,28 @@ function spellings(value: string): string[] {
  * Arbitrary operator-selected sources keep their ordinary permission checks. */
 export function withManagedRestoreReads(args: string[], context: RestoreReadContext): string[] {
   if (!context.openrigHome) return args;
+  const at = args.indexOf("--settings");
+  const settings = at < 0 ? {} : JSON.parse(args[at + 1]!);
+  const permissions = settings.permissions ?? {};
+  const allow = [...new Set([...(permissions.allow ?? []), ...managedRestoreReadRules(context)])];
+  const value = JSON.stringify({ ...settings, permissions: { ...permissions, allow } });
+  return at < 0 ? [...args, "--settings", value]
+    : [...args.slice(0, at + 1), value, ...args.slice(at + 2)];
+}
+
+/** OpenRig's own Read grants for a managed restore, as permission rules: the files the restore reads and this conversation's
+ *  packet files. A launch merges them into its one settings value (above). A continuation, which keeps the running Claude's
+ *  own arguments, adds them with --allowedTools instead (resumedClaudeArguments), so a seat whose Claude started before a
+ *  grant existed gets it too. None without an OpenRig home. */
+export function managedRestoreReadRules(context: RestoreReadContext): string[] {
+  if (!context.openrigHome) return [];
   const seat = context.session.replace(/[^a-zA-Z0-9_.@-]/g, "_");
   const extra = postCompactExtraSetting(context.extraInstructionFile);
   const files = [
+    // A restore map may name its original installed role file, else the restore stops at a native Read prompt. Read the
+    // package's own Markdown specs, the root seats' role paths are re-anchored to (runningShippedSpecsRoot), without moving
+    // that file or changing saved maps; native deny/ask still wins, and no other install files or writes are granted.
+    ...spellings(runningShippedSpecsRoot()).map(root => `${root}/**/*.md`),
     ...spellings(context.openrigHome).flatMap(home => [
       `${home}/compaction/restore-pending/${seat}.json`,
       `${home}/plugins/openrig-core/skills/refocusing/SKILL.md`,
@@ -97,12 +146,13 @@ export function withManagedRestoreReads(args: string[], context: RestoreReadCont
       `${home}/compaction/post-compact-extra/${seat}.md`,
       // The generic extra the restore falls back to without a per-seat one; named even before it exists, so granted always.
       `${home}/compaction/post-compact-extra.md`,
-      `${home}/compaction/preparation/${seat}/*/RESTORE-MAP.md`,
+      ...attemptFiles(`${home}/compaction/preparation/${seat}`),
     ]),
-    ...spellings(context.cwd).map(cwd => `${cwd}/.openrig/compaction/preparation/${seat}/*/RESTORE-MAP.md`),
+    ...spellings(context.cwd).flatMap(cwd => attemptFiles(`${cwd}/.openrig/compaction/preparation/${seat}`)),
     // The exact file, where it's named and where it resolves (a symlink at the file itself included).
     ...(extra ? spellings(extra) : []),
-    ...(context.preparationRoot ? spellings(context.preparationRoot).map(root => `${root}/${seat}/*/RESTORE-MAP.md`) : []),
+    ...(context.preparationRoot ? spellings(context.preparationRoot).flatMap(root => attemptFiles(`${root}/${seat}`)) : []),
+    ...chainFileReads(context),
   ];
   // Fresh/fork launches know their own UUID. Never grant the fork parent's or
   // another seat's packet directory; a legacy name is not a packet identity.
@@ -114,11 +164,5 @@ export function withManagedRestoreReads(args: string[], context: RestoreReadCont
       }
     }
   }
-  const at = args.indexOf("--settings");
-  const settings = at < 0 ? {} : JSON.parse(args[at + 1]!);
-  const permissions = settings.permissions ?? {};
-  const allow = [...new Set([...(permissions.allow ?? []), ...files.map(file => `Read(/${file})`)])];
-  const value = JSON.stringify({ ...settings, permissions: { ...permissions, allow } });
-  return at < 0 ? [...args, "--settings", value]
-    : [...args.slice(0, at + 1), value, ...args.slice(at + 2)];
+  return [...new Set(files.map(file => `Read(/${file})`))];
 }

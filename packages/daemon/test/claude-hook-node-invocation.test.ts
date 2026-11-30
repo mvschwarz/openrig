@@ -32,6 +32,7 @@ function fixture() {
     claudeHooksManifestPath: path.resolve(path.dirname(relay), "../claude.json"),
     fsOps: {
       readFile: p => fs.readFileSync(p, "utf8"), writeFile: (p, value) => fs.writeFileSync(p, value),
+      regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
       exists: fs.existsSync, mkdirp: p => { fs.mkdirSync(p, { recursive: true }); }, copyFile: (src: string, dest: string) => fs.copyFileSync(src, dest),
     },
   });
