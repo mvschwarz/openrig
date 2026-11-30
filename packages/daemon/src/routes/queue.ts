@@ -26,7 +26,7 @@ import { recordRefusal, refusalReason } from "../domain/refusal-trace.js";
 import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
-import { ackStagedPulls, acceptPulledItem, attributeToEntry, getStagedPull, listStagedPulls, pullPayloadDigest, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { ackStagedPulls, acceptPulledItem, attributeToEntry, getStagedPull, hasPullReceipt, listStagedPulls, pullPayloadDigest, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -443,7 +443,7 @@ export function queueRoutes(): Hono {
         : err.code === "qitem_erased" ? 409
         // #3269: a malformed stage or listing cursor is the caller's; a local id collision is retried by the next pull.
         : err.code === "invalid_pull_stage" || err.code === "pull_cursor_unknown" ? 400
-        : err.code === "pull_local_id_collision" ? 409
+        : err.code === "pull_local_id_collision" || err.code === "pull_receipt_conflict" ? 409
         // OPR.0.4.6.MH3 FR-4 (C2): a cross-host source-close re-drive naming a
         // DIFFERENT closure_target than the recorded one — someone else closed
         // the source meanwhile; surfaced, never overwritten.
@@ -1083,7 +1083,15 @@ export function queueRoutes(): Hono {
         nudge: (body as { nudge?: boolean }).nudge,
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
         ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
-      }, undefined, (value) => { created = value; });
+      }, createId ? () => {
+        // #3269: an id this host already accepted by pull, under its own local id, is that item: a late or retried push
+        // of it (an entry switched between push and pull) is refused before anything is written, never a second row.
+        // The same row's own retry (a receipt that maps to this id) stays the ordinary idempotent answer.
+        const pulledAs = hasPullReceipt(getRepo(c).db, createId);
+        if (pulledAs && pulledAs !== createId) {
+          throw new QueueRepositoryError("pull_receipt_conflict", `qitem ${createId} was already accepted on this host by pull, as ${pulledAs}; this write was not saved`, { qitemId: createId, localQitemId: pulledAs });
+        }
+      } : undefined, (value) => { created = value; });
       // Response metadata only: CLI row JSON and same-id retry behavior stay unchanged.
       if (created !== undefined) c.header("X-OpenRig-Queue-Created", created ? "1" : "0");
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, item.tags) : null;

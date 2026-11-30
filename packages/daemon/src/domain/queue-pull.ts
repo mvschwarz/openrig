@@ -261,49 +261,93 @@ function newPulledQitemId(): string {
   return `qitem-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(8).toString("hex")}`;
 }
 
-function pushedEarlier(
-  repo: QueueRepository,
-  input: { senderEntry: string; declaredSenderHostId?: string; remoteQitemId: string; digest: string; create: Omit<QueueCreateInput, "qitemId">; now?: Date },
-): PullAcceptResult | null {
-  // Only the host id the operator declared on this entry ties a pushed row to it: the sender's own report is provenance,
-  // never proof (another sender can report the same id). Without a declared hostId nothing is matched here.
-  const host = input.declaredSenderHostId;
-  if (!host) return null;
-  return repo.db.transaction((): PullAcceptResult | null => {
-    const receipt = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
-    if (receipt) return fromReceipt(receipt, input.digest);
-    const row = repo.db.prepare(`SELECT qitem_id, source_session, destination_session, body FROM queue_items WHERE qitem_id = ?`)
-      .get(input.remoteQitemId) as { qitem_id: string; source_session: string; destination_session: string; body: string } | undefined;
-    if (!row || row.destination_session !== input.create.destinationSession) return null;
-    const pushed = row.source_session.split("@");
-    const pulled = input.create.sourceSession.split("@");
-    // The same seat on the declared host, to the same destination: anything else is another item that reuses the id.
-    if (pushed.length !== 3 || pushed[2] !== host || pushed[0] !== pulled[0] || pushed[1] !== pulled[1]) return null;
-    // Another entry's receipt already owns that row.
-    if (repo.db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ?`).get(row.qitem_id)) return null;
-    if (row.body !== input.create.body) {
-      return {
-        outcome: "conflict",
-        localQitemId: row.qitem_id,
-        message: `remote item ${input.remoteQitemId} matches a row this sender pushed here earlier, with a different body; it is not acknowledged and stays staged on the sender`,
-      };
-    }
-    repo.db.prepare(
-      `INSERT INTO queue_pull_receipts (sender_entry, remote_qitem_id, local_qitem_id, digest, sender_host_id, accepted_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(input.senderEntry, input.remoteQitemId, row.qitem_id, input.digest, host, (input.now ?? new Date()).toISOString());
-    return { outcome: "already-accepted", localQitemId: row.qitem_id };
-  })();
+/** Whether queue erasure deleted a row with this id here (it keeps only the id). A database without the table has none. */
+function erasedHere(db: Database.Database, qitemId: string): boolean {
+  try {
+    return !!db.prepare(`SELECT 1 FROM queue_erased_ids WHERE qitem_id = ?`).get(qitemId);
+  } catch (err) {
+    if (err instanceof Error && /no such table: queue_erased_ids/.test(err.message)) return false;
+    throw err;
+  }
 }
 
-class PullAlreadyAccepted extends Error {
-  constructor(readonly receipt: PullReceipt) { super("already accepted"); }
+type AcceptInput = {
+  senderEntry: string;
+  senderHostId: string | null;
+  /** The hostId the operator declared on the entry: the only id that ties a row pushed earlier to this entry. */
+  declaredSenderHostId?: string;
+  remoteQitemId: string;
+  digest: string;
+  create: Omit<QueueCreateInput, "qitemId">;
+  now?: Date;
+};
+
+/**
+ * What this host already holds under a pulled item's remote id, read in one transaction. null means nothing: a new row
+ * can be made. Otherwise the answer, and nothing new is made:
+ * - this entry's receipt: accepted before (or a conflict, if the payload differs);
+ * - an id queue erasure deleted here: a conflict. Erased work isn't created again, whichever transport retries it;
+ * - a row with that id: the same item only when it can be tied to this entry safely, as a push from this entry's sender
+ *   (the hostId declared on the entry, never the sender's own report; the same full source and destination; no other
+ *   receipt owns the row). Then it gets this entry's receipt, or a conflict when its body differs. A row that can't be
+ *   tied safely is a conflict too: the item stays staged on the sender and the pull reports it.
+ */
+function priorUse(repo: QueueRepository, input: AcceptInput): PullAcceptResult | null {
+  const receipt = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
+  if (receipt) return fromReceipt(receipt, input.digest);
+  const id = input.remoteQitemId;
+  const stays = "it is not acknowledged and stays staged on the sender";
+  if (erasedHere(repo.db, id)) {
+    return { outcome: "conflict", message: `a row with id ${id} was erased on this host, and erased work isn't created again; ${stays}` };
+  }
+  const row = repo.db.prepare(`SELECT qitem_id, source_session, destination_session, body FROM queue_items WHERE qitem_id = ?`)
+    .get(id) as { qitem_id: string; source_session: string; destination_session: string; body: string } | undefined;
+  if (!row) return null;
+  // The pulled source as attributed here names this entry when it came from the sender itself: member@rig@<entry>.
+  const pulled = input.create.sourceSession.split("@");
+  const host = input.declaredSenderHostId;
+  const sameItem = !!host && pulled.length === 3 && pulled[2] === input.senderEntry
+    && row.source_session === `${pulled[0]}@${pulled[1]}@${host}`
+    && row.destination_session === input.create.destinationSession
+    && !repo.db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ?`).get(row.qitem_id);
+  if (!sameItem) {
+    return {
+      outcome: "conflict",
+      localQitemId: row.qitem_id,
+      message: `a row with id ${id} already exists here and can't be tied to entry '${input.senderEntry}' (that needs the hostId declared on the entry, the same source and the same destination); ${stays}`,
+    };
+  }
+  if (row.body !== input.create.body) {
+    return { outcome: "conflict", localQitemId: row.qitem_id, message: `remote item ${id} matches a row this sender pushed here earlier, with a different body; ${stays}` };
+  }
+  repo.db.prepare(
+    `INSERT INTO queue_pull_receipts (sender_entry, remote_qitem_id, local_qitem_id, digest, sender_host_id, accepted_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(input.senderEntry, id, row.qitem_id, input.digest, host, (input.now ?? new Date()).toISOString());
+  return { outcome: "already-accepted", localQitemId: row.qitem_id };
+}
+
+/** Thrown inside the create's transaction when the id gained a prior use after the first check (a concurrent push or pull). */
+class PriorUseChanged extends Error {
+  constructor() { super("prior use changed"); }
+}
+
+/** Whether a row was pulled under this remote id by any entry. The push path checks it before it creates a row with that
+ *  id. A database without the table has none. */
+export function hasPullReceipt(db: Database.Database, remoteQitemId: string): string | null {
+  try {
+    const row = db.prepare(`SELECT local_qitem_id FROM queue_pull_receipts WHERE remote_qitem_id = ? LIMIT 1`).get(remoteQitemId) as { local_qitem_id: string } | undefined;
+    return row ? row.local_qitem_id : null;
+  } catch (err) {
+    if (err instanceof Error && /no such table: queue_pull_receipts/.test(err.message)) return null;
+    throw err;
+  }
 }
 
 export type PullAcceptResult =
   | { outcome: "accepted"; localQitemId: string; item: QueueItem }
   | { outcome: "already-accepted"; localQitemId: string }
-  | { outcome: "conflict"; localQitemId: string; message: string };
+  | { outcome: "conflict"; localQitemId?: string; message: string };
 
 function fromReceipt(receipt: PullReceipt, digest: string): PullAcceptResult {
   return receipt.digest === digest
@@ -320,32 +364,18 @@ function fromReceipt(receipt: PullReceipt, digest: string): PullAcceptResult {
  * the create's own transaction, before the row, so both commit or neither does. A receipt that already exists means
  * the item was accepted before: no row and no notification, and the caller acknowledges again.
  */
-export async function acceptPulledItem(
-  repo: QueueRepository,
-  input: {
-    senderEntry: string;
-    senderHostId: string | null;
-    /** The hostId the operator declared on the entry: the only id that ties a row pushed earlier to this entry. */
-    declaredSenderHostId?: string;
-    remoteQitemId: string;
-    digest: string;
-    create: Omit<QueueCreateInput, "qitemId">;
-    now?: Date;
-  },
-): Promise<PullAcceptResult> {
-  const prior = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
-  if (prior) return fromReceipt(prior, input.digest);
-  // A retry across a change of delivery mode: this entry's sender pushed this id here before (a push keeps the sender's
-  // id and stamps the sender's host on the source). That row is this item, so it gets the receipt and no second row is
-  // made. It is matched only through the entry's declared hostId, the same source seat and the same destination.
-  const pushed = pushedEarlier(repo, input);
-  if (pushed) return pushed;
+export async function acceptPulledItem(repo: QueueRepository, input: AcceptInput): Promise<PullAcceptResult> {
+  const prior = repo.db.transaction(() => priorUse(repo, input))();
+  if (prior) return prior;
   const localQitemId = newPulledQitemId();
   let created: boolean | undefined;
   try {
     const item = await repo.create({ ...input.create, qitemId: localQitemId }, () => {
-      const receipt = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
-      if (receipt) throw new PullAlreadyAccepted(receipt);
+      // Checked again inside the create's own transaction: a push or pull of the same id may have landed since.
+      if (getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId) || erasedHere(repo.db, input.remoteQitemId)
+        || repo.db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ?`).get(input.remoteQitemId)) {
+        throw new PriorUseChanged();
+      }
       repo.db.prepare(
         `INSERT INTO queue_pull_receipts (sender_entry, remote_qitem_id, local_qitem_id, digest, sender_host_id, accepted_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
@@ -357,7 +387,10 @@ export async function acceptPulledItem(
     }
     return { outcome: "accepted", localQitemId, item };
   } catch (err) {
-    if (err instanceof PullAlreadyAccepted) return fromReceipt(err.receipt, input.digest);
+    if (err instanceof PriorUseChanged) {
+      const now = repo.db.transaction(() => priorUse(repo, input))();
+      if (now) return now;
+    }
     throw err;
   }
 }
