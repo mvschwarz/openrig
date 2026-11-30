@@ -259,6 +259,49 @@ function joinWakeBodies(members: readonly OutboxEntry[]): string {
 /** The actor on the transition routeToFallback writes; the row's own history is how a later reroute finds the line it wrote. */
 const FALLBACK_ACTOR = "system:queue-fallback";
 
+type QueueNote = { actorSession: string; ts: string; transitionNote: string };
+
+function notePreview({ actorSession, ts, transitionNote }: QueueNote) {
+  const text = Array.from(transitionNote.trim().replace(/\s+/g, " "));
+  const excerpt = text.length > 120 ? text.slice(0, 119).join("") + "…" : text.join("");
+  return { actorSession, ts, excerpt };
+}
+
+/** Older transitions store supplied text and generated receipts in the same column. */
+function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): boolean {
+  // The delivery gateway also writes under a session-like actor name.
+  if (actorSession === "daemon@kernel" || transitionNote === "summary updated"
+    || parseRelayOwnerNotificationAccepted(transitionNote) || parseRelayOwnerNotificationTransportFailed(transitionNote)
+    || /^slack-owner-notification-(?:posted|marked|transport-failed) notification_key=\S+/.test(transitionNote)) return true;
+  if (/^blocker custody moved from .+ to .+$/.test(transitionNote)
+    || /^relinquished: ownership moved to .+ for transfer .+ \(archive [a-f0-9]{12}\); fenced: awaiting reconciliation$/.test(transitionNote)
+    || /^runner-permission-(?:taken-by-hook|call-resolved|tool-completed): /.test(transitionNote)) return true;
+
+  const tagsPrefix = "tags added: ";
+  const answerPrefix = "human-answer-recorded: ";
+  if (transitionNote.startsWith(tagsPrefix) || transitionNote.startsWith(answerPrefix)) {
+    const tags = transitionNote.startsWith(tagsPrefix);
+    const text = transitionNote.slice((tags ? tagsPrefix : answerPrefix).length);
+    try {
+      const value: unknown = JSON.parse(text);
+      if (tags) {
+        return Array.isArray(value) && value.length > 0 && value.every(tag => typeof tag === "string")
+          && JSON.stringify(value) === text;
+      }
+      if (!value || typeof value !== "object" || !("questionId" in value) || !("optionId" in value)) return false;
+      const { questionId, optionId } = value;
+      return typeof questionId === "string" && typeof optionId === "string"
+        && JSON.stringify({ questionId, optionId }) === text;
+    } catch {
+      return false;
+    }
+  }
+  const deadline = transitionNote.replace(/^summary updated\n/, "");
+  return deadline.startsWith("closure deadline re-estimated: ")
+    && !deadline.includes("\n") && deadline.endsWith(`; accepted by ${actorSession}`);
+}
+
+
 /** The actor a terminal act is recorded as when it names no responder: explicitly unattributed, never a person. */
 export const UNATTRIBUTED_ACTOR = "human@host";
 /** Recorded on an ask whose answer is kept on it because its source's rig isn't known here (createHumanAnswer). */
@@ -5365,6 +5408,57 @@ export class QueueRepository {
       const wake = this.wakeRepo.getForTransition(transition.transitionId);
       return wake ? { ...transition, wake } : transition;
     });
+  }
+
+  /** Read note-only transitions in the current claim, in log order even when timestamps tie. */
+  notesSinceClaim(item: Pick<QueueItem, "qitemId" | "destinationSession" | "state">) {
+    if (item.state === "pending" || !isBlockerLive(item.state)) return null;
+
+    let previousState: string | undefined;
+    let claimed = false;
+    let count = 0;
+    let latest: QueueNote | undefined;
+    let ambiguousCount = 0;
+    let latestAmbiguous: QueueNote | undefined;
+    for (const { actorSession, state, transitionNote, closureReason, ts } of this.transitionLog.noteHistory(item.qitemId)) {
+      const from = previousState;
+      previousState = state;
+      if (state === "pending" || !isBlockerLive(state) || actorSession === FALLBACK_ACTOR) {
+        claimed = false;
+      } else if (state === "in-progress" && from !== undefined && from !== "in-progress"
+        && (!claimed || transitionNote === "claimed")) {
+        // An update to in-progress can start work without a claimed_at stamp, including on reopen.
+        claimed = true;
+        count = 0;
+        latest = undefined;
+        ambiguousCount = 0;
+        latestAmbiguous = undefined;
+        continue;
+      }
+      if (!claimed || state !== from || closureReason !== null || !transitionNote?.trim()
+        || actorSession === "system" || actorSession.startsWith("system:") || actorSession.endsWith("@system")
+        || this.isSameSession(actorSession, item.destinationSession)) continue;
+
+      const note = { actorSession, ts, transitionNote };
+      if (couldBeQueueNoteReceipt(note)) {
+        ambiguousCount++;
+        latestAmbiguous = note;
+      } else {
+        count++;
+        latest = note;
+      }
+    }
+
+    if (!claimed || (!latest && !latestAmbiguous)) return null;
+    return {
+      count,
+      ...(latest ? { latest: notePreview(latest) } : {}),
+      ...(latestAmbiguous ? { ambiguous: {
+        kind: "note-or-receipt",
+        count: ambiguousCount,
+        latest: notePreview(latestAmbiguous),
+      } } : {}),
+    };
   }
 
   /** The transition that closed a row: the first of the trailing run in its current closed state.

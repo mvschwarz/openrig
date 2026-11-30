@@ -2321,6 +2321,19 @@ describe("rig queue CLI", () => {
       closingTransition: { transitionId: 7, ts: "2026-10-14T21:00:00.000Z", state: "done", closureReason: "no-follow-on", closureTarget: null, actorSession: "b@r", transitionNote: "shipped it" },
     };
 
+    it.each([[[]], [["--full"]], [["--json"]], [["--full", "--json"]]])("show preserves the open note summary with flags %j", async (flags) => {
+      const notesSinceClaim = {
+        count: 2,
+        latest: { actorSession: "a@r", ts: "2026-11-19T12:59:00.000Z", excerpt: "also do Y" },
+        transitionsCommand: "rig queue transitions 'qitem-1' --full",
+      };
+      const { deps } = showRoute({ qitemId: "qitem-1", state: "in-progress", body: "work", notesSinceClaim });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "show", "qitem-1", ...flags]);
+      expect(JSON.parse(logs[0]).notesSinceClaim).toEqual(notesSinceClaim);
+    });
+
     it("show without --full: an open row's readView stays complete", async () => {
       const { deps } = showRoute({ qitemId: "qitem-1", state: "pending", body: "work" });
       const program = createProgram({ queueDeps: deps });

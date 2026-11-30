@@ -130,6 +130,20 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(process.exitCode).toBeUndefined();
   });
 
+  it.each([[[]], [["--full"]]])("show --host gives a command for the same remote notes with flags %j", async (flags) => {
+    const notes = {
+      count: 1,
+      latest: { actorSession: "sender@foo", ts: "2026-11-19T12:59:00.000Z", excerpt: "extra context" },
+      transitionsCommand: "rig queue transitions 'qitem-remote-1' --full",
+    };
+    remoteRow = { ...remoteRow, state: "in-progress", notesSinceClaim: notes };
+    await run("show", "qitem-remote-1", "--host", "devbox", "--json", ...flags);
+    expect(JSON.parse(out.join("\n")).notesSinceClaim).toEqual({
+      ...notes,
+      transitionsCommand: "rig queue transitions 'qitem-remote-1' --host 'devbox' --full",
+    });
+  });
+
   it("transitions --host reads the remote log", async () => {
     await run("transitions", "qitem-remote-1", "--host", "devbox", "--json", "--full");
     expect(remoteQueueCalls().map((c) => c.path)).toEqual(["/api/queue/qitem-remote-1/transitions"]);
