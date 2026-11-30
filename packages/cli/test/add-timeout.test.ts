@@ -73,9 +73,9 @@ describe("rig add request deadline", () => {
     expect(posts).toBe(1);
   });
 
-  it("bounds the member-add request at 120 seconds with no automatic retry", async () => {
+  it("does not replay a timed-out member-add", async () => {
     // setImmediate stays real so the command's lazy yaml import can finish before the clock moves.
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
     let writes = 0;
     const fetchImpl: typeof fetch = async (_url, init) => {
       if (init?.method === "GET") return new Response(JSON.stringify([]));
