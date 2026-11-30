@@ -179,6 +179,18 @@ describe("SeatStatusService", () => {
     expect(status.ok && status.status.compaction).toEqual({ stage: "compacting", detail: owedRestore.detail, owedRestore });
   });
 
+  it("shows a managed attempt beside the observed count as context, never counted (#4219)", () => {
+    const rig = rigRepo.createRig("observed-status");
+    const node = rigRepo.addNode(rig.id, "writer", { runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(node.id, "writer@observed-status");
+    sessionRegistry.updateStatus(session.id, "running");
+    const observer = { recoverSeat: () => {}, observedCompaction: () => ({ stage: "compacting" as const, detail: "being compacted: /compact was submitted" }),
+      getOwedRestore: () => ({ stage: "turn_boundary" as const, held: false, detail: "" }) };
+    const status = new SeatStatusService({ rigRepo, compactionEnforcer: observer }).getStatus(session.sessionName);
+    expect(status.ok && status.status.observed_compactions).toEqual({ status: "known", reader: "claude_session_start_compact", occupants: [],
+      managedAttemptContext: { stage: "compacting", detail: "being compacted: /compact was submitted", counted: false } });
+  });
+
   it("reports a confirmed missing current session as detached while preserving its registration", async () => {
     const { app, rigRepo: repo, sessionRegistry: registry } = createTestApp(db);
     const rig = repo.createRig("missing-seat");

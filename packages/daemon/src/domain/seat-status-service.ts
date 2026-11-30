@@ -29,7 +29,7 @@ export interface SeatStatus {
   permission_stop?: PermissionStopStatus;
   /** #4219: compactions the runtime itself reported, by occupant, with the context size before and after each. Unknown
    *  (never 0) for a runtime with no confirmed signal. */
-  observed_compactions?: ObservedCompactionsStatus;
+  observed_compactions?: ObservedCompactionsStatus & { managedAttemptContext?: { stage: string; detail: string; counted: false } };
   compaction?: ObservedCompaction & { owedRestore: ReturnType<ClaudeCompactionEnforcer["getOwedRestore"]> };
   /** Claude and Codex seats: what OpenRig's own refocus hook has recorded for this seat, from its state files. Evidence
    *  of what ran, not readiness from configuration. */
@@ -195,7 +195,7 @@ export class SeatStatusService {
     return {
       permission_stop: this.permissionStopStatus(entry),
       ...this.compactionStatus(entry),
-      observed_compactions: readObservedCompactions(this.rigRepo.db, entry.nodeId, entry.runtime),
+      observed_compactions: this.observedCompactions(entry),
       ...this.refocusStatus(entry),
       seat_ref: seatRef,
       inputRoute: this.rigRepo.getNodeInputRoute(entry.nodeId),
@@ -262,6 +262,14 @@ export class SeatStatusService {
       if (row && (row.origin === "claimed" || row.origin === "launched")) session = { origin: row.origin, createdAt: row.created_at, startupCompletedAt: row.startup_completed_at };
     } catch { /* no session to place the blocks against: they read unknown */ }
     return { guidance: readGuidanceProjection({ db, file, runtime: entry.runtime, session }) };
+  }
+
+  /** The count is only what the runtime reported. A managed attempt or its pre-compact step shows a compaction was asked for
+   *  or prepared, not that it happened: it rides beside the count as context and is never counted. */
+  private observedCompactions(entry: NodeInventoryEntry): ObservedCompactionsStatus & { managedAttemptContext?: { stage: string; detail: string; counted: false } } {
+    const observed = readObservedCompactions(this.rigRepo.db, entry.nodeId, entry.runtime);
+    const managed = this.compactionStatus(entry).compaction;
+    return managed ? { ...observed, managedAttemptContext: { stage: managed.stage, detail: managed.detail, counted: false } } : observed;
   }
 
   private compactionStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "compaction"> {

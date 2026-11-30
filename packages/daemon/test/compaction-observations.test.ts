@@ -77,6 +77,45 @@ describe("observed compactions (#4219)", () => {
     expect((read() as any).occupants[0].observations[0].tokensAfter).toBe(30000);
   });
 
+  it("two reports before one sample both take that sample; a sample between settles only the earlier one", () => {
+    hook("SessionStart", "compact", "2026-04-24T12:00:00.000Z");
+    hook("SessionStart", "compact", "2026-04-24T12:00:10.000Z");
+    ctx.persist(nodeId, sample(30000, "2026-04-24T12:01:00.000Z"));
+    let obs = (read() as any).occupants[0].observations;
+    expect(obs.map((o: any) => o.tokensAfter)).toEqual([30000, 30000]);
+    // sample in between: compaction A, a sample, then compaction B, then a later sample
+    hook("SessionStart", "compact", "2026-04-24T12:10:00.000Z");
+    ctx.persist(nodeId, sample(25000, "2026-04-24T12:11:00.000Z"));
+    hook("SessionStart", "compact", "2026-04-24T12:20:00.000Z");
+    ctx.persist(nodeId, sample(41000, "2026-04-24T12:21:00.000Z"));
+    obs = (read() as any).occupants[0].observations;
+    expect(obs.map((o: any) => o.tokensAfter)).toEqual([30000, 30000, 25000, 41000]);
+  });
+
+  it("a sample taken before a report is never that report's after", () => {
+    hook("SessionStart", "compact", "2026-04-24T12:00:00.000Z");
+    ctx.persist(nodeId, sample(9000, "2026-04-23T00:00:00.000Z"));
+    expect((read() as any).occupants[0].observations[0].tokensAfter).toBeNull();
+  });
+
+  it("each field is unknown on its own: window and before come from the reading, after waits", () => {
+    ctx.persist(nodeId, sample(150000, "2026-04-24T11:59:00.000Z"));
+    hook("SessionStart", "compact", T0);
+    expect((read() as any).occupants[0].observations[0]).toMatchObject({ tokensBefore: 150000, windowTokens: 200000, tokensAfter: null, afterBasis: null });
+    hook("SessionStart", "compact", "2026-04-24T12:30:00.000Z"); // no reading held before this one? the stored one is older
+    const second = (read() as any).occupants[0].observations[1];
+    expect(second.tokensAfter).toBeNull();
+  });
+
+  it("a report from a native session that is provably not the seat's own is not counted; unknown ids still are", () => {
+    db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'own-session' WHERE node_id = ?").run(nodeId);
+    store.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent: "SessionStart", subtype: "compact", occurredAt: T0, generation: "g1", sessionId: "helper-session" });
+    expect(read()).toMatchObject({ occupants: [] });
+    store.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent: "SessionStart", subtype: "compact", occurredAt: T0, generation: "g1", sessionId: "own-session" });
+    store.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent: "SessionStart", subtype: "compact", occurredAt: "2026-04-24T12:40:00.000Z", generation: "g1" });
+    expect((read() as any).occupants[0].count).toBe(2);
+  });
+
   it("tokens before is unknown when the daemon only holds a reading from after the report", () => {
     ctx.persist(nodeId, sample(30000, "2026-04-24T12:00:10.000Z"));
     hook("SessionStart", "compact", T0);
@@ -139,6 +178,22 @@ describe("observed compactions (#4219)", () => {
       expect(readObservedCompactions(db, nodeId, "pi")).toMatchObject({ status: "known", occupants: [], lowerBound: expect.stringContaining("without usage") });
     });
 
+    const OWN = { createdAt: "2026-04-24T09:00:00.000Z", parentSession: null };
+    const routePost = async (list: unknown[], boundary: { createdAt: string; parentSession: string | null } = OWN, generation = "g1") => {
+      const hono = new Hono();
+      hono.use("*", async (c, next) => {
+        c.set("agentActivityStore" as never, { resolveSession: () => ({ sessionId: "sid", rigId: "r", nodeId, sessionName: "p@r", runtime: "pi" }) } as never);
+        c.set("activityHookToken" as never, "tok" as never);
+        c.set("sessionRegistry" as never, { db } as never);
+        await next();
+      });
+      hono.route("/api/activity", activityRoutes);
+      const res = await hono.request("/api/activity/pi-usage", { method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer tok" },
+        body: JSON.stringify({ sessionName: "p@r", nodeId, generation, piSessionId: "ps", facts: extractPiUsageFacts(list, boundary).facts }) });
+      expect(res.status).toBe(200);
+    };
+
     it("POST /pi-usage records own compaction entries only, with tokensBefore, once", async () => {
       const hono = new Hono();
       hono.use("*", async (c, next) => {
@@ -159,6 +214,22 @@ describe("observed compactions (#4219)", () => {
       const r = readObservedCompactions(db, nodeId, "pi") as any;
       expect(r.occupants[0].count).toBe(1);
       expect(r.occupants[0].observations[0]).toMatchObject({ tokensBefore: 120000, tokensAfter: 23100 });
+    });
+
+    it("only a completed compaction counts: an aborted, errored or result-less entry is not an observation", async () => {
+      const base = entries[1] as any;
+      await routePost([{ ...base, id: "x1", aborted: true }, { ...base, id: "x2", errorMessage: "boom" }, { ...base, id: "x3", summary: "" },
+        { ...base, id: "x4", summary: undefined }, { ...base, id: "ok", summary: "done" }]);
+      const r = readObservedCompactions(db, nodeId, "pi") as any;
+      expect(r.occupants[0].count).toBe(1);
+    });
+
+    it("a compaction from before this occupant booted is not recorded under it", async () => {
+      db.prepare("DELETE FROM occupant_tenures WHERE node_id = ?").run(nodeId);
+      db.prepare("INSERT INTO occupant_tenures (id, node_id, generation_ordinal, generation_uuid, kind, boot_at) VALUES ('t1', ?, 1, 'g1', 'launch', '2026-04-24 11:30:00')").run(nodeId);
+      await routePost([{ ...(entries[1] as any), id: "old", timestamp: "2026-04-24T10:00:00.000Z" }, { ...(entries[1] as any), id: "new", timestamp: "2026-04-24T12:00:00.000Z" }]);
+      const r = readObservedCompactions(db, nodeId, "pi") as any;
+      expect(r.occupants.map((o: any) => [o.occupantGeneration, o.count])).toEqual([["g1", 1]]);
     });
 
     it("a compaction entry without tokensBefore reads unknown, not 0", () => {

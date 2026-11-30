@@ -181,6 +181,15 @@ export class AgentActivityStore {
     return row?.resume_type === "claude_id" && row.resume_token?.trim() === token;
   }
 
+  private isProvablyForeignClaudeSession(nodeId: string, hookSessionId: string | null | undefined): boolean {
+    const hook = typeof hookSessionId === "string" ? hookSessionId.trim() : "";
+    if (!hook) return false;
+    const row = this.db.prepare("SELECT resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { resume_type: string | null; resume_token: string | null } | undefined;
+    const own = row?.resume_type === "claude_id" ? row.resume_token?.trim() : "";
+    return !!own && own !== hook;
+  }
+
   recordHookEvent(input: HookActivityInput): RecordHookActivityResult {
     if (!input.sessionName && !input.nodeId) {
       return {
@@ -242,7 +251,10 @@ export class AgentActivityStore {
     });
 
     // #4219: the seat's own SessionStart(compact) report is an observed compaction; recorded once, durably.
-    if (session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact") {
+    // A helper Claude started inside the seat reports under the seat's name too: a report from a native session that is
+    // provably not the seat's own (both ids known and different) is not the seat's compaction. Unknown ids are accepted.
+    if (session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact"
+      && !this.isProvablyForeignClaudeSession(session.node_id, input.sessionId)) {
       recordClaudeCompaction(this.db, { nodeId: session.node_id, generation, observedAt: eventAt }, sampledAt);
     }
 

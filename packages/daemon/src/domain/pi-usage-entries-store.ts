@@ -78,7 +78,7 @@ export function validPiUsageFact(raw: unknown): PiUsageFact | null {
     cacheRead: n("cacheRead") ?? 0, cacheWrite: n("cacheWrite") ?? 0,
     costTotal: cost, stopReason: nullable("stopReason"),
     api: nullable("api"), responseId: nullable("responseId"),
-    ...(kind === "compaction" ? { tokensBefore: n("tokensBefore") } : {}),
+    ...(kind === "compaction" ? { tokensBefore: n("tokensBefore"), completed: f["completed"] === true } : {}),
   };
 }
 

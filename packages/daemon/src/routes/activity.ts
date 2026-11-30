@@ -410,7 +410,7 @@ activityRoutes.post("/pi-usage", async (c) => {
   }, new Date().toISOString());
   // #4219: an own compaction entry is an observed Pi compaction (an inherited one belongs to the parent session).
   recordPiCompactions(req.db, { seatSession: req.seat.sessionName, nodeId: req.seat.nodeId, generation: stringOrNull(req.body.generation), piSessionId: req.piSessionId,
-    compactions: valid.filter((fact) => fact.kind === "compaction" && fact.origin === "own")
+    compactions: valid.filter((fact) => fact.kind === "compaction" && fact.origin === "own" && fact.completed === true)
       .map((fact) => ({ entryId: fact.entryId, entryTimestamp: fact.entryTimestamp, tokensBefore: fact.tokensBefore ?? null })) }, new Date().toISOString());
   return c.json({ ok: true, ...result, rejected: facts.length - valid.length,
     // Only for a runner that looks up charges; otherwise the reply is unchanged.

@@ -3,7 +3,7 @@ import type { Migration } from "../migrate.js";
 // Issue #4219, PR 1: a durable record of OBSERVED compactions, per node and per occupant generation. A row is written
 // only when the runtime itself reported a compaction (Claude: a SessionStart hook with source `compact`; Pi: a persisted
 // `compaction` entry); a submitted /compact or a token drop never makes one. `tokens_before` / `tokens_after` are NULL
-// when the runtime gave no reading (unknown, never 0). The events table is not the record: its retention is opt-in.
+// when the runtime gave no reading (unknown, never 0); each of before, after and window is unknown on its own. The events table is not the record: its retention is opt-in.
 // Additive: a new table and an index; nothing existing changes.
 export const compactionObservationsSchema: Migration = {
   name: "205_compaction_observations.sql",
@@ -18,6 +18,7 @@ export const compactionObservationsSchema: Migration = {
       observed_at TEXT NOT NULL,
       tokens_before INTEGER,
       tokens_after INTEGER,
+      window_tokens INTEGER,
       after_at TEXT,
       after_basis TEXT,
       recorded_at TEXT NOT NULL,

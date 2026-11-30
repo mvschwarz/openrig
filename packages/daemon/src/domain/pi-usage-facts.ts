@@ -46,6 +46,8 @@ export interface PiUsageFact {
   responseId?: string | null;
   /** A `compaction` entry's own `tokensBefore` (the context size Pi compacted); absent for other entries. */
   tokensBefore?: number | null;
+  /** A `compaction` entry only: Pi persisted a finished result (a summary) and the entry names no abort or error. */
+  completed?: boolean;
   origin: PiUsageOrigin;
 }
 
@@ -82,6 +84,12 @@ export function piEntryOrigin(entryId: string, timestamp: string, boundary: PiSe
     return at >= created ? "own" : "unknown";
   }
   return at < created ? "inherited" : at > created ? "own" : "unknown";
+}
+
+/** A persisted compaction entry that finished: it has a result (a summary) and names no abort or error. */
+export function piCompactionCompleted(entry: Record<string, unknown>): boolean {
+  return typeof entry["summary"] === "string" && entry["summary"].trim() !== ""
+    && entry["aborted"] !== true && entry["errorMessage"] === undefined && entry["error"] === undefined;
 }
 
 /** The fields of a Pi assistant `message` entry, decoded as Pi persists them; null for any other entry. Each
@@ -182,7 +190,7 @@ export function extractPiUsageFacts(entries: unknown[], boundary: PiSessionBound
       stopReason,
       api,
       responseId,
-      ...(kind === "compaction" ? { tokensBefore: num(entry["tokensBefore"]) } : {}),
+      ...(kind === "compaction" ? { tokensBefore: num(entry["tokensBefore"]), completed: piCompactionCompleted(entry) } : {}),
       origin: piEntryOrigin(id, timestamp, boundary),
     });
   }

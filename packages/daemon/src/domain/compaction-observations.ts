@@ -7,6 +7,7 @@
  * confirmed signal yet and reads unknown. A missing reading is NULL, never 0.
  */
 import type { Database } from "better-sqlite3";
+import { parseSqliteUtcMs } from "./sqlite-time.js";
 
 export type CompactionSource = "claude_session_start_compact" | "pi_compaction_entry";
 
@@ -18,7 +19,10 @@ export const AFTER_BASIS_PI = "first_assistant_turn_prompt_tokens_after_compacti
 export interface CompactionObservation {
   observedAt: string;
   source: CompactionSource;
+  /** Each of tokensBefore, tokensAfter and windowTokens is unknown (null) on its own, never 0. */
   tokensBefore: number | null;
+  /** The context window size of the reading `tokensBefore` came from (Claude's statusline); null when unknown. */
+  windowTokens: number | null;
   tokensAfter: number | null;
   afterAt: string | null;
   /** Where `tokensAfter` came from, naming that it may include restore work; null when `tokensAfter` is unknown. */
@@ -57,14 +61,14 @@ function hasTable(db: Database): boolean {
  *  secondary to the hook or sample it rides on. */
 export function recordCompactionObservation(db: Database, input: {
   nodeId: string; generation: string | null; runtime: string; source: CompactionSource; sourceKey: string;
-  observedAt: string; tokensBefore: number | null; tokensAfter?: number | null; afterAt?: string | null; afterBasis?: string | null;
+  observedAt: string; tokensBefore: number | null; windowTokens?: number | null; tokensAfter?: number | null; afterAt?: string | null; afterBasis?: string | null;
 }, recordedAt: string): boolean {
   try {
     if (!hasTable(db)) return false;
     return db.prepare(`INSERT OR IGNORE INTO compaction_observations
-      (node_id, occupant_generation, runtime, source, source_key, observed_at, tokens_before, tokens_after, after_at, after_basis, recorded_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.nodeId, input.generation, input.runtime, input.source, input.sourceKey,
-      input.observedAt, input.tokensBefore, input.tokensAfter ?? null, input.afterAt ?? null,
+      (node_id, occupant_generation, runtime, source, source_key, observed_at, tokens_before, window_tokens, tokens_after, after_at, after_basis, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.nodeId, input.generation, input.runtime, input.source, input.sourceKey,
+      input.observedAt, input.tokensBefore, input.windowTokens ?? null, input.tokensAfter ?? null, input.afterAt ?? null,
       input.tokensAfter == null ? null : input.afterBasis ?? null, recordedAt).changes > 0;
   } catch { return false; }
 }
@@ -72,31 +76,32 @@ export function recordCompactionObservation(db: Database, input: {
 /** Claude: a compaction reported by the seat's SessionStart(compact) hook. `tokensBefore` is the last context reading
  *  the daemon held from before the report, from this occupant; unknown when that reading was already replaced. */
 export function recordClaudeCompaction(db: Database, input: { nodeId: string; generation: string | null; observedAt: string }, recordedAt: string): void {
-  let before: number | null = null;
+  let before: number | null = null, windowTokens: number | null = null;
   try {
-    const row = db.prepare("SELECT availability, current_usage, sampled_at, occupant_generation FROM context_usage WHERE node_id = ?")
-      .get(input.nodeId) as { availability: string; current_usage: string | null; sampled_at: string | null; occupant_generation: string | null } | undefined;
+    const row = db.prepare("SELECT availability, current_usage, sampled_at, occupant_generation, context_window_size FROM context_usage WHERE node_id = ?")
+      .get(input.nodeId) as { availability: string; current_usage: string | null; sampled_at: string | null; occupant_generation: string | null; context_window_size: number | null } | undefined;
     const sampled = row?.sampled_at ? Date.parse(row.sampled_at) : NaN;
     if (row && row.availability === "known" && sampled < Date.parse(input.observedAt)
       && (row.occupant_generation === null || input.generation === null || row.occupant_generation === input.generation)) {
       before = claudeContextTokens(row.current_usage);
+      if (before !== null && typeof row.context_window_size === "number" && row.context_window_size > 0) windowTokens = row.context_window_size;
     }
   } catch { /* unknown */ }
   recordCompactionObservation(db, { nodeId: input.nodeId, generation: input.generation, runtime: "claude-code", source: "claude_session_start_compact",
-    sourceKey: `claude:${input.generation ?? ""}:${input.observedAt}`, observedAt: input.observedAt, tokensBefore: before }, recordedAt);
+    sourceKey: `claude:${input.generation ?? ""}:${input.observedAt}`, observedAt: input.observedAt, tokensBefore: before, windowTokens }, recordedAt);
 }
 
-/** Claude: a fresh context sample settles `tokens_after` of the newest compaction still waiting for one, once the sample
- *  was taken after it and shows a context size. Never throws. */
+/** Claude: a context sample settles `tokens_after` of every compaction still waiting for one that was reported at or before
+ *  the sample's time, when the sample shows a context size. The rule: each compaction gets the first sample taken AFTER IT,
+ *  so two reports before one sample both take that sample, and a sample taken before a later compaction is never that
+ *  later compaction's after (it was settled by the sample that followed it, or waits). Never throws. */
 export function settleClaudeCompactionAfter(db: Database, nodeId: string, sample: { currentUsage: string | null; sampledAt: string | null; occupantGeneration?: string | null }): void {
   try {
     const tokens = claudeContextTokens(sample.currentUsage);
     if (tokens === null || !sample.sampledAt || Number.isNaN(Date.parse(sample.sampledAt)) || !hasTable(db)) return;
     db.prepare(`UPDATE compaction_observations SET tokens_after = ?, after_at = ?, after_basis = ?
-      WHERE id = (SELECT id FROM compaction_observations
-                  WHERE node_id = ? AND source = 'claude_session_start_compact' AND tokens_after IS NULL AND observed_at <= ?
-                    AND (occupant_generation IS NULL OR ? IS NULL OR occupant_generation = ?)
-                  ORDER BY observed_at DESC, id DESC LIMIT 1)`)
+      WHERE node_id = ? AND source = 'claude_session_start_compact' AND tokens_after IS NULL AND observed_at <= ?
+        AND (occupant_generation IS NULL OR ? IS NULL OR occupant_generation = ?)`)
       .run(tokens, sample.sampledAt, AFTER_BASIS_CLAUDE, nodeId, sample.sampledAt, sample.occupantGeneration ?? null, sample.occupantGeneration ?? null);
   } catch { /* the record is secondary */ }
 }
@@ -107,8 +112,15 @@ export function recordPiCompactions(db: Database, input: { seatSession: string; 
   if (!input.nodeId) return;
   try {
     if (!hasTable(db)) return;
+    // A relaunched runner's first post can carry compactions of an earlier occupant. Those predate this occupant's boot, so
+    // they are not recorded under it (never attributed to a generation that did not produce them). Boot unknown: recorded
+    // with no generation, which reads as an unattributed occupant, not as this one.
+    const tenure = input.generation ? db.prepare("SELECT boot_at FROM occupant_tenures WHERE node_id = ? AND generation_uuid = ?")
+      .get(input.nodeId, input.generation) as { boot_at: string } | undefined : undefined;
+    const boot = tenure ? parseSqliteUtcMs(tenure.boot_at) : NaN;
     for (const c of input.compactions) {
-      recordCompactionObservation(db, { nodeId: input.nodeId, generation: input.generation, runtime: "pi", source: "pi_compaction_entry",
+      if (Number.isFinite(boot) && Date.parse(c.entryTimestamp) < boot) continue;
+      recordCompactionObservation(db, { nodeId: input.nodeId, generation: Number.isFinite(boot) ? input.generation : null, runtime: "pi", source: "pi_compaction_entry",
         sourceKey: `pi:${input.piSessionId}:${c.entryId}`, observedAt: c.entryTimestamp, tokensBefore: c.tokensBefore }, recordedAt);
     }
     // Settle any Pi compaction of this session still without an after reading from the stored assistant turns. This
@@ -138,13 +150,13 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         && db.prepare("SELECT 1 FROM pi_usage_entries WHERE node_id = ? LIMIT 1").get(nodeId);
       if (!reporting) return { status: "unknown", reader: null, reason: "pi_usage_facts_not_reported" };
     }
-    const rows = db.prepare(`SELECT occupant_generation AS gen, observed_at, source, tokens_before, tokens_after, after_at, after_basis
+    const rows = db.prepare(`SELECT occupant_generation AS gen, observed_at, source, tokens_before, window_tokens, tokens_after, after_at, after_basis
       FROM compaction_observations WHERE node_id = ? AND source = ? ORDER BY observed_at ASC, id ASC`).all(nodeId, reader) as Array<{
-      gen: string | null; observed_at: string; source: CompactionSource; tokens_before: number | null; tokens_after: number | null; after_at: string | null; after_basis: string | null }>;
+      gen: string | null; observed_at: string; source: CompactionSource; tokens_before: number | null; window_tokens: number | null; tokens_after: number | null; after_at: string | null; after_basis: string | null }>;
     const byGen = new Map<string | null, CompactionObservation[]>();
     for (const r of rows) {
       const list = byGen.get(r.gen) ?? [];
-      list.push({ observedAt: r.observed_at, source: r.source, tokensBefore: r.tokens_before, tokensAfter: r.tokens_after, afterAt: r.after_at, afterBasis: r.after_basis });
+      list.push({ observedAt: r.observed_at, source: r.source, tokensBefore: r.tokens_before, windowTokens: r.window_tokens, tokensAfter: r.tokens_after, afterAt: r.after_at, afterBasis: r.after_basis });
       byGen.set(r.gen, list);
     }
     return { status: "known", reader,
