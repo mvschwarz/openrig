@@ -196,9 +196,13 @@ tools under [Install](https://github.com/dannykeane/herdr-rig-panels#install).
 
    ```sh
    APP_HOME="${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"
-   cp -R mods/missions mods/team "$APP_HOME/mods/"
-   herdr-app check "$APP_HOME/mods/missions"
-   herdr-app check "$APP_HOME/mods/team"
+   if [ -e "$APP_HOME/mods/missions" ] || [ -e "$APP_HOME/mods/team" ]; then
+     echo "missions or team is already in $APP_HOME/mods; nothing was copied" >&2
+   else
+     cp -R mods/missions mods/team "$APP_HOME/mods/" &&
+     herdr-app check "$APP_HOME/mods/missions" &&
+     herdr-app check "$APP_HOME/mods/team"
+   fi
    ```
 
 2. **Add them to a layout of your own.** Copying the folders adds nothing to your window. herdr-app's shipped layouts
