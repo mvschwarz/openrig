@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { cleanupOwnedClaudeCwd, collectorCommandScriptPath, isShippedCollectorBytes, removeRepointedLegacyCollector } from "../src/domain/claude-owned-settings.js";
+import { join, relative } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanupOwnedClaudeCwd, collectorCommandScriptPath, isManagedThrottledCollectorCommand, isShippedCollectorBytes, removeRepointedLegacyCollector } from "../src/domain/claude-owned-settings.js";
 import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 
@@ -22,9 +22,25 @@ describe("collectorCommandScriptPath", () => {
     expect(collectorCommandScriptPath(plainCurrent)).toBe(current);
     const throttled = throttledCollectorCommand({ collectorCommand: plainLegacy, contextDir, sessionName: "dev", seconds: 30 });
     expect(collectorCommandScriptPath(throttled)).toBe(legacy);
+    expect(isManagedThrottledCollectorCommand(throttled)).toBe(true);
+    expect(isManagedThrottledCollectorCommand(plainLegacy)).toBe(false);
     expect(collectorCommandScriptPath(`echo '${legacy}'`)).toBeNull();
     expect(collectorCommandScriptPath(`${plainLegacy} | cat`)).toBeNull();
   });
+
+  it.each(["/homes/a| b", "/homes/a'| b", "/homes/a| b's", "/homes/a\\| b", '/homes/a"| b'])(
+    "ignores quoted pipes in plain and throttled collector paths under %s", (home) => {
+      const script = join(home, "state", "claude-context-collector", "context-collector.cjs");
+      const contextDir = join(home, "state", "context-usage");
+      const plain = managedClaudeNodeCommand(join(home, "bin", "node"), script, contextDir, join(home, "state", "provider-usage"));
+      const throttled = throttledCollectorCommand({ collectorCommand: plain, contextDir, sessionName: "dev", seconds: 30 });
+
+      expect(collectorCommandScriptPath(plain)).toBe(script);
+      expect(collectorCommandScriptPath(throttled)).toBe(script);
+      expect(isManagedThrottledCollectorCommand(throttled)).toBe(true);
+      expect(isManagedThrottledCollectorCommand(plain)).toBe(false);
+    },
+  );
 });
 
 describe("isShippedCollectorBytes", () => {
@@ -38,15 +54,16 @@ describe("isShippedCollectorBytes", () => {
 });
 
 describe("removeRepointedLegacyCollector", () => {
-  it("keeps a shared collector when the repointed agent's .openrig directory is a symlink", () => {
+  it.each(["a symlink", "a real directory"])("keeps a shared collector when the repointed agent's .openrig is %s", (kind) => {
     const root = mkdtempSync(join(tmpdir(), "shared-repointed-collector-"));
     roots.push(root);
-    const shared = join(root, "shared");
     const first = join(root, "first");
     const second = join(root, "second");
-    for (const dir of [shared, first, second]) mkdirSync(dir);
+    for (const dir of [first, second]) mkdirSync(dir);
+    const shared = kind === "a symlink" ? join(root, "shared") : join(first, ".openrig");
+    mkdirSync(shared);
     for (const cwd of [first, second]) {
-      symlinkSync(shared, join(cwd, ".openrig"), "dir");
+      if (cwd !== first || kind === "a symlink") symlinkSync(shared, join(cwd, ".openrig"), "dir");
       mkdirSync(join(cwd, ".claude"));
       writeFileSync(join(cwd, ".claude", "settings.local.json"), JSON.stringify({ statusLine: {
         type: "command", command: managedClaudeNodeCommand("node", join(cwd, ".openrig", "context-collector.cjs"), "/context", "/provider"),
@@ -59,12 +76,32 @@ describe("removeRepointedLegacyCollector", () => {
     writeFileSync(firstSettings, JSON.stringify({ statusLine: { type: "command", command:
       managedClaudeNodeCommand("node", join(root, "state", "claude-context-collector", "context-collector.cjs"), "/context", "/provider") } }));
 
-    removeRepointedLegacyCollector(first, previous);
+    const isShared = vi.fn((target: string) => {
+      const stat = statSync(target);
+      const other = statSync(join(second, relative(first, target)));
+      return stat.ino !== 0 && stat.dev === other.dev && stat.ino === other.ino;
+    });
+    removeRepointedLegacyCollector(first, previous, isShared);
 
+    if (kind === "a real directory") expect(isShared).toHaveBeenCalledWith(collector);
     const secondCommand = JSON.parse(readFileSync(join(second, ".claude", "settings.local.json"), "utf8")).statusLine.command;
     expect(collectorCommandScriptPath(secondCommand)).toBe(join(second, ".openrig", "context-collector.cjs"));
     expect(readFileSync(collector, "utf8")).toBe("// shared collector\n");
     expect(readFileSync(join(second, ".openrig", "context-collector.cjs"), "utf8")).toBe("// shared collector\n");
+  });
+
+  it("keeps an emptied directory when the sharing guard protects it", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "shared-repointed-directory-"));
+    roots.push(cwd);
+    const dir = join(cwd, ".openrig");
+    const legacy = join(dir, "context-collector.cjs");
+    mkdirSync(dir);
+    writeFileSync(legacy, "// older collector\n");
+
+    removeRepointedLegacyCollector(cwd, managedClaudeNodeCommand("node", legacy, "/context"), target => target === dir);
+
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(dir)).toBe(true);
   });
 
   it.each(["owned legacy", "relative legacy", "managed throttled", "another cwd", "instance copy", "user wrapper"])("uses only the repointed command's ownership: %s", (kind) => {

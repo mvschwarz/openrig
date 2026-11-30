@@ -51,7 +51,7 @@ export interface ClaudeAdapterFsOps {
    *  shared destination in place. Callers that pass it must tolerate the throw — the next poll retries. */
   copyFile(src: string, dest: string, options?: { atomicOnly?: boolean }): void;
   /** The size of a regular file at the path, without following a link; null for anything else (missing, a link, a
-   *  device, a FIFO, a directory) or when it can't be checked. Optional: without it, a copy is always replaced. */
+   *  device, a FIFO, a directory) or when it can't be checked. Optional: without it, compare bytes directly. */
   regularFileSize?(path: string): number | null;
   listFiles?(dirPath: string): string[];
   /** Source file permission bits (for mode-preserving projection). Optional: mode preservation is a no-op if absent. */
@@ -150,6 +150,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private hookBridgeLaunch: ((nodeId: string, executable?: string) => boolean | Promise<boolean>) | null;
   private statuslineThrottleLaunch: ((nodeId: string) => number | null | Promise<number | null>) | null;
   private collectorAssetPath: string | null;
+  private isSharedLegacyCollector: (cwd: string, path: string) => boolean;
   private nodeExecutable: string;
   private autoDriveProviderPrompts: boolean;
   private listProcesses?: NativeProcessLister;
@@ -180,6 +181,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     /** #3416 (3): the seat's status line throttle in seconds, or null when it has none; read at each launch. */
     statuslineThrottleLaunch?: (nodeId: string) => number | null | Promise<number | null>;
     collectorAssetPath?: string;
+    /** Whether another Claude seat's cwd still reaches this legacy file; startup supplies the seat inventory. */
+    isSharedLegacyCollector?: (cwd: string, path: string) => boolean;
     /** Interpreter used to write generated Claude commands; defaults to this daemon runtime. */
     nodeExecutable?: string;
     autoDriveProviderPrompts?: boolean;
@@ -210,6 +213,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.hookBridgeLaunch = deps.hookBridgeLaunch ?? null;
     this.statuslineThrottleLaunch = deps.statuslineThrottleLaunch ?? null;
     this.collectorAssetPath = deps.collectorAssetPath ?? null;
+    this.isSharedLegacyCollector = deps.isSharedLegacyCollector ?? (() => false);
     this.nodeExecutable = deps.nodeExecutable ?? process.execPath;
     this.autoDriveProviderPrompts = deps.autoDriveProviderPrompts ?? false;
     this.listProcesses = deps.listProcesses;
@@ -1525,15 +1529,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.fs.mkdirp(contextDir);
     this.fs.mkdirp(providerUsageDir);
 
-    // 1. Keep one collector in instance state. Read a destination only when lstat identifies a regular file
-    // of the shipped size; replace everything else unread, including links, devices and FIFOs (#4170).
+    // 1. Keep one collector in instance state. When lstat is available, read only a regular file of the shipped size;
+    // replace everything else unread, including links, devices and FIFOs (#4170). Otherwise compare bytes directly.
     const collectorDest = contextCollectorPath(this.stateDir);
     let shipped: string;
     try { shipped = this.fs.readFile(this.collectorAssetPath); } catch { return; }
     const shippedSize = Buffer.byteLength(shipped);
     const holdsShippedBytes = (): boolean => {
       try {
-        return this.fs.regularFileSize?.(collectorDest) === shippedSize && this.fs.readFile(collectorDest) === shipped;
+        return (!this.fs.regularFileSize || this.fs.regularFileSize(collectorDest) === shippedSize)
+          && this.fs.readFile(collectorDest) === shipped;
       } catch { return false; }
     };
     if (!holdsShippedBytes()) {
@@ -1578,7 +1583,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     existing["statusLine"] = { ...statusLine, type: "command", command: collectorCmd };
 
     this.fs.writeFile(settingsPath, JSON.stringify(existing, null, 2));
-    removeRepointedLegacyCollector(binding.cwd, current);
+    removeRepointedLegacyCollector(binding.cwd, current, (path) => this.isSharedLegacyCollector(binding.cwd!, path));
   }
 
   /**

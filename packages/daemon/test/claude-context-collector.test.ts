@@ -789,6 +789,31 @@ describe("instance-owned collector provisioning", () => {
     expect(existsSync(join(f.cwd, ".openrig"))).toBe(false);
   });
 
+  it("migrates and removes the legacy collector without regularFileSize, then leaves identical bytes alone", () => {
+    const f = fixture();
+    const { regularFileSize: _regularFileSize, ...fsOps } = f.fsOps;
+    expect(fsOps).not.toHaveProperty("regularFileSize");
+    const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, stateDir: f.stateDir, collectorAssetPath: f.asset, fsOps });
+    const legacy = join(f.cwd, ".openrig", "context-collector.cjs");
+    mkdirSync(dirname(legacy));
+    writeFileSync(legacy, "// older collector\n");
+    mkdirSync(dirname(f.settings));
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } }));
+
+    adapter.ensureContextCollector({ cwd: f.cwd });
+
+    expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
+    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toContain(shellQuote(f.dest));
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(dirname(legacy))).toBe(false);
+    expect(fsOps.copyFile).toHaveBeenCalledTimes(1);
+    expect(fsOps.writeFile).toHaveBeenCalledTimes(1);
+
+    adapter.ensureContextCollector({ cwd: f.cwd });
+    expect(fsOps.copyFile).toHaveBeenCalledTimes(1);
+    expect(fsOps.writeFile).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps a person's wrapper settings and legacy file untouched", () => {
     const f = fixture();
     const legacy = join(f.cwd, ".openrig", "context-collector.cjs");

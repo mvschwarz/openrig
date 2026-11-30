@@ -46,6 +46,26 @@ export function isShippedCollectorBytes(bytes: Buffer, shipped: Buffer): boolean
   return bytes.equals(shipped);
 }
 
+/** Locate a pipeline separator without mistaking POSIX-quoted paths (including shellQuote's escaped apostrophes)
+ *  or a backslash-escaped pipe for shell syntax. */
+function lastUnquotedPipe(command: string): number {
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let last = -1;
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i]!;
+    if (escaped) { escaped = false; continue; }
+    if (char === "\\" && quote !== "'") { escaped = true; continue; }
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"') quote = char;
+    else if (char === "|" && command[i + 1] === " ") last = i;
+  }
+  return last;
+}
+
 /** The collector script a status line command runs, for OpenRig's own plain or throttled commands; null otherwise.
  *  A throttled command is a shell one-liner whose last pipe runs the collector, so its tail is parsed, not the whole
  *  line. A user command that merely contains the path is not an owned command and returns null. */
@@ -53,7 +73,7 @@ export function collectorCommandScriptPath(command: string): string | null {
   const parsed = parseManagedClaudeNodeCommand(command);
   if (parsed && (parsed.args.length === 2 || parsed.args.length === 3)
     && OWNED_COLLECTOR_SUFFIXES.some((suffix) => parsed.args[0]!.endsWith(suffix))) return parsed.args[0]!;
-  const pipe = command.lastIndexOf("| ");
+  const pipe = lastUnquotedPipe(command);
   if (pipe < 0) return null;
   const tail = parseManagedClaudeNodeCommand(command.slice(pipe + 2).trim());
   if (tail && (tail.args.length === 2 || tail.args.length === 3)
@@ -72,8 +92,10 @@ export function isManagedThrottledCollectorCommand(command: string): boolean {
 }
 
 /** After repointing an owned command, take back the legacy cwd file it named, regardless of its bytes.
- *  User wrappers, other folders' collectors and symlinks are left alone. Cleanup is best-effort and never recursive. */
-export function removeRepointedLegacyCollector(cwd: string, command: unknown): void {
+ *  User wrappers, other folders' collectors, symlinks and targets another seat shares are left alone. Cleanup is
+ *  best-effort and never recursive. `isShared` has the same file-identity contract as cleanupOwnedClaudeCwd. */
+export function removeRepointedLegacyCollector(cwd: string, command: unknown,
+  isShared: (path: string) => boolean = () => false): void {
   if (typeof command !== "string"
     || (!isOwnedCollectorCommand(command) && !isManagedThrottledCollectorCommand(command))) return;
   const script = collectorCommandScriptPath(command);
@@ -84,8 +106,9 @@ export function removeRepointedLegacyCollector(cwd: string, command: unknown): v
     if (fs.lstatSync(nodePath.dirname(legacy)).isSymbolicLink()) return;
     const stat = fs.lstatSync(legacy);
     if (!stat.isFile() || stat.isSymbolicLink()) return;
+    if (isShared(legacy)) return;
     fs.unlinkSync(legacy);
-    removeIfEmpty(nodePath.dirname(legacy), () => false);
+    removeIfEmpty(nodePath.dirname(legacy), isShared);
   } catch {
     // Missing or inaccessible: leave it without failing provisioning.
   }
