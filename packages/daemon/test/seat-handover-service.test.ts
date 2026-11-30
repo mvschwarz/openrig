@@ -1662,6 +1662,18 @@ describe("SeatHandoverService", () => {
       expect((result as { guidance: string }).guidance).not.toMatch(/process_limits requested/);
     });
 
+  it.each([["readiness", true], ["launch", false]] as const)(
+    "#3915: a handover whose %s fails after its respawn keeps the launch's warnings", async (_step, launched) => {
+      seedSeat();
+      respawnPane.mockResolvedValue({ ok: true, warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
+      if (launched) checkReady.mockResolvedValue({ ready: false, reason: "harness not interactive" });
+      else launchHarness.mockResolvedValue({ ok: false, error: "codex binary not found" });
+
+      const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh" });
+
+      expect(result).toMatchObject({ ok: false, code: "successor_create_failed", warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
+    });
+
   it("maps a listPanes THROW resolving the departing pane to a loud successor_create_failed (no rejection, seat untouched)", async () => {
     const { node } = seedSeat();
     // The departing-pane probe rethrows BEFORE any respawn — the live retiree is wholly untouched.

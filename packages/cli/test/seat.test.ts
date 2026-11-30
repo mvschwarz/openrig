@@ -988,6 +988,24 @@ describe("rig seat status", () => {
     expect(out).toContain("Process limits: tasks_max 256: requested, not applied");
   });
 
+  it("#3915: a plain handover successor_create_failed prints the warnings the launch raised", async () => {
+    const warning = "Could not read the previous launch environment for impl@seat-rig; dropped environment keys may remain.";
+    const deps = makeDeps({
+      status: 500,
+      data: {
+        ok: false,
+        code: "successor_create_failed",
+        message: "Handover failed at step \"start_agent\": harness not interactive",
+        guidance: "The seat's registry binding is unchanged.",
+        warnings: [warning],
+      },
+    }, []);
+    const { errors } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "impl@seat-rig", "--reason", "context-wall"]);
+    });
+    expect(errors).toContain(`Warning: ${warning}`);
+  });
+
   it("#3253: a plain handover failure after a recovery launch without the limit names the process-limit notice", async () => {
     const deps = makeDeps({
       status: 500,

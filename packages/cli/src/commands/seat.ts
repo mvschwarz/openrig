@@ -124,6 +124,8 @@ interface SeatStatusError {
   clients?: Array<{ name: string; session: string }>;
   /** #3253: the process-limit notice of a failure after a launch that went on without the limit (or the refusal's problem). */
   processLimits?: Record<string, unknown>;
+  /** #3915: a failed handover's warnings, raised before it failed. */
+  warnings?: string[];
 }
 
 interface SeatHandoverPlan {
@@ -2174,6 +2176,7 @@ export async function runSeatHandover(seat: string, opts: HandoverActionOpts, de
 
   if (res.status >= 400) {
     printSeatError(res.data as SeatStatusError, `Seat handover failed (HTTP ${res.status})`);
+    for (const warning of (res.data as SeatStatusError).warnings ?? []) console.error(`Warning: ${warning}`);
     process.exitCode = res.status >= 500 ? 2 : 1;
     return;
   }
