@@ -5,8 +5,11 @@
 // row is claimed, parked or closed, and a closed one holds back only the rows it stood for until they have newer
 // evidence. It tells the parent about its child's backlog; it never claims, moves or completes that work. Other finding
 // kinds keep a finding per row, and an open per-row finding for a grouped row is folded into the notice and closed.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
+import * as queueOwner from "../src/domain/queue-owner.js";
+import * as humanSelection from "../src/domain/workflow-human-destination.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -29,7 +32,7 @@ describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", ()
     queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
     seq = 0;
   });
-  afterEach(() => db.close());
+  afterEach(() => { vi.restoreAllMocks(); db.close(); });
 
   function seat(rigName: string, logicalId: string, session: string) {
     const rig = rigs.listRigs().find((r) => r.name === rigName) ?? rigs.createRig(rigName);
@@ -67,6 +70,102 @@ describe("stuck sweep: unclaimed rows routed to a delegation parent (#2988)", ()
   const isOpen = (item: QueueItem) => ["pending", "in-progress", "blocked"].includes(item.state);
   const age = (qitemId: string, minutesAgo: number) =>
     db.prepare("UPDATE queue_items SET ts_updated = ? WHERE qitem_id = ?").run(new Date(Date.now() - minutesAgo * 60_000).toISOString(), qitemId);
+
+
+  describe("#4209 terminal delegation parent", () => {
+    function recipients(parentRuntime = "terminal", receiverRuntime = "codex") {
+      const { parent, kids } = lane("dev1");
+      const receiver = seat("lane", "receiver", "receiver@lane");
+      db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(parentRuntime, parent.node.id);
+      db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(receiverRuntime, receiver.node.id);
+      const sessions = new SessionRegistry(db);
+      for (const entry of [parent, ...kids, receiver]) sessions.updateBinding(entry.node.id, { tmuxSession: entry.session });
+      vi.spyOn(queueOwner, "readReceivingAgentSetting").mockReturnValue({ session: receiver.session });
+      const send = vi.fn(async (_destination: string, _body: string) => ({ ok: true, verified: true }));
+      queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true,
+        loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
+      return { send };
+    }
+
+    it.each([
+      ["terminal", "receiver@lane"],
+      ["codex", "owner@lane"],
+      ["unknown-runtime", "owner@lane"],
+    ])("routes a %s parent to %s once, without changing the work", async (runtime, recipient) => {
+      const { send } = recipients(runtime);
+      const row = await work("dev1@lane");
+      expect((await sweep()).outcome).toBe("findings");
+      await sweep();
+      const [notice] = findingsTo(recipient);
+      expect(findingsTo(recipient)).toHaveLength(1);
+      expect(notice!.tags).toContain(parentBacklogTag("owner@lane", "dev1@lane"));
+      expect(notice!.body).toContain(row.qitemId);
+      expect(notice!.lastNudgeResult).toBe("verified");
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]![0]).toBe(recipient);
+      expect(send.mock.calls[0]![1]).toContain(notice!.qitemId);
+      expect(queue.getById(row.qitemId)).toMatchObject({ destinationSession: "dev1@lane", state: "pending", claimedAt: null });
+      expect(queue.claim({ qitemId: notice!.qitemId, destinationSession: recipient }).state).toBe("in-progress");
+    });
+
+    it.each([false, true])("refiles a standing terminal parent's notice before closing it (create failure: %s)", async (failCreate) => {
+      const { send } = recipients("codex");
+      const row = await work("dev1@lane");
+      await sweep();
+      const [old] = findingsTo("owner@lane");
+      db.prepare("UPDATE nodes SET runtime = 'terminal' WHERE logical_id = 'coord.owner'").run();
+      if (failCreate) {
+        db.exec("CREATE TRIGGER fail_fallback BEFORE INSERT ON queue_items WHEN NEW.destination_session = 'receiver@lane' BEGIN SELECT RAISE(ABORT, 'fallback write failed'); END");
+        expect(await sweep()).toMatchObject({ outcome: "failed", error: expect.stringContaining("fallback write failed") });
+        expect(queue.getById(old!.qitemId)).toMatchObject({ state: "pending", body: old!.body });
+        expect(findingsTo("receiver@lane")).toHaveLength(0);
+        expect(send).toHaveBeenCalledTimes(1);
+        db.exec("DROP TRIGGER fail_fallback");
+      }
+      await sweep();
+      await sweep();
+      expect(queue.getById(old!.qitemId)!.state).toBe("done");
+      const [notice] = findingsTo("receiver@lane");
+      expect(findingsTo("receiver@lane")).toHaveLength(1);
+      expect(notice!.body).toContain(row.qitemId);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1]![0]).toBe("receiver@lane");
+      expect(send.mock.calls[1]![1]).toContain(notice!.qitemId);
+      expect(queue.getById(row.qitemId)!.state).toBe("pending");
+    });
+
+    it("reaches the person without typing into either terminal", async () => {
+      const { send } = recipients("terminal", "terminal");
+      vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue("owner@external");
+      await work("dev1@lane");
+      await sweep();
+      await sweep();
+      const [notice] = findingsTo("owner@external");
+      expect(findingsTo("owner@external")).toHaveLength(1);
+      expect(notice!.lastNudgeResult).toContain("gateway-owned:");
+      expect(findingsTo("owner@lane")).toHaveLength(0);
+      expect(findingsTo("receiver@lane")).toHaveLength(0);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("reports unavailable person selection without creating a false notice, and retries", async () => {
+      const { send } = recipients("terminal", "terminal");
+      const human = vi.spyOn(humanSelection, "workflowHumanDestination").mockImplementation(() => {
+        throw new humanSelection.WorkflowHumanDestinationError({ state: "unavailable" }, "person selection unavailable");
+      });
+      const row = await work("dev1@lane");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect(await sweep()).toMatchObject({ outcome: "failed", error: expect.stringContaining("person selection unavailable") });
+        expect(queue.list({ limit: 1000 }).filter(item => item.tags?.includes(parentBacklogTag("owner@lane", "dev1@lane")))).toHaveLength(0);
+      }
+      expect(send).not.toHaveBeenCalled();
+      expect(queue.getById(row.qitemId)!.state).toBe("pending");
+      human.mockReturnValue("owner@external");
+      expect((await sweep()).outcome).toBe("findings");
+      await sweep();
+      expect(findingsTo("owner@external")).toHaveLength(1);
+    });
+  });
 
   it("gives the parent one notice per child seat for its unclaimed rows, says it's the child's backlog, and refreshes it in place", async () => {
     lane("dev1", "dev2");
