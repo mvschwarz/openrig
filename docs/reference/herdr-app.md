@@ -181,6 +181,58 @@ this daemon's own terminals (`hc ls`) to see whether a view could be placed in t
 events (`hc events`) and creates its viewers folder only when it opens or closes a view, or when it starts with views
 already recorded.
 
+## Optional side panels: Missions and Team
+
+[herdr-rig-panels](https://github.com/dannykeane/herdr-rig-panels) is a separate app, not part of OpenRig, with two
+side panels for the focused space. **Missions** is an inbox for that machine's queue work; **Team** shows who is on the
+rig, what each seat may do, and whether it runs what its files say. They are ordinary external mods: OpenRig doesn't
+install or update them. They run programs and read files outside their own folders, so first read
+[Before you install](https://github.com/dannykeane/herdr-rig-panels#before-you-install), then check the versions and
+tools under [Install](https://github.com/dannykeane/herdr-rig-panels#install).
+
+1. **Install.** From a clone of that repository, copy the two folders into `mods/` in the app home. Keep their names,
+   and don't overwrite a mod you already have under either one:
+
+   ```sh
+   cp -R mods/missions mods/team ~/.config/herdr-app/mods/
+   herdr-app check ~/.config/herdr-app/mods/missions
+   herdr-app check ~/.config/herdr-app/mods/team
+   ```
+
+2. **Add them to a layout of your own.** Copying the folders adds nothing to your window. herdr-app's shipped layouts
+   are read-only, so if you use one, clone it first:
+   `herdr-app do layout.clone '{"name":"main","as":"my-layout"}'`. In `layouts/my-layout.json`, add these blocks to
+   the end of the `children` of the row with the id `work-body` (in a layout without one, any row):
+
+   ```json
+   { "id": "missions", "type": "block", "hidden": true, "size": { "px": 420 }, "min": 280, "max": 900,
+     "content": { "mod": "missions" } },
+   { "id": "team", "type": "block", "hidden": true, "size": { "px": 420 }, "min": 280, "max": 900,
+     "content": { "mod": "team" } }
+   ```
+
+   Then merge a key for each panel into `keys.json`, choosing other keys if these are taken. Each shows or hides its
+   panel:
+
+   ```json
+   { "layout:my-layout": { "cmd-shift-m": "layout.toggle:missions", "cmd-shift-t": "layout.toggle:team" } }
+   ```
+
+3. **Optional: answer from Missions.** Without the `person.key` or `person.identity` setting, Answer is off and the
+   panels change nothing in OpenRig. To have Missions record your answer on the ask itself, make a grant bound to you
+   on that machine's OpenRig instance:
+
+   ```sh
+   rig mcp token add my-person --seat <seat> --rig <rigs> --person <entity_id> --allow question:read,answer
+   ```
+
+   [A person answering the team's questions](hosted-members.md#a-person-answering-the-teams-questions-through-their-assistant)
+   covers registering yourself and what the grant allows. The panels' README covers
+   [storing and serving the grant, then setting `person.key`](https://github.com/dannykeane/herdr-rig-panels#answering-through-a-person-key).
+   With only `person.identity`, [Answer](https://github.com/dannykeane/herdr-rig-panels#what-answer-does) sends a new
+   task instead, and the original ask or gate stays open. It does the same on a machine with a key when the ask isn't
+   one the key lists.
+
 ## Limits
 
 - A Rig view is a layout inside herdr-app, not a herdr tab: other windows and other layouts don't show it.
