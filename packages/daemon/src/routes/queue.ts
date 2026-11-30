@@ -1002,7 +1002,9 @@ export function queueRoutes(): Hono {
       // host pulls and accepts it; the response says it is waiting, never that it was delivered.
       // A retry keeps its identity across a change of delivery mode: an id already staged here answers with that stage
       // (or qitem_id_reuse for another host), even if the entry no longer receives by pull, so it's never also pushed.
-      const alreadyStaged = createId ? getStagedPull(getRepo(c).db, createId) : null;
+      // The push path needs no queue repository of its own: without one, nothing can have been staged here.
+      const stagingRepo = c.get("queueRepo" as never) as QueueRepository | undefined;
+      const alreadyStaged = createId && stagingRepo ? getStagedPull(stagingRepo.db, createId) : null;
       const pullReceiver = pullReceiverFor(c, body.hostId) ?? (alreadyStaged ? stagedRetryReceiver(c, body.hostId) ?? `unknown:${body.hostId}` : null);
       if (pullReceiver) {
         try {
