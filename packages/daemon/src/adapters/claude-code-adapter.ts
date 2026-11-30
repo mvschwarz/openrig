@@ -480,7 +480,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
     // #2341 / #2985: the frozen executable the launch runs, so a later proof of it (the handover recovery) proves it as
     // readiness does; a fork launch included. A classic launch runs the seat's configured executable when it has one
-    // (#3751): the realpath observed from the running Claude, never a script.
+    // (#3751): the verified continuation launch path (claudeContinuationExecutable). It's recorded with isScript false,
+    // as the existing proofs already match that path, a Nix wrapper and its wrapped sibling included.
     const recordedExecutable = managed?.executable ?? binding.claudeExecutable ?? undefined;
     const launchedExecutable = recordedExecutable
       ? { launchedExecutable: { path: recordedExecutable, isScript: managed?.executableIsScript === true } } : {};

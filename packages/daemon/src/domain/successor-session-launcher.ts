@@ -111,7 +111,8 @@ export type SuccessorLaunchResult =
       /** The community harness this successor was launched for, with its preset's runner and hook declarations at launch. */
       communityHarness?: LaunchedCommunityHarness;
       appliedLaunch?: AppliedLaunchObservation;
-      /** The launch's frozen executable and whether it is a #! script (Claude managed launches, #2341). */
+      /** The executable the launch ran and whether it is a #! script (Claude: a managed launch's frozen one, or a classic
+       *  continuation's verified launch path; #2341). */
       launchedExecutable?: { path: string; isScript: boolean };
       /** How the departing occupant ended at the cutover: through its own shutdown (or nothing was left running), or by a
        *  signal: one it doesn't handle, KILL after the window, or the pane-level stop when its own exit couldn't be
