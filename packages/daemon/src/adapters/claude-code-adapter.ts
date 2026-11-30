@@ -150,7 +150,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private hookBridgeLaunch: ((nodeId: string, executable?: string) => boolean | Promise<boolean>) | null;
   private statuslineThrottleLaunch: ((nodeId: string) => number | null | Promise<number | null>) | null;
   private collectorAssetPath: string | null;
-  private isSharedLegacyCollector: (cwd: string, path: string) => boolean;
+  private isSharedLegacyCollector: (cwd: string, path: string, nodeId?: string) => boolean;
   private nodeExecutable: string;
   private autoDriveProviderPrompts: boolean;
   private listProcesses?: NativeProcessLister;
@@ -182,7 +182,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     statuslineThrottleLaunch?: (nodeId: string) => number | null | Promise<number | null>;
     collectorAssetPath?: string;
     /** Whether another Claude seat's cwd still reaches this legacy file; startup supplies the seat inventory. */
-    isSharedLegacyCollector?: (cwd: string, path: string) => boolean;
+    isSharedLegacyCollector?: (cwd: string, path: string, nodeId?: string) => boolean;
     /** Interpreter used to write generated Claude commands; defaults to this daemon runtime. */
     nodeExecutable?: string;
     autoDriveProviderPrompts?: boolean;
@@ -745,7 +745,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   }
 
   /** Best-effort public seam for tmux-bound Claude sessions adopted outside the launch path. */
-  ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void {
+  ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void {
     this.provisionContextCollector(binding);
   }
 
@@ -1519,7 +1519,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     return result.statusLine;
   }
 
-  private provisionContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void {
+  private provisionContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void {
     if (!this.stateDir || !this.collectorAssetPath || !binding.cwd) return;
     // A seat folder this machine doesn't have isn't recreated to hold the collector (insideMissingFolder); this runs on
     // every context poll, so it says nothing: the restore names the missing folder once.
@@ -1583,7 +1583,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     existing["statusLine"] = { ...statusLine, type: "command", command: collectorCmd };
 
     this.fs.writeFile(settingsPath, JSON.stringify(existing, null, 2));
-    removeRepointedLegacyCollector(binding.cwd, current, (path) => this.isSharedLegacyCollector(binding.cwd!, path));
+    removeRepointedLegacyCollector(binding.cwd, current, (path) => this.isSharedLegacyCollector(binding.cwd!, path, binding.nodeId));
   }
 
   /**

@@ -35,10 +35,15 @@ export function isOwnedCollectorCommand(cmd: string): boolean {
   if (parsed && (parsed.args.length === 2 || parsed.args.length === 3)) {
     return OWNED_COLLECTOR_SUFFIXES.some((suffix) => parsed.args[0]!.endsWith(suffix));
   }
+  return restrictedUnquotedCollectorScript(cmd) !== null;
+}
+
+function restrictedUnquotedCollectorScript(cmd: string): string | null {
+  if (/[\r\n]/.test(cmd)) return null;
   const tokens = cmd.trim().split(/\s+/);
-  if ((tokens.length !== 3 && tokens.length !== 4) || tokens[0] !== "node") return false;
-  if (tokens.some((token) => /[;&|<>`$()'"\\]/.test(token))) return false;
-  return OWNED_COLLECTOR_SUFFIXES.some((suffix) => tokens[1]!.endsWith(suffix));
+  if ((tokens.length !== 3 && tokens.length !== 4) || tokens[0] !== "node") return null;
+  if (tokens.some((token) => /[;&|<>`$()'"\\]/.test(token))) return null;
+  return OWNED_COLLECTOR_SUFFIXES.some((suffix) => tokens[1]!.endsWith(suffix)) ? tokens[1]! : null;
 }
 
 /** Without a repointed owned command as evidence, teardown only takes back this release's collector bytes. */
@@ -73,6 +78,8 @@ export function collectorCommandScriptPath(command: string): string | null {
   const parsed = parseManagedClaudeNodeCommand(command);
   if (parsed && (parsed.args.length === 2 || parsed.args.length === 3)
     && OWNED_COLLECTOR_SUFFIXES.some((suffix) => parsed.args[0]!.endsWith(suffix))) return parsed.args[0]!;
+  const unquoted = restrictedUnquotedCollectorScript(command);
+  if (unquoted) return unquoted;
   const pipe = lastUnquotedPipe(command);
   if (pipe < 0) return null;
   const tail = parseManagedClaudeNodeCommand(command.slice(pipe + 2).trim());

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanupOwnedClaudeCwd, collectorCommandScriptPath, isManagedThrottledCollectorCommand, isShippedCollectorBytes, removeRepointedLegacyCollector } from "../src/domain/claude-owned-settings.js";
+import { cleanupOwnedClaudeCwd, collectorCommandScriptPath, isManagedThrottledCollectorCommand, isOwnedCollectorCommand, isShippedCollectorBytes, removeRepointedLegacyCollector } from "../src/domain/claude-owned-settings.js";
 import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 
@@ -26,6 +26,15 @@ describe("collectorCommandScriptPath", () => {
     expect(isManagedThrottledCollectorCommand(plainLegacy)).toBe(false);
     expect(collectorCommandScriptPath(`echo '${legacy}'`)).toBeNull();
     expect(collectorCommandScriptPath(`${plainLegacy} | cat`)).toBeNull();
+  });
+
+  it.each(["", " /provider"])("reads an older unquoted collector path containing # with optional provider argument '%s'", (provider) => {
+    const script = "/seat#old/.openrig/context-collector.cjs";
+    const command = `node ${script} /context${provider}`;
+    expect(isOwnedCollectorCommand(command)).toBe(true);
+    expect(collectorCommandScriptPath(command)).toBe(script);
+    expect(collectorCommandScriptPath(`${command} | cat`)).toBeNull();
+    expect(collectorCommandScriptPath(`echo '${script}'`)).toBeNull();
   });
 
   it.each(["/homes/a| b", "/homes/a'| b", "/homes/a| b's", "/homes/a\\| b", '/homes/a"| b'])(
@@ -54,6 +63,20 @@ describe("isShippedCollectorBytes", () => {
 });
 
 describe("removeRepointedLegacyCollector", () => {
+  it("removes the legacy collector and empty directory for an unquoted path containing #", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "repointed-collector#old-"));
+    roots.push(cwd);
+    const dir = join(cwd, ".openrig");
+    const legacy = join(dir, "context-collector.cjs");
+    mkdirSync(dir);
+    writeFileSync(legacy, "// older collector\n");
+
+    removeRepointedLegacyCollector(cwd, `node ${legacy} /context /provider`);
+
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(dir)).toBe(false);
+  });
+
   it.each(["a symlink", "a real directory"])("keeps a shared collector when the repointed agent's .openrig is %s", (kind) => {
     const root = mkdtempSync(join(tmpdir(), "shared-repointed-collector-"));
     roots.push(root);
