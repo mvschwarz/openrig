@@ -351,6 +351,7 @@ export function buildRestorePlanPreview(
       : null;
     // The runtimes and recorded sessions restore reads the seat's policy through: the snapshot's own node, else the live one.
     const seat: RestoreSeatFacts = {
+      declaredRestorePolicy: node.restorePolicy ?? snapshot?.data.nodes?.find(saved => saved.logicalId === node.logicalId)?.restorePolicy,
       savedRuntime: snapshot?.data.nodes?.find(saved => saved.logicalId === node.logicalId)?.runtime ?? node.runtime,
       currentRuntime: node.runtime,
       recordedSessions: sessionRows.filter((row) => row.nodeId === savedNodeId),

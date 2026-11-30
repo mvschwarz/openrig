@@ -2806,6 +2806,51 @@ describe("RestoreOrchestrator", () => {
     } else expect(tmux.killSession).toHaveBeenCalled();
   });
 
+  it.each([
+    ["claude-code", "relaunch_fresh", "relaunch_fresh"],
+    ["synth-harness", "relaunch_fresh", "relaunch_fresh"],
+    ["claude-code", "relaunch_fresh", "resume_if_possible"],
+    ["synth-harness", "relaunch_fresh", "resume_if_possible"],
+    ["claude-code", "resume_if_possible", "resume_if_possible"],
+  ])("declared restore policy survives two restores: %s %s (saved %s)", async (runtime, policy, savedPolicy) => {
+    const initial = seedRigAndSnapshot({
+      nodes: [{ logicalId: "worker", role: "worker", runtime }], edges: [],
+      resumeType: "claude_name", resumeToken: "old-conversation", restorePolicy: savedPolicy,
+    });
+    const node = rigRepo.getRig(initial.rigId)!.nodes[0]!;
+    if (runtime === "synth-harness") sessionRegistry.recordCommunityHarnessSelection(initial.data.sessions[0]!.id, runtime);
+    if (policy === "relaunch_fresh") {
+      db.prepare("INSERT INTO pods (id, rig_id, label) VALUES ('policy-pod', ?, 'Workers')").run(initial.rigId);
+      db.prepare("UPDATE nodes SET pod_id = 'policy-pod' WHERE id = ?").run(node.id);
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', ?)").run(node.id, runtime);
+    }
+    // The first restore also reads an older snapshot, before the declaration was persisted on its node.
+    const first = snapshotCapture.captureSnapshot(initial.rigId, "manual");
+    db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, node.id);
+    const claude = mockClaudeResume();
+    const launchHarness = vi.fn(async () => ({ ok: true as const }));
+    const adapter = { runtime, listInstalled: vi.fn(async () => []),
+      project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+      checkReady: vi.fn(async () => ({ ready: true })), launchHarness };
+    const orch = createOrchestrator({ claude, listProcesses: nativeLineage("claude-code", "old-conversation") });
+    const observations = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const snap = attempt === 0 ? first : snapshotCapture.captureSnapshot(initial.rigId, "manual");
+      for (const row of sessionRegistry.getSessionsForRig(initial.rigId)) sessionRegistry.updateStatus(row.id, "exited");
+      db.prepare("DELETE FROM bindings WHERE node_id = ?").run(node.id);
+      const preview = buildRestorePlanPreview(rigRepo.getRig(initial.rigId)!, snap, snap.data.sessions);
+      const result = await orch.restore(snap.id, { adapters: { [runtime]: adapter } });
+      const newest = sessionRegistry.getSessionsForRig(initial.rigId).sort((a, b) => b.id.localeCompare(a.id))[0]!;
+      observations.push({ preview: preview.nodes[0]!.intendedAction,
+        status: result.ok ? result.result.nodes[0]!.status : "failed", policy: newest.restorePolicy });
+    }
+    expect(observations.map(row => `${row.preview}/${row.status}/${row.policy}`), JSON.stringify(observations)).toEqual(Array(2).fill(
+      policy === "relaunch_fresh" ? "fresh-primed/fresh-primed/relaunch_fresh" : "resume-original/resumed/resume_if_possible"));
+    expect(claude.resume).toHaveBeenCalledTimes(policy === "resume_if_possible" ? 2 : 0);
+    expect(launchHarness).toHaveBeenCalledTimes(policy === "relaunch_fresh" ? 2 : 0);
+  });
+
   it("restore_policy=relaunch_fresh -> resume NOT attempted", async () => {
     const snap = seedRigAndSnapshot({
       nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
