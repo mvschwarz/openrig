@@ -84,9 +84,7 @@ function assertTreeHasNoSymlinks(root: string): void {
   }
 }
 
-function resolveAddSpecSource(givenPath: string): AddSpecSource {
-  // resolve() drops a trailing separator, which would make lstat follow a directory symlink.
-  const inputPath = resolve(givenPath);
+function resolveAddSpecSource(inputPath: string): AddSpecSource {
   if (!existsSync(inputPath)) {
     throw new Error(`File not found: ${inputPath}`);
   }
@@ -181,7 +179,8 @@ function recordedSourcePath(sources: SpecSources, installName: string): string |
 function recordSpecSource(userRoot: string, installName: string, sourcePath: string): void {
   const recordPath = join(userRoot, SPEC_SOURCES_FILE);
   const sources = readSpecSources(userRoot);
-  sources[installName] = { path: resolve(sourcePath) };
+  // An own property for every install name: a plain assignment to `__proto__` would set the prototype instead.
+  Object.defineProperty(sources, installName, { enumerable: true, writable: true, configurable: true, value: { path: resolve(sourcePath) } });
   const tempPath = `${recordPath}.${process.pid}.tmp`;
   try {
     writeFileSync(tempPath, `${JSON.stringify(sources, null, 2)}\n`, "utf-8");
@@ -266,6 +265,8 @@ async function stageValidateAndInstall(
       copyFileSync(source.inputPath, staged);
     } else {
       cpSync(source.inputPath, staged, { recursive: true, errorOnExist: true, force: false });
+      // The tree walk reads entries, not the root: a source root swapped for a symlink before the copy is caught here.
+      if (lstatSync(staged).isSymbolicLink()) throw new Error(`Spec directories must not contain symlinks: ${source.inputPath}`);
       assertTreeHasNoSymlinks(staged);
     }
     const rootFile = source.installKind === "file" ? undefined : basename(source.yamlPath);
@@ -563,7 +564,8 @@ Examples:
             `No original path is recorded for '${entry.name}'. Run 'rig specs refresh ${nameOrId} --from <path>' once to set it.`
           );
         }
-        const source = resolveAddSpecSource(sourcePath);
+        // resolve() drops a trailing separator, which would make lstat follow a directory symlink: refresh refuses it.
+        const source = resolveAddSpecSource(resolve(sourcePath));
         if (source.installKind !== install.installKind) {
           throw new Error(
             `Spec '${entry.name}' is installed as a ${install.installKind}, but ${sourcePath} is a ${source.installKind}.`
@@ -579,7 +581,13 @@ Examples:
         const refreshed = await stageValidateAndInstall(client, source, dest);
         warnIfSourceNotRecorded(userRoot, install.installName, source.inputPath);
 
-        const syncRes = await client.post<LibraryEntry[]>("/api/specs/library/sync");
+        let syncRes: Awaited<ReturnType<typeof client.post<LibraryEntry[]>>>;
+        try {
+          syncRes = await client.post<LibraryEntry[]>("/api/specs/library/sync");
+        } catch (err) {
+          // The copy is installed either way: a request that throws gets the same message as an error status.
+          throw new Error(`Refreshed ${dest}, but the library rescan failed (${(err as Error).message}). Run 'rig specs sync'.`);
+        }
         if (syncRes.status >= 400 || !Array.isArray(syncRes.data)) {
           throw new Error(`Refreshed ${dest}, but the library rescan failed (HTTP ${syncRes.status}). Run 'rig specs sync'.`);
         }

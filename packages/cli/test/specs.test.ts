@@ -1,6 +1,21 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+
+// A pass-through cpSync. When `swapStagedRoot` is on, the copy's result is replaced by a symlink to the source, as a
+// source root swapped for a symlink between refresh's checks and its copy would leave it. Off, it is the real cpSync.
+const copyRace = vi.hoisted(() => ({ swapStagedRoot: false }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const cpSync: typeof fs.cpSync = (src, dest, opts) => {
+    fs.cpSync(src, dest, opts);
+    if (copyRace.swapStagedRoot && typeof src === "string" && typeof dest === "string") {
+      fs.rmSync(dest, { recursive: true, force: true });
+      fs.symlinkSync(src, dest);
+    }
+  };
+  return { ...fs, default: { ...fs, cpSync }, cpSync };
+});
 import http from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
@@ -562,6 +577,7 @@ interface RefreshFixture {
   onReview(hook: () => void): void;
   /** The host identity the daemon reports from /healthz; this home's own identity is LOCAL_HOST_ID. */
   setDaemonHostId(id: string): void;
+  /** An HTTP status for the sync answer, or -1 for a 200 answer that isn't JSON. */
   failSync(status: number): void;
   run(args: string[]): Promise<{ stdout: string[]; stderr: string[]; exitCode: number | undefined }>;
   close(): Promise<void>;
@@ -613,6 +629,11 @@ async function startRefreshFixture(): Promise<RefreshFixture> {
       } else if (url === "/api/specs/library/sync" && req.method === "POST") {
         if (syncStatus >= 400) {
           res.writeHead(syncStatus).end(JSON.stringify({ error: "scan failed" }));
+          return;
+        }
+        if (syncStatus === -1) {
+          // A 200 answer that isn't JSON: the client throws instead of returning a status.
+          res.end("not json");
           return;
         }
         syncReads.push(Object.fromEntries(readOnSync.map((rel) => [rel, readFileSync(join(userRoot, rel), "utf-8")])));
@@ -852,16 +873,17 @@ describe("Specs refresh", () => {
     expect(reviewOrSyncRequests()).toEqual([]);
   });
 
-  it("specs add refuses a directory symlink written with a trailing slash", async () => {
+  it("specs add is unchanged: a directory symlink written with a trailing slash still installs a real copy", async () => {
     mkdirSync(join(fx.tmpDir, "real-crew"));
     writeFileSync(join(fx.tmpDir, "real-crew", "rig.yaml"), rigYaml("crew", "v1"));
     symlinkSync(join(fx.tmpDir, "real-crew"), join(fx.tmpDir, "crew-link"));
+    fx.setEntries([userEntry(fx.userRoot, join("crew-link", "rig.yaml"), "crew")]);
 
     const result = await fx.run(["add", `${join(fx.tmpDir, "crew-link")}/`]);
 
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr.join("\n")).toContain("Spec path must not be a symlink");
-    expect(existsSync(fx.userRoot)).toBe(false);
+    expect(result.exitCode).toBeUndefined();
+    expect(lstatSync(join(fx.userRoot, "crew-link")).isDirectory()).toBe(true);
+    expect(readFileSync(join(fx.userRoot, "crew-link", "rig.yaml"), "utf-8")).toBe(rigYaml("crew", "v1"));
   });
 
   it.each([
@@ -970,5 +992,63 @@ describe("Specs refresh", () => {
     expect(result.exitCode).toBe(1);
     expect(result.stderr.join("\n")).toContain(`Spec source record ${join(fx.userRoot, ".openrig-spec-sources.json")} is not valid. Fix or delete it, then pass --from <path>.`);
     expect(reviewOrSyncRequests()).toEqual([]);
+  });
+});
+
+// PR 4226 maintainer review: the three quick fixes.
+describe("Specs refresh: maintainer review fixes", () => {
+  let fx: RefreshFixture;
+  beforeEach(async () => { fx = await startRefreshFixture(); });
+  afterEach(async () => { copyRace.swapStagedRoot = false; await fx.close(); });
+
+  it("a spec directory named __proto__ keeps its source record, and refresh uses it", async () => {
+    const sourceDir = join(fx.tmpDir, "repo", "__proto__");
+    mkdirSync(sourceDir, { recursive: true });
+    writeFileSync(join(sourceDir, "rig.yaml"), rigYaml("proto", "v1"));
+    fx.setEntries([userEntry(fx.userRoot, join("__proto__", "rig.yaml"), "proto")]);
+    expect((await fx.run(["add", sourceDir])).exitCode).toBeUndefined();
+    const record = readFileSync(join(fx.userRoot, ".openrig-spec-sources.json"), "utf-8");
+    expect(Object.hasOwn(JSON.parse(record) as object, "__proto__")).toBe(true);
+    expect(record).toContain(`"__proto__": {`);
+
+    writeFileSync(join(sourceDir, "rig.yaml"), rigYaml("proto", "v2"));
+    const refreshed = await fx.run(["refresh", "proto"]);
+    expect(refreshed.exitCode).toBeUndefined();
+    expect(readFileSync(join(fx.userRoot, "__proto__", "rig.yaml"), "utf-8")).toBe(rigYaml("proto", "v2"));
+  });
+
+  it("a rescan request that throws gives the same 'Refreshed ..., but the library rescan failed' message", async () => {
+    mkdirSync(fx.userRoot, { recursive: true });
+    writeFileSync(join(fx.userRoot, "team.yaml"), rigYaml("team", "installed"));
+    const sourcePath = join(fx.tmpDir, "source.yaml");
+    writeFileSync(sourcePath, rigYaml("team", "v2"));
+    fx.setEntries([userEntry(fx.userRoot, "team.yaml", "team")]);
+    fx.failSync(-1);
+
+    const result = await fx.run(["refresh", "team", "--from", sourcePath]);
+    expect(result.exitCode).toBe(1);
+    const err = result.stderr.join("\n");
+    expect(err).toMatch(new RegExp(`Refreshed ${join(fx.userRoot, "team.yaml").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}, but the library rescan failed \\(.+\\)\\. Run 'rig specs sync'\\.`));
+    expect(readFileSync(join(fx.userRoot, "team.yaml"), "utf-8")).toBe(rigYaml("team", "v2"));
+  });
+
+  it("a staged root that is a symlink after the copy is refused before validation, and the copy is unchanged", async () => {
+    const sourceDir = join(fx.tmpDir, "repo", "crew");
+    mkdirSync(sourceDir, { recursive: true });
+    writeFileSync(join(sourceDir, "rig.yaml"), rigYaml("crew", "v1"));
+    fx.setEntries([userEntry(fx.userRoot, join("crew", "rig.yaml"), "crew")]);
+    expect((await fx.run(["add", sourceDir])).exitCode).toBeUndefined();
+    writeFileSync(join(sourceDir, "rig.yaml"), rigYaml("crew", "v2"));
+    const before = fx.requests.length;
+
+    copyRace.swapStagedRoot = true;
+    const result = await fx.run(["refresh", "crew"]);
+    copyRace.swapStagedRoot = false;
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.join("\n")).toContain("Spec directories must not contain symlinks");
+    expect(fx.requests.slice(before).filter((r) => r.startsWith("POST"))).toEqual([]);
+    expect(readFileSync(join(fx.userRoot, "crew", "rig.yaml"), "utf-8")).toBe(rigYaml("crew", "v1"));
+    expect(lstatSync(join(fx.userRoot, "crew")).isSymbolicLink()).toBe(false);
   });
 });
