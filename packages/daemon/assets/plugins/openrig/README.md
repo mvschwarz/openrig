@@ -75,7 +75,8 @@ new chat in the same process (after `/clear`) still gets the earlier chat's task
 - **Which `rig`:** the hooks, and in Claude Code the MCP server, run the file `OPENRIG_RIG_BIN` names, else `rig` on your
   PATH, else the project's own `node_modules/.bin/rig` (in Claude Code, the session's project; in Codex, the session's
   folder), else the first `rig` on a login shell's PATH, run with that PATH, else, only when none of those finds one, the
-  `rig` OpenRig's home records, for sessions that use that same home. Each
+  `rig` OpenRig's home records, for sessions that use that same home. An app reads the home from the environment it
+  starts with, so if your terminal sets `OPENRIG_HOME` and the app doesn't, set the same `OPENRIG_HOME` there too. Each
   time OpenRig's daemon starts, it writes the command that runs its own `rig` (its `node`, then the CLI's file) to
   `activity-endpoint.json` in OpenRig's home (`OPENRIG_HOME`, else `~/.openrig`), and the record stays when the daemon
   stops. So an OpenRig installed inside one project is found only in sessions started there until its daemon has started
