@@ -1,6 +1,6 @@
 // #3269 — queue delivery pulled over SSH: the daemon routes.
 // Sender: POST /create for a host that receives by pull stages the forward body (202, awaiting-pull), writes no queue row
-// and calls no one; GET /pull/staged lists it; POST /pull/ack clears it. Receiver: POST /pull/accept takes an item from an
+// and calls no one; GET /pull/staged lists it; POST /pull/v2/ack clears it. Receiver: POST /pull/accept takes an item from an
 // ssh entry with queue_pull and makes one local row, re-hosted to that entry. The pull routes take a local client only.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
@@ -148,7 +148,7 @@ describe("POST /create for a host that receives by pull (sender)", () => {
 describe("pull routes take a local client only", () => {
   it.each([
     ["GET /pull/staged", (s: Side, h: Record<string, string>, env?: object) => staged(s, "?for=laptop", h, env)],
-    ["POST /pull/ack", (s: Side, h: Record<string, string>, env?: object) => pullPost(s, "ack", { for: "laptop", acks: [] }, h, env)],
+    ["POST /pull/v2/ack", (s: Side, h: Record<string, string>, env?: object) => pullPost(s, "v2/ack", { for: "laptop", acks: [], expectedSenderHostId: "host-sender" }, h, env)],
     ["POST /pull/accept", (s: Side, h: Record<string, string>, env?: object) => pullPost(s, "accept", { entry: "dell", item: {} }, h, env)],
   ])("%s: 403 with X-OpenRig-Relay from loopback, and 403 without a loopback peer", async (_label, call) => {
     const relayed = await call(sender, { "X-OpenRig-Relay": "host-other" }, LOCAL);
@@ -160,7 +160,15 @@ describe("pull routes take a local client only", () => {
   });
 });
 
-describe("GET /pull/staged and POST /pull/ack (sender)", () => {
+describe("GET /pull/staged and POST /pull/v2/ack (sender)", () => {
+  it("the acknowledgement without the sender check (POST /pull/ack) doesn't exist: 404, nothing cleared", async () => {
+    const mine = await (await as("host-sender", () => create(sender, { ...BASE, hostId: "laptop" }))).json() as { qitemId: string };
+    const listed = (await (await as("host-sender", () => staged(sender, "?for=laptop"))).json() as { items: ListedItem[] }).items[0]!;
+    const res = await as("host-sender", () => pullPost(sender, "ack", { for: "laptop", acks: [{ qitemId: mine.qitemId, digest: listed.digest }] }));
+    expect(res.status).toBe(404);
+    expect((await (await as("host-sender", () => staged(sender, "?for=laptop"))).json() as { items: ListedItem[] }).items.map((i) => i.qitemId)).toEqual([mine.qitemId]);
+  });
+
   it("lists the receiver's rows with payload by entry id or hostId; an unknown receiver is 404", async () => {
     const created = await (await as("host-sender", () => create(sender, { ...BASE, hostId: "laptop" }))).json() as { qitemId: string };
     await as("host-sender", () => create(sender, { ...BASE, hostId: "relay-b" }));
@@ -186,28 +194,43 @@ describe("GET /pull/staged and POST /pull/ack (sender)", () => {
     const listed = (await (await staged(sender, "?for=laptop")).json() as { items: ListedItem[] }).items[0]!;
     const otherDigest = (sender.db.prepare("SELECT digest FROM queue_pull_staged WHERE qitem_id = ?").get(other.qitemId) as { digest: string }).digest;
 
-    const res = await pullPost(sender, "ack", { for: "host-laptop", acks: [
+    const res = await as("host-sender", () => pullPost(sender, "v2/ack", { for: "host-laptop", expectedSenderHostId: "host-sender", acks: [
       { qitemId: mine.qitemId, digest: "sha256:wrong" },
       { qitemId: other.qitemId, digest: otherDigest },
-    ] });
+    ] }));
     expect(res.status).toBe(200);
     expect((await res.json() as { results: unknown[] }).results).toEqual([
       { qitemId: mine.qitemId, outcome: "digest-mismatch" },
       { qitemId: other.qitemId, outcome: "not-staged-for-receiver" },
     ]);
 
-    const ok = await pullPost(sender, "ack", { for: "laptop", acks: [{ qitemId: mine.qitemId, digest: listed.digest, localQitemId: "qitem-l1" }] });
+    const ok = await as("host-sender", () => pullPost(sender, "v2/ack", { for: "laptop", expectedSenderHostId: "host-sender", acks: [{ qitemId: mine.qitemId, digest: listed.digest, localQitemId: "qitem-l1" }] }));
     expect((await ok.json() as { results: unknown[] }).results).toEqual([{ qitemId: mine.qitemId, outcome: "accepted" }]);
-    const repeat = await pullPost(sender, "ack", { for: "laptop", acks: [{ qitemId: mine.qitemId, digest: listed.digest }] });
+    const repeat = await as("host-sender", () => pullPost(sender, "v2/ack", { for: "laptop", expectedSenderHostId: "host-sender", acks: [{ qitemId: mine.qitemId, digest: listed.digest }] }));
     expect((await repeat.json() as { results: unknown[] }).results).toEqual([{ qitemId: mine.qitemId, outcome: "already-accepted" }]);
 
     expect((await (await staged(sender, "?for=laptop")).json() as { items: unknown[] }).items).toEqual([]);
     expect((await (await staged(sender, "?for=relay-b")).json() as { items: ListedItem[] }).items.map((i) => i.qitemId)).toEqual([other.qitemId]);
   });
 
-  it("ack refuses an unknown receiver (404) and a malformed ack list (400)", async () => {
-    expect((await pullPost(sender, "ack", { for: "nobody", acks: [] })).status).toBe(404);
-    expect((await pullPost(sender, "ack", { for: "laptop", acks: [{ qitemId: "q" }] })).status).toBe(400);
+  it("ack refuses an unknown receiver (404), a malformed ack list (400) and a missing or null listing sender id (400)", async () => {
+    expect((await as("host-sender", () => pullPost(sender, "v2/ack", { for: "nobody", acks: [], expectedSenderHostId: "host-sender" }))).status).toBe(404);
+    expect((await as("host-sender", () => pullPost(sender, "v2/ack", { for: "laptop", acks: [{ qitemId: "q" }], expectedSenderHostId: "host-sender" }))).status).toBe(400);
+    for (const expected of [undefined, null, ""]) {
+      expect((await as("host-sender", () => pullPost(sender, "v2/ack", { for: "laptop", acks: [], expectedSenderHostId: expected }))).status).toBe(400);
+    }
+  });
+
+  it("an ack for a listing from another sender id clears nothing (409 pull_sender_changed)", async () => {
+    const mine = await (await as("host-sender", () => create(sender, { ...BASE, hostId: "laptop" }))).json() as { qitemId: string };
+    const listed = (await (await as("host-sender", () => staged(sender, "?for=laptop"))).json() as { items: ListedItem[] }).items[0]!;
+    const res = await as("host-sender", () => pullPost(sender, "v2/ack", { for: "laptop", expectedSenderHostId: "host-other", acks: [{ qitemId: mine.qitemId, digest: listed.digest }] }));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: "pull_sender_changed" });
+    // A daemon that reports no id clears nothing either, whatever id is named.
+    const noId = await pullPost(sender, "v2/ack", { for: "laptop", expectedSenderHostId: "host-sender", acks: [{ qitemId: mine.qitemId, digest: listed.digest }] });
+    expect(noId.status).toBe(409);
+    expect((await (await as("host-sender", () => staged(sender, "?for=laptop"))).json() as { items: ListedItem[] }).items.map((i) => i.qitemId)).toEqual([mine.qitemId]);
   });
 });
 
@@ -324,8 +347,8 @@ describe("full round trip: stage on the sender, accept on the laptop, ack back",
     expect(sender.fetchSpy).not.toHaveBeenCalled();
 
     // Acked back over ssh (`rig queue staged-ack --for host-laptop`).
-    const ackRes = await as("host-sender", () => pullPost(sender, "ack", {
-      for: "host-laptop", acks: [{ qitemId: item.qitemId, digest: item.digest, localQitemId: accepted.localQitemId }],
+    const ackRes = await as("host-sender", () => pullPost(sender, "v2/ack", {
+      for: "host-laptop", expectedSenderHostId: "host-sender", acks: [{ qitemId: item.qitemId, digest: item.digest, localQitemId: accepted.localQitemId }],
     }));
     expect((await ackRes.json() as { results: unknown[] }).results).toEqual([{ qitemId: created.qitemId, outcome: "accepted" }]);
 

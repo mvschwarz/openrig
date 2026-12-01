@@ -2849,8 +2849,10 @@ Examples:
     .command("staged-ack")
     .description("Clear staged rows a pull receiver accepted (run by `rig queue pull` over SSH; reads {acks} JSON on stdin)")
     .requiredOption("--for <host>", "The receiver (its registry id or hostId)")
+    // Required, and unknown to an OpenRig whose acknowledgement doesn't check it: such a sender refuses the whole command.
+    .requiredOption("--sender <hostId>", "The host id the listing reported: nothing is cleared unless this daemon still reports it")
     .option("--json", "JSON output for agents")
-    .action(async (opts: { for: string; json?: boolean }) => {
+    .action(async (opts: { for: string; sender: string; json?: boolean }) => {
       const deps = getDeps();
       const raw = await (deps.readStdin ?? (async () => {
         // Whole buffers, decoded once: a multi-byte character split across two chunks stays one character.
@@ -2868,12 +2870,17 @@ Examples:
         printResult(opts.json ?? false, { error: "stdin must be JSON {\"acks\": [{\"qitemId\", \"digest\", \"localQitemId\"}]}" }, 400);
         return;
       }
+      if (!opts.sender.trim()) {
+        printResult(opts.json ?? false, { error: "--sender is the host id the listing reported" }, 400);
+        return;
+      }
       await withClient(deps, async (client) => {
         if (await pullSenderNotLocal(client, opts.json ?? false)) return;
-        const res = await client.post<Record<string, unknown>>("/api/queue/pull/ack", { for: opts.for, acks: parsed!.acks });
+        // The v2 route: a daemon whose acknowledgement doesn't check the sender has no such route and answers 404.
+        const res = await client.post<Record<string, unknown>>("/api/queue/pull/v2/ack", { for: opts.for, acks: parsed!.acks, expectedSenderHostId: opts.sender.trim() });
         const data = (res.data ?? {}) as { error?: unknown };
         if (res.status === 404 && data.error !== "pull_receiver_unknown") {
-          printResult(opts.json ?? false, { error: "pull_staging_unsupported", message: "This host's daemon does not support pull staging (it predates #3269)." }, 404);
+          printResult(opts.json ?? false, { error: "pull_staging_unsupported", message: "This host's daemon has no sender-checked acknowledgement (openrig.queue-pull/v2); nothing was cleared." }, 404);
           return;
         }
         printResult(opts.json ?? false, res.data, res.status);

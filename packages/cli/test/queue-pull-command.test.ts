@@ -127,8 +127,8 @@ describe("rig queue pull", () => {
       ]));
     expect(remote.filter((r) => r.argv[2] === "staged-ack").map((r) => [r.host, r.argv.join(" "), JSON.parse(r.stdin!).acks.map((a: { qitemId: string }) => a.qitemId)])).toEqual(
       expect.arrayContaining([
-        ["vm-a", "rig queue staged-ack --for laptop-host --json", ["qa"]],
-        ["vm-b", "rig queue staged-ack --for laptop-on-b --json", ["qb"]],
+        ["vm-a", "rig queue staged-ack --for laptop-host --sender host-a --json", ["qa"]],
+        ["vm-b", "rig queue staged-ack --for laptop-on-b --sender host-b --json", ["qb"]],
       ]));
   });
 
@@ -205,9 +205,9 @@ describe("rig queue pull", () => {
     expect(process.exitCode).toBeUndefined();
     expect(remote.map((r) => r.argv.join(" "))).toEqual([
       "rig queue staged --for laptop-host --limit 200 --json",
-      "rig queue staged-ack --for laptop-host --json",
+      "rig queue staged-ack --for laptop-host --sender host-a --json",
       "rig queue staged --for laptop-host --limit 200 --after qa1 --json",
-      "rig queue staged-ack --for laptop-host --json",
+      "rig queue staged-ack --for laptop-host --sender host-a --json",
     ]);
     expect((JSON.parse(stdout.join("\n")) as { entries: Array<{ acked: number }> }).entries[0].acked).toBe(2);
   });
@@ -290,14 +290,14 @@ describe("rig queue staged", () => {
 });
 
 describe("rig queue staged-ack", () => {
-  it("reads the acks from stdin and posts them with the receiver", async () => {
+  it("posts the acks from stdin with the receiver and the --sender id to the sender-checked route", async () => {
     const acks = [{ qitemId: "q1", digest: "d1", localQitemId: "ql1" }];
     const answer = { protocol: QUEUE_PULL_PROTOCOL, receiver: "laptop", results: [{ qitemId: "q1", outcome: "accepted" }] };
     const { deps, calls } = makeDeps({ post: () => ({ status: 200, data: answer }) }, { readStdin: async () => JSON.stringify({ acks }) });
 
-    await rig(deps, ["staged-ack", "--for", "laptop", "--json"]);
+    await rig(deps, ["staged-ack", "--for", "laptop", "--sender", "host-a", "--json"]);
 
-    expect(calls).toEqual([{ method: "POST", path: "/api/queue/pull/ack", body: { for: "laptop", acks } }]);
+    expect(calls).toEqual([{ method: "POST", path: "/api/queue/pull/v2/ack", body: { for: "laptop", acks, expectedSenderHostId: "host-a" } }]);
     expect(JSON.parse(stdout.join("\n"))).toEqual(answer);
     expect(process.exitCode).toBeUndefined();
   });
@@ -311,17 +311,27 @@ describe("rig queue staged-ack", () => {
   ])("refuses %s before calling the daemon, exit 1", async (_label, input) => {
     const { deps, calls } = makeDeps({}, { readStdin: async () => input });
 
-    await rig(deps, ["staged-ack", "--for", "laptop", "--json"]);
+    await rig(deps, ["staged-ack", "--for", "laptop", "--sender", "host-a", "--json"]);
 
     expect(JSON.parse(stdout.join("\n"))).toEqual({ error: "stdin must be JSON {\"acks\": [{\"qitemId\", \"digest\", \"localQitemId\"}]}" });
     expect(process.exitCode).toBe(1);
     expect(calls).toEqual([]);
   });
 
-  it("a plain 404 (a daemon from before #3269) reads as pull_staging_unsupported", async () => {
+  it("refuses a run without --sender, or with a blank one, before calling the daemon", async () => {
+    const { deps, calls } = makeDeps({}, { readStdin: async () => JSON.stringify({ acks: [] }) });
+
+    await rig(deps, ["staged-ack", "--for", "laptop", "--sender", " ", "--json"]);
+    expect(JSON.parse(stdout.join("\n"))).toEqual({ error: "--sender is the host id the listing reported" });
+    // A missing required option ends the command (exit 1) before any request.
+    await expect(rig(deps, ["staged-ack", "--for", "laptop", "--json"])).rejects.toThrow(/process.exit unexpectedly called with "1"/);
+    expect(calls).toEqual([]);
+  });
+
+  it("a plain 404 (a daemon without the sender-checked route) reads as pull_staging_unsupported", async () => {
     const { deps } = makeDeps({ post: () => ({ status: 404, data: { error: "Not Found" } }) }, { readStdin: async () => JSON.stringify({ acks: [] }) });
 
-    await rig(deps, ["staged-ack", "--for", "laptop", "--json"]);
+    await rig(deps, ["staged-ack", "--for", "laptop", "--sender", "host-a", "--json"]);
 
     expect(JSON.parse(stdout.join("\n"))).toMatchObject({ error: "pull_staging_unsupported" });
     expect(process.exitCode).toBe(1);
@@ -424,7 +434,7 @@ describe("rig queue staged and staged-ack refuse a daemon that isn't this home's
     const acks = [{ qitemId: "q1", digest: "d1", localQitemId: "ql1" }];
     const { deps, calls } = makeDeps({ localInstance: false }, { readStdin: async () => JSON.stringify({ acks }) });
 
-    await rig(deps, ["staged-ack", "--for", "laptop", "--json"]);
+    await rig(deps, ["staged-ack", "--for", "laptop", "--sender", "host-a", "--json"]);
 
     expect(calls).toEqual([]);
     expect(JSON.parse(stdout.join("\n"))).toMatchObject({ error: "pull_sender_not_local" });

@@ -26,8 +26,8 @@ import { type OutboxHandler } from "../domain/outbox-handler.js";
 import { recordRefusal, refusalReason } from "../domain/refusal-trace.js";
 import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
-import { loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
-import { ackStagedPulls, acceptPulledItem, attributeToEntry, getStagedPull, listStagedPulls, pullReceiptFromOrigin, pullPayloadDigest, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { allRegistryEntries, loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
+import { ackStagedPulls, acceptPulledItem, attributeToEntry, getStagedPull, itemOrigin, listStagedPulls, pulledUnderId, pullPayloadDigest, recordItemOrigin, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -53,7 +53,7 @@ import { catalogRigClaims, inferCatalogProject, ProjectReadError, readProjectCat
 import { physicalSessionName } from "../domain/session-registry.js";
 import type { WhoamiService } from "../domain/whoami-service.js";
 import type Database from "better-sqlite3";
-import { EraseRefusal, eraseQueue, STAGED_PULL_STATE, type EraseAction, type EraseScope, type HostClass } from "../domain/queue-erasure.js";
+import { EraseRefusal, eraseQueue, QUEUE_ROW_RECORD, STAGED_PULL_STATE, type EraseAction, type EraseRecord, type EraseScope, type HostClass } from "../domain/queue-erasure.js";
 import { HumanModeService } from "../domain/gateway/human-operating-modes.js";
 import { HUMAN_ALERT_TAG } from "../domain/gateway/human-registry.js";
 import type { HumanQuestion } from "../domain/human-questions.js";
@@ -502,7 +502,7 @@ export function queueRoutes(): Hono {
         : err.code === "qitem_erased" ? 409
         // #3269: a malformed stage or listing cursor is the caller's; a local id collision is retried by the next pull.
         : err.code === "invalid_pull_stage" || err.code === "pull_cursor_unknown" ? 400
-        : err.code === "pull_local_id_collision" || err.code === "pull_receipt_conflict" ? 409
+        : err.code === "pull_local_id_collision" || err.code === "pull_receipt_conflict" || err.code === "qitem_id_held" ? 409
         // OPR.0.4.6.MH3 FR-4 (C2): a cross-host source-close re-drive naming a
         // DIFFERENT closure_target than the recorded one — someone else closed
         // the source meanwhile; surfaced, never overwritten.
@@ -596,8 +596,10 @@ export function queueRoutes(): Hono {
       loadHostRegistry;
     const reg = registryLoader();
     if (!reg.ok) return null;
-    const receiver = (reg.registry.pullReceivers ?? []).find((r) => r.id === token || r.hostId === token);
-    if (receiver) return receiver.id;
+    // resolveHost's order across every entry, address-less receivers included: an exact id before any entry's hostId.
+    const all = allRegistryEntries(reg.registry);
+    const match = all.find((e) => e.id === token) ?? all.find((e) => e.hostId === token);
+    if (match) return match.id;
     const bindingsLoader =
       (c.get("hostBindingsLoader" as never) as (() => ReturnType<typeof loadLearnedHostBindings>) | undefined) ??
       loadLearnedHostBindings;
@@ -612,6 +614,12 @@ export function queueRoutes(): Hono {
       return `host '${hostId}' receives queue rows by pull (queue_delivery: pull): only rig queue create is staged for it; this write isn't sent`;
     }
     return null;
+  }
+
+  /** #3269: an item whose sender can't be told apart from the sender of rows already here with its id arrives as its own
+   *  row; the report names those rows, so a person can check whether it is the same work. */
+  function possibleDuplicateMessage(qitemId: string, rows: readonly string[]): string {
+    return `Another item with id ${qitemId} is already here (${rows.join(", ")}), and it can't be shown whether it came from the same sender. This one was delivered as its own row; it may be the same work.`;
   }
 
   function stagedPullView(item: StagedPullItem, withPayload = false): Record<string, unknown> {
@@ -979,6 +987,9 @@ export function queueRoutes(): Hono {
       /** How a route carried from another host was established there. */
       returnRouteBasis?: string;
     }>().catch(() => ({} as never));
+    // #3269: the create body exactly as it arrived, before anything here adjusts it: a push records its digest, the same
+    // digest a pull of the sender's staged copy carries, so a pull from the same sender matches only an identical item.
+    const receivedBody = JSON.stringify(body);
 
     body.tags = keptConversationKeys(c, body.tags);
     // The return route, when the caller asks for one: `auto` issues a conversation address (the one the conversation this
@@ -1096,7 +1107,9 @@ export function queueRoutes(): Hono {
             payload: { create: forwardBody, carriedProvenance: relayedSenderHeaders(c)?.[IDENTITY_PROVENANCE_HEADER] ?? null },
           });
           const skippedScope = skippedCreateScopeAdvisory(body.tags);
-          const advisories = [...(skippedScope ? [toCreateScopeAdvisory(skippedScope)] : []),
+          // The scope check is skipped as for any cross-host write, but this row is staged here, not forwarded.
+          const advisories = [...(skippedScope && skippedScope.status === "skipped" ? [{ code: "scope_check_skipped",
+            message: `queue create scope check skipped for cross-host write (${skippedScope.tags.join(", ")}); row was staged here for pull, not forwarded.` }] : []),
             ...(routeNotCarried ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : [])];
           return c.json({
             ...stagedPullView(staged.item),
@@ -1179,23 +1192,22 @@ export function queueRoutes(): Hono {
         ? inheritedReturnRoute(db, sourceSession, body.destinationSession!, false) : null;
       const personRouteNotTaken = ownAddressOver && isConversation(ownAddressOver) ? ownAddressOver : null;
       let created: boolean | undefined;
-      // #3269: the origin a late push is checked against: the daemon that relayed it, with the host its source names. A
-      // relayed source that names no host may have started at another daemon (a relay of a relay), so its origin is
-      // unknown. A proven local create (a client on this machine that named its seat in the sender header, not a
-      // forwarded create) is its own origin and names no other host. Any other request with no relay, including a forward
-      // that reached this machine through a tunnel (it carries the cross-host tag) or a bare body claim, has an unknown
-      // origin too (null): every receipt for the id counts.
+      // #3269: the daemon that sent a create with its own id: the one that relayed it, or this host for a proven local create
+      // (a client on this machine that named its seat in the sender header, not a forwarded create). It is recorded with the
+      // row, so a pull of the same item from the same sender later is matched to it. Anything else is unknown (null): a
+      // request marked origin-unknown, whoever relayed it, a forward that reached this machine through a tunnel (it carries
+      // the cross-host tag), or a bare body claim.
       const relayedBy = c.req.header(RELAY_HEADER)?.trim();
-      const sourceHost = sourceSession.split("@")[2];
       const forwarded = (body.tags ?? []).includes(CROSS_HOST_TAG);
-      // A client that marks its origin unknown (it couldn't establish its host id) isn't a proven local create.
-      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && c.req.header(ORIGIN_UNKNOWN_HEADER) !== "true";
-      const pullOrigin = !createId ? undefined
-        // A request marked origin-unknown stays unknown, whoever relayed it.
-        : c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? null
-        : relayedBy ? (sourceHost ? [relayedBy, sourceHost] : null)
-        : provenLocal ? (sourceHost ? [sourceHost] : undefined)
+      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c);
+      // A relay that carries origin-unknown provenance without the flag, or claimed provenance (a relay of a relay, where
+      // the relay names only the last hop), has no known sender either.
+      const carriedProvenance = c.req.header(IDENTITY_PROVENANCE_HEADER)?.trim();
+      const createSender = c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? null
+        : relayedBy ? (carriedProvenance === "origin-unknown:v1" || carriedProvenance === "claimed:v1" ? null : relayedBy)
+        : provenLocal ? getSelfHostId()
         : null;
+      let possibleDuplicateOf: string[] = [];
       const item = await getRepo(c).create({
         qitemId: createId,
         sourceSession,
@@ -1222,18 +1234,40 @@ export function queueRoutes(): Hono {
         ...(typeof lateAnswerRecipient === "string" ? { lateAnswerRecipient } : {}),
         ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
       }, createId ? () => {
-        // #3269: an id this host already accepted by pull from the same origin, under its own local id, is that item: a
-        // late or retried push of it (an entry switched between push and pull) is refused before anything is written,
-        // never a second row. A push from any other host, or a local create, keeps its own id; one whose origin is
-        // unknown is checked against every receipt. The same row's own retry (a receipt that maps to this id) stays the
-        // ordinary idempotent answer.
-        // One id names one thing here: an id staged on this host for a pull receiver isn't also a queue row.
+        // #3269: an id staged on this host for a pull receiver isn't also made a queue row by this route (staging refuses
+        // the reverse; internal repository creates and queue transfer don't check it).
         if (getStagedPull(getRepo(c).db, createId)) {
           throw new QueueRepositoryError("qitem_id_reuse", `qitem ${createId} is staged on this host for a pull receiver; it is not also a queue row`, { qitemId: createId });
         }
-        const pulledAs = pullOrigin !== undefined ? pullReceiptFromOrigin(getRepo(c).db, createId, pullOrigin) : null;
-        if (pulledAs && pulledAs !== createId) {
-          throw new QueueRepositoryError("pull_receipt_conflict", `qitem ${createId} was already accepted on this host by pull, as ${pulledAs}; this write was not saved`, { qitemId: createId, localQitemId: pulledAs });
+        // The same sender's item already accepted here by pull, under its own local id, is this item: a late or retried
+        // push of it (an entry switched between push and pull) is refused before anything is written, never a second row.
+        // The same id from another known sender is its own work. An item whose sender can't be told apart (an unknown
+        // sender, or a receipt whose sender reported no id) still arrives, and the response names the possible duplicate.
+        const pulled = pulledUnderId(getRepo(c).db, createId, createSender);
+        if (pulled.sameItem !== null && pulled.sameItem !== createId) {
+          throw new QueueRepositoryError("pull_receipt_conflict", `qitem ${createId} from ${createSender} was already accepted on this host by pull, as ${pulled.sameItem}; no second row was made`, { qitemId: createId, localQitemId: pulled.sameItem });
+        }
+        if (pulled.erasedDuplicate !== null) {
+          throw new QueueRepositoryError("qitem_erased", `qitem ${createId} may be the item accepted here by pull as ${pulled.erasedDuplicate}, whose work was erased; erased work isn't created again, and this write was not saved`, { qitemId: createId, localQitemId: pulled.erasedDuplicate });
+        }
+        possibleDuplicateOf = pulled.possibleDuplicateOf;
+        // A row that already holds this id keeps it: the same sender's retry gets the ordinary retry answer, but a create
+        // from another sender, or one that can't be shown to be the same (only one of the two senders is known), is
+        // refused here, never absorbed into the existing row. Two unknown senders keep the ordinary retry rule, and so
+        // does a proven local create (never a relay, even one naming this host) against a row with no recorded sender:
+        // this daemon's own paths and rows from before senders were recorded leave none, so it may be this host's work.
+        if (db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(createId)) {
+          const holder = itemOrigin(getRepo(c).db, createId)?.senderHostId ?? null;
+          // Only a proven local create shows this host's own id: a relay that names it isn't this host's retry.
+          const sameSender = holder === createSender && (holder !== getSelfHostId() || provenLocal);
+          if (!sameSender && !(holder === null && (createSender === null || provenLocal))) {
+            throw new QueueRepositoryError("qitem_id_held", `qitem ${createId} is already a row here from ${holder ?? "a sender that wasn't recorded"}; this create from ${createSender ?? "a sender that can't be identified"} can't be shown to be the same work, so it was not saved and the existing row is unchanged`, { qitemId: createId });
+          }
+        }
+        if (createSender !== null) {
+          const pushed = relayedBy && createSender === relayedBy ? pullPayloadDigest({ create: JSON.parse(receivedBody) as Record<string, unknown>,
+            carriedProvenance: c.req.header(IDENTITY_PROVENANCE_HEADER)?.trim() || null }) : null;
+          recordItemOrigin(getRepo(c).db, createId, createSender, pushed);
         }
       } : undefined, (value) => { created = value; });
       // Response metadata only: CLI row JSON and same-id retry behavior stay unchanged.
@@ -1281,7 +1315,8 @@ export function queueRoutes(): Hono {
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
         routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
         personRouteNotTaken && responseItem.returnRoute === sourceSession
-          ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null].filter(Boolean);
+          ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null,
+        created === true && possibleDuplicateOf.length > 0 ? { code: "possible_duplicate", message: possibleDuplicateMessage(createId!, possibleDuplicateOf) } : null].filter(Boolean);
       // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
       const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);
       return c.json({
@@ -1318,10 +1353,15 @@ export function queueRoutes(): Hono {
       }
       receiver = resolved;
     }
-    const limit = Number(c.req.query("limit") ?? 200);
+    // A whole number of rows: anything else (1.5, a word) is the caller's error, never passed on to SQLite.
+    const limitParam = c.req.query("limit");
+    const limit = limitParam === undefined ? 200 : Number(limitParam);
+    if (!Number.isInteger(limit) || limit < 1) {
+      return c.json({ error: "invalid_limit", message: "limit is a whole number of rows, 1 or more" }, 400);
+    }
     const after = c.req.query("after")?.trim() || undefined;
     try {
-      const page = listStagedPulls(getRepo(c).db, { receiver, state: stateParam as StagedPullState, limit: Number.isFinite(limit) ? limit : 200, after });
+      const page = listStagedPulls(getRepo(c).db, { receiver, state: stateParam as StagedPullState, limit, after });
       return c.json({
         protocol: QUEUE_PULL_PROTOCOL,
         senderHostId: getSelfHostId(),
@@ -1334,12 +1374,24 @@ export function queueRoutes(): Hono {
     }
   });
 
-  // POST /pull/ack — the receiver clears rows it accepted: only rows staged for it, with the digest it was listed.
-  app.post("/pull/ack", async (c) => {
+  // POST /pull/v2/ack — the receiver clears rows it accepted: only rows staged for it, with the digest it was listed, while
+  // this daemon still reports the sender id the listing did. The path is new with that check, so an OpenRig without it
+  // has no route here and clears nothing.
+  app.post("/pull/v2/ack", async (c) => {
     const refused = localPullClient(c);
     if (refused) return refused;
-    const body = await c.req.json<{ for?: unknown; acks?: unknown }>().catch(() => ({} as { for?: unknown; acks?: unknown }));
+    const body = await c.req.json<{ for?: unknown; acks?: unknown; expectedSenderHostId?: unknown }>()
+      .catch(() => ({} as { for?: unknown; acks?: unknown; expectedSenderHostId?: unknown }));
     if (typeof body.for !== "string" || !body.for.trim()) return c.json({ error: "for is required" }, 400);
+    // The host id the receiver's listing reported. An acknowledgement clears nothing unless this daemon still reports it:
+    // an entry pointed at another daemon since the listing can't clear that daemon's equal items.
+    // A listing with no sender id can't bind an acknowledgement to one daemon, so none is taken for it.
+    if (typeof body.expectedSenderHostId !== "string" || !body.expectedSenderHostId) {
+      return c.json({ error: "expectedSenderHostId is required: the host id the listing reported" }, 400);
+    }
+    if (body.expectedSenderHostId !== getSelfHostId()) {
+      return c.json({ error: "pull_sender_changed", message: `this daemon reports ${getSelfHostId() ?? "no id"}, not ${body.expectedSenderHostId ?? "no id"} as the listing did; nothing was acknowledged` }, 409);
+    }
     const receiver = pullReceiverFor(c, body.for.trim());
     if (!receiver) {
       return c.json({ error: "pull_receiver_unknown", message: `No host in this host's registry named '${body.for}' receives queue rows by pull (queue_delivery: pull).` }, 404);
@@ -1415,6 +1467,11 @@ export function queueRoutes(): Hono {
       nudge: optional<boolean>("nudge", (v) => typeof v === "boolean"),
       returnRoute: optional<string>("returnRoute", isString),
     };
+    // A park isn't carried by pull (staging refuses it); an item staged with one by an earlier build is refused here too,
+    // so it never arrives without its blocker or timer.
+    if (create.blockedOn != null || create.wakeAfterSeconds != null) {
+      return c.json({ error: "pull_park_unsupported", message: `item ${item.qitemId} asks for a park (blockedOn or wakeAfterSeconds), which pull doesn't carry; it was not accepted and stays staged on the sender.` }, 400);
+    }
     if (invalid.length > 0) {
       return c.json({ error: "pull_payload_invalid", message: `item ${item.qitemId} has invalid ${invalid.join(", ")}; it was not accepted and stays staged on the sender.` }, 400);
     }
@@ -1426,10 +1483,10 @@ export function queueRoutes(): Hono {
     const route = attributedRoute && isRouteAddress(attributedRoute) ? attributedRoute : null;
     // The sender names its own ids. A replyTo is kept only as the local row this entry's receipts map it to; one that
     // maps to nothing is dropped (and named in a tag), never read as an unrelated local row with the same id.
-    const replyTo = fields.replyTo ? resolvePulledReference(getRepo(c).db, entry.id, fields.replyTo, senderHostId) : null;
+    const replyTo = fields.replyTo ? resolvePulledReference(getRepo(c).db, fields.replyTo, senderHostId) : null;
     // The lineage names the sender's ids too. Each one maps the same way; one that maps to nothing is kept qualified by the
     // entry (`pulled:<entry>:<id>`), so no lineage check here ever reads it as an unrelated local row with that id.
-    const chainOfRecord = fields.chainOfRecord?.map((id) => resolvePulledReference(getRepo(c).db, entry.id, id, senderHostId) ?? `pulled:${entry.id}:${id}`);
+    const chainOfRecord = fields.chainOfRecord?.map((id) => resolvePulledReference(getRepo(c).db, id, senderHostId) ?? `pulled:${entry.id}:${id}`);
     // The tags this host writes for a pulled row (and the sweep's own) come only from this host.
     const reservedPrefixes = ["pulled-from:", "pull-remote-id:", "pull-sender-host:", "pull-reply-to-unresolved:", "stuck-sweep"];
     const reserved = (t: string): boolean =>
@@ -1467,10 +1524,16 @@ export function queueRoutes(): Hono {
           ...(route ? { returnRoute: route, returnRouteBasis: carriedRouteBasis(route, create.returnRouteBasis) } : {}),
         },
       });
+      // The finding says what happened to this item: delivered, here already, or not delivered (a conflict).
+      const outcomeText = result.outcome === "accepted" ? `The item was delivered and attributed to '${entry.id}'`
+        : result.outcome === "already-accepted" ? `The item was already here as ${result.localQitemId}`
+        : "The item was not delivered: it is a conflict (see the message)";
       const finding = mismatch
-        ? { code: "pull_sender_mismatch", message: `Entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${senderHostId ?? "no id"}'. The item was delivered and attributed to '${entry.id}'; check the entry.` }
+        ? { code: "pull_sender_mismatch", message: `Entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${senderHostId ?? "no id"}'. ${outcomeText}; check the entry.` }
         : null;
-      return c.json({ ...result, ...(finding ? { configFinding: finding } : {}) }, result.outcome === "conflict" ? 409 : 200);
+      const duplicate = result.outcome === "accepted" && result.possibleDuplicateOf
+        ? { possibleDuplicate: { code: "possible_duplicate", message: possibleDuplicateMessage(item.qitemId, result.possibleDuplicateOf) } } : {};
+      return c.json({ ...result, ...duplicate, ...(finding ? { configFinding: finding } : {}) }, result.outcome === "conflict" ? 409 : 200);
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -1516,22 +1579,31 @@ export function queueRoutes(): Hono {
         && typeof (entry as { committed?: unknown }).committed === "boolean";
       const commits = raw.filter(isMark).map(({ batch, committed }) => ({ batch, committed }));
       const listed = raw.filter((entry) => !isMark(entry));
-      // A staged pull item's ledger line (record) or report entry (state) stays one: its replay never reaches a queue row.
-      const stagedRecord = (entry: object): boolean => (entry as { record?: unknown }).record === STAGED_PULL_STATE
-        || (entry as { state?: unknown }).state === STAGED_PULL_STATE;
-      type Listed = { qitemId: unknown; action: unknown; batch?: unknown; record?: typeof STAGED_PULL_STATE };
+      // What an entry names: its record, as a ledger line or report entry writes it. A report entry with the state
+      // staged-pull is a staged item. A ledger line or report entry without a record (from before records were written,
+      // when no staged item was erased) is a queue row. Only a plain id (a string, or an object with no record, batch or
+      // state) is a person's choice that reaches both a queue row and a waiting staged item with that id.
+      const recordOf = (entry: object): EraseRecord | undefined | null => {
+        const record = (entry as { record?: unknown }).record;
+        if (record !== undefined) return record === STAGED_PULL_STATE || record === QUEUE_ROW_RECORD ? record : null;
+        const state = (entry as { state?: unknown }).state;
+        if (state === STAGED_PULL_STATE) return STAGED_PULL_STATE;
+        return state !== undefined || (entry as { batch?: unknown }).batch !== undefined ? QUEUE_ROW_RECORD : undefined;
+      };
+      type Listed = { qitemId: unknown; action: unknown; batch?: unknown; record?: EraseRecord | null };
       const entries = listed.map((entry): Listed | null => typeof entry === "string" ? { qitemId: entry, action: fallback as EraseAction }
         : entry && typeof entry === "object" ? { qitemId: (entry as { qitemId?: unknown }).qitemId, action: (entry as { action?: unknown }).action ?? fallback,
-          batch: (entry as { batch?: unknown }).batch, ...(stagedRecord(entry) ? { record: STAGED_PULL_STATE } : {}) }
+          batch: (entry as { batch?: unknown }).batch, record: recordOf(entry) }
         : null);
       if (listed.length === 0 || entries.some((entry) => !entry || typeof entry.qitemId !== "string" || entry.qitemId.length === 0
         || entry.qitemId.trim() !== entry.qitemId || (entry.batch !== undefined && typeof entry.batch !== "string"))) {
         return refuse("erase_ids_invalid", "ids must be a non-empty list of qitem ids, or of {qitemId, action} entries.");
       }
       if (entries.some((entry) => !isAction(entry!.action))) return refuse("erase_action_invalid", "action must be delete or scrub.");
+      if (entries.some((entry) => entry!.record === null)) return refuse("erase_entry_invalid", `record must be ${QUEUE_ROW_RECORD} or ${STAGED_PULL_STATE}.`);
       scope = { kind: "ids", entries: entries.map((entry) => ({ qitemId: entry!.qitemId as string, action: entry!.action as EraseAction,
         ...(typeof entry!.batch === "string" ? { batch: entry!.batch } : {}),
-        ...(entry!.record ? { record: STAGED_PULL_STATE } : {}) })), ...(commits.length > 0 ? { commits } : {}) };
+        ...(entry!.record ? { record: entry!.record } : {}) })), ...(commits.length > 0 ? { commits } : {}) };
     } else {
       const days = (key: string): number => {
         const value = settings?.resolveOne(key).value;

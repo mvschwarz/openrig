@@ -815,7 +815,7 @@ describe("round 1 controls: the account rig after removal, and a restore across 
     db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = 'l-row'").run(ago(40));
     await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 0 }, apply: true, nowIso: NOW, ledgerPath });
     const lines = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { qitemId: string; action: "scrub"; batch: string });
-    expect(lines).toEqual([{ qitemId: "l-row", action: "scrub", reason: "retention-content", erasedAt: NOW, batch: expect.any(String) },
+    expect(lines).toEqual([{ qitemId: "l-row", action: "scrub", record: "queue-row", reason: "retention-content", erasedAt: NOW, batch: expect.any(String) },
       { batch: lines[0].batch, committed: true, at: NOW }]);
     db.close();
     open(new Database(backup));

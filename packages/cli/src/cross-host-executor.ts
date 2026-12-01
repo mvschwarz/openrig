@@ -160,7 +160,9 @@ export async function runCrossHostCommand(
   child.on("close", (code: number | null) => settle(code ?? -1));
   child.on("error", (err: Error) => {
     if (!ended) stderr += `\n[spawn error] ${err.message}`;
-    settle(-1);
+    // After the limit asked the child to stop, an error (a failed signal, say) doesn't settle the call: the grace timer
+    // still forces SIGKILL and stream cleanup unless the child closes first.
+    if (!timedOut) settle(-1);
   });
   // SIGTERM first; an ssh that hasn't closed KILL_GRACE_MS later gets SIGKILL, so the limit really ends it. The call
   // settles then without waiting for close: a helper holding a stdio stream open could delay close for ever.

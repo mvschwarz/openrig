@@ -1,7 +1,7 @@
 // #3269 — `rig queue pull`, the receiving side's loop (src/queue-pull.ts). runQueuePull takes its edges as deps, so these
 // cases run with no daemon and no ssh: a fake sender answers the two remote commands the pull runs over an entry's SSH
 // access (`rig queue staged --for <name> --json` and `rig queue staged-ack --for <name> --json` with the acks on stdin),
-// and a fake local accept keeps receipts keyed by (entry, remote id) the way the daemon's /api/queue/pull/accept does.
+// and a fake local accept keeps receipts keyed by (sender host id, remote id) the way the daemon's /api/queue/pull/accept does.
 //
 // What each case pins: which items are accepted here, which are acknowledged to which sender (an item is acknowledged
 // only after it is accepted, and only to the sender it came from), and how an entry that can't be pulled is reported
@@ -45,8 +45,10 @@ class FakeSender {
   beforeList: (() => Promise<void>) | null = null;
   /** Runs when a staged-ack arrives. */
   onAck: (() => void) | null = null;
+  /** Its staged-ack predates the sender check, so it refuses --sender (as the published v1 CLI does). */
+  ackPredatesSenderCheck = false;
 
-  constructor(readonly selfId: string | null) {}
+  constructor(public selfId: string | null) {}
 
   stage(qitemId: string, receiver: string, digest = `sha256:${qitemId}`, payload: unknown = { create: { body: qitemId } }): void {
     this.staged.set(qitemId, { digest, payload, receiver, acceptedLocalQitemId: null });
@@ -65,7 +67,7 @@ class FakeSender {
     const [rig, queue, verb, ...rest] = argv;
     const flags = new Map<string, string>();
     for (let i = 0; i < rest.length - 1; i += 2) flags.set(rest[i], rest[i + 1]);
-    const allowed = verb === "staged" ? ["--for", "--limit", "--after"] : ["--for"];
+    const allowed = verb === "staged" ? ["--for", "--limit", "--after"] : ["--for", "--sender"];
     if (rig !== "rig" || queue !== "queue" || rest[rest.length - 1] !== "--json" || rest.length % 2 !== 1
       || !flags.has("--for") || [...flags.keys()].some((f) => !allowed.includes(f))) {
       throw new Error(`fake sender: unexpected argv ${JSON.stringify(argv)}`);
@@ -94,8 +96,11 @@ class FakeSender {
       const parsed = JSON.parse(opts?.stdin ?? "") as { acks: Array<{ qitemId: string; digest: string; localQitemId: string }> };
       this.ackCalls.push({ for: receiver, acks: parsed.acks });
       this.onAck?.();
+      if (this.ackPredatesSenderCheck) return remoteFailed("error: unknown option '--sender'");
       const failure = this.ackFailures.shift();
       if (failure) return failure;
+      // As the sender's /pull/v2/ack: nothing is cleared unless this daemon still reports the id the listing did.
+      if (flags.get("--sender") !== this.selfId) return remoteFailed("", `${JSON.stringify({ error: "pull_sender_changed" })}\n`);
       // As ackStagedPulls on the sender's daemon: only rows staged for this receiver with the listed digest.
       const results = parsed.acks.map((a) => {
         const row = this.staged.get(a.qitemId);
@@ -115,7 +120,7 @@ function ok(body: unknown): CrossHostResult {
   return { ok: true, failedStep: "none", stdout: `${JSON.stringify(body)}\n`, stderr: "", remoteExitCode: 0 };
 }
 
-/** This host's daemon: one receipt per (entry, remote id), as acceptPulledItem keeps them. */
+/** This host's daemon: one receipt per (sender's reported id, remote id), as acceptPulledItem keeps them. */
 class FakeLocal {
   readonly receipts = new Map<string, { digest: string; localQitemId: string }>();
   readonly rows: Array<{ localQitemId: string; entry: string; remoteQitemId: string; senderHostId: unknown }> = [];
@@ -129,7 +134,7 @@ class FakeLocal {
     const item = body.item as { qitemId: string; digest: string };
     const override = this.overrides.get(item.qitemId);
     if (override) return override();
-    const key = `${entry}\u0000${item.qitemId}`;
+    const key = `${String(body.senderHostId)}\u0000${item.qitemId}`;
     const receipt = this.receipts.get(key);
     if (receipt) {
       return receipt.digest === item.digest
@@ -293,10 +298,82 @@ describe("rig queue pull: a lost acknowledgement", () => {
     expect(w.local.rows).toHaveLength(1);
   });
 
+  it("the entry reaches another sender between the listing and the acknowledgement: nothing is cleared there, reported as failed", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    // The listing came from host-a; the acknowledgement reaches a daemon that reports host-b (an equal item there).
+    vmA.onAck = () => { vmA.selfId = "host-b"; };
+
+    const e1 = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(e1).toMatchObject({ outcome: "failed", accepted: 1, acked: 0 });
+    expect(e1.error).toMatch(/^accepted here, but the acknowledgement failed \(the sender now reports another host id than the listing did/);
+    expect(vmA.awaiting()).toEqual(["qitem-a1"]);
+  });
+
+  it("the entry reaches a sender whose acknowledgement predates the sender check (after a valid listing): it refuses, nothing is cleared", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    vmA.onAck = () => { vmA.ackPredatesSenderCheck = true; };
+
+    const e1 = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(e1).toMatchObject({ outcome: "failed", accepted: 1, acked: 0 });
+    expect(e1.error).toMatch(/^accepted here, but the acknowledgement failed \(the sender's OpenRig has no sender-checked acknowledgement \(openrig\.queue-pull\/v2\); nothing there was cleared\)/);
+    expect(vmA.awaiting()).toEqual(["qitem-a1"]);
+  });
+
+  it("the entry reaches a sender whose CLI checks the sender but whose daemon has no v2 acknowledgement route: refused, nothing is cleared", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    // As the sender's staged-ack answers a 404 from its daemon's POST /api/queue/pull/v2/ack.
+    vmA.ackFailures.push(remoteFailed("", `${JSON.stringify({ error: "pull_staging_unsupported",
+      message: "This host's daemon has no sender-checked acknowledgement (openrig.queue-pull/v2); nothing was cleared." })}\n`));
+
+    const e1 = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(e1).toMatchObject({ outcome: "failed", accepted: 1, acked: 0 });
+    expect(e1.error).toMatch(/^accepted here, but the acknowledgement failed \(the sender's OpenRig has no sender-checked acknowledgement \(openrig\.queue-pull\/v2\); nothing there was cleared\)/);
+    expect(vmA.awaiting()).toEqual(["qitem-a1"]);
+  });
+
+  it("an acknowledgement answered in another protocol: its outcome is unknown, nothing is marked acknowledged", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    vmA.ackFailures.push(ok({ protocol: "openrig.queue-pull/v1", results: [{ qitemId: "qitem-a1", outcome: "accepted" }] }));
+
+    const e1 = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(e1).toMatchObject({ outcome: "failed", accepted: 1, acked: 0 });
+    expect(e1.error).toMatch(/^accepted here, but the acknowledgement outcome is unknown \(its answer isn't openrig\.queue-pull\/v2\)/);
+  });
+
+  it("the sender commits the acknowledgement and the reply is lost: reported as unknown; the next pull lists nothing and makes no row", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    const real = vmA.run.bind(vmA);
+    // The sender's daemon commits, then the connection drops before its answer reaches this host.
+    vmA.run = async (argv, opts) => {
+      const result = await real(argv, opts);
+      return argv[2] === "staged-ack" ? sshDown : result;
+    };
+
+    const e1 = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(e1).toMatchObject({ outcome: "failed", accepted: 1, acked: 0 });
+    expect(e1.error).toMatch(/^accepted here, but the acknowledgement outcome is unknown \(ssh-unreachable: /);
+    expect(vmA.awaiting()).toEqual([]);
+
+    vmA.run = real;
+    const e2 = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(e2).toMatchObject({ outcome: "pulled", listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0 });
+    expect(w.local.rows).toHaveLength(1);
+  });
+
   it.each([
-    ["ssh dropped before the ack", sshDown],
-    ["the remote staged-ack command failed", remoteFailed("error: daemon request failed")],
-  ])("%s: the first pull reports it unacknowledged; the next pull acknowledges it with no second row", async (_label, failure) => {
+    ["the connection lost with no answer (the sender may have committed)", sshDown, "outcome is unknown"],
+    ["the remote staged-ack command failed", remoteFailed("error: daemon request failed"), "failed"],
+  ])("%s: the first pull reports it unacknowledged; the next pull acknowledges it with no second row", async (_label, failure, said) => {
     const vmA = new FakeSender("host-a");
     vmA.stage("qitem-a1", "laptop-host");
     vmA.ackFailures.push(failure);
@@ -306,7 +383,7 @@ describe("rig queue pull: a lost acknowledgement", () => {
     expect(first.ok).toBe(false);
     const e1 = entryOf(first, "vm-a");
     expect(e1.outcome).toBe("failed");
-    expect(e1.error).toMatch(/^accepted here, but the acknowledgement failed \(/);
+    expect(e1.error).toMatch(new RegExp(`^accepted here, but the acknowledgement ${said} \\(`));
     expect(e1.error).toContain("the next pull acknowledges again what the sender still lists, without a second row");
     expect(e1).toMatchObject({ accepted: 1, acked: 0 });
     expect(e1.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "accepted", localQitemId: "qitem-local-1", acked: false }]);
@@ -380,7 +457,7 @@ describe("rig queue pull: an entry that can't be pulled is reported and the othe
     ["a daemon without the staged route (pull_staging_unsupported on stdout)",
       remoteFailed("", `${JSON.stringify({ error: "pull_staging_unsupported", message: "This host's daemon does not support pull staging (it predates #3269)." })}\n`)],
     ["an answer that isn't a pull listing", ok({ items: [] })],
-    ["a listing from another protocol version", ok({ protocol: "openrig.queue-pull/v2", senderHostId: "host-a", items: [] })],
+    ["a listing from another protocol version", ok({ protocol: "openrig.queue-pull/v3", senderHostId: "host-a", items: [] })],
   ])("an older sender (%s) is unsupported: nothing accepted or acknowledged there; the other sender goes on", async (_label, answer) => {
     const vmA = new FakeSender("host-a");
     const vmB = new FakeSender("host-b");
@@ -394,7 +471,7 @@ describe("rig queue pull: an entry that can't be pulled is reported and the othe
     expect(report.ok).toBe(false);
     const a = entryOf(report, "vm-a");
     expect(a.outcome).toBe("unsupported");
-    expect(a.error).toMatch(/nothing there was cleared$/);
+    expect(a.error).toMatch(/nothing there was (accepted or )?cleared/);
     expect(w.calls.filter((c) => c.host === "vm-a").map((c) => c.argv[2])).toEqual(["staged"]);
     expect(w.local.bodies.filter((b) => b.entry === "vm-a")).toEqual([]);
     expect(entryOf(report, "vm-b")).toMatchObject({ outcome: "pulled", accepted: 1, acked: 1 });
@@ -490,6 +567,22 @@ describe("rig queue pull: items this host does not accept are never acknowledged
     expect(vmA.ackCalls).toEqual([]);
   });
 
+  it("an item delivered beside a possible duplicate is acknowledged, named in the report, and the pull needs attention", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.overrides.set("qitem-a1", async () => ({ status: 200, data: { outcome: "accepted", localQitemId: "qitem-local-9", possibleDuplicateOf: ["qitem-a1"] } }));
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    expect(report.ok).toBe(false);
+    const e = entryOf(report, "vm-a");
+    expect(e.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "accepted", localQitemId: "qitem-local-9", possibleDuplicateOf: ["qitem-a1"], acked: true }]);
+    expect(e.error).toBe("some items arrived as their own rows beside a possible duplicate; check them");
+    expect(formatQueuePullReport(report)).toContain("    possible duplicate: qitem-a1 already here with the same remote id, from a sender that can't be told apart; check whether it is the same work");
+    expect(vmA.awaiting()).toEqual([]);
+  });
+
   it("when nothing is accepted, no staged-ack is sent at all", async () => {
     const vmA = new FakeSender("host-a");
     vmA.stage("qitem-a1", "laptop-host");
@@ -503,9 +596,43 @@ describe("rig queue pull: items this host does not accept are never acknowledged
 });
 
 describe("rig queue pull: the sender's reported id", () => {
+  it("a sender that speaks the earlier protocol (it wouldn't check the acknowledgement's sender): unsupported, nothing taken or cleared", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-a1", "laptop-host");
+    const real = vmA.run.bind(vmA);
+    vmA.run = async (argv, opts) => {
+      const result = await real(argv, opts);
+      return result.ok && argv[2] === "staged" ? { ...result, stdout: result.stdout.replace(QUEUE_PULL_PROTOCOL, "openrig.queue-pull/v1") } : result;
+    };
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+
+    const e = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+
+    expect(e).toMatchObject({ outcome: "unsupported", accepted: 0, acked: 0 });
+    expect(e.error).toMatch(/^the sender speaks openrig\.queue-pull\/v1, which doesn't bind an acknowledgement to its sender; nothing there was accepted or cleared/);
+    expect(w.local.bodies).toEqual([]);
+    expect(vmA.ackCalls).toEqual([]);
+  });
+
+  it("a sender that reports no id: nothing is accepted or cleared, the entry fails and says why", async () => {
+    const vmA = new FakeSender(null);
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a", { hostId: "host-a" })], { "vm-a": vmA });
+
+    const report = asReport(await runQueuePull(w.deps));
+
+    const e = entryOf(report, "vm-a");
+    expect(e).toMatchObject({ outcome: "failed", listed: 0, accepted: 0, acked: 0 });
+    expect(e.error).toMatch(/^the sender reports no host id, so its items can't be told apart from another sender's and no acknowledgement can be bound to it; nothing was accepted or cleared/);
+    expect(w.local.bodies).toEqual([]);
+    expect(vmA.ackCalls).toEqual([]);
+    expect(vmA.awaiting()).toEqual(["qitem-a1"]);
+    expect(report.ok).toBe(false);
+  });
+
+
   it.each([
-    ["reports a different id", "host-x", "entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; items are still delivered and attributed to 'vm-a'"],
-    ["reports no id", null, "entry 'vm-a' declares hostId 'host-a', but the sender reported 'no id'; items are still delivered and attributed to 'vm-a'"],
+    ["reports a different id", "host-x", "entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; this alone doesn't stop delivery, and items accepted here are attributed to 'vm-a'"],
   ])("a sender that %s is a configuration finding; its items are still accepted and acknowledged", async (_label, reported, finding) => {
     const vmA = new FakeSender(reported);
     vmA.stage("qitem-a1", "laptop-host");
@@ -668,7 +795,7 @@ describe("formatQueuePullReport", () => {
       entries: [
         {
           entry: "vm-a", target: "vm-a.lan", receiver: "laptop", outcome: "pulled", senderHostId: "host-x",
-          configFinding: "entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; items are still delivered and attributed to 'vm-a'",
+          configFinding: "entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; this alone doesn't stop delivery, and items accepted here are attributed to 'vm-a'",
           listed: 4, accepted: 2, alreadyAccepted: 1, acked: 2,
           items: [
             { remoteQitemId: "r1", outcome: "accepted", localQitemId: "l1", acked: true },
@@ -688,7 +815,7 @@ describe("formatQueuePullReport", () => {
 
     expect(formatQueuePullReport(report).split("\n")).toEqual([
       "vm-a: listed 4, accepted 2, already here 1, acknowledged 2 (some items were not accepted or not acknowledged; they stay staged on the sender)",
-      "  configuration: entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; items are still delivered and attributed to 'vm-a'",
+      "  configuration: entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; this alone doesn't stop delivery, and items accepted here are attributed to 'vm-a'",
       "  r1 -> l1",
       "  r2 -> l2 (already here)",
       "  r3 -> l3, not acknowledged yet",
@@ -797,7 +924,7 @@ describe("rig queue pull: paging past what this host doesn't accept", () => {
 
     expect(vmA.listCalls).toHaveLength(1);
     expect(first).toMatchObject({ outcome: "failed", listed: PULL_PAGE_LIMIT, accepted: PULL_PAGE_LIMIT, acked: 0 });
-    expect(first.error).toMatch(/^accepted here, but the acknowledgement failed \(ssh-unreachable: /);
+    expect(first.error).toMatch(/^accepted here, but the acknowledgement outcome is unknown \(ssh-unreachable: /);
     expect(vmA.awaiting()).toEqual(all);
 
     const second = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
@@ -977,7 +1104,7 @@ describe("rig queue pull: later pulls reach items after a refused prefix longer 
     const second = await pull(w, vmA);
     expect(second.lists).toEqual([{ for: "laptop-host", limit, after: refused[cap - 1] }]);
     expect(second.e).toMatchObject({ outcome: "failed", accepted: 1, acked: 0 });
-    expect(second.e.error).toMatch(/^accepted here, but the acknowledgement failed \(ssh-unreachable: /);
+    expect(second.e.error).toMatch(/^accepted here, but the acknowledgement outcome is unknown \(ssh-unreachable: /);
     // The cursor that started that page is kept, not the one after it.
     expect(w.cursors.get("vm-a", "laptop-host")).toBe(refused[cap - 1]);
 
@@ -1130,7 +1257,7 @@ describe("rig queue pull: two entries that reach the same sender", () => {
       sshEntry("team-lan", { queue_pull_as: "laptop" }), sshEntry("team-vpn", { queue_pull_as: "laptop" }), sshEntry("elsewhere", { queue_pull_as: "laptop" }),
     ], { "team-lan": lan, "team-vpn": vpn, elsewhere: other });
     const report = asReport(await runQueuePull(w.deps));
-    expect(entryOf(report, "team-lan").configFinding).toMatch(/team-lan, team-vpn reached a sender reporting the same id 'host-team'/);
+    expect(entryOf(report, "team-lan").configFinding).toBe("entries team-lan, team-vpn reached a sender reporting the same id 'host-team'; each lists that sender's items, which arrive once. Keep queue_pull on one of them");
     expect(entryOf(report, "team-vpn").configFinding).toMatch(/team-vpn, team-lan reached a sender reporting the same id 'host-team'/);
     expect(entryOf(report, "elsewhere").configFinding).toBeUndefined();
   });

@@ -1,7 +1,7 @@
 // #3269 — queue delivery pulled over SSH: the domain contract in domain/queue-pull.ts.
 // Sender side: a staged row is keyed by its minted id, a retry returns the stored stage, and an acknowledgement clears
 // only a row staged for that receiver with the digest it was listed with.
-// Receiver side: the receipt (entry, remote id) is written in the create's own transaction, so a repeat creates
+// Receiver side: the receipt (sender host id, remote id) is written in the create's own transaction, so a repeat creates
 // nothing, and a create that fails leaves no receipt.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
@@ -156,7 +156,7 @@ describe("acceptPulledItem (receiver)", () => {
     expect(result.outcome).toBe("accepted");
     expect(queueRows()).toBe(1);
     expect(createdEvents()).toBe(1);
-    expect(getPullReceipt(db, "dell", "qitem-s1")).toMatchObject({ localQitemId: result.localQitemId, digest: "sha256:aa", senderHostId: "host-sender" });
+    expect(getPullReceipt(db, "host-sender", "qitem-s1")).toMatchObject({ localQitemId: result.localQitemId, digest: "sha256:aa", senderHostId: "host-sender" });
     expect(repo.getById(result.localQitemId)).toMatchObject({ sourceSession: "orch@rig-a@dell", destinationSession: "dev@rig-b", body: "do the thing" });
     expect(result.localQitemId).not.toBe("qitem-s1");
   });
@@ -170,22 +170,23 @@ describe("acceptPulledItem (receiver)", () => {
     expect(receipts()).toBe(1);
   });
 
-  it("the same remote id pulled from two different sender entries makes two rows", async () => {
+  it("the same remote id from two senders makes two rows; through two entries from one sender, one row", async () => {
     const a = await accept({ senderEntry: "dell" });
-    const b = await accept({ senderEntry: "vps" });
+    const b = await accept({ senderEntry: "vps", senderHostId: "host-other" });
     expect(a.outcome).toBe("accepted");
     expect(b.outcome).toBe("accepted");
     expect(a.localQitemId).not.toBe(b.localQitemId);
+    expect(await accept({ senderEntry: "lan" })).toEqual({ outcome: "already-accepted", localQitemId: a.localQitemId });
     expect(queueRows()).toBe(2);
     expect(receipts()).toBe(2);
   });
 
-  it("the same entry and remote id with a different digest is a conflict that names the first local id", async () => {
+  it("the same sender and remote id with a different digest is a conflict that names the first local id", async () => {
     const first = await accept();
     const conflict = await accept({ digest: "sha256:bb" });
     expect(conflict).toMatchObject({ outcome: "conflict", localQitemId: first.localQitemId });
     expect(queueRows()).toBe(1);
-    expect(getPullReceipt(db, "dell", "qitem-s1")?.digest).toBe("sha256:aa");
+    expect(getPullReceipt(db, "host-sender", "qitem-s1")?.digest).toBe("sha256:aa");
   });
 
   it("a create that fails validation inside the transaction leaves no receipt, so a later pull can retry", async () => {
@@ -206,5 +207,53 @@ describe("acceptPulledItem (receiver)", () => {
       .rejects.toBeInstanceOf(Error);
     expect(receipts()).toBe(0);
     expect(queueRows()).toBe(0);
+  });
+});
+
+describe("migration 206 on a database that ran 205", () => {
+  it("keeps every receipt; a second receipt from one sender for one remote id is kept with no sender id; origins table added", () => {
+    const old = new Database(":memory:");
+    try {
+      migrate(old, ALL_MIGRATIONS.filter((m) => m.name < "206"));
+      const insert = old.prepare(`INSERT INTO queue_pull_receipts (sender_entry, remote_qitem_id, local_qitem_id, digest, sender_host_id, accepted_at)
+        VALUES (?, ?, ?, 'sha256:d', ?, ?)`);
+      insert.run("lan", "qitem-r1", "qitem-l1", "host-a", "2026-11-30T10:00:00Z");
+      insert.run("vpn", "qitem-r1", "qitem-l2", "host-a", "2026-11-30T11:00:00Z");
+      insert.run("lan", "qitem-r2", "qitem-l3", null, "2026-11-30T12:00:00Z");
+      migrate(old, ALL_MIGRATIONS);
+      expect(old.prepare("SELECT local_qitem_id, sender_entry, remote_qitem_id, sender_host_id FROM queue_pull_receipts ORDER BY local_qitem_id").all()).toEqual([
+        { local_qitem_id: "qitem-l1", sender_entry: "lan", remote_qitem_id: "qitem-r1", sender_host_id: "host-a" },
+        { local_qitem_id: "qitem-l2", sender_entry: "vpn", remote_qitem_id: "qitem-r1", sender_host_id: null },
+        { local_qitem_id: "qitem-l3", sender_entry: "lan", remote_qitem_id: "qitem-r2", sender_host_id: null },
+      ]);
+      expect(getPullReceipt(old, "host-a", "qitem-r1")).toMatchObject({ localQitemId: "qitem-l1" });
+      expect(old.prepare("SELECT name FROM pragma_table_info('queue_item_origins') ORDER BY cid").all().map((r) => (r as { name: string }).name))
+        .toEqual(["qitem_id", "sender_host_id", "digest", "recorded_at"]);
+    } finally {
+      old.close();
+    }
+  });
+  it("also upgrades the schema an unpublished build wrote under 205 (receipts keyed by sender, origins without a digest)", () => {
+    const old = new Database(":memory:");
+    try {
+      migrate(old, ALL_MIGRATIONS.filter((m) => m.name < "206"));
+      old.exec(`
+        DROP TABLE queue_pull_receipts;
+        CREATE TABLE queue_pull_receipts (local_qitem_id TEXT PRIMARY KEY, sender_entry TEXT NOT NULL, remote_qitem_id TEXT NOT NULL,
+          digest TEXT NOT NULL, sender_host_id TEXT, accepted_at TEXT NOT NULL);
+        CREATE UNIQUE INDEX idx_queue_pull_receipts_sender ON queue_pull_receipts(sender_host_id, remote_qitem_id) WHERE sender_host_id IS NOT NULL;
+        CREATE INDEX idx_queue_pull_receipts_remote ON queue_pull_receipts(remote_qitem_id);
+        CREATE TABLE queue_item_origins (qitem_id TEXT PRIMARY KEY, sender_host_id TEXT NOT NULL, recorded_at TEXT NOT NULL);
+        INSERT INTO queue_pull_receipts VALUES ('qitem-l1', 'lan', 'qitem-r1', 'sha256:d', 'host-a', '2026-11-30T10:00:00Z');
+        INSERT INTO queue_item_origins VALUES ('qitem-p1', 'host-a', '2026-11-30T10:00:00Z');
+      `);
+      migrate(old, ALL_MIGRATIONS);
+      expect(getPullReceipt(old, "host-a", "qitem-r1")).toMatchObject({ localQitemId: "qitem-l1" });
+      expect(old.prepare("SELECT * FROM queue_item_origins").all()).toEqual([
+        { qitem_id: "qitem-p1", sender_host_id: "host-a", digest: null, recorded_at: "2026-11-30T10:00:00Z" },
+      ]);
+    } finally {
+      old.close();
+    }
   });
 });

@@ -492,6 +492,41 @@ describe("runCrossHostCommand timeoutMs (#3269)", () => {
     }
   });
 
+  it("an error after SIGTERM and before close (a failed signal) keeps the forced SIGKILL and stream cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = makeMockChild() as MockChild & { kill: (signal?: string) => boolean; unref: () => void };
+      const killed: Array<string | undefined> = [];
+      const destroyed: string[] = [];
+      child.kill = (signal?: string) => {
+        killed.push(signal);
+        // The SIGTERM fails: the child reports an error and stays open.
+        if (signal === "SIGTERM") queueMicrotask(() => child.emit("error", new Error("kill EPERM")));
+        return signal !== "SIGTERM";
+      };
+      child.unref = vi.fn();
+      Object.assign(child.stdin, { destroy: () => destroyed.push("stdin") });
+      Object.assign(child.stdout, { destroy: () => destroyed.push("stdout") });
+      Object.assign(child.stderr, { destroy: () => destroyed.push("stderr") });
+      const spawn = (() => child) as unknown as SpawnFn;
+      let settled = false;
+      const pending = runCrossHostCommand(HOST, ["rig", "queue", "staged", "--for", "laptop", "--json"], { spawn, timeoutMs: 20 })
+        .then((r) => { settled = true; return r; });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(killed).toEqual(["SIGTERM"]);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(KILL_GRACE_MS);
+      expect(settled).toBe(true);
+      expect(killed).toEqual(["SIGTERM", "SIGKILL"]);
+      expect(destroyed.sort()).toEqual(["stderr", "stdin", "stdout"]);
+      expect(child.unref).toHaveBeenCalledTimes(1);
+      const result = await pending;
+      expect(result.ok ? "" : "sshStderr" in result ? result.sshStderr : "").toMatch(/^timed out after 20 ms[\s\S]*kill EPERM/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("an ssh that closes stdin early (EPIPE on the write) is a result with the error in stderr, not a crash", async () => {
     const child = makeMockChild();
     const stdin = new EventEmitter() as EventEmitter & { write: (s: string) => void; end: () => void };

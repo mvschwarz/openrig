@@ -572,6 +572,25 @@ function stagedPullSeat(source: string): string {
   return parts.length === 3 && self !== null && parts[2] === self ? `${parts[0]}@${parts[1]}` : source;
 }
 
+/** Staged rows still waiting, grouped by the identity a notice uses: (the local seat, receiver). A seat's stamped and bare
+ *  source forms are one group, so one notice holds their whole count. */
+function stagedPullNoticeGroups(db: Database.Database): Map<string, { seat: string; receiver: string; count: number; oldestStagedAt: string; newestStagedAt: string }> {
+  const groups = new Map<string, { seat: string; receiver: string; count: number; oldestStagedAt: string; newestStagedAt: string }>();
+  for (const group of stagedPullGroups(db)) {
+    const seat = stagedPullSeat(group.sourceSession);
+    const key = `${seat}~>${group.receiver}`;
+    const known = groups.get(key);
+    if (!known) {
+      groups.set(key, { seat, receiver: group.receiver, count: group.count, oldestStagedAt: group.oldestStagedAt, newestStagedAt: group.newestStagedAt });
+      continue;
+    }
+    known.count += group.count;
+    if (group.oldestStagedAt < known.oldestStagedAt) known.oldestStagedAt = group.oldestStagedAt;
+    if (group.newestStagedAt > known.newestStagedAt) known.newestStagedAt = group.newestStagedAt;
+  }
+  return groups;
+}
+
 function pullNoticeText(kind: "pull-wait" | "pull-receiver-missing", seat: string, receiver: string, count: number, since: string): { summary: string; body: string } {
   const rows = `${count} staged ${count === 1 ? "row" : "rows"}`;
   return kind === "pull-wait"
@@ -3061,11 +3080,10 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             AND EXISTS (SELECT 1 FROM json_each(tags) j WHERE typeof(j.value) = 'text' AND j.value = ?)
           ORDER BY ts_updated DESC LIMIT 1`,
       ).get(STUCK_SWEEP_FINDING_TAG, tag) as { qitem_id: string; state: string; ts_updated: string; body: string; summary: string | null } | undefined;
-      for (const group of stagedPullGroups(deps.db)) {
+      for (const [key, group] of stagedPullNoticeGroups(deps.db)) {
         if (dueToYield()) await yieldLoop();
         const verdict = isPullReceiver(group.receiver);
-        const seat = stagedPullSeat(group.sourceSession);
-        const key = `${seat}~>${group.receiver}`;
+        const seat = group.seat;
         if (verdict === null) {
           // No verdict this pass: an open notice stays as it is, neither refreshed nor closed.
           liveDedupTags.add(findingDedupTag("pull-wait", key));
@@ -3092,17 +3110,27 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         const closed = withTag(false, tag);
         if (closed && !closedBySweepResolution(deps.db, closed.qitem_id, closed.state)
           && !evidenceIsNewer(group.newestStagedAt, closed.ts_updated)) continue;
+        // The new notice states the rows that wait now (part of the group may have cleared since it was read).
+        const current = stagedPullNoticeGroups(deps.db).get(key);
+        if (!current) continue;
+        const fresh = pullNoticeText(kind, seat, group.receiver, current.count, current.oldestStagedAt);
         try {
           const created = await deps.queueRepo.create({
             sourceSession: STUCK_SWEEP_SESSION,
             destinationSession: seat,
-            body: text.body,
-            summary: text.summary,
+            body: fresh.body,
+            summary: fresh.summary,
             evidenceRef: `rig queue staged --for ${group.receiver}`,
             tags: [STUCK_SWEEP_FINDING_TAG, tag],
             wakeTrigger: "openrig" as const,
           }, () => {
             if (withTag(true, tag)) throw new UnroutableNoticeSkippedError();
+            // Rechecked at the create decision: the rows read above may have been accepted or erased since (this pass
+            // yields between groups). No notice is made for work that no longer waits.
+            const still = stagedPullNoticeGroups(deps.db).get(key);
+            if (!still || (kind === "pull-wait" && minutesSince(still.oldestStagedAt, now) < pullAgeMinutes)) {
+              throw new UnroutableNoticeSkippedError();
+            }
           });
           findings.push({ kind, qitemId: key, findingQitemId: created.qitemId, action: "created" });
         } catch (err) {

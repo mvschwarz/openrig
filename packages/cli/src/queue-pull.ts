@@ -24,7 +24,9 @@ import { getDefaultOpenRigPath } from "./openrig-compat.js";
  * own: the registry and the receiver name come from this home, and a sender clears what that daemon accepted.
  */
 
-export const QUEUE_PULL_PROTOCOL = "openrig.queue-pull/v1";
+/** v2: the acknowledgement carries the listing's sender id and the sender checks it before clearing anything. A listing in
+ *  an earlier protocol comes from a sender that wouldn't check it, so nothing is taken from it. */
+export const QUEUE_PULL_PROTOCOL = "openrig.queue-pull/v2";
 /** How long one sender's listing or acknowledgement may take, so a sender that connects and then hangs is reported and
  *  the pull ends. */
 export const PULL_LIST_TIMEOUT_MS = 120_000;
@@ -108,6 +110,8 @@ export interface PullItemReport {
   remoteQitemId: string;
   outcome: PullItemOutcome;
   localQitemId?: string;
+  /** Accepted as its own row, but rows with the same remote id whose sender can't be told apart are already here. */
+  possibleDuplicateOf?: string[];
   /** For conflict and refused: why it wasn't acknowledged. It stays staged on the sender. */
   reason?: string;
   acked: boolean;
@@ -175,8 +179,15 @@ function classifyRemoteFailure(result: CrossHostResult): { outcome: PullEntryOut
   }
   const code = remoteErrorCode(result);
   const text = "stderr" in result ? `${result.stderr}\n${result.stdout}` : "";
+  if (code === "pull_sender_changed") {
+    return { outcome: "failed", error: "the sender now reports another host id than the listing did (the entry reaches another machine); nothing was acknowledged" };
+  }
   if (code === "pull_sender_not_local") {
     return { outcome: "failed", error: "the sender account's rig reached a daemon that is not that account's own; nothing there was listed or cleared" };
+  }
+  // A sender reached only for the acknowledgement may stage and list, but without the sender-checked acknowledgement.
+  if (/unknown option '--sender'/.test(text) || (code === "pull_staging_unsupported" && /sender-checked acknowledgement/.test(text))) {
+    return { outcome: "unsupported", error: `the sender's OpenRig has no sender-checked acknowledgement (${QUEUE_PULL_PROTOCOL}); nothing there was cleared` };
   }
   if (code === "pull_staging_unsupported" || /unknown command 'staged(-ack)?'|unknown option '--(after|limit)'/.test(text)) {
     return { outcome: "unsupported", error: "the sender's OpenRig does not support pull staging; nothing there was cleared" };
@@ -251,11 +262,21 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
       const why = classifyRemoteFailure(listing);
       return fail(why.outcome, why.error);
     }
+    if (!usable && typeof parsed?.protocol === "string" && parsed.protocol.startsWith("openrig.queue-pull/")) {
+      return fail("unsupported", parsed.protocol === "openrig.queue-pull/v1"
+        ? "the sender speaks openrig.queue-pull/v1, which doesn't bind an acknowledgement to its sender; nothing there was accepted or cleared. Update OpenRig on the sender"
+        : `the sender speaks ${parsed.protocol}, not ${QUEUE_PULL_PROTOCOL}; nothing there was accepted or cleared. Run one OpenRig version on both`);
+    }
     if (!usable) return fail("unsupported", "the sender's answer is not a queue pull listing; nothing there was cleared");
     if (page === 1) {
-      report.senderHostId = typeof parsed!.senderHostId === "string" ? parsed!.senderHostId : null;
+      report.senderHostId = typeof parsed!.senderHostId === "string" && parsed!.senderHostId ? parsed!.senderHostId : null;
+      // A sender that reports no host id can't be told from another, and no acknowledgement can be bound to it: nothing is
+      // accepted or cleared until it reports one (its daemon sets it once it has started).
+      if (report.senderHostId === null) {
+        return fail("failed", "the sender reports no host id, so its items can't be told apart from another sender's and no acknowledgement can be bound to it; nothing was accepted or cleared. Pull again once its daemon reports its id");
+      }
       if (entry.hostId !== undefined && report.senderHostId !== entry.hostId) {
-        report.configFinding = `entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${report.senderHostId ?? "no id"}'; items are still delivered and attributed to '${entry.id}'`;
+        report.configFinding = `entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${report.senderHostId ?? "no id"}'; this alone doesn't stop delivery, and items accepted here are attributed to '${entry.id}'`;
       }
     } else {
       // The first page's sender is this pull's sender. A page from another one is refused whole; the next pull starts
@@ -288,6 +309,8 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
   remember();
   const unsettled = report.items.some((i) => i.outcome === "conflict" || i.outcome === "refused" || ((i.outcome === "accepted" || i.outcome === "already-accepted") && !i.acked));
   if (unsettled) notes.unshift("some items were not accepted or not acknowledged; they stay staged on the sender");
+  // Delivered, but a person should check them: the pull needs attention.
+  if (report.items.some((i) => i.possibleDuplicateOf)) notes.push("some items arrived as their own rows beside a possible duplicate; check them");
   if (notes.length > 0) report.error = notes.join("; ");
   return report;
 }
@@ -313,12 +336,13 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
       pageItems.push({ remoteQitemId: item.qitemId, outcome: "refused", reason: `local daemon: ${(err as Error).message}`, acked: false });
       continue;
     }
-    const data = (res.data ?? {}) as { outcome?: unknown; localQitemId?: unknown; message?: unknown; error?: unknown };
+    const data = (res.data ?? {}) as { outcome?: unknown; localQitemId?: unknown; message?: unknown; error?: unknown; possibleDuplicateOf?: unknown };
     const localQitemId = typeof data.localQitemId === "string" ? data.localQitemId : undefined;
     if (res.status < 300 && (data.outcome === "accepted" || data.outcome === "already-accepted") && localQitemId) {
       if (data.outcome === "accepted") report.accepted += 1;
       else report.alreadyAccepted += 1;
-      pageItems.push({ remoteQitemId: item.qitemId, outcome: data.outcome, localQitemId, acked: false });
+      const duplicates = Array.isArray(data.possibleDuplicateOf) ? data.possibleDuplicateOf.filter((v): v is string => typeof v === "string") : [];
+      pageItems.push({ remoteQitemId: item.qitemId, outcome: data.outcome, localQitemId, ...(duplicates.length > 0 ? { possibleDuplicateOf: duplicates } : {}), acked: false });
       acks.push({ qitemId: item.qitemId, digest: item.digest, localQitemId });
     } else if (data.outcome === "conflict") {
       pageItems.push({ remoteQitemId: item.qitemId, outcome: "conflict", ...(localQitemId ? { localQitemId } : {}),
@@ -334,17 +358,26 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
 
   let ack: CrossHostResult;
   try {
-    ack = await deps.crossHostRun(entry, ["rig", "queue", "staged-ack", "--for", report.receiver!, "--json"], { stdin: JSON.stringify({ acks }), timeoutMs: PULL_ACK_TIMEOUT_MS });
+    // The listing's sender id goes with it: a daemon that reports another id now (the entry reaches another machine) clears nothing.
+    // --sender is required by a sender whose acknowledgement checks it, and unknown to one that doesn't, which then refuses.
+    ack = await deps.crossHostRun(entry, ["rig", "queue", "staged-ack", "--for", report.receiver!, "--sender", report.senderHostId!, "--json"], { stdin: JSON.stringify({ acks }), timeoutMs: PULL_ACK_TIMEOUT_MS });
   } catch (err) {
     // The sender may or may not have cleared them: the items stay unacknowledged here.
     return `the acknowledgement outcome is unknown (${(err as Error).message})`;
   }
   if (!ack.ok) {
-    // A timed-out acknowledgement may still have been committed on the sender.
-    const timedOut = "sshStderr" in ack && ack.sshStderr.startsWith("timed out after");
-    return `the acknowledgement ${timedOut ? "outcome is unknown" : "failed"} (${classifyRemoteFailure(ack).error})`;
+    // A transport failure (a timeout, or the connection lost with no answer from the remote command) may come after the
+    // sender committed: its outcome is unknown. Only an answer from the remote command (or a login refused before it ran)
+    // says it failed.
+    const unknown = ack.failedStep === "ssh-unreachable";
+    return `the acknowledgement ${unknown ? "outcome is unknown" : "failed"} (${classifyRemoteFailure(ack).error})`;
   }
-  const results = (parseJson(ack.stdout.trim()) as { results?: unknown } | undefined)?.results;
+  const answer = parseJson(ack.stdout.trim()) as { protocol?: unknown; results?: unknown } | undefined;
+  // Only a v2 answer comes from an acknowledgement that checked the sender; anything else proves nothing about what it cleared.
+  if (answer?.protocol !== QUEUE_PULL_PROTOCOL) {
+    return `the acknowledgement outcome is unknown (its answer isn't ${QUEUE_PULL_PROTOCOL})`;
+  }
+  const results = answer.results;
   const cleared = new Set(Array.isArray(results)
     ? results.filter((r) => r && typeof r === "object" && ["accepted", "already-accepted"].includes((r as { outcome?: string }).outcome ?? ""))
       .map((r) => (r as { qitemId: string }).qitemId)
@@ -384,13 +417,14 @@ export async function runQueuePull(deps: QueuePullDeps, opts: { hosts?: readonly
     entry: entry.id, target: entry.target, receiver: entry.queue_pull_as ?? selfId ?? null, outcome: "failed", senderHostId: null,
     listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0, items: [], error: (err as Error).message,
   }))));
-  // Two entries that reached a sender reporting the same id (one team account on a LAN and a VPN target, say) each pull
-  // the same items as separate rows: retry identity is per entry. That's a configuration finding on both.
+  // Two entries that reached a sender reporting the same id (one team account on a LAN and a VPN target, say) list the same
+  // items. Retry identity is the sender's id, so each item makes one row and either entry acknowledges it; it's still a
+  // configuration finding on both.
   for (const e of entries) {
     if (!e.senderHostId) continue;
     const same = entries.filter((o) => o !== e && o.senderHostId === e.senderHostId).map((o) => o.entry);
     if (same.length === 0) continue;
-    const finding = `entries ${[e.entry, ...same].join(", ")} reached a sender reporting the same id '${e.senderHostId}'; each pulls that sender's items as its own rows. Keep queue_pull on one of them`;
+    const finding = `entries ${[e.entry, ...same].join(", ")} reached a sender reporting the same id '${e.senderHostId}'; each lists that sender's items, which arrive once. Keep queue_pull on one of them`;
     e.configFinding = e.configFinding ? `${e.configFinding}; ${finding}` : finding;
   }
   return { ok: entries.every((e) => e.outcome === "pulled" && !e.error), entries };
@@ -408,6 +442,9 @@ export function formatQueuePullReport(report: QueuePullReport): string {
     for (const i of e.items) {
       if (i.outcome === "accepted" || i.outcome === "already-accepted") {
         lines.push(`  ${i.remoteQitemId} -> ${i.localQitemId}${i.outcome === "already-accepted" ? " (already here)" : ""}${i.acked ? "" : ", not acknowledged yet"}`);
+        if (i.possibleDuplicateOf) {
+          lines.push(`    possible duplicate: ${i.possibleDuplicateOf.join(", ")} already here with the same remote id, from a sender that can't be told apart; check whether it is the same work`);
+        }
       } else {
         lines.push(`  ${i.remoteQitemId}: ${i.outcome}: ${i.reason ?? ""}`);
       }

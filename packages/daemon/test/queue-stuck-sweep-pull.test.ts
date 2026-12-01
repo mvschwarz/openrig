@@ -237,6 +237,40 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
     expect(notices(WAIT_TAG).filter(isOpen)).toHaveLength(0);
   });
 
+  it("one seat's stamped and bare source forms are one group: one notice with their whole count", async () => {
+    stage("qitem-f1", 90);
+    stagePull(db, {
+      qitemId: "qitem-f2", receiver: "laptop", now: new Date(NOW.getTime() - 80 * 60_000),
+      payload: { create: { qitemId: "qitem-f2", sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "work" }, carriedProvenance: "transport:v1" },
+    });
+    const result = await sweep(() => true);
+    expect(result.findings).toEqual([{ kind: "pull-wait", qitemId: KEY, findingQitemId: expect.any(String), action: "created" }]);
+    expect(notices(WAIT_TAG)).toHaveLength(1);
+    expect(notices(WAIT_TAG)[0]!.body).toContain("2 staged rows");
+  });
+
+  it("rows accepted after the groups were read and before the notice is made: no notice (rechecked at the create)", async () => {
+    const a = stage("qitem-g1", 90);
+    // The registry check runs between the read and the create: the receiver's acknowledgement lands there.
+    const result = await sweep(() => {
+      ackStagedPulls(db, "laptop", [{ qitemId: "qitem-g1", digest: a.digest }]);
+      return true;
+    });
+    expect(result.findings).toEqual([]);
+    expect(allFindingRows()).toEqual([]);
+  });
+
+  it("part of a group accepted after the read: the new notice counts only the rows still waiting", async () => {
+    const a = stage("qitem-h1", 90);
+    stage("qitem-h2", 80);
+    const result = await sweep(() => {
+      ackStagedPulls(db, "laptop", [{ qitemId: "qitem-h1", digest: a.digest }]);
+      return true;
+    });
+    expect(result.findings).toEqual([{ kind: "pull-wait", qitemId: KEY, findingQitemId: expect.any(String), action: "created" }]);
+    expect(notices(WAIT_TAG)[0]!.body).toContain("1 staged row,");
+  });
+
   it("groups by (source seat, receiver): two receivers give two notices", async () => {
     stage("qitem-l", 90, "laptop");
     stage("qitem-o", 90, "other");

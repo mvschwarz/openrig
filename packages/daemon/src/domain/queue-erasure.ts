@@ -61,9 +61,9 @@ export type EraseAction = "scrub" | "delete";
 export type EraseScope =
   | { kind: "members"; members: readonly string[]; rig?: string }
   | { kind: "ids"; entries: ReadonlyArray<{ qitemId: string; action: EraseAction; batch?: string;
-      /** a staged pull item (#3269), not a queue row: its ledger line or report entry says so, and a replay of it never
-       *  reaches a queue row with the same id */
-      record?: typeof STAGED_PULL_STATE }>;
+      /** what the entry names (#3269): a queue row, or a staged pull item that isn't one. A ledger line or report entry says
+       *  which, and its replay touches only that kind. An entry with no record (a person's plain id) reaches both. */
+      record?: EraseRecord }>;
       /** an erasure ledger's commit and abort lines: which of its batches committed */
       commits?: ReadonlyArray<{ batch: string; committed: boolean }> }
   | { kind: "routine"; contentDays: number; metadataDays: number };
@@ -110,7 +110,7 @@ export interface EraseReport {
   /** why the run stopped early, and where; everything listed in qitems was committed before it */
   error?: { stage: Stage; message: string };
   /** rows erased (applied, committed) or that would be (dry run) */
-  qitems: Array<{ qitemId: string; action: EraseAction; state: string }>;
+  qitems: Array<{ qitemId: string; action: EraseAction; state: string; record: EraseRecord }>;
   /** members scope: rows with one member endpoint and the other outside the account (OpenRig's own isn't), left
    *  untouched */
   mixed: Array<{ qitemId: string; memberEndpoint: "source" | "destination" }>;
@@ -185,6 +185,11 @@ class Statements {
   }
   count(sql: string, params: Record<string, unknown>): number {
     return (this.get(sql).get(params) as { n: number }).n;
+  }
+  private tables: Set<string> | undefined;
+  hasTable(name: string): boolean {
+    this.tables ??= tableNames(this.db);
+    return this.tables.has(name);
   }
 }
 
@@ -293,6 +298,8 @@ function deleteRows(st: Statements, ids: string[], nowIso: string, reason: strin
   st.get(`DELETE FROM queue_transitions WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_transitions_archive WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_items WHERE qitem_id IN ${IDS}`).run(params);
+  // The daemon recorded as a deleted row's sender (#3269) goes with the row; only the id is kept.
+  if (st.hasTable("queue_item_origins")) st.get(`DELETE FROM queue_item_origins WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`INSERT OR IGNORE INTO queue_erased_ids (qitem_id, erased_at, reason) SELECT value, @now, @reason FROM json_each(@ids)`)
     .run({ ...params, now: nowIso, reason });
 }
@@ -590,7 +597,10 @@ function reconcileLedger(st: Statements, path: string, nowIso: string): { reconc
 
 /** Erase queue rows in one scope. With apply false it reports exactly what an apply would erase and writes nothing. */
 /** The state reported for a staged pull item that queue erasure removed (#3269): it was never a queue row here. */
-export const STAGED_PULL_STATE = "staged-pull";
+export const STAGED_PULL_STATE = "staged-pull" as const;
+/** The record a queue row's ledger line and report entry carry (#3269): a replay of it touches only queue rows. */
+export const QUEUE_ROW_RECORD = "queue-row" as const;
+export type EraseRecord = typeof STAGED_PULL_STATE | typeof QUEUE_ROW_RECORD;
 
 export async function eraseQueue(db: Database.Database, opts: EraseOptions): Promise<EraseReport> {
   const st = new Statements(db);
@@ -696,6 +706,10 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
     ? [...new Map(listed.filter((entry) => entry.record !== STAGED_PULL_STATE).map((entry) => [entry.qitemId, entry.action])).entries()]
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     : [];
+  // Ids a plain entry names (no record, no batch): a person's choice, which reaches a queue row and a waiting staged item
+  // with the id. A queue-row record, or a ledger line from before records (it has a batch), never reaches a staged item.
+  const plainIds = new Set(listed.filter((entry) => entry.record === undefined && entry.batch === undefined).map((entry) => entry.qitemId));
+  const plainOnly = (ids: readonly string[]) => ids.filter((id) => plainIds.has(id));
   const contentCutoff = scope.kind === "routine" && scope.contentDays > 0 ? cutoffIso(opts.nowIso, scope.contentDays) : null;
   const metadataCutoff = scope.kind === "routine" && scope.metadataDays > 0 ? cutoffIso(opts.nowIso, scope.metadataDays) : null;
 
@@ -785,10 +799,10 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
   };
   // Batches whose lines were written; each records its id in its own transaction, which is the commit's proof.
   const written = new Set<string>();
-  const ledger = (rows: Array<{ qitemId: string; action: EraseAction; record?: typeof STAGED_PULL_STATE }>, batch: string | null) => {
+  const ledger = (rows: Array<{ qitemId: string; action: EraseAction; record?: EraseRecord }>, batch: string | null) => {
     if (!opts.ledgerPath || batch === null || rows.length === 0) return;
     appendFileSync(opts.ledgerPath, rows.map((row) => JSON.stringify({ qitemId: row.qitemId, action: row.action,
-      ...(row.record ? { record: row.record } : {}), reason: ledgerReason(row.action), erasedAt: opts.nowIso, batch })).join("\n") + "\n");
+      record: row.record ?? QUEUE_ROW_RECORD, reason: ledgerReason(row.action), erasedAt: opts.nowIso, batch })).join("\n") + "\n");
     st.get("INSERT OR IGNORE INTO queue_erasure_batches (batch_id, committed_at) VALUES (?, ?)").run(batch, opts.nowIso);
     written.add(batch);
   };
@@ -968,7 +982,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       let stagedWithRows: string[] = [];
       const plan = inBatch((batch) => {
         const planned = planBatch(chunk);
-        stagedWithRows = scope.kind === "ids" ? awaitingStagedPulls(db, [...planned.rows.map((row) => row.qitemId), ...planned.absent]) : [];
+        stagedWithRows = scope.kind === "ids" ? awaitingStagedPulls(db, plainOnly([...planned.rows.map((row) => row.qitemId), ...planned.absent])) : [];
         if (!opts.apply) return planned;
         const rowAction = new Map(planned.rows.map((row) => [row.qitemId, row.action]));
         ledger(stagedWithRows.map((qitemId) => ({ qitemId, action: rowAction.get(qitemId) ?? "delete", record: STAGED_PULL_STATE })), batch);
@@ -1003,9 +1017,9 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       report.keptCopies.push(...plan.kept);
       report.gaps.push(...plan.dropped);
       report.alreadyAbsent.push(...plan.absent);
-      report.qitems.push(...plan.rows.map(({ qitemId, action, state }) => ({ qitemId, action, state })));
+      report.qitems.push(...plan.rows.map(({ qitemId, action, state }) => ({ qitemId, action, state, record: QUEUE_ROW_RECORD })));
       const rowAction = new Map(plan.rows.map((row) => [row.qitemId, row.action]));
-      report.qitems.push(...stagedWithRows.map((qitemId) => ({ qitemId, action: rowAction.get(qitemId) ?? "delete", state: STAGED_PULL_STATE })));
+      report.qitems.push(...stagedWithRows.map((qitemId) => ({ qitemId, action: rowAction.get(qitemId) ?? "delete", state: STAGED_PULL_STATE, record: STAGED_PULL_STATE })));
       afterBatch();
       await yieldToLoop();
     }
@@ -1017,7 +1031,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         const present = new Set((st.get(`SELECT qitem_id AS id FROM queue_items WHERE qitem_id IN ${IDS}`)
           .all({ ids: JSON.stringify(absentAtSelect) }) as Array<{ id: string }>).map((row) => row.id));
         const absent = absentAtSelect.filter((id) => !present.has(id));
-        const staged = awaitingStagedPulls(db, absent);
+        const staged = awaitingStagedPulls(db, plainOnly(absent));
         if (opts.apply && absent.length > 0) {
           const stagedIds = new Set(staged);
           ledger(absent.map((qitemId) => ({ qitemId, action: "delete" as const, ...(stagedIds.has(qitemId) ? { record: STAGED_PULL_STATE } : {}) })), batch);
@@ -1030,7 +1044,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       const { absent, staged, created } = inBatch(certify);
       report.gaps.push(...created.map((qitemId) => ({ code: "changed-during-run" as const, qitemId })));
       const stagedSet = new Set(staged);
-      report.qitems.push(...staged.map((qitemId) => ({ qitemId, action: "delete" as const, state: STAGED_PULL_STATE })));
+      report.qitems.push(...staged.map((qitemId) => ({ qitemId, action: "delete" as const, state: STAGED_PULL_STATE, record: STAGED_PULL_STATE })));
       report.alreadyAbsent.push(...absent.filter((id) => !stagedSet.has(id)));
       afterBatch();
     }
@@ -1042,7 +1056,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       const scrubStaged = (batch: string | null) => {
         const present = new Set((st.get(`SELECT qitem_id AS id FROM queue_items WHERE qitem_id IN ${IDS}`)
           .all({ ids: JSON.stringify(scrubAbsentAtSelect) }) as Array<{ id: string }>).map((row) => row.id));
-        const staged = awaitingStagedPulls(db, scrubAbsentAtSelect.filter((id) => !present.has(id)));
+        const staged = awaitingStagedPulls(db, plainOnly(scrubAbsentAtSelect.filter((id) => !present.has(id))));
         created = scrubAbsentAtSelect.filter((id) => present.has(id));
         if (opts.apply && staged.length > 0) {
           ledger(staged.map((qitemId) => ({ qitemId, action: "scrub" as const, record: STAGED_PULL_STATE })), batch);
@@ -1054,7 +1068,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       };
       const staged = new Set(inBatch(scrubStaged));
       const createdSet = new Set(created);
-      report.qitems.push(...[...staged].map((qitemId) => ({ qitemId, action: "scrub" as const, state: STAGED_PULL_STATE })));
+      report.qitems.push(...[...staged].map((qitemId) => ({ qitemId, action: "scrub" as const, state: STAGED_PULL_STATE, record: STAGED_PULL_STATE })));
       report.gaps.push(...created.map((qitemId) => ({ code: "changed-during-run" as const, qitemId })));
       report.gaps.push(...scrubAbsentAtSelect.filter((id) => !staged.has(id) && !createdSet.has(id)).map((qitemId) => ({ code: "not-found" as const, qitemId })));
       afterBatch();
@@ -1076,7 +1090,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
       };
       const removed = new Set(inBatch(applyRecords));
       const action = new Map(stagedRecords);
-      report.qitems.push(...[...removed].map((qitemId) => ({ qitemId, action: action.get(qitemId)!, state: STAGED_PULL_STATE })));
+      report.qitems.push(...[...removed].map((qitemId) => ({ qitemId, action: action.get(qitemId)!, state: STAGED_PULL_STATE, record: STAGED_PULL_STATE })));
       report.alreadyAbsent.push(...stagedIds.filter((id) => !removed.has(id)));
       afterBatch();
     }
@@ -1112,7 +1126,7 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         return staged;
       };
       const staged = sent.length > 0 ? inBatch(removeStaged) : [];
-      report.qitems.push(...staged.map((qitemId) => ({ qitemId, action: "delete" as const, state: STAGED_PULL_STATE })));
+      report.qitems.push(...staged.map((qitemId) => ({ qitemId, action: "delete" as const, state: STAGED_PULL_STATE, record: STAGED_PULL_STATE })));
       afterBatch();
     }
   } catch (err) {
