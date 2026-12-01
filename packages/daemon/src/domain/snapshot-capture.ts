@@ -207,7 +207,8 @@ export class SnapshotCapture {
           if (!newest || newest.id !== source.id
             || (Object.hasOwn(fresh, node.id) && fresh[node.id] !== source.id)) continue;
           const retained = newest.resumeToken ? newest : source;
-          if (newest.restorePolicy !== "resume_if_possible" || retained.restorePolicy !== "resume_if_possible"
+          if ((node.restorePolicy ?? newest.restorePolicy ?? "resume_if_possible") !== "resume_if_possible"
+            || (node.restorePolicy ?? retained.restorePolicy ?? "resume_if_possible") !== "resume_if_possible"
             || !retained.resumeToken?.trim() || !retained.resumeType || retained.resumeType === "none") continue;
           (data.periodicResumeSourcesByNode ??= {})[node.id] = structuredClone({
             ...retained, status: newest.status,
