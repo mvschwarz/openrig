@@ -44,16 +44,8 @@ SKILL.md step 1 has the short version. This file has the install details and the
   tab, finds `rig` through a login shell, which is the lookup that row checks (setup's end lists it when it warns); when
   it warns, give the person its Fix before the offer.
   Bundled, it reads as skippable, and the person can't tell what they'd lose. Before running anything, tell the person in
-  plain words:
-  - **What it adds:** when I hand the team work, its questions come into this conversation without you telling me to
-    check. The plugin's hooks do this; they read only OpenRig's own record for this conversation.
-  - **What it doesn't do:** it types into no terminal and grants no authority: it only brings the question, and
-    answering stays yours.
-  - **Without it:** the team's questions reach you only when I check for them, when you next message me or while I'm
-    waiting in the background. With it, they arrive here on their own, even when I'm not checking.
-  - **It's your choice.** It's added for every session of this app on this computer, with a skill for working with the
-    team (and in Claude Code, OpenRig's MCP tools); a session that hands the team no work gives the hooks nothing to
-    read.
+  plain words what it adds, what it doesn't do, what happens without it, and that it's their choice: the skill's step 1
+  ([SKILL.md](../SKILL.md)) has the words.
 
   On their yes, use the commands from "Install" in the plugin's README (`daemon/assets/plugins/openrig/README.md` in the
   installed `@openrig/cli` package), which has the details. This route uses the `rig` CLI, so leave out the README's

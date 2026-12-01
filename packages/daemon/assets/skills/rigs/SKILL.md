@@ -11,7 +11,7 @@ working on what the person wants, and shows how to work with that team from here
 
 **Read this file through now, before you act.** It's short: the principles first, then the four steps. Each step names
 the file in `references/` that holds its cases; open that file when you reach the step. If a read comes back shortened,
-read the rest in parts (`sed -n '1,150p' SKILL.md`, then `'151,300p'`).
+read the rest in parts (`sed -n '1,150p' SKILL.md`, then `'151,$p'`).
 
 **If this skill reached you as a file, not through your skill tool,** that's expected when you added it to a session
 that was already running: Claude Code doesn't list a skills folder created after the session started until the person
@@ -90,13 +90,29 @@ has the cases.
   here is the path to follow, and setup's manual path has no return route. A global prefix npm can't write to, nvm, a
   check that fails falsely in a sandbox: [references/install-and-plugin.md](references/install-and-plugin.md).
 - **Then offer the openrig plugin for this app, as its own question, once the install has worked,** unless this app
-  already has it: no other choice in that message, and in Codex a plain question in your reply, not a question tool or
-  an install approval. Wait for the answer. On a clear yes, run the install yourself; in Claude Code it does nothing
-  here until the person types `/reload-plugins`, so ask for that next, as its own short request. Before you make the
-  offer, open [references/install-and-plugin.md](references/install-and-plugin.md): it has the offer's words, each
-  app's commands, how to check it's active, and the one second offer.
-- **Then go on to step 2:** say it's installed and ask what they want worked on, and in which repository. A plain
-  "install OpenRig" includes this. Stop here only if they say not to start a team.
+  already has it. Setup's next steps say to go on without stopping to ask; this offer is the exception, so wait for
+  the answer. Put no other choice in that message. In Codex, ask it as a plain question in your reply and end your
+  turn, not with a question tool or as the approval of an install command. Tell the person in plain words:
+  - **What it adds:** when I hand the team work, its questions come into this conversation without you telling me to
+    check. The plugin's hooks do this; they read only OpenRig's own record for this conversation.
+  - **What it doesn't do:** it types into no terminal and grants no authority: it only brings the question, and
+    answering stays yours.
+  - **Without it:** the team's questions reach you only when I check for them, when you next message me or while I'm
+    waiting in the background. With it, they arrive here on their own, even when I'm not checking.
+  - **It's your choice.** It's added for every session of this app on this computer, with a skill for working with the
+    team (and in Claude Code, OpenRig's MCP tools); a session that hands the team no work gives the hooks nothing to
+    read.
+
+  On a clear yes, run the install yourself, then make it active in this conversation as its own short request. In
+  Claude Code it does nothing here until the person types `/reload-plugins` (you can't run it), so ask for that and
+  for any message after it, such as "done"; then check for its tools. In Codex, its hooks run here only after the
+  person exits, resumes this conversation (`codex resume <its id>`) and trusts them when Codex asks. Tell the person
+  whether it's active. On no, install nothing. [references/install-and-plugin.md](references/install-and-plugin.md)
+  has each app's commands, how to check it's active and the one second offer; open it before the offer if
+  `command -v rig` prints nothing, since the offer then says where the plugin finds `rig`.
+- **After they've answered** (on a yes, once it's active here or you've said it isn't), **go on to step 2:** say it's
+  installed and ask what they want worked on, and in which repository. A plain "install OpenRig" includes this. Stop
+  here only if they say not to start a team.
 - **If something fails:** `rig context get help` is the help guide for the installed version. If `rig` itself won't
   run, use https://www.openrig.dev/help/agents. Getting started: https://openrig.dev/docs/getting-started
 

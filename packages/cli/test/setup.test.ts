@@ -371,6 +371,18 @@ describe("rig setup", () => {
     expect(out).not.toContain("rig workflow list");
   });
 
+  it("puts the openrig plugin offer after the logins and before the daemon, as the exception that waits for an answer", () => {
+    // Steps 2 to 5 go on without stopping, so an offer the path doesn't name was skipped or bundled with the next steps.
+    const out = goldenPathNextSteps().join("\n");
+    const loginIdx = out.indexOf("claude auth status");
+    const pluginIdx = out.indexOf("offer this app's openrig plugin as its own question");
+    const daemonIdx = out.indexOf("rig daemon start");
+    expect.soft(pluginIdx).toBeGreaterThan(loginIdx);
+    expect.soft(daemonIdx).toBeGreaterThan(pluginIdx);
+    expect.soft(out).toMatch(/without stopping to ask whether to go on[^\n]*plugin offer is the exception: wait for its answer/);
+    expect.soft(installingAgentReminderLines().join(" ")).toMatch(/plugin offer waits for an answer/);
+  });
+
   it("ends on the installing agent's path, not the manual one, since an agent can read only setup's end (0.7.26 re-walk)", () => {
     const lines = goldenPathNextSteps();
     const out = lines.join("\n");
