@@ -4,7 +4,7 @@
 // restart keeps the occupant generation, so the generation check alone would let a surviving old waiter, or a delayed
 // hook of the old process, act for the replacement. Callers run it synchronously, with nothing awaited between it and
 // the effect it admits.
-import type { ClaudeLaunchedProcess } from "./native-process-lineage.js";
+import { listNativeProcesses, nearestClaudeIn, verifyClaudePaneRuntime, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import type { ClaudeLaunchFence } from "./session-registry.js";
 
 export type LaunchFenceVerdict = { ok: true }
@@ -48,4 +48,34 @@ export function launchFenceVerdict(fence: ClaudeLaunchFence | null, hookPid: num
 /** A hook's own pid from its post, or null. */
 export function hookPidOf(body: Record<string, unknown>): number | null {
   return typeof body.hookPid === "number" && Number.isInteger(body.hookPid) && body.hookPid > 1 ? body.hookPid : null;
+}
+
+const sameProcess = (a: ClaudeLaunchedProcess, b: ClaudeLaunchedProcess) => a.pid === b.pid && a.startedAt === b.startedAt;
+
+/** What the daemon reads for one hook on a fenced seat. */
+export interface HookClaude {
+  /** The hook's nearest Claude: undefined when the process table couldn't be read, null when there is none. */
+  nearest: ClaudeLaunchedProcess | null | undefined;
+  /** A Claude started in the seat's pane without OpenRig (by hand, after a quit or a crash, or with a restart's recovery
+   *  command): the fence is required, its canonical process is gone from the same read, and the hook's nearest Claude is
+   *  the pane's one stable foreground Claude. The caller publishes it under the seat's lease (`adoptRelaunchedClaude`). */
+  relaunch?: { retired: ClaudeLaunchedProcess; process: ClaudeLaunchedProcess };
+}
+
+/** One process-table read for a hook on a fenced seat; the pane is read too only when a hand-started Claude is possible. */
+export async function observeHookClaude(input: { hookPid: number; fence: ClaudeLaunchFence; paneTarget: string | null | undefined;
+  tmux: { getPanePid(target: string): Promise<number | null> } | undefined; listProcesses?: NativeProcessLister }): Promise<HookClaude> {
+  let rows;
+  try { rows = await (input.listProcesses ?? listNativeProcesses)(); } catch { return { nearest: undefined }; }
+  const nearest = nearestClaudeIn(rows, input.hookPid);
+  const canonical = input.fence.state === "required" ? input.fence.process : null;
+  if (!nearest || !canonical || sameProcess(nearest, canonical) || !input.paneTarget || !input.tmux) return { nearest };
+  // A canonical process that still runs (in the pane or outside it) keeps the seat bound to it.
+  if (rows.some((row) => row.pid === canonical.pid && row.startedAt === canonical.startedAt)) return { nearest };
+  let pane;
+  try {
+    pane = await verifyClaudePaneRuntime({ target: input.paneTarget, tmux: input.tmux, ...(input.listProcesses ? { listProcesses: input.listProcesses } : {}) });
+  } catch { return { nearest }; }
+  return pane?.process.startedAt && sameProcess({ pid: pane.process.pid, startedAt: pane.process.startedAt }, nearest)
+    ? { nearest, relaunch: { retired: canonical, process: nearest } } : { nearest };
 }

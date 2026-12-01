@@ -789,6 +789,20 @@ export class SessionRegistry {
     if (fenced) this.publishLaunchProcess(sessionId, JSON.stringify({ pid: process.pid, startedAt: process.startedAt }));
   }
 
+  /** #3766: a Claude started in a fenced seat's pane without OpenRig is an actual launch of the seat, so it rebinds the
+   *  fence: it becomes the canonical process, as fresh evidence (no token: never resume-rotation proof; a launch marker
+   *  armed for another launch is cleared). Only while the fence is still required for `relaunch.retired`, the process the
+   *  caller saw gone; the caller holds the seat's lease and checks again after this, synchronously. */
+  adoptRelaunchedClaude(nodeId: string, relaunch: { retired: ClaudeLaunchedProcess; process: ClaudeLaunchedProcess }): boolean {
+    const fence = this.launchFence(nodeId);
+    if (fence?.state !== "required" || fence.process?.pid !== relaunch.retired.pid || fence.process.startedAt !== relaunch.retired.startedAt) return false;
+    const latest = this.db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId) as { id: string } | undefined;
+    if (!latest) return false;
+    this.db.prepare("UPDATE sessions SET resume_launch_token = NULL, resume_launch_process = ? WHERE id = ?")
+      .run(JSON.stringify({ pid: relaunch.process.pid, startedAt: relaunch.process.startedAt }), latest.id);
+    return true;
+  }
+
   private publishLaunchProcess(sessionId: string, record: string): void {
     this.db.transaction(() => {
       this.db.prepare("UPDATE sessions SET resume_launch_process = ? WHERE id = ?").run(record, sessionId);

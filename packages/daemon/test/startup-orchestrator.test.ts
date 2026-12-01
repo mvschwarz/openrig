@@ -3300,3 +3300,56 @@ describe("StartupOrchestrator", () => {
     });
   });
 });
+
+// #3766: a fresh launch of a seat whose launch fence applies (it was restarted in place, same occupant) publishes the
+// pane's one foreground Claude as the fence's process; the launch path is the only producer of that evidence.
+describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", () => {
+  const OLD = { pid: 300, startedAt: "Tue Dec  1 02:00:00 2026" };
+  const FRESH = "Tue Dec  1 03:00:00 2026";
+  let db: Database.Database;
+  let sessions: SessionRegistry;
+  afterEach(() => { db.close(); });
+
+  async function launchFresh(opts: { fenced: boolean; rows: () => Array<Record<string, unknown>> }) {
+    db = createFullTestDb();
+    sessions = new SessionRegistry(db);
+    const rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("test-rig").id, "impl", { runtime: "claude-code" });
+    const session = sessions.registerSession(node.id, "r01-impl");
+    sessions.updateStatus(session.id, "running");
+    if (opts.fenced) {
+      // As an in-place restart leaves it: fenced for this occupant, required for the restart's replacement.
+      sessions.enterLaunchFence(node.id, sessions.currentOccupantTenure(node.id)?.generationUuid ?? null);
+      sessions.recordFreshLaunchProcess(session.id, OLD);
+      expect(sessions.launchFence(node.id)).toMatchObject({ state: "required", process: OLD });
+    }
+    const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
+      readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
+      sleep: async () => {}, listProcesses: async () => opts.rows() as never });
+    const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
+      adapter: mockAdapter(), plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false });
+    expect(result.ok).toBe(true);
+    const row = db.prepare("SELECT resume_launch_token, resume_launch_process FROM sessions WHERE id = ?").get(session.id) as Record<string, string | null>;
+    return { fence: sessions.launchFence(node.id), row };
+  }
+  // The pane (pid 4242) runs the fresh Claude directly, in the foreground.
+  const freshClaude = () => [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "claude", command: "/opt/bin/claude", startedAt: FRESH }];
+
+  it("one foreground Claude: the fence is required for it, with no token", async () => {
+    const { fence, row } = await launchFresh({ fenced: true, rows: freshClaude });
+    expect(fence).toMatchObject({ state: "required", process: { pid: 4242, startedAt: FRESH } });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ pid: 4242, startedAt: FRESH });
+    expect(row.resume_launch_token).toBeNull();
+  });
+
+  it("a launch whose Claude can't be observed leaves the fence pending", async () => {
+    const { fence } = await launchFresh({ fenced: true, rows: () => [] });
+    expect(fence).toMatchObject({ state: "pending", process: null });
+  });
+
+  it("an unfenced seat records nothing", async () => {
+    const { fence, row } = await launchFresh({ fenced: false, rows: freshClaude });
+    expect(fence).toBeNull();
+    expect(row.resume_launch_process).toBeNull();
+  });
+});

@@ -979,15 +979,13 @@ export async function claudeHookFromLaunchedProcess(input: {
   } catch { return null; }
 }
 
-/** #3766 — the nearest Claude above `pid` (a hook's or a bridge waiter's own process), by pid and start time, read from
- *  the OS process table now: the first ancestor the #1077 rule above reads as Claude. The daemon reads it itself; the
- *  hook only names its own pid. Null when the walk finds no Claude (a hook whose Claude has exited is orphaned) or the
- *  Claude's start time can't be read; undefined when the process table couldn't be read at all. */
-export async function observeNearestClaude(input: { pid: number; listProcesses?: NativeProcessLister }): Promise<ClaudeLaunchedProcess | null | undefined> {
-  let rows: NativeProcessRow[];
-  try { rows = await (input.listProcesses ?? listNativeProcesses)(); } catch { return undefined; }
+/** #3766 — the nearest Claude above `pid` (a hook's or a bridge waiter's own process) in `rows`, by pid and start time:
+ *  the first ancestor the #1077 rule above reads as Claude. The daemon reads the table itself; the hook only names its
+ *  own pid. Null when the walk finds no Claude (a hook whose Claude has exited is orphaned) or the Claude's start time
+ *  can't be read. */
+export function nearestClaudeIn(rows: NativeProcessRow[], pid: number): ClaudeLaunchedProcess | null {
   const byPid = new Map(rows.map((row) => [row.pid, row]));
-  let current = byPid.get(input.pid);
+  let current = byPid.get(pid);
   for (let hop = 0; current && hop < 16; hop++) {
     current = current.ppid > 1 ? byPid.get(current.ppid) : undefined;
     if (!current) return null;

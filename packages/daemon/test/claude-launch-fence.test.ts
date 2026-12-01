@@ -23,6 +23,7 @@ const T = "00000000-0000-4000-8000-000000003766";
 const T2 = "00000000-0000-4000-8000-000000003767";
 const T3 = "00000000-0000-4000-8000-000000003768";
 const OLD_START = "Tue Dec 1 01:00:00 2026", NEW_START = "Tue Dec 1 02:00:00 2026", FRESH_START = "Tue Dec 1 03:00:00 2026";
+const HAND_START = "Tue Dec 1 04:00:00 2026";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
@@ -90,6 +91,7 @@ function fixture() {
     db, node, session, sessions, guard, waiter, identity, row,
     get bridge() { return bridge; },
     setRows: (next: NativeProcessRow[]) => { rows = next; },
+    rows: () => rows,
     /** The restart, as ClaudeInPlaceRestart drives it: fence pending and the arm cleared before the stop, the launch
      *  recorded at dispatch, then the replacement's process published (fence required). */
     restartInPlace: (publish = true) => {
@@ -103,6 +105,15 @@ function fixture() {
         // A waiter whose Claude exited: orphaned.
         { pid: 230, ppid: 1, pgid: 230, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: OLD_START }];
       if (publish) sessions.recordResumeLaunchProcess(session.id, T, { pid: 300, startedAt: NEW_START });
+    },
+    /** After the restart, the person quits the replacement (300) and starts Claude again in the pane by hand (500, the
+     *  pane's one foreground Claude). The replacement's waiter 310 is left orphaned; with `canonicalSurvives`, 300 still
+     *  runs outside the pane. */
+    relaunchByHand: (canonicalSurvives = false) => {
+      rows = [{ pid: 100, ppid: 1, pgid: 100, tpgid: 500, executableName: "bash", command: "-bash", startedAt: OLD_START },
+        claude(500, 100, "", HAND_START, true), ...hook(510, 500), ...hook(520, 500),
+        { pid: 310, ppid: 1, pgid: 310, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: NEW_START },
+        ...(canonicalSurvives ? [{ ...claude(300, 1, `--resume ${T}`, NEW_START), tpgid: 0 }, ...hook(320, 300)] : [])];
     },
     /** The daemon restarts: the bridge's in-memory state is gone; the database stays. */
     restartDaemon: () => { bridge = new HookBridge(db, { lease: (id, fn) => guard.exclusive(id, fn) }); },
@@ -153,8 +164,9 @@ describe("the bridge's waiters on a seat restarted in place (#3766)", () => {
     const f = fixture();
     f.restartInPlace();
     const armId = (await f.waiter("arm", 310)).body.armId;
-    f.setRows([{ pid: 100, ppid: 1, pgid: 100, tpgid: 300, executableName: "bash", command: "-bash", startedAt: OLD_START },
-      claude(300, 100, `--resume ${T}`, FRESH_START, true), ...hook(310, 300), ...hook(320, 300)]);
+    // The pane is back at its shell; pid 300 is reused by another Claude outside it (not the pane's, so not a hand relaunch).
+    f.setRows([{ pid: 100, ppid: 1, pgid: 100, tpgid: 100, executableName: "bash", command: "-bash", startedAt: OLD_START },
+      { ...claude(300, 1, `--resume ${T}`, FRESH_START), tpgid: 0 }, ...hook(310, 300), ...hook(320, 300)]);
     for (const [route, extra] of [["arm", {}], ["poll", { armId }]] as const) {
       expect(await f.waiter(route, 310, extra), route).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
     }
@@ -319,6 +331,55 @@ describe("the identity recorder on a seat restarted in place (#3766)", () => {
     f.sessions.recordFreshLaunchProcess(f.session.id, { pid: 400, startedAt: FRESH_START });
     expect(await f.identity(420, T3, { source: "startup" })).toMatchObject({ status: 200, body: { tokenPersisted: true } });
     expect(f.row()).toMatchObject({ resume_token: T3, resume_rotated_from: null });
+  });
+
+  it("a Claude started by hand in the pane after the replacement exited is an actual launch: it rebinds the fence, as fresh evidence", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    expect(f.sessions.launchFence(f.node.id)).toMatchObject({ state: "required", process: { pid: 300 } });
+    f.relaunchByHand();
+    // Its SessionStart identity is recorded; its process is now the seat's, with no token (never rotation proof).
+    expect(await f.identity(520, T3, { source: "startup" })).toMatchObject({ status: 200, body: { tokenPersisted: true } });
+    expect(f.sessions.launchFence(f.node.id)).toMatchObject({ state: "required", process: { pid: 500, startedAt: HAND_START } });
+    expect(f.row()).toMatchObject({ resume_token: T3, resume_launch_token: null, resume_rotated_from: null });
+    expect(JSON.parse(f.row().resume_launch_process!)).toEqual({ pid: 500, startedAt: HAND_START });
+    // Its waiter arms; the replacement's orphaned waiter and the old Claude's orphan are still refused.
+    expect(await f.waiter("arm", 510)).toMatchObject({ status: 200, body: { ok: true } });
+    for (const pid of [310, 230]) expect(await f.waiter("arm", pid), String(pid)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
+    // Across a daemon restart it holds, and a later identity change from it is accepted.
+    f.restartDaemon();
+    expect(await f.identity(520, T2, { source: "clear" })).toMatchObject({ status: 200, body: { tokenPersisted: true } });
+  });
+
+  it("a bridge waiter can be the first to see a Claude started by hand: it publishes it the same way", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    f.relaunchByHand();
+    expect(f.row().resume_launch_token).toBe(T);
+    expect(await f.waiter("arm", 510)).toMatchObject({ status: 200, body: { ok: true } });
+    expect(f.sessions.launchFence(f.node.id)).toMatchObject({ state: "required", process: { pid: 500, startedAt: HAND_START } });
+    // The restart's launch marker was for the replacement, not this launch: cleared, so nothing can rotate on it.
+    expect(f.row().resume_launch_token).toBeNull();
+  });
+
+  it("while the replacement still runs, even outside the pane, a Claude started in the pane by hand is not admitted", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    f.relaunchByHand(true);
+    expect(await f.identity(520, T3, { source: "startup" })).toMatchObject({ status: 409, body: { code: "identity_retired_process", tokenPersisted: false } });
+    expect(await f.waiter("arm", 510)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process" } });
+    expect(f.sessions.launchFence(f.node.id)).toMatchObject({ state: "required", process: { pid: 300, startedAt: NEW_START } });
+    expect(f.row().resume_token).toBe(T);
+  });
+
+  it("a Claude that isn't the pane's foreground Claude is not taken for a hand relaunch", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    f.relaunchByHand();
+    // Another Claude, outside the pane, with its own relay.
+    f.setRows([...f.rows(), claude(600, 1, "", HAND_START), ...hook(620, 600)]);
+    expect(await f.identity(620, T3, { source: "startup" })).toMatchObject({ status: 409, body: { code: "identity_retired_process" } });
+    expect(f.sessions.launchFence(f.node.id)).toMatchObject({ process: { pid: 300 } });
   });
 
   it("the bridge being off doesn't unfence identity: a seat never opted in is fenced the same way", async () => {

@@ -16,8 +16,8 @@ import type { AgentActivityStore } from "../domain/agent-activity-store.js";
 import { HOOK_BRIDGE_EXPIRE_MARGIN_SECONDS, HOOK_BRIDGE_TIMEOUT_SECONDS, HookBridgeError, UNATTRIBUTED_ACTOR, type HookBridge } from "../domain/hook-bridge.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { activityPrincipal, bindToGrant } from "./activity.js";
-import { hookPidOf, launchFenceVerdict } from "../domain/claude-launch-fence.js";
-import { observeNearestClaude, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { hookPidOf, launchFenceVerdict, observeHookClaude } from "../domain/claude-launch-fence.js";
+import type { ClaudeLaunchedProcess, NativeProcessLister } from "../domain/native-process-lineage.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 
 export const hookBridgeRoutes = new Hono();
@@ -78,13 +78,20 @@ async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string;
   const parsed = await c.req.json<unknown>().catch(() => null);
   const raw = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
   // A fenced seat's waiter is tied to its process here, before the checks: the process read is the only wait. Only a
-  // seat with a fence pays for it; its result is compared with the fence the checks read.
+  // seat with a fence pays for it; its result is compared with the fence the checks read. A Claude started in the pane
+  // without OpenRig, once the canonical process is gone, is published first, under the seat's lease.
   const hookPid = hookPidOf(raw);
   let observed: ClaudeLaunchedProcess | null | undefined;
   try {
     const nodeId = principal.grant?.nodeId ?? guard.target(typeof raw.sessionName === "string" ? raw.sessionName : "").nodeId;
-    if (hookPid !== null && registry.launchFence(nodeId)) {
-      observed = await observeNearestClaude({ pid: hookPid, listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
+    const fence = hookPid !== null ? registry.launchFence(nodeId) : null;
+    if (hookPid !== null && fence) {
+      const binding = registry.getBindingForNode(nodeId);
+      const seen = await observeHookClaude({ hookPid, fence, paneTarget: binding?.tmuxPane ?? binding?.tmuxSession,
+        tmux: c.get("tmuxAdapter" as never) as TmuxAdapter | undefined, listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
+      observed = seen.nearest;
+      const relaunch = seen.relaunch;
+      if (relaunch) await guard.exclusive(nodeId, () => registry.adoptRelaunchedClaude(nodeId, relaunch));
     }
   } catch { /* an unknown seat is refused below; an unread fence is read again there */ }
   // Synchronous: nothing is awaited between these checks and what the route does next.

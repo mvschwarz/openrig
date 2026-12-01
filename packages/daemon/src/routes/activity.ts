@@ -27,8 +27,8 @@ import { nodeExecutorConfirmedStopped } from "../domain/node-inventory.js";
 import { runtimeRungInventory } from "../domain/activity-taxonomy.js";
 import { validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
-import { claudeHookFromLaunchedProcess, observeNearestClaude, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
-import { launchFenceVerdict } from "../domain/claude-launch-fence.js";
+import { claudeHookFromLaunchedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { hookPidOf, launchFenceVerdict, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
 import type { ClaudeLaunchFence } from "../domain/session-registry.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import { isClaudeRateLimitHook } from "../domain/provider/claude-interruption.js";
@@ -688,7 +688,7 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
     let launchedProcess: ClaudeLaunchedProcess | null = null;
     const armed = runtime === "claude-code" && currentGeneration && source === "resume" && resumeLaunch
       && body.resumeLaunchFirst === true ? sessionRegistry.armedResumeLaunch(resolved.sessionId) : null;
-    const hookPid = typeof body.hookPid === "number" && Number.isInteger(body.hookPid) && body.hookPid > 0 ? body.hookPid : null;
+    const hookPid = hookPidOf(body);
     const tmux = c.get("tmuxAdapter" as never) as { getPanePid(target: string): Promise<number | null> } | undefined;
     if (armed && armed === resumeLaunch?.trim() && hookPid && tmux) {
       const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
@@ -790,12 +790,18 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
     let fence: ClaudeLaunchFence | null = null;
     try { fence = runtime === "claude-code" ? sessionRegistry.launchFence(resolved.nodeId) : null; } catch { /* unreadable: the path above */ }
     if (!fence) return finish();
-    const observedHook = hookPid ? await observeNearestClaude({ pid: hookPid,
-      listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined }) : undefined;
+    let seen: HookClaude = { nearest: undefined };
+    if (hookPid) {
+      const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
+      seen = await observeHookClaude({ hookPid, fence, paneTarget: binding?.tmuxPane ?? binding?.tmuxSession, tmux,
+        listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
+    }
     const fenced = (): Response => {
+      // A Claude started in the pane without OpenRig, once the canonical process is gone, is this launch's process.
+      if (seen.relaunch) { try { sessionRegistry.adoptRelaunchedClaude(resolved.nodeId, seen.relaunch); } catch { /* checked below */ } }
       let current: ClaudeLaunchFence | null;
       try { current = sessionRegistry.launchFence(resolved.nodeId); } catch { current = fence; }
-      const verdict = launchFenceVerdict(current, hookPid, observedHook);
+      const verdict = launchFenceVerdict(current, hookPid, seen.nearest);
       if (!verdict.ok) {
         return c.json({ ok: false, code: `identity_${verdict.code}`, tokenPersisted: false,
           error: `Claude session identity not recorded: ${verdict.message}` }, 409);
