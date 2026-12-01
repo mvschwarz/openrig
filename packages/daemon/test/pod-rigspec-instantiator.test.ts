@@ -1160,6 +1160,20 @@ profiles:
     } finally { db.close(); }
   });
 
+  it("#3870: a kept-pane launch that fails keeps the launcher's warnings in its result", async () => {
+    const { db, rigRepo, inst } = setup();
+    try {
+      const created = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+      expect(created.ok).toBe(true); if (!created.ok) return;
+      const rigId = created.result.rigId, node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      const warning = "Could not update OPENRIG_SEAT_PROJECT_DIR in tmux session \"x\"; fixture";
+      vi.spyOn((inst as any).deps.nodeLauncher, "launchNode")
+        .mockResolvedValue({ ok: false, code: "pane_not_respawned", message: "fixture respawn failed", warnings: [warning] });
+      const launched = await inst.launchPersistedFresh(rigId, node.id, { keepPane: "%1" });
+      expect(launched).toMatchObject({ status: "failed", code: "pane_not_respawned", warnings: [warning] });
+    } finally { db.close(); }
+  });
+
   it("launches an edited rig-layer action from the seat's recipe", async () => {
     const { editSavedStartupText } = await import("../src/domain/seat-startup-text.js");
     const { db, rigRepo, sessionRegistry, inst, tmux } = setup({ [nodePath.resolve(RIG_ROOT, "agents/impl/agent.yaml")]: agentYaml("impl") });

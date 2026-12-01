@@ -825,7 +825,10 @@ export class SeatRuntimeSwitchService {
       for (const grant of pending) grants.revoke({ grantId: grant.grantId }, "interrupted_cutover_abandoned");
     }
     const at = () => this.now().toISOString();
-    const stuck = (message: string) => {
+    const stuck = (problem: string) => {
+      // #3870: a folder note an earlier finish left stays, since a later finish may no longer be able to redo that update.
+      const folderNote = seatFolderEnvWarningIn(row.attention);
+      const message = folderNote && !problem.includes(folderNote) ? `${problem} ${folderNote}` : problem;
       db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, at(), row.id);
       return { ok: false as const, code: "runtime_switch_pending", message, switchId: row.id };
     };

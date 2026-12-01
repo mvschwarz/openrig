@@ -532,6 +532,10 @@ profiles:
     const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
     await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
     expect(openSwitch()!.attention).toMatch(/Could not update/);
+    // A recovery that gets stuck before its finish (the seat's pane can't be read) keeps the note in its attention.
+    fakeTmux.listPanes.mockResolvedValueOnce([]);
+    expect(await service().recover(nodeId)).toMatchObject({ ok: false, code: "runtime_switch_pending" });
+    expect(openSwitch()!.attention).toMatch(/isn't the successor's.*Could not update OPENRIG_SEAT_LAUNCH_DIR/);
     // The first finish retired the staging session, so the recovery's finish skips the session update.
     fakeTmux.setSessionEnv.mockClear();
     expect(await service().recover(nodeId)).toMatchObject({ ok: true });
