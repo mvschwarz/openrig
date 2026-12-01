@@ -182,6 +182,22 @@ export class AgentActivityStore {
     return !own ? "unknown" : own === hook ? "own" : "foreign";
   }
 
+  /** #4219: who a SessionStart(compact) report came from, judged against every Claude session the seat has had (a late
+   *  report from a predecessor's session still matches its own row). "own": the session id is one of the seat's own.
+   *  "foreign": a helper, only when the report's generation is the live occupant's and its id matches no row of the seat.
+   *  Anything else cannot be told and is "unknown": no id, no session rows, or a non-live generation matching nothing. */
+  private compactReportOwnership(nodeId: string, hookSessionId: string | null | undefined, reportGeneration: string | null): "own" | "foreign" | "unknown" {
+    const hook = typeof hookSessionId === "string" ? hookSessionId.trim() : "";
+    if (!hook) return "unknown";
+    const rows = this.db.prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND resume_type = 'claude_id' AND resume_token IS NOT NULL AND resume_token <> ''")
+      .all(nodeId) as Array<{ resume_token: string }>;
+    if (!rows.length) return "unknown";
+    if (rows.some((r) => r.resume_token.trim() === hook)) return "own";
+    const live = this.db.prepare("SELECT generation_uuid FROM occupant_tenures WHERE node_id = ? ORDER BY generation_ordinal DESC LIMIT 1")
+      .get(nodeId) as { generation_uuid: string } | undefined;
+    return reportGeneration !== null && live?.generation_uuid === reportGeneration ? "foreign" : "unknown";
+  }
+
   private isSeatOwnClaudeSession(nodeId: string, hookSessionId: string | null | undefined): boolean {
     return this.claudeSessionOwnership(nodeId, hookSessionId) === "own";
   }
@@ -235,7 +251,7 @@ export class AgentActivityStore {
     // #4219: a Claude SessionStart(compact) keeps the session it came from and whether that was the seat's own when it was
     // recorded, so the count can tell the agent, a helper and a predecessor apart without inferring it later.
     const compactReport = session.runtime === "claude-code" && input.hookEvent === "SessionStart" && input.subtype === "compact";
-    const ownership = compactReport ? this.claudeSessionOwnership(session.node_id, input.sessionId) : null;
+    const ownership = compactReport ? this.compactReportOwnership(session.node_id, input.sessionId, generation) : null;
     if (compactReport && ownership) {
       activity.hookSessionId = typeof input.sessionId === "string" && input.sessionId.trim() ? input.sessionId.trim() : null;
       activity.sessionOwnership = ownership;

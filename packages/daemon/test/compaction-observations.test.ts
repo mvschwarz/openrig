@@ -184,6 +184,21 @@ describe("observed compactions (#4219)", () => {
     expect(store.findCompactSessionStart({ sessionName, sinceMs: since, generation: "g1" })).toMatchObject({ observedAt: Date.parse("2026-04-24T12:20:00.000Z") });
   });
 
+  it("a late predecessor report is judged against every session the seat has had; a foreign id is only foreign from the live occupant", () => {
+    // handover: G1/S1 becomes G2/S2, the sessions row really moves to S2 (a new row; S1's is kept)
+    tenures([["g1", "initial"], ["g2", "handover"]]);
+    db.prepare("UPDATE sessions SET resume_token = 'S1' WHERE node_id = ?").run(nodeId);
+    db.prepare("INSERT INTO sessions (node_id, session_name, status, resume_type, resume_token) VALUES (?, ?, 'running', 'claude_id', 'S2')").run(nodeId, "dev-impl@test-rig");
+    hook("SessionStart", "compact", "2026-04-24T12:30:00.000Z", "g1", "S1"); // the predecessor's own session, reporting late
+    hook("SessionStart", "compact", "2026-04-24T12:31:00.000Z", "g1", "nobody"); // a non-live generation, matches no row
+    hook("SessionStart", "compact", "2026-04-24T12:32:00.000Z", "g2", "nobody"); // the live generation, matches no row
+    hook("SessionStart", "compact", "2026-04-24T12:33:00.000Z", "g2", "S2");
+    const by = Object.fromEntries(read().occupants.map((o: any) => [o.occupantGeneration, o]));
+    expect(by.g1).toMatchObject({ count: 1, unresolvedCount: 1, foreignCount: 0 });
+    expect(by.g1.observations.map((o: any) => o.provenance)).toEqual(["own", "unresolved"]);
+    expect(by.g2).toMatchObject({ count: 1, foreignCount: 1, unresolvedCount: 0 });
+  });
+
   it("the current occupant is marked and first; a no-launch adoption keeps its count, a real launch separates it, a late predecessor report stays behind", () => {
     tenures([["g1", "initial"], ["g2", "adopt"]]);
     hook("SessionStart", "compact", T0, "g1"); // the hook still carries the launch-time generation after the adoption
