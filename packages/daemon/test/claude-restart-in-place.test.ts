@@ -173,6 +173,8 @@ function world(options: WorldOptions = {}) {
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
   const builds: Array<{ args: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
+  /** The occupant generation each launch step was given (the replacement's OPENRIG_OCCUPANT_GENERATION). */
+  const launchGenerations: Array<[string, string | undefined]> = [];
 
   let relaunches = 0;
   const relaunch = () => {
@@ -238,17 +240,20 @@ function world(options: WorldOptions = {}) {
     },
     async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[]; configDir: string | null | undefined }) {
       builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}) });
+      launchGenerations.push(["build", binding.launchGeneration]);
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [] };
     },
-    async sendRestartCommand(_binding: NodeBinding, built: { command: string }): Promise<HarnessLaunchResult> {
+    async sendRestartCommand(binding: NodeBinding, built: { command: string }): Promise<HarnessLaunchResult> {
       calls.push(`send ${built.command}`);
+      launchGenerations.push(["send", binding.launchGeneration]);
       runningAtDispatch.push(claudePids());
       const result = options.launch ?? { ok: true };
       if (result.ok) relaunch();
       return result;
     },
-    async verifyRestartInPane(): Promise<HarnessLaunchResult> {
+    async verifyRestartInPane(binding: NodeBinding): Promise<HarnessLaunchResult> {
       calls.push("verifyRestartInPane");
+      launchGenerations.push(["verify", binding.launchGeneration]);
       return options.launch ?? { ok: true };
     },
   };
@@ -293,7 +298,7 @@ function world(options: WorldOptions = {}) {
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
   const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
-  return { db, eventBus, service, node, session, calls, builds, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
+  return { db, eventBus, service, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
     setAuth: (label: string) => { authLabel = label; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; } };
 }
@@ -788,6 +793,21 @@ describe("rig seat restart --keep-conversation, Claude: the hook and identity fe
       expect(retire).toBeLessThan(w.calls.findIndex((call) => call.startsWith("signal")));
       const sessions = new SessionRegistry(w.db);
       expect(sessions.launchFence(w.node.id)).toMatchObject({ state: "required", process: { pid: 300, startedAt: LATER } });
+    });
+  }
+
+  for (const shape of ["shell_backed", "direct_native"] as const) {
+    it(`${shape}: after a new occupant tenure (an account switch's relaunch), the replacement launches under the current one, the one its fence admits`, async () => {
+      const w = world({ shape });
+      const first = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+      // The seat's binding names no generation, and the pane's session environment still names the first tenure.
+      const current = w.sessionRegistry.mintOccupantTenure(w.node.id, "initial").generationUuid;
+      expect(current).not.toBe(first);
+      expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+      const steps = shape === "shell_backed" ? ["build", "send"] : ["build", "verify"];
+      expect(w.launchGenerations).toEqual(steps.map((step) => [step, current]));
+      // The fence is read for the current tenure only (launchFence is null for another generation).
+      expect(new SessionRegistry(w.db).launchFence(w.node.id)).toMatchObject({ state: "required", process: { pid: 300 } });
     });
   }
 

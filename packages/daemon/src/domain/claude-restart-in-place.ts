@@ -330,11 +330,16 @@ export class ClaudeInPlaceRestart {
     const recoveryCommand = this.recoveryCommand(observed);
     const recoveryNote = "The recovery command resumes the conversation by hand; it doesn't carry the seat's launch options, which --plan lists.";
     const launch = { resumeToken: report.conversation.requested, executable: observed.executable };
+    // The replacement launches under the seat's current occupant, the one its fence admits. The seat's binding names
+    // no generation, and the pane's session environment can name an earlier tenure (an account switch's relaunch starts
+    // a new one), whose hooks the bridge refuses as a prior occupant's.
+    const generation = this.deps.sessionRegistry.currentOccupantTenure(target.seat.nodeId)?.generationUuid ?? null;
+    const binding: NodeBinding = generation ? { ...target.binding, launchGeneration: generation } : target.binding;
 
     progress.stage = "build";
     // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder): a managed
     // launch's recorded folder only when it is that folder (checked in observe).
-    const built = await this.deps.claude.buildRestartCommand({ ...target.binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
+    const built = await this.deps.claude.buildRestartCommand({ ...binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
       args: observed.relaunchArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
     if (!built.ok) {
       return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
@@ -350,7 +355,7 @@ export class ClaudeInPlaceRestart {
     let held: ClaudeRestartReport["paneHeld"];
     if (report.paneShape === "shell_backed") {
       progress.stage = "stop";
-      this.enterFence(target, progress);
+      this.enterFence(target, progress, generation);
       const stopped = await this.stopUnderShell(pane, panePid, observed.chain);
       if (stopped === "running") {
         return { ...report, outcome: "not_started", recoveryCommand, message: "Claude did not exit after TERM and KILL; nothing was restarted and the original process is still running." };
@@ -367,7 +372,7 @@ export class ClaudeInPlaceRestart {
       }
       progress.stage = "resume";
       recordLaunch();
-      launched = await this.deps.claude.sendRestartCommand(target.binding, built, launch);
+      launched = await this.deps.claude.sendRestartCommand(binding, built, launch);
     } else {
       // Hold the pane before any signal: without remain-on-exit, Claude exiting would destroy the pane.
       progress.stage = "pane hold";
@@ -384,7 +389,7 @@ export class ClaudeInPlaceRestart {
         detail: "Left on so the pane survives for recovery; restored only after a verified replacement." };
       progress.paneHeld = held;
       progress.stage = "stop";
-      this.enterFence(target, progress);
+      this.enterFence(target, progress, generation);
       const terminated = await terminatePaneInPlace(this.deps.tmux, pane, this.timing, "Claude");
       if (!terminated.ok) return this.afterFailedStop(target, report, top, held, recoveryCommand, terminated.message, progress);
       // The pane's own process is gone. A Claude it started (a launcher shim's child) may outlive it: the whole chain must
@@ -403,7 +408,7 @@ export class ClaudeInPlaceRestart {
       if (!respawned.ok) return this.afterFailedStop(target, report, top, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
       if (respawned.warnings) report.warnings.push(...respawned.warnings);
       progress.stage = "resume";
-      launched = await this.deps.claude.verifyRestartInPane(target.binding, launch);
+      launched = await this.deps.claude.verifyRestartInPane(binding, launch);
     }
 
     if (!launched.ok) {
@@ -768,8 +773,7 @@ export class ClaudeInPlaceRestart {
    *  bridge arm is cleared (persisted and in memory), so no waiter or hook of the old process can act for the
    *  replacement. Its process is published, and the fence required, when the launch path observes it (verifyReplacement,
    *  under this lease, before any wait that depends on a hook). */
-  private enterFence(target: ClaudeRestartTarget, progress: Progress): void {
-    const generation = this.deps.sessionRegistry.currentOccupantTenure(target.seat.nodeId)?.generationUuid ?? null;
+  private enterFence(target: ClaudeRestartTarget, progress: Progress, generation: string | null): void {
     progress.fence = this.deps.sessionRegistry.enterLaunchFence(target.seat.nodeId, generation);
     this.deps.hookBridge?.retireArm(target.seat.nodeId);
   }

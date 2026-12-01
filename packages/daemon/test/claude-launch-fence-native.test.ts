@@ -140,7 +140,7 @@ function killOwn(): void {
 }
 
 /** Each hook request the daemon answered: route, the hook's pid and the stub above it then, and the answer. */
-interface Seen { at: number; route: string; hookPid: number | null; under: number | null; family: string | null; status: number;
+interface Seen { at: number; route: string; hookPid: number | null; under: number | null; family: string | null; generation: string | null; status: number;
   ok: unknown; code: unknown; stop: unknown; retryAfterMs: unknown; tokenPersisted: unknown; armId: unknown; error?: unknown }
 const seen: Seen[] = [];
 let currentApp: { fetch(request: Request): Response | Promise<Response> } | null = null;
@@ -160,7 +160,7 @@ beforeAll(async () => {
     if (watched && body) {
       const out = await response.clone().json().catch(() => ({})) as Record<string, unknown>;
       seen.push({ at: Date.now(), route: url.pathname.replace(/^\/api\//, ""), hookPid, under, family: typeof body.eventFamily === "string" ? body.eventFamily : null,
-        status: response.status, ok: out.ok, code: out.code, stop: out.stop, retryAfterMs: out.retryAfterMs, tokenPersisted: out.tokenPersisted, armId: out.armId, ...(response.status >= 500 ? { error: (await response.clone().text()).slice(0, 200) } : {}) });
+        generation: typeof body.generation === "string" ? body.generation : null, status: response.status, ok: out.ok, code: out.code, stop: out.stop, retryAfterMs: out.retryAfterMs, tokenPersisted: out.tokenPersisted, armId: out.armId, ...(response.status >= 500 ? { error: (await response.clone().text()).slice(0, 200) } : {}) });
     }
     return response;
   } });
@@ -187,15 +187,21 @@ async function waitFor<T>(what: string, read: () => T | undefined | null | false
   }
 }
 
+/** The stub `claude` and a no-op `rig` in this run's bin, built once. */
+function compileStub(): void {
+  if (fs.existsSync(stub)) return;
+  fs.mkdirSync(nodePath.dirname(stub), { recursive: true });
+  for (const dir of [configDir, work, nodePath.join(root, "tmp")]) fs.mkdirSync(dir, { recursive: true });
+  const source = nodePath.join(root, "claude.c");
+  fs.writeFileSync(source, STUB_C);
+  execFileSync("cc", [`-DNODE_BIN="${process.execPath}"`, `-DBRIDGE="${BRIDGE}"`, `-DRELAY="${RELAY}"`, `-DHOOK_LOG="${hookLog}"`, "-o", stub, source], { env: cleanEnv });
+  fs.writeFileSync(nodePath.join(bin, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  expect(execFileSync("/bin/sh", ["-c", "command -v claude"], { env: { PATH: launchPath }, encoding: "utf8" }).trim()).toBe(stub);
+}
+
 describe.runIf(available()).sequential("Claude launch fence, native (private tmux socket, stub claude running the real hooks)", () => {
   it("shell_backed: old hooks refused after an in-place restart, the replacement's accepted, a hand relaunch adopted, orphans stopped", async () => {
-    fs.mkdirSync(nodePath.dirname(stub), { recursive: true });
-    for (const dir of [configDir, work, nodePath.join(root, "tmp")]) fs.mkdirSync(dir, { recursive: true });
-    const source = nodePath.join(root, "claude.c");
-    fs.writeFileSync(source, STUB_C);
-    execFileSync("cc", [`-DNODE_BIN="${process.execPath}"`, `-DBRIDGE="${BRIDGE}"`, `-DRELAY="${RELAY}"`, `-DHOOK_LOG="${hookLog}"`, "-o", stub, source], { env: cleanEnv });
-    fs.writeFileSync(nodePath.join(bin, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    expect(execFileSync("/bin/sh", ["-c", "command -v claude"], { env: { PATH: launchPath }, encoding: "utf8" }).trim()).toBe(stub);
+    compileStub();
 
     const seat = "dev-claude@fence-rig";
     const db = createFullTestDb();
@@ -314,4 +320,68 @@ describe.runIf(available()).sequential("Claude launch fence, native (private tmu
 
     fs.writeFileSync(nodePath.join(process.env["QA_DUMP"] ?? root, "fence-seen.json"), JSON.stringify({ oldClaude, replacement, stray, hand, seen }, null, 1));
   }, 180_000);
+  // dev-qa's real-Claude finding on fb64fd3ea: an account switch relaunches the seat under a new occupant tenure, in a
+  // new pane shell, while the tmux session's environment still names the first tenure. The restart's replacement must
+  // launch under the current tenure (the one its fence and the bridge admit), so its waiter arms.
+  it("shell_backed, after a new occupant tenure: the replacement launches under the current tenure and its waiter arms", async () => {
+    compileStub();
+    const seat = "dev-claude@tenure-rig";
+    const token = randomUUID();
+    const mine = () => processTable().filter((row) => isStub(row) && row.args.includes(token)).map((row) => row.pid);
+    const db = createFullTestDb();
+    migrate(db, ALL_MIGRATIONS);
+    const realTmux = new TmuxAdapter(exec);
+    const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name), async () => {});
+    realTmux.deliveryGuard = guard;
+    const hookBridge = new HookBridge(db, { lease: (id, fn) => guard.exclusive(id, fn) });
+    const seatLaunchEnvironment = new SeatLaunchEnvironment(realTmux, { PATH: launchPath, OPENRIG_HOME: root }, work, nodePath.join(bin, "rig"));
+    const adapter = new ClaudeCodeAdapter({ tmux: realTmux, seatLaunchEnvironment, stateDir: root,
+      fsOps: { readFile: (p) => fs.readFileSync(p, "utf8"), writeFile: () => {}, exists: (p) => fs.existsSync(p), mkdirp: () => {}, homedir: root } });
+    const setupApp = createTestApp(db, { tmux: realTmux, adapters: { "claude-code": adapter }, activityHookToken: HOOK_TOKEN, appDeps: { hookBridge } });
+    currentApp = setupApp.app;
+    const rig = setupApp.rigRepo.createRig(seat.split("@")[1]!);
+    const node = setupApp.rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: work });
+    const session = setupApp.sessionRegistry.registerSession(node.id, seat);
+    setupApp.sessionRegistry.updateStatus(session.id, "running");
+    setupApp.sessionRegistry.updateResumeToken(session.id, "claude_id", token, "scrape");
+    hookBridge.setPreference(node.id, true, "dev-qa@test", "native tenure harness");
+    const first = setupApp.sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+    const envFor = (generation: string): Record<string, string> => ({ PATH: launchPath, HOME: root, TMPDIR: nodePath.join(root, "tmp"),
+      CLAUDE_CONFIG_DIR: configDir, OPENRIG_HOME: root, OPENRIG_URL: baseUrl, OPENRIG_ACTIVITY_HOOK_TOKEN: HOOK_TOKEN, OPENRIG_SESSION_NAME: seat,
+      OPENRIG_NODE_ID: node.id, OPENRIG_RUNTIME: "claude-code", OPENRIG_OCCUPANT_GENERATION: generation, TERM: "screen" });
+    // The account switch: a new tenure, and a pane shell started with it; the session's environment keeps the first.
+    const current = setupApp.sessionRegistry.mintOccupantTenure(node.id, "initial").generationUuid;
+    expect(current).not.toBe(first);
+    const envFlags = Object.entries(envFor(first)).map(([k, v]) => `-e ${q(`${k}=${v}`)}`).join(" ");
+    const shell = fs.existsSync("/bin/zsh") ? ["/bin/zsh", "-f"] : ["/bin/sh"];
+    const paneShell = ["env", "-i", ...Object.entries(envFor(current)).map(([k, v]) => `${k}=${v}`), ...shell];
+    await tmux(`-f /dev/null new-session -d -s ${q(seat)} -x 120 -y 30 -c ${q(work)} ${envFlags} ${paneShell.map(q).join(" ")}`);
+    await sleep(300);
+    expect((await tmux(`show-environment -t ${q(seat)} OPENRIG_OCCUPANT_GENERATION`)).trim()).toBe(`OPENRIG_OCCUPANT_GENERATION=${first}`);
+    const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`)).trim();
+    setupApp.sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: seat, tmuxPane: pane });
+    const sent = await realTmux.sendShellCommand(seat, `exec ${[stub, "--model", "stub-model", "--name", seat, "--resume", token].map(q).join(" ")}`);
+    if (!sent.ok) throw new Error(sent.message);
+    const [running] = await waitFor("the switched-in stub", () => { const p = mine(); return p.length === 1 ? p : null; });
+    // The switch's own Claude runs under the current tenure (its pane shell's), and its waiter arms.
+    expect(await waitFor("its waiter armed", () => seen.find((s) => s.route === "hook-bridge/arm" && s.under === running && s.ok === true)))
+      .toMatchObject({ generation: current });
+
+    const post = async (route: string, body: Record<string, unknown> = {}) => {
+      const res = await setupApp.app.request(`/api/seat/${route}/${encodeURIComponent(seat)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      return { status: res.status, body: await res.json() as Record<string, any> };
+    };
+    const plan = await post("restart-plan");
+    expect(plan.status, JSON.stringify(plan.body)).toBe(200);
+    const result = await post("restart", { reason: "native tenure", fingerprint: plan.body.fingerprint });
+    expect(result.body, JSON.stringify(result.body)).toMatchObject({ ok: true, outcome: "restarted" });
+    const replacement = result.body.newProcess.pid as number;
+    expect(mine()).toEqual([replacement]);
+    // The replacement's waiter speaks for the current tenure and arms; nothing of it is refused as a prior occupant's.
+    const arm = await waitFor("the replacement's waiter armed", () => seen.find((s) => s.route === "hook-bridge/arm" && s.under === replacement && s.ok === true));
+    expect(arm).toMatchObject({ generation: current });
+    expect(seen.filter((s) => s.under === replacement && s.code === "hook_bridge_stale_occupant"), "no prior-occupant refusal").toEqual([]);
+    expect(hookBridge.preference(node.id)).toMatchObject({ desired: true, armedGeneration: current });
+  }, 120_000);
 });
