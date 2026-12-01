@@ -142,11 +142,12 @@ describe("openOrcaView", () => {
     expect(f.workspaceLookup()?.slice(0, 4)).toEqual(["worktree", "show", "--worktree", `id:${workspaceId}`]);
     expect(f.commands().some(([, verb]) => verb === "switch")).toBe(false);
     expect(f.get).toHaveBeenCalledOnce();
+    // Reproduce the preview's A/B over C/D: C below A, B to the right of A, D to the right of C.
     expect(f.mutations().map(argv => argv.slice(0, -3))).toEqual([
       ["terminal", "create", "--worktree", "identity:identity-key", "--title", "OpenRig: rig:demo", "--command", command("a")],
-      ["terminal", "split", "--terminal", "term_1", "--direction", "vertical", "--command", command("c")],
-      ["terminal", "split", "--terminal", "term_1", "--direction", "horizontal", "--command", command("b")],
-      ["terminal", "split", "--terminal", "term_2", "--direction", "horizontal", "--command", command("d")],
+      ["terminal", "split", "--terminal", "term_1", "--direction", "horizontal", "--command", command("c")],
+      ["terminal", "split", "--terminal", "term_1", "--direction", "vertical", "--command", command("b")],
+      ["terminal", "split", "--terminal", "term_2", "--direction", "vertical", "--command", command("d")],
     ]);
   });
 
