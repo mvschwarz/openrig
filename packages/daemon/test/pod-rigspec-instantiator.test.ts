@@ -2,7 +2,6 @@ import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
-import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { readStandbyStop } from "../src/domain/seat-standby.js";
 import { createHash } from "node:crypto";
