@@ -52,6 +52,8 @@ describe("live seat runtime switch", () => {
   let queueRepo: QueueRepository;
   let panes: Map<string, string>;
   let sessionCreated: Map<string, string>;
+  /** Each tmux session's own environment, as `new-session -e` and set-environment leave it. */
+  let sessionEnvs: Map<string, Record<string, string>>;
   let serverStart: number | null;
   let typed: Array<{ target: string; text: string }>;
   let swaps: Array<{ canonical: string; staged: string }>;
@@ -70,7 +72,10 @@ describe("live seat runtime switch", () => {
     listWindows: vi.fn(async (name: string) => panes.has(name) ? [{ id: "@1", index: 0, name: "main", panes: 1, active: true }] : []),
     probeSession: vi.fn(async (name: string) => ({ state: panes.has(name) ? "present" : "absent" })),
     capturePaneScreen: vi.fn(async () => "predecessor screen tail"),
-    createSession: vi.fn(async (name: string, _cwd?: string, _env?: Record<string, string>) => { panes.set(name, "%5"); return { ok: true }; }),
+    createSession: vi.fn(async (name: string, _cwd?: string, env?: Record<string, string>) => { panes.set(name, "%5"); sessionEnvs.set(name, { ...env }); return { ok: true }; }),
+    getSessionEnv: vi.fn(async (name: string, key: string) => sessionEnvs.get(name)?.[key]),
+    setSessionEnv: vi.fn(async (name: string, key: string, value: string) => { sessionEnvs.set(name, { ...sessionEnvs.get(name), [key]: value }); }),
+    unsetSessionEnv: vi.fn(async (name: string, key: string) => { const { [key]: _gone, ...rest } = sessionEnvs.get(name) ?? {}; sessionEnvs.set(name, rest); }),
     getDefaultShell: vi.fn(async () => "/bin/zsh"),
     getPaneCommand: vi.fn(async () => "zsh"),
     sendText: vi.fn(async (target: string, text: string) => { typed.push({ target, text }); return { ok: true }; }),
@@ -138,6 +143,7 @@ describe("live seat runtime switch", () => {
     queueRepo = new QueueRepository(db, eventBus, { validateRig: () => true, resolveOccupantGeneration: (name) => sessionRegistry.currentOccupantGenerationForSession(name) });
     panes = new Map([[SEAT, "%0"]]);
     sessionCreated = new Map();
+    sessionEnvs = new Map();
     serverStart = Date.parse("2026-10-24T01:00:00Z") / 1000;
     typed = [];
     swaps = [];
@@ -487,6 +493,26 @@ profiles:
       tmuxAdapter: { killSession: async () => ({ ok: true }) } as never,
       snapshotCapture: { db, captureSnapshot: () => ({ id: "snap" }) } as never });
     expect((await teardown.teardown(rigId)).launchFolderUnrecorded).toBeUndefined();
+  });
+
+  it("#3870: the seat's session takes the successor's launch folder, and loses a project dir the successor wasn't given", async () => {
+    // The predecessor's launch left its folders in the seat's session.
+    sessionEnvs.set(SEAT, { OPENRIG_SEAT_LAUNCH_DIR: "/earlier", OPENRIG_SEAT_PROJECT_DIR: "/earlier" });
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" })).toMatchObject({ ok: true });
+    // The successor was staged in /project without openrig-core selected, so the session now says exactly that.
+    expect(sessionEnvs.get(SEAT)).toMatchObject({ OPENRIG_SEAT_LAUNCH_DIR: "/project" });
+    expect(sessionEnvs.get(SEAT)).not.toHaveProperty("OPENRIG_SEAT_PROJECT_DIR");
+    expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+    expect(openSwitch()!.outcome).not.toMatch(/Could not update/);
+  });
+
+  it("#3870: a session update that fails is a note on the switch's outcome, not a failed finish", async () => {
+    fakeTmux.setSessionEnv.mockRejectedValue(new Error("fixture write failed"));
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" })).toMatchObject({ ok: true });
+    expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+    expect(openSwitch()!.outcome).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
   });
 
   it("an ordinary runtime switch without an account override retains legacy launch semantics", async () => {

@@ -48,6 +48,7 @@ import { retireSeatCoreSkillCopies } from "./seat-skill-storage.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
+import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "./seat-launch-environment.js";
 
 /**
  * Slice 16: switch one live seat between Codex and Claude Code, successor first (the
@@ -735,6 +736,8 @@ export class SeatRuntimeSwitchService {
   private async finishCommitted(row: Pick<SwitchRow, "id" | "node_id" | "canonical_session" | "staging_session" | "to_runtime" | "from_runtime" | "successor_generation">): Promise<{ ok: true } | { ok: false; message: string }> {
     const { db, tmuxAdapter: tmux } = this.deps;
     const problems: string[] = [];
+    // #3870: before the staging session goes, so its values can still be read.
+    const folderWarning = await this.recordSuccessorFolderEnv(row);
     const retired = await this.retireStaging(row.staging_session, row.node_id, "Predecessor", row.from_runtime);
     if (!retired.ok) problems.push(`the ${row.from_runtime} predecessor couldn't be retired (${retired.message})`);
     const env = await tmux.setRuntimeSwitchEnvironment(row.canonical_session, row.to_runtime, row.successor_generation);
@@ -751,12 +754,30 @@ export class SeatRuntimeSwitchService {
     const at = this.now().toISOString();
     if (problems.length === 0) {
       db.prepare("UPDATE seat_runtime_switches SET phase = 'finished', outcome = ?, attention = NULL, updated_at = ? WHERE id = ? AND committed_at IS NOT NULL")
-        .run(`committed: the seat runs ${row.to_runtime}; the ${row.from_runtime} predecessor retired`, at, row.id);
+        .run(`committed: the seat runs ${row.to_runtime}; the ${row.from_runtime} predecessor retired${folderWarning ? `. ${folderWarning}` : ""}`, at, row.id);
       return { ok: true };
     }
     const message = `${problems.join("; ")}.`;
     db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, at, row.id);
     return { ok: false, message };
+  }
+
+  /** #3870: the seat's session takes the successor's seat-folder values, so a later bare respawn (a Codex restart in place)
+   *  or a new pane there doesn't start from the predecessor's folder. The values are the ones the staging launch used,
+   *  read from the staging session, whose environment its launch set (it holds the predecessor's pane only after the
+   *  exchange). A name the successor didn't get is unset. Runs before the staging session is retired, so when it's gone
+   *  an earlier finish already did this. A failure is a note on the outcome, never a failed finish. */
+  private async recordSuccessorFolderEnv(row: Pick<SwitchRow, "canonical_session" | "staging_session">): Promise<string | undefined> {
+    const tmux = this.deps.tmuxAdapter;
+    const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
+    if (probe.state === "absent") return undefined;
+    const values: Record<string, string | undefined> = {};
+    try {
+      for (const name of SEAT_FOLDER_ENV_NAMES) values[name] = await tmux.getSessionEnv(row.staging_session, name);
+    } catch {
+      return seatFolderEnvWarning(row.canonical_session, SEAT_FOLDER_ENV_NAMES);
+    }
+    return seatFolderEnvWarning(row.canonical_session, await recordSeatFolderEnvInSession(tmux, row.canonical_session, values));
   }
 
   /** Terminate and remove a staging session this switch created (holding either the uncommitted successor or, after the

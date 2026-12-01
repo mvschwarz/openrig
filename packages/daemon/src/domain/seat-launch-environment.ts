@@ -8,6 +8,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { CodexRigReachPaths } from "./codex-member-permissions.js";
+import { SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
 
 // Explicit public launch metadata, not a prefix/denylist over credential names.
 // Provider keys and OPENRIG_ACTIVITY_HOOK_TOKEN keep their non-typed channel.
@@ -27,6 +28,36 @@ export const SEAT_LAUNCH_DIR_ENV = "OPENRIG_SEAT_LAUNCH_DIR";
  *  the folder, which OpenRig doesn't know, so the variable is left out. */
 export function launchDirEnv(cwd: string | null | undefined): Record<string, string> {
   return cwd && path.isAbsolute(cwd) ? { [SEAT_LAUNCH_DIR_ENV]: cwd } : {};
+}
+
+/** The seat-folder variables a launch gives its process, which the tmux session's own copy must follow (#3870). */
+export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV] as const;
+
+/** #3870: make the tmux session's stored copy of each seat-folder variable this launch's value: set where the launch
+ *  gives one, unset where it doesn't. A replacement process gets its own value with `-e`, which tmux doesn't store in the
+ *  session, so without this a later bare respawn (a Codex restart in place) or a new pane in the session would start
+ *  from an earlier launch's folder. Called after the old process has ended, right before the respawn. Every name is
+ *  tried; the names that couldn't be updated are returned for the caller's warning, and never fail the launch. */
+export async function recordSeatFolderEnvInSession(tmux: Pick<TmuxAdapter, "setSessionEnv" | "unsetSessionEnv">,
+  session: string, launchEnv: Readonly<Record<string, string | undefined>>): Promise<string[]> {
+  const failed: string[] = [];
+  for (const name of SEAT_FOLDER_ENV_NAMES) {
+    const value = launchEnv[name];
+    try {
+      if (value) await tmux.setSessionEnv(session, name, value);
+      else await tmux.unsetSessionEnv(session, name);
+    } catch {
+      failed.push(name);
+    }
+  }
+  return failed;
+}
+
+/** The launch warning for names `recordSeatFolderEnvInSession` couldn't update. It carries no value. */
+export function seatFolderEnvWarning(session: string, failed: readonly string[]): string | undefined {
+  if (!failed.length) return undefined;
+  return `Could not update ${failed.join(" and ")} in tmux session "${session}"; the seat runs with this launch's value, `
+    + "but a later restart in place or a new pane in that session may start with an earlier launch's folder.";
 }
 
 export function publicSeatEnvironment(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
