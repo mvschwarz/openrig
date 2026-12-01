@@ -1370,8 +1370,8 @@ members:
   name rather than accepted and ignored.
 - **Host rules on tmux's own scopes:** from 0.7.22, on Linux, a tmux server OpenRig starts has no session bus, so tmux
   doesn't move its panes into `tmux-spawn-*.scope` units. A systemd drop-in or a monitoring rule that matches
-  `tmux-spawn-*.scope` (a `MemoryMax=` or `CPUQuota=` there, say) therefore matches none of these seats. Without
-  `process_limits` or `seat_slice`, their processes stay with the terminal server: in `openrig-tmux-<id>.scope` when
+  `tmux-spawn-*.scope` (a `MemoryMax=` or `CPUQuota=` there, say) therefore matches none of these seats. A seat that
+  launches without `process_limits` or `seat_slice` stays with the terminal server: in `openrig-tmux-<id>.scope` when
   the daemon runs as a systemd user service, and in the daemon's own cgroup otherwise. To cap a seat, use
   `process_limits` here; to share the machine between rigs, use `seat_slice: rig`. OpenRig offers no per-seat CPU limit.
 - **The boundary:** The seat's pane command starts in a transient `systemd-run --user --scope` of its own, in
