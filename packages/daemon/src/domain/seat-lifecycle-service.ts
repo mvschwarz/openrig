@@ -2376,8 +2376,9 @@ export class SeatLifecycleService {
     const target = binding?.attachmentType === "tmux" && binding.tmuxSession === session.session_name && binding.tmuxPane
       ? { session: session.session_name, pane: binding.tmuxPane, nodeId: resolved.nodeId } : null;
     const standbyPane = target ? await this.tmuxAdapter.standbyPaneIdentity(target, false) : null;
-    if (standby && (!standbyPane || !this.db.prepare(`SELECT 1 FROM sessions WHERE id = ?
-      AND restore_policy = 'resume_if_possible' AND length(trim(resume_token)) > 0 AND resume_type <> 'none'`).get(session.id))) {
+    if (standby && (!standbyPane || !this.db.prepare(`SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.id = ?
+      AND COALESCE(n.restore_policy, s.restore_policy, 'resume_if_possible') = 'resume_if_possible'
+      AND length(trim(s.resume_token)) > 0 AND s.resume_type <> 'none'`).get(session.id))) {
       return { ok: false, code: "selection_changed", message: "Standby requires the exact bound pane and a resumable conversation." };
     }
     // #2940: a supported stop records its request durably before the first step that stops anything, after the target
