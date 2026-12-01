@@ -45,7 +45,7 @@ import { MOTION_FRAME_MS } from "./visual-layout.js";
 import { launchProcess, runSpecLaunch } from "./specs/launch.js";
 import { runCopySession, processCopyTerminal } from "./print-for-copy.js";
 import { isBoundSocketCopy } from "./socket-copy.js";
-import { openTerminalInWindow, terminalWindowNotice } from "./terminals/open-window.js";
+import { openTerminalInWindow, terminalWindowNotice, topologyTerminalPlan, windowProvider } from "./terminals/open-window.js";
 
 function argOf(args: string[], flag: string): string | undefined {
   const i = args.indexOf(flag);
@@ -56,6 +56,8 @@ async function run(): Promise<void> {
   const args = process.argv.slice(2);
   const instanceId = argOf(args, "--instance") ?? "tui-1";
   const demo = args.includes("--demo");
+  // Orca is only selected for the TUI's own terminal, never an attached tmux viewer.
+  const topologyWindowProvider = await windowProvider(async () => undefined);
   // Reuse the entry/runtime that opened this TUI, even under a conflicting PATH.
   const cliEntry = process.env["OPENRIG_TUI_CLI_ENTRY"];
   const cliExecutable = cliEntry ? process.execPath : "rig";
@@ -487,7 +489,9 @@ async function run(): Promise<void> {
         openingTerminal = true;
         view.dispatch({ type: "notice", message: `Opening terminals for ${action.view}…` });
         draw();
-        const result = await openTerminalInWindow(action.view, client.baseUrl, cliEntry, action.expectedPlan,
+        const expectedPlan = view.get().section === "topology"
+          ? await topologyTerminalPlan(client, action.view, topologyWindowProvider, action.expectedPlan) : action.expectedPlan;
+        const result = await openTerminalInWindow(action.view, client.baseUrl, cliEntry, expectedPlan,
           () => view.dispatch({ type: "terminal-preview", view: action.view }));
         const message = terminalWindowNotice(action.view, result);
         view.dispatch({ type: "terminal-result", view: action.view, message });

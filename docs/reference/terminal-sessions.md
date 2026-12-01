@@ -276,9 +276,10 @@ in Orca's settings if needed, and use `orca worktree ps --json` to find workspac
 selectors. The OpenRig for Orca plugin and Herdr are not required.
 
 Run `rig tui` directly in a macOS Orca terminal and choose **Open terminals**
-to open the view in that Orca workspace. OpenRig asks Orca to show the first
-new tab only if the preview still matches and the calling terminal and all
-planned local panes are reconfirmed in the same local runtime and workspace.
+to open the view in that Orca workspace. **Topology** prepares a fresh plan on
+click; **Terminals** lets you preview the plan before opening. OpenRig asks Orca
+to show the first new tab only if the plan still matches and the calling terminal
+and all planned local panes are reconfirmed in the same local runtime and workspace.
 The preview marks remote seats as unsupported; refresh it if the plan has
 changed. For a remote daemon, the TUI shows manual attach instructions instead
 of offering to open Orca panes. It never launches a different terminal app as a
