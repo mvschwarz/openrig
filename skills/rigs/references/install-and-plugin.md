@@ -83,11 +83,14 @@ SKILL.md step 1 has the short version. This file has the install details and the
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
     Offer the step that keeps this conversation: they exit Codex, run `codex resume <id>` with this conversation's id,
     and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
-    `--last` can pick a newer session. A new chat (`/new`) or a new session is a different conversation, which the
-    hooks don't
-    wake for work handed over here. If they'd rather not, or they don't trust the hooks, say that the team's questions
-    won't arrive here by themselves, and check at each turn (step 2); they can review the hooks later with `/hooks`,
-    then resume. A team seat's own hook-review prompt is about that seat: their answer there doesn't change how the
-    team reaches them here.
+    `--last` can pick a newer session. If OpenRig isn't a global install with the default home (it's inside the
+    project, say), the hooks find neither its `rig` nor its home by themselves, so put both in front:
+    `OPENRIG_HOME=<its home> OPENRIG_RIG_BIN=<its rig> codex resume <id>`. Tell them Codex's own exit message will show
+    a shorter `codex resume <id>`, which won't bring the team's replies here, so they use yours. Once back, they send
+    any message: the hooks start with its first turn. A new chat (`/new`) or a new session is a different conversation,
+    which the hooks don't wake for work handed over here. If they'd rather not, or they don't trust the hooks, say
+    that the team's questions won't arrive here by themselves, and check at each turn (step 2); they can review the
+    hooks later with `/hooks`, then resume. A team seat's own hook-review prompt is about that seat: their answer
+    there doesn't change how the team reaches them here.
   - **Any other app** (OMP, for one): there's no wake there. Say so plainly, skip the plugin, and check at each turn
     (step 2).

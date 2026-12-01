@@ -86,13 +86,16 @@ has the cases.
 - **Install:** `npm install -g @openrig/cli`, then `rig setup --providers codex` (or `claude`, or `both`: the harness
   the person uses). Say first what setup does: it can install tmux or the harness, installs Herdr for the OpenRig view
   unless they decline it (`--no-herdr`), and adds an OpenRig block to `~/.tmux.conf`. It doesn't start the daemon.
+  Leave the openrig plugin out of that list: it's offered after the install, as a message of its own (below).
   Then `rig doctor`, and carry any missing login into the handoff. Read setup's whole output, not just its end: step 2
   here is the path to follow, and setup's manual path has no return route. A global prefix npm can't write to, nvm, a
   check that fails falsely in a sandbox: [references/install-and-plugin.md](references/install-and-plugin.md).
 - **Then offer the openrig plugin for this app, as its own question, once the install has worked,** unless this app
   already has it. Setup's next steps say to go on without stopping to ask; this offer is the exception, so wait for
-  the answer. Put no other choice in that message. In Codex, ask it as a plain question in your reply and end your
-  turn, not with a question tool or as the approval of an install command. Tell the person in plain words:
+  the answer. Send it as a message of its own with no other choice in it, never as an item in a list of things to
+  approve: in a list it reads as one more approval, and the person can't weigh what it adds. In Codex, ask it as a
+  plain question in your reply and end your turn, not with a question tool or as the approval of an install command.
+  Tell the person in plain words:
   - **What it adds:** when I hand the team work, its questions come into this conversation without you telling me to
     check. The plugin's hooks do this; they read only OpenRig's own record for this conversation.
   - **What it doesn't do:** it types into no terminal and grants no authority: it only brings the question, and
@@ -107,11 +110,13 @@ has the cases.
   On a clear yes, run the install yourself, then make it active in this conversation as its own short request. In
   Claude Code it does nothing here until the person types `/reload-plugins` (you can't run it), so ask for that and
   for any message after it, such as "done"; then check for its tools. In Codex, its hooks run here only after the
-  person exits, resumes this conversation (`codex resume <its id>`) and trusts them when Codex asks. Tell the person
-  whether it's active. On no, install nothing, and offer it once more only after the team's first question you bring
-  them (step 2, "When a question arrives"). [references/install-and-plugin.md](references/install-and-plugin.md) has
-  each app's commands and how to check it's active; open it before the offer if `command -v rig` prints nothing,
-  since the offer then says where the plugin finds `rig`.
+  person exits, resumes this conversation (`codex resume <its id>`), trusts them when Codex asks and sends any
+  message. If OpenRig isn't a global install with the default home, the short command Codex prints on exit won't
+  bring the team's replies here: give them the full one (the reference has it). Tell the person whether it's active.
+  On no, install nothing, and offer it once more only after the team's first question you bring them (step 2, "When a
+  question arrives"). [references/install-and-plugin.md](references/install-and-plugin.md) has each app's commands and
+  how to check it's active; open it before the offer if `command -v rig` prints nothing, since the offer then says
+  where the plugin finds `rig`.
 - **After they've answered** (on a yes, once it's active here or you've said it isn't), or straight away if this app
   already had the plugin, **go on to step 2:** say it's installed and ask what they want worked on, and in which
   repository. A plain "install OpenRig" includes this. Stop here only if they say not to start a team.
@@ -252,7 +257,9 @@ commands; if the two ever differ, this step is right.
         until OPENRIG_SESSION_NAME='<address>' rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done
 
     When it ends, claim each pending task at once (claiming isn't answering), handle it (below), then start the wait
-    again. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
+    again. Tell the person the team's results will come back here by themselves only while a wait is running or the
+    plugin is active here (in Claude Code, for two hours after each turn). Otherwise say what's true, such as that you'll
+    check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
   - **When a question arrives at your address,** read it in full (`rig queue show <id> --full`), show the person the
     whole question in the team's words, and record only what they tell you, a condition included: claim it, then
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
