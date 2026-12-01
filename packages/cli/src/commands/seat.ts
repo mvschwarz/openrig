@@ -1905,12 +1905,12 @@ update, changes the model or retries. Afterwards only the new Claude's hooks are
 accepted for the seat. Linux and macOS.
 
 Results: restarted and nothing_to_change exit 0. not_started, incomplete and
-native_unknown exit 1, with a recovery command where one applies (none when nothing
-was stopped, or when the new process couldn't be identified: check the pane with
-rig capture <seat>). A refusal stops nothing and exits 1, or 2 when tmux or the
-daemon fails. If the reply is lost, the CLI reports restart_outcome_unknown and
-sends nothing again: --plan refuses with restart_in_progress while it runs, then
-shows its result as lastRestart.
+native_unknown exit 1, with a recovery command where one applies (none when the
+relaunch command couldn't be built, or when the new process couldn't be identified:
+check the pane with rig capture <seat>). A refusal stops nothing and exits 1, or 2
+when tmux or the daemon fails. If the CLI's wait times out, it reports
+restart_outcome_unknown and sends nothing again: --plan refuses with
+restart_in_progress while it runs, then shows its result as lastRestart.
 More: "Restarting a Claude Code seat in place" in the RigSpec reference.
 
 Codex seats: restarts so the seat reads its Codex home's current account.

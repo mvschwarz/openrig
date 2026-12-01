@@ -1168,10 +1168,10 @@ setting took effect.
 **What it doesn't do.**
 - It doesn't install an update, switch an installation or rewrite a custom launcher.
 - It doesn't move an account: that's `rig provider switch`.
-- It doesn't adopt a Claude started by hand after a failed restart. After a restart that recorded its replacement, a
-  Claude later started by hand in the pane, once that replacement is gone, is adopted as the seat's launch. After
-  `incomplete`, or `native_unknown` before the replacement was recorded, running the recovery command by hand doesn't
-  lift the fence; relaunching the seat through OpenRig does.
+- Whether a Claude started by hand is adopted depends on how far the restart got. After a restart that recorded its
+  replacement, a Claude later started by hand in the pane, once that replacement is gone, is adopted as the seat's
+  launch. After `incomplete`, or `native_unknown` before the replacement was recorded, running the recovery command
+  by hand doesn't lift the fence; relaunching the seat through OpenRig does.
 - It restarts one seat; there's no `--rig` or `--runtime` sequencing.
 - An npm install of Claude Code 2.1.100 or older runs as `node …/cli.js` and isn't recognised as Claude. Native npm
   installs (about 2.1.120 and later) are.
