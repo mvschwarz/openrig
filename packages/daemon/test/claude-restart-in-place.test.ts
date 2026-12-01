@@ -480,7 +480,7 @@ describe("rig seat restart --keep-conversation, Claude: the stop", () => {
   it("direct: a Claude the shim started that survives TERM and KILL is reported, nothing is respawned, and the proof is kept", async () => {
     const w = world({ shape: "direct_native", shim: true, shimChildSurvives: true, storedByRotation: true });
     const before = w.resumeRow();
-    expect(await planThenRun(w)).toMatchObject({ outcome: "not_started", message: expect.stringContaining("pid 101"),
+    expect(await planThenRun(w)).toMatchObject({ outcome: "not_started", message: expect.stringMatching(/^The Claude the pane started is still running .*pid 101/),
       observedAfterStop: { pane: "present", process: "running" }, paneHeld: { option: "remain-on-exit" } });
     expect(w.calls.some((call) => call.startsWith("respawn "))).toBe(false);
     expect(w.resumeRow()).toEqual(before);

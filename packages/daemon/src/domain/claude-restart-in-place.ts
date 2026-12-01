@@ -373,11 +373,12 @@ export class ClaudeInPlaceRestart {
         const survivor = chainLeft === "unknown" ? top : chainLeft;
         return this.afterFailedStop(target, report, survivor, held, recoveryCommand, chainLeft === "unknown"
           ? "the pane's process exited, but whether every Claude it started did couldn't be read; nothing was respawned"
-          : `the pane's process exited, but the Claude it started (pid ${chainLeft.pid}) survived TERM and KILL; nothing was respawned`, progress);
+          : `the pane's process exited, but the Claude it started (pid ${chainLeft.pid}) survived TERM and KILL; nothing was respawned`, progress,
+          "The Claude the pane started");
       }
       progress.stage = "respawn";
       recordLaunch();
-      const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: report.launch.cwd, groupSeatOf: target.seat.nodeId });
+      const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: observed.relaunchCwd, groupSeatOf: target.seat.nodeId });
       if (!respawned.ok) return this.afterFailedStop(target, report, top, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
       if (respawned.warnings) report.warnings.push(...respawned.warnings);
       progress.stage = "resume";
@@ -807,7 +808,8 @@ export class ClaudeInPlaceRestart {
   }
 
   private async afterFailedStop(target: ClaudeRestartTarget, report: ClaudeRestartReport, top: NativeProcessRow,
-    held: NonNullable<ClaudeRestartReport["paneHeld"]>, recoveryCommand: string, failure: string, progress: Progress): Promise<ClaudeRestartReport> {
+    held: NonNullable<ClaudeRestartReport["paneHeld"]>, recoveryCommand: string, failure: string, progress: Progress,
+    subject = "The original Claude"): Promise<ClaudeRestartReport> {
     let paneState: "present" | "gone" | "unknown";
     try { paneState = (await this.deps.tmux.listPanes(target.sessionName)).some((candidate) => candidate.id === report.pane) ? "present" : "gone"; }
     catch (error) { paneState = /can't find|not found|no such/i.test((error as Error).message) ? "gone" : "unknown"; }
@@ -818,11 +820,11 @@ export class ClaudeInPlaceRestart {
     const paneHeld = paneState === "gone" ? undefined : held;
     progress.paneHeld = paneHeld;
     const base = { ...report, recoveryCommand, observedAfterStop, ...(paneHeld ? { paneHeld } : {}) };
-    if (processState === "running" && paneState === "present") return { ...base, outcome: "not_started", message: `The original Claude is still running (observed): ${failure}` };
+    if (processState === "running" && paneState === "present") return { ...base, outcome: "not_started", message: `${subject} is still running (observed): ${failure}` };
     if (processState === "exited") {
       return { ...base, outcome: "incomplete",
         remainingStep: paneState === "gone" ? "The seat's pane is gone and nothing replaced it. Resume the conversation in a new pane for this seat with the recovery command." : "Resolve the pane, then resume with the recovery command. Nothing was retried.",
-        message: `The original Claude exited (observed), but the resume was not started: ${failure}` };
+        message: `${subject} exited (observed), but the resume was not started: ${failure}` };
     }
     return { ...base, outcome: "native_unknown", couldNotSee: [...report.couldNotSee, `the seat's state after the stop (${observedAfterStop.detail})`],
       message: `The stop did not complete as expected and the seat's state is not fully known: ${failure}` };

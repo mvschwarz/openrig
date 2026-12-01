@@ -412,6 +412,22 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     expect(events().map((e) => [e.type, e.outcome ?? null])).toEqual([["seat.restart_in_place_started", null], ["seat.restart_in_place_finished", "restarted"]]);
   }, 90_000);
 
+  it.each(["shell_backed", "direct_native"] as const)("%s, launcher shim whose Claude survives TERM and KILL: nothing respawned or typed, the Claude still runs", async (shape) => {
+    const { post, events, withheld } = await setup(shape, { shim: true, withholdKill: true });
+    const [oldClaude] = stubPids();
+    const plan = await post("restart-plan");
+    expect(plan.status, JSON.stringify(plan.body)).toBe(200);
+    const { value: result, max } = await maxConcurrentClaudes(post("restart", { reason: `native shim survivor ${shape}`, fingerprint: plan.body.fingerprint }));
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body, JSON.stringify(result.body)).toMatchObject({ ok: true, outcome: "not_started" });
+    if (shape === "direct_native") expect(result.body.paneHeld, "the pane is left held for recovery").toMatchObject({ option: "remain-on-exit", value: "on" });
+    expect(withheld.length, "KILL was sent (withheld here)").toBeGreaterThan(0);
+    expect(max, "never two Claudes").toBeLessThanOrEqual(1);
+    expect(stubPids(), "the shim's Claude still runs, and nothing replaced it").toEqual([oldClaude]);
+    expect(processTable().filter((row) => startsWith(row.args, stub)), "no new launcher was started").toHaveLength(0);
+    expect(events().map((e) => [e.type, e.outcome ?? null])).toEqual([["seat.restart_in_place_started", null], ["seat.restart_in_place_finished", "not_started"]]);
+  }, 90_000);
+
   it.each(["shell_backed", "direct_native"] as const)("%s: a Claude that survives TERM and KILL is not restarted, and the seat still plans on its kept rotation proof", async (shape) => {
     const { pane, post, fullSessionRows, events, withheld } = await setup(shape, { ignoreTerm: true, withholdKill: true, rotation: true });
     const [oldStub] = stubPids();
