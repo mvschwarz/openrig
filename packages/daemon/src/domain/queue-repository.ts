@@ -6313,7 +6313,8 @@ export class QueueRepository {
       }
       const others = unansweredQuestions(item.humanQuestions, recorded).filter((q) => q.id !== questionId).length;
       const answer: string | TypedHumanReply = typed
-        ? { kind: "typed-reply", text: input.text!, placement: input.questionId ? "explicit" : "first-unanswered", unansweredCount: others }
+        // An answer to this one question, wherever it was placed: the asker's reply names the question, never a whole reply.
+        ? { kind: "typed-reply", text: input.text!, placement: "explicit", unansweredCount: others }
         : input.optionId;
       const answers: HumanAnswers = { ...(item.humanAnswers ?? {}), [questionId]: answer };
       const complete = unansweredQuestions(item.humanQuestions, answers).length === 0;

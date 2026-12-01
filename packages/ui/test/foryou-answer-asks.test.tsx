@@ -443,6 +443,9 @@ describe("For You — answering an ask's structured questions (#2407 / #2612)", 
     fireEvent.change(input, { target: { value: "Ship beta first; stable waits for Friday." } });
     fireEvent.click(sendBtn);
     await waitFor(() => expect(calls).toHaveLength(1));
+    // On an ask with several questions, Send names the first open question; it never closes the ask (#3556).
+    expect(calls[0]).toMatchObject({ decision: "Ship beta first; stable waits for Friday.", questionId: "channel" });
+    expect(calls[0]).not.toHaveProperty("closeAsk");
 
     await waitFor(() => {
       const errAlert = view.getByTestId("feed-card-answer-error-queue-attention-q-ask-1");
@@ -515,6 +518,36 @@ describe("For You — answering an ask's structured questions (#2407 / #2612)", 
       expect(unknownView.queryByTestId("feed-card-answer-error-queue-attention-q-ask-1")).toBeNull();
       expect(unknownView.getByTestId("feed-card-option-channel-beta").getAttribute("data-selected")).toBe("true");
     });
+  });
+
+  it("Send and close sends the words with closeAsk, naming no question; a one-question ask offers only Send (#3556)", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+        if (String(url).includes("/api/queue/q-ask-1")) return jsonResponse(makeQueueItem());
+        calls.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({ error: "answer_not_recorded", message: "fixture" }, 400);
+      }),
+    );
+    const view = renderWithQuery(<FeedCard card={makeQuestionCard()} queueItem={makeQueueItem()} />);
+    fireEvent.click(view.getByTestId("feed-card-own-words-toggle-queue-attention-q-ask-1"));
+    expect(view.getByTestId("feed-card-own-words-box-queue-attention-q-ask-1").textContent).toContain(
+      "Send and close answers it and closes the request now, with 1 question unanswered.",
+    );
+    fireEvent.change(view.getByTestId("feed-card-own-words-input-queue-attention-q-ask-1"), { target: { value: "Neither; we're not shipping" } });
+    fireEvent.click(view.getByTestId("feed-card-own-words-send-close-queue-attention-q-ask-1"));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]).toMatchObject({ verb: "answer", decision: "Neither; we're not shipping", closeAsk: true });
+    expect(calls[0]).not.toHaveProperty("questionId");
+    cleanup();
+    clearQuestionAskSessionSnapshots();
+
+    const one = { humanQuestions: [TWO_QUESTIONS[0]!] };
+    const single = renderWithQuery(<FeedCard card={makeQuestionCard(undefined, one)} queueItem={makeQueueItem(one)} />);
+    fireEvent.click(single.getByTestId("feed-card-own-words-toggle-queue-attention-q-ask-1"));
+    expect(single.queryByTestId("feed-card-own-words-send-close-queue-attention-q-ask-1")).toBeNull();
+    expect(single.getByTestId("feed-card-own-words-box-queue-attention-q-ask-1").textContent).toContain("Sends now and closes this request.");
   });
 
   it("refreshes the queue row on qitem_already_terminal and shows actual non-answered state (e.g. dropped) without offering to resend", async () => {

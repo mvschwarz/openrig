@@ -364,6 +364,25 @@ export function FeedCardQuestionAsk({
     saveSnapshot({ revision: nextRev ?? localRevision, settled: { refreshedItem: effectiveItem, fallbackState, error: opts?.errSummary ?? null } });
   }
 
+  /** The person's own words: to the first open question by name (#3556), or with closeAsk the whole request, closed now. */
+  function sendOwnWords(closeAsk: boolean) {
+    const trimmed = ownWordsText.trim();
+    if (!trimmed) return;
+    const firstOpen = questions.find((q) => ownAnswer(mergedAnswers, q.id) === undefined);
+    submitAnswer(
+      "words",
+      `${closeAsk ? "close" : "words"}:${firstOpen?.id ?? ""}:${trimmed}:${effectiveRevision ?? "none"}`,
+      // A one-question ask's words keep their old path (they close it); only a several-question ask names the question.
+      closeAsk ? { decision: trimmed, closeAsk: true }
+        : { decision: trimmed, ...(firstOpen && questions.length > 1 ? { questionId: firstOpen.id } : {}) },
+      (prev) => (firstOpen ? { ...prev, [firstOpen.id]: { kind: "typed-reply", text: trimmed } } : prev),
+      () => {
+        setOwnWordsOpen(false);
+        setOwnWordsText("");
+      },
+    );
+  }
+
   function submitAnswer(
     source: "option" | "words" | "resend",
     signature: string,
@@ -726,7 +745,7 @@ export function FeedCardQuestionAsk({
             />
             <p className="font-mono text-[10px] text-on-surface-variant break-words">
               {openQuestions.length > 1
-                ? `Answers “${openQuestions[0]?.question}” only. This request stays open until every question has an answer.`
+                ? `Send answers “${openQuestions[0]?.question}” only; this request stays open until every question has an answer. Send and close answers it and closes the request now, with ${openQuestions.length - 1} question${openQuestions.length === 2 ? "" : "s"} unanswered.`
                 : "Sends now and closes this request."}
             </p>
             <div className="flex flex-col min-[360px]:flex-row min-[360px]:justify-end gap-1.5">
@@ -739,25 +758,22 @@ export function FeedCardQuestionAsk({
               >
                 Cancel
               </button>
+              {openQuestions.length > 1 ? (
+                <button
+                  type="button"
+                  data-testid={`feed-card-own-words-send-close-${cardId}`}
+                  disabled={controlsDisabled || ownWordsText.trim().length === 0}
+                  onClick={() => sendOwnWords(true)}
+                  className={cn(ACTION_BTN_CLASS, "border border-primary text-primary hover:bg-surface-variant")}
+                >
+                  Send and close
+                </button>
+              ) : null}
               <button
                 type="button"
                 data-testid={`feed-card-own-words-send-${cardId}`}
                 disabled={controlsDisabled || ownWordsText.trim().length === 0}
-                onClick={() => {
-                  const trimmed = ownWordsText.trim();
-                  if (!trimmed) return;
-                  const firstOpen = questions.find((q) => ownAnswer(mergedAnswers, q.id) === undefined);
-                  submitAnswer(
-                    "words",
-                    `words:${trimmed}:${effectiveRevision ?? "none"}`,
-                    { decision: trimmed },
-                    (prev) => (firstOpen ? { ...prev, [firstOpen.id]: { kind: "typed-reply", text: trimmed } } : prev),
-                    () => {
-                      setOwnWordsOpen(false);
-                      setOwnWordsText("");
-                    },
-                  );
-                }}
+                onClick={() => sendOwnWords(false)}
                 className={cn(ACTION_BTN_CLASS, "bg-primary text-on-primary hover:opacity-90")}
               >
                 {mutation.isPending ? "Sending..." : "Send"}

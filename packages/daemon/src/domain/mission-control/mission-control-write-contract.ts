@@ -719,8 +719,10 @@ export class MissionControlWriteContract {
     const words = input.decision?.trim() ?? "";
     // Typed words that answer one question rather than close the ask: words for a named question, or, on an ask with
     // several questions and some unanswered, words with none named (they take the first unanswered one), unless the person
-    // closes the whole ask. A one-question ask's words close it as before, and a runner's permission request keeps its own
-    // path for words (they go to its receiving agent to judge).
+    // closes the whole ask. Words naming a question always take this path, a one-question ask's too (its answer completes the
+    // set, so the ask returns and closes, with an answer_recorded event). A one-question ask's words with no question named
+    // close it on the words path as before, and a runner's permission request keeps its own path for words (they go to its
+    // receiving agent to judge).
     const typed = input.optionId === undefined && words !== "" && questions.length > 0 && input.closeAsk !== true && !runnerPermissionOrigin(ask)
       && (input.questionId !== undefined || (questions.length > 1 && unansweredQuestions(questions, ask.humanAnswers ?? {}).length > 0));
     // Words that close the whole ask (closeAsk, a one-question or permission ask) take the words path below, even when the
@@ -1038,7 +1040,9 @@ interface ClosureMapping {
  *  matches only itself, never another verb or payload sent under the same ID. */
 export function operationFingerprint(input: MissionControlActionInput): string {
   const sent = [input.auditNotes?.operationId, input.verb, input.actorSession, input.authority ?? null, input.questionId ?? null,
-    input.optionId ?? null, input.decision ?? null, input.reason ?? null, input.destinationSession ?? null, input.body ?? null, input.annotation ?? null];
+    input.optionId ?? null, input.decision ?? null, input.reason ?? null, input.destinationSession ?? null, input.body ?? null, input.annotation ?? null,
+    // Appended only when set, so every earlier operation keeps its fingerprint.
+    ...(input.closeAsk ? [{ closeAsk: true }] : [])];
   return createHash("sha256").update(JSON.stringify(sent)).digest("hex").slice(0, 24);
 }
 

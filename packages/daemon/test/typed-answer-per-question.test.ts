@@ -47,7 +47,7 @@ function fixture() {
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   };
   const replies = (qitemId: string) => repo.list({ limit: 50 }).filter((item) => item.replyTo === qitemId);
-  return { repo, ask, answer, replies };
+  return { repo, bus, ask, answer, replies };
 }
 
 describe("typed answers on an ask with several questions (#3556)", () => {
@@ -68,7 +68,7 @@ describe("typed answers on an ask with several questions (#3556)", () => {
     const qitemId = await f.ask();
     expect((await f.answer({ qitemId, decision: "Yes, but quietly" })).status).toBe(200);
     expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending",
-      humanAnswers: { ship: { kind: "typed-reply", text: "Yes, but quietly", placement: "first-unanswered", unansweredCount: 1 } } });
+      humanAnswers: { ship: { kind: "typed-reply", text: "Yes, but quietly", placement: "explicit", unansweredCount: 1 } } });
     expect(f.repo.getById(qitemId)?.humanAnswers).not.toHaveProperty("when");
     expect(f.replies(qitemId)).toEqual([]);
 
@@ -78,7 +78,10 @@ describe("typed answers on an ask with several questions (#3556)", () => {
     expect(f.repo.getById(g)).toMatchObject({ state: "pending", humanAnswers: { ship: "no" } });
     await f.answer({ qitemId: g, decision: "Not this week" });
     expect(f.repo.getById(g)).toMatchObject({ state: "done",
-      humanAnswers: { ship: "no", when: { kind: "typed-reply", text: "Not this week", placement: "first-unanswered", unansweredCount: 0 } } });
+      humanAnswers: { ship: "no", when: { kind: "typed-reply", text: "Not this week", placement: "explicit", unansweredCount: 0 } } });
+    // The asker reads an answer to that question, never a whole reply with questions "left unanswered".
+    expect(f.replies(g)[0].body).toContain('Typed reply to "When?": Not this week');
+    expect(f.replies(g)[0].body).not.toContain("left unanswered");
   });
 
   it("the ask closes once every question has an answer, and one reply carries all of them", async () => {
@@ -115,6 +118,18 @@ describe("typed answers on an ask with several questions (#3556)", () => {
     expect(f.replies(qitemId)[0].body).toContain("Drop both, we are not shipping");
   });
 
+  it("a retry under the same operationId that adds closeAsk is a new operation, not the earlier one again", async () => {
+    const f = fixture();
+    const qitemId = await f.ask();
+    const expectedRevision = f.repo.decisionRevision(f.repo.getById(qitemId)!);
+    await f.answer({ qitemId, decision: "Yes", expectedRevision, auditNotes: { operationId: "op-1" } });
+    expect(f.repo.getById(qitemId)?.state).toBe("pending");
+    const retry = await f.answer({ qitemId, decision: "Yes", closeAsk: true, expectedRevision, auditNotes: { operationId: "op-1" } });
+    // Not taken for the first send (which would answer "reconciled" and leave the ask open): a new operation on a stale
+    // revision, so the person is told to read the ask again.
+    expect(retry).toMatchObject({ status: 409, body: { error: "decision_revision_changed" } });
+  });
+
   it("a one-question ask's words close it as before", async () => {
     const f = fixture();
     const qitemId = await f.ask([two[0]]);
@@ -122,6 +137,31 @@ describe("typed answers on an ask with several questions (#3556)", () => {
     expect(f.repo.getById(qitemId)).toMatchObject({ state: "done",
       humanAnswers: { ship: { kind: "typed-reply", text: "Yes, ship it", placement: "first-unanswered", unansweredCount: 0 } } });
     expect(f.replies(qitemId)).toHaveLength(1);
+  });
+
+  it("words with no question named put the question they took on queue.answer_recorded", async () => {
+    const f = fixture();
+    const qitemId = await f.ask();
+    await f.answer({ qitemId, questionId: "ship", optionId: "yes" });
+    const seq = f.bus.maxSeq();
+    await f.answer({ qitemId, decision: "Next Thursday" });
+    const events = f.bus.replayAll(seq).filter((e) => e.type === "queue.answer_recorded");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ qitemId, questionId: "when", answered: 2, questions: 2, complete: true });
+  });
+
+  it("words for a question of a set that is already complete change nothing", () => {
+    const f = fixture();
+    return f.ask().then((qitemId) => {
+      // Recorded straight on the queue, so the complete set is still pending (as after a return that didn't finish).
+      f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes" });
+      f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "today" });
+      const seq = f.bus.maxSeq();
+      const result = f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "", text: "Actually Monday" });
+      expect(result).toMatchObject({ status: "recorded", complete: true, answers: { ship: "yes", when: "today" } });
+      expect(f.repo.getById(qitemId)?.humanAnswers).toEqual({ ship: "yes", when: "today" });
+      expect(f.bus.maxSeq()).toBe(seq);
+    });
   });
 
   it("words for a question the ask doesn't have are refused, and nothing is recorded or sent", async () => {

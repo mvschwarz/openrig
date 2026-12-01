@@ -26,6 +26,8 @@ export interface MissionControlActionInput {
   decision?: string;
   questionId?: string;
   optionId?: string;
+  /** For `answer` with `decision`: close the whole ask with these words now, even with questions unanswered (#3556). */
+  closeAsk?: boolean;
   expectedRevision?: string;
   authority?: "primary-user";
   notify?: boolean;

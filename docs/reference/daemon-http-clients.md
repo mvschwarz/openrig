@@ -156,7 +156,7 @@ All of them are server-sent events (`text/event-stream`):
   `complete: false` means the set is still partial: the ask stays open, and its answers haven't gone back yet. The
   event carries ids and counts, not the choice; read the ask for its `humanAnswers`. A click that changes nothing (the
   same option again) has no event, and neither does a typed reply that closes the whole ask (a Slack thread reply,
-  `closeAsk`, or the words on a one-question ask), which settles it through its own `queue.updated`. The event is recorded after the answer: if it can't be recorded, the answer still stands, so a
+  `closeAsk`, or words with no question named on a one-question ask), which settles it through its own `queue.updated`. The event is recorded after the answer: if it can't be recorded, the answer still stands, so a
   client that re-reads the ask after a gap still sees it.
   A queue create the daemon refuses leaves `queue.create_refused`: `{ sourceSession, destinationSession, reason, status,
   hostId }`, where `reason` is the response's own error code or text. A send to a destination that doesn't resolve, when
@@ -383,7 +383,7 @@ recorded answer and linked work". The steps below add no route and no promise; e
    `expectedRevision` and an `answer` of `{"kind": "option", "optionId"}` or `{"kind": "typed-reply", "text"}`
    ([Discover, read and answer](core-app.md#discover-read-and-answer)). It goes "through the existing Mission Control
    answer owner".
-   - **What the receipt says happened:** `outcome: recorded` is a partial choice. `outcome: answered` means the existing
+   - **What the receipt says happened:** `outcome: recorded` is a partial answer: a choice or typed text recorded on a request that stays open. `outcome: answered` means the existing
      answer owner accepted the whole answer. Read the receipt's `submission.replyQitemId` first, then its optional
      `message`:
      - **`replyQitemId` names a row, with no `message`:** the answer was returned to the asking agent as that new row,
