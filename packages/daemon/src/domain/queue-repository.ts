@@ -275,6 +275,56 @@ function joinWakeBodies(members: readonly OutboxEntry[]): string {
 /** The actor on the transition routeToFallback writes; the row's own history is how a later reroute finds the line it wrote. */
 const FALLBACK_ACTOR = "system:queue-fallback";
 
+type QueueNote = { actorSession: string; ts: string; transitionNote: string };
+
+function notePreview({ actorSession, ts, transitionNote }: QueueNote) {
+  const text = Array.from(transitionNote.trim().replace(/\s+/g, " "));
+  const excerpt = text.length > 120 ? text.slice(0, 119).join("") + "…" : text.join("");
+  return { actorSession, ts, excerpt };
+}
+
+const FIXED_ANSWER_RECEIPTS = new Set([
+  "RELAYED answer set returned to the asking seat",
+  "Direct correction to a RELAYED answer",
+  "Direct reply returned without placing it",
+  "RELAYED answer recorded",
+  "Direct answer recorded",
+]);
+
+/** Older transitions store supplied text and generated receipts in the same column. */
+function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): boolean {
+  if (transitionNote === "summary updated" || FIXED_ANSWER_RECEIPTS.has(transitionNote)
+    || parseRelayOwnerNotificationAccepted(transitionNote) || parseRelayOwnerNotificationTransportFailed(transitionNote)
+    || /^slack-owner-notification-(?:posted|marked|transport-failed) notification_key=\S+/.test(transitionNote)) return true;
+  if (/^blocker custody moved from .+ to .+$/.test(transitionNote)
+    || /^relinquished: ownership moved to .+ for transfer .+ \(archive [a-f0-9]{12}\); fenced: awaiting reconciliation$/.test(transitionNote)
+    || /^runner-permission-(?:taken-by-hook|call-resolved|tool-completed): /.test(transitionNote)) return true;
+
+  const tagsPrefix = "tags added: ";
+  const answerPrefix = "human-answer-recorded: ";
+  if (transitionNote.startsWith(tagsPrefix) || transitionNote.startsWith(answerPrefix)) {
+    const tags = transitionNote.startsWith(tagsPrefix);
+    const text = transitionNote.slice((tags ? tagsPrefix : answerPrefix).length);
+    try {
+      const value: unknown = JSON.parse(text);
+      if (tags) {
+        return Array.isArray(value) && value.length > 0 && value.every(tag => typeof tag === "string")
+          && JSON.stringify(value) === text;
+      }
+      if (!value || typeof value !== "object" || !("questionId" in value) || !("optionId" in value)) return false;
+      const { questionId, optionId } = value;
+      return typeof questionId === "string" && typeof optionId === "string"
+        && JSON.stringify({ questionId, optionId }) === text;
+    } catch {
+      return false;
+    }
+  }
+  const deadline = transitionNote.replace(/^summary updated\n/, "");
+  return deadline.startsWith("closure deadline re-estimated: ")
+    && !deadline.includes("\n") && deadline.endsWith(`; accepted by ${actorSession}`);
+}
+
+
 /** The actor a terminal act is recorded as when it names no responder: explicitly unattributed, never a person. */
 export const UNATTRIBUTED_ACTOR = "human@host";
 /** Recorded on an ask whose answer is kept on it because its source's rig isn't known here (createHumanAnswer). */
@@ -600,6 +650,14 @@ export interface QueueCreateInput {
    *  and how it was established. A cancel-and-replace successor (handedOffFrom) without one keeps the original's. */
   returnRoute?: string | null;
   returnRouteBasis?: string | null;
+}
+
+/** A qitem can be created directly into the existing blocked state. */
+export interface QueueCreateParkInput {
+  /** Uses the same live qitem, human seat and typed gate rules as a blocked update. */
+  blockedOn?: string;
+  /** The existing one-shot park timer, in seconds. */
+  wakeAfterSeconds?: number;
 }
 
 /** Tags to add to an existing row (`addTags`). */
@@ -3306,9 +3364,11 @@ export class QueueRepository {
     return result;
   }
 
-  async create(input: QueueCreateInput, verifyBeforeCreate?: () => void, onCreateOutcome?: (created: boolean) => void): Promise<QueueItem & {
+  async create(input: QueueCreateInput & QueueCreateParkInput, verifyBeforeCreate?: () => void, onCreateOutcome?: (created: boolean) => void): Promise<QueueItem & {
     /** Response-only: the retry's changed body was not written. Never stored on the row. */
     createWarning?: { code: "qitem_body_not_saved"; message: string };
+    /** Response-only: an absorbed create cannot prove that the stored park matches this retry. */
+    parkWarning?: { code: "qitem_park_not_confirmed"; message: string };
   }> {
     // FOUNDER ROOT INVARIANT (2026-08-27, supersedes 51-09 incr 4 / ruling cb19867f Q2):
     // a LOCAL write stores the bare transport identity — no self-host suffix inside one
@@ -3320,6 +3380,7 @@ export class QueueRepository {
     }
 
     let wakeStaged = false;
+    const startsBlocked = input.blockedOn != null || input.wakeAfterSeconds != null;
     // A row OpenRig creates itself (a sweep finding, an escalation, a health or mode notice) keeps its source for the
     // record, but its wake comes from OpenRig: the seat named as source didn't send it.
     const wakeFrom = input.wakeTrigger === "openrig" && !isOpenRigSender(input.sourceSession) ? OPENRIG_SENDER : input.sourceSession;
@@ -3332,12 +3393,28 @@ export class QueueRepository {
         throw new QueueRepositoryError("late_answer_refused", "Use this delivery id from the selected lead as an update to the recorded person.");
       }
       const created = this.createInTransactionalContext(input);
+      const parkEvents = startsBlocked
+        ? this.updateInTransactionalContext({
+            qitemId: created.qitemId,
+            actorSession: input.sourceSession,
+            state: "blocked",
+            blockedOn: input.blockedOn,
+            wakeAfterSeconds: input.wakeAfterSeconds,
+            transitionNote: "created blocked",
+            identityProvenance: input.identityProvenance,
+            identityPrincipal: input.identityPrincipal,
+          }).persistedEvents
+        : [];
+      const committedParkItem = startsBlocked ? this.getById(created.qitemId) : null;
+      if (startsBlocked && !committedParkItem) {
+        throw new QueueRepositoryError("qitem_not_found", "The created park row could not be read inside its transaction.");
+      }
       let followUpEvents: PersistedEvent[] = [];
       if (late) {
         this.markLateAnswerQueued(late);
         followUpEvents = this.reconcileLateAnswerFollowUp(this.getByIdOrThrow(late.question_id), { ...late, queued: 1 }, true);
       }
-      if (this.outbox && input.nudge !== false) {
+      if (this.outbox && input.nudge !== false && !startsBlocked) {
         try {
           // A savepoint removes any partial intent when staging fails, while
           // preserving ordinary create's existing acceptance of the task.
@@ -3347,13 +3424,17 @@ export class QueueRepository {
           this.recordNudgeAttempt(created.qitemId, `${WAKE_NOT_RETAINED}${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      return { ...created, followUpEvents };
+      // The envelope delivers every event after commit: the create, its park and a late answer's follow-up.
+      return { ...created, committedParkItem, persistedEvents: [created.persistedEvent, ...parkEvents, ...followUpEvents] };
     });
     let id: string;
-    let persistedEvent: PersistedEvent;
-    let followUpEvents: PersistedEvent[];
+    let committedParkItem: QueueItem | null;
     try {
-      ({ qitemId: id, persistedEvent, followUpEvents } = txn());
+      ({ qitemId: id, committedParkItem } = this.eventBus.withNotifyEnvelope((register) => {
+        const result = this.eventBus.discardOnThrow(() => txn());
+        for (const event of result.persistedEvents) register(event);
+        return result;
+      }));
     } catch (err) {
       // OPR.0.4.6.MH3 Q-a (FR-5): at-least-once cross-host forwards retry with
       // the SAME minted qitemId, so a PK conflict on an EXISTING row is an
@@ -3386,9 +3467,23 @@ export class QueueRepository {
                   code: "qitem_body_not_saved",
                   message: `qitem ${input.qitemId} already exists with a different body. The supplied body was not saved; the existing row is returned unchanged. No new work or delivery was created.`,
                 },
+                ...(input.blockedOn != null || input.wakeAfterSeconds != null ? {
+                  parkWarning: {
+                    code: "qitem_park_not_confirmed",
+                    message: `qitem ${input.qitemId} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
+                  },
+                } : {}),
               };
             }
-            return existing;
+            return input.blockedOn != null || input.wakeAfterSeconds != null
+              ? {
+                  ...existing,
+                  parkWarning: {
+                    code: "qitem_park_not_confirmed",
+                    message: `qitem ${input.qitemId} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
+                  },
+                }
+              : existing;
           }
           throw new QueueRepositoryError(
             "qitem_id_reuse",
@@ -3403,19 +3498,30 @@ export class QueueRepository {
       }
       throw err;
     }
-    this.eventBus.notifySubscribers(persistedEvent);
-    this.notifyCommitted(followUpEvents);
     // The receipt acknowledges persistence, not terminal delivery. The intent
     // survives a crash before the scheduled wake if staging succeeded. A staging
     // failure is recorded on the row; callers without an outbox retain their
     // existing best-effort path without claiming durability.
     if (this.outbox) {
       if (wakeStaged) this.deliverWakeIntentAfterCommit(`${WAKE_INTENT_PREFIX}${id}`);
-    } else {
+    } else if (!startsBlocked) {
       await this.maybeNudge(id, input.destinationSession, input.nudge, wakeFrom, undefined, input.wakeTrigger);
     }
     onCreateOutcome?.(true);
-    return this.getByIdOrThrow(id);
+    try {
+      return this.getByIdOrThrow(id);
+    } catch (err) {
+      if (startsBlocked && committedParkItem) {
+        return {
+          ...committedParkItem,
+          parkWarning: {
+            code: "qitem_park_not_confirmed",
+            message: "The row was saved, but the daemon could not confirm its current park status after saving it. Check the row and live timer before relying on the schedule.",
+          },
+        };
+      }
+      throw err;
+    }
   }
 
   /**
@@ -5570,6 +5676,14 @@ export class QueueRepository {
     return this.wakeRepo.getStatus(qitemId);
   }
 
+  /** Read a parked row and its wake in one synchronous database snapshot. */
+  getParkSnapshot(qitemId: string): { item: QueueItem | null; wake: ParkWakeStatus | null } {
+    return this.db.transaction(() => ({
+      item: this.getById(qitemId),
+      wake: this.wakeRepo.getStatus(qitemId),
+    }))();
+  }
+
   /** For parked diagnosis only (see QueueWakeRepository.servedByOwnRepeatingReminder). */
   parkWakeServedByOwnReminder(qitemId: string): boolean {
     return this.wakeRepo.servedByOwnRepeatingReminder(qitemId);
@@ -5634,6 +5748,57 @@ export class QueueRepository {
       const wake = this.wakeRepo.getForTransition(transition.transitionId);
       return wake ? { ...transition, wake } : transition;
     });
+  }
+
+  /** Read note-only transitions in the current claim, in log order even when timestamps tie. */
+  notesSinceClaim(item: Pick<QueueItem, "qitemId" | "destinationSession" | "state">) {
+    if (item.state === "pending" || !isBlockerLive(item.state)) return null;
+
+    let previousState: string | undefined;
+    let claimed = false;
+    let count = 0;
+    let latest: QueueNote | undefined;
+    let ambiguousCount = 0;
+    let latestAmbiguous: QueueNote | undefined;
+    for (const { actorSession, state, transitionNote, closureReason, ts } of this.transitionLog.noteHistory(item.qitemId)) {
+      const from = previousState;
+      previousState = state;
+      if (state === "pending" || !isBlockerLive(state) || actorSession === FALLBACK_ACTOR) {
+        claimed = false;
+      } else if (state === "in-progress" && from !== undefined && from !== "in-progress"
+        && (!claimed || transitionNote === "claimed")) {
+        // An update to in-progress can start work without a claimed_at stamp, including on reopen.
+        claimed = true;
+        count = 0;
+        latest = undefined;
+        ambiguousCount = 0;
+        latestAmbiguous = undefined;
+        continue;
+      }
+      if (!claimed || state !== from || closureReason !== null || !transitionNote?.trim()
+        || actorSession === "system" || this.isQueueBookkeepingActor(actorSession)
+        || this.isSameSession(actorSession, item.destinationSession)) continue;
+
+      const note = { actorSession, ts, transitionNote };
+      if (couldBeQueueNoteReceipt(note)) {
+        ambiguousCount++;
+        latestAmbiguous = note;
+      } else {
+        count++;
+        latest = note;
+      }
+    }
+
+    if (!claimed || (!latest && !latestAmbiguous)) return null;
+    return {
+      count,
+      ...(latest ? { latest: notePreview(latest) } : {}),
+      ...(latestAmbiguous ? { ambiguous: {
+        kind: "note-or-receipt",
+        count: ambiguousCount,
+        latest: notePreview(latestAmbiguous),
+      } } : {}),
+    };
   }
 
   /** The transition that closed a row: the first of the trailing run in its current closed state.
@@ -7259,6 +7424,10 @@ export class QueueRepository {
     } catch { return true; }
   }
 
+  private isQueueBookkeepingActor(actorSession: string): boolean {
+    return isOpenRigSender(actorSession) || (actorSession.endsWith("@system") && !this.isTopologySeat(actorSession));
+  }
+
   /** The owner a note on this open row leaves unwoken, or null. A note is the row's history and wakes nobody by itself,
    *  so the update's receipt tells whoever wrote it, and an answer the owner needs goes by message or by a row of its own.
    *  Null when there's nothing to say:
@@ -7270,7 +7439,7 @@ export class QueueRepository {
     const row = this.getById(qitemId);
     if (!row || !isBlockerLive(row.state)) return null;
     const owner = row.destinationSession;
-    if (isOpenRigSender(actorSession) || (actorSession.endsWith("@system") && !this.isTopologySeat(actorSession))) return null;
+    if (this.isQueueBookkeepingActor(actorSession)) return null;
     if (this.isPersonAddress(owner) || this.isIssuedConversation(owner) || this.isSelfRoutedConversation(owner)
       || !this.isTopologySeat(owner) || isTerminalSeat(this.db, physicalSessionName(this.db, owner))) return null;
     const ownerAddresses = [...new Set([owner, ...this.resolveSessionAddresses(owner)])];

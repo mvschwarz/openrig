@@ -19,8 +19,8 @@ export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry,
   const inbox = addresses.length === 0 ? 0 : inboxRows.parse(db.prepare(`SELECT qitem_id, source_session FROM queue_items
     WHERE destination_session IN (${addresses.map(() => "?").join(",")}) AND state IN ('pending','blocked','in-progress')`).all(...addresses))
     .filter(row => !isRosterReadyNotice(row)).length;
-  const session = z.object({ id: z.string(), origin: z.string(), status: z.string(), resume_token: z.string().nullable() }).nullable()
-    .parse(db.prepare("SELECT id,origin,status,resume_token FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(seat.nodeId) ?? null);
+  const session = z.object({ id: z.string(), origin: z.string(), status: z.string(), resume_token: z.string().nullable(), restore_policy: z.enum(["resume_if_possible", "relaunch_fresh", "checkpoint_only"]).nullable() }).nullable()
+    .parse(db.prepare("SELECT id,origin,status,resume_token,restore_policy FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(seat.nodeId) ?? null);
   const generation = z.object({ generation_uuid: z.string() }).nullable().parse(db.prepare(
     "SELECT generation_uuid FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1").get(seat.nodeId) ?? null);
   const snapshot = {
@@ -34,6 +34,7 @@ export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry,
     && inbox === 0 && seat.runtime !== "terminal" && seat.nodeKind === "agent"
     && seat.restoreOutcome !== "awaiting-decision" && seat.startupStatus === "ready" && seat.lifecycleState === "running"
     && session?.origin === "launched" && session.status === "running" && !!generation && !!seat.canonicalSessionName
+    && (seat.restorePolicy ?? session?.restore_policy ?? "resume_if_possible") === "resume_if_possible"
     && !isPoolAgent(db, seat.nodeId);
   return { eligible, snapshot, session, generation: generation?.generation_uuid ?? null, activitySeq: activity?.seq ?? 0 };
 }

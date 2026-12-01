@@ -118,7 +118,8 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
       const capture = c.get("snapshotCapture" as never) as SnapshotCapture | undefined;
       if (!capture) return { snapshotId: "(none)", resumes: false, why: "can't be taken: this daemon has no snapshot capture" };
       const snapshot = capture.captureSnapshot(rigId, "provider-switch");
-      const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code");
+      const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", false,
+        rigRepo.getRig(rigId)?.nodes.find(node => node.id === nodeId)?.restorePolicy);
       if (outcome.kind !== "resume") return { snapshotId: snapshot.id, resumes: false, why: outcome.why };
       const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
       return { snapshotId: snapshot.id, resumes: true, conversation: occupant.kind === "resolved" ? occupant.session.resumeToken ?? null : null };
@@ -132,14 +133,15 @@ function claudeSeatOf(c: Context): ClaudeSeatRelaunch {
       if (!selected.ok) return { snapshotId: null, resumes: false, why: `has no usable snapshot (${selected.message})` };
       const { snapshot, selection } = selected;
       const carry = snapshot.kind === "auto-periodic" && selection.mode === "automatic";
-      const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", carry);
+      const node = rigRepo.getRig(rigId)?.nodes.find(current => current.id === nodeId);
+      const outcome = snapshotLaunchOutcome(snapshot.data, nodeId, "claude-code", "claude-code", carry, node?.restorePolicy);
       if (outcome.kind !== "resume") return { snapshotId: snapshot.id, resumes: false, why: outcome.why };
       const occupant = resolveActiveSnapshotSession(snapshot.data, nodeId);
       if (occupant.kind === "resolved") return { snapshotId: snapshot.id, resumes: true, automatic: false, conversation: occupant.session.resumeToken ?? null };
       const carried = snapshot.data.periodicResumeSourcesByNode?.[nodeId];
       const sessions = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
       if (!carried || !sessions || !periodicCarryIsCurrent(rigRepo.db, sessions.getSessionsForRig(rigId), rigId, nodeId, carried,
-        rigRepo.getRig(rigId)?.nodes.find((n) => n.id === nodeId)?.runtime, snapshot.data.nodes.find((n) => n.id === nodeId)?.runtime)) {
+        node?.runtime, snapshot.data.nodes.find((n) => n.id === nodeId)?.runtime, node?.restorePolicy)) {
         return { snapshotId: snapshot.id, resumes: false, why: "carries a periodic resume source that is no longer this seat's current resumable session" };
       }
       return { snapshotId: snapshot.id, resumes: true, automatic: true, conversation: carried.resumeToken ?? null };

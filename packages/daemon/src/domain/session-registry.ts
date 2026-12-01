@@ -351,9 +351,9 @@ export class SessionRegistry {
     const id = ulid();
     this.db
       .prepare(
-        "INSERT INTO sessions (id, node_id, session_name) VALUES (?, ?, ?)"
+        "INSERT INTO sessions (id, node_id, session_name, restore_policy) VALUES (?, ?, ?, COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
       )
-      .run(id, nodeId, sessionName);
+      .run(id, nodeId, sessionName, nodeId);
     this.recordLaunchedCwd(id, opts?.launchedCwd);
     this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
@@ -379,9 +379,9 @@ export class SessionRegistry {
     const id = ulid();
     this.db
       .prepare(
-        "INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status) VALUES (?, ?, ?, 'running', 'claimed', 'ready')"
+        "INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status, restore_policy) VALUES (?, ?, ?, 'running', 'claimed', 'ready', COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
       )
-      .run(id, nodeId, sessionName);
+      .run(id, nodeId, sessionName, nodeId);
     this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     try { new ActivityGrantStore(this.db).reconcileBinding(nodeId); }

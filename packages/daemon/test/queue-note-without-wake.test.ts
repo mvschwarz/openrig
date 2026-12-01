@@ -96,12 +96,20 @@ describe("a note on another agent seat's open row says it doesn't wake that seat
     expect(repo.noteLeavesOwnerUnwoken(id, WRITER)).toBe(OWNER);
   });
 
-  it("tells a real seat on a rig named system, which isn't OpenRig's bookkeeping", async () => {
+  it("advises a real seat on a rig named system and shows its note after claim", async () => {
     db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-system', 'system')").run();
     db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-ops-lead', 'rig-system', 'ops.lead', 'claude-code', '/tmp')").run();
     const id = await row();
+    repo.claim({ qitemId: id, destinationSession: OWNER });
     expect(noteAdvice(await note(id, "ops-lead@system"))).toEqual([{ code: "note_without_wake", qitemId: id, owner: OWNER, message: advice(id) }]);
-    for (const actor of ["stuck-sweep@system", "watchdog@system"]) expect(repo.noteLeavesOwnerUnwoken(id, actor)).toBeNull();
+    for (const actor of ["stuck-sweep@system", "watchdog@system", "daemon@kernel", "system:sweep", "system"]) {
+      repo.transitionLog.append({ qitemId: id, actorSession: actor, state: "in-progress", transitionNote: "Bookkeeping" });
+    }
+    const shown = await app.request(`/api/queue/${id}`);
+    expect(shown.status).toBe(200);
+    const { notesSinceClaim } = await shown.json();
+    expect(notesSinceClaim).toMatchObject({ count: 1, latest: { actorSession: "ops-lead@system", excerpt: ANSWER } });
+    expect(notesSinceClaim).not.toHaveProperty("ambiguous");
   });
 
   it("says nothing on a closed row", async () => {
