@@ -197,3 +197,78 @@ it.each(["no single database home", "an unreadable open-file list"] as const)("s
   const response = await f.request(), body = await response.json();
   expect(response.status).toBe(409); expect(body.error).toBe("record_identity_unverified"); expect(body.suffix).toBeUndefined();
 });
+
+// Adapted from fsafey's #3886 / #3879 route cases: compare recorded identities,
+// retain intermediate launchers and re-read tenure/binding after the closing await.
+it.each(["pane root", "native process", "legacy root"] as const)("plain generation record rejects positive recorded PID reuse: %s", async changed => {
+  const f = fixture();
+  f.db.prepare("UPDATE seat_identity_verdicts SET observed_pid_started_at=?, observed_pane_pid_started_at=? WHERE node_id=?").run(startedAt, startedAt, f.node.id);
+  if (changed === "legacy root") f.db.prepare("UPDATE seat_identity_verdicts SET observed_pid=10, observed_pane_pid=NULL WHERE node_id=?").run(f.node.id);
+  const at = changed === "native process" ? 1 : 0;
+  f.processes[at] = { ...f.processes[at]!, startedAt: "Sun Sep  6 23:59:59 2026" };
+  if (changed === "native process") f.editLogs(`UPDATE logs SET ts=${Math.floor(Date.parse(f.processes[at]!.startedAt) / 1000) + 1}`);
+  const response = await f.request(), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(409);
+  expect(body.error).toBe("record_identity_unverified");
+  expect(body.suffix).toBeUndefined();
+});
+
+it.each(["unknown recorded start", "unknown root start", "same-second verification"] as const)("plain generation record still serves with %s", async condition => {
+  const f = fixture();
+  if (condition === "unknown root start") f.processes[0] = { ...f.processes[0]!, startedAt: "" };
+  if (condition === "same-second verification") {
+    const now = new Date(Date.now() + 1_000); now.setMilliseconds(0);
+    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const two = (n: number) => String(n).padStart(2, "0");
+    const exact = `${days[now.getDay()]} ${months[now.getMonth()]} ${String(now.getDate()).padStart(2, " ")} ${two(now.getHours())}:${two(now.getMinutes())}:${two(now.getSeconds())} ${now.getFullYear()}`;
+    for (const row of f.processes) row.startedAt = exact;
+    f.editLogs(`UPDATE logs SET ts=${Math.floor(now.getTime() / 1000) + 1}`);
+    f.db.prepare("UPDATE seat_identity_verdicts SET observed_at=?, observed_pid_started_at=?, observed_pane_pid_started_at=? WHERE node_id=?")
+      .run(now.toISOString(), exact, exact, f.node.id);
+  }
+  const response = await f.request(), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(200);
+  expect(body.sessionId).toBe(A);
+  expect(body.suffix).toContain(JSON.stringify({ marker: f.selectedHome }));
+});
+
+it("plain generation record catches a replaced intermediate launcher while the root and native PIDs survive", async () => {
+  const f = fixture();
+  f.processes[1] = { ...f.processes[1]!, ppid: 15 };
+  const launcher = { pid: 15, ppid: 10, command: "node /opt/codex/bin/codex.js", startedAt };
+  f.processes.push(launcher);
+  const resolve = CodexThreadIdResolver.prototype.resolveWithHome;
+  vi.spyOn(CodexThreadIdResolver.prototype, "resolveWithHome").mockImplementation(async function (this: CodexThreadIdResolver, ...args) {
+    const found = await resolve.apply(this, args);
+    f.processes[2] = { ...launcher, startedAt: "Sun Sep  6 23:59:59 2026" };
+    return found;
+  });
+  const response = await f.request(), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(409);
+  expect(body.error).toBe("record_identity_unverified");
+  expect(body.suffix).toBeUndefined();
+});
+
+it.each(["occupant", "binding"] as const)("plain generation record rereads %s after the closing pane await", async changed => {
+  const f = fixture();
+  f.tmux.getPanePid.mockResolvedValueOnce(10).mockImplementation(async () => {
+    if (changed === "occupant") f.registry.mintOccupantTenure(f.node.id, "handover", "successor-native-id");
+    else f.registry.updateBinding(f.node.id, { tmuxSession: f.sessionName, tmuxPane: "%2" });
+    return 10;
+  });
+  const response = await f.request(), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(409);
+  expect(body.error).toBe("record_identity_unverified");
+  expect(body.suffix).toBeUndefined();
+});
+
+it.each(["plain", "expected"] as const)("%s record ignores a codex-named tool child after the verified native thread resolves", async route => {
+  const f = fixture();
+  f.census.mockImplementation(async options => {
+    if (options?.fresh && f.tmux.getPanePid.mock.calls.length >= 2) return [...f.processes, { pid: 30, ppid: 20, command: "codex exec tool", startedAt }];
+    return f.processes;
+  });
+  const response = await f.request(route === "plain" ? undefined : `/generation-record-expected?sinceBytes=0&expectedNodeId=${f.node.id}&expectedRuntime=codex&expectedNativeId=${A}`), body = await response.json();
+  expect(response.status, JSON.stringify(body)).toBe(200);
+  expect(body.sessionId).toBe(A);
+});

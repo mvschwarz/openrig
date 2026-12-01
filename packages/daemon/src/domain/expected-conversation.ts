@@ -40,8 +40,8 @@ export function sameConversation(a: ExpectedConversation, b: ExpectedConversatio
   return a.nodeId === b.nodeId && a.sessionName === b.sessionName && a.runtime === b.runtime && a.nativeId === b.nativeId;
 }
 
-/** Opt-in consumer check; a registry resume token alone never authorizes the operation. */
-export async function resolveExpectedConversation(expected: ExpectedConversation, registry: SessionRegistry, tmux: TmuxAdapter,
+/** Shared current-native proof for conditional consumers and the plain generation-record route. */
+export async function resolveVerifiedConversation(expected: Omit<ExpectedConversation, "nativeId">, registry: SessionRegistry, tmux: TmuxAdapter,
   store: ContextUsageStore | undefined): Promise<{ identity: ExpectedConversation; path: string; generation: string; pane: string; assertCurrent: () => void }> {
   if (!store) unavailable("No native record resolver is available; no conditional input or record is served.");
   const context = registry.findResumeContextByName(expected.sessionName);
@@ -57,7 +57,7 @@ export async function resolveExpectedConversation(expected: ExpectedConversation
     const current = registry.findResumeContextByName(expected.sessionName), bound = registry.getBindingForNode(expected.nodeId);
     if (current?.nodeId !== expected.nodeId || current.runtime !== expected.runtime || bound?.tmuxSession !== expected.sessionName
       || bound.tmuxPane !== pane || registry.currentOccupantTenure(expected.nodeId)?.generationUuid !== generation)
-      mismatch("The occupant binding changed during the conditional operation.");
+      mismatch("The occupant binding changed while resolving the native conversation.");
   };
   const codexHome = expected.runtime === "codex"
     ? effectiveRuntimeHome(registry.db, expected.nodeId, "codex", process.env.CODEX_HOME || undefined)
@@ -109,7 +109,7 @@ export async function resolveExpectedConversation(expected: ExpectedConversation
       } });
       if (!selected.ok) unavailable(selected.reason);
       nativeId = selected.id;
-      if (proof.evidence.observedPanePid != null && verifiedThread !== nativeId) unavailable("The selected thread is not owned by the verified native process.");
+      if (proof.evidence.observedPanePid != null && verifiedThread !== nativeId) unavailable(`The Codex conversation in the pane for '${expected.sessionName}' isn't the one its verified process owned, so no generation record is served.`);
       const recordHome = verifiedHome ?? (homes.size === 1 ? [...homes][0] : undefined);
       if (!recordHome) unavailable("The current native process's record home could not be established.");
       recordPath = store.readCodexTranscriptPath(nativeId, recordHome);
@@ -125,7 +125,15 @@ export async function resolveExpectedConversation(expected: ExpectedConversation
     if (error instanceof DeliveryGuardError) throw error;
     unavailable(`Native identity could not be resolved: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (nativeId! !== expected.nativeId) mismatch("The current native conversation differs from the expected original.");
-  if (!recordPath!) unavailable("The expected native record is unavailable.");
-  return { identity: { ...expected }, path: recordPath!, generation, pane, assertCurrent };
+  if (!recordPath!) unavailable("The current native record is unavailable.");
+  return { identity: { ...expected, nativeId: nativeId! }, path: recordPath!, generation, pane, assertCurrent };
+}
+
+/** Opt-in consumer check; a registry resume token alone never authorizes the operation. */
+export async function resolveExpectedConversation(expected: ExpectedConversation, registry: SessionRegistry, tmux: TmuxAdapter,
+  store: ContextUsageStore | undefined): ReturnType<typeof resolveVerifiedConversation> {
+  const current = await resolveVerifiedConversation(expected, registry, tmux, store);
+  if (current.identity.nativeId !== expected.nativeId) mismatch("The current native conversation differs from the expected original.");
+  current.assertCurrent();
+  return current;
 }
