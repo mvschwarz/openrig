@@ -51,15 +51,17 @@ Unknown: not said yet.
 ```bash
 rig queue create --destination <your session> --tags watch \
   --summary "Watch: tell <person> when the release PR merges (hourly)" --body-file <file> \
-  --blocked-on external:<what you check> --wake-after 1h
+  --blocked-on external:<what you check> --wake-after 1h --full --json
 ```
 
 `--blocked-on` uses the same blocker meaning as `queue block` and `queue update`. Here,
 `external:<what>` names the outside thing you are waiting on. The timer first fires after the interval, not now.
 
-An older daemon may save this row as pending, where the owner or scheduler can start work early. This command suppresses the direct nudge, but it cannot prevent later pickup. A current daemon that forwards the create to an older one adds a warning; an older daemon you reach directly sends none. So a `pending` row, or a response with no `parkWarning` field, is not a confirmed park.
+An older daemon may save this row as pending, where the owner or scheduler can start work early. The create request suppresses the direct nudge, but it cannot prevent later pickup. A current daemon that forwards the create to an older one adds a warning. An older daemon you reach directly may send none.
 
-**3. Check the saved row before you promise the schedule.** Run `rig queue show <task> --full --json`. Confirm that the row is `blocked` and its `blockedOn` value matches the condition. The `waiting.nextBackstop` field reports a backstop. A matching `watchdog:` interval does not prove that this request's one-shot timer is live. Use the create response's warning: if it says the park is unconfirmed, do not promise the schedule. A failed read is also unconfirmed. Do not create the watch again.
+In the full create response, look for a `blocked` row with an explicit `"parkWarning": null` and no warning that the supplied body was not saved. A missing `parkWarning` in the full response leaves the park unconfirmed. Compact output omits that null field. Look for `park: confirmed` in compact text or for `wake.detail` saying the returned row confirms the blocked state in compact JSON.
+
+**3. Check the saved row before you promise the schedule.** Run `rig queue show <task> --full --json`. Confirm that the row is `blocked` and its `blockedOn` value matches the condition. The `waiting.nextBackstop` field reports a backstop. A matching `watchdog:` interval alone does not prove that this request's one-shot timer is live. Require confirmation from the create response and a successful read of the saved row before promising the schedule. Do not create the watch again.
 
 **4. Say back what you set, in one or two plain lines:** what you'll check, how often, how they'll be told, and when
 it stops. For example: "I'll check the release PR every hour and message you here once it merges. Then I'll stop."

@@ -87,16 +87,16 @@ export interface GatewayDeliveryResult extends DeliveryResultBase {
 }
 
 /** A terminal wake: the row's lastNudgeResult is the receipt, and a claim is the pickup.
- *  For a blocked create, any wake or claim in the row predates this request and is history. */
+ *  For a blocked create, both describe the recorded row state at verification. */
 export interface TerminalDeliveryResult extends DeliveryResultBase {
   receiptSource: "terminal";
   /** The class of wakeResult: verified; delivered-ack-pending; claimed (a claimed row whose wake wasn't confirmed);
    *  retained:*; failed:*, unroutable:* or awaiting-pickup:* (failed); indeterminate:* or an unrecognised value (indeterminate); none yet
    *  (still-pending); or no immediate wake requested by --no-nudge or a blocked create (not-requested). */
   outcome: "verified" | "delivered-ack-pending" | "claimed" | "retained" | "failed" | "indeterminate" | "still-pending" | "not-requested";
-  /** The row's lastNudgeResult as recorded; null before any wake result. A blocked create can report an earlier result. */
+  /** The row's lastNudgeResult as recorded; null before any wake result. */
   wakeResult: string | null;
-  /** A claim shows the seat took the item; it does not prove the body was read. On a blocked create it is row history.
+  /** A claim shows the seat took the item; it does not prove the body was read.
    *  pickup is the daemon's derived pickup receipt state, as the row reports it. */
   claim: { observed: boolean; claimedAt: string | null; pickup: string | null };
   /** Present when the gateway may also post this row: a registered person who is also a seat with
@@ -233,10 +233,10 @@ function terminalDeliveryResult(
       : `Terminal receipt unconfirmed (${wakeResult}).`,
     "still-pending": waitedMs === null ? "No terminal receipt was recorded before the claim." : `No terminal receipt was recorded within ${waitedMs}ms.`,
     "not-requested": parked
-      ? "This request sent no immediate terminal wake. Earlier wake and claim details are row history. Check the row's blocker and live timer."
+      ? "This request sent no immediate terminal wake. Wake and claim details reflect the recorded row state. Check the row's blocker and live timer."
       : "No terminal wake was requested (--no-nudge).",
   };
-  const claimPrefix = parked ? "Row history: this item was claimed at " : "Claimed at ";
+  const claimPrefix = parked ? "Recorded claim at " : "Claimed at ";
   const claimText = claim.observed
     ? `${claimPrefix}${claimedAt}${pickupState ? ` (pickup ${pickupState})` : ""}. A claim shows the seat took the item; it does not prove the body was read.`
     : waitedMs === null ? "No claim observed yet." : `No claim observed within ${waitedMs}ms.`;
@@ -383,7 +383,7 @@ export async function waitForDeliveryOutcome(
       }
     } else {
       // --no-nudge requested no wake, and a blocked create sent none: there is no terminal receipt to wait for.
-      // Any earlier wake or claim in a blocked create's row is history; nothing here re-sends anything.
+      // The verification read may see a wake or claim recorded after create, without this request sending an immediate wake.
       const wakeResult = stringField(row, "lastNudgeResult");
       const outcome = target.parked || target.nudge === false ? "not-requested" : terminalWakeOutcome(wakeResult);
       // Any recorded wake result (or an existing claim) settles the terminal side: a later pickup

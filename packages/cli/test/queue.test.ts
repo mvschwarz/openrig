@@ -714,21 +714,14 @@ describe("rig queue CLI", () => {
       expect(result.detail).toContain("No terminal receipt was recorded within 10ms.");
     });
 
-    it("a parked create reports no current wake and keeps earlier wake and claim as row history", async () => {
+    it("a parked create reports no immediate wake and shows the row's recorded wake", async () => {
       const { result, reads } = await verify([
         { state: "blocked", blockedOn: "external:condition", lastNudgeResult: "verified" },
       ], { destinationSession: "bob@rig", parked: true });
       expect(reads).toBe(1);
       expect(result).toMatchObject({ receiptSource: "terminal", outcome: "not-requested", wakeResult: "verified", claim: { observed: false } });
       expect(result.detail).toContain("This request sent no immediate terminal wake.");
-      expect(result.detail).toContain("Earlier wake and claim details are row history.");
-
-      const claimed = await verify([
-        { state: "in-progress", claimedAt: "2026-11-18T01:00:00.000Z", lastNudgeResult: "verified" },
-      ], { destinationSession: "bob@rig", parked: true });
-      expect(claimed.reads).toBe(1);
-      expect(claimed.result).toMatchObject({ receiptSource: "terminal", outcome: "not-requested", wakeResult: "verified", claim: { observed: true } });
-      expect(claimed.result.detail).toContain("Row history: this item was claimed at 2026-11-18T01:00:00.000Z");
+      expect(result.detail).toContain("Wake and claim details reflect the recorded row state.");
     });
 
     it("a parked create keeps its no-wake outcome when the verification read fails", async () => {
@@ -1129,6 +1122,35 @@ describe("rig queue CLI", () => {
       });
       expect(JSON.parse(logs.at(-1)!)).toHaveProperty("parkWarning", null);
       expect(calls.some((call) => call.method === "POST" && /\/update$/.test(call.path))).toBe(false);
+    });
+
+    it("create --verify reports a recorded claim when the timer fires between create and verification", async () => {
+      const id = "qitem-create-park-then-claim";
+      const claimedAt = "2026-11-18T01:00:01.000Z";
+      const row = { qitemId: id, sourceSession: STUB_SENDER, destinationSession: "bob@rig", body: "Wait", destinationClass: "pane-bound" };
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          ...row, state: "blocked", blockedOn: "external:condition", parkWarning: null,
+          createdAt: "2026-11-18T01:00:00.000Z",
+        } },
+        [`GET /api/queue/${id}`]: { status: 200, data: {
+          ...row, state: "in-progress", lastNudgeResult: "verified", claimedAt, pickup: { state: "working" },
+        } },
+      } });
+      await runQueueCreate(deps, [
+        "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait",
+        "--blocked-on", "external:condition", "--wake-after", "1s", "--verify", "--json",
+      ]);
+
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create");
+      expect(request?.body).toMatchObject({ wakeAfterSeconds: 1, nudge: false });
+      const { delivery } = JSON.parse(logs.at(-1)!);
+      expect(delivery).toMatchObject({
+        receiptSource: "terminal", outcome: "not-requested", wakeResult: "verified",
+        claim: { observed: true, claimedAt, pickup: "working" },
+      });
+      expect(delivery.detail).toContain("This request sent no immediate terminal wake. Wake and claim details reflect the recorded row state.");
+      expect(delivery.detail).toContain(`Recorded claim at ${claimedAt} (pickup working).`);
     });
 
     it("create --verify for a park leaves the park warning to the daemon", async () => {
