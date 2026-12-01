@@ -22,10 +22,6 @@ export const AFTER_BASIS_PI = "first_assistant_turn_prompt_tokens_after_compacti
 export interface CompactionObservation {
   observedAt: string;
   source: CompactionSource;
-  /** Claude: whether the report came from the seat's own native session ("own"), or its session couldn't be told
-   *  ("unknown": an id was missing when it was recorded, or the event predates the record; never inferred later). A
-   *  report from a helper session is never listed. Pi entries are the seat's own. */
-  attribution: "own" | "unknown";
   /** Each of tokensBefore, tokensAfter and windowTokens is unknown (null) on its own, never 0. */
   tokensBefore: number | null;
   /** The context window size of the reading `tokensBefore` came from (Claude's statusline); null when unknown. */
@@ -41,11 +37,8 @@ export interface OccupantCompactions {
   occupantGeneration: string | null;
   /** True for the occupant now sitting in the seat, including one a no-launch adoption continued. */
   current: boolean;
-  /** Reports confirmed as the seat's own. Not counted here: `unattributedCount`. */
+  /** Compactions observed for this occupant (a report from a helper session is not one). */
   count: number;
-  unattributedCount: number;
-  /** False when `count` is 0 but reports exist that were not confirmed as the seat's: the real number is unknown, not 0. */
-  countKnown: boolean;
   observations: CompactionObservation[];
 }
 
@@ -163,8 +156,8 @@ export function recordPiCompactions(db: Database, input: { nodeId: string | null
 }
 
 interface Reading { tokens_before: number | null; window_tokens: number | null; tokens_after: number | null; after_at: string | null; after_basis: string | null }
-const observation = (observedAt: string, source: CompactionSource, attribution: "own" | "unknown", r: Reading | undefined): CompactionObservation => ({
-  observedAt, source, attribution, tokensBefore: r?.tokens_before ?? null, windowTokens: r?.window_tokens ?? null,
+const observation = (observedAt: string, source: CompactionSource, r: Reading | undefined): CompactionObservation => ({
+  observedAt, source, tokensBefore: r?.tokens_before ?? null, windowTokens: r?.window_tokens ?? null,
   tokensAfter: r?.tokens_after ?? null, afterAt: r?.after_at ?? null, afterBasis: r?.tokens_after == null ? null : r.after_basis ?? null,
 });
 
@@ -184,14 +177,13 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
     const group = (gen: string | null): OccupantCompactions => {
       const key = isCurrent(gen) ? live : gen;
       let g = groups.get(key);
-      if (!g) groups.set(key, g = { occupantGeneration: key, current: key !== null && key === live, count: 0, unattributedCount: 0, countKnown: true, observations: [] });
+      if (!g) groups.set(key, g = { occupantGeneration: key, current: key !== null && key === live, count: 0, observations: [] });
       return g;
     };
     const add = (gen: string | null, o: CompactionObservation): void => {
       const g = group(gen);
       g.observations.push(o);
-      if (o.attribution === "own") g.count += 1; else g.unattributedCount += 1;
-      g.countKnown = !(g.count === 0 && g.unattributedCount > 0);
+      g.count += 1;
     };
     let helperSessionReports = 0;
     if (reader === "claude_session_start_compact") {
@@ -210,7 +202,7 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         const key = `${e.gen ?? ""}|${e.at}`; // a replay of one report is one compaction
         if (seen.has(key)) continue;
         seen.add(key);
-        add(e.gen, observation(e.at, reader, e.ownership === "own" ? "own" : "unknown", readings.get(e.seq)));
+        add(e.gen, observation(e.at, reader, readings.get(e.seq)));
       }
     } else {
       // Pi compactions arrive through the usage-facts pipeline, which is off unless the seat runs with it: without any
@@ -231,7 +223,7 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         // occupant. Boot unknown: it stays, under no known occupant.
         const boot = e.boot ? parseSqliteUtcMs(e.boot) : NaN;
         if (Number.isFinite(boot) && Date.parse(e.at) < boot) continue;
-        add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, "own", e));
+        add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, e));
       }
     }
     if (live !== null && !groups.has(live)) group(live);

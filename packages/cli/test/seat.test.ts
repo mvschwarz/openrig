@@ -331,14 +331,11 @@ describe("seat typing guard commands", () => {
     expect(await logs({ status: "known", reader: "pi_compaction_entry", lowerBound: bound,
       occupants: [{ occupantGeneration: "g1", current: true, count: 2 }] }))
       .toContain(`Observed compactions: current occupant 2 (lower bound: ${bound}); details in --json`);
-    // the current occupant is its own figure; earlier occupants and unconfirmed sessions stay apart
+    // the current occupant is its own figure; earlier occupants stay apart
     expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [
-      { occupantGeneration: "g2", current: true, count: 1, unattributedCount: 2 },
-      { occupantGeneration: "g1", current: false, count: 3 }, { occupantGeneration: null, current: false, count: 0, unattributedCount: 1, countKnown: false }] }))
-      .toContain("Observed compactions: current occupant 1 + 2 unconfirmed; earlier: 3 (occupant g1), unknown (1 unconfirmed) (occupant unknown); details in --json");
-    // no confirmed report but some unconfirmed: the count is unknown, never a plain 0
-    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", current: true, count: 0, unattributedCount: 4, countKnown: false }] }))
-      .toContain("Observed compactions: current occupant unknown (4 unconfirmed); details in --json");
+      { occupantGeneration: "g2", current: true, count: 1 },
+      { occupantGeneration: "g1", current: false, count: 3 }, { occupantGeneration: null, current: false, count: 0 }] }))
+      .toContain("Observed compactions: current occupant 1; earlier: 3 (occupant g1), none (occupant unknown); details in --json");
     expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", current: true, count: 0 }] }))
       .toContain("Observed compactions: current occupant none; details in --json");
     expect(await logs({ status: "unknown", reason: "codex_signal_not_confirmed" }))

@@ -42,7 +42,7 @@ interface SeatStatusResponse {
   /** #4219: compactions the runtime reported, by occupant; unknown for a runtime with no confirmed signal. */
   observed_compactions?: ({ status: "unknown"; reason: string } | { status: "known"; reader: string; lowerBound?: string;
     helperSessionReports?: number;
-    occupants: Array<{ occupantGeneration: string | null; current?: boolean; count: number; unattributedCount?: number; countKnown?: boolean }> }) & { managedAttemptContext?: { stage: string; detail: string } };
+    occupants: Array<{ occupantGeneration: string | null; current?: boolean; count: number }> }) & { managedAttemptContext?: { stage: string; detail: string } };
   /** #4003: launched by OpenRig, or adopted (claimed); absent from older daemons. */
   origin?: "launched" | "claimed" | null;
   current_occupant: string | null;
@@ -386,11 +386,7 @@ function printHuman(status: SeatStatusResponse): void {
   if (status.compaction) console.log(`Managed compaction (${status.compaction.stage}): ${status.compaction.detail}`);
   const observed = status.observed_compactions;
   if (observed?.status === "known") {
-    const part = (o: { count: number; unattributedCount?: number; countKnown?: boolean }) => {
-      const unconfirmed = o.unattributedCount ?? 0;
-      if (o.countKnown === false || (o.count === 0 && unconfirmed > 0)) return `unknown (${unconfirmed} unconfirmed)`;
-      return `${o.count === 0 ? "none" : o.count}${unconfirmed ? ` + ${unconfirmed} unconfirmed` : ""}`;
-    };
+    const part = (o: { count: number }) => (o.count === 0 ? "none" : String(o.count));
     const current = observed.occupants.find((o) => o.current), earlier = observed.occupants.filter((o) => !o.current);
     console.log(`Observed compactions: current occupant ${current ? part(current) : "unknown"}`
       + `${earlier.length ? `; earlier: ${earlier.map((o) => `${part(o)} (occupant ${o.occupantGeneration ?? "unknown"})`).join(", ")}` : ""}`
