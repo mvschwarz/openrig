@@ -14,7 +14,9 @@ import {
 } from "./native-process-lineage.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { isShellForeground } from "./shell-classifier.js";
-import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
+import { waitPaneDead, type PaneCutoverTiming } from "./pane-cutover.js";
+import { pinTerminal, signalChecked, type TerminalPin } from "./runtime-exit.js";
+import type { PaneTerminal, TmuxAdapter } from "../adapters/tmux.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
 import { readClaudeSeatTokenRef } from "./claude-seat-token.js";
@@ -85,7 +87,7 @@ export interface ClaudeRestartDeps {
   db: BetterSqlite3.Database;
   sessionRegistry: SessionRegistry;
   eventBus: EventBus;
-  tmux: InPlaceRestartTmux;
+  tmux: InPlaceRestartTmux & Pick<TmuxAdapter, "signalPaneRuntime"> & Partial<Pick<TmuxAdapter, "paneTerminal">>;
   claude: InPlaceClaudeLauncher;
   activity?: { getSeatState(nodeId: string): ArbitratedSeatState | null } | null;
   listProcesses?: NativeProcessLister;
@@ -161,11 +163,13 @@ export interface ClaudeRestartReport {
   oldProcess: { pid: number; startedAt: string | null };
   newProcess?: { pid: number; startedAt: string | null };
   paneHeld?: { option: "remain-on-exit"; value: "on"; previous: string | null; detail: string };
-  observedAfterStop?: { pane: "present" | "gone" | "unknown"; process: "running" | "exited" | "unknown"; detail: string };
+  observedAfterStop?: { pane: "present" | "gone" | "unknown"; process: "running" | "partial" | "exited" | "unknown"; detail: string };
   staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string };
   lastRestart?: { outcome: string; finishedAt: string };
   remainingStep?: string;
   recoveryCommand?: string;
+  /** How the original Claude was stopped: `forced` when it took KILL (or a process of its chain did). */
+  stop?: { path: "graceful" | "forced"; detail: string };
   couldNotSee: string[];
   notVerified: string[];
   warnings: string[];
@@ -213,6 +217,9 @@ interface Observed {
   configDir: string | null | undefined;
   executable: string;
   priorRemainOnExit: string | null;
+  /** The pane's terminal (its tmux session and server) as the plan read it: every signal of the stop is held to it. Null
+   *  when it couldn't be read; undefined when the adapter can't read one. */
+  terminal: PaneTerminal | null | undefined;
   launchShell?: string;
   /** What the relaunch's own launch record will say (#3766): the launcher, the file it selects and that file's version,
    *  with the file's identity when the version was read, so a file replaced before the launch isn't credited with it. */
@@ -357,22 +364,30 @@ export class ClaudeInPlaceRestart {
 
     let launched: HarnessLaunchResult;
     let held: ClaudeRestartReport["paneHeld"];
+    // Every signal below is held to the pane's terminal (its tmux session and server) as read now, and to the processes
+    // the plan observed, each re-read at its signal.
+    const terminal = observed.terminal;
+    if (terminal === null) {
+      return { ...report, outcome: "not_started", message: "Nothing was stopped: the pane's terminal (its tmux session and server) couldn't be read, so no signal could be held to it." };
+    }
+    const pin = terminal ? pinTerminal(this.deps.tmux as Pick<TmuxAdapter, "paneTerminal">, terminal) : undefined;
     if (report.paneShape === "shell_backed") {
       progress.stage = "stop";
       this.enterFence(target, progress, generation);
-      const stopped = await this.stopUnderShell(pane, panePid, observed.chain);
-      if (stopped === "running") {
-        return { ...report, outcome: "not_started", recoveryCommand, message: "Claude did not exit after TERM and KILL; nothing was restarted and the original process is still running." };
-      }
-      if (stopped === "shell_not_back") {
+      const stop = await this.stopClaude(observed, pin);
+      if (!stop.ok && !stop.signalled) return { ...report, outcome: "not_started", message: `Nothing was stopped: ${stop.failure}.` };
+      if (!stop.ok) return this.afterFailedStop(target, report, observed.chain, undefined, recoveryCommand, stop.failure, progress);
+      report.stop = { path: stop.path, detail: stop.detail };
+      const shell = await this.shellBack(pane, panePid);
+      if (shell === "shell_not_back") {
         return { ...report, outcome: "incomplete", recoveryCommand,
           remainingStep: `Check the pane (rig capture ${target.sessionName}); once its shell is back, resume with the recovery command. Nothing was retried. ${recoveryNote}`,
           message: "The original Claude exited (observed), but the pane's shell isn't back in the foreground, so no resume was typed." };
       }
-      if (stopped === "unknown") {
+      if (shell === "unknown") {
         return { ...report, outcome: "native_unknown", recoveryCommand, remainingStep: recoveryNote,
-          couldNotSee: [...report.couldNotSee, "whether the original Claude exited and the pane's shell is back in the foreground"],
-          message: "Signals were sent, but the pane could not be observed afterwards; no resume was attempted." };
+          couldNotSee: [...report.couldNotSee, "whether the pane's shell is back in the foreground"],
+          message: "The original Claude exited (observed), but the pane could not be observed afterwards; no resume was attempted." };
       }
       progress.stage = "resume";
       recordLaunch();
@@ -394,16 +409,19 @@ export class ClaudeInPlaceRestart {
       progress.paneHeld = held;
       progress.stage = "stop";
       this.enterFence(target, progress, generation);
-      const terminated = await terminatePaneInPlace(this.deps.tmux, pane, this.timing, "Claude");
-      if (!terminated.ok) return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, terminated.message, progress);
-      // The pane's own process is gone. A Claude it started (a launcher shim's child) may outlive it: the whole chain must
-      // be gone, each by pid and start time, before anything is respawned on this conversation.
-      const chainLeft = await this.stopChain(observed.chain);
-      if (chainLeft !== "gone") {
-        return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, chainLeft === "unknown"
-          ? "the pane's process exited, but whether every Claude it started did couldn't be read; nothing was respawned"
-          : `the pane's process exited, but the Claude it started (pid ${chainLeft.pid}) survived TERM and KILL; nothing was respawned`, progress,
-          "The Claude the pane started");
+      const stop = await this.stopClaude(observed, pin);
+      if (!stop.ok && !stop.signalled) {
+        // Nothing was signalled: the pane isn't held for a recovery that won't be needed.
+        const undo = await this.deps.tmux.restorePaneOption(pane, "remain-on-exit", observed.priorRemainOnExit);
+        progress.paneHeld = undo.ok ? undefined : held;
+        return { ...report, outcome: "not_started", ...(undo.ok ? {} : { paneHeld: held, warnings: [...report.warnings, `remain-on-exit could not be put back to ${observed.priorRemainOnExit ?? "unset"}: ${undo.message}`] }),
+          message: `Nothing was stopped: ${stop.failure}.` };
+      }
+      if (!stop.ok) return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, stop.failure, progress);
+      report.stop = { path: stop.path, detail: stop.detail };
+      // The whole chain is gone, the pane's own process with it: held by remain-on-exit, the pane is dead, for the respawn.
+      if (!await waitPaneDead(this.deps.tmux, pane, this.timing)) {
+        return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, "the original Claude exited, but the pane didn't read as dead; nothing was respawned", progress);
       }
       progress.stage = "respawn";
       recordLaunch();
@@ -516,6 +534,7 @@ export class ClaudeInPlaceRestart {
     // rotation started from (#1077).
     const rotation = claudeResumeRotation(row);
     const rows = await this.listProcesses();
+    const terminal = this.deps.tmux.paneTerminal ? await this.deps.tmux.paneTerminal(pane) : undefined;
     const panePid = await this.deps.tmux.getPanePid(pane);
     if (!panePid) return { ok: false, code: "pane_unverified", message: "The pane's process could not be read. Nothing was stopped." };
     const native = await verifyClaudePaneProcess({ target: pane, tmux: { getPanePid: async () => panePid }, listProcesses: async () => rows,
@@ -713,7 +732,7 @@ export class ClaudeInPlaceRestart {
       notVerified: NOT_VERIFIED,
       warnings,
     };
-    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit,
+    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
       ...(launchShell ? { launchShell } : {}),
       launchRecord: { launcher: launcher.launcher,
         launcherHow: !launcher.launcher ? `no launcher: ${launcher.detail}` : recorded?.launcher === launcher.launcher ? recorded.launcherHow
@@ -773,58 +792,76 @@ export class ClaudeInPlaceRestart {
     this.deps.hookBridge?.retireArm(target.seat.nodeId);
   }
 
-  /** After the pane's own process is gone: wait for every process of the chain to be gone too (each by pid and start
-   *  time), KILL any still running after the timeout, and wait again. A survivor's row, or "unknown" when the process
-   *  table couldn't be read. */
-  private async stopChain(chain: NativeProcessRow[]): Promise<"gone" | "unknown" | NativeProcessRow> {
-    const running = (rows: NativeProcessRow[]) => chain.filter((link) => rows.some((row) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null)));
-    const wait = async (): Promise<"gone" | "unknown" | NativeProcessRow> => {
+  /** #3766, the maintainer's item 5: stop the planned Claude and its chain (a launcher above it, a Claude a shim started
+   *  below it), in either pane shape, through checked signals (runtime-exit.ts `signalChecked`). TERM goes to the planned
+   *  Claude only while, re-read at the signal, the pane's own process is the one the plan read, every process of the chain
+   *  still runs (each by pid and start time) and the pane's terminal is unchanged. Then the whole chain must be gone; a
+   *  link still running after the timeout gets KILL, only while it is still that process. */
+  private async stopClaude(observed: Observed, pin: TerminalPin | undefined):
+    Promise<{ ok: true; path: "graceful" | "forced"; detail: string } | { ok: false; signalled: boolean; failure: string }> {
+    const pane = observed.report.pane;
+    const claude = observed.chain.find((link) => link.pid === observed.report.process.pid) ?? observed.chain[0]!;
+    const same = (row: NativeProcessRow, link: NativeProcessRow) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null) && row.state !== "Z";
+    const read = async (): Promise<NativeProcessRow[] | null> => { try { const rows = await this.listProcesses(); return rows.length ? rows : null; } catch { return null; } };
+    const running = (rows: NativeProcessRow[]) => observed.chain.filter((link) => rows.some((row) => same(row, link)));
+    const started = Date.now();
+    const seconds = () => `${((Date.now() - started) / 1000).toFixed(1)} s`;
+
+    const term = await signalChecked(this.deps.tmux, pane, claude.pid, "TERM", pin, async (resolved) => {
+      if (resolved !== pane || await this.deps.tmux.getPanePid(resolved) !== observed.panePid) return false;
+      const rows = await read();
+      return !!rows && running(rows).length === observed.chain.length;
+    });
+    if (!term.ok) return { ok: false, signalled: false, failure: term.why === "process"
+      ? "the pane's Claude, or the pane's own process, isn't the one the plan observed now (pid and start time, re-read at the signal)"
+      : term.message };
+
+    const wait = async (): Promise<NativeProcessRow[] | "gone" | null> => {
       const polls = Math.max(1, Math.ceil(this.timing.timeoutMs / this.timing.pollMs));
-      let last: "unknown" | NativeProcessRow = "unknown";
+      let last: NativeProcessRow[] | null = null;
       for (let i = 0; i <= polls; i++) {
-        const rows = await this.listProcesses();
-        if (rows.length) {
-          const left = running(rows);
-          if (!left.length) return "gone";
-          last = left[0]!;
-        }
+        const rows = await read();
+        if (rows) { last = running(rows); if (!last.length) return "gone"; }
         if (i < polls) await this.timing.sleep(this.timing.pollMs);
       }
       return last;
     };
+    const window = `${(this.timing.timeoutMs / 1000).toFixed(1)} s`;
     const first = await wait();
-    if (first === "gone") return first;
-    for (const link of running(await this.listProcesses())) await this.deps.tmux.signalPid(link.pid, "KILL");
-    return wait();
+    if (first === "gone") return { ok: true, path: "graceful", detail: `Claude exited on TERM in ${seconds()}.` };
+    if (first === null) return { ok: false, signalled: true, failure: "Claude was sent TERM, but its exit couldn't be checked: the process table couldn't be read" };
+    const killed: number[] = [];
+    for (const link of first) {
+      const kill = await signalChecked(this.deps.tmux, pane, link.pid, "KILL", pin, async () => {
+        const rows = await read();
+        return !!rows && rows.some((row) => same(row, link));
+      });
+      if (kill.ok) killed.push(link.pid);
+      else if (kill.why !== "process") return { ok: false, signalled: true, failure: `Claude didn't exit within ${window} of TERM, and KILL wasn't sent to pid ${link.pid}: ${kill.message}` };
+    }
+    const after = await wait();
+    if (after === "gone") {
+      return { ok: true, path: "forced", detail: `Claude didn't exit within ${window} of TERM; pid ${killed.join(", ")} ${killed.length === 1 ? "was" : "were"} killed.` };
+    }
+    if (after === null) return { ok: false, signalled: true, failure: `Claude was sent TERM and KILL, but its exit couldn't be checked: the process table couldn't be read` };
+    return { ok: false, signalled: true, failure: `pid ${after.map((link) => link.pid).join(", ")} survived TERM and KILL` };
   }
 
-  /** Shell-backed: TERM Claude's top process (never the pane's shell), KILL every process of its chain still running after
-   *  the timeout, then require the whole chain gone (each by pid and start time) and the shell back in the foreground.
-   *  "shell_not_back": the chain is gone, but the pane's foreground isn't its shell, so a typed resume can't go there. */
-  private async stopUnderShell(pane: string, panePid: number, chain: NativeProcessRow[]): Promise<"stopped" | "running" | "shell_not_back" | "unknown"> {
-    const top = chain[chain.length - 1]!;
-    const running = (rows: NativeProcessRow[]) => chain.filter((link) => rows.some((row) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null)));
-    const look = async (): Promise<"stopped" | "running" | "shell_not_back" | null> => {
-      const rows = await this.listProcesses();
-      if (rows.length === 0) return null;
-      if (running(rows).length) return "running";
-      const command = await this.deps.tmux.getPaneCommand(pane);
-      return command !== null && isShellForeground(command) && rows.some((row) => row.pid === panePid) ? "stopped" : "shell_not_back";
-    };
-    const wait = async () => {
-      const polls = Math.max(1, Math.ceil(this.timing.timeoutMs / this.timing.pollMs));
-      let last: Awaited<ReturnType<typeof look>> = null;
-      for (let i = 0; i <= polls; i++) {
-        last = await look();
+  /** Shell-backed, after the chain is gone: the pane's shell is back in the foreground (a typed resume can go there),
+   *  isn't ("shell_not_back"), or couldn't be read. */
+  private async shellBack(pane: string, panePid: number): Promise<"stopped" | "shell_not_back" | "unknown"> {
+    const polls = Math.max(1, Math.ceil(this.timing.timeoutMs / this.timing.pollMs));
+    let last: "stopped" | "shell_not_back" | "unknown" = "unknown";
+    for (let i = 0; i <= polls; i++) {
+      const rows = await Promise.resolve().then(() => this.listProcesses()).catch(() => [] as NativeProcessRow[]);
+      if (rows.length) {
+        const command = await this.deps.tmux.getPaneCommand(pane);
+        last = command !== null && isShellForeground(command) && rows.some((row) => row.pid === panePid) ? "stopped" : "shell_not_back";
         if (last === "stopped") return last;
-        if (i < polls) await this.timing.sleep(this.timing.pollMs);
       }
-      return last;
-    };
-    await this.deps.tmux.signalPid(top.pid, "TERM");
-    if (await wait() === "stopped") return "stopped";
-    for (const link of running(await this.listProcesses())) await this.deps.tmux.signalPid(link.pid, "KILL");
-    return (await wait()) ?? "unknown";
+      if (i < polls) await this.timing.sleep(this.timing.pollMs);
+    }
+    return last;
   }
 
   private async verifyReplacement(target: ClaudeRestartTarget, report: ClaudeRestartReport, pinned: ClaudeLaunchedProcess | null,
@@ -890,18 +927,26 @@ export class ClaudeInPlaceRestart {
   /** `chain`: every process of the pane's Claude chain, from the pane's own process to Claude. It counts as exited only when
    *  each one is gone (by pid and start time): a launcher shim can exit and leave the Claude it started running. */
   private async afterFailedStop(target: ClaudeRestartTarget, report: ClaudeRestartReport, chain: NativeProcessRow[],
-    held: NonNullable<ClaudeRestartReport["paneHeld"]>, recoveryCommand: string, failure: string, progress: Progress,
+    held: ClaudeRestartReport["paneHeld"], recoveryCommand: string, failure: string, progress: Progress,
     subject = "The original Claude"): Promise<ClaudeRestartReport> {
-    const { pane: paneState, process: processState } = await observeAfterStop(this.deps.tmux, this.listProcesses, target.sessionName, report.pane, chain);
-    const observedAfterStop = { pane: paneState, process: processState, detail: `pane ${paneState}, original Claude ${processState}` } as const;
+    const { pane: paneState, process: processState, alive } = await observeAfterStop(this.deps.tmux, this.listProcesses, target.sessionName, report.pane, chain);
+    const observedAfterStop = { pane: paneState, process: processState,
+      detail: `pane ${paneState}, original Claude ${processState === "partial" ? "partly running (a process of its chain exited, another still runs)" : processState}` } as const;
     const paneHeld = paneState === "gone" ? undefined : held;
-    progress.paneHeld = paneHeld;
+    if (held) progress.paneHeld = paneHeld;
     const base = { ...report, recoveryCommand, observedAfterStop, ...(paneHeld ? { paneHeld } : {}) };
     if (processState === "running" && paneState === "present") return { ...base, outcome: "not_started", message: `${subject} is still running (observed): ${failure}` };
     if (processState === "exited") {
       return { ...base, outcome: "incomplete",
         remainingStep: paneState === "gone" ? "The seat's pane is gone and nothing replaced it. Resume the conversation in a new pane for this seat with the recovery command." : "Resolve the pane, then resume with the recovery command. Nothing was retried.",
         message: `${subject} exited (observed), but the resume was not started: ${failure}` };
+    }
+    if (processState === "partial") {
+      // Part of the chain still runs, a Claude among it perhaps: no resume is offered beside it (the maintainer's item 9).
+      const { recoveryCommand: _beside, ...rest } = base;
+      return { ...rest, outcome: "native_unknown", couldNotSee: [...report.couldNotSee, `the seat's state after the stop (${observedAfterStop.detail})`],
+        remainingStep: `Process ${alive.join(", ")} of the original Claude's chain still ${alive.length === 1 ? "runs" : "run"}. Check the pane (rig capture ${target.sessionName}) and stop ${alive.length === 1 ? "it" : "them"} before resuming the conversation: a resume beside a running Claude puts two on it. Nothing was retried.`,
+        message: `The stop did not complete as expected and the seat's state is not fully known: ${failure}` };
     }
     return { ...base, outcome: "native_unknown", couldNotSee: [...report.couldNotSee, `the seat's state after the stop (${observedAfterStop.detail})`],
       message: `The stop did not complete as expected and the seat's state is not fully known: ${failure}` };

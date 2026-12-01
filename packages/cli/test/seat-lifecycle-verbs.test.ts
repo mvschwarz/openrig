@@ -778,7 +778,7 @@ describe("#3766 rig seat restart --keep-conversation, Claude seats", () => {
   it("shows the plan, then sends the run with that plan's fingerprint, once", async () => {
     const calls: Array<{ path: string; body: unknown }> = [];
     const deps = sequenced([{ status: 400, data: { ok: false, code: "plan_required", message: "m", plan: plan() } },
-      { status: 200, data: plan({ outcome: "restarted", message: "Restarted in place." }) }], calls);
+      { status: 200, data: plan({ outcome: "restarted", message: "Restarted in place.", stop: { path: "forced", detail: "Claude didn't exit within 10.0 s of TERM; pid 201 was killed." } }) }], calls);
     const output = await captureLogs(() => makeCommand(deps).parseAsync([
       "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "new claude"]).then(() => undefined));
     expect(calls).toEqual([
@@ -791,6 +791,7 @@ describe("#3766 rig seat restart --keep-conversation, Claude seats", () => {
     expect(text).toContain("Not carried: --future.");
     expect(text).toContain("  - unknown: the installation's launcher (reconstructed)");
     expect(text).toContain("restarted: dev.claude@r");
+    expect(text).toContain("Stop: forced. Claude didn't exit within 10.0 s of TERM; pid 201 was killed.");
     expect(output.exitCode).toBeUndefined();
   });
 

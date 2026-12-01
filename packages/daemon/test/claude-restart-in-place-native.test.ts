@@ -432,13 +432,17 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     expect(plan.status, JSON.stringify(plan.body)).toBe(200);
     const { value: result, max } = await maxConcurrentClaudes(post("restart", { reason: `native shim survivor ${shape}`, fingerprint: plan.body.fingerprint }));
     expect(result.status, JSON.stringify(result.body)).toBe(200);
-    expect(result.body, JSON.stringify(result.body)).toMatchObject({ ok: true, outcome: "not_started" });
+    // The shim is gone and its Claude still runs: part of the chain stopped, so native_unknown (not "nothing was stopped"),
+    // naming the Claude to stop first, and no resume is offered beside it.
+    expect(result.body, JSON.stringify(result.body)).toMatchObject({ ok: true, outcome: "native_unknown",
+      observedAfterStop: { pane: "present", process: "partial" }, remainingStep: expect.stringMatching(new RegExp(`^Process ${oldClaude} of the original Claude's chain still runs\\.`)) });
+    expect(result.body).not.toHaveProperty("recoveryCommand");
     if (shape === "direct_native") expect(result.body.paneHeld, "the pane is left held for recovery").toMatchObject({ option: "remain-on-exit", value: "on" });
     expect(withheld.length, "KILL was sent (withheld here)").toBeGreaterThan(0);
     expect(max, "never two Claudes").toBeLessThanOrEqual(1);
     expect(stubPids(), "the shim's Claude still runs, and nothing replaced it").toEqual([oldClaude]);
     expect(processTable().filter((row) => startsWith(row.args, stub)), "no new launcher was started").toHaveLength(0);
-    expect(events().map((e) => [e.type, e.outcome ?? null])).toEqual([["seat.restart_in_place_started", null], ["seat.restart_in_place_finished", "not_started"]]);
+    expect(events().map((e) => [e.type, e.outcome ?? null])).toEqual([["seat.restart_in_place_started", null], ["seat.restart_in_place_finished", "native_unknown"]]);
   }, 90_000);
 
   it.each(["shell_backed", "direct_native"] as const)("%s: a Claude that survives TERM and KILL is not restarted, and the seat still plans on its kept rotation proof", async (shape) => {

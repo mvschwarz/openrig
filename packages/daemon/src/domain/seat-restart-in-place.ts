@@ -165,7 +165,7 @@ export interface InPlaceRestartReport {
   processLimits?: SeatProcessLimitsNotice;
   paneHeld?: { option: "remain-on-exit"; value: "on"; previous: string | null; detail: string };
   /** After a failed direct-native stop or respawn: the pane and the original process, as observed. */
-  observedAfterStop?: { pane: "present" | "gone" | "unknown"; process: "running" | "exited" | "unknown"; detail: string };
+  observedAfterStop?: { pane: "present" | "gone" | "unknown"; process: "running" | "partial" | "exited" | "unknown"; detail: string };
   /** A restart of this seat that started under an earlier daemon run and never recorded a result. */
   staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string };
   /** The seat's latest recorded in-place restart result, if any. */
@@ -730,7 +730,7 @@ export class CodexInPlaceRestart {
   private async afterFailedStop(target: InPlaceRestartTarget, report: InPlaceRestartReport, observed: Observed,
     held: NonNullable<InPlaceRestartReport["paneHeld"]>, recoveryCommand: string, failure: string, progress: RestartProgress): Promise<InPlaceRestartReport> {
     const seen = await this.observeAfterStop(target.sessionName, report.pane, observed.codexPid, observed.codexStartedAt);
-    const observedAfterStop = { ...seen, detail: `pane ${seen.pane}, original Codex ${seen.process}` };
+    const observedAfterStop = { pane: seen.pane, process: seen.process, detail: `pane ${seen.pane}, original Codex ${seen.process}` };
     const paneHeld = seen.pane === "gone" ? undefined : held;
     progress.paneHeld = paneHeld;
     const base = { ...report, recoveryCommand, observedAfterStop, ...(paneHeld ? { paneHeld } : {}) };
@@ -751,7 +751,7 @@ export class CodexInPlaceRestart {
   }
 
   private async observeAfterStop(sessionName: string, pane: string, pid: number, startedAt: string | null):
-    Promise<{ pane: "present" | "gone" | "unknown"; process: "running" | "exited" | "unknown" }> {
+    Promise<{ pane: "present" | "gone" | "unknown"; process: "running" | "partial" | "exited" | "unknown"; alive: number[] }> {
     return observeAfterStop(this.deps.tmux, this.listProcesses, sessionName, pane, [{ pid, startedAt }]);
   }
 
@@ -1354,11 +1354,11 @@ export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenS
 }
 
 /** #3766, shared by both in-place restarters: the seat after a stop that didn't complete. The pane by id; the process
- *  chain by pid and start time, running while any of its links still runs (a launcher can exit and leave the runtime it
- *  started). An empty or failed process read is unknown. */
+ *  chain by pid and start time: running while every link still runs, exited once none does, partial between (a launcher
+ *  can exit and leave the runtime it started). An empty or failed process read is unknown. */
 export async function observeAfterStop(tmux: Pick<InPlaceRestartTmux, "listPanes">, listProcesses: () => NativeProcessRow[] | Promise<NativeProcessRow[]>,
   sessionName: string, pane: string, links: Array<{ pid: number; startedAt?: string | null }>):
-  Promise<{ pane: "present" | "gone" | "unknown"; process: "running" | "exited" | "unknown" }> {
+  Promise<{ pane: "present" | "gone" | "unknown"; process: "running" | "partial" | "exited" | "unknown"; alive: number[] }> {
   let paneState: "present" | "gone" | "unknown";
   try {
     paneState = (await tmux.listPanes(sessionName)).some((candidate) => candidate.id === pane) ? "present" : "gone";
@@ -1366,7 +1366,7 @@ export async function observeAfterStop(tmux: Pick<InPlaceRestartTmux, "listPanes
     paneState = /can't find|not found|no such/i.test((error as Error).message) ? "gone" : "unknown";
   }
   const rows = await Promise.resolve().then(() => listProcesses()).catch(() => [] as NativeProcessRow[]);
-  const processState = rows.length === 0 ? "unknown"
-    : rows.some((row) => links.some((link) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null))) ? "running" : "exited";
-  return { pane: paneState, process: processState };
+  const alive = links.filter((link) => rows.some((row) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null))).map((link) => link.pid);
+  const processState = rows.length === 0 ? "unknown" : alive.length === links.length ? "running" : alive.length === 0 ? "exited" : "partial";
+  return { pane: paneState, process: processState, alive: rows.length === 0 ? [] : alive };
 }

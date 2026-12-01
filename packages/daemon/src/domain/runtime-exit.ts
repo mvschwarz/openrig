@@ -217,6 +217,28 @@ export async function exitPaneRuntime(tmux: RuntimeExitTmux, input: RuntimeExitI
   return { state: "still_running", detail: `${name} was still running after ${sent} and KILL.${because}` };
 }
 
+/** #3766: one signal to a process observed earlier, through the delivery guard (`signalPaneRuntime`): sent only while
+ *  `still(pane)` holds, re-read at the signal for the pane the guard resolved, and the pane's terminal is still the pinned
+ *  one. A pin that couldn't be read (null) sends nothing; no pin (undefined) checks the process alone. */
+export async function signalChecked(tmux: Pick<TmuxAdapter, "signalPaneRuntime">, inputTarget: string, pid: number, signal: "TERM" | "KILL",
+  pin: TerminalPin | null | undefined, still: (pane: string) => Promise<boolean>): Promise<{ ok: true } | { ok: false; why: "process" | "terminal_changed" | "terminal_unread"; message: string }> {
+  if (pin === null) return { ok: false, why: "terminal_unread", message: "the pane's terminal (its tmux session and server) couldn't be read" };
+  // Set inside the adapter's callback: why its check didn't hold.
+  const refused: { why: "process" | "terminal_changed" | "terminal_unread" } = { why: "process" };
+  const result = await tmux.signalPaneRuntime(inputTarget, pid, signal, async (pane) => {
+    if (!await still(pane)) { refused.why = "process"; return false; }
+    if (!pin) return true;
+    const reading = await pin.read(pane);
+    if (reading === "same") return true;
+    refused.why = reading === "changed" ? "terminal_changed" : "terminal_unread";
+    return false;
+  });
+  if (result.ok) return { ok: true };
+  const why = refused.why;
+  return { ok: false, why, message: why === "terminal_changed" ? "the pane is no longer in the tmux session and server it was first read in"
+    : why === "terminal_unread" ? "the pane's terminal couldn't be read just before the signal" : sentence(result.message) };
+}
+
 /** Why the check before an agent effect didn't hold. */
 type CheckFailure = "process" | "terminal_changed" | "terminal_unread";
 

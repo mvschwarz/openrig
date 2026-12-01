@@ -2474,6 +2474,8 @@ function printClaudeRestartReport(data: Record<string, unknown>): void {
   if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}.`);
   const held = data["paneHeld"] as { detail: string } | undefined;
   if (held) console.log(`Pane held (remain-on-exit on): ${held.detail}`);
+  const stop = data["stop"] as { path: string; detail: string } | undefined;
+  if (stop) console.log(`Stop: ${stop.path === "forced" ? "forced" : "graceful"}. ${stop.detail}`);
   const seen = data["observedAfterStop"] as { detail: string } | undefined;
   if (seen) console.log(`Observed after the stop: ${seen.detail}.`);
   if (data["remainingStep"]) console.log(`Remaining step: ${String(data["remainingStep"])}`);

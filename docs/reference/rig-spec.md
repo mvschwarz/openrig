@@ -1115,9 +1115,12 @@ are left for the person.
 **The stop and the hook fence.**
 - Before stopping Claude, OpenRig clears the seat's hook-bridge arm and fences the seat's bridge and identity
   recorder.
-- It stops only the verified Claude process: TERM, then KILL after a timeout. Then it resumes the exact conversation ID
-  once in the same pane (typed into the pane's shell, or by respawning a pane that ran Claude directly), and doesn't
-  retry.
+- It stops only the verified Claude process and its chain (a launcher above it, a Claude a launcher started below it):
+  TERM to Claude, then KILL to any process of the chain still running after a timeout. Each signal is checked when it
+  is sent: the first only while the pane, its terminal (tmux session and server) and every process of the chain are
+  the ones the plan read; each KILL only while its process is still that process (PID and start time). The result's
+  `stop` says whether it was `graceful` or `forced` (KILL). Then it resumes the exact conversation ID once in the same
+  pane (typed into the pane's shell, or by respawning a pane that ran Claude directly), and doesn't retry.
 - Once the replacement's process (PID and start time) is recorded, only hooks from that process arm, poll, ack or
   record the session's identity. A hook from the old process, arriving late, is refused. Sends stay typed until the
   new process's waiter arms.
@@ -1127,6 +1130,8 @@ are left for the person.
 recovery command where one applies:
 - `not_started`: nothing was stopped and the original still runs, so there's no recovery command: running one beside it
   would put a second Claude on the conversation.
+- A stop that ended only part of the chain (a launcher gone, the Claude it started still running) is `native_unknown`,
+  with no recovery command: `remainingStep` names the processes still running, to stop before resuming.
 - `incomplete`: it exited, but the resume wasn't proven; the pane may be held for recovery.
 - `native_unknown`: what happened couldn't be observed. When the resume started but the process in the pane couldn't be
   proven to be the replacement, there's no recovery command: look at the pane (`rig capture <seat>`) first.

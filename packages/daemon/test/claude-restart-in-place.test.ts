@@ -68,6 +68,11 @@ interface WorldOptions {
   shim?: boolean;
   /** Direct, under a shim: the Claude the shim started ignores TERM and KILL. */
   shimChildSurvives?: boolean;
+  /** Between the plan's observation and the stop's first signal (the command is built then): the pane's Claude becomes
+   *  another process with the same pid (`process`), or the pane moves to another tmux session or server (`terminal`). */
+  changesBeforeStop?: "process" | "terminal";
+  /** The pane's terminal can't be read. */
+  terminalUnreadable?: boolean;
   /** The running Claude has children whose arguments mention claude without being Claude: the bridge's hook waiter and a
    *  plugin's MCP server under ~/.claude. A signal never reaches them, as a stop never signals them. */
   claudeChildren?: boolean;
@@ -200,8 +205,10 @@ function world(options: WorldOptions = {}) {
     }
   };
 
+  let terminal = { sessionName: SEAT, sessionId: "$1", server: { pid: "4242", start: "1760000000" } };
   const tmux = {
     probeSession: async () => ({ state: "present" as const }),
+    paneTerminal: async () => options.terminalUnreadable ? null : terminal,
     listPanes: async (session: string) => {
       if (stopped) paneChecked = true;
       return session === SEAT ? [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }] : [];
@@ -210,16 +217,18 @@ function world(options: WorldOptions = {}) {
     getPaneCommand: async () => paneCommand,
     getDefaultShell: async () => "/bin/bash",
     getSessionEnv: async () => undefined,
-    signalPid: async (pid: number, signal: string): Promise<TmuxResult> => {
-      calls.push(`signalPid ${pid} ${signal}`);
-      if (options.shimChildSurvives && pid === 101) return { ok: true };
-      if (!options.ignoresSignals) { rows = rows.filter((row) => row.pid !== pid); if (!options.shellNotBack) paneCommand = "bash"; stopped = true; }
-      return { ok: true };
-    },
-    signalPaneProcess: async (_pane: string, signal: string): Promise<TmuxResult> => {
-      calls.push(`signalPaneProcess ${signal}`);
-      // A shim's TERM ends the shim only: the Claude it started keeps running until it's signalled itself.
-      if (!options.ignoresSignals) { rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => row.pid === 101 || row.pid === 700 || row.pid === 701), ...siblingRows]; dead = true; stopped = true; }
+    // Every signal of the stop: the guard resolves the seat's pane (%1), the restart's check runs there, then the kill.
+    signalPaneRuntime: async (_target: string, pid: number, signal: string, still: (pane: string) => Promise<boolean>): Promise<TmuxResult> => {
+      if (!await still("%1")) { calls.push(`refused ${pid} ${signal}`); return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane %1; nothing was signalled.` } as TmuxResult; }
+      calls.push(`signal ${pid} ${signal}`);
+      stopped = true;
+      // A shim's Claude (101) that ignores signals, or a Claude that ignores them all.
+      if (options.ignoresSignals || (options.shimChildSurvives && pid === 101)) return { ok: true };
+      rows = rows.filter((row) => row.pid !== pid);
+      if (shape === "shell_backed") { if (!options.shellNotBack) paneCommand = "bash"; }
+      else if (pid === 100) dead = true; // the pane's own process: held by remain-on-exit, the pane is dead
+      // Another process (sshd) keeps the table from reading empty.
+      if (!rows.some((row) => row.pid === 900)) rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows];
       return { ok: true };
     },
     isPaneDead: async () => dead,
@@ -248,6 +257,11 @@ function world(options: WorldOptions = {}) {
       return options.selection ?? { hookBridge: { on: false }, statusLine: { value: null } };
     },
     async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[]; configDir: string | null | undefined }) {
+      if (options.changesBeforeStop === "process") {
+        const verifiedPid = shape === "shell_backed" ? 200 : 100;
+        rows = rows.map((row) => row.pid === verifiedPid ? { ...row, startedAt: LATER } : row);
+      }
+      if (options.changesBeforeStop === "terminal") terminal = { ...terminal, sessionId: "$7" };
       builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}) });
       launchGenerations.push(["build", binding.launchGeneration]);
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [] };
@@ -663,10 +677,10 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     // One exact-id resume, built from the running launch.
     expect(w.builds).toEqual([{ resumeToken: TOKEN, executable: CLAUDE, args: ["--model", "opus", "--permission-mode", "auto"], configDir: "/home/u/.claude-seat" }]);
     if (shape === "shell_backed") {
-      expect(effects(w.calls)).toEqual(["signalPid 200 TERM", `send exec ${CLAUDE} --model opus --permission-mode auto --resume ${TOKEN}`]);
+      expect(effects(w.calls)).toEqual(["signal 200 TERM", `send exec ${CLAUDE} --model opus --permission-mode auto --resume ${TOKEN}`]);
     } else {
       // The restart holds the pane, then the shared cutover sets it again before its signal (as for Codex).
-      expect(effects(w.calls)).toEqual(["remain-on-exit on", "remain-on-exit on", "signalPaneProcess TERM", `respawn exec ${CLAUDE} --model opus --permission-mode auto --resume ${TOKEN}`,
+      expect(effects(w.calls)).toEqual(["remain-on-exit on", "signal 100 TERM", `respawn exec ${CLAUDE} --model opus --permission-mode auto --resume ${TOKEN}`,
         "verifyRestartInPane", "restore remain-on-exit null"]);
     }
     // Same occupant: no new session row, the stored conversation unchanged.
@@ -714,27 +728,54 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
 });
 
 describe("rig seat restart --keep-conversation, Claude: the stop", () => {
+  for (const shape of ["shell_backed", "direct_native"] as const) {
+    it(`${shape}: a pane whose Claude changed after the plan's observation, before the TERM, gets no signal: not started`, async () => {
+      for (const change of ["process", "terminal"] as const) {
+        const w = world({ shape, changesBeforeStop: change });
+        const result = await planThenRun(w);
+        expect(result, change).toMatchObject({ outcome: "not_started", message: expect.stringMatching(/^Nothing was stopped: /) });
+        expect(result, change).not.toHaveProperty("recoveryCommand");
+        expect(w.calls.filter((call) => call.startsWith("signal ")), change).toEqual([]);
+        expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send ")), change).toBe(false);
+        if (shape === "direct_native") expect(w.calls, change).toContain("restore remain-on-exit null");
+      }
+    });
+
+    it(`${shape}: a pane whose terminal can't be read is left alone`, async () => {
+      const w = world({ shape, terminalUnreadable: true });
+      expect(await planThenRun(w)).toMatchObject({ outcome: "not_started", message: expect.stringMatching(/terminal .* couldn't be read/) });
+      expect(w.calls.filter((call) => call.startsWith("signal ") || call.startsWith("remain-on-exit"))).toEqual([]);
+    });
+  }
+
   it("under a launcher shim that spawns Claude, waits for the Claude too (KILL) before resuming: never two on one conversation", async () => {
     const w = world({ shim: true });
-    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
-    expect(effects(w.calls).slice(0, 2)).toEqual(["signalPid 200 TERM", "signalPid 201 KILL"]);
+    // The stop is named forced: the Claude the shim started took KILL.
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", stop: { path: "forced", detail: expect.stringMatching(/pid 201 was killed/) } });
+    expect(effects(w.calls).slice(0, 2)).toEqual(["signal 200 TERM", "signal 201 KILL"]);
     expect(w.runningAtDispatch).toEqual([[]]);
   });
 
   it("direct: under a launcher shim, the Claude it started is gone too (KILL) before the respawn: never two on one conversation", async () => {
     const w = world({ shape: "direct_native", shim: true });
-    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
-    const kill = w.calls.indexOf("signalPid 101 KILL");
-    expect(kill).toBeGreaterThan(w.calls.indexOf("signalPaneProcess TERM"));
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", stop: { path: "forced", detail: expect.stringMatching(/pid 101 was killed/) } });
+    const kill = w.calls.indexOf("signal 101 KILL");
+    expect(kill).toBeGreaterThan(w.calls.indexOf("signal 100 TERM"));
     expect(kill).toBeLessThan(w.calls.findIndex((call) => call.startsWith("respawn ")));
     expect(w.runningAtDispatch).toEqual([[]]);
   });
 
-  it("direct: a Claude the shim started that survives TERM and KILL is reported, nothing is respawned, and the proof is kept", async () => {
+  it("direct: a Claude the shim started that survives TERM and KILL is reported (the chain partly stopped), nothing is respawned, and the proof is kept", async () => {
     const w = world({ shape: "direct_native", shim: true, shimChildSurvives: true, storedByRotation: true });
     const before = w.resumeRow();
-    expect(await planThenRun(w)).toMatchObject({ outcome: "not_started", message: expect.stringMatching(/^The Claude the pane started is still running .*pid 101/),
-      observedAfterStop: { pane: "present", process: "running" }, paneHeld: { option: "remain-on-exit" } });
+    // The shim (100) is gone and its Claude (101) still runs: not "nothing was stopped" (the maintainer's item 9), and no
+    // resume is offered beside the Claude still running.
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "native_unknown", message: expect.stringMatching(/pid 101 survived TERM and KILL/),
+      observedAfterStop: { pane: "present", process: "partial" }, paneHeld: { option: "remain-on-exit" },
+      remainingStep: expect.stringMatching(/^Process 101 of the original Claude's chain still runs\./) });
+    expect(result).not.toHaveProperty("recoveryCommand");
+    expect(w.calls.filter((call) => call.startsWith("signal "))).toEqual(["signal 100 TERM", "signal 101 KILL"]);
     expect(w.calls.some((call) => call.startsWith("respawn "))).toBe(false);
     expect(w.resumeRow()).toEqual(before);
   });
@@ -878,9 +919,8 @@ describe("rig seat restart --keep-conversation, Claude: requests and the journal
     // The shim exits; its Claude (101) keeps running. The chain's wait can't read the process table; the next read can.
     const w = world({ shape: "direct_native", shim: true, unreadableUntilPaneCheck: true });
     const result = await planThenRun(w);
-    expect(result, JSON.stringify(result)).toMatchObject({ outcome: "not_started", observedAfterStop: { pane: "present", process: "running" },
-      message: expect.stringMatching(/^The Claude the pane started is still running/) });
-    expect(result).not.toHaveProperty("remainingStep");
+    expect(result, JSON.stringify(result)).toMatchObject({ outcome: "native_unknown", observedAfterStop: { pane: "present", process: "partial" },
+      remainingStep: expect.stringMatching(/^Process 101 of the original Claude's chain still runs\./) });
     expect(result, "no resume offered while it runs").not.toHaveProperty("recoveryCommand");
     expect(w.calls.some((call) => call.startsWith("respawn "))).toBe(false);
   });
