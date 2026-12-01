@@ -1761,6 +1761,8 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           verify,
           force,
           waitForIdleMs,
+          // On a registered host, the caller's conversation isn't on that daemon's host: its receipt offers no queue create.
+          ...(target.remote ? { fromAnotherHost: true } : {}),
         }, waitForIdleRequestOptions(waitForIdleMs));
         return mapResult(res);
       } catch (err) {

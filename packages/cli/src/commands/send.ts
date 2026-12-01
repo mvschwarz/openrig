@@ -8,7 +8,7 @@ import { getDaemonStatus, getDaemonUrl, fetchSelfHostId, resolveOriginSelfHostId
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, type HttpHostEntry } from "../host-registry.js";
-import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
+import { runCrossHostCommand, SEND_FROM_ANOTHER_HOST_ENV, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure, emitRemoteHttpFailure } from "../cross-host-cli-helpers.js";
 import { resolveCrossHostTarget } from "../cross-host-target.js";
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
@@ -317,6 +317,7 @@ or join this shell to a seat so its sends carry the seat's name
 A message creates no task and no return route. To hand a seat work from your own
 conversation, so its questions come back to it, create a queue task instead:
   rig queue create --destination <seat> --return-route auto --summary "<the goal in a sentence>" --body-file <file>
+A task created on another host (--host) doesn't bring the seat's questions back here.
 
 The two-step send pattern (paste text, wait, submit Enter) is handled
 automatically. A typed message to a Claude Code seat counts as sent when Claude
@@ -579,6 +580,8 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
           session, text: outboundText, exactText: raw ? undefined : payload, verify: opts.verify, force: opts.force, waitForIdleMs,
           dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
           ...(opts.urgent ? { urgent: true } : {}),
+          // Run by `rig send --host` over SSH for a caller on another host, which reads this receipt there.
+          ...(process.env[SEND_FROM_ANOTHER_HOST_ENV] === "1" ? { fromAnotherHost: true } : {}),
         }, transportRequestOptions(waitForIdleMs));
       } catch (err) {
         if (err instanceof DaemonConnectionError) {
@@ -935,7 +938,8 @@ async function runCrossHostSend(
   // remote's rig derives the ORIGIN identity from its env (the shipped derivation path), not its own
   // seat. --from STAYS on argv above (a pre-I4 remote still reads origin from it; the argv removal is a
   // separate P23-D1-gated increment). Same triple for both, composed once above.
-  const result = await runner(host, argv, originTriple ? { originTriple } : {});
+  // The remote `rig send` tells its daemon the caller is on this host, where its receipt is printed.
+  const result = await runner(host, argv, { ...(originTriple ? { originTriple } : {}), fromAnotherHost: true });
 
   if (opts.json) {
     console.log(JSON.stringify({
@@ -959,11 +963,12 @@ async function runCrossHostSend(
  * OPR.0.4.6.MH4 C1 — cross-host send over http, CLI-DIRECT to the remote
  * daemon's shipped POST /api/transport/send (zero daemon-side changes).
  * Wrap parity BY CONSTRUCTION: the body is built exactly as the LOCAL path
- * builds it (same wrapSendBody call, same fields), so the remote daemon
- * receives what its own local CLI would post. `actorSession` is the local
- * sender verbatim — honest provenance; unknown on the remote it degrades to
- * the shipped non-blocking advisory, never a refusal. `--verify` prints the
- * REMOTE route's verified/outcome verbatim (remote-authoritative, never
+ * builds it (same wrapSendBody call, same fields, plus `fromAnotherHost`),
+ * so the remote daemon receives what its own local CLI would post.
+ * `actorSession` is the local sender verbatim — honest provenance; unknown
+ * on the remote it degrades to the shipped non-blocking advisory, never a
+ * refusal. `--verify` prints the REMOTE route's verified/outcome verbatim
+ * (remote-authoritative, never
  * locally synthesized). Deadline: SEND_RESPONSE_TIMEOUT_MS, plus waitForIdleMs
  * when --wait-for-idle. A send that may have arrived reads as unconfirmed.
  *
@@ -1009,6 +1014,8 @@ async function runHttpHostSend(
     session, text: outboundText, exactText: raw ? undefined : text, verify: opts.verify, force: opts.force, waitForIdleMs,
     dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
     ...(opts.urgent ? { urgent: true } : {}),
+    // The caller's conversation is on this host, not the remote's: an unsigned send's receipt there offers no queue create.
+    fromAnotherHost: true,
   }, deps, { timeoutMs: (waitForIdleMs ?? 0) + SEND_RESPONSE_TIMEOUT_MS });
 
   // A send that may have reached the remote is unconfirmed, not unreachable: it may have been delivered, and a

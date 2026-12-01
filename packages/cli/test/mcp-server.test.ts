@@ -1480,6 +1480,7 @@ describe("MCP Server", () => {
     await setup({ post: postFn });
     const result = await mcpClient.callTool({ name: "rig_send", arguments: { session: "team-unrouted", text: "Build the login page" } });
     expect(postFn.mock.calls[0]?.[2]).toBeUndefined();
+    expect(postFn.mock.calls[0]?.[1]).not.toHaveProperty("fromAnotherHost");
     expect(result.isError).toBeUndefined();
     const parsed = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
     expect(parsed.submission).toBe("unconfirmed");
@@ -2009,11 +2010,12 @@ describe("MCP host routing", () => {
   }
 
   /** A remote client whose real request pipeline runs, recording each call's path and headers. */
-  function recordingRemote(url = "http://127.0.0.1:17433"): { client: DaemonClient; calls: Array<{ path: string; headers: Record<string, string> }> } {
-    const calls: Array<{ path: string; headers: Record<string, string> }> = [];
+  function recordingRemote(url = "http://127.0.0.1:17433"): { client: DaemonClient; calls: Array<{ path: string; headers: Record<string, string>; body?: unknown }> } {
+    const calls: Array<{ path: string; headers: Record<string, string>; body?: unknown }> = [];
     const client = new DaemonClient(url, {
       fetchImpl: (async (input: string | URL, init?: RequestInit) => {
-        calls.push({ path: new URL(String(input)).pathname, headers: Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>)) });
+        calls.push({ path: new URL(String(input)).pathname, headers: Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>)),
+          ...(typeof init?.body === "string" ? { body: JSON.parse(init.body) } : {}) });
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
       }) as unknown as typeof fetch,
     });
@@ -2174,6 +2176,8 @@ describe("MCP host routing", () => {
     expect(result.isError).toBeFalsy();
     const send = box.calls.find((call) => call.path === "/api/transport/send");
     expect(send?.headers["X-OpenRig-Session"]).toBeUndefined();
+    // The remote daemon learns the send came from another host, so its receipt offers no queue create made from here.
+    expect(send?.body).toMatchObject({ session: "qa@team", fromAnotherHost: true });
   });
 
   /** The eight tools that take a `host`, with arguments each accepts. */
