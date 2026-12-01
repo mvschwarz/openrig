@@ -15,7 +15,7 @@
 // one every startNode path calls after a Claude launch) records it, reading the pane's process natively. Startup's other
 // steps aren't run here; dev-core's unit tests cover that startNode calls it.
 import { describe, it, expect, afterAll, beforeAll } from "vitest";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -161,6 +161,21 @@ function processTable(): Row[] {
 /** This file's running Claudes: every stub runs with `--resume TOKEN`. */
 const claudes = () => processTable().filter((row) => row.args.includes(`--resume ${TOKEN}`) && !row.args.startsWith("tmux"));
 const argsOf = (pid: number) => processTable().find((row) => row.pid === pid)?.args ?? null;
+/** Waits until ps shows a process started now in a later second than every write before this call. ps start times have
+ *  whole seconds, and Linux's are derived from the boot time, which can trail the wall clock by a second or more (1.8 s
+ *  in a container, enough to fail a fixed one-second wait on CI, #4258). */
+async function pastWritesInPs(): Promise<void> {
+  const writes = Math.floor(Date.now() / 1000);
+  for (let i = 0; i < 50; i++) {
+    const probe = spawn("sleep", ["5"], { env: cleanEnv, stdio: "ignore" });
+    try {
+      const lstart = execFileSync("ps", ["-o", "lstart=", "-p", String(probe.pid)], { env: { ...cleanEnv, LC_ALL: "C" }, encoding: "utf8" });
+      if (Math.floor(Date.parse(lstart.trim()) / 1000) > writes) return;
+    } finally { probe.kill("SIGKILL"); }
+    await sleep(200);
+  }
+  throw new Error("ps never showed a process started after the stubs' writes");
+}
 function killOwn(): void {
   for (const row of claudes()) { try { process.kill(row.pid, "SIGKILL"); } catch { /* gone */ } }
 }
@@ -217,14 +232,18 @@ describe.runIf(available()).sequential("Claude installed version, native (privat
 
     const seatEnv = { PATH: opts.seatPath, HOME: root, CLAUDE_CONFIG_DIR: configDir, TERM: "screen" };
     const envFlags = Object.entries(seatEnv).map(([k, v]) => `-e ${q(`${k}=${v}`)}`).join(" ");
-    const cleanStart = ["env", "-i", ...Object.entries(seatEnv).map(([k, v]) => `${k}=${v}`), "/bin/zsh", "-f"];
+    // A login-free zsh where there is one (macOS panes usually run it), else sh: Linux CI runners have no zsh (#4258).
+    const shell = fs.existsSync("/bin/zsh") ? ["/bin/zsh", "-f"] : ["/bin/sh"];
+    const cleanStart = ["env", "-i", ...Object.entries(seatEnv).map(([k, v]) => `${k}=${v}`), ...shell];
     await tmux(`-f /dev/null new-session -d -s ${q(seat)} -x 120 -y 30 -c ${q(work)} ${envFlags} ${cleanStart.map(q).join(" ")}`);
     await sleep(300);
-    const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`)).trim();
+    const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`).catch((error: unknown) => {
+      throw new Error(`the seat's session exited at once (its shell: ${shell.join(" ")}): ${String(error)}`);
+    })).trim();
     setupApp.sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: seat, tmuxPane: pane });
-    // ps start times have whole seconds: a launch in the same second as its file's last write can't be shown to run it
-    // unchanged, and its version is then recorded unknown (the record's own rule).
-    await sleep(1100);
+    // A launch in the same ps second as its file's last write can't be shown to run it unchanged, and its version is then
+    // recorded unknown (the record's own rule).
+    await pastWritesInPs();
     const sent = await realTmux.sendShellCommand(seat, `exec ${opts.command} --model stub-model --name ${q(seat)} --resume ${TOKEN}`);
     if (!sent.ok) throw new Error(sent.message);
     for (let i = 0; i < 200 && claudes().length === 0; i++) await sleep(100); // a new binary's first exec can be slow on macOS
