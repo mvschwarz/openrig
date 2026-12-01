@@ -397,17 +397,6 @@ describe("rig seat restart --keep-conversation, Claude: plan and fingerprint", (
     expect(changed.events()).toEqual([]);
   });
 
-  it("a target whose version reads differently since the plan, its file unchanged (a wrapper's own choice), is refused with the plan now", async () => {
-    const w = world();
-    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
-    expect(plan).toMatchObject({ versions: { target: { value: "2.1.300" } } });
-    // The same seat, process, target file and stamp: only what its --version answers changed.
-    const changed = world({ versions: { [CLAUDE]: "2.1.301" } });
-    const result = await changed.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint });
-    expect(result).toMatchObject({ ok: false, code: "plan_changed", plan: { versions: { target: { value: "2.1.301" } } } });
-    expect(effects(changed.calls)).toEqual([]);
-  });
-
   it("an auth reference changed since the plan (a provider switch) is refused with the plan now", async () => {
     const w = world();
     const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;

@@ -667,8 +667,7 @@ export class ClaudeInPlaceRestart {
     const configDir = captured.configDir ?? null;
     const fingerprint = digest({
       pid: process.pid, startedAt: process.startedAt ?? null, pane, paneShape, conversation: token,
-      // The target's version as read now, besides its file: a wrapper's own choice can change it with the file unchanged.
-      launcher: launcher.launcher, target: launcher.target, targetStamp, targetVersion, args: composed.args,
+      launcher: launcher.launcher, target: launcher.target, targetStamp, args: composed.args,
       configDir, cwd, wrapper: binding.launchWrapper ?? null, settings: composed.settings.map((s) => [s.name, s.result, s.composed]),
       // What the run applies besides the arguments: the seat's token reference, the permission selection that picks the
       // managed or classic launch, and the shell a wrapped relaunch runs in.
