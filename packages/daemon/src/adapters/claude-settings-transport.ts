@@ -9,31 +9,33 @@ const digest = (value: string | Buffer) => createHash("sha256").update(value).di
 const INLINE_MARGIN_BYTES = 64 * 1024;
 // Claude's --settings file limit (CLI reference).
 const MAX_SETTINGS_FILE_BYTES = 2 * 1024 * 1024;
-const ownedName = /^(private-)?[a-f0-9]{64}\.json$/;
+const ownedName = /^(private-inline-|private-)?[a-f0-9]{64}\.json$/;
 const directory = (seat: ClaudeSettingsSeat) => path.join(path.resolve(seat.openrigHome ?? getOpenRigHome()), "state", "claude-settings", digest(seat.session));
 
 /** Read only this seat's own unchanged content-addressed file. Foreign settings files remain opaque. */
 export function ownClaudeSettings(value: string, seat?: ClaudeSettingsSeat): string | undefined {
-  // Continuation may serialize this value back into argv. File-backed settings stay opaque to it.
+  // Continuation may serialize this value back into argv. Only the original inline input can be exposed.
   return readStagedSettings(value, seat, false)?.value;
 }
 
 function privateName(source: string, settings: string): string {
-  return `private-${digest(source + "\0" + settings)}.json`;
+  const prefix = path.isAbsolute(source) ? "private-" : "private-inline-";
+  return `${prefix}${digest(source + "\0" + settings)}.json`;
 }
 
 function readStagedSettings(value: string, seat: ClaudeSettingsSeat | undefined, includePrivate: boolean): { value: string; source?: string } | undefined {
   const name = path.basename(value);
   const match = ownedName.exec(name);
-  if (!seat || path.dirname(value) !== directory(seat) || !match || (match[1] && !includePrivate)) return undefined;
+  if (!seat || path.dirname(value) !== directory(seat) || !match || (match[1] === "private-" && !includePrivate)) return undefined;
   try {
     if (!fs.lstatSync(value).isFile()) return undefined;
     const bytes = readSettingsFile(value);
     // Plain and older private stages were named by contents alone.
-    if (`${match[1] ?? ""}${digest(bytes)}.json` === name) return { value: bytes };
+    if (match[1] !== "private-inline-" && `${match[1] ?? ""}${digest(bytes)}.json` === name) return { value: bytes };
     if (!match[1]) return undefined;
     const source = readSettingsFile(`${value}.source`);
-    return path.isAbsolute(source) && privateName(source, bytes) === name ? { value: bytes, source } : undefined;
+    if ((!path.isAbsolute(source) && !source.trimStart().startsWith("{")) || privateName(source, bytes) !== name) return undefined;
+    return { value: includePrivate ? bytes : source, source };
   } catch { return undefined; }
 }
 
@@ -60,7 +62,7 @@ function entries(args: readonly string[]): SettingsEntry[] {
     : arg === "--settings" && args[at + 1] !== undefined ? [{ at, inline: false, value: args[at + 1]! }] : []);
 }
 
-/** Undefined for inline JSON; null for an older private stage whose source wasn't recorded. */
+/** A private stage records its original settings path or inline JSON. Older private stages have no known source. */
 function stageSettings(seat: ClaudeSettingsSeat, value: string, source?: string | null): string {
   const dir = directory(seat);
   const file = path.join(dir, source ? privateName(source, value) : `${source === null ? "private-" : ""}${digest(value)}.json`);
@@ -98,7 +100,7 @@ export function readSettingsFile(file: string, { followSymlinks = false }: { fol
 
 /** Claude uses the last --settings argument. Compose that one and keep file-backed values out of argv. */
 export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
-  compose: (settings: Record<string, unknown>) => Record<string, unknown>, onComposed?: () => void): string[] {
+  compose: (settings: Record<string, unknown>, requirePrivateFile: () => void) => Record<string, unknown>, onComposed?: () => void): string[] {
   const selected = entries(args).at(-1);
   const fileBacked = selected !== undefined && !selected.value.trimStart().startsWith("{");
   let raw = selected?.value ?? "{}";
@@ -122,7 +124,7 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
         raw = staged.value;
       } else source = file;
       // Keep the path the person chose: a dotfiles manager can repoint the symlink between launches.
-      if (source) raw = readSettingsFile(source, { followSymlinks: true });
+      if (source) raw = path.isAbsolute(source) ? readSettingsFile(source, { followSymlinks: true }) : source;
     }
     settings = settingsObject(raw);
   } catch {
@@ -131,17 +133,18 @@ export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettings
   }
 
   const original = JSON.stringify(settings);
-  const composed = JSON.stringify(compose(settings));
+  let privateOverlay = false;
+  const composed = JSON.stringify(compose(settings, () => { privateOverlay = true; }));
   if (composed === original) {
     onComposed?.();
     return fallback;
   }
-  if (fileBacked) {
+  if (fileBacked || privateOverlay) {
     try {
       if (Buffer.byteLength(composed, "utf8") > MAX_SETTINGS_FILE_BYTES) throw new Error("settings too large");
-      raw = stageSettings(seat, composed, source ?? null);
+      raw = stageSettings(seat, composed, source ?? (fileBacked ? null : raw));
     } catch {
-      warnings.push("OpenRig kept the original --settings file because the composed launch settings could not be staged privately.");
+      warnings.push(`OpenRig kept the original ${fileBacked ? "--settings file" : "launch arguments"} because the composed launch settings could not be staged privately.`);
       return fallback;
     }
   } else raw = composed;

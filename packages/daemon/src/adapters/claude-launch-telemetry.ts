@@ -103,7 +103,9 @@ type LaunchMaterial = ClaudeSettingsSeat & {
 export function withClaudeLaunchTelemetry(args: string[], material: LaunchMaterial, warnings: string[]): string[] {
   if (args.includes("--bare") || args.includes("--safe-mode")) return args;
   const layers = settingsLayers(args, material.cwd, material.configDir, warnings);
-  return composeClaudeLaunchSettings(args, material, material.cwd, warnings, settings => {
+  const layersReadable = !layers.includes(undefined);
+  let customLineSkippedThrottle = false;
+  return composeClaudeLaunchSettings(args, material, material.cwd, warnings, (settings, requirePrivateFile) => {
     const result = { ...settings };
     if (material.events) {
       const hooks = { ...asObject(settings.hooks) };
@@ -129,26 +131,31 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
       contextDir, providerUsageDirectory(material.openrigHome));
     const ownedCollector = (command: string) => isLaunchCollectorCommand(command, material.session, collectorCommand);
     const statusLine = asObject(settings.statusLine);
-    const customLine = [...layers, settings].some(layer => {
-      const command = asObject(layer?.statusLine)?.command;
-      return typeof command === "string" && command.trim() !== "" && !ownedCollector(command);
-    });
-    if (collectorCommand && !customLine && !layers.includes(undefined)) {
+    const commandedLines = [...layers, settings].reverse().map(layer => asObject(layer?.statusLine))
+      .filter((line): line is Settings & { command: string } => typeof line?.command === "string" && line.command.trim() !== "");
+    const customLine = commandedLines.find(line => !ownedCollector(line.command));
+    if (collectorCommand && !customLine && layersReadable) {
       const command = material.throttleSeconds === null ? collectorCommand : throttledCollectorCommand({
         collectorCommand, contextDir, sessionName: material.session, seconds: material.throttleSeconds,
       });
       const statusFields = layers.reduce<Settings>((fields, layer) => ({ ...fields, ...asObject(layer?.statusLine) }), {});
       result.statusLine = { ...statusFields, ...statusLine, type: "command", command };
     } else {
-      if (statusLine && typeof statusLine.command === "string" && ownedCollector(statusLine.command)) {
+      if (customLine && customLine !== commandedLines[0] && layersReadable) {
+        // A project collector can stay in place for another occupant. Give this launch the renderer it would mask.
+        const { type: _type, command: _command, ...launchFields } = statusLine ?? {};
+        result.statusLine = { ...customLine, ...launchFields };
+        requirePrivateFile();
+      } else if (statusLine && typeof statusLine.command === "string" && ownedCollector(statusLine.command)) {
         const { type: _type, command: _command, ...rest } = statusLine;
         if (Object.keys(rest).length) result.statusLine = rest;
         else delete result.statusLine;
       }
-      if (customLine && material.throttleSeconds !== null) {
-        warnings.push("OpenRig kept the configured Claude status line and skipped its context collector throttle.");
-      }
+      customLineSkippedThrottle = !!customLine && material.throttleSeconds !== null && (layersReadable || customLine === statusLine);
     }
     return result;
-  }, layers.includes(undefined) || !material.events ? undefined : material.onComposed);
+  }, () => {
+    if (customLineSkippedThrottle) warnings.push("OpenRig kept the configured Claude status line and skipped its context collector throttle.");
+    if (layersReadable && material.events) material.onComposed?.();
+  });
 }

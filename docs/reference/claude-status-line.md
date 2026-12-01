@@ -1,9 +1,10 @@
 # Custom Claude status line
 
-OpenRig supplies its silent context collector in the managed Claude session's launch
-settings when your settings have no custom status line. For an adopted session,
-OpenRig configures the same instance collector in the project's `.claude/settings.local.json`. Your status line stays in
-use when configured, including a wrapper or a command composed with shell operators.
+OpenRig supplies its silent context collector in a managed Claude session's launch
+settings when your settings have no custom status line. When adopting an already-running
+session, OpenRig checks only the project's `.claude/settings.local.json` for a status line.
+If that file has none, OpenRig configures its collector there. To keep your own renderer
+and collect telemetry in an adopted session, configure the wrapper below in that file.
 If your command does not run the collector, context and
 provider usage stop updating, and Claude resume-token capture at adoption or
 handover loses its current session evidence. An earlier sidecar can remain and
@@ -34,7 +35,8 @@ Keep paths quoted. Save the status line input before running either command, sin
 If you already have a wrapper, update its collector path to `<OpenRig home>/state/claude-context-collector/context-collector.cjs`.
 The old call fails quietly, so the context reading goes stale.
 
-In the Claude settings file that owns your renderer, add this field while preserving your other settings:
+For a managed launch, add this field in the Claude settings file that owns your renderer.
+For an adopted session, add it in the project's `.claude/settings.local.json`. Keep your other settings.
 
 ```json
 {
@@ -59,7 +61,8 @@ A status line command of your own, such as the wrapper above, keeps control of t
 
 Earlier releases wrote the collector and relay hooks into `.claude/settings.local.json`. Updating the daemon leaves
 those entries in place until a managed launch or `rig down` cleans them up. A managed launch preserves the project
-collector when an adopted session still uses it. Cleanup preserves unrelated settings and leaves malformed files
+collector while an adopted session or an older managed session in the same folder may still rely on it.
+Cleanup preserves unrelated settings and leaves malformed files
 for the owner. Until cleanup, an ordinary Claude session can read those project-local entries, and the old collector
 can take precedence over a status line configured at the user scope.
 

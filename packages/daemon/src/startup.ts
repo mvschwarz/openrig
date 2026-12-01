@@ -117,7 +117,7 @@ import { PodBundleSourceResolver } from "./domain/bundle-source-resolver.js";
 import { PsProjectionService } from "./domain/ps-projection.js";
 import { SeatActivityService } from "./domain/seat-activity-service.js";
 import { restoredRunnerHookEvidence, restoredUsageLimitEvidence } from "./routes/activity.js";
-import { readClaudeSelfReportEvidence, verifiedSelfReportPid } from "./adapters/claude-code-adapter.js";
+import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
 import { replaceFile } from "./adapters/replace-file.js";
 import { stageCodexActivityRelay } from "./adapters/codex-activity-relay.js";
 import { SeatStructuralActivityService } from "./domain/seat-structural-activity-service.js";
@@ -1004,7 +1004,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
       cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events,
       throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
-      onComposed: collector ? () => claudeAdapter.removeLegacyLaunchSettings(input.cwd, input.nodeId, input.warnings) : undefined,
+      onComposed: collector ? () => claudeAdapter.removeLegacyLaunchSettings(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
     }, input.warnings);
   };
   // The compaction settings a managed restore reads, at each launch, so the launch grants those files too (#1940).
@@ -1296,18 +1296,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   }
   // Supply the full Claude seat inventory here, for provisioning during
   // launch/adoption as well as context polls. Like teardown, include saved and latest launched folders across rigs.
-  const isSharedLegacyCollector = (cwd: string, target: string, nodeId?: string, claimedOnly = false): boolean => {
+  const isSharedLegacyCollector: SharedLegacyCollectorCheck = (cwd, target, nodeId, projectLaunch) => {
     const stat = fs.statSync(target);
     if (stat.ino === 0) throw new Error("Legacy collector identity is unavailable");
     // Cleanup also checks the emptied .openrig directory; compare each target with its counterpart in the other cwd.
     const relativeTarget = nodePath.relative(cwd, target);
-    // An adopted process can still use the project settings while its node is launching a successor.
-    // Check all live claims, including one behind a newer session row. Collector-file migration
-    // otherwise uses the saved and latest launched folders of the other seats, as teardown does.
-    const rows = (claimedOnly ? db.prepare(`
+    // Earlier unthrottled managed launches read the project status line; their session records
+    // don't say whether --settings overrode it. Exclude only the managed session in the launching
+    // pane. A live claim or a different live managed session on the same node may still read the file.
+    const rows = (projectLaunch ? db.prepare(`
       SELECT n.cwd, s.launched_cwd FROM sessions s JOIN nodes n ON n.id = s.node_id
-      WHERE n.runtime = 'claude-code' AND s.origin = 'claimed' AND s.status IN ('running', 'idle', 'unknown')
-    `).all() : db.prepare(`
+      WHERE n.runtime = 'claude-code' AND s.status IN ('running', 'idle', 'unknown')
+        AND (s.origin = 'claimed' OR n.id IS NOT ? OR s.session_name IS NOT ?)
+    `).all(nodeId ?? null, projectLaunch.paneSession ?? null) : db.prepare(`
       SELECT n.cwd, s.launched_cwd FROM nodes n JOIN rigs r ON r.id = n.rig_id
       LEFT JOIN sessions s ON s.node_id = n.id
         AND s.id = (SELECT s2.id FROM sessions s2 WHERE s2.node_id = n.id ORDER BY s2.created_at DESC, s2.id DESC LIMIT 1)

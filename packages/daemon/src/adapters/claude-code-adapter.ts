@@ -134,6 +134,8 @@ function claudeWrappedLookupReason(line: string): string {
     + "OpenRig's panes start, then relaunch this seat.";
 }
 
+export type SharedLegacyCollectorCheck = (cwd: string, path: string, nodeId?: string, projectLaunch?: { paneSession?: string }) => boolean;
+
 /**
  * Claude Code runtime adapter. Projects resources to .claude/ targets
  * and delivers startup files via guidance merge, skill install, or tmux send-text.
@@ -150,7 +152,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private hookBridgeLaunch: ((nodeId: string, executable?: string) => boolean | Promise<boolean>) | null;
   private launchTelemetry?: ClaudeLaunchTelemetry;
   private collectorAssetPath: string | null;
-  private isSharedLegacyCollector: (cwd: string, path: string, nodeId?: string, claimedOnly?: boolean) => boolean;
+  private isSharedLegacyCollector: SharedLegacyCollectorCheck;
   private nodeExecutable: string;
   private autoDriveProviderPrompts: boolean;
   private listProcesses?: NativeProcessLister;
@@ -182,7 +184,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     launchTelemetry?: ClaudeLaunchTelemetry;
     collectorAssetPath?: string;
     /** Whether another Claude seat's cwd still reaches this legacy file; startup supplies the seat inventory. */
-    isSharedLegacyCollector?: (cwd: string, path: string, nodeId?: string, claimedOnly?: boolean) => boolean;
+    isSharedLegacyCollector?: SharedLegacyCollectorCheck;
     /** Interpreter used to write generated Claude commands; defaults to this daemon runtime. */
     nodeExecutable?: string;
     autoDriveProviderPrompts?: boolean;
@@ -765,8 +767,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.provisionContextCollector(binding);
   }
 
-  /** Called after launch settings were composed successfully. Preserve settings used by adopted sessions. */
-  removeLegacyLaunchSettings(cwd: string, nodeId: string, warnings: string[]): void {
+  /** Called after launch settings were composed successfully. Keep the status line while another live session may read it. */
+  removeLegacyLaunchSettings(cwd: string, nodeId: string, warnings: string[], paneSession?: string): void {
     const settingsPath = nodePath.join(cwd, ".claude", "settings.local.json");
     if (!this.fs.exists(settingsPath)) return;
     try {
@@ -775,7 +777,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const parsed: unknown = JSON.parse(previous);
       if (!isPlainObject(parsed)) return;
       const oldCommand = isPlainObject(parsed.statusLine) ? parsed.statusLine.command : undefined;
-      const keepStatusLine = this.isSharedLegacyCollector(cwd, settingsPath, nodeId, true);
+      const keepStatusLine = this.isSharedLegacyCollector(cwd, settingsPath, nodeId, { paneSession });
       if (removeOwnedClaudeSettings(parsed, { keepStatusLine })) {
         replaceClaudeFragment(settingsPath, JSON.stringify(parsed, null, 2), previous, cwd);
         if (!keepStatusLine) removeRepointedLegacyCollector(cwd, oldCommand, path => this.isSharedLegacyCollector(cwd, path, nodeId));

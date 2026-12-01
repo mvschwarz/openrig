@@ -1315,8 +1315,8 @@ export class RestoreCheckService {
       }
       return {
         check: `seat.${session}.hooks`, status: "yellow",
-        evidence: `Claude activity-hook settings at ${settingsPath} are missing relay entries for: ${missingEvents.join(", ")}`,
-        remediation: "Relaunch the seat to project its selected Claude activity hooks",
+        evidence: `No usable project-local relay entry in ${settingsPath} for ${missingEvents.join(", ")}. This check cannot verify hooks supplied in launch settings.`,
+        remediation: "",
         remediationSafe: false,
       };
     }

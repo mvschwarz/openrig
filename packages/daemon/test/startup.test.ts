@@ -4,7 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { serve } from "@hono/node-server";
 import { communityHarnessesDir } from "../src/domain/community-harness-presets.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
-import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
+import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
 import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { collectorCommandScriptPath } from "../src/domain/claude-owned-settings.js";
 import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
@@ -127,7 +127,6 @@ async function expectManagedCollectorLaunch(
     ? settingsArg
     : fs.readFileSync(path.resolve(cwd, settingsArg), "utf8"));
   expect(collectorCommandScriptPath(settings.statusLine.command)).toBe(contextCollectorPath(OPENRIG_HOME));
-  expect(JSON.parse(fs.readFileSync(projectSettings, "utf8"))).toEqual({ env: { KEEP: "yes" } });
 }
 
 function seedDbWithStaleSessions(dbPath: string, rigs: { rigName: string; logicalId: string; sessionName: string }[]): void {
@@ -557,7 +556,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
       const migrate = () => {
         const warnings: string[] = [];
-        adapter.removeLegacyLaunchSettings(cwd, node.id, warnings);
+        adapter.removeLegacyLaunchSettings(cwd, node.id, warnings, newer.sessionName);
         expect(warnings).toEqual([]);
         return JSON.parse(fs.readFileSync(settings, "utf8"));
       };
@@ -579,6 +578,8 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
   }, 30000);
 
   it.each([
+    ["project", "saved cwd"], ["project", "latest launched cwd"],
+    ["project", "older session on launching node"],
     ["plain", "saved cwd"], ["throttled", "saved cwd"],
     ["plain", "latest launched cwd"], ["throttled", "latest launched cwd"],
   ] as const)("keeps a sibling's %s launch collector in the same folder via its %s", async (kind, folderSource) => {
@@ -586,34 +587,47 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     const { db, deps } = daemon;
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-same-folder-collector-"));
     try {
-      const cwd = path.join(root, "repo"), contextDir = path.join(root, "context");
+      const cwd = path.join(root, "repo"), contextDir = contextUsageDirectory(OPENRIG_HOME);
       const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
       fs.mkdirSync(path.dirname(legacy), { recursive: true });
       fs.mkdirSync(path.join(cwd, ".claude"));
-      fs.mkdirSync(contextDir);
+      fs.mkdirSync(contextDir, { recursive: true });
       fs.copyFileSync(path.join(import.meta.dirname, "../assets/claude-statusline-context.cjs"), legacy);
       const settingsPath = path.join(cwd, ".claude", "settings.local.json");
-      const plain = managedClaudeNodeCommand(process.execPath, legacy, contextDir);
-      fs.writeFileSync(settingsPath, JSON.stringify({ statusLine: { type: "command", command: plain }, env: { KEEP: "yes" } }));
+      const script = kind === "project" ? contextCollectorPath(OPENRIG_HOME) : legacy;
+      const plain = managedClaudeNodeCommand(process.execPath, script, contextDir, providerUsageDirectory(OPENRIG_HOME));
+      const original = { statusLine: { type: "command", command: plain }, env: { KEEP: "yes" } };
+      fs.writeFileSync(settingsPath, JSON.stringify(original));
       const rig = deps.rigRepo.createRig(`same-folder-${kind}-${folderSource.replaceAll(" ", "-")}`);
       const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
-      const other = deps.rigRepo.addNode(rig.id, "second", { runtime: "claude-code",
+      const other = folderSource === "older session on launching node" ? migrating : deps.rigRepo.addNode(rig.id, "second", { runtime: "claude-code",
         cwd: folderSource === "saved cwd" ? `${cwd}/.` : path.join(root, "elsewhere") });
       const otherSession = `second@${rig.name}`;
-      deps.sessionRegistry.registerSession(other.id, otherSession, "initial", undefined,
+      const sibling = deps.sessionRegistry.registerSession(other.id, otherSession, "initial", undefined,
         folderSource === "latest launched cwd" ? { launchedCwd: `${cwd}/.` } : undefined);
-      // B's already-running process retains this --settings value when A rewrites the folder's settings.
-      const otherLaunchSettings = JSON.stringify({ statusLine: { type: "command", command: kind === "plain" ? plain
-        : throttledCollectorCommand({ collectorCommand: plain, contextDir, sessionName: otherSession, seconds: 30 }) } });
+      deps.sessionRegistry.updateStatus(sibling.id, "running");
+      deps.sessionRegistry.registerSession(migrating.id, `first@${rig.name}`);
+      // An unthrottled main-style launch gets its collector solely from project settings.
+      // Earlier launches can also carry the plain command or its throttle wrapper in --settings.
+      const launchCommand = {
+        project: undefined,
+        plain,
+        throttled: throttledCollectorCommand({ collectorCommand: plain, contextDir, sessionName: otherSession, seconds: 30 }),
+      }[kind];
       await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
+      const projectSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+      expect(projectSettings).toEqual(original);
       expect(fs.existsSync(legacy)).toBe(true);
       expect(fs.existsSync(path.dirname(legacy))).toBe(true);
-      const oldCommand = JSON.parse(otherLaunchSettings).statusLine.command;
-      expect(collectorCommandScriptPath(oldCommand)).toBe(legacy);
-      // Run B's retained plain/throttled command and prove its context sample still updates after A migrates.
+      const oldCommand = launchCommand ?? projectSettings.statusLine.command;
+      expect(collectorCommandScriptPath(oldCommand)).toBe(script);
+      // Run B's effective command and read the fresh sample after A migrates.
       execFileSync("/bin/sh", ["-c", oldCommand], { cwd, input: JSON.stringify({ session_id: "sibling-native",
         session_name: otherSession, context_window: { used_percentage: 67 } }) });
       expect(JSON.parse(fs.readFileSync(path.join(contextDir, `${otherSession}.json`), "utf8")).context_window.used_percentage).toBe(67);
+      deps.sessionRegistry.updateStatus(sibling.id, "exited");
+      await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
+      expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({ env: original.env });
     } finally {
       daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
       fs.rmSync(root, { recursive: true, force: true });
@@ -661,6 +675,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       });
 
       await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
+      expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({ env: { KEEP: "yes" } });
       expect(fs.existsSync(legacy)).toBe(keep);
       expect(fs.existsSync(path.dirname(legacy))).toBe(true);
       expect(fs.existsSync(path.join(otherCwd, ".openrig"))).toBe(true); // The shared directory is protected too.
