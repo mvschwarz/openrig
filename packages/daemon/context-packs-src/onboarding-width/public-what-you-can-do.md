@@ -977,7 +977,8 @@ not have to tear one down to change it, and you rarely have to start from nothin
   Claude's launch, else unknown), the target, and, after the run, the one the replacement's launch
   recorded. With nothing to change it stops nothing (`--restart-anyway` overrides that). An
   unknown version restarts. It keeps the running options, config directory, folder and a custom
-  wrapper's choice of Claude, and doesn't install updates or switch accounts. `--verify` re-reads
+  wrapper's choice of Claude, and doesn't install updates. It doesn't choose an account: the relaunch
+  uses the seat's current auth reference, which the plan names. `--verify` re-reads
   the replacement and its conversation. See "Restarting a Claude Code seat in place" in the RigSpec
   reference.
 - **`rig add`** / **`rig expand`** — graft one more member, or a whole new pod, onto a rig that is

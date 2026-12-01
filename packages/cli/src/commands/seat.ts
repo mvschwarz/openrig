@@ -1884,22 +1884,34 @@ Examples:
     .option("--json", "JSON output for agents")
     .description("Restart one Codex or Claude Code seat in place, on its own conversation")
     .addHelpText("after", `
-Claude Code seats: picks up the Claude version the seat's installation selects now,
-and OpenRig's own settings (hook bridge, status-line throttle). Every run shows its
-plan first and sends that plan's fingerprint; a seat that changed since is refused
-with plan_changed and the plan now, nothing stopped. The plan shows the launcher, the
-file it selects, and three versions kept apart: running before (recorded at this
-Claude's launch, else unknown), target (read now) and, after a run, observed after
-(recorded at the replacement's launch). When it finds nothing to change it returns
-nothing_to_change without stopping anything; --restart-anyway overrides that.
-Unknown is never equality: an unknown version or launcher restarts. It keeps the
-running options, config directory, folder and launch wrapper, resumes the exact
-conversation ID once in the same pane, and fences the hook bridge and identity
-recorder to the replacement process. A custom wrapper's choice of Claude is kept.
-It never installs an update, switches an account or model, or retries. Results:
-restarted, nothing_to_change (both exit 0), not_started, incomplete, native_unknown
-(each with a recovery command). --verify re-reads the replacement, the conversation
-and the emitted settings. Linux and macOS.
+Claude Code seats: restarts Claude in the seat's own pane on the same conversation,
+on the version its installation selects now, with OpenRig's own settings (hook
+bridge, status-line throttle).
+  --plan     shows what it keeps and changes, with three versions: running before
+             (recorded at launch, else unknown), target (read now) and, after a
+             run, observed after. Nothing is stopped.
+  (a run)    shows the same plan and restarts only if the seat still matches it,
+             else plan_changed. With nothing to change it returns
+             nothing_to_change (--restart-anyway overrides); an unknown version
+             or launcher restarts.
+  --verify   re-reads the last restart: whether the new Claude still runs, its
+             conversation, the settings it carries and its version. It restarts
+             nothing.
+
+It keeps the running options, config directory, folder and launch wrapper (and a
+wrapper's own choice of Claude). It doesn't choose an account: the relaunch uses
+the seat's current auth reference, shown in the plan by name. It never installs an
+update, changes the model or retries. Afterwards only the new Claude's hooks are
+accepted for the seat. Linux and macOS.
+
+Results: restarted and nothing_to_change exit 0. not_started, incomplete and
+native_unknown exit 1, with a recovery command where one applies (none when nothing
+was stopped, or when the new process couldn't be identified: check the pane with
+rig capture <seat>). A refusal stops nothing and exits 1, or 2 when tmux or the
+daemon fails. If the reply is lost, the CLI reports restart_outcome_unknown and
+sends nothing again: --plan refuses with restart_in_progress while it runs, then
+shows its result as lastRestart.
+More: "Restarting a Claude Code seat in place" in the RigSpec reference.
 
 Codex seats: restarts so the seat reads its Codex home's current account.
 The seat's own conversation resumes in its own pane with the settings the running
