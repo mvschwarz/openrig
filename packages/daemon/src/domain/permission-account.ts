@@ -5,8 +5,9 @@ import type Database from "better-sqlite3";
 import { NativePermissionStore, noAutoModeFallback, type StoredNativePermissionSelection } from "./native-permission-store.js";
 import { claudePostureFlag, codexPostureArg, planModelAliasNotice, yoloEnabled } from "../adapters/yolo-mode.js";
 import { codexMemberLaunch } from "./codex-member-permissions.js";
-import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK } from "../adapters/kernel-authority.js";
+import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK, RECEIVING_AGENT_NO_ASK } from "../adapters/kernel-authority.js";
 import { RigRepository } from "./rig-repository.js";
+import { readReceivingAgentSetting } from "./queue-owner.js";
 import type { NodeBinding } from "./runtime-adapter.js";
 
 export type PermissionAccountSource = "explicit" | "member_policy" | "rig_policy" | "kernel_default" | "team_default" | "floor";
@@ -111,10 +112,27 @@ export function planPermissionAccount(db: Database.Database, nodeId: string, sea
     openRigAdds.claudeAllow = [...TEAM_CLAUDE_ALLOW];
     openRigAdds.claudeAsk = [...TEAM_CLAUDE_ASK];
     openRigAdds.notes.push("A hook asks before the listed lifecycle commands.");
+    // The hook reads the same setting through the seat's own rig, at each decide-permission command.
+    const receiver = readReceivingAgentSetting();
+    const session = receiver.session ? (db.prepare("SELECT session_name FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { session_name: string } | undefined)?.session_name : undefined;
+    if (receiver.session && session === receiver.session) {
+      if (receiver.source === "env") {
+        // Set only in the daemon's environment, which the seat's own rig doesn't necessarily see: the ask stays listed.
+        openRigAdds.notes.push("The daemon reads agents.operator_session (this seat) from OPENRIG_AGENTS_OPERATOR_SESSION in its own environment. The hook skips the rig seat decide-permission ask only when the seat's own rig config names this seat, and a seat doesn't necessarily share the daemon's environment, so this plan lists the ask: whether it's skipped depends on what the seat's rig config resolves.");
+      } else {
+        openRigAdds.claudeAsk = openRigAdds.claudeAsk.filter(rule => !RECEIVING_AGENT_NO_ASK.includes(rule));
+        openRigAdds.notes.push(`This seat is the host's receiving agent (agents.operator_session), so rig seat decide-permission doesn't ask here: it settles the permission requests a person answered.`);
+      }
+    }
   }
   if (planned.claudePermissions !== undefined) {
     openRigAdds.claudeAllow.push(...planned.claudePermissions.allow);
     openRigAdds.claudeDeny = [...planned.claudePermissions.deny];
+    if (planned.claudePermissions.ask) {
+      openRigAdds.claudeAsk.push(...planned.claudePermissions.ask);
+      openRigAdds.notes.push("This seat's ask rules go in Claude's native permissions.ask, which Claude checks after deny and before allow. Whether Claude prompts for them in this seat's mode is Claude's behaviour and isn't verified here. An older OpenRig refuses to launch a seat whose rules include ask.");
+    }
     openRigAdds.notes.push("This seat's allow/deny rules are composed into the same launch settings; no shared project settings are changed.",
       "Inherited grants remain. Managed policy, native modes and installed mods can change the effect; this read does not verify enforcement.",
       "Rules are not OS or credential isolation. Older readers may ignore the record; check rollback compatibility and preserve restrictions before downgrading.");

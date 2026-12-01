@@ -43,6 +43,20 @@ It keeps explicit disables, refusals, unknown config layers and other plugins' s
 Codex's "continue without trusting" leaves no record: a skip of an otherwise eligible OpenRig-owned update may therefore be superseded on retry.
 OpenRig records its approved bundle in `CODEX_HOME/.openrig-core-hook-trust.json` and leaves Codex's immutable `.hook-trust` baseline untouched.
 Codex 0.164 checks bundle contents when hooks run; a later edit requires native approval again. Older Codex versions enforce their own trust rules.
+**An upgrade waits while a Codex seat runs in that Codex home.** Codex checks each plugin hook against the approvals a
+session loaded when it started, and a running session points its hooks at a newly installed version, so replacing the plugin
+under it turns its refocus and compaction hooks off ("plugin contents changed; hook approval required") until it restarts
+(read from Codex 0.169.0's source, #3385). So OpenRig doesn't replace an installed openrig-core in a Codex home while any
+Codex seat runs there, whether or not it selected the plugin (Codex loads the installed plugin into every session in a home).
+A seat with its own `CODEX_HOME` holds only that home, and a seat whose session or processes can't be read counts as running.
+The running process's home is used: changing its next-launch home does not move the running session. If that home can't
+be read, the warning names the seat and its unreadable home; it holds the upgrade until the process exits or its home can be read.
+Seats started there meanwhile start with the installed version. The daemon log names the seats holding it
+(`codex core plugin deferred: …`) at each daemon start and each Codex start that waits, and a launch or a
+`rig seat restart` that waits lists them in its own warnings too. The upgrade installs at the next Codex start in that home with no other Codex seat running: a fresh launch, a
+resume such as `rig up <rig> --existing`, or `rig seat restart <seat> --keep-conversation`, which installs it after the old
+Codex stops and before the new one starts; a daemon start does it for the daemon's own Codex home. A first install still
+comes only from a daemon start or a fresh start of a seat that selected the plugin.
 The Codex
 column above then applies only to a Codex seat whose plugin selection includes openrig-core: every Codex hook command
 exits 0 before running anything unless OpenRig gave that seat `OPENRIG_SEAT_PROJECT_DIR` and an explicit
@@ -160,6 +174,13 @@ With the switch on:
 - A tag that does not resolve on this host is named, never replaced. A
   retargeted handoff or a remote ancestor gives no assumed mission. A mission
   named only in body text is not evidence.
+- A row that names a mission but no `project:` is read in the catalog project
+  whose entry lists the seat's rig, when that project is healthy, and its label
+  says the project was inferred from the seat's rig. A row whose mission
+  resolves under the configured missions root and not in that project keeps
+  the configured root, as before. Any explicit `project:` tag decides for
+  itself, even another project's. With no project associated with the rig, the
+  row is read under the configured missions root as before.
 - The seat's `LEARNED.md` contributes its `MY JOB HERE` and `STANDING DUTIES`
   sections, and notes and each node's `PROGRESS.md` contribute their
   `Current state` section. When a file has
@@ -184,6 +205,54 @@ With the switch on:
 
 `trace-to-root.py --packet --work-candidates <path|->` renders the same packet
 by hand.
+
+## With nothing in progress: held and pending work as context
+
+When a seat holds no in-progress row, `rig queue whoami --json --held-work` also
+carries its held (blocked) and pending rows as `heldAndPendingWork`: up to 50 of
+each, with which list was cut. Without `--held-work` the answer is unchanged.
+Each row has its summary (or, when it has none, its body's first line with words in it), its `mission:` and `slice:` tags, and
+the mission and slice folders they resolve to through the row's project, or why
+they don't. When a row's project can't be used, its tags are resolved under the
+configured missions root instead. If another root could hold a mission of the
+same name (the catalogue lists other projects, or it or the row's project in it
+can't be read), `missionsRootFallback` says why, even when the mission is found
+there. With no catalogue configured the configured root is the only root, and
+the field stays empty. Completed rows are never read, and none of this changes what counts
+as current work. With the work packet off, the hook asks for these rows on its
+one lookup and passes them to the trace; with it on, the work packet's
+`workCandidates` carries the same rows and fields. The trace shows them as
+context, never as current work, each tag and reason as one line of at most 160
+characters, with the row's `rig queue show` pointer when one was shortened:
+
+- When every held and pending row resolves to one mission folder through its
+  own project and neither list was cut, the trace shows that mission's chain under
+  `CONTEXT FROM HELD AND PENDING WORK`, down to the slice when every row
+  resolves to the same slice. Missions are compared by folder, so one mission
+  name in two projects is two missions. Using this context does not resume a
+  task.
+- Otherwise (rows naming different missions, a row with no mission tag, a tag
+  that doesn't resolve here, a mission found only through the fallback missions
+  root, which may be another project's mission of the same name, or a cut list)
+  it lists each mission the rows name with its folder and the command that
+  reads it, and keeps the broad orientation. A folder outside `workspace.root`
+  gets a command that names the known root holding it as `--work-root`, so the
+  command works as the agent's own call. Only when a mission has no folder does
+  the generic `--work-start <missions root>/<mission>` route appear, with the
+  root quoted for the shell. Held rows are listed first; that is only the order
+  shown.
+- When no held or pending row names a mission, the orientation is as before.
+- The roster-ready notice a freshly built rig gives each started agent, when it
+  names no mission, isn't the seat's work toward any mission. Other rows OpenRig
+  sends can carry real work, such as a relayed network request; they still count
+  toward the mission choice. The daemon marks the roster notice `openrigNotice`, and the trace sets it
+  aside when deciding whether the other rows settle one mission, counting it in
+  the context line ("1 OpenRig notice set aside"). It stays listed with the
+  pending or held rows.
+
+In every case the held and pending rows follow the work section, labelled as in
+the work packet. `trace-to-root.py --work-basis <basis> --held-work <path|->`
+renders this by hand.
 
 ## Relation to chain files
 

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,11 +8,24 @@ import {
 } from "../src/commands/config-init-workspace.js";
 
 const roots: string[] = [];
+// These overrides are the operator's; the baseline here is "neither is set".
+const initialNotesTemplate = process.env["OPENRIG_NOTES_TEMPLATE_PATH"];
+const initialMissionNotesTemplate = process.env["OPENRIG_MISSION_NOTES_TEMPLATE_PATH"];
 
+beforeEach(() => {
+  delete process.env["OPENRIG_NOTES_TEMPLATE_PATH"];
+  delete process.env["OPENRIG_MISSION_NOTES_TEMPLATE_PATH"];
+});
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   delete process.env["OPENRIG_NOTES_TEMPLATE_PATH"];
   delete process.env["OPENRIG_MISSION_NOTES_TEMPLATE_PATH"];
+});
+afterAll(() => {
+  if (initialNotesTemplate === undefined) delete process.env["OPENRIG_NOTES_TEMPLATE_PATH"];
+  else process.env["OPENRIG_NOTES_TEMPLATE_PATH"] = initialNotesTemplate;
+  if (initialMissionNotesTemplate === undefined) delete process.env["OPENRIG_MISSION_NOTES_TEMPLATE_PATH"];
+  else process.env["OPENRIG_MISSION_NOTES_TEMPLATE_PATH"] = initialMissionNotesTemplate;
 });
 
 describe("project-workspace initialization does not seed mission content", () => {

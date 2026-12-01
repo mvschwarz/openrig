@@ -345,6 +345,166 @@ describe("first-user return route", () => {
       expect(await give({ destinationSession: route, body: "a question for the person" })).not.toHaveProperty("returnRoute");
     });
 
+    const ownAddressNote = (work: unknown) => ((work as { advisories?: Array<{ code: string; message: string }> }).advisories ?? [])
+      .find((advisory) => advisory.code === "return_route_own_address");
+
+    // 0.7.26 C4 run2: the builder gave out the review naming its own address, to get the review back. All six of the
+    // reviewer's prompts then asked the builder, a seat that never answered them; the review came back by its handoff anyway.
+    // A seat naming itself may still be the person's choice, so the route stays as named, and the create says whose it isn't.
+    it("a seat naming its own address (by name or self) while it holds a person's work keeps it, and is told whose route it isn't", async () => {
+      await goalAt(operator, route);
+      for (const [returnRoute, basis] of [[operator, "named"], ["self", "caller"]] as const) {
+        const work = await give({ destinationSession: lead, body: "review the change", returnRoute });
+        expect(work).toMatchObject({ returnRoute: operator, returnRouteBasis: basis });
+        expect(ownAddressNote(work)?.message).toBe(`${operator} is your own address: this work's questions and its seat's prompts come to you, `
+          + `not to ${route}, the person's conversation whose work you hold. If that was not their choice, coordinate with the receiver to retire this task before creating a replacement without `
+          + `--return-route: it keeps ${route}, and its result still comes back to you when its seat hands it back.`);
+      }
+      // A later delegation without an override keeps the person's route.
+      expect(await give({ destinationSession: lead, body: "a later delegation, without a route" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+    });
+
+    it("says nothing when the seat holds no person's work, or the route is a conversation's own", async () => {
+      const alone = await give({ destinationSession: lead, body: "nothing held", returnRoute: "self" });
+      expect(alone).toMatchObject({ returnRoute: operator, returnRouteBasis: "caller" });
+      expect(ownAddressNote(alone)).toBeUndefined();
+      // Work routed to a seat, not to a person's conversation: no person's route is passed over.
+      const seatRouted = await repo.create({ sourceSession: reviewer, destinationSession: operator, body: "a seat's work", nudge: false,
+        returnRoute: reviewer, returnRouteBasis: "named" });
+      const named = await give({ destinationSession: lead, body: "x", returnRoute: operator });
+      expect(named).toMatchObject({ returnRoute: operator, returnRouteBasis: "named" });
+      expect(ownAddressNote(named)).toBeUndefined();
+      await repo.update({ qitemId: seatRouted.qitemId, actorSession: operator, state: "done", closureReason: "no-follow-on" });
+      // A person's conversation naming itself, even while it holds a row a seat routed to itself.
+      await goalAt(operator, route);
+      await repo.create({ sourceSession: lead, destinationSession: route, body: "a question from the builder", nudge: false,
+        returnRoute: lead, returnRouteBasis: "named" });
+      const own = await (await create({ destinationSession: lead, body: "more work", returnRoute: "self" }, route)).json();
+      expect(own).toMatchObject({ returnRoute: route, returnRouteBasis: "caller" });
+      expect(ownAddressNote(own)).toBeUndefined();
+    });
+
+    it("with work from two conversations, keeps the route of the work in the seat's hands, and none when both are in hand", async () => {
+      const second = issuedReturnAddress("qitem-goal-2");
+      await goalAt(operator, route);
+      const waiting = await repo.create({ sourceSession: second, destinationSession: operator, body: "the other goal", nudge: false,
+        returnRoute: second, returnRouteBasis: "issued-actor" });
+      expect(await give({ destinationSession: lead, body: "part of the goal in hand" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+      expect(ownAddressNote(await give({ destinationSession: lead, body: "naming itself", returnRoute: "self" }))?.message)
+        .toContain(`not to ${route}, the person's conversation whose work you hold`);
+      repo.claim({ qitemId: waiting.qitemId, destinationSession: operator });
+      expect(await give({ destinationSession: lead, body: "both in hand" })).not.toHaveProperty("returnRoute");
+      expect(ownAddressNote(await give({ destinationSession: lead, body: "both in hand, naming itself", returnRoute: "self" }))).toBeUndefined();
+    });
+
+    // The rigs skill's case: with two conversations' work in hand there's nothing to inherit, so a part names its
+    // conversation's route. That route is kept as named, and it's no own-address mistake.
+    it("with two conversations in hand, a part that names its conversation's route keeps it as named, with no note", async () => {
+      const second = issuedReturnAddress("qitem-goal-2");
+      await goalAt(operator, route);
+      await goalAt(operator, second);
+      expect(await give({ destinationSession: lead, body: "a part, no route" })).not.toHaveProperty("returnRoute");
+      const part = await give({ destinationSession: lead, body: "a part of the first goal", returnRoute: route });
+      expect(part).toMatchObject({ returnRoute: route, returnRouteBasis: "named" });
+      expect(ownAddressNote(part)).toBeUndefined();
+      expect(repo.getById(part.qitemId)).toMatchObject({ returnRoute: route, returnRouteBasis: "named" });
+    });
+
+    // The first-user check's journey, one step on: the builder named itself once, and the review came back to it carrying its own address.
+    // That route is never one (as for the seat's native prompt), so its re-review keeps the person's route.
+    it("a row the seat routed to itself and got back is never its route; a person's conversation keeps its own", async () => {
+      await goalAt(operator, route);
+      const returned = await repo.create({ sourceSession: lead, destinationSession: operator, body: "the review, handed back", nudge: false,
+        returnRoute: operator, returnRouteBasis: "named" });
+      repo.claim({ qitemId: returned.qitemId, destinationSession: operator });
+      expect(await give({ destinationSession: lead, body: "the re-review" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+      // Holding only that row, the seat has no route to give.
+      const alone = await repo.create({ sourceSession: lead, destinationSession: reviewer, body: "a review, handed back", nudge: false,
+        returnRoute: reviewer, returnRouteBasis: "named" });
+      repo.claim({ qitemId: alone.qitemId, destinationSession: reviewer });
+      expect(await (await create({ destinationSession: lead, body: "more work" }, reviewer)).json()).not.toHaveProperty("returnRoute");
+      // A person's conversation holding work routed to itself (the goal handed back to it) still gives its own route.
+      await repo.create({ sourceSession: operator, destinationSession: route, body: "the goal, handed back", nudge: false,
+        returnRoute: route, returnRouteBasis: "issued-actor" });
+      expect(await (await create({ destinationSession: lead, body: "a new goal's part" }, route)).json())
+        .toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+    });
+
+    // A conversation under the name its person gave it (a front door's `--return-route self`, basis caller) is a person's
+    // conversation too: its own address is the person's route, as an issued address's is.
+    it("a self-routed conversation keeps its own route after its goal is handed back", async () => {
+      const joined = "joined-front@kernel";
+      const response = await create({ destinationSession: operator, body: "joined conversation's goal", returnRoute: "self" }, joined);
+      expect(response.status).toBe(201);
+      const goal = await response.json() as { qitemId: string };
+      expect(repo.getById(goal.qitemId)).toMatchObject({ returnRoute: joined, returnRouteBasis: "caller" });
+      const { created: returned } = await repo.handoff({ qitemId: goal.qitemId, fromSession: operator, toSession: joined, nudge: false });
+      repo.claim({ qitemId: returned.qitemId, destinationSession: joined });
+      expect(repo.getById(returned.qitemId)).toMatchObject({ returnRoute: joined, returnRouteBasis: "caller" });
+      const next = await create({ destinationSession: lead, body: "continue this goal" }, joined);
+      expect(next.status).toBe(201);
+      expect(await next.json()).toMatchObject({ returnRoute: joined, returnRouteBasis: "inherited" });
+    });
+
+    it("two conversations stay separate with a self-routed returned row present", async () => {
+      const first = await goalAt(operator, route);
+      const second = issuedReturnAddress("qitem-private-second");
+      await goalAt(operator, second);
+      const returned = await repo.create({ sourceSession: lead, destinationSession: operator, body: "returned review", nudge: false,
+        returnRoute: operator, returnRouteBasis: "named" });
+      repo.claim({ qitemId: returned.qitemId, destinationSession: operator });
+      expect(await give({ destinationSession: lead, body: "both goals active" })).not.toHaveProperty("returnRoute");
+      await repo.update({ qitemId: first.qitemId, actorSession: operator, state: "blocked", blockedOn: returned.qitemId });
+      expect(await give({ destinationSession: reviewer, body: "only second goal active" }))
+        .toMatchObject({ returnRoute: second, returnRouteBasis: "inherited" });
+      expect(repo.getById(first.qitemId)?.returnRoute).toBe(route);
+    });
+
+    // A topology seat that named itself with `self` (basis caller, as a conversation's would be) is still a seat: the
+    // shared reading (QueueRepository.isSelfRoutedConversation) excludes any seat, so its returned row's route is dropped.
+    it("a seat that named itself with self is still a seat: its re-review keeps the person's route", async () => {
+      db.prepare("INSERT INTO rigs (id, name) VALUES ('rig-kernel', 'kernel')").run();
+      db.prepare("INSERT INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-op', 'rig-kernel', 'operator-agent', 'claude-code', '/tmp')").run();
+      db.prepare("INSERT INTO sessions (id, node_id, session_name, status, created_at) VALUES ('sess-op', 'node-op', ?, 'running', '2026-11-29 09:00:00')").run(operator);
+      db.prepare("INSERT INTO bindings (id, node_id, attachment_type, tmux_session, tmux_pane) VALUES ('bind-op', 'node-op', 'tmux', ?, '%1')").run(operator);
+      await goalAt(operator, route);
+      const review = await give({ destinationSession: lead, body: "review the change", returnRoute: "self" });
+      expect(review).toMatchObject({ returnRoute: operator, returnRouteBasis: "caller" });
+      repo.claim({ qitemId: review.qitemId, destinationSession: lead });
+      const { created: back } = await repo.handoff({ qitemId: review.qitemId, fromSession: lead, toSession: operator, nudge: false });
+      repo.claim({ qitemId: back.qitemId, destinationSession: operator });
+      expect(repo.getById(back.qitemId)).toMatchObject({ returnRoute: operator, returnRouteBasis: "caller" });
+      expect(await give({ destinationSession: lead, body: "the re-review" })).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+    });
+
+    it("the own-address note names a self-routed conversation's route as the person's", async () => {
+      const joined = "joined-front@kernel";
+      const goal = await (await create({ destinationSession: operator, body: "joined conversation's goal", returnRoute: "self" }, joined)).json() as { qitemId: string };
+      repo.claim({ qitemId: goal.qitemId, destinationSession: operator });
+      const work = await give({ destinationSession: lead, body: "review the change", returnRoute: "self" });
+      expect(work).toMatchObject({ returnRoute: operator, returnRouteBasis: "caller" });
+      expect(ownAddressNote(work)?.message).toContain(`not to ${joined}, the person's conversation whose work you hold`);
+    });
+
+    it("keeps two conversations separate as the active goal changes, and permits ambiguous delegation without a route", async () => {
+      const second = issuedReturnAddress("qitem-goal-2");
+      const firstGoal = await goalAt(operator, route);
+      const secondGoal = await repo.create({ sourceSession: second, destinationSession: operator, body: "second goal", nudge: false,
+        returnRoute: second, returnRouteBasis: "issued-actor" });
+      const firstChild = await give({ destinationSession: lead, body: "first goal's review" });
+      expect(firstChild).toMatchObject({ returnRoute: route, returnRouteBasis: "inherited" });
+      await repo.update({ qitemId: firstGoal.qitemId, actorSession: operator, state: "blocked", blockedOn: firstChild.qitemId });
+      repo.claim({ qitemId: secondGoal.qitemId, destinationSession: operator });
+      const secondChild = await give({ destinationSession: reviewer, body: "second goal's review" });
+      expect(secondChild).toMatchObject({ returnRoute: second, returnRouteBasis: "inherited" });
+      expect(repo.getById(firstChild.qitemId)?.returnRoute).toBe(route);
+      await repo.update({ qitemId: firstGoal.qitemId, actorSession: operator, state: "in-progress" });
+      const ambiguous = await give({ destinationSession: lead, body: "both active" });
+      expect(ambiguous).toHaveProperty("qitemId");
+      expect(ambiguous).not.toHaveProperty("returnRoute");
+      expect(repo.getById(ambiguous.qitemId)?.state).toBe("pending");
+    });
+
     it("keeps a route that names another host, even when its address matches the local destination's", async () => {
       setSelfHostId("host-b");
       const foreign = `${route}@host-a`;
