@@ -110,6 +110,16 @@ describe("observed compactions (#4219)", () => {
     expect(afters()).toEqual([25000, 41000]);
   });
 
+  it("tokens before is bounded to its own interval: C1 then C2 with no sample between leaves C2's before unknown", () => {
+    ctx.persist(nodeId, sample(150000, "2026-04-24T11:59:00.000Z"));
+    hook("SessionStart", "compact", "2026-04-24T12:00:00.000Z"); // C1 takes the 150000 reading
+    hook("SessionStart", "compact", "2026-04-24T12:05:00.000Z"); // C2: that reading is C1's, not C2's
+    expect(read().occupants[0].observations.map((o: any) => o.tokensBefore)).toEqual([150000, null]);
+    ctx.persist(nodeId, sample(40000, "2026-04-24T12:10:00.000Z"));
+    hook("SessionStart", "compact", "2026-04-24T12:20:00.000Z"); // a sample since C2: it is C3's before
+    expect(read().occupants[0].observations.map((o: any) => o.tokensBefore)).toEqual([150000, null, 40000]);
+  });
+
   it("a sample taken before a report is never that report's after", () => {
     hook("SessionStart", "compact", "2026-04-24T12:00:00.000Z");
     ctx.persist(nodeId, sample(9000, "2026-04-23T00:00:00.000Z"));

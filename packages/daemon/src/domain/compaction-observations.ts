@@ -81,7 +81,7 @@ function hasTable(db: Database): boolean {
 const safeCount = (n: unknown): number | null => (typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null);
 
 /** Claude: the readings for one accepted SessionStart(compact) event, keyed to its `seq`. `tokensBefore` is the last
- *  context reading the daemon held from before the report, and only from the same known occupant: a reading with no
+ *  context reading the daemon held from before the report and after the node's previous compaction, and only from the same known occupant: a reading with no
  *  generation, or a report with none, is not shown to be the same occupant, so the reading stays unknown. A replay of
  *  the same report (same generation and time) keeps the first one's readings. Never throws: the readings are secondary
  *  to the hook they ride on. */
@@ -94,7 +94,12 @@ export function recordClaudeCompactionReading(db: Database, input: { nodeId: str
     const row = db.prepare("SELECT availability, current_usage, sampled_at, occupant_generation, context_window_size FROM context_usage WHERE node_id = ?")
       .get(input.nodeId) as { availability: string; current_usage: string | null; sampled_at: string | null; occupant_generation: string | null; context_window_size: number | null } | undefined;
     const sampled = row?.sampled_at ? Date.parse(row.sampled_at) : NaN;
+    // The reading must also fall inside this compaction's own interval: after the previous compaction of the node, or it
+    // is that earlier compaction's before (C1 then C2 with no sample between leaves C2's before unknown).
+    const previous = db.prepare(`SELECT observed_at FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'
+      AND julianday(observed_at) < julianday(?) ORDER BY julianday(observed_at) DESC LIMIT 1`).get(input.nodeId, input.observedAt) as { observed_at: string } | undefined;
     if (row && row.availability === "known" && sampled < Date.parse(input.observedAt)
+      && (!previous || sampled > Date.parse(previous.observed_at))
       && input.generation !== null && row.occupant_generation === input.generation) {
       before = claudeContextTokens(row.current_usage);
       if (before !== null && typeof row.context_window_size === "number" && row.context_window_size > 0) windowTokens = row.context_window_size;
