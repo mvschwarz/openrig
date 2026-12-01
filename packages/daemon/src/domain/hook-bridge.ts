@@ -1,6 +1,6 @@
 // Slice 13: delivery to an opted-in Claude seat through its launch-owned hook bridge. The seat's launch adds a
-// SessionStart and a Stop hook with `asyncRewake` that each run one waiter for the seat, and a quick UserPromptSubmit
-// marker. A waiter arms with the daemon, polls for the seat's queued messages, writes them to the hook's output and
+// SessionStart, a Stop and a StopFailure hook with `asyncRewake` that each run one waiter for the seat, and a quick
+// UserPromptSubmit marker. A waiter arms with the daemon, polls for the seat's queued messages, writes them to the hook's output and
 // exits 2, which wakes Claude with them in its context at a turn boundary. OpenRig never types into the composer or a
 // dialog on this path.
 //
@@ -10,7 +10,7 @@
 // it now; a row the bridge can't deliver goes to typed delivery, where the guard decides. A waiter's ack records that it
 // handed the message to Claude's hook, not that Claude read or acted on it. A seat whose bridge has no live arm (never
 // armed, expired, its waiter gone, or a turn past its bound) gets today's typed delivery, with a warning; a person's
-// turn its waiter expired during still waits for its Stop, within the turn bound.
+// turn its waiter expired during still waits for its Stop or StopFailure, within the turn bound.
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
@@ -212,8 +212,8 @@ export class HookBridge {
     if (seat.arm && now - seat.arm.lastPollAt < HOOK_BRIDGE_LIVE_BOUND_MS && (seat.turn === "idle" || turnWithinBound)) return true;
     if ((seat.turn === "woken" || seat.turn === "unknown") && turnWithinBound) return true;
     // A person's turn UserPromptSubmit recorded on an opted-in seat isn't handed to typing when the waiter that was armed
-    // for it expires mid-turn: the turn's Stop arms a new waiter, which delivers at the boundary (#3270). The bound still
-    // counts from the turn's start, so with no Stop the fallback types at the bound. `expiredAt` is set only while no
+    // for it expires mid-turn: the turn's Stop (or StopFailure) arms a new waiter, which delivers at the boundary (#3270).
+    // The bound still counts from the turn's start, so with neither the fallback types at the bound. `expiredAt` is set only while no
     // waiter has armed since the expiry; a turn that began after it, or in the same millisecond (which can't be ordered),
     // or an idle seat's expiry, is typed as before.
     return turnWithinBound && this.expiredUserTurnDeadline(nodeId) !== null;
@@ -409,14 +409,15 @@ export class HookBridge {
 
   // -- The waiter's side --------------------------------------------------------------------------------------------
 
-  /** A waiter arms at a turn boundary (SessionStart or Stop) or re-arms after the daemon restarted. A newer arm replaces
+  /** A waiter arms at a turn boundary (SessionStart, Stop, or StopFailure, which Claude Code sends instead of Stop when
+   *  an API error ends the turn) or re-arms after the daemon restarted. A newer arm replaces
    *  the seat's previous one, whose waiter is told it was superseded at its next poll. A re-arm can't say whether a turn
    *  is running, so the turn reads unknown from then: within the turn bound. */
   arm(input: { nodeId: string; sessionName: string; generation: string | null; hookEvent: string; armId?: string }): { armId: string } {
     const armId = input.armId ?? `arm-${randomUUID()}`;
     const now = this.now();
     const seat = this.seat(input.nodeId);
-    const boundary = input.hookEvent === "SessionStart" || input.hookEvent === "Stop";
+    const boundary = input.hookEvent === "SessionStart" || input.hookEvent === "Stop" || input.hookEvent === "StopFailure";
     seat.arm = { armId, generation: input.generation, hookEvent: input.hookEvent, armedAt: now, lastPollAt: now };
     seat.turn = boundary ? "idle" : "unknown";
     seat.turnSince = now;
@@ -428,8 +429,8 @@ export class HookBridge {
     return { armId };
   }
 
-  /** A person submitted a prompt: a turn is running, so the bridge holds messages until the turn's Stop re-arms (or the
-   *  turn bound passes). Claude Code also reports the input a wake delivered as a prompt (2.1.322): that first one after a
+  /** A person submitted a prompt: a turn is running, so the bridge holds messages until the turn's Stop or StopFailure
+   *  re-arms (or the turn bound passes). Claude Code also reports the input a wake delivered as a prompt (2.1.322): that first one after a
    *  hand-over is the woken turn itself, which stays woken, so messages still wait for its end (#3270 round 9). */
   turnStarted(nodeId: string): void {
     const seat = this.seat(nodeId);

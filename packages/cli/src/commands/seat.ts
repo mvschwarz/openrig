@@ -741,10 +741,10 @@ Examples:
     .requiredOption("--enabled <boolean>", "true opts this Claude seat in to its hook bridge; false opts it out")
     .requiredOption("--reason <text>").option("--json").description("Opt a Claude seat in or out of delivery through its launch-owned hook bridge")
     .addHelpText("after", `
-Opted in, a Claude seat's next launch or restore adds two asyncRewake hooks (SessionStart, Stop) that run one waiter
-for the seat, and a quick UserPromptSubmit marker. Messages to the seat are then queued and delivered into its
-context at its next turn boundary: OpenRig doesn't type into its input box or touch a dialog. A seat mid-turn gets
-them when the turn ends.
+Opted in, a Claude seat's next launch or restore adds three asyncRewake hooks (SessionStart, Stop, StopFailure) that
+run one waiter for the seat, and a quick UserPromptSubmit marker. Messages to the seat are then queued and delivered
+into its context at its next turn boundary: OpenRig doesn't type into its input box or touch a dialog. A seat mid-turn
+gets them when the turn ends.
 
 It takes effect only for an occupant launched with it, on Claude Code 2.1.287 or later, once its waiter has armed;
 until then delivery is typed as before. With no live waiter (never armed, expired after the hook timeout, gone, or a
