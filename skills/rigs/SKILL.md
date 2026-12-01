@@ -98,7 +98,8 @@ has the cases.
   - **What it doesn't do:** it types into no terminal and grants no authority: it only brings the question, and
     answering stays yours.
   - **Without it:** the team's questions reach you only when I check for them, when you next message me or while I'm
-    waiting in the background. With it, they arrive here on their own, even when I'm not checking.
+    waiting in the background. With it, they arrive here on their own, even when I'm not checking (an older Codex,
+    such as 0.162.1, holds them until your next message).
   - **It's your choice.** It's added for every session of this app on this computer, with a skill for working with the
     team (and in Claude Code, OpenRig's MCP tools); a session that hands the team no work gives the hooks nothing to
     read.
@@ -107,12 +108,13 @@ has the cases.
   Claude Code it does nothing here until the person types `/reload-plugins` (you can't run it), so ask for that and
   for any message after it, such as "done"; then check for its tools. In Codex, its hooks run here only after the
   person exits, resumes this conversation (`codex resume <its id>`) and trusts them when Codex asks. Tell the person
-  whether it's active. On no, install nothing. [references/install-and-plugin.md](references/install-and-plugin.md)
-  has each app's commands, how to check it's active and the one second offer; open it before the offer if
-  `command -v rig` prints nothing, since the offer then says where the plugin finds `rig`.
-- **After they've answered** (on a yes, once it's active here or you've said it isn't), **go on to step 2:** say it's
-  installed and ask what they want worked on, and in which repository. A plain "install OpenRig" includes this. Stop
-  here only if they say not to start a team.
+  whether it's active. On no, install nothing, and offer it once more only with the team's first question you bring
+  them (step 2, "When a question arrives"). [references/install-and-plugin.md](references/install-and-plugin.md) has
+  each app's commands and how to check it's active; open it before the offer if `command -v rig` prints nothing,
+  since the offer then says where the plugin finds `rig`.
+- **After they've answered** (on a yes, once it's active here or you've said it isn't), or straight away if this app
+  already had the plugin, **go on to step 2:** say it's installed and ask what they want worked on, and in which
+  repository. A plain "install OpenRig" includes this. Stop here only if they say not to start a team.
 - **If something fails:** `rig context get help` is the help guide for the installed version. If `rig` itself won't
   run, use https://www.openrig.dev/help/agents. Getting started: https://openrig.dev/docs/getting-started
 
@@ -254,7 +256,9 @@ commands; if the two ever differ, this step is right.
   - **When a question arrives at your address,** read it in full (`rig queue show <id> --full`), show the person the
     whole question in the team's words, and record only what they tell you, a condition included: claim it, then
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
-    with their words in single quotes and each `'` in them written as `'\''`. Never answer a question task with
+    with their words in single quotes and each `'` in them written as `'\''`. If they said no to the openrig plugin
+    once and this is the first question you bring them, end that message with step 1's second offer, in one line: the
+    plugin would have brought this here by itself, and the choice is still theirs. Never answer a question task with
     `rig send`, never answer for them, and start the wait again before you end your turn. A prompt the operator or a seat
     sent you, or one from OpenRig itself (`daemon@kernel`), and a question only on the operator's screen:
     [references/staying-with-the-person.md](references/staying-with-the-person.md).
