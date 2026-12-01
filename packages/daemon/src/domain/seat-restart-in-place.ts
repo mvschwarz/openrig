@@ -1068,7 +1068,9 @@ function runningWorkingRoot(argv: string[], cwd: string): string {
   let root: string | undefined;
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index]!;
+    if (arg === "--") break;
     if (arg.startsWith("--cd=")) root = arg.slice("--cd=".length);
+    else if (arg.startsWith("-C") && arg.length > 2) root = arg.slice(arg[2] === "=" ? 3 : 2);
     else if ((arg === "-C" || arg === "--cd") && argv[index + 1] !== undefined) root = argv[++index];
     else if (Object.hasOwn(VALUE_OPTIONS, arg)) index += 1;
   }

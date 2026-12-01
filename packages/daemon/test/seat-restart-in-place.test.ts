@@ -1938,6 +1938,26 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
     expect(w.launches[0]!.command).not.toContain("mtn");
   });
 
+  it.each([
+    { form: "separate short", args: ["-C", "/seat root"], expected: "/seat root" },
+    { form: "separate long", args: ["--cd", "/seat root"], expected: "/seat root" },
+    { form: "long equals", args: ["--cd=/seat root"], expected: "/seat root" },
+    { form: "joined short", args: ["-C/seat root"], expected: "/seat root" },
+    { form: "joined short equals", args: ["-C=/seat root"], expected: "/seat root" },
+    { form: "relative joined", args: ["-C../seat root"], expected: "/seat root" },
+    { form: "last directory", args: ["-C", "/first", "-C=/seat root"], expected: "/seat root" },
+    { form: "no directory", args: [], expected: "/work" },
+    { form: "other options' values", args: ["--add-dir", "-C/extra", "--image", "-C=/image"], expected: "/work" },
+    { form: "escaped prompt", args: ["--", "-C/prompt"], expected: "/work" },
+    { form: "escaped prompt, spaced", args: ["--", "-C", "/prompt"], expected: "/work" },
+  ])("keeps the running working root for $form on in-place restart", async ({ args, expected }) => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, ...args];
+    const w = world({ realResumeBuilder: "env", runningArgs: argv.slice(1).join(" "), runningArgv: argv });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "preserve working root" }))
+      .toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).toContain(`resume '${TOKEN}' -C '${expected}'`);
+  });
+
   // Codex launched with -C works there while its process cwd stays the launcher's, so the relaunch keeps the running -C.
   it("relaunches in the running Codex's -C directory, and in the observed directory when it had none", async () => {
     const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, "-C", "/seat root"];
