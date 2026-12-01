@@ -8,7 +8,7 @@ import type { TmuxAdapter } from "../adapters/tmux.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import type { CodexRigReachPaths } from "./codex-member-permissions.js";
-import { SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
+import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "./claude-core-plugin-env.js";
 
 // Explicit public launch metadata, not a prefix/denylist over credential names.
 // Provider keys and OPENRIG_ACTIVITY_HOOK_TOKEN keep their non-typed channel.
@@ -30,8 +30,10 @@ export function launchDirEnv(cwd: string | null | undefined): Record<string, str
   return cwd && path.isAbsolute(cwd) ? { [SEAT_LAUNCH_DIR_ENV]: cwd } : {};
 }
 
-/** The seat-folder variables a launch gives its process, which the tmux session's own copy must follow (#3870). */
-export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV] as const;
+/** The seat-folder variables a launch gives its process, which the tmux session's own copy must follow (#3870).
+ *  OPENRIG_NODE goes with the project dir: every launch sets or drops the two together, and the Codex plugin hooks run
+ *  only when both are there, so the session's copy must never hold one launch's project dir beside another's interpreter. */
+export const SEAT_FOLDER_ENV_NAMES = [SEAT_LAUNCH_DIR_ENV, SEAT_PROJECT_DIR_ENV, SEAT_NODE_ENV] as const;
 
 /** #3870: make the tmux session's stored copy of each seat-folder variable this launch's value: set where the launch
  *  gives one, unset where it doesn't. A replacement process gets its own value with `-e`, which tmux doesn't store in the

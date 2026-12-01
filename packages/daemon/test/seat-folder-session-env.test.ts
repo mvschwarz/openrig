@@ -14,7 +14,7 @@ import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { SEAT_LAUNCH_DIR_ENV, launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "../src/domain/seat-launch-environment.js";
-import { SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
+import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
 
 // #3870: the tmux session's stored copy of the seat-folder variables (OPENRIG_SEAT_LAUNCH_DIR, OPENRIG_SEAT_PROJECT_DIR)
 // follows the seat's latest launch. A launch that respawns a pane gives the new process its values with `-e`, which tmux
@@ -166,7 +166,20 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
     seat.db.prepare("DELETE FROM node_startup_context WHERE node_id = ?").run(seat.node.id);
     await seat.handover(b);
     expect(await seat.tmuxAdapter.getSessionEnv(seat.session, SEAT_PROJECT_DIR_ENV)).toBeUndefined();
+    expect(await seat.tmuxAdapter.getSessionEnv(seat.session, SEAT_NODE_ENV)).toBeUndefined();
     expect(await seat.restartInPlace(b)).toBe(`${b}|absent|${b}`);
+  }, 60_000);
+
+  it.runIf(available)("spec 4: a seat that starts selecting openrig-core gets the project dir and OPENRIG_NODE together in the session", async () => {
+    const a = seatFolder("pair A"), b = seatFolder("pair B");
+    const seat = await codexSeat(a, { selectsCore: false });
+    expect(await seat.tmuxAdapter.getSessionEnv(seat.session, SEAT_NODE_ENV)).toBeUndefined();
+    seat.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'codex')")
+      .run(seat.node.id, JSON.stringify([{ category: "plugin", absolutePath: vendored }]));
+    await seat.handover(b);
+    // The Codex hooks run only with both; a project dir without the interpreter would leave them silently off.
+    expect(await sessionValue(seat.session, SEAT_PROJECT_DIR_ENV)).toBe(`${SEAT_PROJECT_DIR_ENV}=${b}`);
+    expect(await seat.tmuxAdapter.getSessionEnv(seat.session, SEAT_NODE_ENV)).toBe(process.execPath);
   }, 60_000);
 
   it.runIf(available)("spec 2: with inherit_tmux_environment on, a handover with no saved folder takes both out of the session", async () => {
@@ -215,10 +228,10 @@ describe("recordSeatFolderEnvInSession", () => {
       async unsetSessionEnv(session: string, name: string) { calls.push(`unset ${session} ${name}`); },
     };
     expect(await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/b", OTHER: "x" })).toEqual([]);
-    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/b`, `unset s ${SEAT_PROJECT_DIR_ENV}`]);
+    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/b`, `unset s ${SEAT_PROJECT_DIR_ENV}`, `unset s ${SEAT_NODE_ENV}`]);
     calls.length = 0;
-    expect(await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/fail", [SEAT_PROJECT_DIR_ENV]: "/b" })).toEqual([SEAT_LAUNCH_DIR_ENV]);
-    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/fail`, `set s ${SEAT_PROJECT_DIR_ENV}=/b`]);
+    expect(await recordSeatFolderEnvInSession(tmux, "s", { [SEAT_LAUNCH_DIR_ENV]: "/fail", [SEAT_PROJECT_DIR_ENV]: "/b", [SEAT_NODE_ENV]: "/node" })).toEqual([SEAT_LAUNCH_DIR_ENV]);
+    expect(calls).toEqual([`set s ${SEAT_LAUNCH_DIR_ENV}=/fail`, `set s ${SEAT_PROJECT_DIR_ENV}=/b`, `set s ${SEAT_NODE_ENV}=/node`]);
     expect(seatFolderEnvWarning("s", [])).toBeUndefined();
     expect(seatFolderEnvWarning("s", [SEAT_LAUNCH_DIR_ENV])).toContain(SEAT_LAUNCH_DIR_ENV);
     expect(seatFolderEnvWarning("s", [SEAT_LAUNCH_DIR_ENV, "/secret/value"])).not.toContain("=");

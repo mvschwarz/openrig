@@ -757,10 +757,9 @@ export class SeatRuntimeSwitchService {
         .run(`committed: the seat runs ${row.to_runtime}; the ${row.from_runtime} predecessor retired${folderWarning ? `. ${folderWarning}` : ""}`, at, row.id);
       return { ok: true };
     }
-    const message = `${problems.join("; ")}.`;
     // The folder note rides along without being a problem: a recovery may skip that step once the staging session is gone.
-    db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?")
-      .run(folderWarning ? `${message} ${folderWarning}` : message, at, row.id);
+    const message = `${problems.join("; ")}.${folderWarning ? ` ${folderWarning}` : ""}`;
+    db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, at, row.id);
     return { ok: false, message };
   }
 
