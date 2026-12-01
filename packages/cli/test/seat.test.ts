@@ -336,6 +336,14 @@ describe("seat typing guard commands", () => {
       { occupantGeneration: "g2", current: true, count: 1 },
       { occupantGeneration: "g1", current: false, count: 3 }, { occupantGeneration: null, current: false, count: 0 }] }))
       .toContain("Observed compactions: current occupant 1; earlier: 3 (occupant g1); unassigned: none; details in --json");
+    // unstamped reports are shown next to the count, never in it
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 2, unstampedCount: 3 }] }))
+      .toContain("Observed compactions: current occupant 2, 3 unstamped; details in --json");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 0, unstampedCount: 4 }] }))
+      .toContain("Observed compactions: current occupant none, 4 unstamped; details in --json");
+    expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g2", current: true, count: 1 },
+      { occupantGeneration: null, current: false, count: 0, unstampedCount: 2 }] }))
+      .toContain("Observed compactions: current occupant 1; unassigned: none, 2 unstamped; details in --json");
     expect(await logs({ status: "known", reader: "claude_session_start_compact", occupants: [{ occupantGeneration: "g1", current: true, count: 0 }] }))
       .toContain("Observed compactions: current occupant none; details in --json");
     expect(await logs({ status: "unknown", reason: "codex_signal_not_confirmed" }))

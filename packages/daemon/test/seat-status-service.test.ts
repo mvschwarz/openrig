@@ -188,7 +188,7 @@ describe("SeatStatusService", () => {
       getOwedRestore: () => ({ stage: "turn_boundary" as const, held: false, detail: "" }) };
     const status = new SeatStatusService({ rigRepo, compactionEnforcer: observer }).getStatus(session.sessionName);
     expect(status.ok && status.status.observed_compactions).toMatchObject({ status: "known", reader: "claude_session_start_compact",
-      occupants: [{ current: true, count: 0, observations: [] }],
+      occupants: [{ current: true, count: 0, unstampedCount: 0, observations: [] }],
       managedAttemptContext: { stage: "compacting", detail: "being compacted: /compact was submitted", counted: false } });
   });
 

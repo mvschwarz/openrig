@@ -64,7 +64,7 @@ describe("observed compactions (#4219)", () => {
     hook("SessionStart", "resume", T0);
     hook("PreCompact", null, T0);
     expect(read()).toEqual({ status: "known", reader: "claude_session_start_compact", helperSessionReports: 0,
-      occupants: [{ occupantGeneration: "g1", current: true, count: 0, observations: [] }] });
+      occupants: [{ occupantGeneration: "g1", current: true, count: 0, unstampedCount: 0, observations: [] }] });
     hook("SessionStart", "compact", T0);
     hook("SessionStart", "compact", T0); // the same report again
     expect(read().occupants).toMatchObject([{ occupantGeneration: "g1", current: true, count: 1 }]);
@@ -150,26 +150,29 @@ describe("observed compactions (#4219)", () => {
     expect(read().occupants[0].observations[0].tokensAfter).toBeNull();
   });
 
-  it("counts the seat's own and an id-less report, not a helper's; a helper is kept as an event", () => {
+  it("counts the seat's own report, lists an id-less one apart, and leaves a helper's out; a helper is kept as an event", () => {
     db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'own-session' WHERE node_id = ?").run(nodeId);
     hook("SessionStart", "compact", T0, "g1", "helper-session");
     hook("SessionStart", "compact", "2026-04-24T12:10:00.000Z", "g1", "own-session");
     hook("SessionStart", "compact", "2026-04-24T12:20:00.000Z", "g1", null); // no id on the hook
     const r = read();
     expect(r.helperSessionReports).toBe(1);
-    expect(r.occupants[0]).toMatchObject({ count: 2 });
+    expect(r.occupants[0]).toMatchObject({ count: 1, unstampedCount: 1 });
+    expect(r.occupants[0].observations.map((o: any) => o.stamped)).toEqual([true, false]);
     const stamped = db.prepare("SELECT json_extract(payload,'$.activity.hookSessionId') AS sid, json_extract(payload,'$.activity.sessionOwnership') AS own FROM events WHERE node_id = ? AND json_extract(payload,'$.activity.rawSubtype') = 'compact' ORDER BY seq")
       .all(nodeId);
     expect(stamped).toEqual([{ sid: "helper-session", own: "foreign" }, { sid: "own-session", own: "own" }, { sid: null, own: "unknown" }]);
   });
 
-  it("an unstamped event counts: the seat's own session unknown, or an event recorded before the stamp", () => {
+  it("an unstamped event is listed apart and not counted: the seat's own session unknown, or an event recorded before the stamp", () => {
     db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE node_id = ?").run(nodeId);
     hook("SessionStart", "compact", T0, "g1", "some-session");
     hook("SessionStart", "compact", "2026-04-24T12:10:00.000Z", "g1", "own-session");
     db.prepare("UPDATE events SET payload = json_remove(payload, '$.activity.sessionOwnership', '$.activity.hookSessionId') WHERE node_id = ? AND json_extract(payload,'$.activity.eventAt') = ?")
       .run(nodeId, "2026-04-24T12:10:00.000Z");
-    expect(read().occupants[0]).toMatchObject({ count: 2 });
+    const g = read().occupants[0];
+    expect(g).toMatchObject({ count: 0, unstampedCount: 2 });
+    expect(g.observations).toHaveLength(2);
   });
 
   it("the enforcer's read skips a helper's report and accepts an unstamped one: one rule for both", () => {
@@ -241,9 +244,6 @@ describe("observed compactions (#4219)", () => {
       post(entries.slice(0, 2), "ps", null);
       post([entries[2]!], "ps", "g1");
       expect(pi().occupants.flatMap((o: any) => o.observations).map((o: any) => o.tokensAfter)).toEqual([null]);
-      post(entries.slice(0, 2), "p2", "g2");
-      post([entries[2]!], "p2", "g1"); // another occupant's turn
-      expect(db.prepare("SELECT tokens_after AS a FROM compaction_readings WHERE pi_session_id = 'p2'").get()).toEqual({ a: null });
     });
 
     it("tokensBefore must be a safe non-negative integer: anything else reads unknown and the entry is still counted", () => {

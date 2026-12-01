@@ -22,6 +22,9 @@ export const AFTER_BASIS_PI = "first_assistant_turn_prompt_tokens_after_compacti
 export interface CompactionObservation {
   observedAt: string;
   source: CompactionSource;
+  /** True when the report is confirmed as the seat's own (Pi entries always are). False: a Claude report with no
+   *  ownership stamp (recorded before the stamp, or its session couldn't be told). It is listed, never counted. */
+  stamped: boolean;
   /** Each of tokensBefore, tokensAfter and windowTokens is unknown (null) on its own, never 0. */
   tokensBefore: number | null;
   /** The context window size of the reading `tokensBefore` came from (Claude's statusline); null when unknown. */
@@ -37,8 +40,10 @@ export interface OccupantCompactions {
   occupantGeneration: string | null;
   /** True for the occupant now sitting in the seat, including one a no-launch adoption continued. */
   current: boolean;
-  /** Compactions observed for this occupant (a report from a helper session is not one). */
+  /** Compactions confirmed as the seat's own for this occupant (a helper session's report is not one). */
   count: number;
+  /** Claude reports with no ownership stamp, listed apart and never in `count`. */
+  unstampedCount: number;
   observations: CompactionObservation[];
 }
 
@@ -159,8 +164,8 @@ export function recordPiCompactions(db: Database, input: { nodeId: string | null
 }
 
 interface Reading { tokens_before: number | null; window_tokens: number | null; tokens_after: number | null; after_at: string | null; after_basis: string | null }
-const observation = (observedAt: string, source: CompactionSource, r: Reading | undefined): CompactionObservation => ({
-  observedAt, source, tokensBefore: r?.tokens_before ?? null, windowTokens: r?.window_tokens ?? null,
+const observation = (observedAt: string, source: CompactionSource, stamped: boolean, r: Reading | undefined): CompactionObservation => ({
+  observedAt, source, stamped, tokensBefore: r?.tokens_before ?? null, windowTokens: r?.window_tokens ?? null,
   tokensAfter: r?.tokens_after ?? null, afterAt: r?.after_at ?? null, afterBasis: r?.tokens_after == null ? null : r.after_basis ?? null,
 });
 
@@ -180,13 +185,13 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
     const group = (gen: string | null): OccupantCompactions => {
       const key = isCurrent(gen) ? live : gen;
       let g = groups.get(key);
-      if (!g) groups.set(key, g = { occupantGeneration: key, current: key !== null && key === live, count: 0, observations: [] });
+      if (!g) groups.set(key, g = { occupantGeneration: key, current: key !== null && key === live, count: 0, unstampedCount: 0, observations: [] });
       return g;
     };
     const add = (gen: string | null, o: CompactionObservation): void => {
       const g = group(gen);
       g.observations.push(o);
-      g.count += 1;
+      if (o.stamped) g.count += 1; else g.unstampedCount += 1;
     };
     let helperSessionReports = 0;
     if (reader === "claude_session_start_compact") {
@@ -205,7 +210,7 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         const key = `${e.gen ?? ""}|${e.at}`; // a replay of one report is one compaction
         if (seen.has(key)) continue;
         seen.add(key);
-        add(e.gen, observation(e.at, reader, readings.get(e.seq)));
+        add(e.gen, observation(e.at, reader, e.ownership === "own", readings.get(e.seq)));
       }
     } else {
       // Pi compactions arrive through the usage-facts pipeline, which is off unless the seat runs with it: without any
@@ -226,7 +231,7 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         // occupant. Boot unknown: it stays, under no known occupant.
         const boot = e.boot ? parseSqliteUtcMs(e.boot) : NaN;
         if (Number.isFinite(boot) && Date.parse(e.at) < boot) continue;
-        add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, e));
+        add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, true, e));
       }
     }
     if (live !== null && !groups.has(live)) group(live);
