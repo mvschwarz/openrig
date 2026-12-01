@@ -20,6 +20,26 @@ const REF = "packs/r5-contributing-knowledge-20260824";
 // change in the daemon cannot leave these tests asserting a stale string.
 const NO_BATON = deriveCurrentWork([], "/missions").currentWorkBasis;
 const AMBIGUOUS = "2 distinct typed work nodes — refusing to guess";
+// The daemon's own refusals over a real two-slice tree (#4260): every typed row resolved, but to two work nodes; and one row
+// naming two missions (malformed). Taken from the derivation, as NO_BATON is, so a wording change fails these tests.
+const [PLURAL, CONFLICTING] = (() => {
+  const dir = mkdtempSync(join(tmpdir(), "refocus-plural-"));
+  try {
+    const missions = join(dir, "missions");
+    for (const slice of ["01-a", "02-b"]) {
+      mkdirSync(join(missions, "release", "slices", slice), { recursive: true });
+      writeFileSync(join(missions, "release", "slices", slice, "SPEC.md"), `---\nintent: ${slice}\n---\n`, "utf8");
+    }
+    writeFileSync(join(missions, "release", "SPEC.md"), "---\nintent: release\n---\n", "utf8");
+    const row = (qitemId: string, tags: string[]) => ({ qitemId, state: "in-progress", tags });
+    return [
+      deriveCurrentWork([row("q1", ["mission:release", "slice:01-a"]), row("q2", ["mission:release", "slice:02-b"])], missions).currentWorkBasis,
+      deriveCurrentWork([row("q1", ["mission:release", "mission:other", "slice:01-a"])], missions).currentWorkBasis,
+    ];
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
 
 let root: string | undefined;
 afterEach(() => {
@@ -457,6 +477,36 @@ exit 1
     expect(otherUnknown.status).not.toBe(0);
   });
 
+  // #4260 (Kayhusk): a seat holding work on two slices is ordinary. The daemon rightly refuses to choose; the hook names that
+  // and orients broadly instead of counting a failed refocus. Malformed and unknown evidence stays strict.
+  it("reports work on two resolved nodes as the same advisory as unresolved work, without failing the hook check", () => {
+    const f = fixture();
+    expect(PLURAL).toBe(AMBIGUOUS);
+    for (const basis of [PLURAL, "3 distinct typed work nodes — refusing to guess"]) {
+      const result = trace(["--trees", "work", "--check", "--unresolved-work-advisory", "--work-basis", basis], unpinned(f.env), f.workStart);
+      expect(result.status, basis).toBe(0);
+      expect(result.stdout).toContain(`TRACE GAP — no single current work node: ${basis}`);
+      expect(result.stdout).toContain("OpenRig does not choose between them; `rig queue whoami` names each one");
+      expect(result.stdout).toContain("a broad orientation, not evidence of a current mission");
+      expect(result.stdout).toContain("Build useful things");
+      expect(result.stdout).not.toContain("Deliver refocus");
+    }
+    const withoutAdvisory = trace(["--trees", "work", "--check", "--work-basis", PLURAL], unpinned(f.env), f.workStart);
+    expect(withoutAdvisory.status).not.toBe(0);
+  });
+
+  it("keeps conflicting tags, a near-miss plural text and other bases strict under the hook's advisory flag", () => {
+    const f = fixture();
+    expect(CONFLICTING).toMatch(/^conflicting typed tags: /);
+    for (const basis of [CONFLICTING, `${PLURAL}; and more`, `before ${PLURAL}`, "no missions root configured",
+      "no typed in-progress work resolved to a work node"]) {
+      const result = trace(["--trees", "work", "--check", "--unresolved-work-advisory", "--work-basis", basis], unpinned(f.env), f.workStart);
+      expect(result.status, basis).not.toBe(0);
+      expect(result.stdout).toContain(`TRACE GAP — no single current work node: ${basis}`);
+      expect(result.stdout).not.toContain("broad orientation");
+    }
+  });
+
   it("names an ambiguous basis as the gap even when the working directory is inside the workspace", () => {
     const f = fixture();
     const result = trace(["--trees", "work", "--work-basis", AMBIGUOUS], unpinned(f.env), f.workStart);
@@ -502,6 +552,18 @@ exit 1
     expect(outside.stdout).toContain(
       "TRACE GAP — current work node is unresolved; pass --work-start with a literal absolute path (or configure OPENRIG_REFOCUS_WORK_NODE separately)",
     );
+  });
+
+  it("keeps the trace script's plural-work match equal to the daemon's refusal, for any count", () => {
+    const loaded = spawnSync("python3", ["-B", "-c", [
+      "import importlib.util, sys",
+      "spec = importlib.util.spec_from_file_location('trace_to_root', sys.argv[1])",
+      "module = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(module)",
+      "print(all(module.DISTINCT_WORK_NODES_BASIS.fullmatch(b) for b in sys.argv[2:]))",
+    ].join("\n"), TRACE, PLURAL, PLURAL.replace(/^2 /, "12 ")], { encoding: "utf8" });
+    expect(loaded.status, loaded.stderr).toBe(0);
+    expect(loaded.stdout.trim()).toBe("True");
   });
 
   it("keeps the trace script's no-baton text equal to the daemon's refusal", () => {
@@ -754,6 +816,34 @@ exit 1
       expect(unreadable.context).toContain("TRACE GAP — current work node UNKNOWN: queue whoami answer was not JSON");
       expect(failures()).toEqual([1]);
     }, 20_000);
+
+    // #4260: through the real hook and trace, a seat on two slices gets a truthful orientation and no failed refocus, three
+    // fires in a row raise no issue; a row with conflicting tags still counts.
+    it("does not count work on two slices as a refocus failure, while conflicting tags still count", () => {
+      const failures = () => {
+        const dir = join(root!, "hook-home", "refocus");
+        return existsSync(dir)
+          ? readdirSync(dir).filter((name) => name.endsWith(".health.json"))
+            .map((name) => Number((JSON.parse(readFileSync(join(dir, name), "utf8")) as { failures?: number }).failures || 0))
+          : [];
+      };
+      const plural = fixture();
+      const answer = JSON.stringify({ currentWork: null, currentWorkBasis: PLURAL });
+      for (let fire = 0; fire < 3; fire++) {
+        const result = hook(plural, { RIG_QUEUE_WHOAMI_STDOUT: answer });
+        expect(result.status).toBe(0);
+        expect(result.context).toContain(`TRACE GAP — no single current work node: ${PLURAL}`);
+        expect(result.context).toContain("`rig queue whoami` names each one");
+        expect(result.context).toContain("a broad orientation, not evidence of a current mission");
+        expect(result.context).not.toContain("trace exited");
+        expect(result.calls.some((call) => call.startsWith("stream emit"))).toBe(false);
+      }
+      expect(failures().filter((n) => n > 0)).toEqual([]);
+      const conflicting = hook(fixture(), { RIG_QUEUE_WHOAMI_STDOUT: JSON.stringify({ currentWork: null, currentWorkBasis: CONFLICTING }) });
+      expect(conflicting.context).toContain(`TRACE GAP — no single current work node: ${CONFLICTING}`);
+      expect(conflicting.context).toContain("trace exited 1");
+      expect(failures()).toEqual([1]);
+    }, 30_000);
 
     // Vectors from the daemon's session-name parity set (session-name-parity.test.ts).
     const topologyTrace = (f: ReturnType<typeof fixture>, env: NodeJS.ProcessEnv, args: string[] = []) => {
