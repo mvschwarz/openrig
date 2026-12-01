@@ -262,10 +262,10 @@ describe("observed compactions (#4219)", () => {
       expect(bySession).toEqual({ aXb: null, a_b: 23100 });
     });
 
-    it("the count comes from the stored usage rows, not from the readings", () => {
+    it("the entries come from the stored usage rows; without the reading's completion flag one is unresolved, not counted", () => {
       post(entries);
       db.prepare("DELETE FROM compaction_readings").run();
-      expect(pi().occupants[0]).toMatchObject({ count: 1 });
+      expect(pi().occupants[0]).toMatchObject({ count: 0, unresolvedCount: 1 });
       expect(pi().occupants[0].observations[0]).toMatchObject({ tokensBefore: null, tokensAfter: null });
     });
 
@@ -332,9 +332,26 @@ describe("observed compactions (#4219)", () => {
       expect(r.occupants[0].observations[0]).toMatchObject({ tokensBefore: 120000, tokensAfter: 23100 });
     });
 
-    it("a runner that does not say whether the entry finished is counted (unknown, not refused)", async () => {
+    it("a legacy entry with no completion flag is listed as unresolved, not counted", async () => {
       await routePost([entries[1]!], OWN, "g1", true);
-      expect(pi().occupants[0].count).toBe(1);
+      expect(pi().occupants[0]).toMatchObject({ count: 0, unresolvedCount: 1 });
+      expect(pi().occupants[0].observations[0].provenance).toBe("unresolved");
+    });
+
+    it("a completed entry counts once, and a replay does not count it again", async () => {
+      await routePost([entries[1]!]);
+      await routePost([entries[1]!]);
+      expect(pi().occupants[0]).toMatchObject({ count: 1, unresolvedCount: 0 });
+    });
+
+    it("an entry first posted without a flag settles when a replay carries one: true counts, false drops it; a recorded value is never overwritten", async () => {
+      const base = entries[1] as any;
+      await routePost([{ ...base, id: "t" }, { ...base, id: "f", timestamp: "2026-04-24T12:10:00.000Z" }], OWN, "g1", true);
+      expect(pi().occupants[0]).toMatchObject({ count: 0, unresolvedCount: 2 });
+      await routePost([{ ...base, id: "t" }, { ...base, id: "f", timestamp: "2026-04-24T12:10:00.000Z", aborted: true }]);
+      expect(pi().occupants[0]).toMatchObject({ count: 1, unresolvedCount: 0 });
+      await routePost([{ ...base, id: "t", aborted: true }]); // a conflicting later word does not rewrite a settled entry
+      expect(pi().occupants[0]).toMatchObject({ count: 1 });
     });
 
     it("only a completed compaction counts: an aborted, errored or result-less entry is not an observation", async () => {

@@ -134,8 +134,9 @@ export function settleClaudeCompactionAfter(db: Database, nodeId: string, sample
 
 /** Pi: the readings for the own `compaction` entries a runner has just posted (their usage rows are already stored in
  *  pi_usage_entries, which is the count). `tokensBefore` is Pi's own figure, a safe non-negative integer or unknown; the
- *  entry is kept either way. `completed` is the runner's word that the entry holds a finished result; unknown (null)
- *  from a runner that doesn't say, and then counted. `tokensAfter` is the prompt size of the first assistant turn stored
+ *  entry is kept either way. `completed` is the runner's word that the entry holds a finished result: only a completed
+ *  entry is the seat's own and counts; unknown (null, a runner that doesn't say) is unresolved; an unfinished one is not
+ *  shown. A replay fills a completion the first post lacked, and never overwrites one. `tokensAfter` is the prompt size of the first assistant turn stored
  *  after the entry and before the session's next compaction. It runs on every post, since the turn that answers a
  *  compaction usually arrives in a later post than the entry itself. Never throws. */
 export function recordPiCompactions(db: Database, input: { nodeId: string | null; piSessionId: string;
@@ -145,8 +146,12 @@ export function recordPiCompactions(db: Database, input: { nodeId: string | null
     if (!hasTable(db)) return;
     const insert = db.prepare(`INSERT OR IGNORE INTO compaction_readings (node_id, source, pi_session_id, pi_entry_id, observed_at, tokens_before, completed, recorded_at)
       VALUES (?, 'pi_compaction_entry', ?, ?, ?, ?, ?, ?)`);
+    // A replay fills a completion the first post did not carry; a value already recorded is never overwritten.
+    const fill = db.prepare("UPDATE compaction_readings SET completed = ? WHERE pi_session_id = ? AND pi_entry_id = ? AND completed IS NULL AND ? IS NOT NULL");
     for (const c of input.compactions) {
-      insert.run(input.nodeId, input.piSessionId, c.entryId, c.entryTimestamp, safeCount(c.tokensBefore), c.completed === null ? null : c.completed ? 1 : 0, recordedAt);
+      const done = c.completed === null ? null : c.completed ? 1 : 0;
+      insert.run(input.nodeId, input.piSessionId, c.entryId, c.entryTimestamp, safeCount(c.tokensBefore), done, recordedAt);
+      fill.run(done, input.piSessionId, c.entryId, done);
     }
     // The turn must name the compaction's own occupant: an unknown generation on either side never pairs with a known one.
     const waiting = db.prepare(`SELECT r.id, r.observed_at, e.occupant_generation AS gen FROM compaction_readings r
@@ -231,7 +236,7 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         // occupant. Boot unknown: it stays, under no known occupant.
         const boot = e.boot ? parseSqliteUtcMs(e.boot) : NaN;
         if (Number.isFinite(boot) && Date.parse(e.at) < boot) continue;
-        add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, "own", e));
+        add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, e.completed === 1 ? "own" : "unresolved", e));
       }
     }
     if (live !== null && !groups.has(live)) group(live);
