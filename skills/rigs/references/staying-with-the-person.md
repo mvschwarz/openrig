@@ -57,8 +57,9 @@ SKILL.md step 2 has the handoff, its reply paragraph, the wait's command and how
     task with `rig send` or `rig_send`: a message has no return address, so the work it starts loses your route, and its
     seats' prompts then reach no one. You speak as yourself, never as the person. If they aren't there to answer, leave
     it open and tell them it's waiting; never answer for them.
-    If the person said no to the openrig plugin once and this is the first question you bring them, end that message
-    with step 1's second offer, in one line: the plugin would have brought this here by itself, and the choice is
+    If the person said no to the openrig plugin once and this is the team's first question you bring them (not a prompt
+    from OpenRig itself or the operator), end that message with step 1's second offer, in one line: the plugin would
+    have brought this here by itself (in an older Codex, such as 0.162.1, at their next message), and the choice is
     still theirs. Don't repeat it after that.
     A question can be a seat's permission prompt that the operator or a team seat sent you: show it with the seat,
     the exact action and the choices it offers, and record their words the same way. The agent that sent it passes

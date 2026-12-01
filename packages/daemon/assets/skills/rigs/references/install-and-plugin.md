@@ -51,7 +51,8 @@ SKILL.md step 1 has the short version. This file has the install details and the
   installed `@openrig/cli` package), which has the details. This route uses the `rig` CLI, so leave out the README's
   seat setting and `codex mcp add`: they're for the plugin's MCP tools. On no, install nothing. Offer it once more,
   only when the team's first question reaches the person through your own check: say the plugin would have brought it
-  here by itself, and that the choice is still theirs. After a second no, don't offer it again.
+  here by itself (in an older Codex, such as 0.162.1, at their next message), and that the choice is still theirs.
+  After a second no, don't offer it again.
   - **Claude Code:** on their yes, run the two commands yourself:
     `claude plugin marketplace add "$(npm root -g)/@openrig/cli/daemon/assets/plugins/openrig"`, then
     `claude plugin install openrig@openrig-app`. If your app refuses that run (Claude Code's auto mode can refuse a

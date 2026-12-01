@@ -257,8 +257,9 @@ commands; if the two ever differ, this step is right.
     whole question in the team's words, and record only what they tell you, a condition included: claim it, then
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
     with their words in single quotes and each `'` in them written as `'\''`. If they said no to the openrig plugin
-    once and this is the first question you bring them, end that message with step 1's second offer, in one line: the
-    plugin would have brought this here by itself, and the choice is still theirs. Never answer a question task with
+    once and this is the team's first question you bring them (not a prompt from OpenRig itself or the operator), end
+    that message with step 1's second offer, in one line: the plugin would have brought this here by itself (in an older
+    Codex, such as 0.162.1, at their next message), and the choice is still theirs. Never answer a question task with
     `rig send`, never answer for them, and start the wait again before you end your turn. A prompt the operator or a seat
     sent you, or one from OpenRig itself (`daemon@kernel`), and a question only on the operator's screen:
     [references/staying-with-the-person.md](references/staying-with-the-person.md).
