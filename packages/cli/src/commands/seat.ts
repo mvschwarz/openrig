@@ -41,8 +41,7 @@ interface SeatStatusResponse {
   compaction?: { stage: string; detail: string };
   /** #4219: compactions the runtime reported, by occupant; unknown for a runtime with no confirmed signal. */
   observed_compactions?: ({ status: "unknown"; reason: string } | { status: "known"; reader: string; lowerBound?: string;
-    helperSessionReports?: number;
-    occupants: Array<{ occupantGeneration: string | null; current?: boolean; count: number; unstampedCount?: number }> }) & { managedAttemptContext?: { stage: string; detail: string } };
+    occupants: Array<{ occupantGeneration: string | null; current?: boolean; count: number; unresolvedCount?: number; foreignCount?: number }> }) & { managedAttemptContext?: { stage: string; detail: string } };
   /** #4003: launched by OpenRig, or adopted (claimed); absent from older daemons. */
   origin?: "launched" | "claimed" | null;
   current_occupant: string | null;
@@ -386,12 +385,14 @@ function printHuman(status: SeatStatusResponse): void {
   if (status.compaction) console.log(`Managed compaction (${status.compaction.stage}): ${status.compaction.detail}`);
   const observed = status.observed_compactions;
   if (observed?.status === "known") {
-    const part = (o: { count: number; unstampedCount?: number }) => `${o.count === 0 ? "none" : o.count}${o.unstampedCount ? `, ${o.unstampedCount} unstamped` : ""}`;
-    const current = observed.occupants.find((o) => o.current), earlier = observed.occupants.filter((o) => !o.current && o.occupantGeneration !== null), unassigned = observed.occupants.find((o) => !o.current && o.occupantGeneration === null);
+    type Part = { count: number; unresolvedCount?: number; foreignCount?: number };
+    // The definite count first; the reports that could not be confirmed are named beside it, never added to it.
+    const part = (o: Part) => `${o.count === 0 ? "none" : o.count}${o.unresolvedCount ? `, ${o.unresolvedCount} unresolved` : ""}${o.foreignCount ? `, ${o.foreignCount} foreign` : ""}`;
+    const current = observed.occupants.find((o) => o.current), earlier = observed.occupants.filter((o) => !o.current && o.occupantGeneration !== null), unknownOccupant = observed.occupants.find((o) => !o.current && o.occupantGeneration === null);
     console.log(`Observed compactions: current occupant ${current ? part(current) : "unknown"}`
       + `${earlier.length ? `; earlier: ${earlier.map((o) => `${part(o)} (occupant ${o.occupantGeneration})`).join(", ")}` : ""}`
-      + `${unassigned ? `; unassigned: ${part(unassigned)}` : ""}`
       + `${observed.lowerBound ? ` (lower bound: ${observed.lowerBound})` : ""}; details in --json`);
+    if (unknownOccupant) console.log(`  unknown occupant: ${part(unknownOccupant)}`);
   } else if (observed) console.log(`Observed compactions: unknown (${observed.reason})`);
   if (observed?.managedAttemptContext) console.log(`  Managed attempt (${observed.managedAttemptContext.stage}, not counted above): ${observed.managedAttemptContext.detail}`);
   if (status.refocus) console.log(`Refocus: ${status.refocus.detail}`);

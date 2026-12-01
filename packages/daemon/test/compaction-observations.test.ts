@@ -63,8 +63,8 @@ describe("observed compactions (#4219)", () => {
     hook("SessionStart", "startup", T0);
     hook("SessionStart", "resume", T0);
     hook("PreCompact", null, T0);
-    expect(read()).toEqual({ status: "known", reader: "claude_session_start_compact", helperSessionReports: 0,
-      occupants: [{ occupantGeneration: "g1", current: true, count: 0, unstampedCount: 0, observations: [] }] });
+    expect(read()).toEqual({ status: "known", reader: "claude_session_start_compact",
+      occupants: [{ occupantGeneration: "g1", current: true, count: 0, unresolvedCount: 0, foreignCount: 0, observations: [] }] });
     hook("SessionStart", "compact", T0);
     hook("SessionStart", "compact", T0); // the same report again
     expect(read().occupants).toMatchObject([{ occupantGeneration: "g1", current: true, count: 1 }]);
@@ -150,28 +150,28 @@ describe("observed compactions (#4219)", () => {
     expect(read().occupants[0].observations[0].tokensAfter).toBeNull();
   });
 
-  it("counts the seat's own report, lists an id-less one apart, and leaves a helper's out; a helper is kept as an event", () => {
+  it("counts the seat's own report; a helper's and an id-less one are listed apart (foreign, unresolved), never counted", () => {
     db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'own-session' WHERE node_id = ?").run(nodeId);
     hook("SessionStart", "compact", T0, "g1", "helper-session");
     hook("SessionStart", "compact", "2026-04-24T12:10:00.000Z", "g1", "own-session");
     hook("SessionStart", "compact", "2026-04-24T12:20:00.000Z", "g1", null); // no id on the hook
     const r = read();
-    expect(r.helperSessionReports).toBe(1);
-    expect(r.occupants[0]).toMatchObject({ count: 1, unstampedCount: 1 });
-    expect(r.occupants[0].observations.map((o: any) => o.stamped)).toEqual([true, false]);
+    expect(r.occupants[0]).toMatchObject({ count: 1, foreignCount: 1, unresolvedCount: 1 });
+    expect(r.occupants[0].observations.map((o: any) => o.provenance)).toEqual(["foreign", "own", "unresolved"]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM compaction_readings WHERE node_id = ?").get(nodeId)).toEqual({ n: 2 }); // none for the foreign report
     const stamped = db.prepare("SELECT json_extract(payload,'$.activity.hookSessionId') AS sid, json_extract(payload,'$.activity.sessionOwnership') AS own FROM events WHERE node_id = ? AND json_extract(payload,'$.activity.rawSubtype') = 'compact' ORDER BY seq")
       .all(nodeId);
     expect(stamped).toEqual([{ sid: "helper-session", own: "foreign" }, { sid: "own-session", own: "own" }, { sid: null, own: "unknown" }]);
   });
 
-  it("an unstamped event is listed apart and not counted: the seat's own session unknown, or an event recorded before the stamp", () => {
+  it("an unresolved event is listed apart and not counted: the seat's own session unknown, or an event recorded before the stamp", () => {
     db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE node_id = ?").run(nodeId);
     hook("SessionStart", "compact", T0, "g1", "some-session");
     hook("SessionStart", "compact", "2026-04-24T12:10:00.000Z", "g1", "own-session");
     db.prepare("UPDATE events SET payload = json_remove(payload, '$.activity.sessionOwnership', '$.activity.hookSessionId') WHERE node_id = ? AND json_extract(payload,'$.activity.eventAt') = ?")
       .run(nodeId, "2026-04-24T12:10:00.000Z");
     const g = read().occupants[0];
-    expect(g).toMatchObject({ count: 0, unstampedCount: 2 });
+    expect(g).toMatchObject({ count: 0, unresolvedCount: 2, foreignCount: 0 });
     expect(g.observations).toHaveLength(2);
   });
 

@@ -22,9 +22,10 @@ export const AFTER_BASIS_PI = "first_assistant_turn_prompt_tokens_after_compacti
 export interface CompactionObservation {
   observedAt: string;
   source: CompactionSource;
-  /** True when the report is confirmed as the seat's own (Pi entries always are). False: a Claude report with no
-   *  ownership stamp (recorded before the stamp, or its session couldn't be told). It is listed, never counted. */
-  stamped: boolean;
+  /** Decided when the report was recorded. "own": confirmed as the seat's own (counted). "foreign": from another Claude
+   *  session run inside the seat, a helper (listed, never counted). "unresolved": it could not be told (no stamp, or
+   *  the session couldn't be matched); listed, never counted. Pi entries are the seat's own. */
+  provenance: "own" | "foreign" | "unresolved";
   /** Each of tokensBefore, tokensAfter and windowTokens is unknown (null) on its own, never 0. */
   tokensBefore: number | null;
   /** The context window size of the reading `tokensBefore` came from (Claude's statusline); null when unknown. */
@@ -40,17 +41,18 @@ export interface OccupantCompactions {
   occupantGeneration: string | null;
   /** True for the occupant now sitting in the seat, including one a no-launch adoption continued. */
   current: boolean;
-  /** Compactions confirmed as the seat's own for this occupant (a helper session's report is not one). */
+  /** Compactions confirmed as the seat's own for this occupant. Read this, not a total of the three numbers. */
   count: number;
-  /** Claude reports with no ownership stamp, listed apart and never in `count`. */
-  unstampedCount: number;
+  /** Reports that could not be told apart (no stamp, or an unmatched session): listed, never in `count`. */
+  unresolvedCount: number;
+  /** Reports from another Claude session run inside the seat (a helper): listed, never in `count`. */
+  foreignCount: number;
   observations: CompactionObservation[];
 }
 
 export type ObservedCompactionsStatus =
   | { status: "known"; reader: CompactionSource; /** Set when the count can miss compactions the runtime did report. */ lowerBound?: string;
-      /** Claude: reports from another Claude session run inside the seat (a helper), left out of every count. */
-      helperSessionReports?: number; occupants: OccupantCompactions[] }
+      occupants: OccupantCompactions[] }
   | { status: "unknown"; reader: null; reason: string };
 
 /** Context tokens of a Claude statusline `current_usage` sample (input + cache creation + cache read); null when any
@@ -164,8 +166,8 @@ export function recordPiCompactions(db: Database, input: { nodeId: string | null
 }
 
 interface Reading { tokens_before: number | null; window_tokens: number | null; tokens_after: number | null; after_at: string | null; after_basis: string | null }
-const observation = (observedAt: string, source: CompactionSource, stamped: boolean, r: Reading | undefined): CompactionObservation => ({
-  observedAt, source, stamped, tokensBefore: r?.tokens_before ?? null, windowTokens: r?.window_tokens ?? null,
+const observation = (observedAt: string, source: CompactionSource, provenance: CompactionObservation["provenance"], r: Reading | undefined): CompactionObservation => ({
+  observedAt, source, provenance, tokensBefore: r?.tokens_before ?? null, windowTokens: r?.window_tokens ?? null,
   tokensAfter: r?.tokens_after ?? null, afterAt: r?.after_at ?? null, afterBasis: r?.tokens_after == null ? null : r.after_basis ?? null,
 });
 
@@ -185,15 +187,14 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
     const group = (gen: string | null): OccupantCompactions => {
       const key = isCurrent(gen) ? live : gen;
       let g = groups.get(key);
-      if (!g) groups.set(key, g = { occupantGeneration: key, current: key !== null && key === live, count: 0, unstampedCount: 0, observations: [] });
+      if (!g) groups.set(key, g = { occupantGeneration: key, current: key !== null && key === live, count: 0, unresolvedCount: 0, foreignCount: 0, observations: [] });
       return g;
     };
     const add = (gen: string | null, o: CompactionObservation): void => {
       const g = group(gen);
       g.observations.push(o);
-      if (o.stamped) g.count += 1; else g.unstampedCount += 1;
+      if (o.provenance === "own") g.count += 1; else if (o.provenance === "foreign") g.foreignCount += 1; else g.unresolvedCount += 1;
     };
-    let helperSessionReports = 0;
     if (reader === "claude_session_start_compact") {
       const readings = new Map((db.prepare("SELECT event_seq, tokens_before, window_tokens, tokens_after, after_at, after_basis FROM compaction_readings WHERE node_id = ? AND event_seq IS NOT NULL")
         .all(nodeId) as Array<Reading & { event_seq: number }>).map((r) => [r.event_seq, r]));
@@ -206,11 +207,10 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
       const seen = new Set<string>();
       for (const e of events) {
         if (!e.at || Number.isNaN(Date.parse(e.at))) continue;
-        if (e.ownership === "foreign") { helperSessionReports += 1; continue; }
         const key = `${e.gen ?? ""}|${e.at}`; // a replay of one report is one compaction
         if (seen.has(key)) continue;
         seen.add(key);
-        add(e.gen, observation(e.at, reader, e.ownership === "own", readings.get(e.seq)));
+        add(e.gen, observation(e.at, reader, e.ownership === "own" ? "own" : e.ownership === "foreign" ? "foreign" : "unresolved", readings.get(e.seq)));
       }
     } else {
       // Pi compactions arrive through the usage-facts pipeline, which is off unless the seat runs with it: without any
@@ -231,13 +231,13 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         // occupant. Boot unknown: it stays, under no known occupant.
         const boot = e.boot ? parseSqliteUtcMs(e.boot) : NaN;
         if (Number.isFinite(boot) && Date.parse(e.at) < boot) continue;
-        add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, true, e));
+        add(Number.isFinite(boot) ? e.gen : null, observation(e.at, reader, "own", e));
       }
     }
     if (live !== null && !groups.has(live)) group(live);
     const occupants = [...groups.values()].sort((a, b) => Number(b.current) - Number(a.current));
     return { status: "known", reader,
       ...(reader === "pi_compaction_entry" ? { lowerBound: "Pi compaction entries without usage are not counted, and entries made before the posting occupant booted are left out" } : {}),
-      ...(reader === "claude_session_start_compact" ? { helperSessionReports } : {}), occupants };
+      occupants };
   } catch { return { status: "unknown", reader: null, reason: "record_unavailable" }; }
 }
