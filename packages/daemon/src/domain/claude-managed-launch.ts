@@ -332,19 +332,21 @@ export class ClaudeManagedLaunch {
       if (!path.isAbsolute(candidate)) continue;
       try { accessSync(candidate, constants.X_OK); if (!statSync(candidate).isFile()) continue; }
       catch { continue; }
-      executable = realpathSync(candidate); launcher = candidate; break;
+      // #3766: the launcher is the `claude` found on the PATH. A selected executable (a kept pane's running file, already
+      // resolved) is no launcher: its installation's launcher, if known, comes with the launch from elsewhere.
+      executable = realpathSync(candidate); launcher = selectedExecutable ? undefined : candidate; break;
     }
     if (!executable) throw new Error("Claude managed launch executable is unavailable on the intended PATH; no fallback was selected.");
     const identity = (file: string) => {
       const s = statSync(file);
       return [realpathSync(file), s.dev, s.ino, s.mode, s.size, s.mtimeMs, s.ctimeMs];
     };
-    return Object.freeze({ env: Object.freeze(env), configDir, executable, launcher: launcher!, executableIsScript: fileStartsWithShebang(executable),
+    return Object.freeze({ env: Object.freeze(env), configDir, executable, launcher, executableIsScript: fileStartsWithShebang(executable),
       fileIdentity: Object.freeze(identity(executable)), cwdIdentity: Object.freeze(identity(cwd).slice(0, 3)) });
   }
 
   async prepare(request: ClaudeLaunchTarget, mode: string): Promise<{
-    assertCurrent: () => void; command: (args: readonly string[], launchEnv?: Readonly<Record<string, string>>) => string; configDir: string; executable: string; launcher: string; executableIsScript: boolean;
+    assertCurrent: () => void; command: (args: readonly string[], launchEnv?: Readonly<Record<string, string>>) => string; configDir: string; executable: string; launcher?: string; executableIsScript: boolean;
     /** Launch notes for the person, such as a seat token that won't apply. */
     warnings: readonly string[];
     /** The seat's own token step, when it has a reference: a resume reads its record once Claude has started. */
@@ -444,7 +446,7 @@ export class ClaudeManagedLaunch {
       ...(target.accountHome !== undefined ? { ref: target.accountHome === null ? target.accountToken : target.accountToken ?? null, required: !!target.accountHome } : {}) });
     const tokenStep = token ? `${token.step} && ` : "";
     const warnings = Object.freeze([...(token?.warnings ?? []), ...(token ? await this.tokenPrecedenceWarnings(target.nodeId, token.ref) : [])]);
-    return Object.freeze({ assertCurrent, warnings, ...(token ? { seatToken: token } : {}), configDir: context.configDir, executable: context.executable, launcher: context.launcher, executableIsScript: context.executableIsScript, command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
+    return Object.freeze({ assertCurrent, warnings, ...(token ? { seatToken: token } : {}), configDir: context.configDir, executable: context.executable, ...(context.launcher ? { launcher: context.launcher } : {}), executableIsScript: context.executableIsScript, command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
       assertCurrent();
       if (token?.ref.kind === "api-key") this.seatTokenLaunch(target.nodeId, { ref: token.ref, accountHome: target.accountHome });
       const launch = Object.entries(launchEnv).filter(([key]) => !credentialKeys.includes(key)).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);

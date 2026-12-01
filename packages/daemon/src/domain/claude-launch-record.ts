@@ -23,6 +23,8 @@ export interface ClaudeLaunchRecord {
   launcher: string | null;
   /** How the launcher was established, in words. */
   launcherHow: string;
+  /** The launcher was reconstructed from a running Claude (its command line and PATH), not named by a launch. */
+  launcherReconstructed?: boolean;
   /** The file the launcher selected at the launch. */
   executable: string | null;
   /** `<executable> --version`, read at the launch; null when it couldn't be read, or when the file couldn't be shown to be
@@ -42,6 +44,7 @@ export function parseClaudeLaunchRecord(json: string | null | undefined): Claude
       pid: value.pid, startedAt: value.startedAt,
       launcher: typeof value.launcher === "string" ? value.launcher : null,
       launcherHow: typeof value.launcherHow === "string" ? value.launcherHow : "",
+      ...(value.launcherReconstructed === true ? { launcherReconstructed: true } : {}),
       executable: typeof value.executable === "string" ? value.executable : null,
       version: typeof value.version === "string" ? value.version : null,
       ...(typeof value.versionNote === "string" ? { versionNote: value.versionNote } : {}),

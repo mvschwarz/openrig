@@ -379,7 +379,9 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     // nothing changed since, so it is a conclusive no-op; --restart-anyway runs it, in the same pane again.
     const plan2 = await post("restart-plan");
     expect(plan2.body, JSON.stringify(plan2.body)).toMatchObject({ change: { applies: false, reasons: [], unknown: [] },
-      launcher: { retained: true }, versions: { runningBefore: { value: "2.1.999" }, target: { value: "2.1.999" } } });
+      // The first restart reconstructed its launcher (this seat's launch wasn't recorded); it stays a reconstruction.
+      launcher: { retained: false, detail: expect.stringContaining("a reconstruction, carried forward") },
+      versions: { runningBefore: { value: "2.1.999" }, target: { value: "2.1.999" } } });
     const noop = await post("restart", { reason: `native ${shape} round 2`, fingerprint: plan2.body.fingerprint });
     expect(noop.body, JSON.stringify(noop.body)).toMatchObject({ ok: true, outcome: "nothing_to_change" });
     expect(stubPids(), "the no-op stopped nothing").toEqual([replacement]);

@@ -37,7 +37,10 @@ import type { OmpResumeAdapter } from "../adapters/omp-resume.js";
 import type { TranscriptStore } from "./transcript-store.js";
 import { assessNativeResumeProbe } from "./native-resume-probe.js";
 import { resumeProbeEvidence, type NativeResumeProbeEvidence } from "./native-resume-probe-evidence.js";
-import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyPaneIdleShell, type ClaudeLaunchedProcess } from "./native-process-lineage.js";
+import { resolveClaudeLauncher } from "./claude-launch-record.js";
+import { readNativeProcessLaunch } from "./native-process-arguments.js";
+import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessRow } from "./native-process-lineage.js";
+import type { NodeBinding } from "./runtime-adapter.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContextEntryFloor } from "./builtin-startup-files.js";
 import { absentGuidanceBlocks, applySeatSkillsLineRule, seatGuidance, restoreMissingGuidance, missingGuidanceBlocks, guidanceFileSharedByLink, lstatLinkInfo } from "./restore-guidance.js";
@@ -1723,8 +1726,8 @@ export class RestoreOrchestrator {
       return { nodeId, logicalId: node.logicalId, status: "failed", error: `${node.logicalId} has no bound tmux pane to keep, so nothing was stopped.` };
     }
     // Read before takeover ends the process. An unavailable witness keeps normal launch resolution unchanged.
-    const continuation = keptPane && node.runtime === "claude-code" ? await this.claudeContinuationExecutable(keptPane, opts?.keepClaudeLaunch, this.sessionRegistry.getBindingForNode(seatNodeId)?.tmuxSession ?? undefined) : undefined;
-    const claudeExecutable = continuation?.executable, claudeLaunch = continuation?.launch;
+    const continuation = keptPane && node.runtime === "claude-code" ? await this.claudeContinuationExecutable(keptPane, opts?.keepClaudeLaunch, this.sessionRegistry.getBindingForNode(seatNodeId)?.tmuxSession ?? undefined, seatNodeId) : undefined;
+    const claudeExecutable = continuation?.executable, claudeLaunch = continuation?.launch, claudeLauncher = continuation?.launcher;
     if (opts?.keepClaudeLaunch && keptPane && node.runtime === "claude-code") warnings?.push(...(claudeLaunch?.warnings ?? ["Running Claude launch capture unavailable; using ordinary launch settings."]));
 
     // Clear stale state so NodeLauncher doesn't see already_bound. A kept pane keeps its binding through the takeover: the
@@ -1953,7 +1956,7 @@ export class RestoreOrchestrator {
     // A fresh replacement refused for a shutdown undoes its own shells, and says how here.
     const shutdownRollback: { outcome?: ShutdownRollback } = {};
     const restored = await this.postLaunchRestore(entry, rigId, data, launchResult.sessionName, launchResult,
-      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), compensation,
+      { ...opts, ...(claudeExecutable ? { claudeExecutable } : {}), ...(claudeLaunch ? { claudeLaunch } : {}), ...(claudeLauncher ? { claudeLauncher } : {}), compensation,
         ...(beforeNativeDispatch ? { beforeNativeDispatch, shutdownRollback } : {}) }, warnings, priorState, seatRehydration, resumeSession,
       activityHookGaps, restoredSkillCatalog);
     if (refusedBeforeNative) {
@@ -1984,7 +1987,8 @@ export class RestoreOrchestrator {
       ...(compensation.ran ? { compensated: true as const } : {}) } : checked;
   }
 
-  private async claudeContinuationExecutable(pane: string, keepLaunch = false, session?: string): Promise<{ executable: string; launch?: ClaudeContinuationLaunch } | undefined> {
+  private async claudeContinuationExecutable(pane: string, keepLaunch = false, session?: string, nodeId?: string):
+    Promise<{ executable: string; launch?: ClaudeContinuationLaunch; launcher?: NonNullable<NodeBinding["claudeLauncher"]> } | undefined> {
     const native = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
       ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
     if (!native) return undefined;
@@ -1996,13 +2000,29 @@ export class RestoreOrchestrator {
       accessSync(executable, constants.X_OK);
       if (!statSync(executable).isFile()) return undefined;
       const selected = realpathSync(executable);
-      if (!keepLaunch) return { executable: selected };
+      const launcher = await this.claudeContinuationLauncher(nodeId, native.process);
+      if (!keepLaunch) return { executable: selected, ...(launcher ? { launcher } : {}) };
       const launch = await captureClaudeContinuation(native.process.pid, selected, session ? env => this.tmuxAdapter.differingSessionEnv(session, env) : undefined);
       const current = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
         ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
       if (!current || current.process.pid !== native.process.pid || current.process.startedAt !== native.process.startedAt) return undefined;
-      return { executable: selected, launch };
+      return { executable: selected, launch, ...(launcher ? { launcher } : {}) };
     } catch { return undefined; }
+  }
+
+  /** #3766: a kept pane relaunches the running Claude's resolved file, which is no launcher; the installation's launcher is
+   *  carried forward for the relaunch's record, so a later restart still sees an update it selects: the running Claude's
+   *  launch record when it names that process, else a reconstruction from its command line and PATH, labelled as one. */
+  private async claudeContinuationLauncher(nodeId: string | undefined, running: NativeProcessRow): Promise<NonNullable<NodeBinding["claudeLauncher"]> | undefined> {
+    if (nodeId && running.startedAt) {
+      const record = this.sessionRegistry.claudeLaunchOfProcess(nodeId, { pid: running.pid, startedAt: running.startedAt });
+      if (record) return record.launcher ? { path: record.launcher, how: record.launcherHow, reconstructed: record.launcherReconstructed === true } : undefined;
+    }
+    const read = await readNativeProcessLaunch(running.pid).catch(() => null);
+    const launch = read?.argv.length ? read : null;
+    const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(running.command), env: launch?.env ?? null, cwd: null,
+      executablePath: running.executablePath ?? null });
+    return found.launcher ? { path: found.launcher, how: `reconstructed when the pane was kept, from the previous Claude (${found.how})`, reconstructed: true } : undefined;
   }
 
   /** #1530 — the saved startup context has no `claude_activity_hooks` entry.
@@ -2311,7 +2331,7 @@ export class RestoreOrchestrator {
     sessionName: string,
     launchResult?: { ok: true; sessionName: string; session: import("./types.js").Session; binding: import("./types.js").Binding;
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice },
-    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
+    opts?: { adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>; fsOps?: { exists(path: string): boolean }; cwdOverride?: string; freshLogicalIds?: string[]; selectedHistory?: SelectedRestoreHistory; claudeExecutable?: string; claudeLaunch?: ClaudeContinuationLaunch; claudeLauncher?: NonNullable<NodeBinding["claudeLauncher"]>; keepPane?: boolean; keepClaudeLaunch?: boolean; keepEffort?: string; onLaunchEffort?: (selected: LaunchEffortSelection) => void; compensation?: { ran: boolean }; beforeNativeDispatch?: () => boolean;
       onSessionLaunched?: (nodeId: string, sessionId: string) => void;
       /** #2940: set by a fresh replacement refused for a shutdown, which undoes its own shells (the provisional one it
        *  retired and its replacement's), so the caller doesn't stop the retired shell again. */
@@ -2932,6 +2952,7 @@ export class RestoreOrchestrator {
             ...(launchGuidance ? { guidanceLaunchInstructions: true as const } : {}),
             ...(data.environmentBindingsByNode?.[node.id] ? { environmentRestore: data.environmentBindingsByNode[node.id] } : {}),
             ...(opts?.claudeExecutable ? { claudeExecutable: opts.claudeExecutable } : {}),
+            ...(opts?.claudeLauncher ? { claudeLauncher: opts.claudeLauncher } : {}),
             ...(opts?.claudeLaunch ? { claudeLaunch: opts.claudeLaunch } : {}),
             cwd: launchCwd,
             codexConfigProfile: this.liveCodexProfile(rigId, node, selected?.nodeId) ?? undefined,

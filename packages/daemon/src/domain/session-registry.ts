@@ -829,6 +829,18 @@ export class SessionRegistry {
     return parseClaudeLaunchRecord(row?.claude_launch);
   }
 
+  /** The Claude launch recorded for this process (pid and start time), on any of the node's rows; null otherwise. A kept-
+   *  pane relaunch reads it to carry the installation's launcher forward. */
+  claudeLaunchOfProcess(nodeId: string, process: { pid: number; startedAt: string }): ClaudeLaunchRecord | null {
+    if (!this.hasClaudeLaunchColumn()) return null;
+    const rows = this.db.prepare("SELECT claude_launch FROM sessions WHERE node_id = ? AND claude_launch IS NOT NULL").all(nodeId) as Array<{ claude_launch: string }>;
+    for (const row of rows) {
+      const record = parseClaudeLaunchRecord(row.claude_launch);
+      if (record && record.pid === process.pid && record.startedAt === process.startedAt) return record;
+    }
+    return null;
+  }
+
   private claudeLaunchColumn: boolean | undefined;
   private hasClaudeLaunchColumn(): boolean {
     this.claudeLaunchColumn ??= (this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>)

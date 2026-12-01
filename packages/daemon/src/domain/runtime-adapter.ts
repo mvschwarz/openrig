@@ -12,6 +12,9 @@ export interface NodeBinding extends Binding {
   cwd: string;
   /** In-place Claude continuation only: executable observed before the old process exits. */
   claudeExecutable?: string;
+  /** #3766: with a kept pane's `claudeExecutable` (a resolved file), the installation's launcher carried forward from the
+   *  running Claude: its launch record, or a reconstruction from its command line and PATH. */
+  claudeLauncher?: { path: string; how: string; reconstructed: boolean };
   claudeLaunch?: import("./claude-continuation-launch.js").ClaudeContinuationLaunch;
   model?: string;
   effort?: string;
@@ -167,7 +170,7 @@ export type HarnessLaunchResult = {
      *  handover recovery, #2985). */
     /** `launcher`: the installation's launcher the launch went through (#3766), when it differs from `path`, the file it
      *  selected (a managed launch runs the file its PATH's `claude` resolved to). */
-    launchedExecutable?: { path: string; isScript: boolean; launcher?: string };
+    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
     /** Codex (#1524): the native process a managed resume was proven on from Codex's own records. Restore's join
      *  compares the process it verifies later against this one before it reports the seat resumed. */
     resumedProcess?: { pid: number; startedAt: string } }

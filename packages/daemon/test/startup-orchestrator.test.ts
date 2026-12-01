@@ -3365,7 +3365,8 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
   afterEach(() => { db.close(); nodeFs.rmSync(root, { recursive: true, force: true }); });
 
   async function launch(opts: { rows: Array<Record<string, unknown>>; argv?: string[]; env?: Record<string, string>;
-    launchedExecutable?: { path: string; isScript: boolean; launcher?: string }; version?: string | null; resumeToken?: string }) {
+    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    version?: string | null; resumeToken?: string }) {
     db = createFullTestDb();
     const sessions = new SessionRegistry(db);
     const rigs = new RigRepository(db);
@@ -3439,10 +3440,25 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("not a launcher"), executable: n.V300, version: "2.1.300" });
   });
 
+  // dev-review2's slice 03 must-fix: a kept pane's relaunch names the running Claude's resolved file; that is never the
+  // installation's launcher, version file or not. A launcher carried forward with it is recorded, as reconstructed.
+  it("a kept pane's relaunch: its resolved file is no launcher; a launcher carried forward is recorded as given", async () => {
+    const n = native("2.1.300");
+    const exe = nodePath.join(root, "lib", "claude-code", "bin", "claude.exe");
+    nodeFs.mkdirSync(nodePath.dirname(exe), { recursive: true });
+    nodeFs.writeFileSync(exe, "\x7fELF", { mode: 0o755 });
+    expect((await launch({ rows: paneClaude("claude", exe), version: "2.1.333", launchedExecutable: { path: exe, isScript: false } })).record)
+      .toMatchObject({ launcher: null, launcherHow: expect.stringContaining("named only the file it runs"), executable: exe, version: "2.1.333" });
+    db.close();
+    expect((await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false,
+      launcher: n.stable, launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true } })).record)
+      .toMatchObject({ launcher: n.stable, launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true, executable: n.V300, version: "2.1.300" });
+  });
+
   it("a launch that named only a version-specific file records no launcher", async () => {
     const n = native("2.1.300");
     const { record } = await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false } });
-    expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("version-specific"), executable: n.V300, version: "2.1.300" });
+    expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("named only the file it runs"), executable: n.V300, version: "2.1.300" });
   });
 
   // dev-review's slice 03 should-fix: the version is the running process's only for the file it runs, unchanged since it

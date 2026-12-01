@@ -486,8 +486,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // wrapper never makes readiness worse than recording nothing did.
     const recordedExecutable = managed?.executable ?? binding.claudeExecutable ?? undefined;
     const recordedIsScript = managed ? managed.executableIsScript === true : !!recordedExecutable && fileStartsWithShebang(recordedExecutable);
+    // #3766: the installation's launcher, for the launch's record: the `claude` the managed launch found on its PATH, or a
+    // kept pane's launcher carried forward. A kept pane's executable alone is a resolved file, never a launcher.
+    const launcher = binding.claudeLauncher
+      ? { launcher: binding.claudeLauncher.path, launcherHow: binding.claudeLauncher.how, ...(binding.claudeLauncher.reconstructed ? { launcherReconstructed: true } : {}) }
+      : managed?.launcher ? { launcher: managed.launcher } : {};
     const launchedExecutable = recordedExecutable
-      ? { launchedExecutable: { path: recordedExecutable, isScript: recordedIsScript, ...(managed?.launcher ? { launcher: managed.launcher } : {}) } } : {};
+      ? { launchedExecutable: { path: recordedExecutable, isScript: recordedIsScript, ...launcher } } : {};
     let wrapperPrefix = "";
     if (!managed && binding.claudeExecutable && binding.launchWrapper?.length) {
       if (!this.seatLaunchEnvironment) return { ok: false, error: "launch_wrapper support unavailable; no agent started." };

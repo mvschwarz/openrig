@@ -81,6 +81,8 @@ interface WorldOptions {
   versions?: Record<string, string | null>;
   /** The target file is replaced between the plan's version read and the relaunch. */
   targetReplacedAtLaunch?: boolean;
+  /** The OS's file for the replacement (default CLAUDE, as for the running Claude). */
+  replacementExecutable?: string;
   /** The target file is replaced while the run reads its version (the second read): after the run's stamp, before its read. */
   targetReplacedDuringRunRead?: boolean;
 }
@@ -163,8 +165,8 @@ function world(options: WorldOptions = {}) {
   const builds: Array<{ args: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
 
   const relaunch = () => {
-    const replacement = shape === "shell_backed" ? claudeRow(300, 100, ["--resume", TOKEN, ...runningOptions], LATER)
-      : claudeRow(300, 1, ["--resume", TOKEN, ...runningOptions], LATER);
+    const replacement = { ...(shape === "shell_backed" ? claudeRow(300, 100, ["--resume", TOKEN, ...runningOptions], LATER)
+      : claudeRow(300, 1, ["--resume", TOKEN, ...runningOptions], LATER)), ...(options.replacementExecutable ? { executablePath: options.replacementExecutable } : {}) };
     rows = [...(shape === "shell_backed" ? [shellRow(100, 300)] : []), replacement, ...siblingRows];
     relaunched = true;
     paneCommand = "claude";
@@ -420,7 +422,8 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
   const V301 = "/home/u/.local/share/claude/versions/2.1.301";
 
   it("npm replaced Claude in place (same file, new version): a version change; the replacement's version is recorded at its launch", async () => {
-    const w = world({ launchRecord: { executable: CLI }, launcherNow: { [CLAUDE]: { target: CLI, customScript: false } }, versions: { [CLI]: "2.1.301" } });
+    const w = world({ launchRecord: { executable: CLI }, launcherNow: { [CLAUDE]: { target: CLI, customScript: false } }, versions: { [CLI]: "2.1.301" },
+      replacementExecutable: "/usr/local/bin/node" });
     const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
     expect(plan).toMatchObject({ change: { applies: true, reasons: [expect.stringContaining("Claude 2.1.300 → 2.1.301")], unknown: [] },
       versions: { runningBefore: { value: "2.1.300" }, target: { executable: CLI, value: "2.1.301" } } });
@@ -436,13 +439,33 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
 
   it("the native installer repointed its launcher while the old version still exists: the relaunch runs the new version, not the old file", async () => {
     const w = world({ launchRecord: { launcher: STABLE, executable: V300 }, launcherNow: { [STABLE]: { target: V301, customScript: false } },
-      versions: { [V300]: "2.1.300", [V301]: "2.1.301" } });
+      versions: { [V300]: "2.1.300", [V301]: "2.1.301" }, replacementExecutable: V301 });
     const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
     expect(plan).toMatchObject({ launcher: { launcher: STABLE, retained: true, target: V301 },
       versions: { runningBefore: { value: "2.1.300" }, target: { executable: V301, value: "2.1.301" } },
       change: { reasons: [expect.stringContaining("2.1.300 → 2.1.301")] } });
-    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { value: "2.1.301" } } });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { value: "2.1.301", sameAsTarget: true } } });
     expect(w.builds[0]!.executable).toBe(V301);
+  });
+
+  // dev-review2's slice 03 should-fix: the one direct observation (the OS's file for the replacement) contradicting the
+  // target withholds the credit.
+  it("the OS names another file for the replacement than the target: the target's version isn't credited to it", async () => {
+    const w = world({ launchRecord: { launcher: STABLE, executable: V300 }, launcherNow: { [STABLE]: { target: V301, customScript: false } },
+      versions: { [V300]: "2.1.300", [V301]: "2.1.301" }, replacementExecutable: V300 });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", versions: { target: { value: "2.1.301" },
+      observedAfter: { executable: V300, sameAsTarget: false, value: null, detail: expect.stringContaining("isn't credited") } } });
+    expect(w.launchRecord()).toMatchObject({ pid: 300, version: null, versionNote: expect.stringContaining(`the OS names ${V300}`) });
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ versions: { observedAfter: { value: null } } });
+  });
+
+  it("a launcher reconstructed once stays a reconstruction through the next relaunch's record, never retained", async () => {
+    const w = world({ launchRecord: { launcher: "/opt/b/claude", launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true },
+      launcherNow: { "/opt/b/claude": { target: CLAUDE, customScript: false } } });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ launcher: { launcher: "/opt/b/claude", retained: false, detail: expect.stringContaining("a reconstruction, carried forward") } });
+    await planThenRun(w, { restartAnyway: true });
+    expect(w.launchRecord()).toMatchObject({ pid: 300, launcher: "/opt/b/claude", launcherReconstructed: true });
   });
 
   it("a launcher reconstructed from the running Claude is named a reconstruction, and its version stays unknown", async () => {
@@ -519,7 +542,8 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
   });
 
   it("--verify credits only the replacement's own record, not one for another process or another launch", async () => {
-    const w = world({ launchRecord: { executable: CLI }, launcherNow: { [CLAUDE]: { target: CLI, customScript: false } }, versions: { [CLI]: "2.1.301" } });
+    const w = world({ launchRecord: { executable: CLI }, launcherNow: { [CLAUDE]: { target: CLI, customScript: false } }, versions: { [CLI]: "2.1.301" },
+      replacementExecutable: "/usr/local/bin/node" });
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", newProcess: { pid: 300, startedAt: LATER } });
     const own = w.launchRecord()!;
     const sessions = new SessionRegistry(w.db);

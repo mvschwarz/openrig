@@ -389,7 +389,8 @@ export class StartupOrchestrator {
    *  fork) come through here; a handover's successor and a legacy node's restore don't yet. Unobserved, nothing is
    *  recorded, and the version stays unknown. */
   private async recordClaudeLaunch(sessionId: string, target: string | null | undefined, cwd: string | undefined,
-    launched: { path: string; isScript: boolean; launcher?: string } | undefined, pinned: ClaudeLaunchedProcess | undefined): Promise<void> {
+    launched: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
+    pinned: ClaudeLaunchedProcess | undefined): Promise<void> {
     try {
       if (!target) return;
       const observation = { target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
@@ -401,12 +402,14 @@ export class StartupOrchestrator {
         executablePath: observed.process.executablePath ?? await this.claudeLaunchIo.readExecutable?.(observed.process.pid).catch(() => null) ?? null };
       let launcher: string | null;
       let how: string;
+      let reconstructed = false;
       let executable: string | null;
       if (launched) {
-        const named = launched.launcher ?? launched.path;
-        launcher = isVersionFile(named) ? null : named;
-        how = launched.launcher && launcher ? "the launch's `claude`, found on its PATH" : launcher ? "the executable the launch named"
-          : `the launch named only a version-specific file (${named}), not the installation's launcher`;
+        // A launch that names only its executable (a kept pane's resolved file) names no launcher: never take the file for one.
+        launcher = launched.launcher && !isVersionFile(launched.launcher) ? launched.launcher : null;
+        how = launcher ? launched.launcherHow ?? "the launch's `claude`, found on its PATH"
+          : `the launch named only the file it runs (${launched.path}), not the installation's launcher`;
+        reconstructed = !!launcher && launched.launcherReconstructed === true;
         executable = launched.path;
       } else {
         const launch = await this.claudeLaunchIo.readLaunch(process.pid).catch(() => null);
@@ -421,7 +424,7 @@ export class StartupOrchestrator {
       const runs = read ? runsUnchangedFile(read, process) : "the launch's file couldn't be established";
       const version = runs === true ? await this.claudeLaunchIo.readVersion(read!).catch(() => null) : null;
       this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,
-        launcherHow: how, executable, version, ...(runs === true ? {} : { versionNote: runs }), by: "startup", recordedAt: new Date().toISOString() });
+        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), executable, version, ...(runs === true ? {} : { versionNote: runs }), by: "startup", recordedAt: new Date().toISOString() });
     } catch { /* unrecorded: a later restart reports the running version as unknown */ }
   }
 

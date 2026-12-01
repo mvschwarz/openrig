@@ -884,6 +884,33 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       } finally { fs.rmSync(root, { recursive: true, force: true }); }
     });
 
+    // #3766 (dev-review2's slice 03 must-fix): the kept pane's executable is the running Claude's resolved file, never the
+    // installation's launcher; the launcher is carried forward with it, from the running Claude's own launch record, else
+    // reconstructed from its command line (and labelled so).
+    it.each([true, false])("carries the installation's launcher forward with the kept pane's executable (recorded: %s)", async (recorded) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-launcher-"));
+      try {
+        const executable = path.join(root, "claude");
+        fs.writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        const live = liveDriver(rigId, nodeIds[0]!);
+        const startedAt = "Fri Oct 9 07:00:00 2026";
+        if (recorded) {
+          sessionRegistry.recordClaudeLaunch(live.id, { pid: 10, startedAt, launcher: "/home/u/.local/bin/claude", launcherHow: "the launch's `claude`, found on its PATH",
+            executable: "/home/u/.local/share/claude/versions/2.1.300", version: "2.1.300", by: "startup", recordedAt: "t" });
+        }
+        tmux.getPanePid.mockResolvedValue(10 as never);
+        processes = [{ pid: 10, ppid: 1, pgid: 10, tpgid: 10, command: `${executable} --session-id original`, executableName: "claude", startedAt }];
+        const adapter = readyAdapter("claude-code");
+        (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
+        await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true });
+        expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ claudeExecutable: fs.realpathSync(executable),
+          claudeLauncher: recorded ? { path: "/home/u/.local/bin/claude", how: "the launch's `claude`, found on its PATH", reconstructed: false }
+            : { path: executable, how: expect.stringContaining("reconstructed when the pane was kept"), reconstructed: true } }), expect.anything());
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
     it.skipIf(!["darwin", "linux"].includes(process.platform))("provider takeover captures launch before stopping and passes it transiently to the adapter", async () => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-capture-"));
       const executable = path.join(root, "claude"), script = path.join(root, "owned-child.cjs");
