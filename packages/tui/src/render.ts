@@ -713,7 +713,7 @@ function specSourceLines(spec: FleetSnapshot["specs"][number], snap: FleetSnapsh
 function displayPath(path: string, max = 68): string {
   if (path.length <= max) return path;
   const parts = path.split("/").filter(Boolean);
-  const kept: string[] = [];
+  const kept = parts.splice(-1);
   while (parts.length > 0) {
     const candidate = [parts.at(-1)!, ...kept];
     if (`…/${candidate.join("/")}`.length > max) break;
