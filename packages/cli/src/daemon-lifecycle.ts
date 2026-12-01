@@ -1,12 +1,13 @@
 import path from "node:path";
 import { existsSync } from "node:fs";
+import { createServer } from "node:net";
 import type { ChildProcess } from "node:child_process";
 import { DaemonClient, ForeignLocalDaemonError, connectionErrorCode, formatDaemonHostForUrl } from "./client.js";
 import { daemonFetch, SandboxProxyError } from "./daemon-transport.js";
 import { blockedConnectionGuidance, daemonMayAnswer, isBlockedConnectionCode } from "./daemon-reachability.js";
 export { daemonMayAnswer } from "./daemon-reachability.js";
-import type { DaemonStartLock, ReservationMark } from "./daemon-start-lock.js";
-import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
+import { observeStartReservation, type DaemonStartLock, type ReservationMark } from "./daemon-start-lock.js";
+import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
 import { ConfigStore } from "./config-store.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
@@ -16,6 +17,7 @@ import type {
   InitWorkspaceResult,
   ManagedPathKind,
 } from "@openrig/daemon/instance-initialization";
+import { resolveBearerChecks, resolveBindPlan, type BearerChecks } from "@openrig/daemon/bind-plan";
 
 export interface DaemonState {
   pid: number;
@@ -27,6 +29,67 @@ export interface DaemonState {
    *  in another namespace cannot tell a missing pid from an invisible one, nor map the number.
    *  Absent on older records. */
   pidNamespace?: string;
+  /** #4181: what each bearer check had in the environment the daemon started with, never a token. Absent on older
+   *  records. */
+  bearerChecks?: BearerChecks;
+}
+
+/** #4181: a daemon's bearer checks as status reports them: `unknown` where no record of them describes that daemon. */
+export interface DaemonBearerChecks {
+  operator: BearerChecks["operator"] | "unknown";
+  terminal: BearerChecks["terminal"] | "unknown";
+}
+
+const UNKNOWN_BEARER_CHECKS: DaemonBearerChecks = { operator: "unknown", terminal: "unknown" };
+
+/** The recorded bearer checks, when a record (daemon.json or a start reservation) holds a well-formed pair. */
+function readBearerChecks(value: unknown): BearerChecks | undefined {
+  const checks = value as Partial<Record<keyof BearerChecks, unknown>> | null | undefined;
+  if (!checks || typeof checks !== "object") return undefined;
+  const { operator, terminal } = checks;
+  if (operator !== "configured" && operator !== "empty" && operator !== "absent") return undefined;
+  if (terminal !== "configured" && terminal !== "operator" && terminal !== "absent") return undefined;
+  return { operator, terminal };
+}
+
+/** A record's bearer checks describe the daemon status shows only when its /healthz named the record's PID. */
+function describedBearerChecks(state: DaemonState, healthPid: number | undefined): Pick<DaemonStatus, "bearerChecks"> {
+  const recorded = readBearerChecks(state.bearerChecks);
+  return recorded && healthPid === state.pid ? { bearerChecks: recorded } : {};
+}
+
+/** What a renderer shows: `unknown` wherever status has no record of them for the daemon it describes. */
+export function statusBearerChecks(status: DaemonStatus): DaemonBearerChecks {
+  return status.bearerChecks ?? UNKNOWN_BEARER_CHECKS;
+}
+
+/** One phrase for `rig daemon start` and `rig daemon status`, such as "operator configured, terminal not configured". */
+export function bearerChecksPhrase(checks: DaemonBearerChecks | undefined): string {
+  const { operator, terminal } = checks ?? UNKNOWN_BEARER_CHECKS;
+  if (operator === "unknown" || terminal === "unknown") return "unknown (no daemon.json record of them is confirmed for this daemon)";
+  const word = (state: DaemonBearerChecks["operator"] | DaemonBearerChecks["terminal"]): string =>
+    state === "absent" ? "not configured" : state === "operator" ? "uses the operator token"
+      : state === "empty" ? "set to an empty value" : state;
+  const open = operator === "absent" || terminal === "absent" ? " (a check with no token lets its routes' requests through this check)" : "";
+  return `operator ${word(operator)}, terminal ${word(terminal)}${open}`;
+}
+
+/** What a start that finished an earlier, pending start did, each part on its own (none of them is a health verdict). */
+export interface FinishedStart {
+  /** daemon.json: written for the reserved child, or already describing it in full and kept as it was. */
+  publication: "written" | "already-correct";
+  /** The PID a leftover daemon.json named, when the one written replaced it: an earlier daemon that is no longer running. */
+  replacedPid?: number;
+  /** That launch's reservation: archived here, or kept (why). */
+  reservation: { retired: string } | { kept: string };
+  /** The startup readiness this start confirmed: every required listener named the child's PID, or which listeners
+   *  other than the launch endpoint stayed uncertain. */
+  readiness: { verified: string[] } | { unverified: string[] };
+}
+
+/** What startDaemon returns: the published daemon, and `finished` when it finished an earlier start, not a new one. */
+export interface StartedDaemon extends DaemonState {
+  finished?: FinishedStart;
 }
 
 /** Linux' initial pid namespace: where an older record, which names no namespace, is read. */
@@ -97,6 +160,9 @@ export interface DaemonStatus {
   /** T2 — a refused listener under a live start reservation (daemon-start.lock): a launch is in
    *  progress and not listening yet. `pid` is the live launcher (else child) PID; `since` its start. */
   startPending?: { pid: number; since?: string };
+  /** #4181: what each bearer check had when this daemon started, from its daemon.json, present only when /healthz named
+   *  that record's PID. Absent is unknown (`statusBearerChecks`), never "not configured". */
+  bearerChecks?: BearerChecks;
 }
 
 /** "unknown": the process may exist but this shell can neither signal nor inspect it. */
@@ -210,12 +276,22 @@ export function daemonStatusGuard(status: DaemonStatus, opts?: { json?: boolean 
   return false;
 }
 
+/** #4101: the guard's stable code for a `--json` caller, one per case of {@link statusGuardMessage}. The guard stops
+ *  before the command makes its request, so its outcome is always `not_delivered`. */
+export function statusGuardCode(status: DaemonStatus): "daemon_not_running" | "daemon_connection_blocked" | "daemon_starting" | "daemon_unreachable" {
+  if (status.state === "stopped" || status.state === "stale") return "daemon_not_running";
+  if (isBlockedConnectionCode(status.probeErrorCode)) return "daemon_connection_blocked";
+  if (status.startPending) return "daemon_starting";
+  return "daemon_unreachable";
+}
+
 /** The guard's words for a daemon that can't answer, without failing the command: for one that goes on anyway, as
  *  `rig mcp serve` over stdio does when an app starts it before the daemon. */
 export function printStatusGuard(status: DaemonStatus, opts?: { json?: boolean }): void {
   const err = statusGuardMessage(status);
   if (opts?.json) {
-    console.log(JSON.stringify({ error: err }));
+    // The transport errors' shape (#4101), with `message` as in every other CLI error: a script branches on `code`.
+    console.log(JSON.stringify({ ok: false, error: { code: statusGuardCode(status), outcome: "not_delivered", message: err.fact, ...err } }));
   } else {
     console.error(`Error: ${err.fact}`);
     console.error(`  ${err.consequence}`);
@@ -279,6 +355,8 @@ export interface LifecycleDeps {
   /** Exclusive bind check of the launch address: after a no-state health probe times out, and before spawning
    *  over a daemon.json whose PID is dead or not an OpenRig daemon. */
   isPortOccupied?: (host: string, port: number) => Promise<boolean>;
+  /** A port that is free on this host now, for a start asked for port 0. Absent = listen on port 0 and read the port. */
+  pickFreePort?: (host: string) => Promise<number>;
   kill: (pid: number, signal: string) => boolean;
   readFile: (path: string) => string | null;
   fileSize?: (path: string) => number;
@@ -310,6 +388,16 @@ export interface LifecycleDeps {
   /** #3637: records on the reservation that stop is stopping or retained it (`markReservationRetained`): its new text,
    *  that it changed, or that the mark couldn't be written (and the claim it still holds, if it took one). */
   retainStartReservation?: (file: string, raw: string, reason: string) => ReservationMark;
+  /** A later start finishes a start that ended pending (production: finishStartReservation): under the reservation's
+   *  claim, while it still holds exactly `raw`, `publish` runs and then the reservation is archived; returns where it
+   *  went, or undefined when it stayed. Absent = start never finishes one. */
+  finishStartReservation?: (file: string, raw: string, publish: () => void) => string | undefined;
+  /** Whether a process holds this file open (production: its /proc fd links, else lsof), or why that couldn't be read.
+   *  Absent = no such evidence, so start never finishes an older CLI's reservation, which records no database. */
+  databaseHeldBy?: (pid: number, file: string) => boolean | { failure: string };
+  /** #3953 — whether a process's stdout or stderr is this file (production: lsof), or why that couldn't be read.
+   *  Absent = stop never identifies a daemon without its record. */
+  writesOutputTo?: (pid: number, file: string) => boolean | { failure: string };
   // OPR.0.4.2.1 — optional injectable delay for the status-probe bounded settle/retry.
   // Defaults to a real setTimeout in production; tests pass a no-op to stay fast. Optional so
   // existing deps / mocks / callers are untouched.
@@ -616,6 +704,8 @@ export function buildDaemonEnv(
 
   // Explicit OPENRIG_* overrides — always win over inherited values
   env["OPENRIG_PORT"] = String(opts.port);
+  // This launcher publishes daemon.json once it has verified the child ready, so the child doesn't publish its own (#4101).
+  env[DAEMON_STATE_BY_LAUNCHER_ENV] = "1";
   if (opts.host !== undefined) {
     // S20 — DECLARED intent exports the dedicated bind surface plus a COHERENT routing
     // value (seats/consumers route where the daemon actually binds).
@@ -641,6 +731,13 @@ export function buildDaemonEnv(
   }
 
   return env;
+}
+
+/** #4181: what each bearer check of a daemon started with `env` has, by the derivation the daemon itself applies to it:
+ *  its bind host from OPENRIG_BIND_HOST, as the daemon's bind plan reads it. */
+export async function daemonBearerChecks(env: Record<string, string>): Promise<BearerChecks> {
+  const plan = resolveBindPlan({ bindHostEnv: env["OPENRIG_BIND_HOST"], routingHostEnv: undefined, tailscaleIp: null });
+  return (await resolveBearerChecks(env, plan.mode === "explicit" ? plan.hosts[0] : undefined)).checks;
 }
 
 // ── OPR.0.5.5.20 — bind-intent provenance + the listener adoption gate (S20 RED: unwired) ──
@@ -728,9 +825,132 @@ export async function verifyRequiredListeners(input: {
 class StartupIdentityError extends Error {}
 class StartupChildPendingError extends Error {}
 
-export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<DaemonState> {
+/** A port the OS reports free on `host` now: listen on port 0, read the port it gave, close. */
+function pickFreePort(host: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen({ host, port: 0, exclusive: true }, () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      server.close(() => port > 0 ? resolve(port) : reject(new Error(`Could not find a free port on ${host}`)));
+    });
+  });
+}
+
+type StartHealth = { databaseWarnings?: unknown; pid?: unknown; bind?: { mode: "explicit" | "default"; hosts: string[]; tailscaleDetected: boolean } };
+
+/** #1786, #1743 — the readiness a start requires of the child it owns, within one elapsed budget: the health endpoint at
+ *  the launch address names the child's PID, and so does every required listener its bind reports
+ *  (verifyRequiredListeners); only listeners other than the launch endpoint may stay uncertain, for
+ *  STARTUP_SECONDARY_GRACE_MS. `assertChild` throws once the child is gone or is no longer that process, `failed`
+ *  rejects when it fails, and `childFailed` says it already has. The start that spawned the child and a later start
+ *  that finishes it both wait for this. Throws StartupIdentityError when another process answers or the listener gate
+ *  fails. */
+async function awaitOwnedReadiness(input: {
+  deps: LifecycleDeps; pid: number; port: number; probeHost: string; waitMs: number;
+  assertChild: () => void; failed?: Promise<never>; childFailed?: () => boolean;
+  progress: (elapsedSeconds: number) => string;
+}): Promise<{ healthy: boolean; verified: string[]; unverified: string[] | null; lastProbe: string; databaseWarnings: string[] }> {
+  const { deps, pid, port, probeHost, assertChild } = input;
+  const failed = input.failed ?? new Promise<never>(() => {});
+  const healthzUrl = `http://${formatDaemonHostForUrl(probeHost)}:${port}/healthz`;
+  const readinessStartedAt = Date.now();
+  const deadline = readinessStartedAt + input.waitMs;
+  const remaining = (): number => Math.max(0, deadline - Date.now());
+  const readOwnedHealth = async (url: string): Promise<StartHealth | null> => {
+    assertChild();
+    // No new primary or listener fetch once the deadline has passed: a 0ms timer would still start one.
+    if (remaining() <= 0) throw new HealthProbeTimeoutError(url);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        failed,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new HealthProbeTimeoutError(url)), Math.min(STARTUP_PROBE_TIMEOUT_MS, remaining()));
+        }),
+        (async () => {
+          const res = await deps.fetch(url);
+          if (!res.ok) return null;
+          let body: StartHealth | null;
+          try { body = res.json ? await res.json() as StartHealth : null; }
+          catch { throw new StartupIdentityError(`Daemon startup identity unavailable at ${url}: expected child PID ${pid}; invalid health response`); }
+          if (body?.pid !== pid) {
+            throw new StartupIdentityError(`Daemon startup identity mismatch at ${url}: expected child PID ${pid}, observed ${typeof body?.pid === "number" ? body.pid : "unknown"}; state not published`);
+          }
+          assertChild();
+          return body;
+        })(),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  let healthy = false;
+  let verified: string[] = [];
+  let databaseWarnings: string[] = [];
+  let lastProbe = "health endpoint not responding";
+  let unverified: string[] | null = null;
+  let nextProgressAt = readinessStartedAt + STARTUP_PROGRESS_INTERVAL_MS;
+  // Since when only listeners other than the probed one have been uncertain, round after round.
+  let secondaryOnlySince: number | null = null;
+  while (remaining() > 0) {
+    unverified = null;
+    try {
+      const body = await readOwnedHealth(healthzUrl);
+      if (body) {
+        databaseWarnings = readDatabaseWarnings(body.databaseWarnings);
+        const bind = body.bind;
+        if (!bind || !["explicit", "default"].includes(bind.mode) || !Array.isArray(bind.hosts)
+          || bind.hosts.length === 0 || !bind.hosts.every((host) => typeof host === "string" && host.length > 0)
+          || typeof bind.tailscaleDetected !== "boolean") {
+          throw new StartupIdentityError(`Daemon startup listener identity unavailable for child PID ${pid}; state not published`);
+        }
+        const gate = await verifyRequiredListeners({ bind, port, probe: async (url) => {
+          try { return await readOwnedHealth(url) ? "healthy" : "unhealthy"; }
+          catch (error) {
+            if (error instanceof StartupIdentityError || input.childFailed?.()) throw error;
+            const code = (error as { code?: string; cause?: { code?: string } }).code
+              ?? (error as { cause?: { code?: string } }).cause?.code;
+            return code === "ECONNREFUSED" ? "unhealthy" : "indeterminate";
+          }
+        } });
+        if (gate.ok === false) throw new StartupIdentityError(`Daemon child ${pid} FAILED the listener adoption gate: ${gate.reason}`);
+        if (gate.ok === true) { healthy = true; verified = gate.verified; break; }
+        unverified = gate.hosts;
+        lastProbe = gate.reason;
+      }
+    } catch (error) {
+      assertChild();
+      if (error instanceof StartupIdentityError) throw error;
+      lastProbe = error instanceof Error ? error.message : String(error);
+    }
+    // A clear answer may still come in the next few rounds; past the grace, start and say which is unverified.
+    if (unverified === null || unverified.some((host) => formatDaemonHostForUrl(host) === formatDaemonHostForUrl(probeHost))) secondaryOnlySince = null;
+    else if (Date.now() - (secondaryOnlySince ??= Date.now()) >= STARTUP_SECONDARY_GRACE_MS) break;
+    if (remaining() > 0 && Date.now() >= nextProgressAt) {
+      console.error(input.progress(Math.floor((Date.now() - readinessStartedAt) / 1000)));
+      nextProgressAt = Date.now() + STARTUP_PROGRESS_INTERVAL_MS;
+    }
+    await Promise.race([new Promise((resolve) => setTimeout(resolve, Math.min(HEALTHZ_DELAY_MS, remaining()))), failed]);
+  }
+  return { healthy, verified, unverified, lastProbe, databaseWarnings };
+}
+
+export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon> {
   if (!deps.acquireStartLock) throw new Error("Daemon startup requires a local launch reservation");
-  const lock = deps.acquireStartLock();
+  // A start that ended pending left its child running and its reservation naming it: finish that start first.
+  const finish = await finishPendingStart(opts, deps);
+  if (typeof finish === "object") return finish;
+  let lock: DaemonStartLock;
+  try {
+    lock = deps.acquireStartLock();
+  } catch (error) {
+    // Its reservation still refuses this start; say why this start didn't finish it.
+    if (finish && error instanceof Error) throw new Error(`${error.message} ${finish}`, { cause: error });
+    throw error;
+  }
   let preserve = false;
   try {
     return await startOwnedDaemon(opts, deps, lock);
@@ -743,7 +963,6 @@ export async function startDaemon(opts: StartOptions, deps: LifecycleDeps): Prom
 }
 
 async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: DaemonStartLock): Promise<DaemonState> {
-  const port = opts.port ?? DEFAULT_PORT;
   const db = opts.db ?? DEFAULT_DB;
   // bug-fix slice auth-bearer-tailscale-trust: preserve the
   // user-explicit-vs-default distinction. `opts.host` is undefined when
@@ -753,6 +972,9 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
   // (loopback + tailscale auto-detect).
   const explicitHost = opts.host;
   const probeHost = explicitHost ?? DEFAULT_HOST;
+  // Port 0 (--port 0 or daemon.port 0) means any free port. Choose it here, so the child, the readiness probes and
+  // daemon.json all name the port the daemon listens on; a child given 0 would pick one this launcher can't see.
+  const port = opts.port === 0 ? await (deps.pickFreePort ?? pickFreePort)(probeHost) : opts.port ?? DEFAULT_PORT;
   const readinessWaitMs = opts.readinessWaitSeconds !== undefined ? opts.readinessWaitSeconds * 1000 : STARTUP_READINESS_DEADLINE_MS;
 
   // Check if already running
@@ -787,7 +1009,10 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
       }
       // WSL2 can silently drop probes to an unused port. A slow live daemon can
       // also time out: do not run a second child's initialization against its DB.
-      if (error instanceof HealthProbeTimeoutError && await deps.isPortOccupied?.(probeHost, port)) {
+      // Only a refusal says nothing listens. Any other failure (a timeout, a listener that resets the connection, a
+      // blocked probe) gets the bind check, so a positively occupied endpoint never reaches a spawn: not even after a
+      // start reservation whose child died was reclaimed, once start's preflight let that child's port through.
+      if (!isRefusedError(error) && await deps.isPortOccupied?.(probeHost, port)) {
         throw new Error(occupiedPortGuidance(port));
       }
     }
@@ -810,23 +1035,27 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     throw new Error(`OpenRig instance initialization blocked: ${formatInstanceInitializationConflicts(initialization)}`);
   }
 
+  const daemonEnv = buildDaemonEnv(process.env as Record<string, string>, {
+    port,
+    host: explicitHost,
+    db,
+    transcriptsEnabled: opts.transcriptsEnabled,
+    transcriptsPath: opts.transcriptsPath,
+    transcriptsLines: opts.transcriptsLines,
+    transcriptsPollIntervalSeconds: opts.transcriptsPollIntervalSeconds,
+    skipKernelBoot: opts.skipKernelBoot,
+    allowDbConflict: opts.allowDbConflict,
+  });
+  // #4181: from the environment the child gets, so the record says what this daemon has, whatever a later command's is.
+  const bearerChecks = await daemonBearerChecks(daemonEnv);
+
   const logOffset = deps.fileSize?.(LOG_FILE) ?? Buffer.byteLength(deps.readFile(LOG_FILE) ?? "");
   const logFd = deps.openForAppend(LOG_FILE);
 
   let child: ChildProcess;
   try {
     child = deps.spawn(process.execPath, [daemonEntry], {
-    env: buildDaemonEnv(process.env as Record<string, string>, {
-      port,
-      host: explicitHost,
-      db,
-      transcriptsEnabled: opts.transcriptsEnabled,
-      transcriptsPath: opts.transcriptsPath,
-      transcriptsLines: opts.transcriptsLines,
-      transcriptsPollIntervalSeconds: opts.transcriptsPollIntervalSeconds,
-      skipKernelBoot: opts.skipKernelBoot,
-      allowDbConflict: opts.allowDbConflict,
-    }),
+    env: daemonEnv,
     stdio: ["ignore", logFd, logFd],
     detached: true,
     });
@@ -868,90 +1097,15 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     if (hasExited()) throw new Error(`Daemon child ${pid} exited before startup completed`);
   };
   const healthzUrl = `http://${formatDaemonHostForUrl(probeHost)}:${port}/healthz`;
-  type StartHealth = { databaseWarnings?: unknown; pid?: unknown; bind?: { mode: "explicit" | "default"; hosts: string[]; tailscaleDetected: boolean } };
-  let deadline = Number.POSITIVE_INFINITY;
-  const remaining = (): number => Math.max(0, deadline - Date.now());
-  const readOwnedHealth = async (url: string): Promise<StartHealth | null> => {
-    assertChild();
-    // No new primary or listener fetch once the deadline has passed: a 0ms timer would still start one.
-    if (remaining() <= 0) throw new HealthProbeTimeoutError(url);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        failed,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new HealthProbeTimeoutError(url)), Math.min(STARTUP_PROBE_TIMEOUT_MS, remaining()));
-        }),
-        (async () => {
-          const res = await deps.fetch(url);
-          if (!res.ok) return null;
-          let body: StartHealth | null;
-          try { body = res.json ? await res.json() as StartHealth : null; }
-          catch { throw new StartupIdentityError(`Daemon startup identity unavailable at ${url}: expected child PID ${pid}; invalid health response`); }
-          if (body?.pid !== pid) {
-            throw new StartupIdentityError(`Daemon startup identity mismatch at ${url}: expected child PID ${pid}, observed ${typeof body?.pid === "number" ? body.pid : "unknown"}; state not published`);
-          }
-          assertChild();
-          return body;
-        })(),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  };
 
   try {
     assertChild();
-    lock.recordChild(pid!, { startToken: deps.processStartToken?.(pid!), pidNamespace: deps.pidNamespace?.(), host: probeHost, port });
-    let healthy = false;
-    let databaseWarnings: string[] = [];
-    let lastProbe = "health endpoint not responding";
-    let unverified: string[] | null = null;
-    const readinessStartedAt = Date.now();
-    deadline = readinessStartedAt + readinessWaitMs;
-    let nextProgressAt = readinessStartedAt + STARTUP_PROGRESS_INTERVAL_MS;
-    // Since when only listeners other than the probed one have been uncertain, round after round.
-    let secondaryOnlySince: number | null = null;
-    while (remaining() > 0) {
-      unverified = null;
-      try {
-        const body = await readOwnedHealth(healthzUrl);
-        if (body) {
-          databaseWarnings = readDatabaseWarnings(body.databaseWarnings);
-          const bind = body.bind;
-          if (!bind || !["explicit", "default"].includes(bind.mode) || !Array.isArray(bind.hosts)
-            || bind.hosts.length === 0 || !bind.hosts.every((host) => typeof host === "string" && host.length > 0)
-            || typeof bind.tailscaleDetected !== "boolean") {
-            throw new StartupIdentityError(`Daemon startup listener identity unavailable for child PID ${pid}; state not published`);
-          }
-          const gate = await verifyRequiredListeners({ bind, port, probe: async (url) => {
-            try { return await readOwnedHealth(url) ? "healthy" : "unhealthy"; }
-            catch (error) {
-              if (error instanceof StartupIdentityError || childFailure) throw error;
-              const code = (error as { code?: string; cause?: { code?: string } }).code
-                ?? (error as { cause?: { code?: string } }).cause?.code;
-              return code === "ECONNREFUSED" ? "unhealthy" : "indeterminate";
-            }
-          } });
-          if (gate.ok === false) throw new StartupIdentityError(`Daemon child ${pid} FAILED the listener adoption gate: ${gate.reason}`);
-          if (gate.ok === true) { healthy = true; break; }
-          unverified = gate.hosts;
-          lastProbe = gate.reason;
-        }
-      } catch (error) {
-        assertChild();
-        if (error instanceof StartupIdentityError) throw error;
-        lastProbe = error instanceof Error ? error.message : String(error);
-      }
-      // A clear answer may still come in the next few rounds; past the grace, start and say which is unverified.
-      if (unverified === null || unverified.some((host) => formatDaemonHostForUrl(host) === formatDaemonHostForUrl(probeHost))) secondaryOnlySince = null;
-      else if (Date.now() - (secondaryOnlySince ??= Date.now()) >= STARTUP_SECONDARY_GRACE_MS) break;
-      if (remaining() > 0 && Date.now() >= nextProgressAt) {
-        console.error(`Waiting for daemon child ${pid} readiness (${Math.floor((Date.now() - readinessStartedAt) / 1000)}s elapsed; ${readinessWaitMs / 1000}s limit). This start has not published readiness.`);
-        nextProgressAt = Date.now() + STARTUP_PROGRESS_INTERVAL_MS;
-      }
-      await Promise.race([new Promise((resolve) => setTimeout(resolve, Math.min(HEALTHZ_DELAY_MS, remaining()))), failed]);
-    }
+    lock.recordChild(pid!, { startToken: deps.processStartToken?.(pid!), pidNamespace: deps.pidNamespace?.(), host: probeHost, port, db, bearerChecks });
+    const { healthy, databaseWarnings, lastProbe, unverified } = await awaitOwnedReadiness({
+      deps, pid: pid!, port, probeHost, waitMs: readinessWaitMs, assertChild, failed,
+      childFailed: () => childFailure !== undefined,
+      progress: (elapsed) => `Waiting for daemon child ${pid} readiness (${elapsed}s elapsed; ${readinessWaitMs / 1000}s limit). This start has not published readiness.`,
+    });
     // In the last round the child's own endpoint named its PID, and only another listener's check stayed
     // uncertain: start, and say which listener is unverified.
     const unverifiedSecondary = unverified !== null
@@ -965,14 +1119,14 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
       assertChild();
       if (deps.isProcessAlive(pid!)) {
         assertChild();
-        throw new StartupChildPendingError(`Daemon startup is pending after the readiness deadline (child PID ${pid}). Readiness is not confirmed; child left running and startup reservation retained. Last probe: ${lastProbe}. Launch endpoint: ${healthzUrl}. Inspect that URL and ${LOG_FILE}; this check does not publish readiness, adopt the child or release the reservation. To restart manually, stop child PID ${pid} and wait for exit; inspect ${path.join(OPENRIG_DIR, "daemon-start.lock")}, and only after both recorded launcher and child PIDs are absent, archive it and run 'rig daemon start'. Once this launcher has exited, 'rig daemon stop' can check this child against this reservation (when its start token and pid namespace were recorded) and, if it is confirmed, stop it and release the reservation; until then another start remains blocked by it.`);
+        throw new StartupChildPendingError(`Daemon startup is pending after the readiness deadline (child PID ${pid}). Readiness is not confirmed; child left running and startup reservation retained. Last probe: ${lastProbe}. Launch endpoint: ${healthzUrl}. Inspect that URL and ${LOG_FILE}; this check does not publish readiness, adopt the child or release the reservation. To restart manually, stop child PID ${pid} and wait for exit; inspect ${path.join(OPENRIG_DIR, "daemon-start.lock")}, and only after both recorded launcher and child PIDs are absent, archive it and run 'rig daemon start'. Once child PID ${pid} is ready, run 'rig daemon start' again to finish this start: it checks this child against this reservation, publishes daemon.json for it and retires the reservation, without starting another daemon. Once this launcher has exited, 'rig daemon stop' can check this child against this reservation (when its start token and pid namespace were recorded) and, if it is confirmed, stop it and release the reservation; until one of them does, another start remains blocked by it.`);
       }
       throw new Error(`${summarizeDaemonStartFailure(healthzUrl, deps.readFile(resolveLifecycleFile(deps, "daemon.log")))}. Last probe: ${lastProbe}`);
     }
     assertChild();
     if (!deps.isProcessAlive(pid!)) throw new Error(`Daemon child ${pid} liveness could not be confirmed; state not published`);
     const namespace = deps.pidNamespace?.();
-    const state: DaemonState = { pid: pid!, port, host: probeHost, db, startedAt: new Date().toISOString(), ...(namespace && namespace !== "host" ? { pidNamespace: namespace } : {}) };
+    const state: DaemonState = { pid: pid!, port, host: probeHost, db, startedAt: new Date().toISOString(), ...(namespace && namespace !== "host" ? { pidNamespace: namespace } : {}), bearerChecks };
     try {
       deps.writeFile(STATE_FILE, JSON.stringify(state, null, 2));
       assertChild();
@@ -1044,16 +1198,25 @@ function sharesPidNamespace(state: DaemonState, deps: LifecycleDeps): boolean {
   return own === "host" || own === INITIAL_PID_NAMESPACE;
 }
 
-function removeMatchingState(deps: LifecycleDeps, stateFile: string, state: DaemonState): void {
+/** Removes daemon.json while it still names exactly `state`, or, given `restore`, writes those bytes back in its place. */
+function removeMatchingState(deps: LifecycleDeps, stateFile: string, state: DaemonState, restore?: string): void {
   // A concurrent start/rebind must not have its state removed by an old stop/status.
   const current = readState(deps);
   if (current?.pid === state.pid && current.startedAt === state.startedAt && current.port === state.port
-    && current.host === state.host && current.db === state.db) deps.removeFile(stateFile);
+    && current.host === state.host && current.db === state.db) {
+    if (restore === undefined) deps.removeFile(stateFile);
+    else deps.writeFile(stateFile, restore);
+  }
 }
 
 interface StartReservation {
   raw: string; launcherPid: number; bootId?: string; childPid: number;
   startToken?: string; pidNamespace?: string; endpoint?: string;
+  host?: string; port?: number; db?: string;
+  /** #4181: the child's bearer checks, as its launcher recorded them. Absent on reservations an older CLI wrote. */
+  bearerChecks?: BearerChecks;
+  /** #3637: a stop recorded on it that it was stopping the child, or kept the reservation after that stop. */
+  retained: boolean;
 }
 
 /** #3315 — the strict read stop acts on: exactly the launcher record and the one child record startDaemon writes,
@@ -1080,6 +1243,7 @@ function readStartReservation(deps: LifecycleDeps, file: string): StartReservati
   const host = text(child.host);
   const port = Number.isSafeInteger(child.port) && (child.port as number) > 0 && (child.port as number) <= 65535
     ? child.port as number : undefined;
+  const bearerChecks = readBearerChecks(child.bearerChecks);
   let endpoint: string | undefined;
   try {
     endpoint = host && port ? new URL(`http://${formatDaemonHostForUrl(host)}:${port}`).origin : undefined;
@@ -1089,6 +1253,179 @@ function readStartReservation(deps: LifecycleDeps, file: string): StartReservati
   return {
     raw, launcherPid: head.launcherPid, bootId: text(head.bootId), childPid: child.childPid,
     startToken: text(child.startToken), pidNamespace: text(child.pidNamespace), endpoint,
+    host, port, db: text(child.db), ...(bearerChecks ? { bearerChecks } : {}), retained: lines.length > 2,
+  };
+}
+
+/** #3315 — whether a start reservation still names its child, as stop and a finishing start both check it: the same
+ *  boot, the child's pid namespace (this shell's), the launcher gone (that start can no longer publish), and the child
+ *  alive with its recorded start token (a reused PID matches only within the OS start-time resolution). Returns why
+ *  not, or `recheck`, which reads liveness and the token again right before acting. Userspace checks, not atomic with
+ *  what follows them. */
+function reservedChildIdentity(deps: LifecycleDeps, r: StartReservation, liveness: (pid: number) => ProcessLiveness):
+  { refusal: string } | { recheck: (when: string) => string | undefined } {
+  const ownBoot = deps.bootId?.();
+  if (!r.bootId || !ownBoot || r.bootId !== ownBoot) return { refusal: "its boot ID is not this boot's" };
+  // An unknown namespace is no evidence of the host's: the record must name one, and this shell must read the same.
+  if (!r.pidNamespace) return { refusal: "it records no pid namespace for its child" };
+  const ownNamespace = deps.pidNamespace?.();
+  if (!ownNamespace) return { refusal: "this shell's pid namespace is unknown" };
+  if (ownNamespace !== r.pidNamespace) return { refusal: "its PIDs are numbered in another pid namespace than this shell's" };
+  const launcher = liveness(r.launcherPid);
+  if (launcher !== "dead") {
+    return { refusal: `launcher PID ${r.launcherPid} is ${launcher === "alive" ? "alive; startup may still be in progress" : "of unknown liveness"}` };
+  }
+  const recheck = (when: string): string | undefined => {
+    const child = liveness(r.childPid);
+    if (child !== "alive") return `child PID ${r.childPid} is ${child === "dead" ? "absent" : "of unknown liveness"}${when}`;
+    const token = deps.processStartToken?.(r.childPid);
+    if (token === r.startToken) return undefined;
+    return token === undefined
+      ? `child PID ${r.childPid} start identity is unavailable${when}`
+      : `PID ${r.childPid} is now another process than the reserved child (start ${token}, reserved ${r.startToken})${when}`;
+  };
+  const before = recheck("");
+  return before ? { refusal: before } : { recheck };
+}
+
+/** Where a daemon.json already present fails to describe the reserved launch in full, apart from its database. */
+function descriptorMismatch(state: DaemonState, r: StartReservation): string | undefined {
+  if (state.pid !== r.childPid) return `daemon.json names PID ${state.pid}, not child PID ${r.childPid}`;
+  if (state.port !== r.port) return `daemon.json names port ${state.port}, not the launch's port ${r.port}`;
+  if ((state.host ?? DEFAULT_HOST) !== r.host) return `daemon.json names host ${state.host}, not the launch's host ${r.host}`;
+  // A start records the namespace only when it isn't "host" (an OS without pid namespaces).
+  if ((state.pidNamespace ?? "host") !== r.pidNamespace) {
+    return `daemon.json names pid namespace ${state.pidNamespace ?? "host"}, not the launch's ${r.pidNamespace}`;
+  }
+  if (typeof state.db !== "string" || !state.db) return "daemon.json names no database";
+  if (typeof state.startedAt !== "string" || !Number.isFinite(Date.parse(state.startedAt))) return "daemon.json has no valid start time";
+  return undefined;
+}
+
+/** A start that ended pending (StartupChildPendingError) left its child running and its reservation naming it, and only
+ *  that start could have published daemon.json. A later start finishes it: once the reservation still names that child
+ *  (reservedChildIdentity, as stop checks it) and the child passes this start's own readiness, it publishes daemon.json
+ *  for exactly that child, or keeps a daemon.json that already describes it in full, and then retires that launch's
+ *  reservation, under the claim every remover takes. The database is the one the launch recorded; an older CLI's
+ *  reservation records none, so then it is the one daemon.json names (or this start's), only while the child holds that
+ *  file open. It never spawns or signals a process, and the only file it replaces is a daemon.json whose PID is
+ *  positively gone (an earlier daemon's leftover), while its bytes are unchanged. Returns undefined when there is no such start, why it
+ *  didn't finish one (that reservation then refuses this start, as before), or what it finished. */
+async function finishPendingStart(opts: StartOptions, deps: LifecycleDeps): Promise<StartedDaemon | string | undefined> {
+  if (!deps.finishStartReservation) return undefined;
+  const file = path.join(deps.homeDir ?? OPENRIG_DIR, "daemon-start.lock");
+  const r = readStartReservation(deps, file);
+  if (r === "absent" || r === "malformed") return undefined;
+  const not = (why: string) => `This start did not finish the earlier start of child PID ${r.childPid}: ${why}. Nothing was published or retired.`;
+  if (r.retained) return not("a 'rig daemon stop' kept it after a shutdown it couldn't verify");
+  if (!r.startToken || !r.host || !r.port) return not("its reservation records no child identity (an older CLI's, or one whose start couldn't identify its child)");
+  const liveness = (pid: number): ProcessLiveness => deps.processLiveness
+    ? deps.processLiveness(pid)
+    : deps.isProcessAlive(pid) ? "alive" : "dead";
+  const identity = reservedChildIdentity(deps, r, liveness);
+  if ("refusal" in identity) return not(identity.refusal);
+
+  // A daemon.json already present must describe this launch in full: someone may have published it by hand.
+  const stateFile = resolveLifecycleFile(deps, "daemon.json");
+  const existingRaw = deps.exists(stateFile) ? deps.readFile(stateFile) : null;
+  if (existingRaw === null && deps.exists(stateFile)) return not("daemon.json is present but unreadable");
+  let existing: DaemonState | undefined;
+  // A daemon.json naming another process that is positively gone, numbered in this shell's pid namespace, is an earlier
+  // daemon's leftover (a crash, a kill, a power loss), not a step this launch completed: as an ordinary start does, the
+  // finish publishes over it, and only while its bytes are still the ones read here. A live or uninspectable PID, or
+  // one from another namespace, still declines.
+  let leftover: DaemonState | undefined;
+  if (existingRaw !== null) {
+    try { existing = JSON.parse(existingRaw) as DaemonState; } catch { return not("daemon.json is present but unreadable"); }
+    if (existing && typeof existing === "object" && existing.pid !== r.childPid && Number.isSafeInteger(existing.pid)
+      && existing.pid > 0 && liveness(existing.pid) === "dead" && sharesPidNamespace(existing, deps)) {
+      leftover = existing;
+      existing = undefined;
+    } else {
+      const mismatch = existing && typeof existing === "object" ? descriptorMismatch(existing, r) : "daemon.json is present but unreadable";
+      if (mismatch) return not(mismatch);
+    }
+  }
+  let db = r.db;
+  if (!db) {
+    const candidate = existing?.db ?? opts.db ?? DEFAULT_DB;
+    const held = deps.databaseHeldBy?.(r.childPid, candidate) ?? { failure: "which files a process holds open can't be read here" };
+    if (held !== true) {
+      return not(`its reservation records no database (an older CLI's), and ${held === false
+        ? `child PID ${r.childPid} does not hold ${candidate} open`
+        : `whether child PID ${r.childPid} holds ${candidate} open couldn't be read: ${held.failure}`}`);
+    }
+    db = candidate;
+  }
+  if (existing && existing.db !== db) return not(`daemon.json names database ${existing.db}, not the launch's ${db}`);
+
+  const waitMs = opts.readinessWaitSeconds !== undefined ? opts.readinessWaitSeconds * 1000 : STARTUP_READINESS_DEADLINE_MS;
+  const endpoint = `http://${formatDaemonHostForUrl(r.host)}:${r.port}/healthz`;
+  console.error(`An earlier start's child PID ${r.childPid} is reserved: waiting up to ${waitMs / 1000}s for its readiness at ${endpoint} to finish that start, not starting another daemon.`);
+  let readiness: Awaited<ReturnType<typeof awaitOwnedReadiness>>;
+  try {
+    readiness = await awaitOwnedReadiness({
+      deps, pid: r.childPid, port: r.port, probeHost: r.host, waitMs,
+      assertChild: () => { const why = identity.recheck(" during the readiness check"); if (why) throw new Error(why); },
+      progress: (elapsed) => `Waiting for daemon child ${r.childPid} of an earlier start to become ready (${elapsed}s elapsed; ${waitMs / 1000}s limit). Nothing is published yet.`,
+    });
+  } catch (error) {
+    return not(error instanceof Error ? error.message : String(error));
+  }
+  const unverifiedSecondary = readiness.unverified !== null
+    && !readiness.unverified.some((host) => formatDaemonHostForUrl(host) === formatDaemonHostForUrl(r.host!));
+  if (!readiness.healthy && !unverifiedSecondary) {
+    return not(`its readiness is not confirmed at ${endpoint} within ${waitMs / 1000}s (last probe: ${readiness.lastProbe}); child PID ${r.childPid} was left running`);
+  }
+
+  let published: { state: DaemonState; publication: FinishedStart["publication"] } | undefined;
+  const publish = (): void => {
+    const why = identity.recheck(" at publication");
+    if (why) throw new Error(why);
+    if (existing) {
+      if ((deps.exists(stateFile) ? deps.readFile(stateFile) : null) !== existingRaw) throw new Error("daemon.json changed while this start checked the child");
+      published = { state: existing, publication: "already-correct" };
+      return;
+    }
+    const now = deps.exists(stateFile) ? deps.readFile(stateFile) : undefined;
+    if (leftover ? now !== existingRaw : now !== undefined) {
+      throw new Error(leftover ? "daemon.json changed while this start checked the child" : "a daemon.json appeared while this start checked the child");
+    }
+    const state: DaemonState = {
+      pid: r.childPid, port: r.port!, host: r.host!, db: db!, startedAt: new Date().toISOString(),
+      ...(r.pidNamespace !== "host" ? { pidNamespace: r.pidNamespace } : {}),
+      // #4181: the checks that launch recorded for its child, never this start's own environment.
+      ...(r.bearerChecks ? { bearerChecks: r.bearerChecks } : {}),
+    };
+    try {
+      deps.writeFile(STATE_FILE, JSON.stringify(state, null, 2));
+      // As a start does: check the child on the other side of publication.
+      const after = identity.recheck(" at publication");
+      if (after) throw new Error(`${after}; startup not accepted`);
+    } catch (error) {
+      // Take back only what this attempt wrote: a leftover it replaced in this path goes back as it was, so nothing has
+      // changed. One read from the legacy home was never touched, so only the attempted daemon.json is removed.
+      removeMatchingState(deps, STATE_FILE, state, leftover && stateFile === STATE_FILE ? existingRaw! : undefined);
+      throw error;
+    }
+    published = { state, publication: "written" };
+  };
+  let retired: string | undefined;
+  try {
+    retired = deps.finishStartReservation(file, r.raw, publish);
+  } catch (error) {
+    return not(`its publication failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!published) return not("its reservation is held by another operation, or it changed while this start checked it");
+  for (const warning of readiness.databaseWarnings) console.error(`Warning: ${warning}`);
+  return {
+    ...published.state,
+    finished: {
+      publication: published.publication,
+      ...(leftover && published.publication === "written" ? { replacedPid: leftover.pid } : {}),
+      reservation: retired ? { retired } : { kept: `it couldn't be moved; inspect ${file}, and run 'rig daemon start' again to retire it` },
+      readiness: readiness.healthy ? { verified: readiness.verified } : { unverified: readiness.unverified! },
+    },
   };
 }
 
@@ -1102,7 +1439,7 @@ function readStartReservation(deps: LifecycleDeps, file: string): StartReservati
  *  or "stopped"; failures after the signal throw. */
 async function stopReservedChild(deps: LifecycleDeps, ctx: {
   target: string; check: string; listener: () => Promise<"responding" | "refused" | "unavailable">;
-}): Promise<"stopped" | { refusal: string } | undefined> {
+}): Promise<"stopped" | { refusal: string; olderLock?: true } | undefined> {
   const home = deps.homeDir ?? OPENRIG_DIR;
   const file = path.join(home, "daemon-start.lock");
   const r = readStartReservation(deps, file);
@@ -1112,37 +1449,23 @@ async function stopReservedChild(deps: LifecycleDeps, ctx: {
   if (deps.exists(resolveLifecycleFile(deps, "daemon.json"))) {
     return refuse("a daemon.json is present but unreadable, and nothing ties it to the reserved child");
   }
+  const liveness = (pid: number): ProcessLiveness => deps.processLiveness
+    ? deps.processLiveness(pid)
+    : deps.isProcessAlive(pid) ? "alive" : "dead";
   if (!r.startToken || !r.endpoint) {
-    return refuse("it records no child identity (an older CLI's reservation, or one whose start could not identify the child)");
+    // #3953: with its launcher gone, no start is in progress, so stop may still identify the daemon another way.
+    const launcherLiveness = liveness(r.launcherPid);
+    const starting = launcherLiveness === "dead" ? ""
+      : `; launcher PID ${r.launcherPid} is ${launcherLiveness === "alive" ? "alive" : "of unknown liveness"}, so a start may be in progress`;
+    return { ...refuse(`it records no child identity (an older CLI's reservation, or one whose start could not identify the child)${starting}`),
+      ...(launcherLiveness === "dead" ? { olderLock: true as const } : {}) };
   }
   if (new URL(ctx.target).origin !== r.endpoint) {
     return refuse(`its child was launched to listen at ${r.endpoint}, not at the checked ${ctx.check} (set OPENRIG_URL=${r.endpoint} to check it)`);
   }
-  const ownBoot = deps.bootId?.();
-  if (!r.bootId || !ownBoot || r.bootId !== ownBoot) return refuse("its boot ID is not this boot's");
-  // An unknown namespace is no evidence of the host's: the record must name one, and this shell must read the same.
-  if (!r.pidNamespace) return refuse("it records no pid namespace for its child");
-  const ownNamespace = deps.pidNamespace?.();
-  if (!ownNamespace) return refuse("this shell's pid namespace is unknown");
-  if (ownNamespace !== r.pidNamespace) return refuse("its PIDs are numbered in another pid namespace than this shell's");
-  const liveness = (pid: number): ProcessLiveness => deps.processLiveness
-    ? deps.processLiveness(pid)
-    : deps.isProcessAlive(pid) ? "alive" : "dead";
-  const launcher = liveness(r.launcherPid);
-  if (launcher !== "dead") {
-    return refuse(`launcher PID ${r.launcherPid} is ${launcher === "alive" ? "alive; startup may still be in progress" : "of unknown liveness"}`);
-  }
-  const childIdentity = (when: string): string | undefined => {
-    const child = liveness(r.childPid);
-    if (child !== "alive") return `child PID ${r.childPid} is ${child === "dead" ? "absent" : "of unknown liveness"}${when}`;
-    const token = deps.processStartToken?.(r.childPid);
-    if (token === r.startToken) return undefined;
-    return token === undefined
-      ? `child PID ${r.childPid} start identity is unavailable${when}`
-      : `PID ${r.childPid} is now another process than the reserved child (start ${token}, reserved ${r.startToken})${when}`;
-  };
-  const before = childIdentity("");
-  if (before) return refuse(before);
+  const identity = reservedChildIdentity(deps, r, liveness);
+  if ("refusal" in identity) return refuse(identity.refusal);
+  const childIdentity = identity.recheck;
   // The whole identity read is bounded, the body included: an answer with no readable PID in time is no identity.
   // At the deadline this check's own request and body are aborted, so nothing it opened outlives the decision.
   const probe = new AbortController();
@@ -1187,7 +1510,9 @@ async function stopReservedChild(deps: LifecycleDeps, ctx: {
     if ("changed" in mark) return refuse(`the reservation changed while stop was checking it: ${mark.changed}`);
     if ("written" in mark) current = mark.written;
     else {
-      // A claim that is not this stop's may be a removal in progress, which only follows a dead child: check it again.
+      // A claim that is not this stop's may be a removal in progress, which only follows a dead child, or a start finishing
+      // this launch, whose child is alive and which holds it for its publication only. Either way the stop checks the
+      // child again and goes on: a person asked for it, and a claim an interrupted operation left must not block every stop.
       const again = childIdentity(" after the stopping mark");
       if (again) { mark.release?.(); return refuse(again); }
       if (mark.release) holding = mark;
@@ -1249,8 +1574,45 @@ async function stopReservedChild(deps: LifecycleDeps, ctx: {
   }
 }
 
+/** #3953 — with no daemon record and no start reservation stop can act on, the daemon this home started, identified as
+ *  the daemon identifies a database's holder (daemon-db-path.ts): the listener at the checked endpoint names its PID, and
+ *  that PID's stdout and stderr are this home's daemon.log, as every start launches its daemon. A process that only owns
+ *  the port, or only appears in a lock, is never chosen. */
+async function identifyLoggingDaemon(deps: LifecycleDeps, check: string): Promise<{ pid: number; log: string } | { why: string }> {
+  const log = resolveLifecycleFile(deps, "daemon.log");
+  if (!deps.writesOutputTo) return { why: "this CLI can't read which file a process writes" };
+  let pid: unknown;
+  // The whole identity read is bounded, the body included, as stopReservedChild's is: a listener that sends its headers
+  // and then stalls is no identity. At the deadline the request is aborted, so nothing it opened outlives the decision.
+  const probe = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    pid = await Promise.race([
+      (async () => {
+        const res = await deps.fetch(check, { signal: probe.signal });
+        return ((await res.json?.()) as { pid?: unknown } | undefined)?.pid;
+      })(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          probe.abort(new HealthProbeTimeoutError(check));
+          reject(new HealthProbeTimeoutError(check));
+        }, HEALTHZ_PROBE_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (error) {
+    return { why: `the listener at ${check} gave no readable answer (${error instanceof Error ? error.message : String(error)})` };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return { why: `the listener at ${check} names no PID` };
+  const writes = deps.writesOutputTo(pid as number, log);
+  if (typeof writes === "object") return { why: `whether PID ${pid} writes ${log} couldn't be read (${writes.failure})` };
+  if (!writes) return { why: `the listener at ${check} is PID ${pid}, which doesn't write ${log}, so it isn't shown to be this home's daemon` };
+  return { pid: pid as number, log };
+}
+
 export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-target"> {
-  const state = readState(deps);
+  let state = readState(deps);
   const configured = resolveConfiguredDaemonTarget();
   const explicitUrl = readOpenRigUrl();
   const stateUrl = state ? `http://${formatDaemonHostForUrl(state.host ?? DEFAULT_HOST)}:${state.port}` : undefined;
@@ -1267,16 +1629,29 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
       return isRefusedError(error) ? "refused" : "unavailable";
     }
   };
+  // Set when the daemon was identified without its record (#3953): there is no state to preserve or remove.
+  let identified: { pid: number; log: string } | undefined;
   if (!state) {
     const effect = await listener();
     const sibling = findSiblingHome(deps);
     if (effect !== "refused" || sibling) {
       const reserved = sibling ? undefined : await stopReservedChild(deps, { target, check, listener });
       if (reserved === "stopped") return reserved;
-      throw new Error(`Daemon state is missing — cannot stop safely. Checked ${check}; listener ${effect}.` +
-        (sibling ? ` Resolved home ${sibling.resolvedHome}; live sibling ${sibling.siblingHome}.` : "") +
-        (reserved ? ` ${reserved.refusal}` : ""));
+      // #3953: no record (not an unreadable one), and no reservation stop can act on or a start in progress.
+      const found = !sibling && effect === "responding" && !deps.exists(resolveLifecycleFile(deps, "daemon.json"))
+        && (!reserved || reserved.olderLock) ? await identifyLoggingDaemon(deps, check) : undefined;
+      if (!found || "why" in found) {
+        throw new Error(`Daemon state is missing — cannot stop safely. Checked ${check}; listener ${effect}.` +
+          (sibling ? ` Resolved home ${sibling.resolvedHome}; live sibling ${sibling.siblingHome}.` : "") +
+          (reserved ? ` ${reserved.refusal}` : "") + (found ? ` Not identified as this home's daemon: ${found.why}; no signal sent.` : ""));
+      }
+      identified = found;
+      const { hostname, port } = new URL(target);
+      // Not a record: what this stop identified, now; the checks below run on it as on a recorded daemon.
+      state = { pid: found.pid, port: Number(port) || 80, host: hostname.replace(/^\[|\]$/g, ""), db: "", startedAt: new Date().toISOString() };
     }
+  }
+  if (!state) {
     const stateFile = resolveLifecycleFile(deps, "daemon.json");
     if (deps.exists(stateFile)) {
       throw new Error(`Daemon target state is unreadable; drain completion unverified. Checked ${check}; listener refused; no signal sent. Inspect ${stateFile}.`);
@@ -1289,27 +1664,47 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
     return "no-target";
   }
   const stateFile = resolveLifecycleFile(deps, "daemon.json");
+  const preserved = identified ? "no daemon.json was recorded" : "state preserved";
 
   const liveness = deps.processLiveness
     ? deps.processLiveness(state.pid)
     : deps.isProcessAlive(state.pid) ? "alive" : "dead";
   if (liveness === "unknown") {
-    throw new Error(`Cannot stop safely: PID ${state.pid} liveness is unknown; no signal sent, state preserved.`);
+    throw new Error(`Cannot stop safely: PID ${state.pid} liveness is unknown; no signal sent, ${preserved}.`);
   }
   const pidState = await checkPid(state, deps, liveness);
   if (typeof pidState === "object") {
-    throw new Error(`Cannot stop safely: the identity probe was blocked (${pidState.blocked}); no signal sent, state preserved.`);
+    throw new Error(`Cannot stop safely: the identity probe was blocked (${pidState.blocked}); no signal sent, ${preserved}.`);
   }
   if (pidState === "not_openrig") {
-    throw new Error(`Cannot stop safely: PID ${state.pid} is present but identity is not confirmed at ${check}; no signal sent, state preserved.`);
+    throw new Error(`Cannot stop safely: PID ${state.pid} is present but identity is not confirmed at ${check}; no signal sent, ${preserved}.`);
   }
 
   let notBefore = Date.parse(state.startedAt);
   // Only a signalling stop names a request time: this process's clock just before kill, not delivery.
   let requested = "";
-  if (pidState !== "dead") {
+  let signal = pidState !== "dead";
+  // Set when the check below couldn't read: the stop goes ahead as identified, and its report says so.
+  let unread = "";
+  if (signal && identified) {
+    // A daemon identified without its record is checked again just before the signal: its PID came from an answer a
+    // moment ago, and a process given that PID since wouldn't write this home's log. That narrows the gap without
+    // closing it, since nothing binds a PID to one process atomically. Only a live PID shown to write elsewhere is
+    // refused: one that's gone has stopped (the judgment below reads it), and an unreadable check is no evidence of
+    // another process.
+    const writes = deps.writesOutputTo?.(state.pid, identified.log);
+    if (writes !== true) {
+      if (!deps.isProcessAlive(state.pid)) signal = false;
+      else if (writes === false) {
+        throw new Error(`Cannot stop safely: PID ${state.pid} no longer shows as writing ${identified.log}; no signal sent, ${preserved}.`);
+      } else {
+        unread = `; whether it still writes ${identified.log} couldn't be read again just before the signal (${writes?.failure ?? "no probe"}), so it was signalled as identified`;
+      }
+    }
+  }
+  if (signal) {
     notBefore = Date.now();
-    requested = `; SIGTERM requested at ${new Date(notBefore).toISOString()}`;
+    requested = `; SIGTERM requested at ${new Date(notBefore).toISOString()}${unread}`;
     deps.kill(state.pid, "SIGTERM");
     // One signal. An already-exited target goes straight to the same judgment.
     const deadline = Date.now() + DAEMON_STOP_WAIT_MS;
@@ -1322,18 +1717,21 @@ export async function stopDaemon(deps: LifecycleDeps): Promise<"stopped" | "no-t
   const observation = `targeted ${target}; checked ${check}; PID ${state.pid} ${present ? "present" : "absent"}; listener ${effect}${requested}`;
   if (present) {
     throw new Error(`Daemon did not exit after SIGTERM within ${DAEMON_STOP_WAIT_MS}ms; ${observation}` +
-      (effect === "responding" ? " (still listening)" : "") + "; state file preserved.");
+      (effect === "responding" ? " (still listening)" : "") + `; ${identified ? preserved : "state file preserved"}.`);
   }
-  if (effect !== "refused") throw new Error(`Daemon stop verification is unverified: ${observation}; state preserved.`);
+  if (effect !== "refused") throw new Error(`Daemon stop verification is unverified: ${observation}; ${preserved}.`);
 
   const { receipt, receiptPath } = readShutdownReceipt(deps, stateFile);
   if (!receiptMatchesState(receipt, state, notBefore)) {
-    throw new Error(`Daemon process stopped; ${observation}; drain completion unverified (no matching shutdown receipt); state preserved. Inspect ${path.join(path.dirname(stateFile), "daemon.log")}.`);
+    throw new Error(`Daemon process stopped; ${observation}; drain completion unverified (no matching shutdown receipt); ${preserved}. Inspect ${path.join(path.dirname(stateFile), "daemon.log")}.`);
   }
   if (!isCleanShutdown(receipt)) {
-    throw new Error(`Daemon stopped with incomplete shutdown: ${receipt!.outcome}; phase=${receipt!.phase}; ${observation}. Pending effects are unverified; state preserved; inspect ${receiptPath}.`);
+    throw new Error(`Daemon stopped with incomplete shutdown: ${receipt!.outcome}; phase=${receipt!.phase}; ${observation}. Pending effects are unverified; ${preserved}; inspect ${receiptPath}.`);
   }
   removeMatchingState(deps, stateFile, state);
+  if (identified) {
+    console.warn(`daemon.json was missing, so this stop identified the daemon: PID ${identified.pid} answered ${check} with its PID and writes ${identified.log}${unread}. It stopped cleanly; 'rig daemon start' records a new daemon.json.`);
+  }
   return "stopped";
 }
 
@@ -1387,35 +1785,23 @@ function findSiblingHome(deps: LifecycleDeps): DaemonStatus["siblingHint"] {
 /** T2 — read-only: the live launcher (else child) PID named by a start reservation, or undefined
  *  when there is no reservation, it is unreadable, or every PID it names is dead. */
 function liveStartReservation(deps: LifecycleDeps): DaemonStatus["startPending"] {
-  try {
-    const file = path.join(deps.homeDir ?? OPENRIG_DIR, "daemon-start.lock");
-    const raw = deps.exists(file) ? deps.readFile(file) : null;
-    if (!raw) return undefined;
-    let launcherPid: number | undefined;
-    let childPid: number | undefined;
-    let since: string | undefined;
-    for (const line of raw.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const rec = JSON.parse(line) as { launcherPid?: unknown; childPid?: unknown; startedAt?: unknown };
-        if (typeof rec.launcherPid === "number") launcherPid = rec.launcherPid;
-        if (typeof rec.childPid === "number") childPid = rec.childPid;
-        if (typeof rec.startedAt === "string") since = rec.startedAt;
-      } catch {
-        // partial line: keep whatever parsed
-      }
-    }
-    for (const pid of [launcherPid, childPid]) {
-      if (pid === undefined) continue;
-      const liveness: ProcessLiveness = deps.processLiveness
-        ? deps.processLiveness(pid)
-        : deps.isProcessAlive(pid) ? "alive" : "dead";
-      if (liveness !== "dead") return { pid, ...(since ? { since } : {}) };
-    }
-  } catch {
-    // best-effort only: a status read must never fail on the reservation
-  }
-  return undefined;
+  const reservation = pendingStartEndpoint(deps);
+  return reservation && { pid: reservation.pid, ...(reservation.since ? { since: reservation.since } : {}) };
+}
+
+/** The same read, with the endpoint the reservation's child was launched at: start's preflight lets that child hold
+ *  that port, since the start then checks it against the reservation before anything else. */
+export function pendingStartEndpoint(deps: LifecycleDeps): { pid: number; since?: string; host?: string; port?: number } | undefined {
+  const reservation = observeStartReservation({
+    home: deps.homeDir ?? OPENRIG_DIR,
+    bootId: deps.bootId?.(),
+    readFile: (file) => deps.exists(file) ? deps.readFile(file) : null,
+    processLiveness: (pid) => deps.processLiveness
+      ? deps.processLiveness(pid) : deps.isProcessAlive(pid) ? "alive" : "dead",
+  });
+  if (!reservation || reservation.liveness === "dead" || reservation.pid === undefined) return undefined;
+  return { pid: reservation.pid, ...(reservation.since ? { since: reservation.since } : {}),
+    ...(reservation.host ? { host: reservation.host } : {}), ...(reservation.port ? { port: reservation.port } : {}) };
 }
 
 export async function getDaemonStatus(
@@ -1523,7 +1909,8 @@ export async function getDaemonStatus(
     try {
       const res = await probeHealthzWithSettle(deps, `http://${formatDaemonHostForUrl(host)}:${state.port}/healthz`);
       const ev = await readHealthEvidence(res);
-      return { state: "running", port: state.port, host, pid: state.pid, healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop, ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}) };
+      return { state: "running", port: state.port, host, pid: state.pid, healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop, ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}),
+        ...describedBearerChecks(state, ev.pid) };
     } catch (err) {
       // 1ae863d2: refusal = positive down; anything else (timeout/wedged/blocked) = unverified.
       // T2: unless a live start reservation says a launch is in progress.
@@ -1545,6 +1932,7 @@ export async function getDaemonStatus(
   let terminals: DaemonTerminalsEvidence | undefined;
   let backgroundWork: DaemonStatus["backgroundWork"];
   let probeFailure: Pick<DaemonStatus, "probeErrorCode"> = {};
+  let bearerChecks: Pick<DaemonStatus, "bearerChecks"> = {};
   try {
     const res = await probeHealthzWithSettle(deps, `http://${formatDaemonHostForUrl(host)}:${state.port}/healthz`);
     const ev = await readHealthEvidence(res);
@@ -1554,6 +1942,7 @@ export async function getDaemonStatus(
     databaseWarnings = ev.databaseWarnings;
     terminals = ev.terminals;
     backgroundWork = ev.backgroundWork;
+    bearerChecks = describedBearerChecks(state, ev.pid);
   } catch (err) {
     if (err instanceof SandboxProxyError) {
       return { state: "unverified", port: state.port, host, pid: state.pid, ...probeErrorCodeOf(err) };
@@ -1567,7 +1956,7 @@ export async function getDaemonStatus(
 
   // pid alive = running (state file preserved either way)
   return { state: "running", port: state.port, host, pid: state.pid, healthy, reason, eventLoop, ...(databaseWarnings ? { databaseWarnings } : {}),
-    ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}), ...probeFailure };
+    ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}), ...probeFailure, ...bearerChecks };
 }
 
 /** #275 — keep the OS code of a failed health probe (absent for a timeout). */
@@ -1609,16 +1998,19 @@ function readDatabaseWarnings(value: unknown): string[] {
 async function readHealthEvidence(
   res: { ok: boolean; json?: () => Promise<unknown> },
 ): Promise<{ healthy: boolean; reason?: DaemonStatus["reason"]; eventLoop?: DaemonEventLoopEvidence; databaseWarnings?: string[];
-  terminals?: DaemonTerminalsEvidence; backgroundWork?: DaemonStatus["backgroundWork"] }> {
+  terminals?: DaemonTerminalsEvidence; backgroundWork?: DaemonStatus["backgroundWork"]; pid?: number }> {
   if (!res.ok) return { healthy: false };
   if (!res.json) return { healthy: true };
   try {
-    const body = (await res.json()) as { eventLoop?: Partial<DaemonEventLoopEvidence>; databaseWarnings?: unknown; terminals?: unknown; backgroundWork?: unknown } | null;
+    const body = (await res.json()) as { eventLoop?: Partial<DaemonEventLoopEvidence>; databaseWarnings?: unknown; terminals?: unknown; backgroundWork?: unknown; pid?: unknown } | null;
     const warnings = readDatabaseWarnings(body?.databaseWarnings);
     const terminals = readTerminalsEvidence(body?.terminals);
     // #3315: the terminals ride along and never change `healthy`: the daemon up and its terminals reachable are two facts.
     const backgroundWork = readBackgroundWork(body?.backgroundWork);
-    const context = { ...(warnings.length ? { databaseWarnings: warnings } : {}), ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}) };
+    // #4181: the PID that answered, which a record's bearer checks must name to describe this daemon.
+    const pid = typeof body?.pid === "number" ? body.pid : undefined;
+    const context = { ...(warnings.length ? { databaseWarnings: warnings } : {}), ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}),
+      ...(pid !== undefined ? { pid } : {}) };
     const el = body?.eventLoop;
     if (el && typeof el.healthy === "boolean" && typeof el.lagMeanMs === "number") {
       const eventLoop: DaemonEventLoopEvidence = {

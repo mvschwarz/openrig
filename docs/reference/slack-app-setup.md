@@ -154,6 +154,12 @@ Human-row posts suppress link and media previews by default. Run `rig slack setu
 allow Slack previews, or `rig slack setup --unfurl off` to suppress them again. The selection reaches
 the running connector on its next rewire or daemon restart; it does not remove already posted previews.
 
+A local image, video or PDF named as an item's evidence is uploaded into the post's thread. When a connected
+assistant whose grant may read only some shared roots names the file (a non-owner `rig mcp token` or grant-service
+grant), it's uploaded only from inside those roots, checked when the file is read, including where a link in a root
+leads. Otherwise the post says the evidence file isn't attached, and the item keeps its evidence pointer. Files named by
+local seats and owner grants upload as before.
+
 To have reactions ignored instead, run `rig slack setup --reactions off`. The agent that asked
 never hears of a reaction, including one still waiting to be retried, and a person answers an ask by
 typing a reply in its thread. Slack still sends the event and the manifest keeps it, so switching
@@ -235,7 +241,9 @@ channels the bot token can see, with their ids ([Writing a daemon client](daemon
   is left to the retry of retained posts.
 - **Replies and new messages.** A reply in an item's thread reaches that item's seat, in any
   channel. To answer it in the same thread, the seat sends `rig queue create --human-intent update
-  --summary "<subject>" --reply-to <the inbound reply's row>`.
+  --summary "<subject>" --reply-to <the inbound reply's row>`. To ask the person to decide something
+  instead, it sends a new `--human-intent decision` item without `--reply-to`, naming the item it
+  follows: a decision keeps its own thread.
   - **A new message a person starts in a rig's channel** goes to that rig's representative, the
     seat the rest of its rig reports to (its one `delegates_to` root). To send it to another seat,
     name it: `rig slack channel-map set my-rig C0EXAMPLE1 --inbound lead@my-rig`. A rig entry on the

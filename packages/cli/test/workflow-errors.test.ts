@@ -126,6 +126,23 @@ describe("wire-level FR-5 behavior", () => {
     process.exitCode = undefined;
   });
 
+  it("an ambiguous owner returned as HTTP 400 preserves its JSON and exits 1", async () => {
+    const body = { error: "next_owner_ambiguous", stepIds: ["review_a", "review_b"], nextOwnerSession: "other@rig" };
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const program = createProgram({ workflowDeps: makeDeps({ "POST /api/workflow/project": { status: 400, data: body } }) });
+    program.exitOverride();
+    const previous = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      await program.parseAsync(["node", "rig", "workflow", "project", "--instance", "WF1", "--current-packet", "Q1",
+        "--exit", "handoff", "--actor-session", "a@r", "--next-owner", "other@rig", "--json"]);
+      expect(logSpy).toHaveBeenCalledWith(JSON.stringify(body));
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previous;
+    }
+  });
+
   it("human mode: unrecognized 500 keeps the raw-JSON fallback and exit 2", async () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const program = createProgram({

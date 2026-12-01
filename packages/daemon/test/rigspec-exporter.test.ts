@@ -143,6 +143,17 @@ describe("RigSpecExporter", () => {
     expect(orch.packageRefs).toEqual(["github:example/pkg@v1"]);
   });
 
+  it.each([false, true])("export preserves declared policy over a legacy session (pod=%s)", podAware => {
+    const rig = rigRepo.createRig("policy-export"); const podRepo = new PodRepository(db);
+    const pod = podAware ? podRepo.createPod(rig.id, "dev", "Dev") : undefined;
+    const node = rigRepo.addNode(rig.id, podAware ? "dev.worker" : "worker", { runtime: "claude-code", restorePolicy: "relaunch_fresh", ...(pod ? { podId: pod.id } : {}) });
+    const row = sessionRegistry.registerSession(node.id, "dev-worker@policy-export");
+    db.prepare("UPDATE sessions SET restore_policy = 'resume_if_possible' WHERE id = ?").run(row.id);
+    const spec = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo }).exportRig(rig.id);
+    const policy = "pods" in spec ? spec.pods[0]?.members[0]?.restorePolicy : spec.nodes[0]?.restorePolicy;
+    expect(policy).toBe("relaunch_fresh");
+  });
+
   it("export includes restorePolicy from latest session (newest wins)", () => {
     const { rig, n1 } = seedRig();
     // Add two sessions with explicit timestamps and different policies
@@ -705,6 +716,61 @@ describe("RigSpecExporter (pod-aware)", () => {
     expect(yaml.match(/keep_alive/g)).toEqual(["keep_alive"]);
     const normalized = PodRigSpecSchema.normalize(PodRigSpecCodec.parse(yaml) as Record<string, unknown>);
     expect(normalized.pods.find((p) => p.id === "dev")!.members.find((m) => m.id === "off")?.keepAlive).toBe(false);
+  });
+
+  // A member's compaction_strategy, mechanic and cold_start, and a pod's cold_start, have no node column: the seat's
+  // continuity and its cold-start opt-in read them from its launch recipe, so the export carries them from there.
+  it("carries a member's compaction_strategy, mechanic and cold_start and its pod's cold_start from its launch recipe; a member without them exports no keys", () => {
+    const rig = rigRepo.createRig("lifecycle");
+    const devPod = podRepo.createPod(rig.id, "dev", "Dev");
+    const lead = { id: "lead", agentRef: "local:agents/lead", profile: "default", runtime: "claude-code", cwd: ".",
+      compactionStrategy: "apprentice-handover", mechanic: "ops-mech@mech-rig", coldStart: false };
+    const plain = { id: "plain", agentRef: "local:agents/qa", profile: "default", runtime: "codex", cwd: "." };
+    const rigSpec = { version: "0.2", name: "lifecycle", pods: [{ id: "dev", label: "Dev", coldStart: true, members: [lead, plain], edges: [] }], edges: [] };
+    for (const member of [lead, plain]) {
+      rigRepo.addNode(rig.id, `dev.${member.id}`, { runtime: member.runtime, podId: devPod.id, agentRef: member.agentRef, profile: member.profile,
+        cwd: ".", launchRecipe: { version: 1, rigRoot: "/tmp", rigSpec } as never });
+    }
+    const saved = { compactionStrategy: "apprentice-handover", mechanic: "ops-mech@mech-rig", coldStart: false };
+
+    const exported = exporter.exportRig(rig.id) as import("../src/domain/types.js").RigSpec;
+    const pod = exported.pods.find((p) => p.id === "dev")!;
+    expect(pod.coldStart).toBe(true);
+    expect(pod.members.find((m) => m.id === "lead")).toMatchObject(saved);
+    const plainMember = pod.members.find((m) => m.id === "plain")!;
+    for (const key of Object.keys(saved)) expect(key in plainMember).toBe(false);
+
+    const yaml = PodRigSpecCodec.serialize(exported);
+    expect(PodRigSpecSchema.validate(PodRigSpecCodec.parse(yaml)).errors).toEqual([]);
+    const normalized = PodRigSpecSchema.normalize(PodRigSpecCodec.parse(yaml) as Record<string, unknown>).pods.find((p) => p.id === "dev")!;
+    expect(normalized.coldStart).toBe(true);
+    expect(normalized.members.find((m) => m.id === "lead")).toMatchObject(saved);
+  });
+
+  it("when a pod's members' recipes disagree on its cold_start, or one has no recipe, the pod exports none and each seat keeps its own opt-in", () => {
+    const member = (id: string, coldStart?: boolean) => ({ id, agentRef: "local:agents/qa", profile: "default", runtime: "codex", cwd: ".",
+      ...(coldStart === undefined ? {} : { coldStart }) });
+    const specWith = (podColdStart: boolean | undefined, members: ReturnType<typeof member>[]) => ({ version: "0.2", name: "mixed-cold", edges: [],
+      pods: [{ id: "dev", label: "Dev", ...(podColdStart === undefined ? {} : { coldStart: podColdStart }), members, edges: [] }] });
+    const exportPod = (name: string, seats: Array<[string, object | undefined]>) => {
+      const rig = rigRepo.createRig(name);
+      const devPod = podRepo.createPod(rig.id, "dev", "Dev");
+      for (const [id, rigSpec] of seats) {
+        rigRepo.addNode(rig.id, `dev.${id}`, { runtime: "codex", podId: devPod.id, agentRef: "local:agents/qa", profile: "default", cwd: ".",
+          ...(rigSpec ? { launchRecipe: { version: 1, rigRoot: "/tmp", rigSpec } as never } : {}) });
+      }
+      return (exporter.exportRig(rig.id) as import("../src/domain/types.js").RigSpec).pods.find((p) => p.id === "dev")!;
+    };
+    // "early" and "own" have a recipe whose pod opted in, and "own" opts itself out; "late"'s recipe pod doesn't opt in.
+    const opted = specWith(true, [member("early"), member("own", false)]);
+    const mixed = exportPod("mixed-cold", [["early", opted], ["own", opted], ["late", specWith(undefined, [member("late")])]]);
+    expect("coldStart" in mixed).toBe(false);
+    expect(Object.fromEntries(mixed.members.map((m) => [m.id, m.coldStart]))).toEqual({ early: true, own: false, late: undefined });
+
+    // A seat with no recipe never cold-starts, so it counts against the pod's default: re-imported, it stays out.
+    const adopted = exportPod("adopted-cold", [["early", specWith(true, [member("early")])], ["adopted", undefined]]);
+    expect("coldStart" in adopted).toBe(false);
+    expect(Object.fromEntries(adopted.members.map((m) => [m.id, m.coldStart]))).toEqual({ early: true, adopted: undefined });
   });
 
   it("exports selected launch_wrapper array for pi and codex pod members only and round-trips through codec/schema", () => {

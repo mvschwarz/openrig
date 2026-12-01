@@ -28,6 +28,10 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
+import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { CheckpointStore } from "../src/domain/checkpoint-store.js";
+import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { SeatRuntimeSwitchService, runtimeSwitchSummary } from "../src/domain/seat-runtime-switch-service.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -151,6 +155,54 @@ describe("live seat runtime switch", () => {
     predecessorGeneration = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
   });
   afterEach(() => { db.close(); fs.rmSync(home, { recursive: true, force: true }); });
+
+  it.each([
+    ["relaunch_fresh", "relaunch_fresh", "resume_if_possible", "relaunch_fresh"],
+    ["relaunch_fresh", "resume_if_possible", "resume_if_possible", "relaunch_fresh"],
+    ["resume_if_possible", "relaunch_fresh", "resume_if_possible", "resume_if_possible"],
+    ["resume_if_possible", "resume_if_possible", "resume_if_possible", "resume_if_possible"],
+    ["resume_if_possible", "resume_if_possible", "relaunch_fresh", "relaunch_fresh"],
+    ["relaunch_fresh", "relaunch_fresh", "checkpoint_only", "checkpoint_only"],
+  ])("declared policy survives a planned and committed runtime switch then restore: %s (predecessor %s, spec %s)", async (policy, savedPolicy, specPolicy, expectedPolicy) => {
+    const project = path.join(home, "project"), agentDir = path.join(home, "agents", "impl");
+    fs.mkdirSync(project, { recursive: true }); fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, "agent.yaml"), `name: impl
+version: "1.0.0"
+defaults:
+  lifecycle:
+    restore_policy: ${specPolicy}
+profiles:
+  default:
+    uses:
+      skills: []
+`);
+    db.prepare("UPDATE nodes SET cwd = ?, agent_ref = ?, profile = 'default', resolved_spec_name = 'impl', restore_policy = ? WHERE id = ?").run(project, `path:${agentDir}`, policy, nodeId);
+    db.prepare("UPDATE sessions SET restore_policy = ? WHERE node_id = ?").run(savedPolicy, nodeId);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'codex')").run(nodeId);
+    const svc = service();
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Keep member lifecycle", dryRun: true })).toMatchObject({ ok: true, dryRun: true });
+    successorConfirms(svc);
+    const switched = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Keep member lifecycle" });
+    expect(switched, JSON.stringify(switched)).toMatchObject({ ok: true, changed: true });
+    const rigId = rigRepo.getNode(nodeId)!.rigId;
+    const successor = sessionRegistry.getSessionsForRig(rigId).find(row => row.status === "running")!;
+    const afterSwitch = { node: rigRepo.getNode(nodeId)!.restorePolicy, session: successor.restorePolicy };
+    const snapshotRepo = new SnapshotRepository(db), checkpointStore = new CheckpointStore(db);
+    const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
+    const snap = snapshotCapture.captureSnapshot(rigId, "auto-pre-down");
+    for (const row of sessionRegistry.getSessionsForRig(rigId)) sessionRegistry.updateStatus(row.id, "exited");
+    panes.clear(); db.prepare("DELETE FROM bindings WHERE node_id = ?").run(nodeId);
+    const restoreTmux = { ...fakeTmux, hasSession: async () => false, getPanePid: async () => 1234, getPaneCommand: async () => "claude" } as unknown as TmuxAdapter;
+    const resume = vi.fn(async () => ({ ok: true as const }));
+    const orch = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture, checkpointStore,
+      nodeLauncher: new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: restoreTmux }), tmuxAdapter: restoreTmux,
+      claudeResume: { canResume: () => true, resume } as never, codexResume: { canResume: () => false } as never,
+      listProcesses: async () => [{ pid: 1234, ppid: 1, command: "zsh" }, { pid: 1235, ppid: 1234, command: `claude --resume ${successor.resumeToken}` }] });
+    const restored = await orch.restore(snap.id, { adapters: { "claude-code": adapter("claude-code") } });
+    expect({ afterSwitch, status: restored.ok ? restored.result.nodes[0]?.status : "failed" }).toEqual({
+      afterSwitch: { node: expectedPolicy, session: expectedPolicy }, status: expectedPolicy !== "resume_if_possible" ? "fresh-primed" : "resumed" });
+    expect(resume).toHaveBeenCalledTimes(expectedPolicy === "resume_if_possible" ? 1 : 0);
+  });
 
   it.each(["pi", "codex", "claude-code"])("switches %s to Pi only after confirmation and selects durable isolated state", async from => {
     db.prepare("UPDATE nodes SET runtime = ?, model = 'mistral/devstral', effort_choice = 'max', codex_config_profile = NULL WHERE id = ?").run(from, nodeId);
@@ -1061,6 +1113,23 @@ describe("live seat runtime switch", () => {
     });
     expect(await service({ runtimeAdapters: withResolver }).setRuntime({ seatRef: SEAT, runtime: "broken", reason: "x", dryRun: true }))
       .toMatchObject({ ok: false, code: "runtime_target_unavailable" });
+  });
+
+  it("#4047: a community seat can still switch when a newer session lost its harness selection", async () => {
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "cursor.yaml"), "format: 1\nname: cursor\ncommand: node C:/fixture/cursor.mjs\nmaintainer: test\n", "utf8");
+    db.prepare("UPDATE nodes SET runtime = 'cursor' WHERE id = ?").run(nodeId);
+    const launched = (db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(nodeId) as { id: string }).id;
+    sessionRegistry.recordCommunityHarnessSelection(launched, "cursor");
+    sessionRegistry.updateStatus(launched, "superseded");
+    // A restore launch that couldn't tell the harness left a newer row, without the selection, as the seat's occupant.
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(nodeId, SEAT).id, "running");
+    const builtIns = { codex: adapter("codex"), "claude-code": adapter("claude-code"), pi: adapter("pi") };
+    const withResolver = withCommunityHarnessResolver(builtIns as Record<string, RuntimeAdapter>, {
+      tmux: fakeTmux as unknown as TmuxAdapter, presetsDir: () => presetsDir });
+    const result = await service({ runtimeAdapters: withResolver }).setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Back to a built-in", dryRun: true });
+    expect((result as { code?: string }).code, JSON.stringify(result)).toBeUndefined();
+    expect(result).toMatchObject({ ok: true, dryRun: true, from: "cursor", to: "codex" });
   });
 
   it("without a confirmation in time nothing changes: the current occupant keeps the seat and its claim, and the staged successor is retired", async () => {

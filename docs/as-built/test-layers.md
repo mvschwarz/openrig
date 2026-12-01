@@ -57,7 +57,9 @@ credits). `OPENRIG_REAL_CLAUDE_INTEGRATION=1` enables only a placeholder: it req
 `OPENRIG_REAL_CLAUDE_BIN=<path to claude>` runs `claude-auto-mode-native.test.ts`. It passes a
 seat's composed `--settings` to the real `claude auto-mode config` with a fixture
 `CLAUDE_CONFIG_DIR`. It needs no login and uses no credits. Managed settings on the machine can
-add entries.
+add entries. It also runs `seat-launch-dir-native.test.ts`, which launches seats from the checkout on a private tmux
+server and has the real `claude mcp list` start a stdio MCP server that records `OPENRIG_SEAT_LAUNCH_DIR`, for the
+classic and the managed launch. It needs no login and uses no credits either.
 Without tmux, some tmux tests skip and others (such as `transcript-seat-env-native.test.ts`)
 fail. The CLI's release-tag tests skip without local tags unless `CI=true`, so a green local
 run without tags has skipped them. CI installs tmux and fetches full history.
@@ -118,7 +120,10 @@ Node 22. Each suite is its own job, so one failure doesn't hide the others. No p
 credentials are supplied. The macOS `package-tests (daemon)` and `package-tests (cli)` run from
 `.github/workflows/macos-package-tests.yml` instead, for a review that approves the pull request's
 current head. A push after the approval leaves the new head waiting for those two required checks until
-it's approved again; `scripts/ci-macos-ready-plan.mjs` makes that decision. A manual dispatch runs the
+it's approved again; `scripts/ci-macos-ready-plan.mjs` makes that decision. A first-time contributor's review
+run is held by GitHub and can't be approved through its API, so the same workflow also runs on the pull
+request's own events. That run tests the head only when a maintainer's approval was given on that head, which the
+approval's own review run records, so a maintainer approves the head first, then the held run. A manual dispatch runs the
 same suites under names that aren't required checks.
 
 | Job | Runner | What it does |
@@ -126,7 +131,7 @@ same suites under names that aren't required checks.
 | `build-and-package` | ubuntu | `npm ci` and `npm run build`. Then `npm pack --dry-run` for cli, daemon and tui, with each file list uploaded as the `pack-lists` artifact. The job only records the lists; reviewers read them. |
 | `typecheck` | ubuntu | `npm run lint` |
 | `repo-checks` | ubuntu | `npm run test:repo` |
-| `package-tests` | matrix (fail-fast off): `daemon`, `cli` on macOS (`macos-package-tests.yml`, after an approval of the head); `tui`, `ui` on ubuntu | Installs tmux, runs `npm ci` and `npm run build`, then `npm run test -w packages/<pkg>` under `env -i` with a scratch `HOME`/`TMPDIR`/`TMUX_TMPDIR`. On macOS, a `sandbox-exec` profile blocks outbound network except localhost and the job's own socket directory, and `scripts/ci-macos-process-probe.mjs` runs first. On ubuntu, the suite runs as the unprivileged runner user in a network namespace with loopback only, as in `linux-seat-environment`. A network namespace does not confine pathname Unix sockets, so this is not the macOS sandbox. Each leg reports as `package-tests (<pkg>)`. |
+| `package-tests` | matrix (fail-fast off): `daemon`, `cli` on macOS (`macos-package-tests.yml`, after an approval of the head); `tui`, `ui` on ubuntu | Installs tmux, runs `npm ci` and `npm run build`, then `npm run test -w packages/<pkg>` under `env -i` with a scratch `HOME`/`TMPDIR`/`TMUX_TMPDIR`. On macOS, a `sandbox-exec` profile blocks outbound network except localhost and the job's own socket directory, and `scripts/ci-macos-process-probe.mjs` runs first; the macOS daemon leg also passes `VITEST_MAX_WORKERS=3`. On ubuntu, the suite runs as the unprivileged runner user in a network namespace with loopback only, as in `linux-seat-environment`. A network namespace does not confine pathname Unix sockets, so this is not the macOS sandbox. Each leg reports as `package-tests (<pkg>)`. |
 | `daemon-ubuntu` | ubuntu | The full daemon suite again, beside the unchanged macOS `package-tests (daemon)`, under the same Linux confinement as the ubuntu `package-tests` legs. It adds evidence and replaces no macOS coverage. The job installs only apt's tmux: when that tmux predates control mode (3.7c), or zsh or ksh is absent, those tests skip, and when `/bin/sh` does not expand `~` in `PATH` (dash does not), that test skips too. `scripts/ci-vitest-summary.mjs` writes the counts to the job summary, then failed files and each failed, skipped or todo test with its file and line, up to 300 rows per section; the uploaded `daemon-ubuntu-results` artifact holds that summary and the complete vitest JSON report. Runs on pull requests and manual dispatch. |
 | `linux-seat-environment` | ubuntu | Builds all packages, then runs `seat-env-parent-session.integration.test.ts` with real CLI, daemon, tmux and stub seats. A network namespace has loopback only; tests run as the unprivileged runner user under `env -i` with scratch `HOME`/`TMPDIR`/`TMUX_TMPDIR`. Runs on pull requests and manual dispatch, like `package-tests`. |
 | `installed-scenario` | ubuntu | `bash scripts/run-pr-scenarios.sh` (fifteen container runs, described below). Uploads `dist/pr-scenarios/` as `installed-scenario-evidence`, including on failure. |

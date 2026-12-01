@@ -9,6 +9,7 @@ import {
   isTailscaleBind,
   resolveToIpOrNull,
   findTailscaleIpInInterfaces,
+  resolveBearerChecks,
 } from "../src/middleware/auth-bearer-token.js";
 import type { NetworkInterfaceInfo } from "node:os";
 import dns from "node:dns";
@@ -385,5 +386,40 @@ describe("auth-bearer-token middleware (PL-005 Phase B)", () => {
       });
       expect(res.status).toBe(200);
     });
+  });
+});
+
+// #4181: the one derivation the daemon starts with and a launcher records, so what a record says can't drift from what
+// the daemon checks. The labels never carry a token.
+describe("resolveBearerChecks (#4181)", () => {
+  const OPERATOR = "op-disposable-4181";
+  const TERMINAL = "term-disposable-4181";
+
+  it.each([
+    ["no token, default bind", {}, undefined, null, null, { operator: "absent", terminal: "absent" }],
+    ["the operator token, default bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, undefined, OPERATOR, null, { operator: "configured", terminal: "absent" }],
+    ["both tokens, the terminal one trimmed", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR, OPENRIG_TERMINAL_BEARER_TOKEN: ` ${TERMINAL} ` }, "0.0.0.0", OPERATOR, TERMINAL, { operator: "configured", terminal: "configured" }],
+    ["a whitespace-only terminal token, which counts as unset", { OPENRIG_TERMINAL_BEARER_TOKEN: "  " }, undefined, null, null, { operator: "absent", terminal: "absent" }],
+    ["the operator token on an explicit loopback bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "127.0.0.1", OPERATOR, null, { operator: "configured", terminal: "absent" }],
+    ["the operator token on an explicit tailnet bind", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "100.64.0.5", OPERATOR, null, { operator: "configured", terminal: "absent" }],
+    ["the operator token on an explicit bind outside loopback and tailnet", { OPENRIG_AUTH_BEARER_TOKEN: OPERATOR }, "0.0.0.0", OPERATOR, OPERATOR, { operator: "configured", terminal: "operator" }],
+  ] as const)("%s", async (_case, env, host, operatorToken, terminalToken, checks) => {
+    const result = await resolveBearerChecks(env, host);
+    expect(result).toEqual({ operatorToken, terminalToken, checks });
+    expect(JSON.stringify(result.checks)).not.toContain(OPERATOR);
+    expect(JSON.stringify(result.checks)).not.toContain(TERMINAL);
+  });
+
+  it.each([
+    ["an empty", ""],
+    ["a blank", "   "],
+  ] as const)("%s operator token reads empty, and its check still answers 401 without a bearer, as the middleware has", async (_case, value) => {
+    const result = await resolveBearerChecks({ OPENRIG_AUTH_BEARER_TOKEN: value }, undefined);
+    expect(result.checks.operator).toBe("empty");
+    expect(result.operatorToken).toBe(value);
+    const app = new Hono();
+    app.use("/guarded", authBearerTokenMiddleware({ expectedToken: result.operatorToken }));
+    app.get("/guarded", (c) => c.text("ok"));
+    expect((await app.request("/guarded")).status).toBe(401);
   });
 });

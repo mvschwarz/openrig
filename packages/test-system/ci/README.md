@@ -83,6 +83,12 @@ content, and the four server instruction lines. The captured MCP results and dir
 daemon error readback are in the case report. Both MCP children close before teardown;
 this adds no container, YAML verb, provider client or model call.
 
+`../scenarios/seat-pool-adds-an-agent-for-waiting-rows.yaml` (`seat-pool-add`) runs the same way, healthy
+only. It brings up a one-member stub rig whose member is the model of a pool of one (`pool-stub.yaml`), puts two
+rows in the model's queue, and asserts through the shipped `rig ps` and `rig queue list` that the armed `seat-pool`
+job adds `work-worker-s1@pool-stub` and moves a row to it. Its planted failure (the policy left out of the watchdog
+engine) is a product-code mutation, so it stays per-PR evidence outside CI.
+
 The other library scenarios are **unadmitted**. Several need step-time `emit`,
 `policy`, `mutate`, or `restore`. Others have incomplete assertions or setup:
 clean-lifecycle has no post-down residue assertion, ps-scope neither brings up its
@@ -111,10 +117,10 @@ DOCKER_HOST=ssh://your-test-executor bash scripts/run-pr-scenarios.sh \
 Leave `DOCKER_CONTEXT` unset when selecting `DOCKER_HOST`, so a saved context cannot
 override the explicitly selected executor. This does not change Docker configuration.
 Use a fresh output directory for each retained run. Without `--mode` the selected
-seeded case runs healthy / lost-baton / healthy. Without `--case` all nine cases run,
-fifteen container runs by default: the `fixture` and `library` seeded pairs (healthy /
+seeded case runs healthy / lost-baton / healthy. Without `--case` all ten cases run,
+sixteen container runs by default: the `fixture` and `library` seeded pairs (healthy /
 lost-baton / healthy each), the `refocus-parked` seeded pair (healthy / seeded /
-healthy), and the six passing-only cases (healthy once each). A single healthy run
+healthy), and the seven passing-only cases (healthy once each). A single healthy run
 establishes only that leg; it is not the paired seeded-regression proof.
 
 The client can be macOS/arm64 while Docker is Linux/amd64: the build reads the

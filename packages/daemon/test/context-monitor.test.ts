@@ -294,6 +294,7 @@ describe("ContextMonitor", () => {
     expect(usage.availability).toBe("known");
     expect(usage.usedPercentage).toBe(67);
     expect(ensureContextCollectorSpy).toHaveBeenCalledWith({
+      nodeId: node.id,
       cwd: undefined,
       tmuxSession: sessionName,
     });

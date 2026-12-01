@@ -49,6 +49,42 @@ same grant scope as an immediate read; another member's private task is still re
 above the requested bound (the usual SDK default is 60 seconds); only this daemon call gets a longer timeout, not
 ordinary requests. `GET /api/queue/:qitemId?waitSeconds=<bound>` offers the same wait to daemon API callers.
 
+### Send an answer after the caller stops waiting
+
+An authenticated MCP connection bound to a registered person can create a question with `lateAnswer: true` and the
+chosen lead's explicit `destination` on the same daemon. The recipient comes from the connection's person binding.
+Only opt in when the person asks for a follow-up. The lead still closes the original question as `done` with
+`no-follow-on` and puts the answer in `resolution`. If an older daemon accepts the question without confirming the
+opt-in, `rig_queue_create` returns `late_answer_unconfirmed` with the `qitemId`. The question may already exist.
+Use that ID to check it.
+
+Use a positive `waitSeconds` on `rig_queue_show`. The MCP server tries to record a follow-up when the wait returns
+without the selected lead's answer, including when the question is blocked or handed off, or a daemon read returns
+an error. It also tries if the wait is canceled or the response disconnects. A normal response with the lead's answer
+needs no follow-up. The MCP server retries a transient stop failure a few times. A read error stays in the response
+along with the follow-up status. An `unconfirmed` status means the server could not confirm the write. If the server
+stops before recording the follow-up, or all attempts to reach the daemon fail, the lead can still send the answer by hand.
+
+When the daemon has the follow-up and the selected lead's recorded answer, it can queue a `human-intent update`.
+Use `rig queue create --human-intent update` for a manual send. Pass `--id` with `lateAnswer.deliveryId` and
+`--destination` with `lateAnswer.recipient` from `rig queue show <question-id> --full --json`. Both paths use the
+same update ID, and the first recorded update keeps its text. If that text differs from the lead's answer or the
+question is reopened, the lead's follow-up stays open so they can check the earlier receipt and decide on a correction.
+An answer to a reopened question stays with the lead even when the first close had no answer. If the daemon fails to
+queue the update, it keeps the recorded answer or wait stop, records the error on the question and leaves the
+manual follow-up open.
+
+If the recipient check fails while recording the wait stop, the stop response identifies the lead’s manual
+follow-up and OpenRig records the failure on the question. Ordinary queue reads and writes that need the registry can still
+fail during the outage. Retry them once the registry is readable.
+`lateAnswer.state` shows the follow-up's progress. `lateAnswer.deliveryOutcome` shows the
+gateway's recorded outcome when available. Queued means the matching update exists, accepted means the bridge accepted
+it, and posted means the provider posted it. If a later recipient check fails, an already queued matching update
+stays queued. Recovery checks again on the next sweep. If it confirms the recipient lost registration before acceptance, the question shows
+`manual-required` and the daemon's queue recovery reopens the lead's follow-up. The original update keeps its ID and text.
+An existing acceptance or posting receipt still counts. Whether the person read or heard it is unknown. The gateway
+owns delivery retries after an update is queued.
+
 ## Asking a person while keeping the work
 
 When a row needs a person's approval before the member can finish it, the member keeps the row and asks:
@@ -68,7 +104,7 @@ member, so it checks its rows again.
 
 The server tells the member this in its MCP instructions. The text is versioned, so you can check which version a tool received:
 
-> Member workflow (member-workflow/v3). Your inbox is the items addressed to your seat: rig_queue_list with owned set. It's yours, not the team's queue. A wake, a ring or a message only points at it: list your inbox, then act. For each item: claim it (rig_queue_claim), do it, then close it done with closure reason no-follow-on and the answer in resolution (rig_queue_update), or hand it on (rig_queue_handoff). Listing or reading an item doesn't take it. An item titled "Checked on …" is OpenRig's check on other work, not a task: act on the item it names, or the items it lists, and the check closes itself. Say what you can reach from your grant, not from the tool list: a listed tool isn't access. rig_artifact_read's answer for an item names the shared roots you may read, and none means no shared files. If the person connected you, that's basically authorized: claim the items in your inbox and do them without asking whether you may. When an item needs a person's approval before you can finish it, don't close it and don't take the action: keep the item and ask. If it came from a person (an address ending in @external that isn't a shared channel; the item's 'Shared channel:' line names one), set it blocked with blockedOn that person and, as its summary, the question with a short form of what you'll do: the person sees the summary and the item, not your note, which keeps the record. Link a longer draft as an https evidenceRef. Their answer returns the item to you in progress. Otherwise ask as a new item, to the seat it came from or, for a shared channel's item, to your rig's lead (rig_team shows it), with your question and draft. Then set yours blocked with blockedOn that new qitemId: when that item closes, yours returns to pending, to claim again. Nothing promises to wake you, so check your inbox again. Then finish the same item; don't open a new one.
+> Member workflow (member-workflow/v4). Your inbox is the items addressed to your seat: rig_queue_list with owned set. It's yours, not the team's queue. A wake, a ring or a message only points at it: list your inbox, then act. For each item: claim it (rig_queue_claim), do it, then close it done with closure reason no-follow-on and the answer in resolution (rig_queue_update), or hand it on (rig_queue_handoff). Listing or reading an item doesn't take it. An item titled "Checked on …" is OpenRig's check on other work, not a task: act on the item it names, or the items it lists, and the check closes itself. Say what you can reach from your grant, not from the tool list: a listed tool isn't access. rig_artifact_read's answer for an item names the shared roots you may read, and none means no shared files. If the person connected you, that's basically authorized: claim the items in your inbox and do them without asking whether you may. When an item needs a person's approval before you can finish it, don't close it and don't take the action: keep the item and ask. For imported network work, use the requester-question instruction in its body; its local daemon sender is a relay, not the original requester. Never guess the requester by a copied seat name. If it came from a person (an address ending in @external that isn't a shared channel; the item's 'Shared channel:' line names one), set it blocked with blockedOn that person and, as its summary, the question with a short form of what you'll do: the person sees the summary and the item, not your note, which keeps the record. Link a longer draft as an https evidenceRef. Their answer returns the item to you in progress. Otherwise ask as a new item, to the seat it came from or, for a shared channel's item, to your rig's lead (rig_team shows it), with your question and draft. Then set yours blocked with blockedOn that new qitemId: when that item closes, yours returns to pending, to claim again. Nothing promises to wake you, so check your inbox again. Then finish the same item; don't open a new one.
 
 ## Ring it when work lands
 
@@ -321,6 +357,14 @@ parse errors; an authenticated malformed body still gets 400, and a body over 4 
 metadata and the configured task destination can also be used with a resolver.
 
 ### Use the same profile in a local token file
+
+Use `--allow` with `rig mcp token add` to limit a grant to specific object actions. Repeat the option to add more actions.
+
+```sh
+rig mcp token add voice --seat voice@team --rig team --allow queue:create,show,list --allow team:list
+```
+
+The server offers only the tools that those actions authorize, including in `--front-door` mode. The same scope limits tool calls. This scoped profile takes precedence over `--owner` and `--workspace`. Run `rig mcp token list --json` to inspect the stored action map.
 
 A token-file entry can optionally carry `objects`, `peerSeats`, `readOnly` and `newWorkRetryAfterSeconds`.
 `objects` selects the scoped work profile above; `peerSeats` requires `objects`. An entry without these fields

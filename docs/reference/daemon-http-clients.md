@@ -52,12 +52,18 @@ in the case named:
 
 ## Bearer tokens
 
+`OPENRIG_AUTH_BEARER_TOKEN` is not a global authentication layer. Only routes that explicitly apply a bearer
+check require that check's configured token. Other routes can have their own requirements, including the
+[Browser access](browser-access.md) boundary and Core app credentials; absence from the list below does not
+mean a route has no checks.
+
 The daemon reads these two bearer-token settings from its environment at start:
 
 - **`OPENRIG_AUTH_BEARER_TOKEN`** checks Mission Control's write routes (`POST /api/mission-control/action` and
   `/notifications/test`), the `/api/hosts` writes (`add`, `update`, `remove`, `pair`, `pair-decision`) and `GET /api/hosts/pair/<pairId>`, the `/api/rig-mode`
-  binding writes, the `/api/network` writes (`POST /bindings`, `POST /installations` and `POST /bindings/<id>/disconnect`;
-  `GET /bindings` checks no token), `POST /api/apps/v1/credentials` and `DELETE /api/apps/v1/credentials/<id>`, and
+  binding writes, every `POST /api/queue-transfer` route, the `/api/network` writes (`POST /bindings`,
+  `POST /installations`, `PATCH /bindings/<id>` and `POST /bindings/<id>/credential`, `/disconnect` and `/requests`;
+  `GET /bindings` checks no bearer token), `POST /api/apps/v1/credentials` and `DELETE /api/apps/v1/credentials/<id>`, and
   `POST /api/gateway/slack/forwarded`, a shared Slack app's relay. The other `/api/apps/v1` routes take a Core app
   credential instead; see [Core app](core-app.md). `rig host pair` hands this token to the paired machine, so a daemon
   that will be paired with needs it set (see `rig host pair` in [the command reference](../as-built/cli-reference.md)).
@@ -70,6 +76,25 @@ The daemon reads these two bearer-token settings from its environment at start:
 
   When the daemon is bound to an explicit address (`rig daemon start --host`) that isn't loopback or a tailnet
   address, and this token isn't set, these routes check `OPENRIG_AUTH_BEARER_TOKEN` instead.
+
+Whatever starts the daemon gives it these settings: a supervisor's unit, or the shell that runs `rig daemon start`
+(or `rig up`, `rig start` or `rig context` when one of them starts the daemon). A daemon started another way than
+before can have different checks. `rig daemon start` and `rig daemon status` say what the running daemon's checks
+had when it started, and so does `daemon.bearerChecks` in `rig status --json`, never a token:
+
+- `operator` is `configured`, `empty` or `absent`. `empty` means `OPENRIG_AUTH_BEARER_TOKEN` is set to an empty or
+  blank value: the check still runs, so a request with no bearer gets 401;
+- `terminal` is `configured`, `operator` (it checks the operator token, as above) or `absent`;
+- either is `unknown` when no `daemon.json` record of them is confirmed for that daemon: one an earlier version
+  wrote, one whose PID `/healthz` doesn't name, a `/healthz` that didn't answer, or a daemon reached through
+  `OPENRIG_URL`.
+
+`/healthz` and `/api/views` check neither token, so a request to them that succeeds says nothing about these checks.
+
+By default, the daemon binds to loopback and the tailnet address when Tailscale is active. An operator-selected
+bind (`rig daemon start --host`, the file's `daemon.host` setting or `OPENRIG_BIND_HOST`) can expose it on
+other networks. Startup requires a non-empty operator bearer token for an explicit bind outside loopback and
+tailnet (including hostnames that resolve outside them). Satisfying that startup check does not add bearer checks to other routes.
 
 The `/api/transcripts` routes (`GET /api/transcripts/<session>/tail`, `/grep` and `/full`) do not check either
 of these bearer tokens. On the default binds (loopback, and the tailnet address when Tailscale is active),
@@ -96,6 +121,23 @@ use this shared body. The Core app API also has its own credential errors; see [
 The `GET /api/terminal/<name>` routes, the websocket included, answer `{ "error": "unauthorized", "hint" }`. A valid configured bearer token in the Authorization header can pass the browser boundary's target-name check
 for a well-formed but unaccepted Host. It cannot pass a malformed Host or a refused Origin; see
 [Browser access](browser-access.md).
+
+The terminal WebSocket API is available even when `ui.enabled` is false. That setting controls Core's own
+web UI pages and assets, so a separate UI or client can use terminals while those remain off. The existing
+terminal bearer and [Browser access](browser-access.md) rules still apply.
+
+## Bearer tokens for another machine
+
+A host entry in `hosts.yaml` records where the token for THAT machine comes from, never the token itself. Whichever process sends the request reads the pointer: the daemon reads it for its own requests to another machine, and a `rig` command that reaches another host reads it from the shell it runs in (`resolveRemoteBearer` in `packages/cli/src/host-registry.ts`). For an `http` entry the two pointer fields are optional and mutually exclusive:
+
+- **`bearer_env`** names an environment variable the sending process reads, so `bearer_env: HUB_SECRET` sends the value of `$HUB_SECRET`;
+- **`bearer_file`** names a file the sending process reads, so `bearer_file: /home/me/.openrig/secrets/host-hub.token` sends that file's trimmed contents.
+
+With neither field the entry is anonymous: no `Authorization` header is sent, which is what a daemon with no bearer configured needs. `rig host pair` fills in the second form with the token the other machine handed over, at `$OPENRIG_HOME/secrets/host-<id>.token`.
+
+A pointer's name or location does not say whose credential it is. The person running the daemon chooses where that token lives, and it may sit outside `$OPENRIG_HOME`, behind a link, or in a variable with any name. The field to read is the entry's `url`: the pointer should hold the token of the daemon listening there.
+
+The value behind the pointer is sent as `Authorization: Bearer <token>` on every cross-host read and write, so a pointer and a `url` belong together. Never put a token value in `hosts.yaml`. The registry holds pointers, and a value there would put the secret in plain text in a file the rig reads and may copy.
 
 ## Event streams
 
@@ -412,6 +454,38 @@ What reads these declarations:
   or render flag establishes no positive delivery or verification claim. These are outcome words, not a capability
   gate: the reminder's status, receipts and retries don't change with them.
 
+## Display a compact queue row
+
+`displayText` is a derived one-line label for a queue row; use it as the row's one-line label.
+It does not replace the authored summary or full body, or say the body is short or empty.
+It appears on compact reads only; the body field stays absent, while `displayText` may show its first useful line.
+
+`GET /api/queue/list?compact=1` and compact overdue/undelivered reads supply it.
+`rig queue list` carries it in its JSON output; MCP `rig_queue_list` carries it in its rows.
+The stored `summary` (including null), `fieldsElided` and full reads keep their shapes.
+Full reads do not add `displayText`. MCP retains one JSON text part and its
+`structuredContent` page metadata (`items`, `limit`, `truncated`).
+
+The exact rule lives in `packages/daemon/src/domain/queue-display.ts`:
+
+1. Inspect at most 1,024 UTF-16 code units per candidate, dropping a trailing unmatched high
+   surrogate. Split on CRLF, CR, LF, U+2028 or U+2029. On each line, collapse whitespace runs
+   to a space, drop remaining C0 controls and DEL, then trim.
+2. Prefer the authored summary's first nonempty line. Otherwise consider the body prefix:
+   drop leading whitespace and `#`, `>`, `*`, `+`, `-` Markdown markers, and choose the first
+   line containing a Unicode letter or number. SQL transfers at most the first 4,096 bytes of
+   the stored body; byte slicing preserves embedded NULs for the display helper to remove.
+3. Keep at most 160 UTF-16 units. If longer, take the first 159, drop a trailing unmatched
+   high surrogate, and append `…`. If neither prefix supplies a line, apply the summary-line
+   rule to the qitem id, then fall back to `Queue item`. An unhelpful prefix does not mean
+   the whole body is empty; later text is unknown, and full reads keep the original content.
+
+The same `queueLabelLine` body rule labels held and pending work in refocus, with its own
+240-unit limit. Refocus preserves an explicitly authored summary whole, as before.
+These bounds cover text transferred into JavaScript and display processing, not SQLite disk
+reads: `substr` may still read the stored body. A short label is not a speedup claim.
+Detail reads remain separate; clients need not fetch every body just to label compact rows.
+
 ## Route details
 
 - **Early Claude compaction acknowledgement:** Send `{"session":"<session>","earlyAck":true}` to
@@ -506,7 +580,9 @@ What reads these declarations:
   across missions, as [Project workspace](project-workspace.md) says.
 - **Queue state counts on `GET /api/slices`:** every list row has `queueCounts`, a current, uncapped count by
   `pending`, `in-progress`, `done`, `blocked`, `failed`, `denied`, `canceled` and `handed-off`; it is `null` when
-  the row's project/mission scope cannot be resolved or catalog/candidate-root discovery is incomplete. This is
+  the row's project/mission scope cannot be resolved, catalog/candidate-root discovery is incomplete, the queue
+  table or its `tags` column cannot be read, or the count read itself fails part-way (any partial count is
+  discarded and the slice rows still return). This is
   separate from the existing `qitemCount` display membership field. Counts match exact typed `project:`,
   `mission:` and `slice:` tags in one shared queue scan. A `project:` tag naming a former id a project declares
   under `aliases:` counts as that project ([Project workspace](project-workspace.md#renaming-a-project)).
@@ -520,6 +596,40 @@ What reads these declarations:
   subject to the existing project filter and the newest 500 rows per slice. Counts are recomputed on every list
   request. `?refresh=1|true` invalidates the separate listing cache, not a stored queue-count snapshot. This
   resolution does not change the returned slice list or filters.
+- **Queue-derived state on `GET /api/slices`:** every list row also has `derivedState`, read from the same
+  `queueCounts` with no further query, beside the authored `status`, which it never changes. It is `blocked`
+  when any matched item is blocked, otherwise `in-progress`, otherwise `pending`. It is `idle` when matched
+  items exist and none is open (`done`, `failed`, `denied`, `canceled` and `handed-off` are not open), and
+  `none` when no item matched. `idle` does not mean nobody is working on the slice. It is `unknown`, never
+  `idle` or `none`, when `queueCounts` is `null` because the counts could not be read. `?derived=blocked|in-progress|pending|idle|none|unknown`
+  keeps only rows in that state, case-insensitively and after the `filter` status filter, so
+  `?filter=active&derived=blocked` narrows the authored active slices to the blocked ones. An unknown value
+  answers 400 `derived_invalid` when the indexer is ready. If no root is ready, the route returns 503
+  `slices_root_not_configured` first. Every row's `slicePath` is absolute. The daemon keeps each configured root
+  spelling and captures its physical target once with `fs.realpathSync.native` for each list request. It makes a
+  relative spelling absolute and applies `path.resolve` to roots without `..`; a symlink alias in such a root keeps
+  its alias spelling as `slicePath` metadata. For a root containing `..`, the filesystem follows a symlink before
+  applying `..` (for example, `link/../missions` names `missions` beside the link target), and the resolved physical
+  path is also its identity. If that capture fails, the daemon keeps the absolute configured spelling as metadata
+  and treats the root as missing or unreadable without walking or re-resolving it in that request. Within that
+  request, the daemon reads the slice list, candidate walks, queue counts, configured-root project ownership, and
+  slice and project readiness through each configured root's captured physical target rather than re-traversing a
+  symlink alias; this pins the configured root target for the request, not a filesystem snapshot of mutations inside
+  that target or of separate catalog roots. Duplicate roots are removed after this normalization. Known missing configured or catalog project roots are excluded;
+  unreadable roots and other catalog project errors make queue counts unknown.
+  If the primary root's capture fails while another configured root is ready, the list request still returns 200 with the slices read from the other ready roots and `primaryRootReadiness: { state: "unknown" }` without re-reading the primary root through its configured spelling; when the primary root's capture succeeds, `primaryRootReadiness` is omitted (and a later failure reading project readiness from that captured primary root still returns 500).
+  `rig scope slice ls --with-queue` and `--derived <state>` read this list once and
+  join by physical slice path, only when it can confirm the daemon is this home's own (its `/healthz` instance id
+  matches this home's); a daemon it cannot confirm gives `unknown` for every slice, because the same absolute
+  path can name different workspaces. It rejects the whole list if any row's path is empty or not absolute,
+  because it would resolve against the CLI's working directory. Each reason for `unknown` has its own warning:
+  an unreachable daemon or one it cannot confirm, a malformed list (discarded whole), a row without
+  `derivedState` (an older daemon), a `derivedState` value the CLI does not know (a newer daemon), a row the
+  daemon itself reports as `unknown` (its counts could not be read), a path whose physical identity cannot be
+  established, and a local slice absent from the list. If a root alias is retargeted between daemon counting and
+  CLI response path resolution, one slice's state can show on another slice. The per-slice warnings count only
+  the slices of the listing the command shows (after `--mission` and `--state`,
+  before `--derived`), so another mission's slices never add a warning.
 - **A terminal viewer's pane size:** add `?geometry=1` to the terminal websocket (`GET /api/terminal/<name>`) to
   learn the pane's columns and rows, so a browser terminal wraps lines where the agent's pane does. The size arrives
   as a binary frame holding UTF-8 JSON, `{"type":"geometry","cols":<n>,"rows":<n>}`: once when the viewer joins,

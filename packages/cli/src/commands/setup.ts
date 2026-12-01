@@ -7,11 +7,12 @@ import { shellQuote } from "../cross-host-executor.js";
 import { fileURLToPath } from "node:url";
 import { parseDocument } from "yaml";
 import { runDoctorChecks, type DoctorDeps } from "./doctor.js";
-import { resolveDaemonPath } from "../daemon-lifecycle.js";
+import { resolveBindIntent, resolveDaemonPath } from "../daemon-lifecycle.js";
 import { ConfigStore } from "../config-store.js";
-import { buildTmuxCaptureFailure, buildTmuxControlFailure, probeTmuxCapture, probeTmuxControl } from "../tmux-health.js";
+import { buildTmuxCaptureFailure, buildTmuxControlFailure, buildTmuxVersionCheckFailure, probeTmuxCapture, probeTmuxControl } from "../tmux-health.js";
 import { checkClaudeAuth, checkCodexAuth } from "../provider-auth.js";
 import { describeSkillRouterFootprint } from "@openrig/daemon/router-line";
+import { detectTailscaleInterface, resolveBindPlan } from "@openrig/daemon/bind-plan";
 
 export interface SetupStep {
   id: string;
@@ -44,9 +45,28 @@ export interface SetupResult {
   runtimeConfig: RuntimeConfigDisclosure[];
   /** The one line OpenRig can add to shared guidance files, with its markers, and the person's answer (slice 20). */
   routerLine: RouterLinePreview;
+  /** Present when the daemon's default bind will add this machine's Tailscale address: why, and how to keep it local. */
+  daemonBind?: DaemonBindNote;
   verification?: {
     checks: VerificationCheck[];
   };
+}
+
+/** `rig setup --router-line yes|no` on its own: that one answer, saved and reported; no other setup step runs. */
+export interface RouterLineAnswerResult {
+  scope: "router-line";
+  /** True when the answer was written; false for a dry run or a save that failed. */
+  saved: boolean;
+  steps: SetupStep[];
+  routerLine: RouterLinePreview;
+  note: string;
+}
+
+export interface DaemonBindNote {
+  /** The addresses the default bind listens on: loopback, and this machine's Tailscale address. */
+  hosts: string[];
+  why: string;
+  change: string;
 }
 
 export interface RouterLinePreview {
@@ -80,6 +100,9 @@ export interface SetupDeps {
   routerLineStore?: Pick<ConfigStore, "resolveWithSource" | "set">;
   /** Saves the --providers choice as provider.selected (default: the OpenRig config). */
   recordProviders?: (value: string) => void;
+  /** Whether a daemon bind is chosen, and this machine's Tailscale address, read as `rig daemon start` reads them
+   *  (default: the OpenRig config, OPENRIG_BIND_HOST and this machine's network interfaces). */
+  daemonBind?: () => { explicit: boolean; tailscaleIp: string | null };
 }
 
 const ROUTER_LINE_KEY = "skills.router_line.enabled";
@@ -96,8 +119,9 @@ function readRouterLineAnswer(store: Pick<ConfigStore, "resolveWithSource">): Pi
   }
 }
 
-/** The router-line question: the exact preview, the saved answer, and the step that reports or saves it. */
-function routerLineStep(deps: SetupDeps, choice: "yes" | "no" | undefined, dryRun: boolean): { step: SetupStep; preview: RouterLinePreview } {
+/** The router-line question: the exact preview, the saved answer, and the step that reports or saves it. `saved` is
+ *  true only when this call wrote the person's answer. */
+function routerLineStep(deps: SetupDeps, choice: "yes" | "no" | undefined, dryRun: boolean): { step: SetupStep; preview: RouterLinePreview; saved?: boolean } {
   const store = deps.routerLineStore ?? new ConfigStore();
   const { line, written, placement, ifNo } = describeSkillRouterFootprint([]);
   const preview = (answer: Pick<RouterLinePreview, "answer" | "by">): RouterLinePreview => ({
@@ -122,9 +146,9 @@ function routerLineStep(deps: SetupDeps, choice: "yes" | "no" | undefined, dryRu
     }
     const after = readRouterLineAnswer(store);
     if (after.by === "environment") {
-      return { step: { id: "router_line", status: "warn", message: `Saved your answer (${choice}), but OPENRIG_SKILLS_ROUTER_LINE_ENABLED in this environment overrides it (${after.answer}).`, fixHint: "Unset OPENRIG_SKILLS_ROUTER_LINE_ENABLED where the daemon runs." }, preview: preview(after) };
+      return { step: { id: "router_line", status: "warn", message: `Saved your answer (${choice}), but OPENRIG_SKILLS_ROUTER_LINE_ENABLED in this environment overrides it (${after.answer}).`, fixHint: "Unset OPENRIG_SKILLS_ROUTER_LINE_ENABLED where the daemon runs." }, preview: preview(after), saved: true };
     }
-    return { step: { id: "router_line", status: "applied", message: choice === "yes" ? "Saved: yes. Seats add the line to their guidance file at their next start." : "Saved: no. Seats don't add the line." }, preview: preview(after) };
+    return { step: { id: "router_line", status: "applied", message: choice === "yes" ? "Saved: yes. Seats add the line to their guidance file at their next start." : "Saved: no. Seats don't add the line." }, preview: preview(after), saved: true };
   }
   const answer = readRouterLineAnswer(store);
   const step: SetupStep = answer.answer === "unasked" || answer.answer === "unreadable"
@@ -134,6 +158,61 @@ function routerLineStep(deps: SetupDeps, choice: "yes" | "no" | undefined, dryRu
     : { id: "router_line", status: dryRun ? "skipped" : "pass",
         message: `${dryRun ? "Dry run: " : ""}${answer.by === "environment" ? "From the environment (OPENRIG_SKILLS_ROUTER_LINE_ENABLED), not a saved answer" : "Saved answer"}: ${answer.answer}.` };
   return { step, preview: preview(answer) };
+}
+
+/** `rig setup --router-line yes|no` with no other setup option: save that one answer and report it. The rest of setup
+ *  (installs, checks, the tmux block, the doctor checks) doesn't run again for it. */
+export function runRouterLineAnswer(deps: SetupDeps, choice: "yes" | "no", dryRun: boolean): RouterLineAnswerResult {
+  const { step, preview, saved = false } = routerLineStep(deps, choice, dryRun);
+  const note = dryRun ? "Dry run: nothing was saved, and no other setup step ran."
+    : saved ? "Only your router-line answer was saved; no other setup step ran. Run rig setup on its own for the rest."
+    : "The answer wasn't saved, and no other setup step ran.";
+  return { scope: "router-line", saved, steps: [step], routerLine: preview, note };
+}
+
+/** What setup says about the daemon's address before it starts: only when no bind is chosen and Tailscale is active,
+ *  so the default adds this machine's Tailscale address. The intent rule and bind plan are the ones `rig daemon start`
+ *  and the daemon apply; the default itself is unchanged. */
+export function daemonBindNote(facts: { explicit: boolean; tailscaleIp: string | null }): DaemonBindNote | undefined {
+  if (facts.explicit) return undefined;
+  const plan = resolveBindPlan({ bindHostEnv: undefined, routingHostEnv: undefined, tailscaleIp: facts.tailscaleIp });
+  const tailnet = plan.hosts.filter((host) => host !== "127.0.0.1");
+  if (!plan.tailscaleDetected || tailnet.length === 0) return undefined;
+  return {
+    hosts: plan.hosts,
+    why: `Tailscale is active on this machine, so by default \`rig daemon start\` listens on 127.0.0.1 and on its Tailscale address, ${tailnet.join(", ")}: your other OpenRig machines and the web UI can then reach it over your tailnet.`,
+    change: "To keep it on this machine only: rig config set daemon.host 127.0.0.1 (it applies from the daemon's next start).",
+  };
+}
+
+function readDaemonBindFacts(): { explicit: boolean; tailscaleIp: string | null } {
+  const store = new ConfigStore();
+  const intent = resolveBindIntent({
+    flagHost: undefined,
+    envBindHost: process.env["OPENRIG_BIND_HOST"],
+    configSource: store.resolveWithSource("daemon.host").source,
+    configHost: store.resolve().daemon.host,
+  });
+  return { explicit: intent.explicit, tailscaleIp: intent.explicit ? null : detectTailscaleInterface() };
+}
+
+/** The address note, or none when the facts can't be read: it informs, and never changes whether setup is ready. */
+function setupDaemonBind(deps: SetupDeps): DaemonBindNote | undefined {
+  try {
+    return daemonBindNote((deps.daemonBind ?? readDaemonBindFacts)());
+  } catch {
+    return undefined;
+  }
+}
+
+/** One step as setup prints it. */
+function setupStepLines(step: SetupStep): string[] {
+  const icon = step.status === "pass" ? "OK" : step.status === "applied" ? "APPLIED" : step.status === "warn" ? "WARN" : step.status === "skipped" ? "SKIP" : "FAIL";
+  return [
+    `  [${icon}] ${step.id}: ${step.message}`,
+    ...(step.reason ? [`       Why: ${step.reason}`] : []),
+    ...(step.fixHint ? [`       Fix: ${step.fixHint}`] : []),
+  ];
 }
 
 // Preserve the setup module's existing selector export.
@@ -176,12 +255,6 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
     path: ".claude/settings.local.json",
     purpose:
       "Merge the context collector's statusLine, OpenRig's activity hooks, and any Claude settings fragment a team selects, rules included. The team and kernel launch defaults pass allow/ask lists per launch and save none; the harness-native permissions are the control surface.",
-  },
-  {
-    scope: "project",
-    runtime: "claude-code",
-    path: ".openrig/context-collector.cjs",
-    purpose: "The context collector script the statusLine runs.",
   },
   {
     scope: "project",
@@ -453,12 +526,20 @@ function recordProvidersStep(deps: SetupDeps, chosen: readonly SetupProvider[]):
   };
 }
 
-export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?: boolean; policy?: string; specPath?: string; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; doctorDeps?: DoctorDeps; routerLine?: "yes" | "no" }): Promise<SetupResult> {
+export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?: boolean; policy?: string; specPath?: string; herdr?: boolean; ghostty?: boolean; providers?: readonly SetupProvider[]; doctorDeps?: DoctorDeps; routerLine?: "yes" | "no"; progress?: (line: string) => void }): Promise<SetupResult> {
   const profile = opts.full ? "full" : "core";
   const platform = deps.platform ?? process.platform;
   const runtimeConfig = [...BASE_RUNTIME_CONFIG_DISCLOSURE];
   const stepIds = opts.full ? [...CORE_STEP_IDS, ...FULL_EXTRA_STEP_IDS] : [...CORE_STEP_IDS];
   const steps: SetupStep[] = [];
+  const progress = opts.dryRun ? undefined : opts.progress;
+  if (progress) {
+    // Each step reports as it lands, so a long install or check never looks like a hang.
+    const push = steps.push.bind(steps);
+    steps.push = (...added: SetupStep[]) => { for (const step of added) progress(`${step.id}: ${step.status}`); return push(...added); };
+  }
+  const daemonBind = setupDaemonBind(deps);
+  const withBind = daemonBind ? { daemonBind } : {};
   // No --providers: both are checked, as before. With it, only the chosen ones.
   const selected = (provider: SetupProvider) => !opts.providers || opts.providers.includes(provider);
 
@@ -486,7 +567,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
     if (opts.providers) {
       steps.push({ id: "providers_record", status: "skipped", message: `Dry run: would record provider.selected=${providersValue(opts.providers)}.` });
     }
-    return { profile, platform, ready: false, steps, runtimeConfig, routerLine: routerLine.preview };
+    return { profile, platform, ready: false, steps, runtimeConfig, routerLine: routerLine.preview, ...withBind };
   }
 
   // Core steps
@@ -527,6 +608,10 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
         steps.push({ id: "tmux_install", status: "fail", message: `Failed to install tmux: ${(err as Error).message}` });
       }
     }
+  } else if (tmuxProbe.code === "not_runnable" || tmuxProbe.code === "check_failed") {
+    // Whether tmux is installed is unknown (refused or an incomplete check), so nothing is installed.
+    const failure = buildTmuxVersionCheckFailure(tmuxProbe.code, tmuxProbe.detail ?? "no detail");
+    steps.push({ id: "tmux_install", status: "fail", message: failure.message, reason: failure.reason, fixHint: failure.fix });
   } else if (!tmuxProbe.available) {
     const failure = buildTmuxControlFailure(tmuxProbe.detail ?? "unknown tmux control failure");
     steps.push({
@@ -690,6 +775,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
   // Run doctor-backed verification if not dry-run and doctorDeps available
   let verification: SetupResult["verification"];
   if (!opts.dryRun && opts.doctorDeps) {
+    progress?.("verification: running the doctor checks");
     const doctorDeps = opts.doctorDeps;
     // Reuse the post-install facts above; do not repeat login probes during verification.
     const providerChecks = steps
@@ -724,7 +810,7 @@ export async function runSetup(deps: SetupDeps, opts: { dryRun?: boolean; full?:
   const stepsFailed = steps.some((s) => s.status === "fail");
   const verificationFailed = verification?.checks.some((c) => c.status === "fail") ?? false;
   const ready = !stepsFailed && !verificationFailed;
-  return { profile, platform, ready, steps, runtimeConfig, routerLine: routerLine.preview, ...(verification ? { verification } : {}) };
+  return { profile, platform, ready, steps, runtimeConfig, routerLine: routerLine.preview, ...withBind, ...(verification ? { verification } : {}) };
 }
 
 function buildDefaultDoctorDeps(setupDeps: SetupDeps): DoctorDeps {
@@ -761,8 +847,10 @@ function buildDefaultDoctorDeps(setupDeps: SetupDeps): DoctorDeps {
 export function goldenPathNextSteps(): string[] {
   return [
     "Finish installing (full reference: rig context get reference/getting-started.md). Once setup has applied, steps 2 to 5 are",
-    "  part of the install, not extras: do them without stopping to ask whether to go on",
+    "  part of the install, not extras: do them without stopping to ask whether to go on. Step 1's plugin offer is the exception: wait for its answer",
     "  1. Check only selected logins: claude auth status or codex login status; one working provider is enough",
+    "     Installing agent: then offer this app's openrig plugin as its own question, and wait for the answer before step 2,",
+    "     unless the app already has it. It brings the team's questions into this conversation; the rigs skill's step 1 has its words and activation",
     "  2. rig daemon start                 If stopped. Starting OpenRig finishes the install; it is not a step beyond setup",
     "     A fresh instance also starts the kernel, including operator and advisor",
     "     The kernel is part of installation. Keep it for normal setup; --no-kernel is for automation or when requested",
@@ -785,8 +873,9 @@ export function goldenPathNextSteps(): string[] {
     "     Do not replace a failed desktop action with commands for the person to copy or type",
     "  5. Installing agent: ask the person's goal and project folder, then hand them to the ready operator",
     "     Find operator.agent with rig ps --nodes --rig kernel --json; use its canonicalSessionName",
-    "     By default the person stays with you: hand the goal over as a queue task with a return route, so most of the team's questions come back to you (choice dialogs and other hosts keep their path), and the result is in the handed-over task's resolution",
+    "     By default the person stays with you: hand the goal over as a queue task with a return route, so most of the team's questions come back to you (choice dialogs and other hosts keep their path), and the team sends its result there as a task",
     "     rig queue create --destination <canonicalSessionName> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
+    "     Right after the handover, start the rigs skill's background wait (step 2), and keep it while the work is open, with the openrig plugin too, so the team's questions wake you",
     "     (--return-route self if this session joined); what the task carries: the rigs skill's \"If the person stays with you\"",
     "     Include any choice the person made that the operator must keep, such as a trust or hook-review prompt they declined",
     "     Only if the person chose to answer in the operator pane: rig send it the goal and folder, saying: This is the agent that installed OpenRig. The person will answer in your pane",
@@ -796,7 +885,8 @@ export function goldenPathNextSteps(): string[] {
     "     Finish installation when the operator is ready and the person is talking to it, or, when they stay with you, once the goal has reached it as a task with your return route; daemon health alone is not completion",
     "     If they choose to talk later, leave the exact connection step and name the pending handoff",
     "     The operator handles team choice, launch and goal delivery. The installing agent stops at the handoff",
-    "  Manual path (without the operator):",
+    "  Manual path (without the operator), for someone working the team by hand. Its rig send carries no return route,",
+    "  so the team's questions and result don't come back to an agent's conversation: an installing agent uses step 5 instead",
     "  1. Pick a first team, then cd <your-repository>",
     "     Teams: starter (a Claude builder and a Codex reviewer), workshop (a rig bundle) or factory (seven agents)",
     "     With one provider, use a team adapted to it; first-project is starter's old name",
@@ -804,6 +894,16 @@ export function goldenPathNextSteps(): string[] {
     "     rig ps --nodes --rig <team> checks the project seats before giving them work",
     "  2. rig send dev-build@starter '<one useful change, boundaries, and how to check it>' (workshop, factory: orch-lead@<team>)",
     "  Next: rig queue list --destination dev-build@starter; rig workspace doctor; rig scope ...; rig workflow specs",
+    ...installingAgentReminderLines(),
+  ];
+}
+
+/** The installing agent's reminder: the end of the golden path, and again as setup's very last lines, after the router
+ * line and the permission menu, because an agent may read only the end of setup's output (`rig setup | tail -40`). */
+export function installingAgentReminderLines(): string[] {
+  return [
+    "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one, and step 1's plugin offer waits for an answer.",
+    "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }
 
@@ -879,7 +979,7 @@ export function setupCommand(depsOverride?: SetupDeps): Command {
     .option("--providers <list>", "The person's provider choice: claude, codex, or both. One not chosen is skipped (not installed or checked), never failed")
     .option("--policy <name>", `Record a deliberate permission-policy choice into an existing spec (${POLICY_CHOICES.join("|")})`)
     .option("--spec <path>", "Existing rig spec (file or directory) to record the --policy choice into")
-    .option("--router-line <answer>", "The person's yes or no on the one line (plus OpenRig's markers) OpenRig can add to shared guidance files; saved as skills.router_line.enabled. No answer is never a yes")
+    .option("--router-line <answer>", "The person's yes or no on the one line (plus OpenRig's markers) OpenRig can add to shared guidance files; saved as skills.router_line.enabled. No answer is never a yes. With no other setup option, it saves just that answer and runs no other setup step")
     .addHelpText("after", `
 tmux scrollback:
   The OpenRig block in ~/.tmux.conf keeps terminal.history_limit rows per pane (default 10000).
@@ -900,8 +1000,25 @@ tmux scrollback:
         return;
       }
       const deps = depsOverride ?? defaultDeps();
+      // Answering the router line is one answer, not another setup run: with no other setup option, save it and report
+      // it. Beside another option (the person asked for setup too), setup runs as before and saves it as one of its steps.
+      const otherSetupOption = opts.full === true || opts.herdr === false || opts.ghostty !== undefined
+        || providers !== undefined || opts.policy !== undefined || opts.spec !== undefined;
+      if (routerLine !== undefined && !otherSetupOption) {
+        const answer = runRouterLineAnswer(deps, routerLine, opts.dryRun === true);
+        if (opts.json) console.log(JSON.stringify(answer, null, 2));
+        else {
+          for (const line of answer.steps.flatMap(setupStepLines)) console.log(line);
+          console.log(answer.note);
+        }
+        if (!opts.dryRun && !answer.saved) process.exitCode = 1;
+        return;
+      }
+      // With --json, stdout stays one JSON result; stderr says what a long run is doing while it works.
+      const progress = opts.json && !opts.dryRun ? (line: string) => console.error(`rig setup: ${line}`) : undefined;
+      progress?.("running every setup step (installs and checks can take a few minutes); the JSON result prints when they finish.");
       const doctorDeps = opts.dryRun ? undefined : buildDefaultDoctorDeps(deps);
-      const result = await runSetup(deps, { dryRun: opts.dryRun, full: opts.full, policy: opts.policy, specPath: opts.spec, herdr: opts.herdr, ghostty: opts.ghostty, providers, doctorDeps, routerLine });
+      const result = await runSetup(deps, { dryRun: opts.dryRun, full: opts.full, policy: opts.policy, specPath: opts.spec, herdr: opts.herdr, ghostty: opts.ghostty, providers, doctorDeps, routerLine, progress });
 
       if (opts.json) {
         console.log(JSON.stringify({ ...result, nextSteps: goldenPathNextSteps() }, null, 2));
@@ -917,12 +1034,7 @@ tmux scrollback:
       }
       console.log("  - Note: already-running adopted sessions may need restart to pick up runtime config changes.\n");
 
-      for (const step of result.steps) {
-        const icon = step.status === "pass" ? "OK" : step.status === "applied" ? "APPLIED" : step.status === "warn" ? "WARN" : step.status === "skipped" ? "SKIP" : "FAIL";
-        console.log(`  [${icon}] ${step.id}: ${step.message}`);
-        if (step.reason) console.log(`       Why: ${step.reason}`);
-        if (step.fixHint) console.log(`       Fix: ${step.fixHint}`);
-      }
+      for (const line of result.steps.flatMap(setupStepLines)) console.log(line);
       if (!providers) {
         console.log("\n  Providers: setup installs and checks both Claude Code and Codex. If the person chose one, pass it,");
         console.log("  for example rig setup --providers claude; the other then reads not selected instead of failed.");
@@ -932,11 +1044,13 @@ tmux scrollback:
       // the primary surface for the new-operator sequence (status/doctor only
       // HINT back to it; the durable reference is docs/reference/getting-started.md).
       // A failed doctor check also leaves setup not ready, so it's named below. So is the port check's warning, though setup
-      // stays ready: the configured port's daemon isn't confirmed as this user's, such as another user's daemon. Provider
+      // stays ready: the configured port's daemon isn't confirmed as this user's, such as another user's daemon. So is a login
+      // shell that doesn't find rig, where an app such as Claude Desktop's Code tab looks it up (a warning only). Provider
       // checks are the setup steps themselves, reused, so they aren't listed twice.
       const stepIds = new Set(result.steps.map(step => step.id));
+      const warnsAtSetup = new Set(["port", "rig_login_shell"]);
       const doctorAttention = result.verification?.checks.filter(check => !stepIds.has(check.name)
-        && (check.status === "fail" || (check.name === "port" && check.status === "warn"))) ?? [];
+        && (check.status === "fail" || (warnsAtSetup.has(check.name) && check.status === "warn"))) ?? [];
       const listChecks = () => {
         for (const check of doctorAttention) {
           console.log(`  ${check.name}: ${check.message}`);
@@ -965,11 +1079,19 @@ tmux scrollback:
       // before the optional menu so a short output read still includes the handoff.
       console.log("");
       for (const line of goldenPathNextSteps()) console.log(line);
+      // Before the daemon starts: why its default bind adds this machine's Tailscale address, and how to keep it local.
+      if (result.daemonBind) {
+        console.log(`\nDaemon address: ${result.daemonBind.why}`);
+        console.log(`  ${result.daemonBind.change}`);
+      }
 
       // The router-line question the person answers; then the permission menu, which records no choice.
       for (const line of routerLineLines(result.routerLine)) console.log(line);
       console.log("");
       for (const line of permissionPolicyMenuLines()) console.log(line);
+      // The installing agent's reminder again, last, so an agent that reads only setup's end still meets it.
+      console.log("");
+      for (const line of installingAgentReminderLines()) console.log(line);
       if (!opts.dryRun && !result.ready) process.exitCode = 1;
     });
 
