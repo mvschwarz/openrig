@@ -2376,11 +2376,18 @@ export class SeatLifecycleService {
       ?? "floor";
     // OPR.0.7.0.7: an in-place restart is a managed continuation, so it relaunches with the seat's saved effort.
     const savedEffort = resolveSeatEffort(node);
+    // The relaunch runs as the seat's current occupant, not as the one the tmux session's environment names. A handover
+    // writes its successor there when it commits (#4225), but that write is best-effort (a failed one is a warning), and
+    // a seat handed over in place by a daemon from before it still names its predecessor there. A relaunch as that one
+    // has its identity hooks refused as an earlier occupant's. An unreadable ledger keeps the session's.
+    let launchGeneration: string | undefined;
+    try { launchGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid; } catch { /* the session's */ }
     return {
       seat, sessionId: session.id, sessionName: session.session_name,
       saved: { model: node.model ?? null, effort: savedEffort.effective, codexConfigProfile: node.codexConfigProfile ?? null, effortSource: savedEffort.source },
       binding: {
         ...binding, cwd: node.cwd ?? ".",
+        ...(launchGeneration ? { launchGeneration } : {}),
         ...(node.model ? { model: node.model } : {}),
         ...(savedEffort.effective ? { effort: savedEffort.effective } : {}),
         ...(node.codexConfigProfile ? { codexConfigProfile: node.codexConfigProfile } : {}),
