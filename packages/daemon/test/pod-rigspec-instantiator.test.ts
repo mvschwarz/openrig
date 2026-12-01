@@ -1039,6 +1039,54 @@ profiles:
     } finally { db.close(); }
   });
 
+  it.each(["missing agent", "throwing resolver"])("running kept-pane recipe failure preserves the actual shell (%s)", async mode => {
+    const agentPath = `${RIG_ROOT}/agents/impl/agent.yaml`;
+    const files = { [agentPath]: agentYaml("impl") };
+    let unavailable = false;
+    const fsOps: AgentResolverFsOps = { readFile: path => { if (path in files) return files[path]!; throw new Error(`Not found: ${path}`); },
+      exists: path => { if (unavailable && path === agentPath) { if (mode === "throwing resolver") throw new Error("fixture resolver threw"); return false; } return path in files; } };
+    const { db, rigRepo, sessionRegistry, eventBus, inst, adapter, tmux } = setup(files, undefined, undefined, undefined, undefined, { fsOps });
+    try {
+      migrate(db, ALL_MIGRATIONS);
+      const made = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+      expect(made.ok).toBe(true); if (!made.ok) return;
+      const rigId = made.result.rigId, node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      const original = sessionRegistry.getSessionsForRig(rigId).find(s => s.nodeId === node.id)!;
+      expect(original.status).toBe("running");
+      db.prepare("UPDATE nodes SET restore_policy='relaunch_fresh' WHERE id=?").run(node.id);
+      db.prepare("DELETE FROM node_startup_context WHERE node_id=?").run(node.id);
+      const guard = new SeatDeliveryGuard(db, target => resolveGuardTarget(db, target)); tmux.deliveryGuard = guard;
+      Object.assign(tmux, { getDefaultShell: vi.fn(async () => "/bin/sh"),
+        respawnPane: vi.fn(async () => ({ ok: true as const })), setRemainOnExit: vi.fn(async () => ({ ok: true as const })),
+        isPaneDead: vi.fn(async () => true), signalPaneProcess: vi.fn(async () => ({ ok: true as const })) });
+      const snapshotRepo = new SnapshotRepository(db), checkpointStore = new CheckpointStore(db);
+      const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
+      const snap = snapshotCapture.captureSnapshot(rigId, "manual");
+      const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture, checkpointStore,
+        nodeLauncher: (inst as any).deps.nodeLauncher, tmuxAdapter: tmux,
+        claudeResume: { canResume: () => false, resume: vi.fn() } as never,
+        codexResume: { canResume: () => false, resume: vi.fn() } as never,
+        freshLaunch: (id, nodeId, opts) => inst.launchPersistedFresh(id, nodeId, opts),
+        freshLaunchAvailable: (id, nodeId) => inst.canLaunchPersistedFresh(id, nodeId) });
+      expect(inst.canLaunchPersistedFresh(rigId, node.id)).toBe(true); unavailable = true;
+      expect(inst.canLaunchPersistedFresh(rigId, node.id)).toBe(true);
+      const registrations = vi.spyOn(sessionRegistry, "registerSession");
+      vi.mocked(adapter.launchHarness!).mockClear(); vi.mocked(tmux.createSession).mockClear(); vi.mocked(tmux.killSession).mockClear();
+      const result = await guard.lifecycle([node.id], () => restore.launchSingleNode(rigId, node.logicalId, { keepPane: true, snapshotId: snap.id }));
+      expect(result.launched?.[0], JSON.stringify(result)).toMatchObject({ status: "failed", error: expect.stringContaining(mode === "missing agent" ? "No agent.yaml" : "fixture resolver threw") });
+      expect(tmux.signalPaneProcess).toHaveBeenCalledTimes(1); expect(tmux.respawnPane).toHaveBeenCalledTimes(1);
+      expect(tmux.killSession).not.toHaveBeenCalled(); expect(tmux.createSession).not.toHaveBeenCalled();
+      expect(adapter.launchHarness).not.toHaveBeenCalled(); expect(registrations).toHaveBeenCalledTimes(1);
+      const provisional = registrations.mock.results[0]!.value;
+      const sessions = sessionRegistry.getSessionsForRig(rigId);
+      expect(sessions.find(s => s.id === original.id)?.status).toBe("superseded");
+      expect(sessions.filter(s => s.nodeId === node.id && s.status === "running").map(s => s.id)).toEqual([provisional.id]);
+      expect(sessionRegistry.getBindingForNode(node.id)).toMatchObject({ tmuxSession: original.sessionName, tmuxPane: "%1" });
+      expect(snapshotCapture.captureSnapshot(rigId, "auto-periodic").data.activeOccupantsByNode?.[node.id])
+        .toEqual({ kind: "resolved", sessionId: provisional.id });
+    } finally { db.close(); }
+  });
+
   it.each(["dev-impl@test-rig", "retained-worker@older-rig", "Adopted Worker", "Adopted Worker (refused harness)"])(
     "fresh standby recipe keeps %s and one active occupant through the real launch chain",
     async testName => {

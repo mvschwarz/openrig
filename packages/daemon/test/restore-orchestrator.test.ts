@@ -57,7 +57,7 @@ import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-obse
 import { observeClaudePermission, observeCodexSandbox, observePiResourceTrust, observeOmpApprovalMode, type AppliedLaunchObservation } from "../src/domain/permission-drift.js";
 import { SeatIdentityReconciler } from "../src/domain/seat-identity-reconciler.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
-import type { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
+import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
 import { createHash } from "node:crypto";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { noticeHarnessNotStarted } from "../src/domain/harness-not-started-notice.js";
@@ -5347,6 +5347,43 @@ describe("RestoreOrchestrator", () => {
       });
       expect(mockAdapter.launchHarness).not.toHaveBeenCalled();
     }
+  });
+
+  it.each(["claude-code", "codex"] as const)("context-free legacy fresh uses the live runtime (%s)", async liveRuntime => {
+    const rig = rigRepo.createRig("legacy-current-runtime");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "claude-code" });
+    const old = sessionRegistry.registerSession(node.id, "worker@legacy-current-runtime");
+    sessionRegistry.updateStatus(old.id, "running"); sessionRegistry.updateResumeToken(old.id, "claude_id", "saved-claude-token");
+    db.prepare("UPDATE nodes SET restore_policy='relaunch_fresh' WHERE id=?").run(node.id);
+    const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
+    expect(snap.data.nodeStartupContext?.[node.id]).toBeNull();
+    db.prepare("UPDATE nodes SET runtime=? WHERE id=?").run(liveRuntime, node.id);
+    sessionRegistry.updateStatus(old.id, "exited"); sessionRegistry.clearBinding(node.id);
+    const makeAdapter = (runtime: string) => ({ runtime, listInstalled: vi.fn(async () => []),
+      project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })),
+      launchHarness: vi.fn(async (_binding: unknown, _opts: { resumeToken?: string } = {}) => ({ ok: true as const })) });
+    const claudeAdapter = makeAdapter("claude-code"), codexAdapter = makeAdapter("codex");
+    const start = vi.spyOn(StartupOrchestrator.prototype, "startNode");
+    const claude = mockClaudeResume(), codex = mockCodexResume();
+    const tmux = mockTmux(), command = liveRuntime === "codex" ? "codex" : "claude";
+    vi.mocked(tmux.getPaneCommand).mockResolvedValue(command);
+    const startedAt = "Sat Jan  1 12:00:00 2000";
+    const listProcesses = async () => [
+      { pid: 1234, ppid: 1, pgid: 1234, tpgid: 1235, executableName: "zsh", command: "zsh", startedAt },
+      { pid: 1235, ppid: 1234, pgid: 1235, tpgid: 1235, executableName: command, command, argv: [command], startedAt },
+    ];
+    try {
+      const result = await createOrchestrator({ claude, codex, tmux, listProcesses }).restore(snap.id, { adapters: { "claude-code": claudeAdapter, codex: codexAdapter } });
+      expect(result.ok).toBe(true); if (!result.ok) return;
+      const selected = liveRuntime === "codex" ? codexAdapter : claudeAdapter;
+      const other = liveRuntime === "codex" ? claudeAdapter : codexAdapter;
+      expect(selected.launchHarness).toHaveBeenCalledTimes(1); expect(other.launchHarness).not.toHaveBeenCalled();
+      expect(start).toHaveBeenCalledTimes(1); expect(start.mock.calls[0]?.[0].plan.runtime).toBe(liveRuntime);
+      expect(selected.launchHarness.mock.calls[0]?.[1]?.resumeToken).toBeUndefined();
+      expect(claude.resume).not.toHaveBeenCalled(); expect(codex.resume).not.toHaveBeenCalled();
+      expect(result.result.nodes[0], JSON.stringify(result)).toMatchObject({ status: "fresh-primed" });
+    } finally { start.mockRestore(); }
   });
 
   it.each(["with context", "without context", "without adapter", "harness refused"])("legacy declared fresh starts a harness or reports the missing harness (%s)", async mode => {

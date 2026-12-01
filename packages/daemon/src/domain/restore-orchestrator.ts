@@ -2724,7 +2724,7 @@ export class RestoreOrchestrator {
     // nothing else is replayed. #3039: when the resumed launch carries the guidance instead, only that
     // saved guidance passes, as optional startup files (launchGuidance): no action, skill or other resource.
     const replayContained = resumeRequested && !!resumeToken;
-    const startupRuntime = startupCtx?.runtime ?? node.runtime ?? null;
+    const startupRuntime = startupCtx?.runtime ?? (resumeRequested ? node.runtime : liveRuntime) ?? null;
     const startupAdapter = seatAdapter(opts?.adapters, startupRuntime, session?.communityHarness);
     // A seat that only ever resumed or was attached (attach, adopt, reconcile-session, a set resume token) has a resume
     // token but no saved startup context. A resume replays none anyway (replayContained), so restore tries the resume
@@ -2787,13 +2787,19 @@ export class RestoreOrchestrator {
           .some((candidate) => candidate.nodeId === launchResult.session.nodeId
             && candidate.status === "running"
             && candidate.id !== launchResult.session.id);
+        const restoreBeforeReplacement = () => {
+          if (priorState) {
+            // Pane takeover already ended the predecessor; the provisional shell still owns the kept terminal.
+            this.restoreNodeState(launchResult.session.nodeId, opts?.keepPane ? { ...priorState, sessions: [] } : priorState);
+          }
+        };
         // Asked again after the retire's await, right before the replacement's native start: a shutdown that began
         // meanwhile wins, and the seat goes back to where it was (the retired shell can't be rolled back any more).
         if (nativeAllowed && !nativeAllowed()) {
           const putBack = !!priorState && !replacementExists();
-          if (putBack) this.restoreNodeState(launchResult.session.nodeId, priorState!);
-          // The retire's stop was confirmed: with the prior state put back, nothing this launch started is left.
-          if (opts?.shutdownRollback) opts.shutdownRollback.outcome = { compensated: putBack };
+          if (putBack) restoreBeforeReplacement();
+          // Only an ordinary retire stopped the shell; a kept pane still has its provisional shell.
+          if (opts?.shutdownRollback) opts.shutdownRollback.outcome = { compensated: putBack && !opts?.keepPane };
           return { nodeId: node.id, logicalId: node.logicalId, status: "failed", error: "The daemon is shutting down; the seat wasn't relaunched." };
         }
         // The same read once more inside the replacement launch, just before its native dispatch: configuration, its
@@ -2815,8 +2821,8 @@ export class RestoreOrchestrator {
             outcome = { compensated: rolledBack && terminalStopped && !!priorState,
               ...(stopUnconfirmed ? { unconfirmed: replacement.sessionName } : {}) };
           } else {
-            if (priorState) this.restoreNodeState(launchResult.session.nodeId, priorState);
-            outcome = { compensated: !!priorState };
+            restoreBeforeReplacement();
+            outcome = { compensated: !!priorState && !opts?.keepPane };
           }
           if (opts?.shutdownRollback) opts.shutdownRollback.outcome = outcome;
         };
@@ -2851,7 +2857,7 @@ export class RestoreOrchestrator {
             await rollBackRefusedReplacement();
             return { nodeId: node.id, logicalId: node.logicalId, status: "failed", error: "The daemon is shutting down; the seat wasn't relaunched.", ...limits };
           }
-          if (priorState && !replacementExists()) this.restoreNodeState(launchResult.session.nodeId, priorState);
+          if (priorState && !replacementExists()) restoreBeforeReplacement();
           return { nodeId: node.id, logicalId: node.logicalId, status: fresh.status, error: fresh.error, ...limits };
         } catch (err) {
           if (refusedInLaunch) {
@@ -2859,7 +2865,7 @@ export class RestoreOrchestrator {
             return { nodeId: node.id, logicalId: node.logicalId, status: "failed", error: "The daemon is shutting down; the seat wasn't relaunched.",
               processLimits: undefined };
           }
-          if (priorState && !replacementExists()) this.restoreNodeState(launchResult.session.nodeId, priorState);
+          if (priorState && !replacementExists()) restoreBeforeReplacement();
           return {
             nodeId: node.id,
             logicalId: node.logicalId,
