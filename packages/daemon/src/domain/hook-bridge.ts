@@ -99,7 +99,7 @@ export class HookBridgeError extends Error {
 }
 
 /** A Claude executable's version from `<executable> --version`, or null. It runs off the daemon's event loop. */
-function claudeVersion(executable: string): Promise<string | null> {
+export function claudeVersion(executable: string): Promise<string | null> {
   return new Promise((resolve) => {
     try {
       execFile(executable, ["--version"], { encoding: "utf8", timeout: 5000 }, (_error, stdout) => resolve(/(\d+\.\d+\.\d+)/.exec(`${stdout ?? ""}`)?.[1] ?? null));
@@ -180,8 +180,10 @@ export class HookBridge {
 
   /** Whether this Claude launch adds the bridge's hooks: the seat opted in, and its Claude is one with `asyncRewake`
    *  (HOOK_BRIDGE_MIN_CLAUDE or later). Otherwise the launch is unchanged and delivery stays typed; the status says why. */
-  async launchWanted(nodeId: string, executable = "claude"): Promise<boolean> {
-    this.launchNotes.delete(nodeId);
+  async launchWanted(nodeId: string, executable = "claude", opts: { preview?: boolean } = {}): Promise<boolean> {
+    // A preview (a restart's plan) reads the selection without changing the note a launch records.
+    const notes = opts.preview ? new Map<string, string>() : this.launchNotes;
+    notes.delete(nodeId);
     if (this.preference(nodeId)?.desired !== true) return false;
     const key = `${executable}\0${(this.deps.stamp ?? executableStamp)(executable) ?? ""}`;
     if (!this.versions.has(key)) this.versions.set(key, Promise.resolve((this.deps.version ?? claudeVersion)(executable)).catch(() => null));
@@ -189,7 +191,7 @@ export class HookBridge {
     // An unreadable version (a timed-out probe under load, say) is read again at the next launch.
     if (version === null) this.versions.delete(key);
     if (version && atLeast(version, HOOK_BRIDGE_MIN_CLAUDE)) return true;
-    this.launchNotes.set(nodeId, version
+    notes.set(nodeId, version
       ? `Claude Code ${version} is older than ${HOOK_BRIDGE_MIN_CLAUDE}, the first with the bridge's asyncRewake hooks: launched without them, delivery stays typed.`
       : `Claude Code's version couldn't be read (${executable} --version): launched without the bridge's hooks, delivery stays typed.`);
     return false;

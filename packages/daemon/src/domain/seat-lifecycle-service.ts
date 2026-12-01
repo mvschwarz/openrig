@@ -1,3 +1,4 @@
+import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
 import { validateStatuslineThrottle } from "./claude-statusline-throttle.js";
 import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
@@ -2366,7 +2367,14 @@ export class SeatLifecycleService {
     const savedEffort = resolveSeatEffort(node);
     return {
       seat, sessionId: session.id, sessionName: session.session_name,
-      saved: { model: node.model ?? null, effort: savedEffort.effective ?? null, posture: applied.permissionMode ?? applied.launchPosture ?? null },
+      // The saved permission selection as the Claude mode its next ordinary launch would start in.
+      saved: { model: node.model ?? null, effort: savedEffort.effective ?? null,
+        posture: (() => {
+          try {
+            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode);
+            return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag.replace(/^--permission-mode /, "");
+          } catch { return applied.permissionMode ?? null; }
+        })() },
       binding: applied,
     };
   }

@@ -989,7 +989,11 @@ identity remains unverified; a version number alone cannot clear it.
         // A Codex profile change runs the native profile check (up to 10 s) before answering.
         : path === "set-permissions"
           ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: (body as Record<string, unknown>)["codexProfile"] !== undefined ? 30_000 : 10_000 })
-          : await client.post<Record<string, unknown>>(route, body);
+          // #3766: a Claude seat's plan reads the target's --help (2 s cap) and --version (5 s cap) and the bridge's own
+          // version read, in series: a newly updated Claude's cold start can take longer than the 5 s default.
+          : path === "restart-plan"
+            ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: 30_000 })
+            : await client.post<Record<string, unknown>>(route, body);
       const plan = res.data["plan"];
       if (onPlanRequired && res.status === 400 && res.data["code"] === "plan_required" && plan && typeof plan === "object") {
         res = await client.post<Record<string, unknown>>(route, onPlanRequired(plan as Record<string, unknown>), { timeoutMs: 120_000 });

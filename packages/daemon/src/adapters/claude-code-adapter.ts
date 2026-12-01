@@ -146,7 +146,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private sleep: (ms: number) => Promise<void>;
   private stateDir: string | null;
   private restoreReadPolicy: (() => RestoreReadPolicy | null) | null;
-  private hookBridgeLaunch: ((nodeId: string, executable?: string) => boolean | Promise<boolean>) | null;
+  private hookBridgeLaunch: ((nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>) | null;
   private statuslineThrottleLaunch: ((nodeId: string) => number | null | Promise<number | null>) | null;
   private collectorAssetPath: string | null;
   private nodeExecutable: string;
@@ -176,7 +176,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     restoreReadPolicy?: () => RestoreReadPolicy | null;
     /** Slice 13: whether this launch adds a seat's hook bridge (opted in, on a Claude with asyncRewake), read at each
      *  launch; absent, no launch adds it. */
-    hookBridgeLaunch?: (nodeId: string, executable?: string) => boolean | Promise<boolean>;
+    hookBridgeLaunch?: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>;
     /** #3416 (3): the seat's status line throttle in seconds, or null when it has none; read at each launch. */
     statuslineThrottleLaunch?: (nodeId: string) => number | null | Promise<number | null>;
     collectorAssetPath?: string;
@@ -690,8 +690,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   /** #3766: what OpenRig selects for its own settings entries in a launch of this seat by `executable` now: the hook
    *  bridge (the seat's opt-in and that Claude's version, read by the bridge's bounded reader) and the throttled status
    *  line. Read-only, for the in-place restart's plan. */
-  async restartSelections(nodeId: string, executable: string, cwd: string, sessionName: string): Promise<OwnedSettingSelection> {
-    const hookBridge = (await this.hookBridgeLaunch?.(nodeId, executable)) === true;
+  async restartSelections(nodeId: string, executable: string, cwd: string, sessionName: string, opts: { preview?: boolean } = {}): Promise<OwnedSettingSelection> {
+    const hookBridge = (await this.hookBridgeLaunch?.(nodeId, executable, opts.preview ? { preview: true } : undefined)) === true;
     const notes: string[] = [];
     const statusLine = await this.throttledStatusLine(nodeId, cwd, sessionName, notes) ?? null;
     return {

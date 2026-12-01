@@ -50,6 +50,17 @@ interface WorldOptions {
   storedByRotation?: boolean;
   respawnFails?: boolean;
   remainOnExit?: string | null;
+  /** Shell-backed: the pane's shell runs a `claude` launcher shim (200) that spawns Claude (201, node running Claude's
+   *  entry script) rather than exec it. */
+  shim?: boolean;
+  /** Shell-backed: Claude exits, but the pane's foreground doesn't return to its shell. */
+  shellNotBack?: boolean;
+  /** Direct: the pane can't be held with remain-on-exit. */
+  holdFails?: boolean;
+  /** The folders the running Claude and the pane's shell run in (default /work for both). */
+  cwd?: { claude?: string; shell?: string };
+  /** The target's version can't be read. */
+  versionUnreadable?: boolean;
 }
 
 const dbs: Database.Database[] = [];
@@ -71,16 +82,23 @@ function world(options: WorldOptions = {}) {
   const eventBus = new EventBus(db);
   const rig = rigRepo.createRig("r");
   const node = rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: "/work", ...(options.savedModel ? { model: options.savedModel } : {}) });
+  if (options.sibling) {
+    const other = rigRepo.addNode(rig.id, "dev.other", { runtime: "claude-code", cwd: "/work" });
+    const otherSession = sessionRegistry.registerSession(other.id, "dev-other@r");
+    sessionRegistry.updateStatus(otherSession.id, "running");
+    sessionRegistry.updateBinding(other.id, { attachmentType: "tmux", tmuxSession: "dev-other@r", tmuxPane: "%2" });
+  }
   const session = sessionRegistry.registerSession(node.id, SEAT);
   sessionRegistry.updateStatus(session.id, "running");
   sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: SEAT, tmuxPane: "%1" });
   if (options.storedByRotation) {
-    // OpenRig launched process 200 to resume OLD; its first hook said Claude continued OLD as TOKEN.
+    // OpenRig launched the running Claude to resume OLD; its first hook said Claude continued OLD as TOKEN.
     sessionRegistry.updateResumeToken(session.id, "claude_id", OLD, "scrape");
     sessionRegistry.recordResumeLaunch(session.id, OLD);
-    sessionRegistry.recordResumeLaunchProcess(session.id, OLD, { pid: 200, startedAt: LSTART });
+    const running = { pid: (options.shape ?? "shell_backed") === "shell_backed" ? 200 : 100, startedAt: LSTART };
+    sessionRegistry.recordResumeLaunchProcess(session.id, OLD, running);
     sessionRegistry.recordHookSessionIdentity(session.id, "claude_id", TOKEN, { source: "resume", currentGeneration: true, resumeLaunch: OLD,
-      launchedProcess: { pid: 200, startedAt: LSTART } });
+      launchedProcess: running });
   } else {
     sessionRegistry.updateResumeToken(session.id, "claude_id", TOKEN, "scrape");
   }
@@ -90,15 +108,23 @@ function world(options: WorldOptions = {}) {
   const top = shape === "shell_backed" ? 200 : 100;
   const siblingRows: NativeProcessRow[] = options.sibling ? [shellRow(500, 600), claudeRow(600, 500, ["--resume", OLD])] : [];
   let rows: NativeProcessRow[] = shape === "shell_backed"
-    ? [shellRow(100, 200), claudeRow(200, 100, runningArgs), ...siblingRows]
+    ? options.shim
+      ? [shellRow(100, 200), claudeRow(200, 100, runningArgs),
+        { pid: 201, ppid: 200, pgid: 200, tpgid: 200, executableName: "node", command: ["node", "/opt/claude-code/cli.js", ...runningArgs].join(" "), startedAt: LSTART },
+        ...siblingRows]
+      : [shellRow(100, 200), claudeRow(200, 100, runningArgs), ...siblingRows]
     : [claudeRow(100, 1, runningArgs), ...siblingRows];
+  let authLabel = "team-sub";
+  /** The Claude processes still running when each resume was dispatched. */
+  const runningAtDispatch: number[][] = [];
+  const claudePids = () => rows.filter((row) => /claude/.test(row.command) && row.pid !== 600).map((row) => row.pid);
   let paneCommand = "claude";
   let dead = false;
   let relaunched = false;
   let stopped = false;
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
-  const builds: Array<{ args: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined }> = [];
+  const builds: Array<{ args: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
 
   const relaunch = () => {
     const replacement = shape === "shell_backed" ? claudeRow(300, 100, ["--resume", TOKEN, ...runningOptions], LATER)
@@ -117,13 +143,13 @@ function world(options: WorldOptions = {}) {
   const tmux = {
     probeSession: async () => ({ state: "present" as const }),
     listPanes: async (session: string) => (session === SEAT ? [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }] : []),
-    getPanePid: async () => (shape === "shell_backed" ? 100 : rows.find((row) => row.ppid === 1 && row.executableName === "claude" && row.pid !== 600)?.pid ?? null),
+    getPanePid: async (target: string) => target === "%2" ? (options.sibling ? 500 : null) : (shape === "shell_backed" ? 100 : rows.find((row) => row.ppid === 1 && row.executableName === "claude" && row.pid !== 600)?.pid ?? null),
     getPaneCommand: async () => paneCommand,
     getDefaultShell: async () => "/bin/bash",
     getSessionEnv: async () => undefined,
     signalPid: async (pid: number, signal: string): Promise<TmuxResult> => {
       calls.push(`signalPid ${pid} ${signal}`);
-      if (!options.ignoresSignals) { rows = rows.filter((row) => row.pid !== pid); paneCommand = "bash"; stopped = true; }
+      if (!options.ignoresSignals) { rows = rows.filter((row) => row.pid !== pid); if (!options.shellNotBack) paneCommand = "bash"; stopped = true; }
       return { ok: true };
     },
     signalPaneProcess: async (_pane: string, signal: string): Promise<TmuxResult> => {
@@ -132,13 +158,18 @@ function world(options: WorldOptions = {}) {
       return { ok: true };
     },
     isPaneDead: async () => dead,
-    setRemainOnExit: async (_pane: string, on: boolean): Promise<TmuxResult> => { calls.push(`remain-on-exit ${on ? "on" : "off"}`); remainOnExit = on ? "on" : "off"; return { ok: true }; },
+    setRemainOnExit: async (_pane: string, on: boolean): Promise<TmuxResult> => {
+      calls.push(`remain-on-exit ${on ? "on" : "off"}`);
+      if (options.holdFails) return { ok: false, code: "unknown", message: "injected hold failure" } as TmuxResult;
+      remainOnExit = on ? "on" : "off"; return { ok: true };
+    },
     getPaneLocalOption: async () => remainOnExit,
     restorePaneOption: async (_pane: string, _option: string, value: string | null): Promise<TmuxResult> => {
       calls.push(`restore remain-on-exit ${value}`); remainOnExit = value; return { ok: true };
     },
     respawnPane: async (_pane: string, command?: string): Promise<TmuxResult> => {
       calls.push(`respawn ${command}`);
+      runningAtDispatch.push(claudePids());
       if (options.respawnFails) return { ok: false, code: "unknown", message: "injected respawn failure" } as TmuxResult;
       relaunch();
       return { ok: true };
@@ -151,12 +182,13 @@ function world(options: WorldOptions = {}) {
       calls.push("restartSelections");
       return options.selection ?? { hookBridge: { on: false }, statusLine: { value: null } };
     },
-    async buildRestartCommand(_binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[]; configDir: string | null | undefined }) {
-      builds.push(opts);
+    async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[]; configDir: string | null | undefined }) {
+      builds.push({ ...opts, ...(binding.cwd !== "/work" ? { cwd: binding.cwd } : {}) });
       return { ok: true as const, command: `exec ${opts.executable} ${opts.args.join(" ")} --resume ${opts.resumeToken}`, core: "core", posix: true, warnings: [] };
     },
     async sendRestartCommand(_binding: NodeBinding, built: { command: string }): Promise<HarnessLaunchResult> {
       calls.push(`send ${built.command}`);
+      runningAtDispatch.push(claudePids());
       const result = options.launch ?? { ok: true };
       if (result.ok) relaunch();
       return result;
@@ -168,13 +200,14 @@ function world(options: WorldOptions = {}) {
   };
 
   const io: Partial<ClaudeRestartIo> = {
-    readProcess: async () => ({ cwd: "/work", exe: CLAUDE, env: {} }),
+    readProcess: async (pid) => ({ cwd: pid === 100 && shape === "shell_backed" ? options.cwd?.shell ?? "/work" : options.cwd?.claude ?? "/work", exe: CLAUDE, env: {} }),
+    readConfigDir: async (pid) => (pid === 600 ? "/home/u/.claude-seat" : undefined),
     captureLaunch: async () => ({ args: [...runningOptions], configDir: "/home/u/.claude-seat", warnings: [], dropped: [] }),
     resolveLauncher: () => ({ launcher: CLAUDE, retained: false, target: CLAUDE, detail: "reconstructed from the running Claude", ...options.launcher }),
-    readVersion: async () => "2.1.300",
+    readVersion: async () => (options.versionUnreadable ? null : "2.1.300"),
     statFile: () => options.targetCtimeMs === null ? null
       : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: 7, size: 100 },
-    authReference: () => ({ label: "team-sub", kind: "subscription_token" }),
+    authReference: () => ({ label: authLabel, kind: "subscription_token" }),
   };
 
   const service = new SeatLifecycleService({
@@ -188,9 +221,12 @@ function world(options: WorldOptions = {}) {
   });
   const events = () => (db.prepare("SELECT type, payload FROM events WHERE type LIKE 'seat.restart_in_place%' ORDER BY seq").all() as Array<{ type: string; payload: string }>)
     .map((row) => ({ type: row.type, ...JSON.parse(row.payload) }));
+  const resumeRow = () => db.prepare("SELECT resume_token, resume_launch_token, resume_launch_process, resume_rotated_from, resume_rotated_process FROM sessions WHERE id = ?")
+    .get(session.id) as Record<string, string | null>;
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
-  return { db, eventBus, service, node, session, calls, builds, events, sessionRows, stored, top,
+  return { db, eventBus, service, node, session, calls, builds, events, sessionRows, stored, top, resumeRow, runningAtDispatch,
+    setAuth: (label: string) => { authLabel = label; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; } };
 }
 
@@ -226,8 +262,28 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
   it("names a saved model that differs from the running one, and doesn't apply it", async () => {
     const w = world({ savedModel: "sonnet" });
     const result = await planThenRun(w);
-    expect(result).toMatchObject({ outcome: "restarted", savedNotApplied: [expect.stringContaining("saved model sonnet isn't applied")] });
+    expect(result).toMatchObject({ outcome: "restarted" });
+    expect(result.savedNotApplied).toContainEqual(expect.stringContaining("saved model sonnet isn't applied"));
     expect(w.builds[0]!.args).toEqual(["--model", "opus", "--permission-mode", "auto"]);
+  });
+
+  it("names a saved permission selection that differs from the running mode, and doesn't apply it", async () => {
+    // The seat's saved selection is its rig's default posture, which launches in acceptEdits; the running Claude is on auto.
+    const plan = await world().service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan.savedNotApplied).toEqual(["The saved permission selection (acceptEdits) isn't applied; the running auto is kept."]);
+    const same = await world({ runningOptions: ["--model", "opus", "--permission-mode", "acceptEdits"] }).service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(same).toMatchObject({ savedNotApplied: [] });
+  });
+
+  it("names what it couldn't read", async () => {
+    const plan = await world({ versionUnreadable: true, targetCtimeMs: null }).service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan.couldNotSee).toEqual([`the target's version (${CLAUDE} --version)`, `the target file's change time (${CLAUDE})`, "the seat's activity (no evidence)"]);
+  });
+
+  it("names each other Claude seat, not restarted, with whether it shares the config dir and auth reference", async () => {
+    const plan = await world({ sibling: true }).service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan.siblings).toEqual([{ logicalId: "dev.other", sessionName: "dev-other@r", configDir: "same", auth: "same",
+      effect: "Not restarted; its process, pane and conversation are untouched. It shares the config dir /home/u/.claude-seat, which this restart doesn't change." }]);
   });
 
   it("never prints settings values: options are shown by name", async () => {
@@ -257,6 +313,15 @@ describe("rig seat restart --keep-conversation, Claude: plan and fingerprint", (
     expect(result).toMatchObject({ ok: false, code: "plan_changed", plan: { launcher: { target: "/opt/claude/2.1.301/claude" } } });
     expect(effects(changed.calls)).toEqual([]);
     expect(changed.events()).toEqual([]);
+  });
+
+  it("an auth reference changed since the plan (a provider switch) is refused with the plan now", async () => {
+    const w = world();
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    w.setAuth("another-sub");
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint }))
+      .toMatchObject({ ok: false, code: "plan_changed", plan: { launch: { auth: { reference: "another-sub" } } } });
+    expect(effects(w.calls)).toEqual([]);
   });
 
   it("a running process replaced since the plan is refused (another pid)", async () => {
@@ -337,9 +402,13 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     expect(w.events()[1]).toMatchObject({ runtime: "claude-code", conversationId: TOKEN, newPid: 300, executable: CLAUDE, targetVersion: "2.1.300" });
   });
 
-  it("a Claude that survives TERM and KILL is reported not started, with nothing resumed", async () => {
-    const w = world({ shape, ignoresSignals: true });
+  it("a Claude that survives TERM and KILL is reported not started, with nothing resumed and its conversation proof kept", async () => {
+    const w = world({ shape, ignoresSignals: true, storedByRotation: true });
+    const before = w.resumeRow();
     const result = await planThenRun(w);
+    // Nothing was dispatched, so the running Claude's rotation proof (#1077) is untouched and it can be planned again.
+    expect(w.resumeRow()).toEqual(before);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversation: { proof: "rotation" } });
     expect(result).toMatchObject({ ok: true, outcome: "not_started", recoveryCommand: RECOVERY });
     if (shape === "direct_native") expect(result).toMatchObject({ observedAfterStop: { pane: "present", process: "running" } });
     expect(w.calls.some((call) => call.startsWith("send ") || call.startsWith("respawn "))).toBe(false);
@@ -354,11 +423,51 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     expect(w.builds).toHaveLength(1);
   });
 
+  it("resumes in the folder the running Claude runs in, not the seat's recorded one", async () => {
+    const w = world({ shape, cwd: { claude: "/work/sub", shell: "/work/sub" } });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", launch: { cwd: "/work/sub" } });
+    expect(w.builds[0]!.cwd).toBe("/work/sub");
+  });
+
   it("leaves a sibling seat's panes and processes alone", async () => {
     const w = world({ shape, sibling: true });
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
     expect(w.calls.filter((call) => /\b(500|600)\b/.test(call))).toEqual([]);
     expect(w.rows.filter((row) => row.pid === 500 || row.pid === 600)).toHaveLength(2);
+  });
+});
+
+describe("rig seat restart --keep-conversation, Claude: the stop", () => {
+  it("under a launcher shim that spawns Claude, waits for the Claude too (KILL) before resuming: never two on one conversation", async () => {
+    const w = world({ shim: true });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(effects(w.calls).slice(0, 2)).toEqual(["signalPid 200 TERM", "signalPid 201 KILL"]);
+    expect(w.runningAtDispatch).toEqual([[]]);
+  });
+
+  it("Claude exited but the pane's shell isn't back: incomplete, nothing typed, the proof kept", async () => {
+    const w = world({ shellNotBack: true, storedByRotation: true });
+    const before = w.resumeRow();
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "incomplete", recoveryCommand: RECOVERY, message: expect.stringContaining("shell isn't back") });
+    expect(w.calls.some((call) => call.startsWith("send "))).toBe(false);
+    expect(w.resumeRow()).toEqual(before);
+  });
+
+  it("direct: a pane that can't be held is not signalled, and the running Claude's proof is kept", async () => {
+    const w = world({ shape: "direct_native", holdFails: true, storedByRotation: true });
+    const before = w.resumeRow();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "not_started" });
+    expect(w.calls.some((call) => call.startsWith("signal"))).toBe(false);
+    expect(w.resumeRow()).toEqual(before);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversation: { proof: "rotation" } });
+  });
+
+  it("classic shell-backed: a pane shell in another folder than Claude is refused before any effect", async () => {
+    const w = world({ cwd: { claude: "/work/sub", shell: "/work" } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "relaunch_unavailable",
+      detail: { claudeCwd: "/work/sub", shellCwd: "/work" } });
+    expect(effects(w.calls)).toEqual([]);
   });
 });
 
@@ -437,6 +546,16 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     const w = world({ runningToken: OLD });
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "resume_binding_unverified" });
     expect(effects(w.calls)).toEqual([]);
+  });
+
+  it("--verify: a rotation recorded later for another process doesn't count for this restart's replacement", async () => {
+    const w = world({ hook: { token: ROTATED } });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", conversation: { rotation: { to: ROTATED } } });
+    // A later launch (process 400) recorded its own launch and rotation; this restart's replacement (300) isn't it.
+    const later = JSON.stringify({ pid: 400, startedAt: "Mon Oct 12 22:00:00 2026" });
+    w.db.prepare("UPDATE sessions SET resume_launch_process = ?, resume_rotated_process = ? WHERE id = ?")
+      .run(JSON.stringify({ token: TOKEN, pid: 400, startedAt: "Mon Oct 12 22:00:00 2026" }), later, w.session.id);
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true, conversation: { state: "unproven" } });
   });
 
   it("--verify: a reused pid (same number, another start time) is not the replacement", async () => {

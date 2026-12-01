@@ -1,0 +1,139 @@
+// #3766 — the Claude adapter's half of an in-place restart, run for real: the command buildRestartCommand composes for
+// the classic and managed launch shapes (the running arguments as given, one exact-id --resume, the resume marker, the
+// config selector, a wrapper, the seat's token step), and verifyRestartInPane, which never answers a native prompt.
+import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
+import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
+import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import type { NodeBinding } from "../src/domain/runtime-adapter.js";
+import type { TmuxAdapter } from "../src/adapters/tmux.js";
+
+const TOKEN = "11111111-1111-4111-8111-111111111111";
+const CLAUDE = "/usr/local/bin/claude";
+const ARGS = ["--model", "opus", "--settings", JSON.stringify({ permissions: { allow: ["Read"] } }), "--name", "dev-claude@r"];
+
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
+const tmpdir = () => { const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-restart-adapter-")); dirs.push(dir); return dir; };
+
+function mockTmux(): TmuxAdapter {
+  return {
+    sendText: vi.fn(async () => ({ ok: true as const })),
+    sendKeys: vi.fn(async () => ({ ok: true as const })),
+    hasSession: vi.fn(async () => true),
+    getPaneCommand: vi.fn(async () => "claude"),
+    capturePaneContent: vi.fn(async () => ""),
+    listPanes: vi.fn(async () => []),
+    getPanePid: vi.fn(async () => null),
+    getSessionEnv: vi.fn(async () => undefined),
+  } as unknown as TmuxAdapter;
+}
+const fsOps = (): ClaudeAdapterFsOps => ({ readFile: () => { throw new Error("none"); }, writeFile: () => {}, exists: () => false, mkdirp: () => {},
+  copyFile: () => {}, listFiles: () => [] }) as unknown as ClaudeAdapterFsOps;
+const binding = (over: Partial<NodeBinding> = {}): NodeBinding => ({ id: "b1", nodeId: "n1", tmuxSession: "dev-claude@r", tmuxWindow: null, tmuxPane: "%1",
+  cmuxWorkspace: null, cmuxSurface: null, updatedAt: "", cwd: "/work", ...over });
+
+/** A seat launch environment with its own PATH of stub executables, never the machine's. */
+function launchEnvironment(tmux: TmuxAdapter) {
+  const root = tmpdir();
+  const bin = nodePath.join(root, "bin");
+  fs.mkdirSync(bin);
+  for (const name of ["claude", "rig", "mtn"]) fs.writeFileSync(nodePath.join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  return { bin, environment: new SeatLaunchEnvironment(tmux, { PATH: bin, OPENRIG_HOME: nodePath.join(root, "home") }, "/work", nodePath.join(bin, "rig"), nodePath.join(root, "home")) };
+}
+
+const resumes = (command: string) => command.match(/--resume/g)?.length ?? 0;
+
+describe("buildRestartCommand, classic launch", () => {
+  it("runs the executable with the running arguments as given, one exact-id --resume and the resume marker", async () => {
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {} });
+    const built = await adapter.buildRestartCommand(binding(), { resumeToken: TOKEN, executable: CLAUDE, args: ARGS, configDir: null });
+    expect(built).toMatchObject({ ok: true });
+    if (!built.ok) return;
+    expect(built.command).toContain(`OPENRIG_RESUME_LAUNCH='${TOKEN}'`);
+    expect(built.command).toContain(`exec '${CLAUDE}' '--model' 'opus' '--settings' '${ARGS[3]}' '--name' 'dev-claude@r' '--resume' '${TOKEN}'`);
+    expect(resumes(built.command)).toBe(1);
+    expect(built.command).not.toMatch(/--continue|--fork-session|--permission-mode|--dangerously/);
+  });
+
+  it("carries the running config selector through the seat launch environment, and says so when it can't", async () => {
+    const tmux = mockTmux();
+    const { environment } = launchEnvironment(tmux);
+    const withEnv = new ClaudeCodeAdapter({ tmux, fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {}, seatLaunchEnvironment: environment });
+    const built = await withEnv.buildRestartCommand(binding(), { resumeToken: TOKEN, executable: CLAUDE, args: ["--model", "opus"], configDir: "/home/u/.claude-seat" });
+    expect(built).toMatchObject({ ok: true });
+    if (built.ok) expect(built.core).toContain("CLAUDE_CONFIG_DIR='/home/u/.claude-seat' ");
+    const bare = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {} });
+    const without = await bare.buildRestartCommand(binding(), { resumeToken: TOKEN, executable: CLAUDE, args: [], configDir: "/home/u/.claude-seat" });
+    expect(without).toMatchObject({ ok: true, warnings: [expect.stringContaining("cannot privately apply the running Claude's config selector")] });
+    if (without.ok) expect(without.command).not.toContain("CLAUDE_CONFIG_DIR");
+  });
+
+  it("runs through the seat's launch wrapper, resolved on the seat's PATH", async () => {
+    const tmux = mockTmux();
+    const { bin, environment } = launchEnvironment(tmux);
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {}, seatLaunchEnvironment: environment });
+    const built = await adapter.buildRestartCommand(binding({ launchWrapper: ["mtn", "run"] }), { resumeToken: TOKEN, executable: CLAUDE, args: [], configDir: null });
+    expect(built).toMatchObject({ ok: true });
+    if (built.ok) expect(built.core).toContain(`exec '${nodePath.join(bin, "mtn")}' 'run' '${CLAUDE}' '--resume' '${TOKEN}'`);
+  });
+
+  it("applies the seat's token step, as any launch of the seat does", async () => {
+    const tmux = mockTmux();
+    // The token step needs a POSIX shell under the pane; a pane that reads as fish gets the command without it.
+    (tmux.getPaneCommand as ReturnType<typeof vi.fn>).mockResolvedValue("bash");
+    // A session that proves it's this seat's keeps the token step.
+    const identity: Record<string, string> = { OPENRIG_NODE_ID: "n1", OPENRIG_SESSION_NAME: "dev-claude@r", OPENRIG_RUNTIME: "claude-code" };
+    (tmux.getSessionEnv as ReturnType<typeof vi.fn>).mockImplementation(async (_session: string, key: string) => identity[key]);
+    const { environment } = launchEnvironment(tmux);
+    const step ="export CLAUDE_CODE_OAUTH_TOKEN=\"$(cat /seat/token-file)\"";
+    const managed = { seatTokenLaunch: vi.fn(() => ({ step, ref: { kind: "subscription", label: "team-sub" }, warnings: [] })) } as unknown as ClaudeManagedLaunch;
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {}, seatLaunchEnvironment: environment, claudeManagedLaunch: managed });
+    const built = await adapter.buildRestartCommand(binding(), { resumeToken: TOKEN, executable: CLAUDE, args: [], configDir: null });
+    expect(built).toMatchObject({ ok: true });
+    if (built.ok) expect(built.command).toContain(step);
+    expect(managed.seatTokenLaunch).toHaveBeenCalledWith("n1");
+  });
+});
+
+describe("buildRestartCommand, managed launch (a seat with a permission mode)", () => {
+  it("prepares the managed launch in the given folder with the running config selector, and sends the running arguments", async () => {
+    const prepare = vi.fn(async () => ({ warnings: ["managed note"],
+      command: (args: readonly string[], env: Record<string, string>) => `MANAGED ${Object.entries(env).map(([k, v]) => `${k}=${v}`).join(" ")} :: ${args.join(" ")}` }));
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {},
+      claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch });
+    const built = await adapter.buildRestartCommand(binding({ permissionMode: "auto", cwd: "/work/sub" }),
+      { resumeToken: TOKEN, executable: CLAUDE, args: ["--model", "opus"], configDir: "/home/u/.claude-seat" });
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "n1", cwd: "/work/sub", executable: CLAUDE, continuationConfigDir: "/home/u/.claude-seat" }), "auto");
+    expect(built).toMatchObject({ ok: true, warnings: ["managed note"] });
+    if (!built.ok) return;
+    expect(built.command).toContain(`OPENRIG_RESUME_LAUNCH=${TOKEN}`);
+    expect(built.command).toContain(`:: --model opus --resume ${TOKEN}`);
+    expect(resumes(built.command)).toBe(1);
+  });
+
+  it("without the managed launch in this daemon, nothing is built", async () => {
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {} });
+    expect(await adapter.buildRestartCommand(binding({ permissionMode: "auto" }), { resumeToken: TOKEN, executable: CLAUDE, args: [], configDir: null }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("managed Claude launch is unavailable") });
+  });
+});
+
+describe("verifyRestartInPane never answers a native prompt", () => {
+  const plain = fs.readFileSync(new URL("./fixtures/claude-trust-git-root/plain-trust-2.1.322.txt", import.meta.url), "utf8")
+    .split("\n").filter((row) => !row.startsWith("# ")).join("\n");
+  const focusedYes = plain.replace("❯ No, exit", "  No, exit").replace("  Yes, I trust this folder", "❯ Yes, I trust this folder");
+
+  it("leaves the trust prompt for the person, even in a daemon that auto-drives it on ordinary launches", async () => {
+    const tmux = mockTmux();
+    (tmux.capturePaneContent as ReturnType<typeof vi.fn>).mockResolvedValue(focusedYes);
+    const adapter = new ClaudeCodeAdapter({ tmux, fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {}, autoDriveProviderPrompts: true });
+    const result = await adapter.verifyRestartInPane(binding(), { resumeToken: TOKEN, executable: CLAUDE });
+    expect(result.ok).toBe(false);
+    expect(tmux.sendKeys).not.toHaveBeenCalled();
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+});
