@@ -83,11 +83,20 @@ SKILL.md step 1 has the short version. This file has the install details and the
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
     Offer the step that keeps this conversation: they exit Codex, run `codex resume <id>` with this conversation's id,
     and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
-    `--last` can pick a newer session. A new chat (`/new`) or a new session is a different conversation, which the
-    hooks don't
-    wake for work handed over here. If they'd rather not, or they don't trust the hooks, say that the team's questions
-    won't arrive here by themselves, and check at each turn (step 2); they can review the hooks later with `/hooks`,
-    then resume. A team seat's own hook-review prompt is about that seat: their answer there doesn't change how the
-    team reaches them here.
+    `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at
+    `OPENRIG_RIG_BIN`, on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or
+    as that home records it. When this install's home or `rig` isn't found that way (OpenRig inside the project with
+    its own home folder, say), put both in front, each path shell-quoted:
+    `OPENRIG_HOME='<its home>' OPENRIG_RIG_BIN='<its rig>' codex resume <id>`, and tell them
+    Codex's own exit message will show a shorter `codex resume <id>`, which won't bring the team's replies here, so they
+    use yours. Its "Disconnected from this task" line is normal on exit, not a failure. Once back, they send any
+    message: the hooks start with its first turn. Codex's background server (on by default in Codex 0.171.0) keeps the
+    environment it started with, so if one was already running before this install, the hooks may not get these two
+    values, and the team's results may not come back here by themselves: say so, and that you'll check when they next
+    write to you. Don't stop or restart their Codex server. A new chat (`/new`) or a new session is a different conversation,
+    which the hooks don't wake for work handed over here. If they'd rather not, or they don't trust the hooks, say
+    that the team's questions won't arrive here by themselves, and check at each turn (step 2); they can review the
+    hooks later with `/hooks`, then resume. A team seat's own hook-review prompt is about that seat: their answer
+    there doesn't change how the team reaches them here.
   - **Any other app** (OMP, for one): there's no wake there. Say so plainly, skip the plugin, and check at each turn
     (step 2).
