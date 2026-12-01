@@ -1,11 +1,11 @@
 import { projectIds, type ProjectRead } from "./workspace/project-read.js";
 import type Database from "better-sqlite3";
 import { lastInboxCheckInAt, lastMeaningfulTransition } from "./queue-waiting.js";
-import { derivePickup } from "./queue-pickup.js";
+import { derivePickup, readPickupCompaction } from "./queue-pickup.js";
 import { ACTIVE_QUEUE_STATES } from "./queue-repository.js";
 import { ulid } from "ulid";
 import type { EventBus } from "./event-bus.js";
-import { buildExecutionView, compactionOwedSinceOf, type ExecutionViewDeps } from "./execution-view.js";
+import { buildExecutionView, type ExecutionViewDeps } from "./execution-view.js";
 
 /**
  * View projector (PL-004 Phase B; L5 View — read-only projections).
@@ -222,7 +222,7 @@ export class ViewProjector {
           lastMeaningfulAt: lastMeaningfulTransition(this.db, String(r.qitem_id))?.at,
           activity: activity?.activity, needsInput: activity?.needsInput.count, needsInputReason: activity?.needsInput.reason,
           backgroundWork: activity?.backgroundWork ?? null,
-          compactionOwedSince: this.executionDeps ? compactionOwedSinceOf(this.executionDeps, String(r.destination_session)) : null,
+          compaction: readPickupCompaction(this.executionDeps?.pickupCompaction, String(r.destination_session)),
           inboxCheckInAt: () => lastInboxCheckInAt(this.db, String(r.destination_session)),
           state: String(r.state),
           claimedAt: (r.claimed_at as string | null) ?? null,

@@ -2334,6 +2334,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     }
   }
 
+  // Pickup projections and the stuck sweep share the late-bound controller and physical seat.
+  const pickupCompaction = (session: string) => deps.compactionEnforcer?.pickupCompaction(physicalSessionName(db, session)) ?? null;
+
   // Slice Story View v0 — slice indexer + per-tab projector.
   //
   // User Settings v0 graduates `OPENRIG_SLICES_ROOT` env-var into the
@@ -2410,11 +2413,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // surface (rig ps, node inventory, parked-query) consumes — never
       // sessions.status, never the parallel AgentActivityStore ingest.
       seatActivity: seatActivityService,
-      // #2661 (c): the pickup's restore grace, read late like every other enforcer consumer
-      compactionOwedSince: (session) => {
-        const since = deps.compactionEnforcer?.postCompactStageOwedSince(physicalSessionName(db, session));
-        return since == null ? null : new Date(since).toISOString();
-      },
+      pickupCompaction,
     });
     const { SliceIndexer } = await import("./domain/slices/slice-indexer.js");
     const { SliceDetailProjector } = await import("./domain/slices/slice-detail-projector.js");
@@ -2695,11 +2694,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       // or pane sample can't stand for a seat that no longer exists.
       return node && !nodeExecutorConfirmedStopped(db, node.node_id) ? seatActivityService.getSeatState(node.node_id) : null;
     });
-    // #2661 (c): a seat whose managed restore the daemon still owes is not stalled within its grace (queue-pickup.ts).
-    queueRepoInstance.attachCompactionReader((session) => {
-      const since = deps.compactionEnforcer?.postCompactStageOwedSince(physicalSessionName(db, session));
-      return since == null ? null : new Date(since).toISOString();
-    });
+    queueRepoInstance.attachCompactionReader(pickupCompaction);
     // #3508's one usage-limit reader: the watchdog's parked-row wakes and every send's record use it alike.
     const readUsageLimitState = (session: string) => readWatchdogUsageLimitState({ db, activity: agentActivityStore,
       structuralActivity: name => seatStructuralActivityService.getStructuralActivity(name) }, session);
