@@ -98,8 +98,8 @@ has the cases.
   - **What it doesn't do:** it types into no terminal and grants no authority: it only brings the question, and
     answering stays yours.
   - **Without it:** the team's questions reach you only when I check for them, when you next message me or while I'm
-    waiting in the background. With it, they arrive here on their own, even when I'm not checking (an older Codex,
-    such as 0.162.1, holds them until your next message).
+    waiting in the background. With it, they arrive here on their own, even when I'm not checking (in Claude Code, for
+    two hours after each turn here; an older Codex, such as 0.162.1, holds them until your next message).
   - **It's your choice.** It's added for every session of this app on this computer, with a skill for working with the
     team (and in Claude Code, OpenRig's MCP tools); a session that hands the team no work gives the hooks nothing to
     read.
@@ -108,7 +108,7 @@ has the cases.
   Claude Code it does nothing here until the person types `/reload-plugins` (you can't run it), so ask for that and
   for any message after it, such as "done"; then check for its tools. In Codex, its hooks run here only after the
   person exits, resumes this conversation (`codex resume <its id>`) and trusts them when Codex asks. Tell the person
-  whether it's active. On no, install nothing, and offer it once more only with the team's first question you bring
+  whether it's active. On no, install nothing, and offer it once more only after the team's first question you bring
   them (step 2, "When a question arrives"). [references/install-and-plugin.md](references/install-and-plugin.md) has
   each app's commands and how to check it's active; open it before the offer if `command -v rig` prints nothing,
   since the offer then says where the plugin finds `rig`.
@@ -257,8 +257,9 @@ commands; if the two ever differ, this step is right.
     whole question in the team's words, and record only what they tell you, a condition included: claim it, then
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
     with their words in single quotes and each `'` in them written as `'\''`. If they said no to the openrig plugin
-    once and this is the team's first question you bring them (not a prompt from OpenRig itself or the operator), end
-    that message with step 1's second offer, in one line: the plugin would have brought this here by itself (in an older
+    once and this is the team's first question you bring them (not a prompt from OpenRig itself or the operator), make
+    step 1's second offer once their answer is recorded, in one line of your next reply, so a "yes" can't answer both:
+    the plugin would have brought this here by itself (in Claude Code, within two hours of a turn here; in an older
     Codex, such as 0.162.1, at their next message), and the choice is still theirs. Never answer a question task with
     `rig send`, never answer for them, and start the wait again before you end your turn. A prompt the operator or a seat
     sent you, or one from OpenRig itself (`daemon@kernel`), and a question only on the operator's screen:
