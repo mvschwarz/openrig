@@ -3279,6 +3279,64 @@ describe("a fresh Codex seat's managed guidance as launch developer instructions
     expect(codexCommandResumeToken(sent)).toBeUndefined();
   });
 
+  // #4247: a block the repository AGENTS.md already holds as its source reads reaches Codex from that file, so the fresh
+  // launch doesn't carry it a second time, as a resume carries only absent blocks. Where Codex might not read that copy,
+  // or the copy differs, the launch still carries it.
+  const cultureBlock = (body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: culture.md -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: culture.md -->\n`;
+  it.each([
+    ["holds the matching block", { "/project/AGENTS.md": `# Ours\n\n${cultureBlock("Team culture.")}` }, false],
+    ["is unrelated", { "/project/AGENTS.md": "# Ours\n" }, true],
+    ["holds an edited block", { "/project/AGENTS.md": cultureBlock("Team culture. PERSON EDIT") }, true],
+    ["holds the matching block, beside an AGENTS.override.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/project/AGENTS.override.md": "# Override\n" }, true],
+    ["holds the matching block, past Codex's 32 KiB with the repository root's AGENTS.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/.git": "", "/AGENTS.md": "x".repeat(32 * 1024) }, true],
+    ["holds the matching block, with project_doc_max_bytes configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_doc_max_bytes = 16\n" }, true],
+    ["holds the matching block, with project_root_markers configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_root_markers = [\".project-root\"]\n" }, true],
+    ["holds the matching block, with project_doc_fallback_filenames configured", { "/project/AGENTS.md": cultureBlock("Team culture."), [`${HOME}/config.toml`]: "project_doc_fallback_filenames = [\"TEAM_GUIDE.md\"]\n" }, true],
+    ["holds the matching block, within Codex's 32 KiB with the repository root's AGENTS.md", { "/project/AGENTS.md": cultureBlock("Team culture."), "/.git": "", "/AGENTS.md": "# Root\n" }, false],
+  ])("a fresh launch whose AGENTS.md %s carries that block: %s", async (_case, files, carried) => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/SOP.md": "How work flows here.", ...files }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const before = fs._store["/project/AGENTS.md"];
+    const tmux = mockTmux();
+    const adapter = adapterFor(fs, tmux);
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect(fs._store["/project/AGENTS.md"]).toBe(before);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text?.includes("Team culture."), text).toBe(carried);
+  });
+
+  // #4247: whether a block still goes with the launch is decided once the startup's refreshes are done. Here culture.md is
+  // processed first, and a later #2456 refresh of team.md can grow the file past Codex's 32 KiB.
+  const managedBlock = (id: string, body: string) => `<!-- BEGIN OpenRig MANAGED BLOCK: ${id} -->\n${body}\n<!-- END OpenRig MANAGED BLOCK: ${id} -->\n`;
+  const bigTeam = "y".repeat(33 * 1024);
+  it.each([
+    ["team.md before culture.md, team.md refreshed past 32 KiB", true, true, managedBlock("team.md", "Old team.") + managedBlock("culture.md", "Team culture."), bigTeam],
+    ["culture.md before team.md, team.md refreshed past 32 KiB", false, true, managedBlock("culture.md", "Team culture.") + managedBlock("team.md", "Old team."), bigTeam],
+    ["team.md before culture.md, team.md refreshed and still small", false, false, managedBlock("team.md", "Old team.") + managedBlock("culture.md", "Team culture."), "New team."],
+  ])("a fresh launch whose AGENTS.md holds %s: culture.md carried %s, team.md carried %s", async (_case, cultureCarried, teamCarried, agents, team) => {
+    const fs = mockFs({ "/spec/culture.md": "Team culture.", "/spec/team.md": team, "/spec/SOP.md": "How work flows here.", "/project/AGENTS.md": agents }) as CodexAdapterFsOps & { _store: Record<string, string> };
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({
+      tmux, fsOps: fs, codexHome: HOME, listProcesses: () => [], sleep: async () => {},
+      resolveManagedConfigSettings: async () => ({ enabled: false, codexVersion: "0.164.0" }),
+      managedBlockRecords: { get: () => undefined, set: () => {} },
+    });
+    const binding = { ...makeBinding(), guidanceFile: null, guidanceLaunchInstructions: true } as NodeBinding;
+    await adapter.project(plan([guidance("culture.md", "/spec/culture.md"), guidance("team.md", "/spec/team.md")]), binding);
+    await adapter.deliverStartup([startupFile("SOP.md", "/spec/SOP.md")], binding);
+    expect(fs._store["/project/AGENTS.md"]).toContain(team);
+    expect((await adapter.launchHarness(binding, { name: "dev-qa@test-rig" })).ok).toBe(true);
+    const sent = (tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[1] as string).find((call) => call.includes(" -C '/project'"))!;
+    const text = instructionsIn(sent);
+    expect(text).toContain("How work flows here.");
+    expect(text?.includes("Team culture."), text).toBe(cultureCarried);
+    expect(text?.includes(team), "team.md").toBe(teamCarried);
+  });
+
   it("a resume with the choice carries the guidance as developer instructions and leaves the person's tracked AGENTS.md as it is", async () => {
     const own = "# Our repository\n\nRun the tests with make test.\n";
     const fs = mockFs({ "/spec/SOP.md": "How work flows here.", "/project/AGENTS.md": own }) as CodexAdapterFsOps & { _store: Record<string, string> };

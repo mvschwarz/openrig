@@ -40,7 +40,7 @@ import { assessNativeResumeProbe, buildCodexResumeCore, codexNonLoginShellArg, h
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
 import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultArg, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
 import { resolveCodexGitAddDirs, type CodexGitAddDirResolver } from "../domain/codex-git-add-dirs.js";
-import { isPerSeatRoleGuidance, managedBlockText, perSeatRoleSkipWarning } from "../domain/managed-blocks.js";
+import { findManagedBlocks, isPerSeatRoleGuidance, managedBlockBodyMatches, managedBlockText, perSeatRoleSkipWarning } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
 import { excludeNewGeneratedFiles } from "../domain/generated-file-hygiene.js";
 import { codexQueueStateRoot, codexTeamWorkspaceArg, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
@@ -226,8 +226,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   // so each of those runs its whole setup under this one lock, one after another.
   private configLock: Promise<unknown> = Promise.resolve();
   private codexSystemConfigDir: string;
-  /** #875: the managed guidance blocks a fresh launch's startup queued for its developer instructions, per tmux session. */
-  private launchInstructions = new Map<string, Map<string, string>>();
+  /** #875: the managed guidance blocks a fresh launch's startup queued for its developer instructions, per tmux session,
+   *  with the AGENTS.md each was refreshed in (#4247). */
+  private launchInstructions = new Map<string, Map<string, { content: string; targetPath: string }>>();
   /** #3039: per tmux session, the block ids its last launch's developer instructions held. */
   private sentLaunchGuidance = new Map<string, string[]>();
   /** #2456: OpenRig's record of what it last wrote in each managed guidance block (startup wires the daemon's). */
@@ -1163,7 +1164,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // 0.5.2-07 A2-3: the pod-aware RESUME path threads the SPEC model too (reverted before — the
       // grounding map assumed codex parity with the claude adapter, but only fresh emitted -m).
       ? this.resumeCore(prepared, opts.resumeToken, binding)
-      : `codex${daemonArg}${postureArg}${networkArg}${loginShellArg} -C ${shellQuote(binding.cwd)}${gitDirArg}${seatFolderArg}${queueStateDirArg}${modelArg}${effortArg}${binding.guidanceLaunchInstructions ? this.developerInstructionsArg(binding.tmuxSession) : ""}`;
+      : `codex${daemonArg}${postureArg}${networkArg}${loginShellArg} -C ${shellQuote(binding.cwd)}${gitDirArg}${seatFolderArg}${queueStateDirArg}${modelArg}${effortArg}${binding.guidanceLaunchInstructions ? this.developerInstructionsArg(binding, binding.tmuxSession) : ""}`;
 
     const staged = await this.seatCommand(binding, cmd);
     if (opts.beforeNativeDispatch && !opts.beforeNativeDispatch()) return { ok: false, error: "Selected history changed during Codex launch preparation; no native command was sent.", recovery: "attention_required" };
@@ -1371,7 +1372,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // from a path with a space.
     // A resume whose startup queued the managed guidance carries it as developer instructions, as a fresh launch does.
     return buildCodexResumeCore(resumeToken, profile, false, queueStateDirArg.trim() || undefined, binding.launchPosture, model, `${postureArg}${networkArg}${loginShellArg}`, daemonOptOut, effort)
-      + gitDirArg + seatFolderArg + (binding.guidanceLaunchInstructions && binding.tmuxSession ? this.developerInstructionsArg(binding.tmuxSession) : "");
+      + gitDirArg + seatFolderArg + (binding.guidanceLaunchInstructions && binding.tmuxSession ? this.developerInstructionsArg(binding, binding.tmuxSession) : "");
   }
 
   private async seatCommand(binding: NodeBinding, cmd: string, launchShell?: string): Promise<string> {
@@ -1810,22 +1811,57 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return this.mergeGuidance(targetPath, blockId, content, warnings, sourcePath);
     }
     if (blockId === "openrig-start.md") queued.delete("using-openrig.md");
-    queued.set(blockId, content);
+    queued.set(blockId, { content, targetPath });
     // #2456: a block an earlier handover or resume left in AGENTS.md is refreshed by the same rule (the launch text asks
-    // Codex to follow AGENTS.md where the two differ); nothing new is written there.
+    // Codex to follow AGENTS.md where the two differ); nothing new is written there. Whether the launch still carries it
+    // is decided when the launch argument is built, after all of the startup's refreshes (#4247).
     writeManagedGuidanceBlock(this.fs, targetPath, blockId, content, { records: this.managedBlockRecords, onlyIfPresent: true, sourcePath, warnings });
     return true;
   }
 
+  /** Whether Codex reads `blockId` in the seat's AGENTS.md whole and as `content`: every copy matches it, no marker lost its
+   *  pair, no AGENTS.override.md takes the file's place, and the block ends within Codex's default 32 KiB project-document
+   *  budget, counted from the nearest `.git` folder up the tree (the seat's folder alone without one). A config layer setting
+   *  `project_doc_max_bytes`, `project_root_markers` or `project_doc_fallback_filenames`, or anything unreadable, answers no,
+   *  so the launch carries the block. */
+  private codexReadsCurrentBlock(binding: NodeBinding, targetPath: string, blockId: string, content: string): boolean {
+    try {
+      const cwd = nodePath.dirname(targetPath);
+      if (!this.fs.exists(targetPath) || this.fs.exists(nodePath.join(cwd, "AGENTS.override.md"))) return false;
+      const text = this.fs.readFile(targetPath);
+      const found = findManagedBlocks(text, blockId);
+      if (found.unpaired > 0 || found.blocks.length === 0 || !found.blocks.every((block) => managedBlockBodyMatches(block.body, content))) return false;
+      if (CODEX_PROJECT_DOC_KEYS.some((key) => this.configLayerSetting(binding, key))) return false;
+      let used = Buffer.byteLength(text.slice(0, found.blocks.at(-1)!.end));
+      const above: string[] = [];
+      for (let dir = cwd; !this.fs.exists(nodePath.join(dir, ".git"));) {
+        const parent = nodePath.dirname(dir);
+        if (parent === dir) { above.length = 0; break; }
+        dir = parent;
+        above.push(dir);
+      }
+      for (const dir of above) {
+        const doc = [nodePath.join(dir, "AGENTS.override.md"), nodePath.join(dir, "AGENTS.md")].find((path) => this.fs.exists(path));
+        if (doc) used += Buffer.byteLength(this.fs.readFile(doc));
+      }
+      return used <= CODEX_PROJECT_DOC_MAX_BYTES;
+    } catch {
+      return false;
+    }
+  }
+
   /** The `-c developer_instructions` argument for a fresh launch, from the blocks its startup queued (#875). The value is a
    *  TOML basic string (JSON's escapes, with DEL escaped too). Codex can give developer instructions more weight than AGENTS.md,
-   *  so the text asks it to keep the person's AGENTS.md guidance first. */
-  private developerInstructionsArg(tmuxSession: string): string {
-    const blocks = this.launchInstructions.get(tmuxSession);
+   *  so the text asks it to keep the person's AGENTS.md guidance first. #4247: a block AGENTS.md holds as its source reads,
+   *  where Codex reads all of it, reaches Codex from that file, so the launch doesn't carry a second copy (as the resume's
+   *  launch carries only absent blocks). This is checked here, against the file every refresh of the startup left. */
+  private developerInstructionsArg(binding: NodeBinding, tmuxSession: string): string {
+    const queued = this.launchInstructions.get(tmuxSession);
     this.launchInstructions.delete(tmuxSession);
-    if (!blocks || blocks.size === 0) return "";
-    this.sentLaunchGuidance.set(tmuxSession, [...blocks.keys()]);
-    const text = [LAUNCH_INSTRUCTIONS_PREAMBLE, ...[...blocks].map(([id, content]) => managedBlockText(id, content))].join("\n\n");
+    const blocks = [...queued ?? []].filter(([id, { content, targetPath }]) => !this.codexReadsCurrentBlock(binding, targetPath, id, content));
+    if (blocks.length === 0) return "";
+    this.sentLaunchGuidance.set(tmuxSession, blocks.map(([id]) => id));
+    const text = [LAUNCH_INSTRUCTIONS_PREAMBLE, ...blocks.map(([id, { content }]) => managedBlockText(id, content))].join("\n\n");
     return ` -c ${shellQuote(`developer_instructions=${JSON.stringify(text).replace(/\u007f/g, "\\u007F")}`)}`;
   }
 
@@ -1858,6 +1894,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /** The first visible Codex config layer that sets `developer_instructions` (at any depth, profiles included) or can't be
    *  read, as `profileRemainsReadOnly` reads the same layers. Null when none does. */
   private configuredDeveloperInstructions(binding: NodeBinding): string | null {
+    return this.configLayerSetting(binding, "developer_instructions");
+  }
+
+  /** The first visible Codex config layer that sets `key` or can't be read, by the layers `configuredDeveloperInstructions` reads. */
+  private configLayerSetting(binding: NodeBinding, key: string): string | null {
     const home = this.homeFor(binding) ?? nodePath.join(this.fs.homedir ?? os.homedir(), ".codex");
     const layers = [
       nodePath.join(this.codexSystemConfigDir, "config.toml"),
@@ -1875,7 +1916,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (!this.fs.exists(path)) continue;
       let value: unknown;
       try { value = parseToml(this.fs.readFile(path)); } catch { return `${path} can't be read as TOML`; }
-      if (holdsKey(value, "developer_instructions")) return `${path} sets developer_instructions`;
+      if (holdsKey(value, key)) return `${path} sets ${key}`;
     }
     return null;
   }
@@ -2480,6 +2521,13 @@ export function upsertCodexHookTrust(content: string, key: string, hash: string,
 }
 
 const LAUNCH_INSTRUCTIONS_PREAMBLE = "OpenRig seat guidance for this session follows. Where it conflicts with AGENTS.md guidance in the repository or the Codex home, follow AGENTS.md.";
+
+/** Codex's default `project_doc_max_bytes`: it reads the project's AGENTS.md files, root first, up to this many bytes (#4247). */
+const CODEX_PROJECT_DOC_MAX_BYTES = 32 * 1024;
+
+/** Codex config keys that change which project documents it reads, or how much of them: one set in any visible layer
+ *  leaves the launch carrying every block (#4247). */
+const CODEX_PROJECT_DOC_KEYS = ["project_doc_max_bytes", "project_root_markers", "project_doc_fallback_filenames"];
 
 /** Codex 0.164.0 or later, where `developer_instructions` is a declared config key (#875). */
 export function codexAcceptsDeveloperInstructions(version: string): boolean {
