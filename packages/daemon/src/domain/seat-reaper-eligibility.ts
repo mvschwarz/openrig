@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { z } from "zod";
 import type { NodeInventoryEntry } from "./types.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
+import { isRosterReadyNotice } from "./roster-ready-notice.js";
 import { isPoolAgent } from "./seat-standby.js";
 import { SessionRegistry } from "./session-registry.js";
 
@@ -9,14 +10,17 @@ export type ReaperActivity = Pick<NonNullable<ReturnType<SeatActivityService["ge
   "activity" | "needsInput" | "backgroundWork" | "seq">;
 export type ReapEligibility = ReturnType<typeof reapEligibility>;
 
+const inboxRows = z.array(z.object({ qitem_id: z.string(), source_session: z.string() }));
+
 export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry, activity: ReaperActivity | null) {
   // Open work addressed to any name that reaches this seat blocks it, not only its canonical name: delivery and
   // the pool drain resolve a seat's logical address through the registry too, so a row sent to that alias is its inbox.
   const addresses = seat.canonicalSessionName ? new SessionRegistry(db).sessionAddresses(seat.canonicalSessionName) : [];
-  const inbox = addresses.length === 0 ? 0 : z.object({ count: z.number() }).parse(db.prepare(`SELECT count(*) AS count FROM queue_items
-    WHERE destination_session IN (${addresses.map(() => "?").join(",")}) AND state IN ('pending','blocked','in-progress')`).get(...addresses)).count;
-  const session = z.object({ id: z.string(), origin: z.string(), status: z.string(), resume_token: z.string().nullable() }).nullable()
-    .parse(db.prepare("SELECT id,origin,status,resume_token FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(seat.nodeId) ?? null);
+  const inbox = addresses.length === 0 ? 0 : inboxRows.parse(db.prepare(`SELECT qitem_id, source_session FROM queue_items
+    WHERE destination_session IN (${addresses.map(() => "?").join(",")}) AND state IN ('pending','blocked','in-progress')`).all(...addresses))
+    .filter(row => !isRosterReadyNotice(row)).length;
+  const session = z.object({ id: z.string(), origin: z.string(), status: z.string(), resume_token: z.string().nullable(), restore_policy: z.enum(["resume_if_possible", "relaunch_fresh", "checkpoint_only"]).nullable() }).nullable()
+    .parse(db.prepare("SELECT id,origin,status,resume_token,restore_policy FROM sessions WHERE node_id=? ORDER BY id DESC LIMIT 1").get(seat.nodeId) ?? null);
   const generation = z.object({ generation_uuid: z.string() }).nullable().parse(db.prepare(
     "SELECT generation_uuid FROM occupant_tenures WHERE node_id=? ORDER BY generation_ordinal DESC LIMIT 1").get(seat.nodeId) ?? null);
   const snapshot = {
@@ -30,6 +34,7 @@ export function reapEligibility(db: Database.Database, seat: NodeInventoryEntry,
     && inbox === 0 && seat.runtime !== "terminal" && seat.nodeKind === "agent"
     && seat.restoreOutcome !== "awaiting-decision" && seat.startupStatus === "ready" && seat.lifecycleState === "running"
     && session?.origin === "launched" && session.status === "running" && !!generation && !!seat.canonicalSessionName
+    && (seat.restorePolicy ?? session?.restore_policy ?? "resume_if_possible") === "resume_if_possible"
     && !isPoolAgent(db, seat.nodeId);
   return { eligible, snapshot, session, generation: generation?.generation_uuid ?? null, activitySeq: activity?.seq ?? 0 };
 }

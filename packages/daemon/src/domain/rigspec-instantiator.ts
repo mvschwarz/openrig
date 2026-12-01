@@ -21,7 +21,7 @@ import { deriveCanonicalSessionName, validateSessionComponents } from "./session
 import { LegacyRigSpecSchema as RigSpecSchema } from "./rigspec-schema.js"; // TODO: AS-T08b — migrate to pod-aware RigSpec
 import { LegacyRigSpecCodec as RigSpecCodec } from "./rigspec-codec.js"; // TODO: AS-T08b — migrate to pod-aware RigSpec
 import type { LegacyRigSpec as RigSpec, LegacyRigSpecEdge as RigSpecEdge, InstantiateOutcome, InstantiateResult } from "./types.js"; // TODO: AS-T08b — migrate to pod-aware RigSpec
-import { resolveLaunchCwd } from "./cwd-resolution.js";
+import { resolveLaunchCwd, ProjectCwdError } from "./cwd-resolution.js";
 import type { RecordCreated } from "./operation-correlation.js";
 import { markRigBuilding, unmarkRigBuilding } from "./rigs-being-built.js";
 
@@ -425,6 +425,9 @@ interface PodInstantiatorDeps {
    *  registering jobs in the existing watchdog engine after startup succeeds. */
   continuityPolicyMaterializer?: Pick<ContinuityPolicyMaterializer, "arm">;
   rosterReadyNotice?: (rigId: string, sessions: string[]) => Promise<string[]>;
+  /** #3395: arms one model node's seat-pool job on launch and re-apply; returns the launch warning, or null. Not on a
+   *  member add or an expansion: a block stored there arms at the next re-apply or daemon start. */
+  seatPoolArm?: (nodeId: string) => string | null;
 }
 
 export interface MaterializeResult {
@@ -922,6 +925,9 @@ export class PodRigInstantiator {
         },
       };
     } catch (err) {
+      if (err instanceof ProjectCwdError) {
+        return { ok: false, code: "preflight_failed", errors: [err.message], warnings: preflightWarnings };
+      }
       if (err && typeof err === "object" && "code" in err && "message" in err) {
         const typed = err as { code: string; message: string; existingNodeId?: string };
         if (typed.code === "materialize_conflict") {
@@ -1055,10 +1061,39 @@ export class PodRigInstantiator {
 
     const rigSpec = PodRigSpecSchema.normalize(raw as Record<string, unknown>);
     const launched = await this.launchValidatedSpec(rigSpec, rigRoot, targetRigId);
-    // #3395: the pool advisories join this launch path's warnings once (the shared launch core does not add them)
+    // #3395: the pool advisories join this launch path's warnings once (the shared launch core does not add them), and
+    // the re-apply arms the seat-pool job of each member it applied
     const pool = poolAdvisories(raw);
-    if (!launched.ok || pool.length === 0) return launched;
-    return { ...launched, result: { ...launched.result, warnings: [...(launched.result.warnings ?? []), ...pool] } };
+    if (!launched.ok) return launched;
+    const logicalIds = new Set(rigSpec.pods.flatMap((pod) => pod.members.map((member) => `${pod.id}.${member.id}`)));
+    const armed = this.armSeatPools(targetRigId, logicalIds);
+    if (pool.length === 0 && armed.length === 0) return launched;
+    return { ...launched, result: { ...launched.result, warnings: [...(launched.result.warnings ?? []), ...pool, ...armed] } };
+  }
+
+  /** #3395: the seat-pool arm for the rig's nodes (or the named ones), one node at a time, each in its own try/catch so
+   *  one node never stops the others or fails the launch; returns the launch warnings. A failed read of the rig's nodes
+   *  is one warning, and no node is armed: it never fails the launch either. */
+  private armSeatPools(rigId: string, logicalIds?: ReadonlySet<string>): string[] {
+    const arm = this.deps.seatPoolArm;
+    if (!arm) return [];
+    let nodes: ReadonlyArray<{ id: string; logicalId: string }>;
+    try {
+      nodes = this.deps.rigRepo.getRig(rigId)?.nodes ?? [];
+    } catch (error) {
+      return [`rig ${rigId}: seat-pool jobs not ensured: ${error instanceof Error ? error.message : String(error)}`];
+    }
+    const warnings: string[] = [];
+    for (const node of nodes) {
+      if (logicalIds && !logicalIds.has(node.logicalId)) continue;
+      try {
+        const warning = arm(node.id);
+        if (warning) warnings.push(warning);
+      } catch (error) {
+        warnings.push(`${node.logicalId}: seat-pool job not ensured: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return warnings;
   }
 
   /**
@@ -1074,7 +1109,7 @@ export class PodRigInstantiator {
     rigRoot: string,
     targetRigId: string,
     cwdOverride?: string,
-    launchOpts?: { keepRecordedAdditions?: boolean; authoredKeepAlive?: boolean },
+    launchOpts?: { keepRecordedAdditions?: boolean; authoredKeepAlive?: boolean; onSessionRegistered?: (sessionId: string) => void },
   ): Promise<LaunchMaterializedOutcome> {
     const launchOrder = this.computePodLaunchOrder(rigSpec);
     const podWarnings: string[] = [];
@@ -1120,6 +1155,7 @@ export class PodRigInstantiator {
         nodeId: node.id,
         cwdOverride,
         ...(launchOpts?.keepRecordedAdditions ? { keepRecordedAdditions: true } : {}),
+        ...(launchOpts?.onSessionRegistered ? { onSessionRegistered: launchOpts.onSessionRegistered } : {}),
       });
 
       if (launched.warnings?.length) {
@@ -1172,7 +1208,9 @@ export class PodRigInstantiator {
     rigRoot: string,
     opts?: { cwdOverride?: string; edges?: Array<{ from: string; to: string; kind: string }>;
       /** A fork's source seat: its launch additions are copied into this new seat once it is validated, and kept. */
-      launchAdditionsFrom?: SeatSkillPaths; recordCreated?: RecordCreated },
+      launchAdditionsFrom?: SeatSkillPaths; recordCreated?: RecordCreated;
+      /** Told the new session's id as soon as its row is committed (NodeLauncher's onSessionRegistered). */
+      onSessionRegistered?: (sessionId: string) => void },
   ): Promise<AddMemberOutcome> {
     // 1. Resolve the rig.
     const rig = this.deps.rigRepo.getRig(rigId);
@@ -1331,7 +1369,9 @@ export class PodRigInstantiator {
     // 9. The shared launch effect owns startup projection + delivery +
     // readiness + `@rigged_*` for both expansion and ordinary growth.
     const launchOutcome = await this.launchValidatedSpec(rigSpec, rigRoot, rigId, opts?.cwdOverride,
-      launchAdditions?.kept ? { keepRecordedAdditions: true } : undefined);
+      launchAdditions?.kept || opts?.onSessionRegistered
+        ? { ...(launchAdditions?.kept ? { keepRecordedAdditions: true } : {}), ...(opts?.onSessionRegistered ? { onSessionRegistered: opts.onSessionRegistered } : {}) }
+        : undefined);
     if (!launchOutcome.ok) {
       const message = "message" in launchOutcome
         ? launchOutcome.message
@@ -1478,7 +1518,7 @@ export class PodRigInstantiator {
     return { ok: true, rigId, nodeId, logicalId: node.logicalId, status: "launched", sessionName: result.sessionName, warnings: warnings.length ? warnings : result.warnings };
   }
 
-  async instantiate(rigSpecYaml: string, rigRoot: string, opts?: { nonInterruptive?: boolean; cwdOverride?: string; env?: SeatEnv; installRoot?: string; force?: boolean; recordCreated?: RecordCreated; prelaunchHook?: (rigId: string, replacedRigIds: readonly string[]) => Promise<{ ok: true; rollback?: () => Promise<void> } | { ok: false; code: string; message: string; retainRig?: boolean }> }): Promise<InstantiateOutcome> {
+  async instantiate(rigSpecYaml: string, rigRoot: string, opts?: { nonInterruptive?: boolean; cwdOverride?: string; plannedProjectRoots?: import("./cwd-resolution.js").PlannedProjectRoots; env?: SeatEnv; installRoot?: string; force?: boolean; recordCreated?: RecordCreated; prelaunchHook?: (rigId: string, replacedRigIds: readonly string[]) => Promise<{ ok: true; rollback?: () => Promise<void> } | { ok: false; code: string; message: string; retainRig?: boolean }> }): Promise<InstantiateOutcome> {
     // #141: while an import may archive a stopped same-name generation, allow one import per rig name at
     // a time on this daemon. Otherwise two imports could each replace it, or one could archive the other's
     // in-progress replacement. Unrelated names are unaffected; an adapter that cannot probe keeps today's
@@ -1519,6 +1559,11 @@ export class PodRigInstantiator {
     } finally {
       for (const rigId of marked) unmarkRigBuilding(this.db, rigId);
     }
+    // #3395: the launch arms the seat-pool job of each model member with a block
+    if (outcome.ok) {
+      const armed = this.armSeatPools(outcome.result.rigId);
+      if (armed.length) outcome.result.warnings = [...(outcome.result.warnings ?? []), ...armed];
+    }
     if (outcome.ok && rosterComplete && this.deps.rosterReadyNotice) {
       try {
         const nodes = this.deps.rigRepo.getRig(outcome.result.rigId)!.nodes;
@@ -1533,7 +1578,7 @@ export class PodRigInstantiator {
     return outcome;
   }
 
-  private async instantiateOnce(rigSpecYaml: string, rigRoot: string, opts?: { nonInterruptive?: boolean; cwdOverride?: string; env?: SeatEnv; installRoot?: string; force?: boolean; recordCreated?: RecordCreated; recordRosterComplete?: () => void; prelaunchHook?: (rigId: string, replacedRigIds: readonly string[]) => Promise<{ ok: true; rollback?: () => Promise<void> } | { ok: false; code: string; message: string; retainRig?: boolean }> }): Promise<InstantiateOutcome> {
+  private async instantiateOnce(rigSpecYaml: string, rigRoot: string, opts?: { nonInterruptive?: boolean; cwdOverride?: string; plannedProjectRoots?: import("./cwd-resolution.js").PlannedProjectRoots; env?: SeatEnv; installRoot?: string; force?: boolean; recordCreated?: RecordCreated; recordRosterComplete?: () => void; prelaunchHook?: (rigId: string, replacedRigIds: readonly string[]) => Promise<{ ok: true; rollback?: () => Promise<void> } | { ok: false; code: string; message: string; retainRig?: boolean }> }): Promise<InstantiateOutcome> {
     // 1. Parse + validate
     let rigSpec: PodRigSpec;
     try {
@@ -1558,7 +1603,7 @@ export class PodRigInstantiator {
     if (!nameGuard.ok) return nameGuard;
 
     // 2. Preflight
-    const preflight = await rigPreflight({ rigSpecYaml, rigRoot, includeModelWarnings: false, cwdOverride: opts?.cwdOverride, envOverride: opts?.env, fsOps: this.deps.fsOps, skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext(), exec: this.deps.exec, claudeActivityAssets: this.deps.claudeActivityAssets });
+    const preflight = await rigPreflight({ rigSpecYaml, rigRoot, includeModelWarnings: false, cwdOverride: opts?.cwdOverride, plannedProjectRoots: opts?.plannedProjectRoots, envOverride: opts?.env, fsOps: this.deps.fsOps, skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext(), exec: this.deps.exec, claudeActivityAssets: this.deps.claudeActivityAssets });
     if (!preflight.ready) {
       return { ok: false, code: "preflight_failed", errors: preflight.errors, warnings: preflight.warnings };
     }
@@ -1731,7 +1776,7 @@ export class PodRigInstantiator {
           this.deps.rigRepo.deleteRig(rigId);
           restoreArchived();
         }
-        return { ok: false, code: hookResult.code === "compose_project_conflict" ? "compose_project_conflict" : "service_boot_failed", message: hookResult.message };
+        return { ok: false, code: hookResult.code === "compose_project_conflict" ? "compose_project_conflict" : hookResult.code === "project_cwd_failed" ? "project_cwd_failed" : "service_boot_failed", message: hookResult.message };
       }
       rollbackServices = hookResult.rollback;
     }
@@ -2281,6 +2326,10 @@ export class PodRigInstantiator {
     launchCwd?: string;
     beforeNativeDispatch?: () => boolean;
     onSessionRegistered?: (sessionId: string) => void;
+    /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
+    keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
   }) {
     return this.launchBinding(input);
   }
@@ -2318,6 +2367,10 @@ export class PodRigInstantiator {
     beforeNativeDispatch?: () => boolean;
     /** Told the new session's id as soon as its row is committed (NodeLauncher's onSessionRegistered). */
     onSessionRegistered?: (sessionId: string) => void;
+    /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
+    keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string;
     warnings?: string[]; retryable?: boolean; processLimits?: LaunchLimits }> {
     return input.member.agentRef === "builtin:terminal"
@@ -2345,6 +2398,10 @@ export class PodRigInstantiator {
       /** #2940: told the new session's id as soon as its row is committed, as a restore's own launch is, so daemon start's
        *  automatic restore follows the session this replacement leaves (a keep_alive incident adopts it). */
       onSessionRegistered?: (sessionId: string) => void;
+    /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
+    keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
     },
   ): Promise<{ status: "launched" | "failed" | "attention_required"; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
     processLimits?: SeatProcessLimitsNotice }> {
@@ -2393,6 +2450,7 @@ export class PodRigInstantiator {
       ...(opts?.cwdOverride ? { launchCwd: opts.cwdOverride, createCwd: true } : {}),
       ...(opts?.beforeNativeDispatch ? { beforeNativeDispatch: opts.beforeNativeDispatch } : {}),
       ...(opts?.onSessionRegistered ? { onSessionRegistered: opts.onSessionRegistered } : {}),
+      ...(opts?.keepPane ? { keepPane: opts.keepPane, ...(opts.sessionName ? { sessionName: opts.sessionName } : {}) } : {}),
     });
     const advisories = resolveResult?.ok ? agentSpecAdvisoryWarnings(node.logicalId, resolveResult) : [];
     // #3253: the recovery notice is what a restore reports; a fresh refusal's problem stays in the code and message.
@@ -2481,6 +2539,25 @@ export class PodRigInstantiator {
       packaged: packagedSeatSkills(resolved.config.skillLoadout?.entries ?? [], selected),
       warnings: resolved.config.skillWarnings ?? [],
     } };
+  }
+
+  /** Resolve today's recipe source for inspection without starting or changing the seat. */
+  async inspectStartupActions(rigId: string, nodeId: string): Promise<StartupAction[] | null> {
+    const node = this.deps.rigRepo.getRig(rigId)?.nodes.find(candidate => candidate.id === nodeId);
+    const recipe = this.deps.rigRepo.getNodeLaunchRecipe(nodeId);
+    if (!node || !recipe) return null;
+    const context = this.findMemberContext(recipe.rigSpec, node.logicalId);
+    if (!context) return null;
+    const member = this.persistedMember(node, context.member);
+    const layers = this.rigStartupLayers(recipe.rigSpec, recipe.rigRoot, rigId);
+    if (member.agentRef === "builtin:terminal") return resolveStartup({ specStartup: { files: [], actions: [] }, profileStartup: undefined,
+      rigCultureFile: layers.cultureFile, rigStartup: layers.startup, podStartup: context.pod.startup, memberStartup: member.startup, operatorStartup: undefined }).actions;
+    const resolved = resolveAgentRef(member.agentRef, recipe.rigRoot, this.deps.fsOps);
+    if (!resolved.ok) return null;
+    const config = await resolveNodeConfigAsync({ baseSpec: resolved.resolved, importedSpecs: resolved.imports, collisions: resolved.collisions,
+      profileName: member.profile, specRoot: recipe.rigRoot, cwdOverride: node.cwd ?? undefined, member, pod: context.pod,
+      rig: this.withRigStartupLayers(recipe.rigSpec, layers), skillsRoot: this.resolveSkillsRoot(), ...this.systemWorldResolutionContext() }).catch(failedLaunchResolution);
+    return config.ok ? config.config.startup.actions : null;
   }
 
   seatClaudeFragments: ResolveClaudeFragments = async (rigId, nodeId) => {
@@ -2681,6 +2758,10 @@ export class PodRigInstantiator {
     launchCwd?: string;
     beforeNativeDispatch?: () => boolean;
     onSessionRegistered?: (sessionId: string) => void;
+    /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
+    keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
     retryable?: boolean; processLimits?: LaunchLimits }> {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
@@ -2738,7 +2819,9 @@ export class PodRigInstantiator {
       return { status: "failed", error: sessionNameErrors.join("; ") };
     }
 
-    const canonicalSessionName = deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
+    // A retained pane keeps the name selected by restore, including an adopted name.
+    const canonicalSessionName = input.keepPane && input.sessionName
+      ? input.sessionName : deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
     const keptSkillWarnings: string[] = [];
     // OPR.0.7.0.13 — a team seat's skills go to storage OpenRig owns for this rig and logical seat, not into the
     // person's project: for Claude, reached through the seat's own plugin; for Codex, through the catalog its per-seat
@@ -2850,6 +2933,7 @@ export class PodRigInstantiator {
       pluginPaths: selectedPluginPaths(configResult.config.selectedResources),
       ...(input.processLimitsMode ? { processLimitsMode: input.processLimitsMode } : {}),
       ...(input.onSessionRegistered ? { onSessionRegistered: input.onSessionRegistered } : {}),
+      ...(input.keepPane ? { keepPane: input.keepPane, ...(input.sessionName ? { keepsBoundSessionName: true } : {}) } : {}),
     });
     if (!launchResult.ok) {
       // #3253: a refusal for the seat's limit says whether a retry may pass and why, also past this launcher.
@@ -3187,12 +3271,20 @@ export class PodRigInstantiator {
     createCwd?: boolean;
     launchCwd?: string;
     onSessionRegistered?: (sessionId: string) => void;
+    /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
+    keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
   }): Promise<{ status: "launched" | "failed"; code?: string; error?: string; sessionName?: string; warnings?: string[];
     retryable?: boolean; processLimits?: LaunchLimits }> {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
     if (guard && !guard.ownsLifecycle(input.nodeId)) {
       return guard.lifecycle([input.nodeId], () => this.launchExistingTerminalMember(input));
     }
+    const terminalRigLayers = this.rigStartupLayers(input.rigSpec, input.rigRoot, input.rigId);
+    const startup = resolveStartup({ specStartup: { files: [], actions: [] }, profileStartup: undefined,
+      rigCultureFile: terminalRigLayers.cultureFile, rigStartup: terminalRigLayers.startup,
+      podStartup: input.pod.startup, memberStartup: input.member.startup, operatorStartup: undefined });
     const effectiveCwd = resolveLaunchCwd(input.member.cwd, input.rigRoot, input.cwdOverride);
     const terminalPolicyAttachment = this.resolveMemberPolicyAttachment(input.member.permissionPolicy, input.rigSpec.permissionPolicy, input.rigRoot);
     if (terminalPolicyAttachment) this.persistNodePolicyProvenance(input.nodeId, terminalPolicyAttachment);
@@ -3205,7 +3297,9 @@ export class PodRigInstantiator {
       return { status: "failed", error: sessionNameErrors.join("; ") };
     }
 
-    const canonicalSessionName = deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
+    // A retained pane keeps the name selected by restore, including an adopted name.
+    const canonicalSessionName = input.keepPane && input.sessionName
+      ? input.sessionName : deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
     // #3253: the terminal reads a seat's process limits as it creates the pane, so the authored value is written
     // before this launch (unlike launch_wrapper, read later at the harness command); `{}` clears; absent keeps.
     if (input.member.processLimits !== undefined) {
@@ -3222,7 +3316,8 @@ export class PodRigInstantiator {
     const launchResult = await this.deps.nodeLauncher.launchNode(input.rigId, input.qualifiedId, { sessionName: canonicalSessionName, ...(input.createCwd ? { createCwd: true } : {}),
       ...(input.launchCwd ? { cwd: input.launchCwd } : {}), env: input.envOverride,
       ...(input.processLimitsMode ? { processLimitsMode: input.processLimitsMode } : {}),
-      ...(input.onSessionRegistered ? { onSessionRegistered: input.onSessionRegistered } : {}) });
+      ...(input.onSessionRegistered ? { onSessionRegistered: input.onSessionRegistered } : {}),
+      ...(input.keepPane ? { keepPane: input.keepPane, ...(input.sessionName ? { keepsBoundSessionName: true } : {}) } : {}) });
     if (!launchResult.ok) {
       // #3253: a refusal for the seat's limit says whether a retry may pass and why, also past this launcher.
       return { status: "failed", code: launchResult.code, error: launchResult.message,
@@ -3243,16 +3338,6 @@ export class PodRigInstantiator {
         .run("checkpoint_only", launchResult.session.id);
     } catch { /* best-effort */ }
 
-    const terminalRigLayers = this.rigStartupLayers(input.rigSpec, input.rigRoot, input.rigId);
-    const startup = resolveStartup({
-      specStartup: { files: [], actions: [] },
-      profileStartup: undefined,
-      rigCultureFile: terminalRigLayers.cultureFile,
-      rigStartup: terminalRigLayers.startup,
-      podStartup: input.pod.startup,
-      memberStartup: input.member.startup,
-      operatorStartup: undefined,
-    });
     const resolvedFiles = this.buildTerminalResolvedStartupFiles(terminalRigLayers, input.rigRoot, input.pod, input.member);
     const binding: NodeBinding = {
       id: launchResult.binding.id,

@@ -53,9 +53,9 @@ describe("queue create --return-route", () => {
     expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: conversation-3f2a9c1b7e44@kernel. This work's questions "
       + "and its seats' prompts (not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending,in-progress, and put "
-      + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' in front of your other queue commands for this work. Where the openrig plugin's "
-      + "hooks run, they bring these tasks by themselves. Elsewhere, where your app wakes you when a background command ends, start this wait "
-      + "in the background now, and again after you handle each task: until "
+      + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' in front of your other queue commands for this work. Where your app wakes you "
+      + "when a background command ends, start this wait in the background now, and again after you handle each task, with the openrig plugin "
+      + "too (its hooks check only for two hours after each Claude Code turn): until "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
   });
 
@@ -169,10 +169,33 @@ describe("queue create --return-route", () => {
     await run(respond("front@kernel"), []);
     expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: front@kernel. This work's questions and its seats' prompts "
       + "(not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
-      + "OPENRIG_SESSION_NAME='front@kernel' rig queue list --owned --state pending,in-progress. Where the openrig plugin's hooks run, they "
-      + "bring these tasks by themselves. Elsewhere, where your app wakes you when a background command ends, start this wait in the background "
-      + "now, and again after you handle each task: until OPENRIG_SESSION_NAME='front@kernel' "
+      + "OPENRIG_SESSION_NAME='front@kernel' rig queue list --owned --state pending,in-progress. Where your app wakes you when a background "
+      + "command ends, start this wait in the background now, and again after you handle each task, with the openrig plugin too (its hooks "
+      + "check only for two hours after each Claude Code turn): until OPENRIG_SESSION_NAME='front@kernel' "
       + "rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
+  });
+
+  it("prints a host-qualified return route for a parked create", async () => {
+    const d: QueueDeps = {
+      lifecycleDeps: { readFile: () => null, exists: () => false, fetch: async () => ({ ok: true }) } as QueueDeps["lifecycleDeps"],
+      clientFactory: () => ({
+        post: async (_url: string, body: Record<string, unknown>) => {
+          posted.push(body);
+          return { status: 201, data: {
+            qitemId: String(body.qitemId), sourceSession: "front@kernel@host-a", destinationSession: body.destinationSession,
+            state: "blocked", blockedOn: "external:deploy", body: body.body, parkWarning: null,
+            returnRoute: "front@kernel@host-a", returnRouteBasis: "caller",
+          } };
+        },
+      }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
+    };
+    process.env.OPENRIG_SESSION_NAME = "front@kernel";
+    await create(d, ["--return-route", "front@kernel@host-a", "--blocked-on", "external:deploy", "--host", "host-b"]);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({ returnRoute: "front@kernel@host-a", blockedOn: "external:deploy", nudge: false });
+    expect(stderr.filter(line => line.startsWith("Return route: "))).toEqual(["Return route: front@kernel@host-a is recorded with this work. It names a "
+      + "conversation on another host, and the work's host sends prompts only to a route on its own host: this work's questions and its seats' "
+      + "prompts follow their usual path."]);
   });
 
   it("a local create whose named route is a registered person's prints the daemon's reason and no route line", async () => {

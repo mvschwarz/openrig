@@ -16,10 +16,15 @@ When your hub is an account's network, enroll this daemon once with the one-time
 seats by name:
 
 ```bash
-rig network enroll <code> --site <site URL>
+rig network enroll <code> --site <site URL>          # or --code-file <path>, or --code-stdin
 rig network connect <seat> --as <name>
 ```
 
+- To keep the code out of your shell history and the process list, give it with `--code-file <path>` (a regular file;
+  surrounding whitespace is trimmed) or `--code-stdin` (for example, piped from a password manager) instead of as the
+  argument. Use exactly one of the three. The code is read by the `rig` command and sent to the daemon in the request,
+  never on another command line. A file or input that can't be read, or is empty, stops the enroll; nothing else is
+  tried. Standard input is read only with `--code-stdin`.
 - `enroll` trades the code, with this daemon's host id, for an installation key. The key is stored like a participant's
   token, under `<OpenRig home>/network-secrets/<installation>/key.json`, and is never returned or shown. A refused
   code says why; get a new one from the account page. If the account doesn't answer,
@@ -108,6 +113,20 @@ a deadline of 60 seconds, so one slow hub doesn't hold the others. With no activ
      or `denied`), or failed when the local item failed. A close with no resolution sends the closer's own note on that
      close, or "Closed without a stated result." No other note on the item is sent.
 
+   A stage note goes out only while it's still true. An item the seat picked up before its queued note went out gets
+   the pickup note alone, and one that finished before its notes went out gets only its result.
+3. Under a backlog, reporting keeps pace with intake. A pass reports up to twice as many items as it can take, results
+   first, then pickups, then queued notes, so finished work doesn't sit behind work still open and the hub doesn't show
+   it in progress. An item handed on here, once or along a chain of handoffs, whose last item is still open waits its
+   turn with the open items, and comes first again once that last item finishes. Taking new work stops at half the
+   pass's deadline. Reporting starts no new receipt after three quarters of the deadline, leaving the rest for a
+   later pass. An in-flight hub call can still reach the pass's deadline.
+4. When an OpenRig hub's stuck sweep finds an item this participant holds with no change for a while, it files a finding
+   addressed to the participant. The connector answers that finding on the hub from the local item (queued, picked up,
+   or finished here, or that its result stayed here because the hub item was closed elsewhere first) and doesn't queue it
+   for the seat. If the hub refuses the close and it cannot be confirmed, the finding is taken as ordinary work.
+   A finding about anything else is also taken like any other item.
+
 To answer, close the local item with your result:
 
 ```bash
@@ -142,6 +161,31 @@ rig network request [binding-or-seat] <peer> --id <request-id> --body-file <path
 
 Leave out the binding or seat to use your own seat, so a connected seat can type `rig network peers`. With one
 argument, `request` reads it as the peer. Run outside a seat, both still need it.
+
+To ask the original requester of imported network work, use its **local work id**:
+
+```bash
+rig network request [binding-or-seat] --requester-of <work-id> --id <question-id> --body-file <path>
+```
+
+This mode excludes a peer argument. It is available only when the hub advertises `requesterOf` in
+`rig_queue_create`'s input schema. Otherwise it reports `requester_question_unsupported` and writes no question,
+receipt or wait; it never falls back to a copied requester name. A supporting hub pins the question to the original
+source connection before writing it. An unreachable original requester is reported as `requester_unreachable`.
+
+If the hub stops advertising support before a deferred create, the question stays open and the work stays blocked;
+cancel the question to release the work. Recovering an existing question never replaces a later dependency selected by the owner.
+
+The same local work waits on the question receipt. The connector reports this explicit relation to the hub after
+confirming the question. Other local dependencies and progress notes stay private. The question's terminal outcome
+returns through its receipt and releases the local work to pending through the queue's ordinary dependency handling;
+a failure, refusal or cancellation is an outcome to read, never approval. The hub preserves its work's pre-wait state
+and pickup. If an outbound request is waiting remotely, its local receipt and any local work blocked on it carry
+`networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids. `observedAt`
+names the last successful observation, not a promise that the hub is reachable now.
+
+A person decision must come from the person through an available person/UI route. This Core path alone does not
+supply that route. On hubs without requester-question support, keep the work open and report the limit.
 
 `peers` lists the seats and members the hub lets the participant address, as the hub's `rig_team` answers for the
 participant's rig. `request` sends one request to a peer, named as `peers` lists it:

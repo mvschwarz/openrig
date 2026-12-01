@@ -93,6 +93,20 @@ function explainInterval(job: WatchdogJob, dueMs: number | null, nowMs: number):
     (dueMs <= nowMs ? "; that time has passed, so the scheduler evaluates it on its next pass." : ".");
 }
 
+/** How an active job whose stored spec can't be used is put right: a spec update where `updateWatchdogJob` accepts one
+ *  (the same rules, in the same order), and otherwise the route that's open to that job. */
+export function watchdogSpecRepair(job: WatchdogJob): string {
+  const id = job.jobId;
+  if ((job.registeredBySession === DAEMON_REGISTRANT || !UPDATABLE_POLICIES.has(job.policy)) && job.policy !== PARKED_OWNER_POLICY_NAME) {
+    return `The daemon owns this job, so it can't be edited; rig watchdog stop ${id} stops it`;
+  }
+  if (isQueueWait(job.specYaml)) return `It's a queue wait, whose spec the queue writes; rig watchdog stop ${id} stops it`;
+  if (job.policy === "context-usage-threshold") {
+    return `Its spec can't be replaced in place; stop it with rig watchdog stop ${id} and register it again with rig watchdog register`;
+  }
+  return `Fix it with: rig watchdog update ${id} --spec <file>`;
+}
+
 /**
  * Change an active watchdog job's interval, spec or message in place. The job is rewritten through the existing
  * schedule writer (`updateInPlace`) with its stored last evaluation passed back unchanged, so nothing about when it last ran is

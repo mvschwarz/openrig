@@ -1,3 +1,4 @@
+import { SessionRegistry } from "./session-registry.js";
 import { resolveEscalationOwner, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { isTypedGateBlocker } from "./queue-blocker.js";
 import type Database from "better-sqlite3";
@@ -9,31 +10,15 @@ import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isRosterReadyNotice } from "./roster-ready-notice.js";
+import { reusedStatement } from "../db/reused-statement.js";
 
 export type WaitingActivityReader = (session: string) => Pick<ArbitratedSeatState, "activity" | "needsInput" | "decidedBy" | "backgroundWork"> | null;
 
 /** A blocked row's backstop when no live timer or watchdog is armed and its blocker isn't a row that can finish. */
 export const NO_TIMED_BACKSTOP = "UNVERIFIED: no timed backstop";
 
-/** This module's statements, prepared once per connection and reused. Preparing parses and plans the SQL every time,
- *  and these few fixed texts run on every waiting view, sweep and ladder read. A prepared statement still reads the
- *  current data each time it runs, and SQLite re-prepares it itself after a schema change, so reuse changes no result.
- *  Keyed by the connection, so they go with it, and by SQL text from this module's fixed set, capped as a backstop. */
-const REUSED_STATEMENT_CAP = 32;
-const reusedStatements = new WeakMap<Database.Database, Map<string, Database.Statement>>();
-export function reusedStatement(db: Database.Database, sql: string): Database.Statement {
-  let byText = reusedStatements.get(db);
-  if (!byText) {
-    byText = new Map();
-    reusedStatements.set(db, byText);
-  }
-  let statement = byText.get(sql);
-  if (!statement) {
-    statement = db.prepare(sql);
-    if (byText.size < REUSED_STATEMENT_CAP) byText.set(sql, statement);
-  }
-  return statement;
-}
+// This module's statements are prepared once per connection and reused (`db/reused-statement.ts`).
+export { reusedStatement };
 
 /** Keep both reads' meaning identical. Compare with the immediately preceding row, including fired wakes,
  * before excluding bookkeeping. The existing (qitem_id, transition_id) index serves both newest-first reads
@@ -57,6 +42,19 @@ export function lastMeaningfulTransition(db: Database.Database, id: string): { i
     WHERE t.qitem_id = ? AND ${meaningfulTransitionPredicate(hasWakes)}
     ORDER BY t.transition_id DESC LIMIT 1`).get(id) as { transition_id: number; ts: string } | undefined;
   return row ? { id: row.transition_id, at: row.ts } : null;
+}
+
+/** When this session last read its own pending queue, as the list route records it (queue_inbox_checkins): availability,
+ *  never a receipt or pickup of any row. None recorded, or a record that can't be read, is null. */
+export function lastInboxCheckInAt(db: Database.Database, session: string): string | null {
+  try {
+    // The list route records its sender spelling, which can be a current alias of the row's destination. Use the same
+    // equivalence as QueueRepository.lastInboxCheckIn; a reused physical name must not lend another occupant its grace.
+    const names = [...new Set([session, ...new SessionRegistry(db).sessionAddresses(session)])];
+    const row = reusedStatement(db, `SELECT MAX(checked_at) AS at FROM queue_inbox_checkins WHERE session IN (${names.map(() => "?").join(",")})`)
+      .get(...names) as { at: string | null } | undefined;
+    return row?.at ?? null;
+  } catch { return null; }
 }
 
 /** lastMeaningfulTransition for many rows in one read: one indexed newest-first lookup per requested id.
@@ -152,12 +150,21 @@ function sweepSeconds(): number {
   } catch { return 300; }
 }
 
+/** A hub's observed wait, already projected for this network participant. Receipts contain no question text. */
+export interface NetworkWait {
+  kind: "requester-question" | "another-request";
+  hubQitemId: string | null;
+  localQitemId: string | null;
+  blockerState: string | null;
+  observedAt: string;
+}
+
 export interface WaitingView {
   obligation: string;
   owner: string;
   state: string;
   actionableSince: string | null;
-  blocker: { ref: string; owner: string | null; state: string | null } | null;
+  blocker: { ref: string; owner: string | null; state: string | null; networkWait?: NetworkWait } | null;
   lastMeaningfulChange: { id: number; at: string } | null;
   liveness: { subject: string; activity: string; needsInput: { count: number; reason: string | null }; confidence: "oracle" | "unknown" };
   nextBackstop: { owner: string; mechanism: string; dueAt: string | null; intervalSeconds: number | null; suspendedUntil?: string; recovery?: { qitemId: string; state: string }; note?: string;

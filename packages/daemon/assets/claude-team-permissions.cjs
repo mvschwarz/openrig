@@ -207,6 +207,27 @@ function helpOnly(tokens, prefixLength) {
     && args.slice(0, help).every(t => !t.value.startsWith("-"));
 }
 
+// A lifecycle command's read-only form (LIFECYCLE_READ_FLAGS): its read flag among literal arguments, before any `--`,
+// with no `--` before the subcommand, and not where an option before it could take it as a value. It only shows a plan
+// or a state, so, like help, it doesn't ask.
+function readOnly(tokens, prefix, prefixLength) {
+  const form = require("./claude-permission-policies.cjs").LIFECYCLE_READ_FLAGS[prefix.slice(1).join(" ")];
+  if (!form || tokens.slice(1, prefixLength).some(t => t.value === "--")) return false;
+  const args = tokens.slice(prefixLength);
+  if (!args.every(t => t.literal)) return false;
+  const end = args.findIndex(t => t.value === "--");
+  const scan = end === -1 ? args : args.slice(0, end);
+  for (let i = 0; i < scan.length; i++) {
+    const value = scan[i].value;
+    if (value === form.read) return true;
+    // A joined value is already consumed. A declared boolean consumes nothing;
+    // other options take the next word, even when that word looks like a flag.
+    // A lone `-` is an operand, as commander reads it (an option is longer than one character).
+    if (value.length > 1 && value.startsWith("-") && !value.includes("=") && !form.flags.includes(value)) i++;
+  }
+  return false;
+}
+
 function decide(command, policy, depth = 0) {
   if (depth > 4) return undefined;
   const { main, expanding } = splitHeredocs(command);
@@ -232,7 +253,7 @@ function decide(command, policy, depth = 0) {
       const tokens = normalize(command.slice(i));
       for (const prefix of asks) {
         const end = prefixEnd(tokens, prefix);
-        if (end !== undefined && !helpOnly(tokens, end)) return "ask";
+        if (end !== undefined && !helpOnly(tokens, end) && !readOnly(tokens, prefix, end)) return "ask";
       }
     }
   }

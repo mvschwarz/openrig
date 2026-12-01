@@ -53,6 +53,19 @@ describe("addProgressRow", () => {
     expect(content).toContain("# Progress — Example Slice");
   });
 
+  it.each(["Acceptance", "Rail"])("keeps CRLF when adding to %s", (section) => {
+    const opts = { section, text: "Reviewed", status: "done" } as const;
+    const crlf = SCAFFOLD.replaceAll("\n", "\r\n");
+    const expected = addProgressRow(SCAFFOLD, opts).content.replaceAll("\n", "\r\n");
+    expect(addProgressRow(crlf, opts).content).toBe(expected);
+  });
+
+  it("leaves existing mixed line endings in place", () => {
+    const source = "# Progress\r\n## Rail\n- [ ] Existing\n\n## Notes\r\n";
+    const { content } = addProgressRow(source, { section: "Rail", text: "Reviewed", status: "done" });
+    expect(content).toBe(source.replace("Existing\n", "Existing\n- [x] Reviewed\n"));
+  });
+
   it("writes the done/blocked indicators from --status", () => {
     const done = addProgressRow(SCAFFOLD, { section: "Acceptance", text: "Shipped", status: "done" });
     expect(done.content).toContain("- [x] Shipped");

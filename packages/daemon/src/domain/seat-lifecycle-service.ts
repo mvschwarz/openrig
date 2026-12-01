@@ -10,6 +10,7 @@ import { parseTerminalPolicy, TerminalPolicyRefusal, TerminalPolicyStore, type T
 import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
 import type { CurrentModelReader } from "./model-divergence/current-model-reader.js";
 import type Database from "better-sqlite3";
+import { clearStartupTextOverride, editSavedStartupText, inspectSavedStartupText, type StartupTextLayer } from "./seat-startup-text.js";
 import type { RigRepository } from "./rig-repository.js";
 import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import type { SessionRegistry } from "./session-registry.js";
@@ -129,6 +130,7 @@ export interface SeatLifecycleDeps {
   readProcessCensus?: () => Promise<ProcessTableCensus>;
   nodeLauncher?: NodeLauncher;
   startupOrchestrator?: StartupOrchestrator;
+  inspectStartupActions?: (rigId: string, nodeId: string) => Promise<import("./types.js").StartupAction[] | null>;
   /** Arms the seat's continuity notice (its `managed-compaction` or `apprentice-handover` jobs) for the occupant a fresh launch just
    *  started, reconciled by the seat's stable address. Resolves to a warning to report, or null. A failure never fails the launch. */
   armContinuity?: (rigId: string, nodeId: string) => Promise<string | null>;
@@ -388,6 +390,7 @@ export interface ParsedStartupContext {
 
 export class SeatLifecycleService {
   private readonly db: Database.Database;
+  private readonly inspectStartupActions: SeatLifecycleDeps["inspectStartupActions"];
   private readonly rigRepo: RigRepository;
   private readonly sessionRegistry: SessionRegistry;
   private readonly eventBus: EventBus;
@@ -413,6 +416,7 @@ export class SeatLifecycleService {
     if (deps.db !== deps.sessionRegistry.db) throw new Error("SeatLifecycleService: sessionRegistry must share the same db handle");
     if (deps.db !== deps.eventBus.db) throw new Error("SeatLifecycleService: eventBus must share the same db handle");
     this.db = deps.db;
+    this.inspectStartupActions = deps.inspectStartupActions;
     this.rigRepo = deps.rigRepo;
     this.sessionRegistry = deps.sessionRegistry;
     this.eventBus = deps.eventBus;
@@ -1060,7 +1064,8 @@ export class SeatLifecycleService {
               nodeId: seat.nodeId, from, to, actor: input.actor.trim(), reason: input.reason.trim(), effect: "future_launches_only" });
           }
           return { ok: true as const, seat, from, to, changed,
-            effect: "Rules apply at the next separately authorized managed launch or resume. The current process, permission mode and history are unchanged. Older readers may ignore these rules; check rollback compatibility and preserve restrictions before downgrading." };
+            effect: "Rules apply at the next separately authorized managed launch or resume. The current process, permission mode and history are unchanged. Older readers may ignore these rules; check rollback compatibility and preserve restrictions before downgrading."
+              + (to.ask ? " An older OpenRig without ask rules refuses to launch a seat whose rules include ask. Before downgrading, record this seat's rules without ask with the same command; this audit keeps the asks." : "") };
         })();
         if (persisted) this.eventBus.notifySubscribers(persisted);
         return result;
@@ -1303,9 +1308,11 @@ export class SeatLifecycleService {
   }
 
   /** Stop one managed seat; an explicit expected tuple activates strict identity checks. `recheck` (in-process only, with
-   *  `expected`) is the caller's own refusal, run at the final step before each effect, after the liveness probe. */
+   *  `expected`) is the caller's own refusal, run at the final step before each effect, after the liveness probe.
+   *  `retryable` (in-process only, with `expected`; a seat pool's own stop) puts this stop's request back after a failure
+   *  proven to have had no effect also when the session was already exited, so the caller can try again. */
   async stopSeat(input: {
-    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null;
+    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null; retryable?: boolean;
   }): Promise<StopSeatResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -1356,7 +1363,7 @@ export class SeatLifecycleService {
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
   private async stopSeatChecked(
-    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null }, expected: StopPrecondition,
+    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null; retryable?: boolean }, expected: StopPrecondition,
   ): Promise<StopSeatResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (!guard) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard." };
@@ -1393,7 +1400,7 @@ export class SeatLifecycleService {
         }
         const recheck = input.recheck;
         return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
-          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}) });
+          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}), ...(input.retryable ? { retryable: true } : {}) });
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -2073,6 +2080,7 @@ export class SeatLifecycleService {
       plan: startup.plan,
       resolvedStartupFiles: startup.resolvedStartupFiles,
       startupActions: startup.startupActions,
+      startupActionsSource: "saved",
       isRestore: false,
       refreshClaudeFragments: true,
       includeDurableObligations: true,
@@ -2349,7 +2357,9 @@ export class SeatLifecycleService {
     recordStopIntent: boolean,
     checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
       /** Fresh evidence observed right before each effect, after the adapter's own reads; the selection follows it. */
-      prove?: () => Promise<SeatRefusal | null> },
+      prove?: () => Promise<SeatRefusal | null>;
+      /** A seat pool's own stop: a request with no effect goes back whatever the row's status, while it carries this attempt. */
+      retryable?: boolean },
   ): Promise<StopSeatResult> {
     const seat = this.describe(resolved);
     const refuse = (refusal: SeatRefusal): never => { throw Object.assign(new Error(refusal.message), { code: refusal.code }); };
@@ -2366,8 +2376,9 @@ export class SeatLifecycleService {
     const target = binding?.attachmentType === "tmux" && binding.tmuxSession === session.session_name && binding.tmuxPane
       ? { session: session.session_name, pane: binding.tmuxPane, nodeId: resolved.nodeId } : null;
     const standbyPane = target ? await this.tmuxAdapter.standbyPaneIdentity(target, false) : null;
-    if (standby && (!standbyPane || !this.db.prepare(`SELECT 1 FROM sessions WHERE id = ?
-      AND restore_policy = 'resume_if_possible' AND length(trim(resume_token)) > 0 AND resume_type <> 'none'`).get(session.id))) {
+    if (standby && (!standbyPane || !this.db.prepare(`SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.id = ?
+      AND COALESCE(n.restore_policy, s.restore_policy, 'resume_if_possible') = 'resume_if_possible'
+      AND length(trim(s.resume_token)) > 0 AND s.resume_type <> 'none'`).get(session.id))) {
       return { ok: false, code: "selection_changed", message: "Standby requires the exact bound pane and a resumable conversation." };
     }
     // #2940: a supported stop records its request durably before the first step that stops anything, after the target
@@ -2386,8 +2397,10 @@ export class SeatLifecycleService {
     }
     // Only a failure proven to have had no effect (nothing was detached or killed) puts back this attempt's request. The
     // revert is refused when the row changed meanwhile (another stop recorded its own attempt, or confirmed one): that
-    // request stays recorded, and the result says so.
-    const undoRequest = () => !request || this.sessionRegistry.revertStopRequest(session.id, request.attemptId, request.prev);
+    // request stays recorded, and the result says so. A seat pool's own stop (`retryable`) puts it back whatever the row's
+    // status, an already exited one included, so the pool can try again.
+    const undoRequest = () => !request || this.sessionRegistry.revertStopRequest(session.id, request.attemptId, request.prev,
+      checked?.retryable ? { retryable: true } : undefined);
     const keptNote = " The stop request stays recorded: the row changed meanwhile, so this attempt's request couldn't be put back.";
     const kill = target && standbyPane
       ? await this.stopStandbyPane(target, standbyPane, beforeEffect)
@@ -2404,7 +2417,11 @@ export class SeatLifecycleService {
         const kept = !partialEffect && !undoRequest();
         return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
       }
-      if (!partialEffect && kill.code !== "session_not_found") {
+      // A seat pool's own stop that found the session already gone before any effect had no effect either: its request
+      // goes back too. The absence is reported as `tmux_probe_failed` on purpose, not as a confirmed absence: tmux's
+      // "no server running" also reads as session_not_found here, and the pool's next evaluation confirms the absence
+      // with its own liveness probe.
+      if (!partialEffect && (kill.code !== "session_not_found" || checked.retryable)) {
         const kept = !undoRequest();
         return { ok: false, code: "tmux_probe_failed", message: `${kill.message}${kept ? keptNote : ""}` };
       }
@@ -2834,6 +2851,26 @@ export class SeatLifecycleService {
   private claimedRoutes(seat: SeatDescriptor, sessionName: string): string {
     return claimedSessionRoutes(seat.rigName, sessionName,
       seatProcessOwner(resolveSeatKind(this.sessionRegistry.getBindingForNode(seat.nodeId)?.attachmentType)) === "external");
+  }
+
+  async setStartupText(input: { seatRef: string; inspect?: boolean; clearOverride?: boolean; overrideIndex?: unknown; layer: unknown; recipeIndex: unknown; contextIndex: unknown; value: unknown; expectedRevision?: unknown }): Promise<ReturnType<typeof editSavedStartupText> | ReturnType<typeof inspectSavedStartupText> | ReturnType<typeof clearStartupTextOverride> | SeatRefusal | { ok: false; code: string; message: string }> {
+    if (!input.inspect && ((!input.clearOverride && (!(["rig", "pod", "member", "context"] as unknown[]).includes(input.layer)
+      || !Number.isInteger(input.recipeIndex) || (input.recipeIndex as number) < 0 || typeof input.value !== "string" || !input.value))
+      || (input.clearOverride && input.overrideIndex !== undefined ? !Number.isInteger(input.overrideIndex) || (input.overrideIndex as number) < 0 : !Number.isInteger(input.contextIndex) || (input.contextIndex as number) < 0)
+      || (input.expectedRevision !== undefined && (typeof input.expectedRevision !== "string" || !input.expectedRevision)))) {
+      return { ok: false as const, code: "invalid_startup_text", message: "Supply a layer, two nonnegative action indexes, nonempty text, and an expected revision when applying." };
+    }
+    const resolved = this.resolveSeat(input.seatRef);
+    if ("code" in resolved) return resolved;
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (guard && !guard.ownsLifecycle(resolved.nodeId)) return guard.lifecycle([resolved.nodeId], () => this.setStartupText(input));
+    if (input.inspect) return inspectSavedStartupText(this.db, resolved.nodeId, resolved.entry.logicalId,
+      await this.inspectStartupActions?.(resolved.entry.rigId, resolved.nodeId));
+    if (input.clearOverride) return clearStartupTextOverride(this.db, { nodeId: resolved.nodeId, logicalId: resolved.entry.logicalId,
+      contextIndex: input.contextIndex as number, ...(typeof input.overrideIndex === "number" ? { overrideIndex: input.overrideIndex } : {}), ...(typeof input.expectedRevision === "string" ? { expectedRevision: input.expectedRevision } : {}) });
+    return editSavedStartupText(this.db, { nodeId: resolved.nodeId, logicalId: resolved.entry.logicalId,
+      layer: input.layer as StartupTextLayer, recipeIndex: input.recipeIndex as number, contextIndex: input.contextIndex as number,
+      value: input.value as string, ...(typeof input.expectedRevision === "string" ? { expectedRevision: input.expectedRevision } : {}) });
   }
 
   private describe(resolved: ResolvedSeat): SeatDescriptor {

@@ -41,7 +41,7 @@ interface EligibleSession {
 }
 
 interface ClaudeContextProvisioner {
-  ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+  ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   checkReady?(binding: NodeBinding, options?: ReadinessOptions): Promise<ReadinessResult>;
 }
 
@@ -320,6 +320,7 @@ export class ContextMonitor {
     // Claude-specific collector config into the stub's cwd.
     if (session.runtime === "claude-code") {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId: session.node_id,
         cwd: session.cwd ?? undefined,
         tmuxSession: session.session_name,
       });

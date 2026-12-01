@@ -9,7 +9,8 @@
 // again that the seat is still opted in, that a row was queued for the arm's own occupant, and that the guard doesn't hold
 // it now; a row the bridge can't deliver goes to typed delivery, where the guard decides. A waiter's ack records that it
 // handed the message to Claude's hook, not that Claude read or acted on it. A seat whose bridge has no live arm (never
-// armed, expired, its waiter gone, or a turn past its bound) gets today's typed delivery, with a warning.
+// armed, expired, its waiter gone, or a turn past its bound) gets today's typed delivery, with a warning; a person's
+// turn its waiter expired during still waits for its Stop, within the turn bound.
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
@@ -201,14 +202,29 @@ export class HookBridge {
   }
 
   /** Whether the bridge can take a message now: a waiter polled within the bound and its seat is idle or its turn is
-   *  within the turn bound; or no waiter polls and the seat is in a turn the bridge waits on, within the turn bound. */
+   *  within the turn bound; or no waiter polls and the seat is in a turn the bridge waits on, within the turn bound: its
+   *  own wake's turn, one running when the daemon restarted, or a person's turn its armed waiter expired during. */
   live(nodeId: string): boolean {
     const seat = this.seats.get(nodeId);
     if (!seat) return false;
     const now = this.now();
     const turnWithinBound = now - seat.turnSince < HOOK_BRIDGE_TURN_BOUND_MS;
     if (seat.arm && now - seat.arm.lastPollAt < HOOK_BRIDGE_LIVE_BOUND_MS && (seat.turn === "idle" || turnWithinBound)) return true;
-    return (seat.turn === "woken" || seat.turn === "unknown") && turnWithinBound;
+    if ((seat.turn === "woken" || seat.turn === "unknown") && turnWithinBound) return true;
+    // A person's turn UserPromptSubmit recorded on an opted-in seat isn't handed to typing when the waiter that was armed
+    // for it expires mid-turn: the turn's Stop arms a new waiter, which delivers at the boundary (#3270). The bound still
+    // counts from the turn's start, so with no Stop the fallback types at the bound. `expiredAt` is set only while no
+    // waiter has armed since the expiry; a turn that began after it, or in the same millisecond (which can't be ordered),
+    // or an idle seat's expiry, is typed as before.
+    return turnWithinBound && this.expiredUserTurnDeadline(nodeId) !== null;
+  }
+
+  /** The original deadline of an opted-in user turn whose armed waiter expired. */
+  private expiredUserTurnDeadline(nodeId: string): number | null {
+    const seat = this.seats.get(nodeId);
+    if (!seat || seat.turn !== "user" || seat.expiredAt === null || seat.turnSince >= seat.expiredAt) return null;
+    const pref = this.preference(nodeId);
+    return pref?.desired === true && pref.armedGeneration !== null ? seat.turnSince + HOOK_BRIDGE_TURN_BOUND_MS : null;
   }
 
   /** Why the bridge can't take a message now, for the fallback's warning. */
@@ -336,6 +352,7 @@ export class HookBridge {
     for (const { node_id: nodeId } of rows) {
       const generation = this.preference(nodeId)?.armedGeneration ?? null;
       const live = this.live(nodeId);
+      const turnDeadline = live ? null : this.expiredUserTurnDeadline(nodeId);
       const ids: string[] = [];
       let reason: string | null = null;
       for (const row of this.current(nodeId)) {
@@ -343,7 +360,9 @@ export class HookBridge {
         // notice) passes it, in its own order, as on the typed path.
         if (this.drainHolds(row)) continue;
         const why = this.undeliverable(nodeId, row, generation);
-        const stale = !live && this.now() - Date.parse(row.queuedAt) >= HOOK_BRIDGE_LIVE_BOUND_MS;
+        // A message admitted just before this turn's deadline must not add another live-bound wait after it.
+        const stale = !live && ((turnDeadline !== null && this.now() >= turnDeadline)
+          || this.now() - Date.parse(row.queuedAt) >= HOOK_BRIDGE_LIVE_BOUND_MS);
         if (!why && !stale) break; // keep send order: what's behind a deliverable row waits with it
         ids.push(row.outboxId);
         reason ??= why ?? this.unavailable(nodeId);

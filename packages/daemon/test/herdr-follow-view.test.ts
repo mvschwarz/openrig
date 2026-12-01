@@ -14,6 +14,8 @@ import { codexTwoRowComposer } from "./fixtures/codex-two-row-composer.js";
 import { tileAttachArgv078, tileAttachArgv079, tileAttachArgv0710 } from "../src/domain/terminal/earlier-tile-attach.js";
 import { pinnedTileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { pinnedTileAttachArgv0723 } from "../src/domain/terminal/earlier-tile-attach-0723.js";
+import { pinnedTileAttachArgv0724 } from "../src/domain/terminal/earlier-tile-attach-0724.js";
+import { pinnedTileAttachArgv0726 } from "../src/domain/terminal/earlier-tile-attach-0726.js";
 
 const roots: string[] = [];
 afterEach(() => { vi.useRealTimers(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -76,7 +78,7 @@ function fixture(platform: NodeJS.Platform = "linux", status = {}) {
         // The shared composer produces one wrapper per actual seat.
         const command = args[3]!.startsWith("/bin/sh ") ? readFileSync(args[3]!.slice(9, -1), "utf8") : args[3]!;
         const seat = ["a", "b", "c", "d"].find(s => command.includes(`'${s}'`))!;
-        selected.argv = ["/usr/bin/tmux", "-S", "/tmp/follow-seats.sock", "attach", "-f", "ignore-size", "-t", `$${seat}`];
+        selected.argv = ["/usr/bin/tmux", "-S", "/tmp/follow-seats.sock", "-u", "attach", "-f", "ignore-size", "-t", `$${seat}`];
       }
       return "";
     }
@@ -125,7 +127,7 @@ function fixture(platform: NodeJS.Platform = "linux", status = {}) {
     delayStrip: (ms: number) => { stripReadyAt = Date.now() + ms; },
     failViewerRun: () => { failedViewerRun = true; },
     failProcessRead: () => { failedProcessRead = true; },
-    confirmViewer: (seat: string) => { const entry = JSON.parse(readFileSync(journal(), "utf8")).entries[JSON.stringify(["self", seat])]; panes.get(entry.pane.pane_id)!.argv = ["/usr/bin/tmux", "-S", "/tmp/follow-seats.sock", "attach", "-f", "ignore-size", "-t", `$${seat}`]; },
+    confirmViewer: (seat: string) => { const entry = JSON.parse(readFileSync(journal(), "utf8")).entries[JSON.stringify(["self", seat])]; panes.get(entry.pane.pane_id)!.argv = ["/usr/bin/tmux", "-S", "/tmp/follow-seats.sock", "-u", "attach", "-f", "ignore-size", "-t", `$${seat}`]; },
     hideViewers: () => { hideViewers = true; }, advance: (ms: number) => { clock += ms; },
     loseCreate: () => { lostCreate = true; }, loseClose: () => { lostClose = true; }, failReads: () => { readsFailed = true; },
     failGet: (paneId: string) => { failedGets.add(paneId); },
@@ -698,7 +700,7 @@ it("keeps a real empty mission workspace enabled through Core with a mission wai
 describe("follow views kept from an earlier release", () => {
   const quote = (s: string) => "'" + s.replace(/'/g, "'\"'\"'") + "'";
   it.each([["0.7.10", tileAttachArgv0710], ["0.7.9", tileAttachArgv079], ["0.7.8", tileAttachArgv078]] as const)(
-    "a kept %s follow view reuses sizing clients or names the explicit reopen step", async (_, make) => {
+    "a kept %s follow view names the explicit reopen step", async (_, make) => {
       const f = fixture(); expect(await f.follow()).toMatchObject({ ok: true, opened: ["a", "b", "c"] });
       // Rewrite the saved canvas and the viewer journal as that release left them.
       const earlier = (seat: string) => make("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat, false);
@@ -712,26 +714,21 @@ describe("follow views kept from an earlier release", () => {
       }
       writeFileSync(f.journal(), JSON.stringify(journal));
 
-      if (make !== tileAttachArgv0710) {
-        const before = f.calls.length;
-        expect(await f.follow(["a", "b", "c", "d"])).toMatchObject({ ok: false, following: { state: "retained" }, error: expect.stringContaining("Close only the owned Herdr viewer pane") });
-        expect(f.calls.slice(before).some(c => ["create", "split", "run", "close"].includes(c[1]!))).toBe(false);
-        expect(JSON.parse(readFileSync(canvasFile, "utf8")).tiles.map((t: { target: unknown }) => t.target)).toEqual(canvas.tiles.map((t: { target: unknown }) => t.target));
-        return; // An operator closes the old viewer and opens a fresh ordinary view; no live-client migration claim.
-      }
-      expect(await f.follow(["a", "b", "c", "d"])).toMatchObject({ ok: true, opened: ["a", "b", "c", "d"] });
-      await f.follow(["a", "b", "d"]); f.advance(4000);
-      expect(await f.follow(["a", "b", "d"])).toMatchObject({ ok: true, opened: ["a", "b", "d"] });
-      expect(f.calls.filter(c => c[1] === "close")).toHaveLength(1);
-      const current = task(["a", "b", "d"]).opened;
-      expect(JSON.parse(readFileSync(canvasFile, "utf8")).tiles.map((t: { target: { paneCommand: string } }) => t.target.paneCommand))
-        .toEqual(current.map(t => t.paneCommand));
+      const before = f.calls.length;
+      expect(await f.follow(["a", "b", "c", "d"])).toMatchObject({ ok: false, following: { state: "retained" }, error: expect.stringContaining("Close only the owned Herdr viewer pane") });
+      expect(f.calls.slice(before).some(c => ["create", "split", "run", "close"].includes(c[1]!))).toBe(false);
+      expect(JSON.parse(readFileSync(canvasFile, "utf8")).tiles.map((t: { target: unknown }) => t.target)).toEqual(canvas.tiles.map((t: { target: unknown }) => t.target));
+      // Closing the owned viewer and reopening is explicit; no live-client migration claim.
+
     });
 
   it.each([
     ["0.7.10 sizing", (seat: string) => tileAttachArgv0710("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat, false)],
     // 0.7.23's pinned tile, before its script gave the size back itself: still OpenRig's own, so it gets the same step.
     ["0.7.23 pinned", (seat: string) => pinnedTileAttachArgv0723("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat)],
+    // 0.7.24's pinned tile, before its script waited at start for a missing seat session.
+    ["0.7.24 pinned", (seat: string) => pinnedTileAttachArgv0724("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat)],
+    ["0.7.26 pinned", (seat: string) => pinnedTileAttachArgv0726("/usr/bin/tmux", ["-S", "/tmp/follow-seats.sock"], seat)],
   ] as const)("with Herdr's pinned tiles, a kept %s follow view is kept and names the explicit reopen step", async (_label, earlier) => {
     const f = fixture();
     f.setTransform(view => ({ ...view, opened: view.opened.map(p => {

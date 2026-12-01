@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { CALLER_SHAPED, createMcpServer, dropUnfilledSeat, mintUnknownSender, FRONT_DOOR_WORKFLOW, FRONT_DOOR_WORKFLOW_VERSION, MEMBER_WORKFLOW, MEMBER_WORKFLOW_VERSION, PLAIN_WORDING, type McpAccess, type UnfilledSeat } from "../src/mcp-server.js";
+import { CALLER_SHAPED, createMcpServer, dropUnfilledSeat, mintUnknownSender, FRONT_DOOR_MUST_REACH, FRONT_DOOR_WORKFLOW, FRONT_DOOR_WORKFLOW_VERSION, MEMBER_WORKFLOW, MEMBER_WORKFLOW_VERSION, PLAIN_WORDING, type McpAccess, type UnfilledSeat } from "../src/mcp-server.js";
 import { DaemonClient, DaemonConnectionError, senderIdentityHeaders, type DaemonResponse } from "../src/client.js";
 import type { HostRegistryLoadResult } from "../src/host-registry.js";
 import type { HostBindingsFile } from "../src/host-bindings.js";
@@ -433,6 +433,8 @@ describe("MCP Server", () => {
       expect(instructions).not.toContain(MEMBER_WORKFLOW);
       expect(instructions).not.toContain("without asking whether you may");
       for (const part of ["the person's to answer", "record only what the person tells you", "Never choose an answer for them", "exactly what the person typed in resolution, with no label"]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
+      // A decision under the person's instruction is recorded as that, never as their answer.
+      expect(FRONT_DOOR_WORKFLOW).toContain("say in resolution that you decided under their instruction, not that they answered");
       // Nothing wakes a plain chat, so its next turn is when it hears the team, whatever the person writes about. A
       // scheduled run in an app that asks before each call shows only "Needs your input" until the person approves.
       for (const part of ["start each of your turns by listing your items (rig_queue_list with owned set)", "whatever the person's message is about",
@@ -442,7 +444,13 @@ describe("MCP Server", () => {
       for (const gone of ["when they ask or come back", "by itself until then"]) expect(FRONT_DOOR_WORKFLOW).not.toContain(gone);
       // It hands the team the person's work, so which assistant they mean is theirs to say when several fit. Its list shows
       // team seats and connected assistants: only a running team seat picks a request up on its own.
-      expect(FRONT_DOOR_WORKFLOW).toContain(`${ASK_LISTED} ${ASK_RUNNING_PICKUP} ${ASK_CONNECTED_PICKUP} ${ASK_SENT_ANYWAY} ${ASK_GO_AHEAD} ${ASK_REMOVED_FACT}`);
+      // The front door says it in fewer words than an external connection does (it has to fit Claude Code's cut), with the same rules.
+      for (const part of ["Before sending to another assistant, list the team's members.",
+        "ask which, by their names from the list (like \"Sam's Claude\") or plain words from what it says (like \"the Claude chat agent\"), never an address, and never from your own history or memory",
+        "If the chosen one is detached or stopped, or a connected assistant with no check-in yet or overdue, say so and ask whether to send anyway.",
+        "If its person has left the team, don't send, even if your person insists: requests to it are closed unanswered",
+        "a running team seat, on its own; a connected assistant, as the list says (when its person asks it, or on its check-in schedule), or that's unknown, with no promised time; one sent to anyway, when it's back",
+        "If your person names one clearly, or says to send anyway to one that isn't connected, go ahead without asking again."]) expect(FRONT_DOOR_WORKFLOW).toContain(part);
       expect(FRONT_DOOR_WORKFLOW).not.toContain("<name>");
       // An agent told to say the words are the person's wrapped them as `The person's answer: "…"`, so the stored answer wasn't what they typed.
       expect(FRONT_DOOR_WORKFLOW).not.toContain("saying they're the person's");
@@ -466,6 +474,50 @@ describe("MCP Server", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  // The builder measured Claude Code's 4,096-character cut; 512/2,048 are conservative placement targets here,
+  // not live measurements of other clients. Main had 5,731 characters, with turn-start/approval/wake guidance past 4,096.
+  it("keeps the front door's must-reach lines inside their placement budgets and the whole inside 4096", async () => {
+    try {
+      vi.stubEnv("OPENRIG_SESSION_NAME", "claude-app@my-rig");
+      await setup({}, { frontDoor: true });
+      const instructions = mcpClient.getInstructions() ?? "";
+      expect(instructions.length).toBeLessThanOrEqual(4096);
+      expect(instructions.split("\n")[0]!.length).toBeLessThanOrEqual(512);
+      for (const [text, within] of [
+        ["start each of your turns by listing your items (rig_queue_list with owned set)", 512],
+        ["tell them once that an approval that lasts for OpenRig's read tools", 2048],
+        ["Offer a wake only where their app has one", 2048],
+        ["Claude Desktop enables phone push for scheduled tasks by default, and the task's chat card cannot change it.", 2048],
+        ["Don't promise that a wake will reach them by itself: once they've chosen such an approval, say a run can, not that it will.", 2048],
+        ["exactly what the person typed in resolution, with no label, quotation marks or words of your own", 4096],
+        ["Never choose an answer for them unless they told you outright to decide that kind of question", 4096],
+      ] as const) {
+        const at = instructions.indexOf(text);
+        expect(at, text).toBeGreaterThanOrEqual(0);
+        expect(at + text.length, text).toBeLessThanOrEqual(within);
+      }
+      await cleanup();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("conditions hook delivery on an address issued to this conversation", () => {
+    expect(FRONT_DOOR_WORKFLOW).toContain("addresses OpenRig issued to this conversation");
+  });
+
+  it("conditions both lasting approvals on the app offering them", () => {
+    const approvalLines = FRONT_DOOR_WORKFLOW.split(/(?<=\.)\s+/).filter(line =>
+      line.includes("an approval that lasts") || line.includes("approval that lasts across runs"));
+    expect(approvalLines).toHaveLength(2);
+    for (const line of approvalLines) expect(line).toContain("where the app offers one");
+  });
+
+  it("pins the front door's must-reach list to the lines the guard checks", () => {
+    expect(FRONT_DOOR_MUST_REACH.map((m) => m.within)).toEqual([512, 2048, 2048, 2048, 2048, 4096, 4096]);
+    for (const { text } of FRONT_DOOR_MUST_REACH) expect(FRONT_DOOR_WORKFLOW).toContain(text);
   });
 
   it("an empty or unfilled seat, as an app that doesn't fill in its settings passes it, is no seat: never the placeholder or an inherited seat", async () => {
@@ -947,11 +999,12 @@ describe("MCP Server", () => {
     // v2: the closure reason a finished item takes, and scope described from the grant, not the tool list.
     for (const part of ["closure reason no-follow-on", "a listed tool isn't access", "names the shared roots you may read"]) expect(MEMBER_WORKFLOW).toContain(part);
     // v3: an item titled "Checked on …" is OpenRig's check on other work, to act on, not a task to close.
-    expect(MEMBER_WORKFLOW_VERSION).toBe("member-workflow/v3");
+    // v4: requester questions use the imported work's route, never its copied sender name.
+    expect(MEMBER_WORKFLOW_VERSION).toBe("member-workflow/v4");
     expect(MEMBER_WORKFLOW).toContain("An item titled \"Checked on …\" is OpenRig's check on other work, not a task: act on the item it names, or the items it lists, and the check closes itself.");
     const doc = fs.readFileSync(new URL("../../../docs/reference/hosted-members.md", import.meta.url), "utf8");
     expect(doc).toContain(`> ${MEMBER_WORKFLOW}`);
-    for (const old of ["member-workflow/v1", "member-workflow/v2"]) expect(doc).not.toContain(old);
+    for (const old of ["member-workflow/v1", "member-workflow/v2", "member-workflow/v3"]) expect(doc).not.toContain(old);
     await cleanup();
   });
 
@@ -1028,6 +1081,12 @@ describe("MCP Server", () => {
     if (offered.has("rig_queue_create")) expect(instructions).toContain(`${ASK_LISTED} ${ASK_CONNECTED_PICKUP} ${ASK_GO_AHEAD} ${ASK_REMOVED_FACT}`);
     // A grant that can send and read back what it sent carries the retry rule; one that only works its inbox doesn't.
     expect(instructions.includes(RETRY_RULE)).toBe(offered.has("rig_queue_create"));
+    expect(instructions.includes("inputSchema.properties.requesterOf")).toBe(offered.has("rig_queue_create"));
+    if (offered.has("rig_queue_create")) {
+      expect(instructions).toContain("write no question or name-based fallback");
+      expect(instructions).toContain("A person address is not a blocker this scoped connection may name");
+      expect(instructions).toContain("canceled, denied or failed is not approval");
+    }
     await external.close();
     await server.close();
   });
@@ -2031,6 +2090,24 @@ describe("MCP host routing", () => {
     const create = box.calls.find((call) => call.path === "/api/queue/create");
     // The origin may qualify the seat; the agent it names is the caller's either way.
     expect(create?.headers["X-OpenRig-Session"]).toMatch(/^impl@team(@.+)?$/);
+  });
+
+  it("a remote queue_update note's advice names commands that reach the owner from here", async () => {
+    const remote = remoteMock();
+    const advice = (to: string) => `Recorded on qitem-remote's history. This note does not wake ops@devbox. If they need it now, `
+      + `send them a message or create a queue item addressed to them: rig send ops@devbox "<message>"${to}, or rig queue create `
+      + `--destination ops@devbox${to} --summary "<what they need>" --body-file <file>.`;
+    remote.post = vi.fn(async () => ({ status: 200, data: { qitemId: "qitem-remote", state: "in-progress",
+      advisories: [{ code: "note_without_wake", qitemId: "qitem-remote", owner: "ops@devbox", message: advice("") }] } }));
+    const result = await run(mockClient(), {
+      seat: "impl@team",
+      clientFactory: () => remote,
+      hostRegistryLoader: () => registryOf({ id: "unipc", transport: "http", url: "http://127.0.0.1:17433" }),
+      hostBindingsLoader: () => noBindings,
+    }, "rig_queue_update", { host: "unipc", qitemId: "qitem-remote", note: "the answer you asked for" });
+    expect(result.isError).toBeFalsy();
+    expect((result.structuredContent as { advisories?: unknown } | undefined)?.advisories).toEqual([
+      { code: "note_without_wake", qitemId: "qitem-remote", owner: "ops@devbox", host: "unipc", message: advice(" --host unipc") }]);
   });
 
   it("checks a landed same-id retry on the selected remote host before applying new-work backoff", async () => {

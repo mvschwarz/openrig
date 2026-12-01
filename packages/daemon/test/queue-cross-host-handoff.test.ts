@@ -16,7 +16,7 @@
 //   - /handoff closes the source `handed-off`; /handoff-and-complete closes
 //     it `done` — same choreography, one mechanism.
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { afterAll, beforeAll, describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
@@ -50,7 +50,8 @@ const REGISTRY: HostRegistry = {
     { id: "ssh-1", transport: "ssh", target: "x.local" },
   ],
 };
-process.env["MH3B"] = "remote-token";
+beforeAll(() => { vi.stubEnv("MH3B", "remote-token"); });
+afterAll(() => { vi.unstubAllEnvs(); });
 
 function jsonResponse(payload: unknown, status = 201): Response {
   return new Response(JSON.stringify(payload), {

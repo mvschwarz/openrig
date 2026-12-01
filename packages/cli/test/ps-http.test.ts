@@ -420,6 +420,13 @@ describe("rig ps --host HTTP", () => {
     await prog.parseAsync(["node", "rig", "ps", "--help"]).catch(() => {});
     expect(out).toContain("Exit codes:");
     expect(out).toContain("--rig names no rig");
+    // #4106: with --json, a daemon known not to answer is one coded error on stdout, not an empty result.
+    expect(out.replace(/\s+/g, " ")).toContain('Local daemon not running (with --json, one coded error on stdout: {"ok":false,"error":{...}})');
+    expect(out.replace(/\s+/g, " ")).toContain("2 Failed to fetch the rig list from the daemon");
+    expect(out.replace(/\s+/g, " ")).toContain("3 A partial result; the rest still prints. --nodes: a rig's seats couldn't be read");
+    expect(out.replace(/\s+/g, " ")).toContain("--all-hosts / --hosts: a host failed");
+    expect(out.replace(/\s+/g, " ")).toContain("--nodes through an HTTP --host");
+    expect(out.replace(/\s+/g, " ")).toContain("otherwise it prints [host=<id>] FAILED (<step>): <error>");
   });
 });
 

@@ -25,6 +25,9 @@ export const daemonStopping: Promise<void> = new Promise((resolve) => { markDaem
 // `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line, so a supervisor can tell a failed bind, which needs a
 // look before another start, from a crash. It skips the shutdown: no shutdown receipt and no recorded stop.
 export const DAEMON_LISTEN_FAILED_EXIT_CODE = 69;
+/** Set by `rig daemon start` in its child's environment: that launcher publishes daemon.json once it has verified the
+ *  child ready. A daemon run as the entry without it (a supervisor's foreground daemon) publishes its own (#4101). */
+export const DAEMON_STATE_BY_LAUNCHER_ENV = "OPENRIG_DAEMON_STATE_BY_LAUNCHER";
 /** The guidance for a held daemon port, shared by `rig daemon start` and the daemon's own listen-failure line. */
 export function occupiedPortGuidance(port: number): string {
   return `Address already in use (EADDRINUSE) on port ${port}. Inspect the listener before stopping it, or run 'rig daemon start --port <unused-port>'.`;

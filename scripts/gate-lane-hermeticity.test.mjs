@@ -5,13 +5,12 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import net from "node:net";
-import { tmpdir } from "node:os";
+import { WAITING_LEG, ownChild, tempDir } from "./owned-test-fixtures.mjs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,8 +26,8 @@ function git(root, ...args) {
   return execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 }
 
-function makeRepo({ lockEntries = true, dependencyRoot = "exact" } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "gate-hermeticity-"));
+function makeRepo(t, { lockEntries = true, dependencyRoot = "exact" } = {}) {
+  const root = tempDir(t, "gate-hermeticity-");
   write(join(root, ".gitignore"), "node_modules/\npackages/cli/daemon/\n");
   write(join(root, "package.json"), '{"private":true}\n');
   write(join(root, "packages/cli/index.js"), "export {};\n");
@@ -43,7 +42,7 @@ function makeRepo({ lockEntries = true, dependencyRoot = "exact" } = {}) {
   write(join(root, "package-lock.json"), `${JSON.stringify({ name: "fixture", lockfileVersion: 3, packages }, null, 2)}\n`);
 
   if (dependencyRoot === "symlink") {
-    const foreign = mkdtempSync(join(tmpdir(), "gate-hermeticity-root-"));
+    const foreign = tempDir(t, "gate-hermeticity-root-");
     mkdirSync(join(foreign, "node_modules"), { recursive: true });
     symlinkSync(join(foreign, "node_modules"), join(root, "node_modules"));
   } else if (dependencyRoot !== "absent") {
@@ -51,7 +50,7 @@ function makeRepo({ lockEntries = true, dependencyRoot = "exact" } = {}) {
     const target = dependencyRoot === "swapped"
       ? "../../packages/other"
       : dependencyRoot === "cross-tree"
-        ? join(mkdtempSync(join(tmpdir(), "gate-hermeticity-cross-")), "packages/cli")
+        ? join(tempDir(t, "gate-hermeticity-cross-"), "packages/cli")
         : "../../packages/cli";
     if (dependencyRoot === "cross-tree") mkdirSync(target, { recursive: true });
     symlinkSync(target, join(root, "node_modules/@openrig/cli"));
@@ -92,13 +91,13 @@ function assertHermeticRefusal(result, pattern) {
   assert.match(`${result.stdout}\n${result.stderr}`, pattern);
 }
 
-test("dependency root: absent node_modules refuses before the gate mutates", async () => {
-  const result = await runGate(makeRepo({ dependencyRoot: "absent" }));
+test("dependency root: absent node_modules refuses before the gate mutates", async (t) => {
+  const result = await runGate(makeRepo(t, { dependencyRoot: "absent" }));
   assertHermeticRefusal(result, /node_modules.*absent|missing dependency root/i);
 });
 
-test("dependency root: a symlinked node_modules root refuses", async () => {
-  const root = makeRepo({ dependencyRoot: "symlink" });
+test("dependency root: a symlinked node_modules root refuses", async (t) => {
+  const root = makeRepo(t, { dependencyRoot: "symlink" });
   const sentinel = join(root, "packages/cli/daemon/sentinel.txt");
   write(sentinel, "must survive refusal\n");
   const result = await runGate(root);
@@ -106,30 +105,30 @@ test("dependency root: a symlinked node_modules root refuses", async () => {
   assert.equal(existsSync(sentinel), true, "the hermeticity refusal runs before cleanup mutation");
 });
 
-test("dependency root: a scoped link escaping to another tree refuses and prints both operands", async () => {
-  const result = await runGate(makeRepo({ dependencyRoot: "cross-tree" }));
+test("dependency root: a scoped link escaping to another tree refuses and prints both operands", async (t) => {
+  const result = await runGate(makeRepo(t, { dependencyRoot: "cross-tree" }));
   assertHermeticRefusal(result, /@openrig\/cli[\s\S]*actual[\s\S]*expected/i);
 });
 
-test("dependency root: a scoped link swapped to another in-tree package refuses", async () => {
-  const result = await runGate(makeRepo({ dependencyRoot: "swapped" }));
+test("dependency root: a scoped link swapped to another in-tree package refuses", async (t) => {
+  const result = await runGate(makeRepo(t, { dependencyRoot: "swapped" }));
   assertHermeticRefusal(result, /@openrig\/cli[\s\S]*packages\/other[\s\S]*packages\/cli/i);
 });
 
-test("dependency root: a lock deriving zero scoped links refuses instead of vacuously passing", async () => {
-  const result = await runGate(makeRepo({ lockEntries: false }));
+test("dependency root: a lock deriving zero scoped links refuses instead of vacuously passing", async (t) => {
+  const result = await runGate(makeRepo(t, { lockEntries: false }));
   assertHermeticRefusal(result, /zero|no scoped @openrig/i);
 });
 
-test("dependency root: exact lock-derived target passes and prints the actual/expected pair", async () => {
-  const result = await runGate(makeRepo());
+test("dependency root: exact lock-derived target passes and prints the actual/expected pair", async (t) => {
+  const result = await runGate(makeRepo(t));
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /@openrig\/cli[\s\S]*actual[\s\S]*expected/i);
   assert.match(result.stdout, /packages\/cli/i);
 });
 
-test("dependency root: a later refusal invalidates a same-HEAD prior PASS", async () => {
-  const root = makeRepo();
+test("dependency root: a later refusal invalidates a same-HEAD prior PASS", async (t) => {
+  const root = makeRepo(t);
   const verdictPath = join(root, "gate-lane-verdict.json");
   const first = await runGate(root);
   assert.equal(first.status, 0, first.stderr);
@@ -146,14 +145,14 @@ test("dependency root: a later refusal invalidates a same-HEAD prior PASS", asyn
   assert.match(`${consume.stdout}\n${consume.stderr}`, /verdict.*missing/i);
 });
 
-test("dependency root: drift during the gate refuses before writing a verdict", async () => {
-  const root = makeRepo();
+test("dependency root: drift during the gate refuses before writing a verdict", async (t) => {
+  const root = makeRepo(t);
   const verdictPath = join(root, "gate-lane-verdict.json");
-  const fakeBin = mkdtempSync(join(tmpdir(), "gate-hermeticity-fake-npm-"));
-  const marker = join(tmpdir(), `gate-root-marker-${process.pid}-${Date.now()}`);
-  const release = join(tmpdir(), `gate-root-release-${process.pid}-${Date.now()}`);
+  const fakeBin = tempDir(t, "gate-hermeticity-fake-npm-");
+  const marker = join(fakeBin, "marker");
+  const release = join(fakeBin, "release");
   const fakeNpm = join(fakeBin, "npm");
-  write(fakeNpm, `#!/bin/sh\n: > "$OPENRIG_TEST_MARKER"\nwhile [ ! -e "$OPENRIG_TEST_RELEASE" ]; do sleep 0.02; done\nexit 0\n`);
+  write(fakeNpm, WAITING_LEG);
   chmodSync(fakeNpm, 0o755);
   const port = await freePort();
 
@@ -169,11 +168,11 @@ test("dependency root: drift during the gate refuses before writing a verdict", 
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const closed = ownChild(t, child, release);
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk) => { stdout += chunk; });
   child.stderr.on("data", (chunk) => { stderr += chunk; });
-  const closed = new Promise((resolve) => child.on("close", resolve));
 
   const deadline = Date.now() + 5000;
   while (!existsSync(marker) && Date.now() < deadline) {

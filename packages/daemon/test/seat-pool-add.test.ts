@@ -302,6 +302,18 @@ describe("seat-pool add: a new agent from the model member (#3395 Piece 1)", () 
     expect(w.converge.mock.calls[0]![1].member).toMatchObject({ keep_alive: false });
     expect(w.slots.forModel(m.nodeId)[0]).toMatchObject({ nodeId: agent.id, phase: "live" });
   });
+
+  it("A new pool agent takes none of the model member's compaction_strategy, mechanic or cold_start, which the export writes.", async () => {
+    const w = addWorld();
+    const m = await w.model({ member: { compaction_strategy: "apprentice-handover", mechanic: "ops-mech@mech-rig", cold_start: true } });
+    expect(w.exporter.exportedRawMemberFromNode(m.rigId, m.nodeId))
+      .toMatchObject({ compaction_strategy: "apprentice-handover", mechanic: "ops-mech@mech-rig", cold_start: true });
+    await w.notesOf(m.jobId);
+    await w.executor.idle();
+
+    const member = w.converge.mock.calls[0]![1].member;
+    for (const key of ["compaction_strategy", "mechanic", "cold_start"]) expect(member).not.toHaveProperty(key);
+  });
 });
 
 describe("seat-pool add: a model whose settings a new agent can't take (#3395 Piece 1)", () => {

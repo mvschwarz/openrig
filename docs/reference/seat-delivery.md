@@ -445,9 +445,10 @@ The bridge is used only for an occupant launched with it, once its waiter has ar
 - Messages are typed instead, as before, and the sender's result says the bridge wasn't available.
 - A waiter is live while it has polled within 20 s and its seat is idle or within 15 minutes of its turn's start; with no waiter polling, while the seat is in a turn the bridge waits on, for at most 15 minutes.
 - A new message goes behind messages already queued for the seat, even after the seat opts out, so they're typed in order. A send cancelled while it waits for the seat's lease isn't queued.
-- Messages already queued are typed in order, by one sweep at a time (every 5 s) once they've waited 20 s without a live waiter. The sweep takes back each message under the seat's delivery lease, just before typing it; one the bridge took first isn't typed, and nothing behind it overtakes it. A waiter's poll takes the same lease, so it can't take the next message while an earlier one is being typed.
+- Messages already queued are typed in order, by one sweep at a time (every 5 s) once they've waited 20 s without a live waiter. A send that goes behind them also runs the sweep for that seat at once: if none of them has waited 20 s yet, it types them all then, the new one last. The sweep takes back each message under the seat's delivery lease, just before typing it; one the bridge took first isn't typed, and nothing behind it overtakes it. A waiter's poll takes the same lease, so it can't take the next message while an earlier one is being typed.
 - A daemon restart leaves messages that were only queued for the bridge queued; they aren't marked indeterminate, and the bridge delivers each once, by the rules above: to a waiter at the seat's next turn boundary, or typed after the bound. Restart recovery runs before the bridge's sweep can take one. A batch a waiter had taken before the restart reads uncertain after it, and a message the bridge had handed back for typing isn't sent again.
 - A waiter exits by itself shortly before its hook timeout and reports that it expired. The next turn re-arms it.
+- **A waiter that expires during a person's turn** (one Claude reported with UserPromptSubmit while that waiter was armed) doesn't hand the turn to typing. Its messages, and new ones, wait for the turn's Stop, which arms a new waiter that delivers them at the boundary. If the turn ends without a Stop (the person interrupts it, or an API error ends it; Claude Code runs no Stop hook for either), they wait until 15 minutes from the turn's start, then they're typed at the next sweep, in order. The person's next prompt ends the wait sooner: it starts a new turn, and from then they're typed like any message queued without a live waiter, as above. The cost: after an interrupt or an API error, a message can be typed up to the rest of those 15 minutes later than it would have been. A waiter that expires while the seat is idle, or before a turn began, leaves messages typed after the 20 s bound, as above.
 
 **What still decides first.** The typing guard: hold and the interruption levels hold or refuse as for typed delivery. A rig's delivery drain holds the bridge's automatic deliveries (queue wakes, and a held message's retry) as it holds typed ones: while the seat's rig is drained, no waiter takes them and no fallback types them, and they're delivered in their order once the drain ends. A fallback reads the drain under the seat's lease when it takes one back for typing; a held message's retry is also read again just before its paste, and one a drain or a pending restore refuses there goes back to the held list. A change of the seat's typing mode alone doesn't hold a retry the bridge already has: the typing guard decides it as for any typed delivery. A direct send and an explicit queue notification pass a drain, and pass any held wakes, as on the typed path. A queue wake whose row no longer wants it (claimed, closed or moved on) isn't handed over: it ends `failed` (`not-delivered`), as the typed path refuses it. If the drain can't be read, delivery goes ahead and the daemon log says so.
 The bridge only replaces how an admitted message reaches the seat. Watchdog reminders and queue wakes take the same path.
@@ -497,8 +498,17 @@ Migration `100_typing_guard_modes` extends the existing guard/audit rows and
 adds receipt metadata to the original outbox rows; it creates no tables, retry
 indexes or executable requests. Combined wakes retain each original ID and body.
 A held queue wake stays on the existing queue recovery path. A row created straight to
-a `draft-aware` seat is tried again when the seat next reports idle while it's still in
-`draft-aware` mode, through the same guarded delivery and within `queue.wake_retry_cap`.
+a `draft-aware` seat, or handed to it with `rig queue handoff`, is tried again when the
+seat next reports idle while it's still in `draft-aware` mode, whichever wake was held (the
+row's own, its unpark's or its reroute's), through the same guarded
+delivery and within `queue.wake_retry_cap`. A held wake not tried yet, and each try the guard
+held, gets one more offer while the seat stays idle with nothing new to report, so a draft
+deleted or left with no report doesn't strand it: after about 4.5 s, and not before the
+guard's quiet window for activity at the seat's own terminal has ended. An offer that
+couldn't try (a drain, an owed restore, the seat not idle, or a drain that starts during
+the pass) is offered again later, and records no try. The
+wake ladder doesn't also retry these rows on its own timer; a handed-off row at a seat
+that isn't in `draft-aware` mode keeps the ladder's retry.
 Switching modes alone replays nothing; a retry already admitted while the seat was
 `draft-aware` goes once. Still held past that cap or
 `queue.wake_unconfirmed_window_minutes`, or held in `hold` mode past the window, the row

@@ -460,6 +460,27 @@ describe("SeatLifecycleService", () => {
         .toEqual({ intentionally_stopped: 1, stop_attempt: "earlier-attempt" });
     });
 
+    it("keeps an operator's request on a session already exited when the stop fails before any effect, as before: only a pool's own stop (`retryable`) puts it back there", async () => {
+      const stopped = seatFixture("no-effect-exited", "dev.qa");
+      seatFixture("no-effect-exited", "dev.impl");
+      sessionRegistry.updateStatus(stopped.session.id, "exited");
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () =>
+        ({ ok: false, code: "tmux_error", message: "refused before detach", stopPhase: "none" }));
+      const refused = await service.stopSeat({ seatRef: stopped.sessionName, reason: "pause review" });
+      expect(refused).toMatchObject({ ok: false, code: "tmux_probe_failed" });
+      const kept = db.prepare("SELECT status, intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(stopped.session.id) as
+        { status: string; intentionally_stopped: number; stop_attempt: string | null };
+      expect(kept).toMatchObject({ status: "exited", intentionally_stopped: 1 });
+      expect(kept.stop_attempt).not.toBeNull();
+
+      // The registry puts it back on that exited row only when asked to.
+      const prev = { flag: 0, attempt: null };
+      expect(sessionRegistry.revertStopRequest(stopped.session.id, kept.stop_attempt!, prev)).toBe(false);
+      expect(sessionRegistry.revertStopRequest(stopped.session.id, kept.stop_attempt!, prev, { retryable: true })).toBe(true);
+      expect(db.prepare("SELECT intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(stopped.session.id))
+        .toEqual({ intentionally_stopped: 0, stop_attempt: null });
+    });
+
     it("keeps the request on an uncertain failure (the stop got past the first effect)", async () => {
       const stopped = seatFixture("uncertain", "dev.qa");
       seatFixture("uncertain", "dev.impl");

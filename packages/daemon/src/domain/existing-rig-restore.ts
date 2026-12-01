@@ -8,10 +8,12 @@ import type { RestoreOrchestrator } from "./restore-orchestrator.js";
 import type { RigRepository } from "./rig-repository.js";
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import type Database from "better-sqlite3";
+import type { SessionProbe } from "../adapters/tmux.js";
 import type { RestoreSnapshotSelection, Snapshot } from "./types.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "./rehydrate-eligibility.js";
 import { resolveActiveSnapshotSession } from "./active-occupant.js";
 import { keepAliveIncidentAdopts } from "./keep-alive-supervisor.js";
+import { SeatPoolSlotsRepository } from "./seat-pool-slots.js";
 
 export interface ExistingRigRestoreDeps {
   rigRepo: RigRepository;
@@ -123,6 +125,7 @@ type AutomaticRestore = {
   snapshotId: string | null;
   launched: Map<string, string>;
   hasSession?: (sessionName: string) => Promise<boolean>;
+  probeSession?: (sessionName: string) => Promise<SessionProbe>;
 };
 const automaticRestores = new WeakMap<object, Map<string, AutomaticRestore>>();
 
@@ -222,11 +225,47 @@ function seatsHeldByAttempt(db: Database.Database, rig: Rig, snapshot: Snapshot,
   });
 }
 
-/** Whether every seat's terminal session the attempt launched still exists. */
-async function attemptTerminalsPresent(db: Database.Database, rig: Rig, attempt: AutomaticRestore): Promise<boolean> {
-  if (!attempt.hasSession) return true;
+type KeptDown = { nodeId: string; logicalId: string };
+
+/** The agents an outcome's restore kept down, as its result names them. */
+function keptDownOf(outcome: ExistingRigRestoreOutcome): KeptDown[] {
+  return outcome.ok && outcome.result.ok ? outcome.result.result.keptDown ?? [] : [];
+}
+
+/** The exact-occupant counterpart of `seatsHeldByAttempt`'s not-launched clause, which only requires the same
+ *  conversation: a kept-down agent must retain the captured session itself, its binding, and its drained slot.
+ *  `stopped-during-check` is refused by `held(false)`'s exited-session filter, not this identity check.
+ *  A slot or session that can't be read reads false. The statement is prepared once per join; every check reads anew. */
+function keptDownStillHeld(db: Database.Database, node: Rig["nodes"][number], snapshot: Snapshot, newestStatement: Database.Statement | null): boolean {
+  try {
+    if (!newestStatement || !new SeatPoolSlotsRepository(db).isDrainedPoolNode(node.id)) return false;
+    const target = resolveActiveSnapshotSession(snapshot.data, node.id);
+    const newest = newestStatement.get(node.id) as { id: string } | undefined;
+    const saved = snapshot.data.nodes.find(saved => saved.id === node.id);
+    return target.kind === "resolved" && newest?.id === target.session.id
+      && (node.binding?.tmuxSession ?? null) === (saved?.binding?.tmuxSession ?? null);
+  } catch { return false; }
+}
+
+/** Only the classified probe's positive absence proves a kept-down terminal is absent. The boolean presence view
+ *  also returns false for an unavailable transport, which cannot establish absence. */
+async function keptDownTerminalAbsent(snapshot: Snapshot, nodeId: string, probeSession: AutomaticRestore["probeSession"]): Promise<boolean> {
+  const target = resolveActiveSnapshotSession(snapshot.data, nodeId);
+  if (target.kind !== "resolved" || !probeSession) return false;
+  try { return (await probeSession(target.session.sessionName)).state === "absent"; }
+  catch { return false; }
+}
+
+/** Launched terminals remain present; a pool agent this attempt kept down remains absent.
+ *  The synchronous ownership checks on either side of this await validate the retained seats. */
+async function attemptTerminalsAsLeft(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore): Promise<boolean> {
   for (const node of rig.nodes) {
     const sessionId = attempt.launched.get(node.id);
+    if (!sessionId) {
+      if (!(await keptDownTerminalAbsent(snapshot, node.id, attempt.probeSession))) return false;
+      continue;
+    }
+    if (!attempt.hasSession) continue;
     const row = sessionId
       ? db.prepare("SELECT session_name AS sessionName FROM sessions WHERE id = ?").get(sessionId) as { sessionName: string } | undefined
       : undefined;
@@ -235,13 +274,19 @@ async function attemptTerminalsPresent(db: Database.Database, rig: Rig, attempt:
   return true;
 }
 
-/** Whether the finished attempt restored every seat and each still runs, and is bound to, the
- *  session it launched. Synchronous, so a caller can check it after its last await. */
-function attemptStillRunning(db: Database.Database, rig: Rig, attempt: AutomaticRestore): boolean {
+/** Whether the finished attempt still owns its result: launched seats remain running and bound;
+ *  only agents it explicitly kept down may remain unlaunched, with their original occupant and
+ *  binding, still drained. Synchronous, so a caller can recheck after its last await. */
+function attemptStillOwnsResult(db: Database.Database, rig: Rig, snapshot: Snapshot, attempt: AutomaticRestore, newestStatement: Database.Statement | null): boolean {
   const done = attempt.settled;
   if (!done?.ok || !done.result.ok || done.result.result.rigResult !== "fully_restored") return false;
+  const result = done.result.result;
   return rig.nodes.every((node) => {
     const sessionId = attempt.launched.get(node.id);
+    if (!sessionId) {
+      return !!result.keptDown?.some(kept => kept.nodeId === node.id && kept.logicalId === node.logicalId)
+        && keptDownStillHeld(db, node, snapshot, newestStatement);
+    }
     const row = sessionId ? db.prepare(
       `SELECT s.status, s.session_name AS sessionName, b.tmux_session AS bound FROM sessions s
         LEFT JOIN bindings b ON b.node_id = s.node_id WHERE s.id = ?`,
@@ -254,9 +299,10 @@ function attemptStillRunning(db: Database.Database, rig: Rig, attempt: Automatic
  *  (no --fresh seats, no non-interruptive choice, not a plan), or null when the request must take
  *  the ordinary path:
  *  - while that restore runs, the request waits for it, then gets its outcome if every seat still
- *    holds what it left (`seatsHeldByAttempt`);
- *  - once it has returned, the request gets its outcome only if it restored every seat and each
- *    still runs the session it launched, checked against the terminal.
+ *    holds what it left (`seatsHeldByAttempt`) and every agent it kept down still is;
+ *  - once it has returned, launched seats must still run their own sessions; agents the result
+ *    explicitly kept down must still be drained with the same occupant and no terminal. A check that
+ *    can't be answered never joins.
  *  Either way no second launch and no snapshot of its own. */
 export async function joinAutomaticRestore(
   deps: Pick<ExistingRigRestoreDeps, "rigRepo" | "snapshotRepo">,
@@ -266,6 +312,10 @@ export async function joinAutomaticRestore(
   const attempt = automaticRestore(db, rigId);
   const snapshot = attempt?.snapshotId ? deps.snapshotRepo.getSnapshot(attempt.snapshotId) : null;
   if (!attempt || !snapshot) return null;
+  // Reuse the prepared statement, not its rows: ownership is read again after each awaited terminal check.
+  let newestStatement: Database.Statement | null = null;
+  try { newestStatement = db.prepare("SELECT id FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1"); }
+  catch { /* The kept-down check reads false, as when its own prepare failed. */ }
   const rig = () => deps.rigRepo.getRig(rigId);
   const held = (running: boolean) => {
     const current = rig();
@@ -274,28 +324,43 @@ export async function joinAutomaticRestore(
   if (!attempt.settled) {
     if (!held(true)) return null;
     const outcome = await attempt.outcome.catch(() => null);
-    return outcome && held(false) ? outcome : null;
+    if (!outcome || !held(false)) return null;
+    // An agent it kept down may have changed while the request waited: it must still be what the restore kept down.
+    const kept = keptDownOf(outcome);
+    const keptHeld = () => {
+      const current = rig();
+      return !!current && kept.every(k => {
+        const node = current.nodes.find(node => node.id === k.nodeId && node.logicalId === k.logicalId);
+        return !node || keptDownStillHeld(db, node, snapshot, newestStatement);
+      });
+    };
+    if (!keptHeld()) return null;
+    for (const k of kept) if (!(await keptDownTerminalAbsent(snapshot, k.nodeId, attempt.probeSession))) return null;
+    // The terminal checks awaited: recheck.
+    return held(false) && keptHeld() ? outcome : null;
   }
   const current = rig();
-  if (!current || !held(false) || !attemptStillRunning(db, current, attempt)) return null;
-  if (!(await attemptTerminalsPresent(db, current, attempt))) return null;
+  if (!current || !held(false) || !attemptStillOwnsResult(db, current, snapshot, attempt, newestStatement)) return null;
+  if (!(await attemptTerminalsAsLeft(db, current, snapshot, attempt))) return null;
   // The terminal check awaited: a stop or another occupant may have come meanwhile.
   const after = rig();
-  return after && held(false) && attemptStillRunning(db, after, attempt) ? attempt.settled : null;
+  return after && held(false) && attemptStillOwnsResult(db, after, snapshot, attempt, newestStatement) ? attempt.settled : null;
 }
 
 /** Restore an existing rig with no operator present (daemon start bringing back a lost kernel) and
  *  reduce the outcome to the errors that kept it from restoring. A partial restore is not a
  *  failure: the seats' own status then decides ready or partial_ready. */
 export function restoreExistingRigUnattended(
-  deps: ExistingRigRestoreDeps & { tmuxAdapter?: { hasSession(name: string): Promise<boolean> } },
+  deps: ExistingRigRestoreDeps & { tmuxAdapter?: { hasSession(name: string): Promise<boolean>; probeSession?(name: string): Promise<SessionProbe> } },
   rigId: string,
   exists: (path: string) => boolean,
 ): Promise<{ errors: string[] }> {
   const tmux = deps.tmuxAdapter;
+  const probeSession = tmux?.probeSession?.bind(tmux);
   const entry: AutomaticRestore = {
     outcome: Promise.resolve(null as never), settled: null, snapshotId: null, launched: new Map(),
     ...(tmux ? { hasSession: (name: string) => tmux.hasSession(name) } : {}),
+    ...(probeSession ? { probeSession } : {}),
   };
   const outcome = (async (): Promise<ExistingRigRestoreOutcome> => {
     const choice = chooseRestoreSnapshot(deps, rigId);

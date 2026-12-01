@@ -2,7 +2,7 @@ import { helpScreen } from "./commands/help.js";
 import { replaceControlCharacters, stripTerminalEscapes, terminalSafeText } from "./terminal-safe-text.js";
 import { commandFocusVisible } from "./motion.js";
 import { attentionLines } from "./attention/attention-model.js";
-import { fileLines, externalLines, fileTargetForPath, referenceLines, referenceAction } from "./reading.js";
+import { fileLines, externalLines, fileTargetForPath, referenceLines } from "./reading.js";
 import { DEFAULT_TIME_ZONE, displayTime } from "./time.js";
 import { startupLines, type StartupState } from "./startup.js";
 import { configLines } from "./config/config-model.js";
@@ -705,13 +705,7 @@ function specSourceLines(spec: FleetSnapshot["specs"][number], snap: FleetSnapsh
   const lines = [fieldLine({ label: "source", value: `${displayPath(spec.sourcePath, 56)} · ${sourceProvenance(spec)}` }), listItem("View current source", { type: "file-open", target })];
   if (!target.root) lines.push({ text: "Source is not mapped to a configured readable root." });
   if (target.root) {
-    lines.push({ text: `Readable root: ${target.root}` }, ...referenceLines(spec.description ?? "", target));
-    const markdownLinks = new Set([...((spec.description ?? "").matchAll(/\[[^\]\n]+\]\(<?([^\s)>]+)/g))].map((match) => match[1]));
-    // Prose paths stay relative to the named source, not an inferred checkout.
-    for (const match of (spec.description ?? "").matchAll(/(?:[\w.-]+\/)+[\w.-]+\.(?:md|txt|ya?ml)(?:#[\w-]+)?/g)) {
-      if (markdownLinks.has(match[0])) continue;
-      lines.push(listItem(`Reference: ${match[0]} · relative to source`, referenceAction(target, match[0])));
-    }
+    lines.push({ text: `Readable root: ${target.root}` }, ...referenceLines(spec.description ?? "", target, { prosePaths: true }));
   }
   return lines;
 }
@@ -719,7 +713,7 @@ function specSourceLines(spec: FleetSnapshot["specs"][number], snap: FleetSnapsh
 function displayPath(path: string, max = 68): string {
   if (path.length <= max) return path;
   const parts = path.split("/").filter(Boolean);
-  const kept: string[] = [];
+  const kept = parts.splice(-1);
   while (parts.length > 0) {
     const candidate = [parts.at(-1)!, ...kept];
     if (`…/${candidate.join("/")}`.length > max) break;

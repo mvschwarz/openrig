@@ -165,7 +165,8 @@ describe("ClaudeResumeAdapter", () => {
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "/native tools/claude", undefined, wrapper, undefined, undefined, "successor-generation");
 
     if (managed) {
-      expect(prepare).toHaveBeenCalledWith({ nodeId: "node", cwd: "/repo", session: "seat@rig", executable: "/native tools/claude", launchWrapper: wrapper, generation: "successor-generation" }, "acceptEdits");
+      // A resume asks for its token step's record, which it reads once Claude has started.
+      expect(prepare).toHaveBeenCalledWith({ nodeId: "node", cwd: "/repo", session: "seat@rig", executable: "/native tools/claude", launchWrapper: wrapper, generation: "successor-generation", recordToken: true }, "acceptEdits");
       expect(command).not.toHaveBeenCalled();
     } else {
       expect(command).toHaveBeenCalledWith("seat@rig", expect.stringContaining("exec '/wrapper' '--' '/native tools/claude'"), {
@@ -294,7 +295,9 @@ describe("ClaudeResumeAdapter", () => {
       const sendShellCommand = vi.fn(async (_target: string, _command: string) => ({ ok: true as const }));
       const command = vi.fn(async (_target: string, text: string, options: { claudeTokenStep?: string }) => `${options.claudeTokenStep}; ${text}`);
       const adapter = new ClaudeResumeAdapter({ ...mockTmux(), sendShellCommand }, {
-        claudeManagedLaunch: { seatTokenLaunch: () => ({ step, ref: { label: "work", tokenFile: "/fixture/work.token" }, warnings: ["fixture token warning"] }) } as never,
+        // Its token step recorded that it applied the token, so the resume adds nothing to the launch's own warning.
+        claudeManagedLaunch: { seatTokenLaunch: () => ({ step, ref: { label: "work", tokenFile: "/fixture/work.token" }, warnings: ["fixture token warning"] }),
+          tokenLaunchWarnings: () => [] } as never,
         seatLaunchEnvironment: { command } as never,
       });
       const result = await adapter.resume("seat@rig", "claude_id", "conversation", "/repo", undefined, undefined, undefined, "node",

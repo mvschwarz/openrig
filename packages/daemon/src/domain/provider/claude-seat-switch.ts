@@ -1,5 +1,5 @@
 import { shellQuote } from "../../adapters/shell-quote.js";
-import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, isClaudeSeatTokenFallback, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
+import { claudeSeatTokenFileProblem, claudeSeatTokenRefProblem, isClaudeSeatTokenFallback, isClaudeSeatTokenUnknown, type ClaudeSeatTokenRef } from "../claude-seat-token.js";
 import type { ClaudeSwitchView, PrecheckReason, PrecheckResult } from "./provider-types.js";
 import type { ClaudeCredentialPrecedence, ClaudeSeatRelaunch, ProviderPrecheckInput, ProviderSwitchInput, ProviderSwitchResult, SeatSwitchReport } from "./provider-service.js";
 
@@ -192,9 +192,18 @@ async function switchHeld(input: ProviderSwitchInput, relaunch: ClaudeSeatRelaun
       message: `Relaunched ${input.seat} on its selected API-key file, resuming conversation ${snapshot.conversation ?? "from the snapshot"} in its own pane. Work in flight when it stopped didn't carry over.` };
   }
   if (checked.ref) {
-    report.tokenApplied = fallback.length === 0;
+    // What the token step recorded as Claude started: applied, fell back, or unknown, which never reads as applied.
+    const unknown = relaunched.warnings.filter(isClaudeSeatTokenUnknown);
+    report.tokenApplied = fallback.length ? false : unknown.length ? null : true;
+    if (report.tokenApplied === null) {
+      report.next = `Check the seat's pane (rig capture ${input.seat}): when the token didn't take effect, OpenRig's notice there says so. `
+        + "Then fix the token file and relaunch the seat (or switch it again).";
+      return { outcome: "rebind_in_progress", seat: report,
+        message: `Relaunched ${input.seat} in its own pane, resuming its conversation, and saved its token reference ("${account}"), but OpenRig couldn't tell whether the token took effect: ${unknown.join(" ")}` };
+    }
+
     report.next = report.tokenApplied
-      ? `After the seat completes a turn with a tool call, its /status shows the auth method it uses: the token (CLAUDE_CODE_OAUTH_TOKEN), with no account email. "${account}" is your label for it; Claude doesn't name the account.`
+      ? `After the seat completes a turn with a tool call, its /status shows the auth method it uses: the token (CLAUDE_CODE_OAUTH_TOKEN). "${account}" is your label for it: Claude doesn't report which account a token belongs to (claude auth status says only that a token is set).`
       : `Fix the token file, then relaunch the seat (or switch it again); until then its /status shows the login it uses instead.`;
     return { outcome: "rebind_in_progress", seat: report, message: report.tokenApplied
       ? `Relaunched ${input.seat} in its own pane on its own token ("${account}"), resuming its conversation. Work in flight when it stopped didn't carry over.`
