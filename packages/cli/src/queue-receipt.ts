@@ -1,5 +1,5 @@
 import { ConfigStore } from "./config-store.js";
-import { shellQuote } from "./cross-host-executor.js";
+import { shellQuote, shellWord } from "./cross-host-executor.js";
 
 /**
  * Slice 15 (OPR.0.7.0.15) P1 — the short receipt a queue WRITE prints when the
@@ -70,6 +70,24 @@ function showCommand(id: string, remoteHost?: string): string {
   return remoteHost
     ? `rig queue show ${shellQuote(id)} --host ${shellQuote(remoteHost)} --full --json`
     : `rig queue show ${shellQuote(id)} --full --json`;
+}
+
+/** A note written with `--host` gets its `note_without_wake` advice from that host's daemon, whose commands reach the
+ *  owner from there. The writer runs its next command here, so both commands carry the same `--host`, and the advisory
+ *  names the host. Wording this CLI doesn't recognize keeps its text and gains one sentence saying so. Every other
+ *  advisory, and a write with no `--host`, is returned unchanged. */
+export function noteAdvisoriesForHost<T>(data: T, remoteHost: string | undefined): T {
+  if (!remoteHost || !isRow(data) || !Array.isArray(data.advisories)) return data;
+  const host = shellWord(remoteHost);
+  const advisories = data.advisories.map((a) => {
+    if (!isRow(a) || a.code !== "note_without_wake" || typeof a.owner !== "string" || typeof a.message !== "string") return a;
+    const send = `rig send ${a.owner} "<message>"`, create = `rig queue create --destination ${a.owner}`;
+    const message = a.message.includes(send) && a.message.includes(create)
+      ? a.message.replace(send, () => `${send} --host ${host}`).replace(create, () => `${create} --host ${host}`)
+      : `${a.message} ${a.owner} is on host ${host}: add --host ${host} to reach them from here.`;
+    return { ...a, host: remoteHost, message };
+  });
+  return { ...data, advisories } as T;
 }
 
 interface WakeEvidence {

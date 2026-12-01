@@ -6,16 +6,18 @@ import { resolveEscalationOwner } from "./escalation-owner.js";
 import { resolveDefaultReceiver } from "./default-receiver.js";
 import { workflowHumanDestination } from "./workflow-human-destination.js";
 import { physicalSessionName } from "./session-registry.js";
+import { isTerminalSeat } from "./terminal-seat.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 
 export const PARKED_UNCLAIMED_TAG = "parked-owner-escalation";
 
 /** Who hears that a delivered reminder's row is still unclaimed: the row's creator when that is a local seat, else the
- *  parked seat's escalation owner, else the default receiver, else the registered person. Never the parked seat itself,
+ *  parked seat's escalation owner, else the default receiver, else the registered person. Skip known terminal seats and the parked seat itself,
  *  under any of its addresses (its physical session or its derived sender address). */
 export function unclaimedReminderRecipient(db: Database.Database, queue: QueueRepository, seat: string, creator: string | null): string {
   const usable = (candidate: string | null | undefined): candidate is string => !!candidate && candidate !== seat
-    && physicalSessionName(db, candidate) !== physicalSessionName(db, seat) && queue.acceptsDestination(candidate);
+    && physicalSessionName(db, candidate) !== physicalSessionName(db, seat) && queue.acceptsDestination(candidate)
+    && !isTerminalSeat(db, physicalSessionName(db, candidate));
   if (usable(creator) && resolveSessionNodeId(db, creator)) return creator;
   const owner = resolveEscalationOwner(db, seat, (destination) => queue.acceptsDestination(destination)).owner;
   if (usable(owner)) return owner;

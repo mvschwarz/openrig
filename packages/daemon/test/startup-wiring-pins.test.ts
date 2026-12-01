@@ -425,18 +425,19 @@ describe("the seat-pool drain's composition (#3395)", () => {
       // the snapshot capture, as an auto-rehydrate snapshot of the rig
       expect(drain!.capture(rig.id)).toEqual({ snapshotId: "snap-pin" });
       expect(capture).toHaveBeenCalledWith(rig.id, "auto-rehydrate");
-      // the checked stop: the expected session is passed through, and a refusal keeps its code, message and partial effect
+      // the checked stop: the expected session is passed through with the pool's opt-in (`retryable`: a stop with no effect
+      // puts its request back), and a refusal keeps its code, message and partial effect
       const expected = { nodeId: node.id, sessionId: "session-1" };
       expect(await drain!.stopSeat({ seatRef: "dev-drain@pin-drain", reason: "r", expected }))
         .toEqual({ ok: false, code: "stop_uncertain", message: "m", partialEffect: true });
-      expect(stop).toHaveBeenCalledWith({ seatRef: "dev-drain@pin-drain", reason: "r", operator: null, expected });
+      expect(stop).toHaveBeenCalledWith({ seatRef: "dev-drain@pin-drain", reason: "r", operator: null, expected, retryable: true });
       stop.mockResolvedValueOnce({ ok: true } as never);
       expect(await drain!.stopSeat({ seatRef: "dev-drain@pin-drain", reason: "r", expected })).toEqual({ ok: true });
       // the drain's own recheck reaches the checked stop
       const recheck = () => null;
       stop.mockResolvedValueOnce({ ok: true } as never);
       await drain!.stopSeat({ seatRef: "dev-drain@pin-drain", reason: "r", expected, recheck });
-      expect(stop).toHaveBeenLastCalledWith({ seatRef: "dev-drain@pin-drain", reason: "r", operator: null, expected, recheck });
+      expect(stop).toHaveBeenLastCalledWith({ seatRef: "dev-drain@pin-drain", reason: "r", operator: null, expected, recheck, retryable: true });
     } finally {
       lifecycle.mockRestore(); refresh.mockRestore(); capture.mockRestore(); stop.mockRestore();
     }

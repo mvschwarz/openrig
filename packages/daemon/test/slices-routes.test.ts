@@ -1856,6 +1856,70 @@ describe("GET /api/slices observed queue counts", () => {
     expect(entries[0]!.queueCounts).toEqual(expected);
   });
 
+  it("keeps blocked counts when another catalog project's folder is removed", async () => {
+    addSlice("alpha", "shipping", "live");
+    row("live-blocked", "blocked", ["project:alpha", "mission:shipping", "slice:live"]);
+    const beta = path.join(root, "beta");
+    const removed = path.join(root, "removed-beta");
+    fs.renameSync(beta, removed);
+    try {
+      expect(fs.existsSync(beta)).toBe(false);
+      const { app } = route();
+      const entries = await list(app);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({ name: "live", queueCounts: { ...ZERO, blocked: 1 }, derivedState: "blocked" });
+      expect((await list(app, "?derived=blocked")).map(s => s.name)).toEqual(["live"]);
+      expect(await list(app, "?derived=unknown")).toEqual([]);
+    } finally {
+      // Keep the fixture's authored-byte guard intact after either RED or GREEN.
+      fs.renameSync(removed, beta);
+    }
+  });
+
+  it("keeps a captured-missing catalog project excluded when its folder reappears before lookup", async () => {
+    const alphaSlice = addSlice("alpha", "shipping", "live");
+    addSlice("beta", "shipping", "live");
+    row("live-blocked", "blocked", ["mission:shipping", "slice:live"]);
+    const beta = path.join(root, "beta");
+    const removed = path.join(root, "removed-beta-midrequest");
+    const manifest = path.join(beta, "project.yaml");
+    const originalManifest = fs.readFileSync(manifest, "utf8");
+    const { app, indexer } = route("alpha", false, path.join(root, "alpha", "missions"), [beta]);
+    const originalList = indexer.list.bind(indexer);
+    let recreateOnList = true;
+    const listSpy = vi.spyOn(indexer, "list").mockImplementation(() => {
+      const entries = originalList();
+      if (recreateOnList) {
+        recreateOnList = false;
+        fs.renameSync(removed, beta);
+        fs.writeFileSync(manifest, "id: conflicting-beta\nmissions:\n  root: missions\n");
+      }
+      return entries;
+    });
+    try {
+      // The configured project root is missing at capture, then present at lookup.
+      fs.renameSync(beta, removed);
+      const entries = await list(app);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({
+        slicePath: alphaSlice, queueCounts: { ...ZERO, blocked: 1 }, derivedState: "blocked",
+      });
+
+      fs.renameSync(beta, removed);
+      recreateOnList = true;
+      expect((await list(app, "?derived=blocked")).map(s => s.name)).toEqual(["live"]);
+
+      // A later request captures the existing conflicting project and stays unknown.
+      expect((await list(app)).find(s => s.slicePath === alphaSlice)).toMatchObject({
+        queueCounts: null, derivedState: "unknown",
+      });
+    } finally {
+      listSpy.mockRestore();
+      if (fs.existsSync(removed)) fs.renameSync(removed, beta);
+      fs.writeFileSync(manifest, originalManifest);
+    }
+  });
+
   it("reports eight zeros for known empty and legacy-display-only scopes", async () => {
     addSlice("alpha", "shipping", "empty", "placeholder");
     addSlice("alpha", "shipping", "legacy-only", "parked-with-evidence");

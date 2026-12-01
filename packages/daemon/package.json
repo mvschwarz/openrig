@@ -113,6 +113,10 @@
       "types": "./dist/conversation-key-surface.d.ts",
       "import": "./dist/conversation-key-surface.js"
     },
+    "./issued-conversation-address": {
+      "types": "./dist/issued-conversation-address-surface.d.ts",
+      "import": "./dist/issued-conversation-address-surface.js"
+    },
     "./rig-lookup": {
       "types": "./dist/rig-lookup-surface.d.ts",
       "import": "./dist/rig-lookup-surface.js"

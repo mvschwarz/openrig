@@ -842,7 +842,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // single-host bind; wildcard/absent → loopback) so seats post to a reachable
   // address — a hardcoded 127.0.0.1 breaks an explicit tailnet/hostname bind.
   const resolvedActivityHookUrl = activityHookUrl ?? deriveActivityUrl(openRigHost, openRigPort);
-  writeActivityEndpointFile(OPENRIG_HOME, { baseUrl: resolvedActivityHookUrl, token: resolvedActivityHookToken });
+  // Beside them, the command that runs this daemon's own `rig`: an app whose PATH has no `rig`, such as Claude Desktop's
+  // Code tab with OpenRig in a folder only a terminal's profile adds, runs it through the openrig plugin.
+  const { pairedRigCommand } = await import("./domain/seat-launch-environment.js");
+  writeActivityEndpointFile(OPENRIG_HOME, { baseUrl: resolvedActivityHookUrl, token: resolvedActivityHookToken, rigCommand: pairedRigCommand() ?? undefined });
   const startupSettings = new ContextPackSettingsStore().resolveConfig();
   const providerAuthEnv = collectAllowlistedProviderAuthEnv(
     startupSettings.recoveryProviderAuthEnvAllowlistRaw,
@@ -2727,7 +2730,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         },
         capture: (rigId) => ({ snapshotId: snapshotCapture.captureSnapshot(rigId, "auto-rehydrate").id }),
         stopSeat: async ({ seatRef, reason, expected, recheck }) => {
-          const stopped = await seatPoolStops.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}) });
+          // The pool's own stop: one that had no effect stays retryable, even on a session already exited or gone.
+          const stopped = await seatPoolStops.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), retryable: true });
           if (stopped.ok) return { ok: true, ...(stopped.alreadyDown ? { alreadyDown: true as const, ...(stopped.message ? { message: stopped.message } : {}) } : {}) };
           return { ok: false, code: stopped.code, message: stopped.message, ...(stopped.partialEffect ? { partialEffect: true } : {}) };
         },

@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import { ensureActivityHookToken, writeActivityEndpointFile, readActivityEndpointFile, deriveActivityUrl } from "../src/domain/activity-endpoint.js";
+import { pairedRigCommand } from "../src/domain/seat-launch-environment.js";
 
 describe("activity-endpoint (OPR.0.4.3.28 B2)", () => {
   let stateDir: string;
@@ -62,6 +63,35 @@ describe("activity-endpoint (OPR.0.4.3.28 B2)", () => {
   it("deriveActivityUrl falls back to loopback + DEFAULT_PORT when host/port absent", () => {
     expect(deriveActivityUrl(undefined, undefined)).toBe("http://127.0.0.1:7433");
     expect(deriveActivityUrl(undefined, "9001")).toBe("http://127.0.0.1:9001");
+  });
+
+  // The openrig plugin runs this `rig` when an app finds none on any PATH (the hook bridge's recordedRig).
+  it("records the rig command beside the endpoint when it's given, and reads back only the endpoint", () => {
+    writeActivityEndpointFile(stateDir, { baseUrl: "http://127.0.0.1:7433", token: "abc123", rigCommand: ["/opt/node/bin/node", "/opt/openrig/dist/bin-wrapper.js"] });
+    const raw = JSON.parse(fs.readFileSync(nodePath.join(stateDir, "activity-endpoint.json"), "utf-8"));
+    expect(raw).toEqual({ baseUrl: "http://127.0.0.1:7433", token: "abc123", rigCommand: ["/opt/node/bin/node", "/opt/openrig/dist/bin-wrapper.js"] });
+    // Published whole, by rename: no temporary file is left, and the record stays owner-only.
+    expect(fs.readdirSync(stateDir)).toEqual(["activity-endpoint.json"]);
+    expect(fs.statSync(nodePath.join(stateDir, "activity-endpoint.json")).mode & 0o777).toBe(0o600);
+    expect(readActivityEndpointFile(stateDir)).toEqual({ baseUrl: "http://127.0.0.1:7433", token: "abc123" });
+    // Without one, as a daemon with no paired CLI writes it, the snapshot is the endpoint alone.
+    writeActivityEndpointFile(stateDir, { baseUrl: "http://127.0.0.1:7433", token: "abc123" });
+    expect(JSON.parse(fs.readFileSync(nodePath.join(stateDir, "activity-endpoint.json"), "utf-8"))).toEqual({ baseUrl: "http://127.0.0.1:7433", token: "abc123" });
+  });
+
+  it("a file or link already at the temporary name is replaced, never followed", () => {
+    const outside = nodePath.join(stateDir, "outside.txt");
+    fs.writeFileSync(outside, "keep");
+    fs.symlinkSync(outside, nodePath.join(stateDir, `activity-endpoint.json.${process.pid}.tmp`));
+    writeActivityEndpointFile(stateDir, { baseUrl: "http://127.0.0.1:7433", token: "abc123" });
+    expect(fs.readFileSync(outside, "utf-8")).toBe("keep");
+    expect(readActivityEndpointFile(stateDir)).toEqual({ baseUrl: "http://127.0.0.1:7433", token: "abc123" });
+    expect(fs.readdirSync(stateDir).sort()).toEqual(["activity-endpoint.json", "outside.txt"]);
+  });
+
+  it("the rig command is this daemon's node and its paired CLI's rig, never a rig found on PATH", () => {
+    const cli = nodePath.resolve(import.meta.dirname, "../../cli");
+    expect(pairedRigCommand()).toEqual([process.execPath, nodePath.join(cli, "dist", "bin-wrapper.js")]);
   });
 
   it("readActivityEndpointFile returns null when absent or malformed", () => {

@@ -32,6 +32,7 @@ import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
 import { resolveOperatorSeat, resolveRecoveryAgentSeat, resolveSessionNodeId } from "./queue-owner.js";
 import { nodeExecutorStoppedReason } from "./node-inventory.js";
 import { isBoundTerminalSeat } from "./terminal-seat.js";
+import { unclaimedReminderRecipient } from "./parked-owner-escalation.js";
 import type Database from "better-sqlite3";
 import { createLinkedSuccessorLookup, deriveCrossHostSuccessorId, hasLinkedSuccessor, matchesRecordedHandoffTarget, QueueRepositoryError, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { recordsNoWakeRoute } from "./gateway/destination-resolver.js";
@@ -893,7 +894,7 @@ function parentBacklogText(child: string, parent: string, rows: BacklogRow[], th
       `unclaimed: ${count} (the threshold is ${thresholdMinutes} min)\n` +
       `${listed.join("\n")}\n` +
       `why: this is the backlog of ${child}, a seat ${parent} delegates to. Nobody has claimed these rows there, so ` +
-      `${parent} is told about them in this one notice instead of a finding per row. It follows the rows as they come and ` +
+      `one notice tracks them instead of a finding per row. Its recipient checks the backlog on behalf of ${parent}. It follows the rows as they come and ` +
       `go, and is rewritten in place without a new wake. This notice doesn't claim, move or complete any of them: they ` +
       `stay with ${child} until someone claims, reroutes or closes them.\n` +
       (routedHere ? "" : `note: ${child}'s rows no longer go to ${parent}. This notice keeps standing for them until the sweep ` +
@@ -1553,6 +1554,11 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     othersMayHaveRun();
     for (const qitemId of undeliveredIds) {
       if (dueToYield()) await yieldLoop();
+      // A revoked recipient disappears from the live delivery ledger. Restore the lead's follow-up before that filter.
+      if (deps.queueRepo.recoverLateAnswerDelivery(qitemId)) {
+        othersMayHaveRun();
+        continue;
+      }
       let row = undeliveredNow(qitemId);
       if (!row || isFindingRow(row) || deliveryHeld(row)) continue;
       if (wakeToRetry(row)) {
@@ -2295,12 +2301,19 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
             : unclaimedBacklogText(seat, standsFor, ageMinutes, node);
       // A polling member's notice goes where its rows' findings went: the person, else their creator when they share one,
       // else the operator agent. With none, it stays with the member, which reads it when it next checks. A parent's
-      // notice goes to the parent.
-      const recipientFor = (creators: string[]): string => {
-        if (parent) return parent;
-        if (!polled) return seat;
-        const distinct = [...new Set(creators)];
-        return noWakeRecipient(seat, distinct.length === 1 ? distinct[0]! : null).seat ?? seat;
+      // notice uses the same parent/default receiver/person rule as an unclaimed reminder, without a creator override.
+      const recipientFor = (creators: string[]): string | null => {
+        try {
+          if (parent) return unclaimedReminderRecipient(deps.db, deps.queueRepo, seat, null);
+          if (!polled) return seat;
+          const distinct = [...new Set(creators)];
+          return noWakeRecipient(seat, distinct.length === 1 ? distinct[0]! : null).seat ?? seat;
+        } catch (err) {
+          const message = `unclaimed-backlog notice for ${parent ? `${seat}, to its delegation parent ${parent},` : seat} not routed: ${err instanceof Error ? err.message : String(err)}`;
+          log(`[stuck-sweep] ${message}`);
+          failedCreates.push(message);
+          return null;
+        }
       };
       /** Files a notice and wakes its recipient; its id, or null when deferred or when the create failed (reported in failedCreates). */
       const fileNotice = async (text: { summary: string; body: string }, recipient: string, creators: string[] = []): Promise<string | null> => {
@@ -2441,16 +2454,25 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         // which wakes that recipient, and only then does this one close: a notice the sweep closed holds its rows back, so a
         // failed create leaves it open as it was (not rewritten), and the next pass tries again. A person, the operator
         // agent and the member see any of the rows.
-        if (polled && last.destination_session !== seat && !seesAnyRow(last.destination_session)
-          && standsFor.some((r) => r.from !== last.destination_session)) {
-          const recipient = recipientFor(standsFor.map((r) => r.from));
+        // Reuse this refile-before-close path when a standing parent's notice no longer reaches an acting owner.
+        // A notice someone already handed elsewhere keeps that custody.
+        const selectParent = parent && parentNow(seat) === parent && last.destination_session === parent;
+        const parentRecipient = selectParent ? recipientFor([]) : null;
+        if (selectParent && parentRecipient === null) continue;
+        if ((parentRecipient !== null && parentRecipient !== parent)
+          || (polled && last.destination_session !== seat && !seesAnyRow(last.destination_session)
+            && standsFor.some((r) => r.from !== last.destination_session))) {
+          const recipient = parentRecipient ?? recipientFor(standsFor.map((r) => r.from));
+          if (recipient === null) continue;
           if (!(await fileNotice(backlogText(standsFor), recipient, standsFor.map((r) => r.from)))) continue;
           await deps.queueRepo.update({
             qitemId: last.qitem_id,
             actorSession: "stuck-sweep@system",
             state: "done",
             closureReason: "no-follow-on",
-            transitionNote: `stuck-sweep re-filed: unclaimed-backlog on ${seat}: a row it stands for didn't come from ${last.destination_session}, the creator it went to; one notice for every row went to ${recipient}`,
+            transitionNote: parent
+              ? `stuck-sweep re-filed: unclaimed-backlog on ${seat}: its delegation parent ${parent} is no longer an eligible recipient; one notice for every row went to ${recipient}`
+              : `stuck-sweep re-filed: unclaimed-backlog on ${seat}: a row it stands for didn't come from ${last.destination_session}, the creator it went to; one notice for every row went to ${recipient}`,
           });
           othersMayHaveRun();
           findings.push({ kind: "unclaimed-backlog", qitemId: key, findingQitemId: last.qitem_id, action: "closed" });
@@ -2496,7 +2518,9 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         heldBack.set(tag, new Set(current.map((c) => c.row.qitemId)));
         continue;
       }
-      const filed = await fileNotice(backlogText(current.map(backlogRow)), recipientFor(current.map((c) => c.row.sourceSession)),
+      const recipient = recipientFor(current.map((c) => c.row.sourceSession));
+      if (recipient === null) continue;
+      const filed = await fileNotice(backlogText(current.map(backlogRow)), recipient,
         current.map((c) => c.row.sourceSession));
       if (filed && parent) await foldInto(filed, seat, parent, current.map((c) => c.row.qitemId));
     }
