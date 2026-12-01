@@ -45,6 +45,7 @@ import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/m
 import { excludeNewGeneratedFiles } from "../domain/generated-file-hygiene.js";
 import { codexQueueStateRoot, codexTeamWorkspaceArg, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
 import { shellQuote } from "./shell-quote.js";
+import { readOwnedCodexRecord, writeOwnedCodexRecord } from "../domain/codex-owned-plugin-trust.js";
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -770,11 +771,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // — without a blanket native trust keystroke. If native identity/hash semantics
     // change, the remaining review is surfaced for a decision. Idempotent
     // + non-clobbering; only touches our four hooks' source aliases. See applyCodexActivityHookTrust below.
-    const trusted = this.applyCodexActivityHookTrust(withHooks, configPath, relay);
+    const remainingDisables = this.readParkedActivityHookDisables(configPath);
+    const trusted = this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables);
     if (trusted !== withHooks) {
       this.fs.mkdirp(nodePath.dirname(configPath));
       this.fs.writeFile(configPath, trusted);
     }
+    this.writeParkedActivityHookDisables(configPath, remainingDisables);
   }
 
   /**
@@ -794,6 +797,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
     const command = `node "${relay}"`;
     const keySources = codexHookSourcePaths(hooksPath);
+    const parked = this.readParkedActivityHookDisables(configPath);
     const stripped = upsertCodexFeaturesHooksEnabled(stripCodexActivityHooks(existing, command));
     let before: unknown = null;
     let expected: { hooks?: { state?: CodexHookState } } | null = null;
@@ -814,7 +818,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       document.hooks[event] = groups;
       const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
       const inlineIndex = openRigInlineGroupIndex(before, event);
-      const disabled = keySources.some(source => beforeState[`${source}:${label}:${groupIndex}:0`]?.enabled === false)
+      const disabled = parked.has(event) || keySources.some(source => beforeState[`${source}:${label}:${groupIndex}:0`]?.enabled === false)
         || (inlineIndex >= 0 && inlineSources.some(source => beforeState[`${source}:${label}:${inlineIndex}:0`]?.enabled === false));
       const state = ((expected.hooks ??= {}).state ??= {});
       for (const keySource of keySources) {
@@ -840,6 +844,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       this.fs.mkdirp(nodePath.dirname(configPath));
       this.fs.writeFile(configPath, config);
     }
+    this.writeParkedActivityHookDisables(configPath, new Set());
   }
 
   /**
@@ -850,7 +855,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * `node "<relay>"` WITHOUT the outer TOML quote delimiters. Retained inline handlers
    * may have a status message even when Codex has moved them outside the managed block.
    */
-  private applyCodexActivityHookTrust(content: string, configPath: string, relay: string): string {
+  private applyCodexActivityHookTrust(content: string, configPath: string, relay: string, remainingDisables: Set<string>): string {
     const keySources = codexHookSourcePaths(configPath);
     const state = codexHookStateOf(parseToml(content));
     const command = `node "${relay}"`;
@@ -871,15 +876,47 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const groupIndex = begin >= 0 ? parsed.hooks?.[event]?.length ?? 0 : openRigInlineGroupIndex(parsed, event);
       if (groupIndex < 0) continue;
       const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
-      const disabled = keySources.some(source => state[`${source}:${label}:${groupIndex}:0`]?.enabled === false);
+      const disabled = remainingDisables.has(event) || keySources.some(source => state[`${source}:${label}:${groupIndex}:0`]?.enabled === false);
       const statusMessage = full.hooks?.[event]?.[groupIndex]?.hooks?.[0]?.statusMessage;
+      let applied = true;
       for (const keySource of keySources) {
         const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex, statusMessage });
         next = upsertCodexHookTrust(next, key, hash);
-        if (disabled && state[key]?.enabled === undefined) next = upsertCodexHookDisabled(next, key);
+        if (disabled && state[key]?.enabled === undefined) {
+          next = upsertCodexHookDisabled(next, key);
+          if (codexHookStateOf(parseToml(next))[key]?.enabled !== false) applied = false;
+        }
       }
+      if (applied) remainingDisables.delete(event);
     }
     return next;
+  }
+
+  // Only a removed OpenRig activity group's explicit disable waits here. Native
+  // position keys belong to live groups; this per-home record survives a source switch.
+  private readParkedActivityHookDisables(configPath: string): Set<string> {
+    const file = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
+    try {
+      const saved = readOwnedCodexRecord(file);
+      return saved === undefined ? new Set() : parseParkedActivityHookDisables(saved);
+    } catch (err) {
+      console.error(`[openrig] activity-hook choice read warning: ${file}: ${(err as Error).message}`);
+      return new Set();
+    }
+  }
+
+  private writeParkedActivityHookDisables(configPath: string, disabled: Set<string>): boolean {
+    const file = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
+    try {
+      const saved = readOwnedCodexRecord(file);
+      if (saved !== undefined) parseParkedActivityHookDisables(saved);
+      writeOwnedCodexRecord(file, disabled.size
+        ? `${JSON.stringify({ schema: 1, disabledEvents: [...disabled].sort() }, null, 2)}\n` : undefined);
+      return true;
+    } catch (err) {
+      console.error(`[openrig] activity-hook choice write warning: ${file}: ${(err as Error).message}`);
+      return false;
+    }
   }
 
   /**
@@ -899,6 +936,40 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       console.error(`[openrig] codex activity hook removal skipped for ${configPath}: it can't be read as TOML, or removing OpenRig's hooks would change anything else; left untouched`);
       updated = existing;
     }
+    let parked = this.readParkedActivityHookDisables(configPath);
+    if (existing !== null && updated !== null && updated !== existing) {
+      // Stripping an inline group also frees its native position. Move later
+      // groups' state with them, rather than leaving our disable for a new user hook.
+      try {
+        const before = parseToml(existing) as { hooks?: Record<string, unknown> };
+        const expected = parseToml(updated) as { hooks?: Record<string, unknown> };
+        const beforeState = codexHookStateOf(before);
+        const nextParked = new Set(parked);
+        let config = updated;
+        for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
+          const groups = before.hooks?.[event];
+          if (!Array.isArray(groups)) continue;
+          const kept = groups.flatMap((group, index) => runsOnlyOpenRigRelay(group, current) ? [] : [index]);
+          if (kept.length === groups.length || !isDeepStrictEqual(expected.hooks?.[event] ?? [], kept.map(index => groups[index]))) continue;
+          const newIndexOf = (index: number) => index >= groups.length ? index : kept.indexOf(index) < 0 ? null : kept.indexOf(index);
+          for (const source of codexHookSourcePaths(configPath)) {
+            const prefix = `${source}:${CODEX_HOOK_EVENT_KEY_LABEL[event]}:`;
+            if (groups.some((group, index) => runsOnlyOpenRigRelay(group, current) && beforeState[`${prefix}${index}:0`]?.enabled === false)) nextParked.add(event);
+            config = rekeyCodexHookStateText(config, prefix, newIndexOf);
+            if (expected.hooks?.state) expected.hooks.state = rekeyCodexHookState(codexHookStateOf(expected), prefix, newIndexOf);
+          }
+        }
+        if (!sameToml(withoutEmptyHookTables(parseToml(config)), withoutEmptyHookTables(expected))) throw new Error("inline activity-hook state couldn't be moved exactly");
+        if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
+          throw new Error("the captured disable could not be saved");
+        }
+        parked = nextParked;
+        updated = config;
+      } catch (err) {
+        console.error(`[openrig] codex activity hook removal skipped for ${configPath}: ${(err as Error).message}; left untouched`);
+        updated = existing;
+      }
+    }
     if (this.fs.exists(hooksPath)) {
       // Only OpenRig's groups leave. Codex keys trust and disables by position, so each later group's state moves with it.
       try {
@@ -907,6 +978,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         const keySources = codexHookSourcePaths(hooksPath);
         let config = updated ?? "";
         const expected = parseToml(config) as { hooks?: { state?: CodexHookState } };
+        const nextParked = new Set(parked);
         for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
           const groups = document.hooks[event];
           if (!groups) continue;
@@ -919,8 +991,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           };
           for (const keySource of keySources) {
             const prefix = `${keySource}:${CODEX_HOOK_EVENT_KEY_LABEL[event]}:`;
+            // Capture the removed group's choice before rekeying. No native
+            // position is reserved while OpenRig is absent.
+            const disabled = groups.some((group, index) => isOpenRigActivityGroup(group)
+              && codexHookStateOf(expected)[`${prefix}${index}:0`]?.enabled === false);
             config = rekeyCodexHookStateText(config, prefix, newIndexOf);
             if (expected.hooks?.state) expected.hooks.state = rekeyCodexHookState(expected.hooks.state, prefix, newIndexOf);
+            if (disabled) nextParked.add(event);
           }
           if (kept.length > 0) document.hooks[event] = kept.map((index) => groups[index]!);
           else delete document.hooks[event];
@@ -929,6 +1006,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           throw new Error("its hooks' trust records couldn't be moved exactly");
         }
         const json = `${JSON.stringify(document, null, 2)}\n`;
+        if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
+          throw new Error("the captured disable could not be saved");
+        }
         if (json !== original) this.fs.writeFile(hooksPath, json);
         if (updated !== null) updated = config;
       } catch (err) {
@@ -2569,6 +2649,14 @@ const OPENRIG_ACTIVITY_HOOKS_BEGIN = "# BEGIN OPENRIG MANAGED ACTIVITY HOOKS";
 const OPENRIG_ACTIVITY_STATUS = "OpenRig activity";
 const OPENRIG_ACTIVITY_HOOKS_END = "# END OPENRIG MANAGED ACTIVITY HOOKS";
 const OPENRIG_ACTIVITY_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
+
+function parseParkedActivityHookDisables(saved: string): Set<string> {
+  const record = JSON.parse(saved) as { schema?: unknown; disabledEvents?: unknown } | null;
+  if (!record || record.schema !== 1 || Object.keys(record).some(key => key !== "schema" && key !== "disabledEvents")
+    || !Array.isArray(record.disabledEvents) || !record.disabledEvents.every(event => typeof event === "string"
+      && (OPENRIG_ACTIVITY_HOOK_EVENTS as readonly string[]).includes(event))) throw new Error("unsupported activity-hook choice record");
+  return new Set(record.disabledEvents as string[]);
+}
 
 /**
  * Idempotently write the OpenRig activity hooks into a Codex config.toml: pin
