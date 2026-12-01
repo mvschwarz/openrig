@@ -67,6 +67,8 @@ export interface ProviderSwitchInput {
   tokenFile?: string | null;
   /** Claude API key read from this file at launch; never credential bytes. */
   apiKeyFile?: string;
+  /** Who asked (the calling seat's session, when the request names one), for the record a saved reference leaves. */
+  requestedBy?: string | null;
 }
 
 /**
@@ -93,10 +95,15 @@ export interface SeatRestart {
 /** A Claude seat's relaunch on the same conversation, in its own pane, by restore's own resume path, lent by the route for
  *  one call. */
 export interface ClaudeSeatRelaunch {
-  /** The seat, when it's a managed Claude seat; null for any other runtime. `pane` is its bound tmux pane. */
-  seat(seat: string): { nodeId: string; rigId: string; rigName: string; logicalId: string; running: boolean; pane: string | null } | null;
+  /** The seat, when it's a managed Claude seat; null for any other runtime. `pane` is its bound tmux pane. `pristine`: a
+   *  materialized seat that has never launched (no session yet), so its first launch starts its first conversation. */
+  seat(seat: string): { nodeId: string; rigId: string; rigName: string; logicalId: string; running: boolean; pane: string | null; pristine?: true } | null;
   tokenRef(nodeId: string): ClaudeSeatTokenRef | null;
   setTokenRef(nodeId: string, ref: ClaudeSeatTokenRef | null): void;
+  /** A never-launched seat's reference for its first launch, saved with an attributed record in the same write that checks
+   *  it's still that Claude seat and still has no session, so a first launch that began meanwhile is never switched. */
+  saveFirstLaunchTokenRef?(nodeId: string, ref: ClaudeSeatTokenRef | null, audit: { requestedBy: string | null }):
+    { ok: true } | { ok: false; code: "seat_launched" | "seat_changed"; message: string };
   /** A snapshot taken now, and whether restoring this seat from it resumes its conversation. */
   snapshot(rigId: string, nodeId: string): { snapshotId: string; resumes: true; conversation: string | null } | { snapshotId: string; resumes: false; why: string };
   /** For a stopped seat: the snapshot a plain `rig launch <rig> <seat>` selects, read without taking a new one, and whether
@@ -145,9 +152,10 @@ export interface SeatSwitchReport {
   warnings?: string[];
   /** Claude: which effort the relaunch used, and why, when that isn't simply the effort already running. */
   effort?: string;
-  /** Claude: false when the relaunch reported starting without the seat's token. True means no such fallback was reported;
-   *  the seat's /status after a tool turn is the evidence. */
-  tokenApplied?: boolean;
+  /** Claude: whether the relaunched seat started with its token, as its launch's token step recorded when Claude started.
+   *  False when it started without it (on whatever credential it would otherwise receive); null when OpenRig couldn't tell,
+   *  which never reads as applied. True says the token was given to Claude, not that it's valid or which account it is. */
+  tokenApplied?: boolean | null;
   /** The other Codex seats. One on the same home shares its login: it keeps its current one only until its next token
    *  refresh, then stops until it's restarted, so `step` is that restart. */
   peers: Array<PeerReport & { step?: string }>;

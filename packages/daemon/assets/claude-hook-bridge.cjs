@@ -23,7 +23,7 @@
 //   codex-start           Codex SessionStart (async): start one detached watcher for this session and exit 0. A Codex hook
 //                         can't start a turn itself; `codex queue` can.
 //   codex-end             Codex SessionEnd: tell this session's watcher to stop.
-//   codex-watch <session id> <transcript path> <codex pid> <its start time>
+//   codex-watch <session id> <transcript path> <codex pid> <its start time> [instance file] [unpublished predecessor]
 //                         The watcher: the same reads, and it wakes the thread with
 //                         `codex queue --thread <session id> --message … --resume` (exit 0 there means stored, not delivered),
 //                         a backlog in batches that each fit one argument.
@@ -39,6 +39,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { randomUUID } = require("node:crypto");
 
 const POLL_MS = 1000;
 const UNREACHABLE_MS = 2000;
@@ -170,6 +171,8 @@ const RETRY_MAX_MS = 5 * 60 * 1000;
 const CONVERSATION_WAITER_MS = (7200 - 120) * 1000;
 /** Without a Codex pid to observe, stop an orphan watcher after this long without rollout growth. */
 const CODEX_IDLE_EXIT_MS = 6 * 3600 * 1000;
+/** How often a Codex watcher that found no `rig` looks again. */
+const NO_RIG_RETRY_MS = 30 * 1000;
 /** A watcher that hasn't ticked for this long isn't live, whatever its recorded pid says. */
 const WATCHER_LIVE_MS = 3 * CONVERSATION_POLL_MS;
 /** A conversation's state folder untouched for this long, the folder and every file in it, is removed, unless the Claude
@@ -281,8 +284,8 @@ function stillRunning(pid, start, { read = processReader(), isAlive = alive } = 
   return proc ? proc.start === start : isAlive(pid);
 }
 
-/** When a conversation's folder last changed: the newest time of the folder and its files. A live watcher's heartbeat
- *  rewrites a file that's already there, which changes that file's time and leaves the folder's alone. */
+/** When a conversation's folder last changed: the newest time of the folder and its files.
+ *  Atomic watcher publications also change the folder's time. */
 function touchedAt(folder) {
   let newest = fs.statSync(folder).mtimeMs;
   for (const name of fs.readdirSync(folder)) {
@@ -318,6 +321,16 @@ function conversationState(runtime, sessionId, { env = process.env, now = Date.n
     },
     read: (name, fallback) => { try { return JSON.parse(fs.readFileSync(file(name), "utf8")); } catch { return fallback; } },
     write: (name, value) => { try { fs.writeFileSync(file(name), JSON.stringify(value)); } catch { /* best effort */ } },
+    // Readers of the owner pointer and a watcher's heartbeat see complete JSON, even during publication.
+    publish: (name, value) => {
+      const temporary = file(`${name}.${randomUUID()}.tmp`);
+      try {
+        fs.writeFileSync(temporary, JSON.stringify(value), { flag: "wx" });
+        fs.renameSync(temporary, file(name));
+        return { ok: true };
+      } catch (error) { return { ok: false, detail: oneLine(error?.message) }; }
+      finally { try { fs.unlinkSync(temporary); } catch { /* renamed or not created */ } }
+    },
     exists: (name) => fs.existsSync(file(name)),
     remove: (name) => { try { fs.unlinkSync(file(name)); } catch { /* absent */ } },
     log: (line) => { try { fs.appendFileSync(file("wake.log"), `${new Date(now()).toISOString()} ${process.pid} ${line}\n`); } catch { /* best effort */ } },
@@ -350,30 +363,92 @@ function findRig({ env = process.env, projectDir = first(env.CLAUDE_PROJECT_DIR)
   return [first(env.OPENRIG_RIG_BIN), ...onPath, ...inProject].find((file) => file && runnable(file)) ?? null;
 }
 
-/** That `rig`, with --json: what it printed, parsed, or null when it couldn't be read (no daemon, say). */
-function runRig(args, { env = process.env, bin = "rig", spawnSync = require("node:child_process").spawnSync } = {}) {
+/** The `rig` OpenRig's home records: the command its daemon writes to activity-endpoint.json each time it starts, the
+ *  `node` it runs on and the `rig` installed with it. It stays when the daemon stops. So an app that finds `rig` on no PATH,
+ *  as when OpenRig went into a folder only a terminal's own profile adds, still runs the install that last started this
+ *  home's daemon. Null when there's no record, or the files it names are gone. */
+function recordedRig({ env = process.env } = {}) {
+  try {
+    const home = first(env.OPENRIG_HOME, env.RIGGED_HOME) || path.join(first(env.HOME, env.USERPROFILE) || os.homedir(), ".openrig");
+    const command = JSON.parse(fs.readFileSync(path.join(home, "activity-endpoint.json"), "utf8")).rigCommand;
+    if (!Array.isArray(command) || command.length < 2 || !command.every((part) => typeof part === "string" && path.isAbsolute(part))) return null;
+    return runnable(command[0]) && fs.statSync(command[1]).isFile() ? command : null;
+  } catch { return null; }
+}
+
+/** That `rig`, with --json: what it printed, parsed, or null when it couldn't be read (no daemon, say). `binArgs` go
+ *  before the command's own: a recorded `rig` runs as its `node` with the file to run. */
+function runRig(args, { env = process.env, bin = "rig", binArgs = [], spawnSync = require("node:child_process").spawnSync } = {}) {
   try {
     // A long conversation's complete listing can exceed spawnSync's default 1 MiB stdout cap. The read already
     // asks for all matching rows; don't turn a valid history into an unreadable result before batching its tasks.
-    const result = spawnSync(bin, args, { env, encoding: "utf8", timeout: 30000, maxBuffer: Infinity, stdio: ["ignore", "pipe", "ignore"] });
+    const result = spawnSync(bin, [...binArgs, ...args], { env, encoding: "utf8", timeout: 30000, maxBuffer: Infinity, stdio: ["ignore", "pipe", "ignore"] });
     if (result.error || result.status !== 0) return null;
     return JSON.parse(result.stdout || "null");
   } catch { return null; }
 }
 
-/** OpenRig read through findRig's `rig`; null when there's no `rig` to run. */
-function rigReader(env, projectDir) {
+/** The PATH a login shell of this user gets. Codex runs a session's own commands in a login shell (`bash -lc`), so a `rig`
+ *  in a folder the login profile adds, such as a `~/.local/bin` made after this app started, runs for the session's agent
+ *  while the app's own PATH, which its hooks inherit, lacks it. Null when no login shell answers in time. */
+function loginShellPath({ env = process.env, spawnSync = require("node:child_process").spawnSync } = {}) {
+  // A profile may print; the PATH is what follows the last mark.
+  const mark = "__OPENRIG_LOGIN_PATH__";
+  try {
+    const result = spawnSync(first(env.SHELL) || "/bin/sh", ["-lc", `printf '%s%s' '${mark}' "$PATH"`],
+      { env, encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"] });
+    if (result.error || result.status !== 0) return null;
+    const out = String(result.stdout ?? "");
+    const at = out.lastIndexOf(mark);
+    return at < 0 ? null : out.slice(at + mark.length).trim() || null;
+  } catch { return null; }
+}
+
+/** The `rig` this session's own commands would run, with the environment to run it in: findRig's, else the first on a login
+ *  shell's PATH, run with that PATH so its `node` resolves the same way, else the one OpenRig's home records (recordedRig),
+ *  run as its own `node` (`binArgs`). Null when none has one. The hooks read OpenRig through it, and in Claude Code the
+ *  plugin's MCP server launcher (scripts/run-rig.cjs) starts the server with it. */
+function sessionRig(env, projectDir, loginPath = () => loginShellPath({ env })) {
   const bin = findRig({ env, projectDir });
-  return bin ? (args) => runRig(args, { env, bin }) : null;
+  if (bin) return { bin, env };
+  const login = loginPath();
+  if (login && login !== env.PATH) {
+    const loginEnv = { ...env, PATH: login };
+    const found = findRig({ env: loginEnv, projectDir });
+    if (found) return { bin: found, env: loginEnv };
+  }
+  const recorded = recordedRig({ env });
+  return recorded ? { bin: recorded[0], binArgs: recorded.slice(1), env } : null;
+}
+
+/** OpenRig read through sessionRig's `rig`; null when there's no `rig` to run. */
+function sessionRigReader(env, projectDir, loginPath) {
+  const rig = sessionRig(env, projectDir, loginPath);
+  return rig ? (args) => runRig(args, rig) : null;
 }
 
 /** What a conversation is told when there's no `rig`: without it the hooks read nothing, and nothing else would tell the
  *  person that the team's questions won't come in by themselves. */
 const NO_RIG_NOTICE = "OpenRig's automatic wake can't run in this conversation: the openrig plugin found no `rig` command "
-  + "(OPENRIG_RIG_BIN doesn't name one, there's none on PATH, and none in this project's node_modules/.bin). Until it finds "
-  + "one, your OpenRig team's questions and replies won't come into this conversation by themselves. To fix it, install "
-  + "OpenRig where every session finds it (`npm install -g @openrig/cli`), or set OPENRIG_RIG_BIN to the full path of `rig` "
-  + "in the environment this app starts with. The plugin says this once, not in every session; tell the person in plain words.\n";
+  + "(OPENRIG_RIG_BIN doesn't name one, there's none on PATH, on a login shell's PATH or in this project's "
+  + "node_modules/.bin, and OpenRig's home records none). Until it finds one, your OpenRig team's questions and replies "
+  + "won't come into this conversation by themselves. If the person already installed OpenRig, don't install another "
+  + "copy. Ask them to run `rig daemon start` in a terminal where `rig` works, or with the full path of the `rig` they "
+  + "installed; if it says a daemon is already running, `rig daemon stop` first (the team's agents keep running). A daemon "
+  + "whose version records its `rig` writes it as `rigCommand` in `activity-endpoint.json` in OpenRig's home "
+  + "(`OPENRIG_HOME`, else `~/.openrig`), and the plugin runs that one. An older install doesn't write it, however often "
+  + "its daemon restarts: if there's no `rigCommand` there after the start, update that same install where it is, then "
+  + "stop and start its daemon. For an npm global install (its `rig` in a `bin` folder whose parent holds "
+  + "`lib/node_modules/@openrig/cli`), run `npm install -g --prefix <that parent folder> @openrig/cli` from that terminal, "
+  + "so the update replaces that copy instead of adding one; for an install in a project's `node_modules`, update that "
+  + "project's dependency with its own package manager; for any other install, use its own way of updating. Or set "
+  + "OPENRIG_RIG_BIN to that `rig`'s full path in the environment this app starts with. Don't look for the install with `npm prefix -g`: that "
+  + "prints where npm installs now, which needn't be where OpenRig went. Only if they never installed it: `npm install -g "
+  + "@openrig/cli`, then `rig daemon start`. In "
+  + "Claude Code, the plugin's tools then need connecting again: it doesn't retry a plugin server that failed to start "
+  + "for about 15 minutes, across new sessions and app restarts, so a restart doesn't bring them back sooner. Where the "
+  + "app has `/mcp`, choose openrig, then Reconnect, and check that the plugin's tools are there before expecting tasks "
+  + "and replies. The plugin says this once, not in every session; tell the person in plain words.\n";
 const NO_RIG = "no-rig.json";
 
 /** Says NO_RIG_NOTICE through `say` once for the plugin's install: someone who keeps OpenRig inside one project isn't told
@@ -522,12 +597,59 @@ function markShown(state, fresh) {
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-/** Claude Code UserPromptSubmit: a turn is running. */
-function conversationTurn({ input = {}, deps = {} } = {}) {
+// Claude Desktop starts the servers in its claude_desktop_config.json in its Code tab as well as its chat, from the app's own
+// process, so an OpenRig server added there for Desktop's chat sits beside this plugin's in a Code tab chat. It has no Claude
+// Code process above it, so it can't derive the chat's key: work handed over through it records none, and these hooks never
+// bring its questions back. Told so in a server's instructions, an agent offered both picked the other one's tools until they
+// were named, and Claude Code shows only the first 4,096 characters of those instructions, which the front door's already
+// fill. So the chat's first prompt carries the two servers' tool names as context, once.
+const PLUGIN_TOOL_PREFIX = "mcp__plugin_openrig_openrig__";
+const DESKTOP_TOLD = "desktop-servers.json";
+
+/** Where Claude Desktop keeps its config: macOS, Windows, and elsewhere the XDG folder its Linux builds use. */
+function desktopConfigPath({ env = process.env, platform = process.platform, home = first(env.HOME, env.USERPROFILE) || os.homedir() } = {}) {
+  if (platform === "darwin") return path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json");
+  if (platform === "win32") return first(env.APPDATA) ? path.join(env.APPDATA, "Claude", "claude_desktop_config.json") : null;
+  return path.join(first(env.XDG_CONFIG_HOME) || path.join(home, ".config"), "Claude", "claude_desktop_config.json");
+}
+
+/** The names of the OpenRig servers in Claude Desktop's config (an entry that runs `rig mcp serve`), [] when there are none
+ *  or the file can't be read. */
+function desktopOpenRigServers(file, readFile = (f) => fs.readFileSync(f, "utf8")) {
+  if (!file) return [];
+  let servers;
+  try { servers = JSON.parse(readFile(file)).mcpServers; } catch { return []; }
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) return [];
+  return Object.entries(servers).filter(([, entry]) => {
+    if (!entry || typeof entry !== "object") return false;
+    const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+    return /(^|[\\/\s"'])rig(\.cmd|\.exe)?["']?\s+mcp\s+serve(\s|$)/.test([String(entry.command ?? ""), ...args].join(" "));
+  }).map(([name]) => name);
+}
+
+/** The context for a chat whose app may also offer Claude Desktop's OpenRig servers: facts, naming both servers' tools. */
+function desktopServersContext(names) {
+  const listed = names.map((name) => `\`${name}\` (its tools are named mcp__${name.replace(/[^A-Za-z0-9_-]/g, "_")}__<tool> there)`).join(" and ");
+  const one = names.length === 1;
+  return `OpenRig: Claude Desktop's config has ${one ? "an OpenRig server" : "OpenRig servers"}, ${listed}, and Desktop offers ${one ? "it" : "them"} in its Code tab as well as its chat. `
+    + `${one ? "It can't" : "They can't"} name this chat, so the team's questions about work handed over through ${one ? "it" : "them"} don't come back into this chat by themselves. `
+    + `Work handed over through the openrig plugin's tools, named ${PLUGIN_TOOL_PREFIX}<tool>, does bring them back here.`;
+}
+
+/** Claude Code UserPromptSubmit: a turn is running. On a chat's first prompt, when Claude Desktop's config has an OpenRig
+ *  server, its context says which server's tools bring the team's questions back (desktopServersContext), once. */
+function conversationTurn({ input = {}, out = process.stdout, deps = {} } = {}) {
   const env = deps.env ?? process.env;
   if (inSeat(env) || typeof input.session_id !== "string" || !input.session_id) return 0;
   const state = deps.state ?? conversationState("claude", input.session_id, { env });
-  state?.write("turn.json", { at: (deps.now ?? Date.now)() });
+  const now = deps.now ?? Date.now;
+  state?.write("turn.json", { at: now() });
+  if (!state || state.exists(DESKTOP_TOLD)) return 0;
+  const names = desktopOpenRigServers(deps.desktopConfig !== undefined ? deps.desktopConfig : desktopConfigPath({ env }), deps.readFile);
+  state.write(DESKTOP_TOLD, { at: now(), servers: names });
+  if (names.length === 0) return 0;
+  state.log(`Claude Desktop's config has OpenRig servers (${names.join(", ")}): named them for this chat`);
+  out.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: desktopServersContext(names) } }));
   return 0;
 }
 
@@ -547,7 +669,9 @@ async function conversationWaiter({ input = {}, out = process.stderr, deps = {} 
   if (!state) return 0;
   const now = deps.now ?? Date.now;
   const wait = deps.sleep ?? sleep;
-  const rig = deps.rig !== undefined ? deps.rig : rigReader(env);
+  // The app's PATH, which the hooks inherit, lacks a folder the login profile adds after it started (a new ~/.local/bin from
+  // `npm install -g --prefix ~/.local`), so look on a login shell's PATH too, as the Codex watcher does.
+  const rig = deps.rig !== undefined ? deps.rig : sessionRigReader(env, undefined, deps.loginPath);
   // Nothing to read with: tell the conversation the way a task wakes it, once for the plugin's install.
   if (!rig) return (await sayNoRigOnce(state, (text) => writeAll(out, text), now)) ? 2 : 0;
   forgetNoRig(state);
@@ -592,6 +716,16 @@ async function conversationWaiter({ input = {}, out = process.stderr, deps = {} 
   return 0;
 }
 
+/** The latest attempt is only a reservation until its launcher confirms spawn. Pending attempts retain the actual
+ * confirmed predecessor, so callbacks never need a compare-then-overwrite of the shared pointer. */
+function codexWatcherOwner(state) {
+  const pointer = state.read("watcher-owner.json", {});
+  const latest = typeof pointer.file === "string" ? pointer.file : "";
+  const pending = !!pointer.pending && !state.exists(`spawned-${latest}`);
+  const serving = pending ? (typeof pointer.previous === "string" ? pointer.previous : "") : latest;
+  return { latest, serving, pending };
+}
+
 /** Codex SessionStart (async): one detached watcher per session. A resumed, cleared or compacted session keeps the live one. */
 function codexStart({ input = {}, deps = {} } = {}) {
   const env = deps.env ?? process.env;
@@ -600,18 +734,50 @@ function codexStart({ input = {}, deps = {} } = {}) {
   const state = deps.state ?? conversationState("codex", sessionId, { env });
   if (!state) return 0;
   const now = deps.now ?? Date.now;
+  const ended = state.exists("stop.json");
   state.remove("stop.json");
-  const current = state.read("watcher.json", {});
-  if (current.pid && (deps.alive ?? alive)(current.pid) && now() - Number(current.beat ?? 0) < WATCHER_LIVE_MS) return 0;
+  const { latest, serving: owner } = codexWatcherOwner(state);
+  const current = owner ? state.read(owner, {}) : {};
+  // A restart may resume before the old watcher exits. Keep it only while it belongs to this server, and never after
+  // SessionEnd: otherwise the next tick sees the old Codex die and leaves the resumed chat without its wake.
+  const read = deps.read ?? processReader();
+  const codex = deps.codex !== undefined ? deps.codex : nearestAgent(process.pid, read, "codex");
+  // An unidentified server starts a replacement; a known one reuses only a watcher whose recorded process still runs.
+  const sameServer = codex && current.codexPid === codex.pid && current.codexPidStart === codex.start
+    && stillRunning(current.codexPid, current.codexPidStart, { read, isAlive: deps.alive ?? alive });
+  if (owner && !ended && sameServer && current.pid && (deps.alive ?? alive)(current.pid) && now() - Number(current.beat ?? 0) < WATCHER_LIVE_MS) return 0;
+  // Only the launcher publishes ownership. Each child writes its own record, never this pointer or another child.
+  // Publish before spawn: a slow child's first write and a late launcher's return cannot displace a replacement.
+  const watcherFile = `watcher-${randomUUID()}.json`;
+  let published;
+  try { published = (deps.publish ?? state.publish)("watcher-owner.json", { file: watcherFile, pending: true, previous: owner }); }
+  catch (error) { published = { ok: false, detail: oneLine(error?.message) }; }
+  if (!published?.ok) state.log(`owner pointer not written: ${published?.detail ?? "unknown write failure"}`);
+  // If publication failed, an unchanged predecessor is not proof that this new watcher was superseded.
+  // A later distinct publication still supersedes it. Broken storage can leave overlapping helpers until then.
+  const unpublishedOwner = published?.ok ? "" : latest;
   const spawn = deps.spawn ?? require("node:child_process").spawn;
-  // The Codex process this hook runs under, by pid and start time, so the watcher stops if it exits without a SessionEnd,
-  // and a later process given its pid doesn't keep the watcher running; none when it can't be seen.
-  const codex = deps.codex !== undefined ? deps.codex : nearestAgent(process.pid, processReader(), "codex");
-  const child = spawn(process.execPath, [__filename, "codex-watch", sessionId, typeof input.transcript_path === "string" ? input.transcript_path : "",
-    String(codex?.pid || 0), codex?.start ?? ""], { detached: true, stdio: "ignore", env, cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : undefined });
-  state.write("watcher.json", { pid: child.pid, beat: now() });
+  // A callback writes only its own confirmation. Failure leaves the last confirmed predecessor serving, even
+  // through overlapping pending attempts. Neither callback can overwrite a newer launcher's pointer.
+  const failed = (error) => {
+    const current = state.read("watcher-owner.json", {}).file === watcherFile;
+    state.log(`watcher spawn failed: ${oneLine(error?.message)}; ${current ? "predecessor retained" : "superseded attempt"}`);
+  };
+  let child;
+  try {
+    child = spawn(process.execPath, [__filename, "codex-watch", sessionId, typeof input.transcript_path === "string" ? input.transcript_path : "",
+      String(codex?.pid || 0), codex?.start ?? "", watcherFile, unpublishedOwner], { detached: true, stdio: "ignore", env, cwd: typeof input.cwd === "string" && input.cwd ? input.cwd : undefined });
+  } catch (error) { failed(error); return 0; }
+  const spawned = () => {
+    if (published?.ok && state.read("watcher-owner.json", {}).file !== watcherFile) return;
+    const confirmed = state.publish(`spawned-${watcherFile}`, { pid: child.pid });
+    if (!confirmed.ok) state.log(`spawn confirmation not written: ${confirmed.detail}`);
+    // No shared legacy-record write: an old callback could otherwise stop a still-serving pre-fix helper.
+    state.log(`started watcher ${child.pid}`);
+  };
+  if (child.once) { child.once("error", failed); child.once("spawn", spawned); }
+  else spawned(); // Injected process doubles without events have already started.
   child.unref?.();
-  state.log(`started watcher ${child.pid}`);
   return 0;
 }
 
@@ -679,7 +845,7 @@ function byteBatches(fresh, max) {
 
 /** The Codex watcher. Returns 0 when its session ended, its Codex process exited (or its pid now names a process that
  *  started at another time), a newer watcher replaced it, or its rollout went idle with no Codex process to observe. */
-async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, codexPidStart = "", deps = {} } = {}) {
+async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, codexPidStart = "", watcherFile = "", unpublishedOwner = "", deps = {} } = {}) {
   const env = deps.env ?? process.env;
   if (inSeat(env) || !UUID_RE.test(sessionId)) return 0;
   const key = `codex:${sessionId.toLowerCase()}`;
@@ -688,35 +854,84 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
   const now = deps.now ?? Date.now;
   const wait = deps.sleep ?? sleep;
   // codex-start runs the watcher in the session's folder, which stands in for Claude Code's CLAUDE_PROJECT_DIR.
-  const rig = deps.rig !== undefined ? deps.rig : rigReader(env, deps.projectDir ?? process.cwd());
+  const projectDir = deps.projectDir ?? process.cwd();
+  const lookForRig = deps.rig !== undefined ? () => deps.rig : () => sessionRigReader(env, projectDir, deps.loginPath);
+  let rig = lookForRig();
   const queue = deps.queue ?? codexQueuer(sessionId, state, { env, now });
   const statSize = deps.statSize ?? ((p) => fs.statSync(p).size);
   const me = deps.pid ?? process.pid;
-  state.write("watcher.json", { pid: me, beat: now() });
+  const pointedFile = () => {
+    const file = state.read("watcher-owner.json", {}).file;
+    return typeof file === "string" ? file : "";
+  };
+  let ownerWarning = false, heartbeatWarning = false;
+  const owns = () => {
+    const { latest: owner, serving, pending } = codexWatcherOwner(state);
+    if (!watcherFile) return !owner && state.read("watcher.json", {}).pid === me;
+    if (owner === watcherFile || serving === watcherFile) return true;
+    // A stale fallback snapshot must not retire a confirmed helper while the latest attempt is still pending.
+    if (pending && state.exists(`spawned-${watcherFile}`)) return true;
+    if (!owner || owner === unpublishedOwner) {
+      if (!ownerWarning) state.log(!owner ? "owner pointer unavailable; keeping wake"
+        : "owner pointer publication failed; keeping wake until a newer owner is published");
+      ownerWarning = true;
+      return true;
+    }
+    return false;
+  };
+  const finish = (why) => {
+    state.log(why);
+    if (watcherFile) state.remove(watcherFile); // Only this child's record; a crash leaves it to conversation retention.
+    return 0;
+  };
+  const heartbeat = () => {
+    const record = { pid: me, beat: now(), codexPid, codexPidStart };
+    if (!watcherFile) { state.write("watcher.json", record); return; }
+    const written = state.publish(watcherFile, record);
+    if (!written.ok && !heartbeatWarning) { state.log(`heartbeat not written: ${written.detail}`); heartbeatWarning = true; }
+  };
+  // A token-less child is from an older launcher. It must leave a modern owner alone even on its first execution.
+  if (watcherFile ? !owns() : !!pointedFile()) return finish("superseded");
+  heartbeat();
   state.prune(deps.read);
-  if (!rig) { await sayNoRigOnce(state, (text) => queue(text).ok, now); return 0; }
-  forgetNoRig(state);
-  state.log(`watching for ${key}`);
-  const routes = routeWatch(key, transcriptPath, rig, now, statSize);
+  let routes = null;
   let size = null;
   let grewAt = now();
   // Consecutive ticks whose read or queue failed: each waits twice as long as the one before, up to RETRY_MAX_MS, so a
   // stopped daemon or a failing `codex queue` isn't retried, with a new process each time, every 15 seconds.
   let failures = 0;
+  let noRigLogged = false;
   const retryIn = () => Math.min(CONVERSATION_POLL_MS * 2 ** failures, RETRY_MAX_MS);
   for (;;) {
-    if (state.exists("stop.json")) { state.log("stopped: the session ended"); return 0; }
-    if (state.read("watcher.json", {}).pid !== me) { state.log("superseded"); return 0; }
+    if (!owns()) return finish("superseded");
+    if (state.exists("stop.json")) return finish("stopped: the session ended");
     // Read afresh each tick: a reader keeps the process table it read first.
     if (codexPid > 0 && !stillRunning(codexPid, codexPidStart, { read: deps.read ?? processReader(), isAlive: deps.alive ?? alive })) {
-      state.log("stopped: the session's codex process ended");
-      return 0;
+      return finish("stopped: the session's codex process ended");
     }
-    state.write("watcher.json", { pid: me, beat: now() });
+    heartbeat();
     let current = null;
     try { current = transcriptPath ? statSize(transcriptPath) : null; } catch { current = null; }
     if (current !== size) { size = current; grewAt = now(); }
-    if (codexPid <= 0 && now() - grewAt > CODEX_IDLE_EXIT_MS) { state.log("stopped: the session's rollout went idle"); return 0; }
+    if (codexPid <= 0 && now() - grewAt > CODEX_IDLE_EXIT_MS) return finish("stopped: the session's rollout went idle");
+    if (!rig) {
+      // The person may install OpenRig here. Announce only after the live/owner checks, and keep looking as before.
+      if (!noRigLogged) {
+        if (!owns()) return finish("superseded");
+        if (state.exists("stop.json")) return finish("stopped: the session ended");
+        await sayNoRigOnce(state, (text) => queue(text).ok, now);
+        state.log(`no rig yet: looking again every ${NO_RIG_RETRY_MS / 1000} s while this session runs`);
+        noRigLogged = true;
+      }
+      await wait(NO_RIG_RETRY_MS);
+      rig = lookForRig();
+      continue; // The session's checks above run again before the first read.
+    }
+    if (!routes) {
+      forgetNoRig(state);
+      state.log(`watching for ${key}`);
+      routes = routeWatch(key, transcriptPath, rig, now, statSize);
+    }
     const read = routes();
     const fresh = read && freshTasks(read, state, rig);
     if (!fresh) {
@@ -727,6 +942,7 @@ async function codexWatch({ sessionId = "", transcriptPath = "", codexPid = 0, c
       // shown once stored; after one fails, it and the rest come at a later tick.
       let queued = { ok: true, detail: "" };
       for (const batch of byteBatches(fresh, QUEUE_MESSAGE_MAX_BYTES - Buffer.byteLength(NO_RESUME_NOTICE))) {
+        if (!owns()) break;
         queued = queue(renderConversationTasks(batch), { tasks: true });
         if (!queued.ok) break;
         markShown(state, batch);
@@ -751,7 +967,7 @@ async function main() {
   if (CONVERSATION_MODES.has(mode) && inSeat()) { process.exitCode = 0; return; }
   if (mode === "codex-watch") {
     await codexWatch({ sessionId: process.argv[3] ?? "", transcriptPath: process.argv[4] ?? "", codexPid: Number(process.argv[5] ?? 0) || 0,
-      codexPidStart: process.argv[6] ?? "" }).catch(() => 0);
+      codexPidStart: process.argv[6] ?? "", watcherFile: process.argv[7] ?? "", unpublishedOwner: process.argv[8] ?? "" }).catch(() => 0);
     process.exit(0);
   }
   const input = await readHookInput();
@@ -773,5 +989,6 @@ if (require.main === module) void main();
 module.exports = {
   render, waiter, endpoint,
   CONVERSATION_KEY_TAG_PREFIX, conversationKey, conversationKeyTag, processReader, conversationRoutes, renderConversationTasks,
-  conversationWaiter, conversationTurn, codexStart, codexEnd, codexWatch, findRig,
+  conversationWaiter, conversationTurn, codexStart, codexEnd, codexWatch, findRig, loginShellPath, recordedRig, sessionRig,
+  desktopConfigPath, desktopOpenRigServers, desktopServersContext,
 };

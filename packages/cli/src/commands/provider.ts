@@ -27,7 +27,7 @@ export const USAGE_ACROSS_HOSTS_REFRESH_TIMEOUT_MS = 75_000;
 type Peer = { logicalId: string; sessionName: string | null; home?: "same" | "different" | "unknown"; effect: string; step?: string };
 type SeatView = { home?: string; activity?: string; peers: Peer[] };
 type SwitchReport = { credentialKind?: "api-key"; home?: string; account: string; tokenFile?: string; conversation?: string | null; loginChanged: boolean; undo: string | null; peers: Peer[];
-  restart?: { recoveryCommand?: string; remainingStep?: string }; next?: string; warnings?: string[]; tokenApplied?: boolean; effort?: string };
+  restart?: { recoveryCommand?: string; remainingStep?: string }; next?: string; warnings?: string[]; tokenApplied?: boolean | null; effort?: string };
 
 const VALID_ACCOUNT_PROVIDERS: readonly string[] = ["claude", "codex"];
 
@@ -669,17 +669,27 @@ conversation. Then, holding the seat so no other stop, launch or switch runs on 
 relaunches the seat from that snapshot in its own pane: Claude ends there, the pane and its scrollback stay, and restore
 resumes the same conversation in it. Work in flight when it stopped doesn't carry over. Only a refusal before Claude was
 touched reads as unchanged; a relaunch that doesn't report a resumed conversation reads unknown, with the snapshot's recovery
-command, and isn't retried. The relaunch uses the seat's own effort choice (rig seat set-effort) when there is one; otherwise
+command, and isn't retried. A resumed seat's report says whether the token took effect (tokenApplied in --json): false
+when the launch couldn't apply the file, so Claude runs on whatever credential it would otherwise receive (the config dir's
+stored login, a token the daemon gives every seat, or one in the seat's env:), which may be another account; null when
+OpenRig couldn't tell, with the reason. Null doesn't mean the token failed: the seat's pane shows OpenRig's notice when it
+didn't take effect.
+The relaunch uses the seat's own effort choice (rig seat set-effort) when there is one; otherwise
 it asks to keep the running effort, and uses the seat's saved effort when it can't. The report's effort line says which.
 A stopped seat isn't relaunched, and no snapshot is taken: the reference is saved only when the seat's next launch would
 resume its conversation, and the report prints that launch (rig launch <rig> <seat> --snapshot-id <id>, or a plain rig launch
 when restore's periodic carry resumes it). Otherwise it refuses and nothing changes.
+A seat that has never launched (materialized, with no session yet) has no conversation to resume: the reference is saved for
+its first launch, in the same write that checks the seat still hasn't launched, with a record naming who asked, and the
+report prints rig launch <rig> <seat>. A first launch that started meanwhile is left as it is; run the switch again.
 Seats sharing the config dir keep their own login: Claude Code reads the token from that one process's environment and doesn't
 save it. That environment is Claude's, so the tools, hooks and MCP servers it starts inherit the token, and one that prints its
 environment writes it into the transcript. A token-authenticated seat can make model requests but can't use claude.ai
 connectors or Remote Control; its local MCP servers still work. --stored-login moves it back to the config dir's stored login;
-a CLAUDE_CODE_OAUTH_TOKEN the seat still receives outranks that login, and the report says which token it will use. Claude's
-/status shows token auth with no account email, so the label is yours, not an observed account.
+a CLAUDE_CODE_OAUTH_TOKEN the seat still receives outranks that login. The report names one the switch's check finds (the
+daemon's environment, the seat's env: or its settings files); one the pane shell exports isn't checked or named. Claude
+doesn't report which account a token belongs to (claude auth status says only that a token is set), so the label is yours,
+not an observed account.
 For Claude API billing use --to-account <label> --api-key-file <absolute path to a 0600 file>. The key reaches only the
 resumed child's environment, never command arguments. API credentials fail closed if their file is unavailable. Existing
 model, permissions, config home and conversation are retained; in-flight work is interrupted. Claude may require native
@@ -825,7 +835,8 @@ CLAUDE_CONFIG_DIR and are not isolated by an account home; check them before rel
           }
         } else if (seat) {
           console.log(`Claude ${seat.credentialKind === "api-key" ? "API key" : "token"}: ${seat.tokenFile ? `"${seat.account}", read from ${seat.tokenFile}` : "the config dir's stored login"}${seat.loginChanged
-            ? seat.tokenApplied === false ? " (reference saved; the token didn't take effect)" : " (set)" : ""}`);
+            ? seat.tokenApplied === false ? " (reference saved; the token didn't take effect)"
+              : seat.tokenApplied === null ? " (reference saved; whether the token took effect is unknown)" : " (set)" : ""}`);
           for (const warning of seat.warnings ?? []) console.log(`warning: ${warning}`);
           if (seat.effort) console.log(`effort: ${seat.effort}`);
           if (seat.conversation) console.log(`conversation: ${seat.conversation}`);

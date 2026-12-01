@@ -62,7 +62,7 @@ it("labels only a served live question as waiting on a person; the broad flag re
   ]);
   expect(check.unknown).toEqual([{ seat: "old@r", why: "the daemon served no attention evidence for it" }]);
   expect(attentionLines(check, "tile")).toEqual([
-    "question@r is waiting on a person: selection_prompt. Answer it in its tile, or read it with: rig capture question@r",
+    "question@r is waiting on a person: selection_prompt. Read it with: rig capture question@r. Only a prompt with no ask is answered in its tile: if its ask (qitem-runner-permission-…) is in your queue, answer that with rig seat decide-permission instead.",
     "guidance@r needs attention: missing required AGENTS.md. Look at it in its tile with: rig capture guidance@r",
     "failed@r needs attention: Readiness timeout after 30s — harness did not become interactive: unknown. Look at it in its tile with: rig capture failed@r",
     `login@r needs attention: ${LOGIN}. Look at it in its tile with: rig capture login@r`,
@@ -146,7 +146,9 @@ it("a seat waiting on a person names its question, not an older recorded error; 
     { seat: "unsaid@r", reason: "reason unavailable", waitingOnPerson: true },
     { seat: "broad@r", reason: OLD, waitingOnPerson: false },
   ]);
-  expect(attentionLines(check, "tile")[0]).toBe("asked@r is waiting on a person: permission_prompt. Answer it in its tile, or read it with: rig capture asked@r");
+  expect(attentionLines(check, "tile")[0]).toBe("asked@r is waiting on a person: permission_prompt. Read it with: rig capture asked@r. Only a prompt with no ask is answered in its tile: if its ask (qitem-runner-permission-…) is in your queue, answer that with rig seat decide-permission instead.");
+  // `daemon start` and `status` print the same line for the terminal.
+  expect(attentionLines(check, "pane")[0]).toBe("asked@r is waiting on a person: permission_prompt. Read it with: rig capture asked@r. Only a prompt with no ask is answered in its terminal: if its ask (qitem-runner-permission-…) is in your queue, answer that with rig seat decide-permission instead.");
 });
 
 it("#3571: names a Claude authentication or billing failure the daemon counted, never as a question", async () => {

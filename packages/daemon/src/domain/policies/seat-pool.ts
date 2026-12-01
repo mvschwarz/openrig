@@ -8,8 +8,8 @@
 // messages, the waiting rows) and applies the plan.
 //
 // The `seat-pool` watchdog policy, at the end of this file, is the job's side. It hands each evaluation to the
-// executor it is given, which reads the pool, applies the holds and moves waiting rows. The watchdog engine does not run
-// it until the activation change arms the job.
+// executor it is given, which reads the pool, applies the holds and moves waiting rows. The daemon hands it to the
+// watchdog engine only when the job is armed (see seat-pool-registration.ts).
 //
 // The rules are the agreed sizing for Piece 1:
 //   L (live)      agents in phase `live` whose session runs;
@@ -83,7 +83,8 @@ export interface SeatPoolAgentFacts {
 export interface SeatPoolPendingRow {
   qitemId: string;
   destination: string;
-  /** When the row reached its current destination (its creation or its latest reroute), as an ISO time. */
+  /** When the row started waiting where it is (its creation, its latest reroute or its latest release back to pending by a
+   *  handover or a fresh launch), as an ISO time. */
   waitingSince: string;
   tags: readonly string[];
 }

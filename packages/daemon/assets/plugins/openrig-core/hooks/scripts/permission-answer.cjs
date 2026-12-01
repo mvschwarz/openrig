@@ -5,8 +5,9 @@
 //
 // When the seat's Claude asks permission for a tool call, this hook submits the exact request to the seat's OpenRig daemon
 // (the permission-request route of the harness runner contract, as a native ask) and waits, for a bounded window, for the
-// answer of whoever OpenRig asks: the person chosen for the seat, the person's own conversation that handed the seat its
-// work (its return route), or the default person. Meanwhile Claude Code's own dialog stays open in the seat's terminal,
+// answer of whoever OpenRig asks: the person chosen for the seat, else the person's own conversation that handed the seat
+// its work (its return route). With neither, no one is asked (not the default person by implication), and the seat's usual
+// prompt escalation runs. Meanwhile Claude Code's own dialog stays open in the seat's terminal,
 // and whichever answer comes first counts (Claude Code 2.1.330, checked on a lane: the dialog is drawn and answerable while
 // this hook waits).
 //
@@ -26,6 +27,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const relay = require("./activity-relay.cjs");
+const { permissionRequestId } = require("./permission-request-id.cjs");
 
 /** How long an answer through OpenRig is taken: a day. The dialog stays open in the terminal meanwhile, so this costs the
  *  person at the pane nothing, and this hook ends sooner whenever the prompt does (a terminal No or Esc ends it, a terminal
@@ -45,6 +47,7 @@ const TERMINAL_ONLY_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode"]);
 const SUBMIT_TIMEOUT_MS = 5000;
 const READ_WAIT_SECONDS = 25;
 const MARK_TIMEOUT_MS = 2000;
+const WITHDRAW_TIMEOUT_MS = 1500;
 const RETRY_MS = 2000;
 /** The most of a tool's input sent to the daemon whole; a larger one is sent cut, and the ask says so. */
 const MAX_INPUT_JSON = 65536;
@@ -153,6 +156,7 @@ async function answerPermission({ input, env = process.env, call, windowMs = WIN
   const callFingerprint = relay.claudeToolCallFingerprint(sessionId, agent, tool, toolInput);
   const invocation = crypto.randomUUID();
   const windowSeconds = Math.max(1, Math.round(windowMs / 1000));
+  state.submitting = true;
   const submitted = await call("POST", "/api/activity/permission-requests", {
     sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation, runtime: "claude-code",
     nativeHook: NATIVE_HOOK, nativeRef: sessionId, turnId: invocation, requestId: invocation, holdSeconds: windowSeconds,
@@ -161,26 +165,46 @@ async function answerPermission({ input, env = process.env, call, windowMs = WIN
     toolCall: { title: tool, kind: tool },
     options: OPTIONS, occurredAt: new Date(now()).toISOString(),
   }, SUBMIT_TIMEOUT_MS);
-  if (!submitted) return none("the daemon didn't answer the submit");
-  if (submitted.status !== 200 || !submitted.data || submitted.data.ok !== true) {
-    return none(`the submit was refused (${submitted.status}${submitted.data && submitted.data.code ? ` ${submitted.data.code}` : ""})`);
+  state.submitting = false;
+  const submitFailure = !submitted ? "the daemon didn't answer the submit"
+    : `the submit was refused (${submitted.status}${submitted.data && submitted.data.code ? ` ${submitted.data.code}` : ""})`;
+  let askId, firstRead = null;
+  const uncertain = !submitted || submitted.status >= 500 || (submitted.status === 200 && (!submitted.data || submitted.data.ok !== true));
+  if (uncertain) {
+    // The existing request tuple names this ask even when its response was lost. Never re-submit or create a new ask.
+    askId = permissionRequestId(seat, { nativeRef: sessionId, requestId: invocation });
+    state.askId = askId;
+    // An observed terminal end needs only the existing bounded withdrawal; don't add a lookup before it.
+    if (state.ended) return none(submitFailure);
+    firstRead = await call("GET", askPath(askId), null, WITHDRAW_TIMEOUT_MS);
+    if (!firstRead || firstRead.status !== 200 || !firstRead.data || firstRead.data.ok !== true) {
+      if (!firstRead || firstRead.status >= 500) {
+        await call("POST", askPath(askId, "/withdraw"), { reason: "exited" }, WITHDRAW_TIMEOUT_MS);
+      }
+      state.askId = null;
+      return none(`${submitFailure}; its request id couldn't be read`);
+    }
+  } else {
+    if (submitted.status !== 200 || !submitted.data || submitted.data.ok !== true) return none(submitFailure);
+    if (submitted.data.state === "not_asked") return none(`not asked: ${submitted.data.reason ?? "no one to ask"}`);
+    if (submitted.data.state || typeof submitted.data.askId !== "string") return none(`no ask opened (${submitted.data.state ?? "no ask id"})`);
+    askId = submitted.data.askId;
   }
-  if (submitted.data.state === "not_asked") return none(`not asked: ${submitted.data.reason ?? "no one to ask"}`);
-  if (submitted.data.state || typeof submitted.data.askId !== "string") return none(`no ask opened (${submitted.data.state ?? "no ask id"})`);
-  const askId = submitted.data.askId;
   state.askId = askId;
+  if (state.ended) return none("the prompt ended while the submit was in flight");
   const take = async (found, how) => {
     state.askId = null;
     // The hook has the answer: recorded before it's returned, never as the harness having applied it.
     await call("POST", askPath(askId, "/taken"), { optionId: found.optionId }, MARK_TIMEOUT_MS);
     return { output: { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: found.decision } },
-      outcome: `${found.optionId} ${how} (${askId}, asked of ${submitted.data.askedOf ?? "someone"})` };
+      outcome: `${found.optionId} ${how} (${askId}, asked of ${submitted?.data?.askedOf ?? "someone"})` };
   };
   const deadline = now() + windowMs;
   while (now() < deadline) {
     const waitSeconds = Math.min(READ_WAIT_SECONDS, Math.floor((deadline - now()) / 1000));
     if (waitSeconds < 1) break;
-    const read = await call("GET", askPath(askId, `?waitSeconds=${waitSeconds}`), null, (waitSeconds + 10) * 1000);
+    const read = firstRead ?? await call("GET", askPath(askId, `?waitSeconds=${waitSeconds}`), null, (waitSeconds + 10) * 1000);
+    firstRead = null;
     // No answer from the daemon (it may be restarting): the prompt is open in the terminal meanwhile; read again.
     if (!read || read.status >= 500) { await wait(Math.min(RETRY_MS, Math.max(0, deadline - now()))); continue; }
     if (read.status !== 200 || !read.data || read.data.ok !== true) {
@@ -239,17 +263,25 @@ async function main() {
   const endpoint = relay.resolveEndpoint(process.env);
   if (!endpoint.baseUrl || !endpoint.token) { logLine("no OpenRig daemon endpoint or token: nothing asked"); return; }
   const call = (method, route, body, timeoutMs) => daemonCall(endpoint, method, route, body, timeoutMs);
-  const state = { askId: null, ended: false };
-  // Claude Code ends this hook when the prompt is answered No or cancelled in the terminal: withdraw the ask, so an answer
-  // given elsewhere afterwards reads as too late, then exit with no decision.
+  const state = { askId: null, ended: false, submitting: false };
+  let endedBy = null, ending = null;
+  const finishTerminalEnd = () => {
+    if (ending) return ending;
+    const askId = state.askId;
+    ending = (askId ? call("POST", askPath(askId, "/withdraw"), { reason: "answered_in_terminal" }, WITHDRAW_TIMEOUT_MS)
+      .then((result) => logLine(`${endedBy}: withdrawn as answered in the terminal (${askId}, ${result ? result.status : "no answer"})`))
+      : Promise.resolve()).finally(() => process.exit(0));
+    return ending;
+  };
+  // Keep a terminal end during submit: the daemon may already have created an ask whose ID we don't know yet.
+  // The existing submit timeout bounds that wait; once its ID is known, use the same bounded withdrawal as below.
   const onSignal = (signal) => {
     if (state.ended) return;
     state.ended = true;
-    const askId = state.askId;
-    if (!askId) process.exit(0);
-    call("POST", askPath(askId, "/withdraw"), { reason: "answered_in_terminal" }, 1500)
-      .then((result) => logLine(`${signal}: withdrawn as answered in the terminal (${askId}, ${result ? result.status : "no answer"})`))
-      .finally(() => process.exit(0));
+    endedBy = signal;
+    if (state.askId) finishTerminalEnd();
+    else if (state.submitting) logLine(`${signal}: waiting for the in-flight submit before withdrawing`);
+    else process.exit(0);
   };
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, onSignal);
   // A Claude Code that's gone without ending this hook (killed, say) leaves it waiting for a prompt no one has: stop the same
@@ -257,7 +289,11 @@ async function main() {
   const parent = process.ppid;
   setInterval(() => { if (process.ppid !== parent) onSignal("its Claude Code is gone"); }, PARENT_CHECK_MS).unref();
   const result = await answerPermission({ input, call, state });
-  if (state.ended) return;
+  if (state.ended) {
+    logLine(`${endedBy}: ${result.outcome}`);
+    await finishTerminalEnd();
+    return;
+  }
   state.ended = true;
   logLine(result.outcome);
   if (result.output) process.stdout.write(JSON.stringify(result.output));

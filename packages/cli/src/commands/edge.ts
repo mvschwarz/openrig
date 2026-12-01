@@ -60,7 +60,7 @@ function report(result: EdgeOpResult, opts: { json?: boolean }): void {
     }
     const { orchestrator, representative } = result.routing ?? {};
     if (orchestrator) {
-      console.log(`         routing: ${orchestrator.seat}'s orchestrator (its stuck-row findings and recovery) is now ${orchestrator.to ?? "none"}, was ${orchestrator.from ?? "none"}`);
+      console.log(`         routing: ${orchestrator.seat}'s orchestrator (its stuck-row findings and recovery) is now ${orchestrator.to ?? "the existing fallback (no recovery owner resolved)"}, was ${orchestrator.from ?? "the existing fallback (no recovery owner resolved)"}`);
     }
     if (representative) {
       console.log(`         routing: the rig's representative (where a person's Slack message in the rig's mapped channel goes, unless that channel names an inbound seat) is now ${representative.to ?? "none, so such a message goes to Slack's inbound destination"}, was ${representative.from ?? "none"}`);

@@ -12,7 +12,7 @@ import { ulid } from "ulid";
 import type Database from "better-sqlite3";
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
-import { sessionCommunityHarnessSelect } from "./session-registry.js";
+import { seatRecordedCommunityHarness } from "./session-registry.js";
 import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import type { RuntimeHint } from "./discovery-types.js";
@@ -157,17 +157,13 @@ interface SwitchRow {
 /** What to do about a seat with no pane to switch. */
 const NO_PANE = "it has no bound tmux pane";
 
-/** The community harness a seat was launched for, from its bound session's retained selection. Null when it has none,
- *  or when the schema predates that column.
+/** The community harness a seat was launched for: the newest session selection that records one (#4047: a newer row
+ *  without it doesn't hide it). Null when it has none, or when the schema predates that column.
  *
  *  Ordered by creation, not `updated_at`: a session row has no `updated_at` column (migration 002 creates it with
  *  `created_at` only), so ordering by it threw and the catch below turned every community seat into "no selection". */
 function seatCommunityHarnessSelect(db: Database.Database, nodeId: string): string | null {
-  try {
-    const row = db.prepare(`SELECT ${sessionCommunityHarnessSelect(db)} AS app FROM sessions s
-      WHERE s.node_id = ? ORDER BY s.created_at DESC, s.id DESC LIMIT 1`).get(nodeId) as { app?: string | null } | undefined;
-    return row?.app ?? null;
-  } catch { return null; }
+  try { return seatRecordedCommunityHarness(db, nodeId); } catch { return null; }
 }
 const NO_PANE_GUIDANCE = "If the seat is stopped, start it first, then switch it. If it has never started, there's nothing to switch: "
   + "declare the other runtime for this member in its rig spec and bring the team up again from that spec. That makes a new "
@@ -387,7 +383,7 @@ export class SeatRuntimeSwitchService {
     };
     if (input.dryRun) return { ok: true, dryRun: true, changed: true, ...plan };
     return this.execute({ input: { ...input, reason }, node, seatRef, sessionName: sessionName!, predecessorPane: binding!.tmuxPane!,
-      predecessorGeneration: predecessorGeneration!, target, materials, selection, plan, restorePolicy: running[0]!.restorePolicy ?? node.restorePolicy ?? null });
+      predecessorGeneration: predecessorGeneration!, target, materials, selection, plan });
   }
 
   /** The staged successor's confirmation: only that switch's reserved generation, at the seat it names. */
@@ -411,7 +407,7 @@ export class SeatRuntimeSwitchService {
   private async execute(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; seatRef: string; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan; restorePolicy: string | null;
+    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
   }): Promise<SetRuntimeResult> {
     const { db, rigRepo, sessionRegistry, tmuxAdapter: tmux } = this.deps;
     const { node, sessionName, target, materials } = ctx;
@@ -620,7 +616,7 @@ export class SeatRuntimeSwitchService {
   private commit(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan; restorePolicy: string | null;
+    selection: NativePermissionSelection | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
     appliedLaunch?: Parameters<AppliedLaunchObservationStore["recordGeneration"]>[1]; launchResume: { type?: string; token: string } | null;
   }) {
@@ -659,13 +655,13 @@ export class SeatRuntimeSwitchService {
       db.prepare("UPDATE bindings SET tmux_pane = ?, tmux_window = NULL, updated_at = datetime('now') WHERE node_id = ?").run(ctx.successorPane, node.id);
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);
       if (sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== ctx.successorGeneration) throw new Error("the successor's generation couldn't be recorded");
-      db.prepare("UPDATE sessions SET origin = 'launched', restore_policy = ? WHERE id = ?").run(ctx.restorePolicy, successor.id);
+      db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
       // A successor on a community harness keeps that fact on its session, as a fresh launch and a restore both record it:
       // without it a relaunch or restore can't resolve the harness, and switching back is refused.
       if (isCommunityHarnessRuntime(target)) {
         const found = loadCommunityHarnessPreset(target);
         sessionRegistry.recordCommunityHarnessSelection(successor.id, target,
-          found.ok ? (found.preset.protocol === "pi-rpc" ? "pi-rpc" : found.preset.runner) : undefined);
+          found.ok ? (found.preset.protocol === "pi-rpc" ? "pi-rpc" : found.preset.runner) : undefined, found.ok ? found.preset.activityHooks : undefined);
       }
       // The successor was launched in the seat's saved folder (stageSuccessor's node.cwd).
       sessionRegistry.recordLaunchedCwd(successor.id, node.cwd);

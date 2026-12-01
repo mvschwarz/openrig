@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { addAbortListener } from "node:events";
 import { assessLocalDaemonOwner, ForeignLocalDaemonError, type LocalDaemonOwner } from "./local-daemon-owner.js";
 export { ForeignLocalDaemonError } from "./local-daemon-owner.js";
 import path from "node:path";
@@ -117,6 +118,19 @@ export class DaemonTimeoutError extends DaemonConnectionError {
   }
 }
 
+// Connection failures that prove the request never reached the target daemon. Codes the kernel can also report on a
+// socket that already sent the request (route loss, an interface going down, a firewall change mid-flow: EHOSTUNREACH,
+// ENETUNREACH, EHOSTDOWN, ENETDOWN, EPERM, EACCES) are left out, so they read as an unknown outcome.
+const NOT_CONNECTED_CODES = new Set([
+  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL",
+]);
+
+export function requestMayHaveArrived(err: unknown): boolean {
+  if (err instanceof DaemonTimeoutError) return true;
+  if (err instanceof DaemonConnectionError) return err.causeCode === undefined || !NOT_CONNECTED_CODES.has(err.causeCode);
+  return true;
+}
+
 /**
  * Bad-response: the daemon replied, but the body could not be read or parsed as JSON
  * (truncated / unparseable / non-JSON — a real symptom under daemon saturation).
@@ -160,7 +174,7 @@ interface DaemonRequestOptions {
 }
 
 interface DaemonClientOptions {
-  ownerProbe?: (baseUrl: string, timeoutMs?: number) => Promise<LocalDaemonOwner>;
+  ownerProbe?: (baseUrl: string, timeoutMs?: number, signal?: AbortSignal) => Promise<LocalDaemonOwner>;
   fetchImpl?: typeof fetch;
   /** For a request allowed FETCH_HEADERS_TIMEOUT_MS or longer, which fetch would cut; default: fetchImpl when given, else
    *  node:http. */
@@ -192,12 +206,25 @@ function localDaemonUrl(): string | undefined {
   }
 }
 
+async function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let listener: ReturnType<typeof addAbortListener> | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    listener = addAbortListener(signal, () => reject(signal.reason));
+  });
+  try {
+    return await Promise.race([aborted, work()]);
+  } finally {
+    listener?.[Symbol.dispose]();
+  }
+}
+
 export class DaemonClient {
   readonly baseUrl: string;
   private fetchImpl: typeof fetch = fetch;
   private longFetchImpl: typeof fetch = nodeHttpFetch;
   private timeoutMs = 5_000;
-  private ownerProbe: (baseUrl: string, timeoutMs?: number) => Promise<LocalDaemonOwner>;
+  private ownerProbe: NonNullable<DaemonClientOptions["ownerProbe"]>;
   /** Set by remoteDaemonClient; absent origin is labelled explicitly on remote requests. */
   originSelfHostId?: string;
   remoteTarget = false;
@@ -327,7 +354,7 @@ export class DaemonClient {
 
     this.fetchImpl = options?.fetchImpl ?? daemonFetch(this.baseUrl);
     this.longFetchImpl = options?.longFetchImpl ?? options?.fetchImpl ?? daemonFetch(this.baseUrl, nodeHttpFetch);
-    this.ownerProbe = options?.ownerProbe ?? ((url, timeoutMs) => assessLocalDaemonOwner(url, { fetchImpl: this.fetchImpl, timeoutMs }));
+    this.ownerProbe = options?.ownerProbe ?? ((url, timeoutMs, signal) => assessLocalDaemonOwner(url, { fetchImpl: this.fetchImpl, timeoutMs, signal }));
     this.timeoutMs = options?.timeoutMs ?? 5_000;
     this.sessionName = options?.sessionName;
     this.principal = options?.principal;
@@ -345,9 +372,9 @@ export class DaemonClient {
     return enabled;
   }
 
-  async assertLocalOwner(timeoutMs = 1000): Promise<void> {
+  async assertLocalOwner(timeoutMs = 1000, signal?: AbortSignal): Promise<void> {
     if (!this.localOwnerCheckEnabled()) return;
-    const owner = await this.ownerProbe(this.baseUrl, timeoutMs);
+    const owner = await this.ownerProbe(this.baseUrl, timeoutMs, signal);
     if (owner.state === "foreign") throw new ForeignLocalDaemonError(this.baseUrl, owner);
   }
 
@@ -401,33 +428,110 @@ export class DaemonClient {
   }
 
   private async fetch(path: string, init: RequestInit, options?: DaemonRequestOptions, consumeResponse?: (response: Response) => Promise<void>): Promise<Response> {
-    // Diagnostic health/status remains reachable even for a known foreign listener.
-    if (path.split("?")[0] !== "/healthz") await this.assertLocalOwner();
-    const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
-    if (options?.signal) init = { ...init, signal: options.signal };
-    if (options?.headers) {
-      init = { ...init, headers: { ...(init.headers as Record<string, string> ?? {}), ...options.headers } };
+    const start = performance.now();
+    const policy = new ConfigStore().resolveTransport();
+    // One budget per call: its own deadline. A caller that wants a longer retry window asks for a longer timeout.
+    const retry = policy.retryEnabled;
+    const budgetMs = options?.timeoutMs ?? this.timeoutMs;
+    const attempts = retry ? policy.retryAttempts : 1;
+    const remaining = () => Math.floor(start + budgetMs - performance.now());
+    const url = `${this.baseUrl}${path}`;
+    const timeoutMessage = (ms: number) => `Request to ${url} timed out after ${ms}ms`;
+    const deadlineError = new FetchTimeoutError(timeoutMessage(budgetMs));
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(deadlineError), Math.max(0, remaining()));
+    const caller = options?.signal;
+    const signal = caller ? AbortSignal.any([caller, deadline.signal]) : deadline.signal;
+    const read = init.method === "GET" || init.method === "HEAD";
+    let lastError: DaemonConnectionError | undefined;
+    let attemptsMade = 0;
+    const gaveUp = () => {
+      if (attempts > 1) process.stderr.write(`[openrig] Gave up after ${attemptsMade} attempt${attemptsMade === 1 ? "" : "s"} over ${Math.round((performance.now() - start) / 100) / 10}s; the last error follows.\n`);
+    };
+    try {
+      const identity = await untilAborted(signal, () => this.identity ??= this.identityHeaders());
+      const headers = { ...(init.headers as Record<string, string> ?? {}), ...options?.headers, ...identity };
+      const request = { ...init, headers, signal };
+      const fetchImpl = budgetMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl;
+
+      for (let attempt = 1; ; attempt++) {
+        attemptsMade = attempt;
+        if (remaining() <= 0) deadline.abort(deadlineError);
+        signal.throwIfAborted();
+        // Diagnostic health/status remains reachable even for a known foreign listener.
+        if (path.split("?")[0] !== "/healthz") {
+          await untilAborted(signal, () => this.assertLocalOwner(Math.min(1_000, remaining()), signal));
+        }
+        if (remaining() <= 0) deadline.abort(deadlineError);
+        signal.throwIfAborted();
+        const attemptMs = remaining();
+        let receivedHeaders = false;
+        try {
+          return await this.fetchAttempt(fetchImpl, url, request, {
+            timeoutMs: attemptMs,
+            timeoutMessage: timeoutMessage(attemptMs),
+            consumeResponse: async (response) => {
+              receivedHeaders = true;
+              await consumeResponse?.(response);
+            },
+          });
+        } catch (err) {
+          if (caller?.aborted || receivedHeaders || !(err instanceof DaemonConnectionError)) throw err;
+          const retryable = !requestMayHaveArrived(err) || (read && (
+            err instanceof DaemonTimeoutError || err.causeCode === "EHOSTUNREACH" || err.causeCode === "ENETUNREACH"
+          ));
+          if (!retryable) throw err;
+          if (remaining() <= 0 || deadline.signal.aborted || attempt >= attempts) {
+            gaveUp();
+            throw err;
+          }
+          if (attempt >= attempts) throw err;
+          lastError = err;
+          // Spread attempts across the full window so callers don't hit the accept queue in lockstep.
+          const windowMs = Math.min(policy.retryCapMs, policy.retryBaseMs * 2 ** (attempt - 1));
+          const waitMs = Math.max(0, Math.min(remaining(), Math.floor(Math.random() * windowMs)));
+          process.stderr.write(`[openrig] Daemon request retry: attempt ${attempt + 1}/${attempts}, waiting ${waitMs}ms.\n`);
+          if (waitMs > 0) {
+            let waitTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await untilAborted(signal, () => new Promise<void>(resolve => { waitTimer = setTimeout(resolve, waitMs); }));
+            } finally {
+              clearTimeout(waitTimer);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (lastError && signal.aborted && err === signal.reason) {
+        if (!caller?.aborted) gaveUp();
+        throw lastError;
+      }
+      if (err instanceof FetchTimeoutError) throw new DaemonTimeoutError(`The OpenRig daemon at ${this.baseUrl} did not respond in time: ${err.message}`);
+      if (caller?.aborted && err === caller.reason) {
+        throw new DaemonConnectionError(`Cannot connect to the OpenRig daemon at ${this.baseUrl}: ${String(err)}`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    // P18 sender-provenance: stamp the seat-derived identity header LAST, so the transport — never a
-    // caller-supplied header or a request body — decides the caller identity the channel of record records.
-    // Known remote or unproved direct endpoints carry origin; proven local requests remain bare.
-    this.identity ??= this.identityHeaders();
-    init = { ...init, headers: { ...(init.headers as Record<string, string> ?? {}), ...await this.identity } };
+  }
+
+  private async fetchAttempt(fetchImpl: typeof fetch, url: string, init: RequestInit, options: Parameters<typeof fetchWithTimeout>[3]): Promise<Response> {
     let responseStatus: number | undefined;
     try {
       const response = await fetchWithTimeout(
-        timeoutMs >= FETCH_HEADERS_TIMEOUT_MS ? this.longFetchImpl : this.fetchImpl,
-        `${this.baseUrl}${path}`,
+        fetchImpl,
+        url,
         init,
         {
-          timeoutMs,
-          consumeResponse: consumeResponse ? async (response) => {
+          ...options,
+          consumeResponse: async (response) => {
             responseStatus = response.status;
-            await consumeResponse(response);
-          } : undefined,
-          timeoutMessage: `Request to ${this.baseUrl}${path} timed out after ${timeoutMs}ms`,
+            await options.consumeResponse?.(response);
+          },
         },
       );
+      init.signal?.throwIfAborted();
       if (response.ok && this.originUnknown) {
         console.error("Origin instance unknown: local durable identity is unavailable; delivery continues with origin-unknown provenance.");
         this.originUnknown = false;
@@ -444,7 +548,7 @@ export class DaemonClient {
       // Headers prove that the daemon received the request, but not that a write
       // finished. A dropped body must preserve unknown-outcome guidance.
       if (responseStatus !== undefined) throw new DaemonResponseError(responseStatus, "");
-      const causeCode = connectionErrorCode(err);
+      const causeCode = init.signal?.aborted ? undefined : connectionErrorCode(err);
       throw new DaemonConnectionError(
         `Cannot connect to the OpenRig daemon at ${this.baseUrl}: ${msg}${causeCode && !msg.includes(causeCode) ? ` (${causeCode})` : ""}`,
         causeCode,

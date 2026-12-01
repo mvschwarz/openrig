@@ -56,8 +56,10 @@ server/discover) and clients that open with 2025's initialize handshake.
 An empty OPENRIG_SESSION_NAME, or one an app passed on unfilled (such as \${user_config.seat}), means no seat: the
 server acts as none, never as a seat named after the placeholder or one inherited as RIGGED_SESSION_NAME. With no
 seat, messages, new tasks and chat still go through as an unknown sender, each with a note on what is known (why there's
-no seat, and how the MCP client describes itself); a task is followed by its qitemId, since there's no return address.
-Claiming, updating, handing off or deciding a task needs a seat.
+no seat, and how the MCP client describes itself). Over stdio, a task created with returnRoute auto gets an address of
+this conversation's own: the team's questions about it come there, and the server claims and answers them as that
+address. Any other task is followed by its qitemId, since there's no return address. Claiming, updating, handing off or
+deciding any other item needs a seat.
 
 With --http and no token file, the server stays on loopback and acts as OPENRIG_SESSION_NAME, declared and not
 authenticated, like stdio. Once a grant exists (rig mcp token add), every request needs its bearer credential, loopback
@@ -181,7 +183,7 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
     .option("--owner", "An owner grant: every tool and object, like the local owner")
     .option("--allow <object:actions>", "Offer only these object actions, for example queue:list,show (repeatable)",
       (value: string, previous: string[] = []) => [...previous, value])
-    .option("--person <entity_id>", "The registered person (rig gateway human list) this connection may answer the team's questions for, with rig_question_list and rig_question_answer: only what they explicitly say. Never inferred from the seat or --owner")
+    .option("--person <entity_id>", "The registered person (rig gateway human list) this connection may answer for with rig_question_list and rig_question_answer, and request late answers for. Use only what the person explicitly says or requests. Never inferred from the seat or --owner")
     .action(async (name: string, opts: { seat: string; rig?: string[]; root?: string[]; workspace?: boolean; owner?: boolean; person?: string; allow?: string[] }) => {
       const file = mcpTokenFilePath();
       try {

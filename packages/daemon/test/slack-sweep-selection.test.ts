@@ -77,11 +77,12 @@ describe("Slack sweep selection", () => {
   it("builds full views only after exact episode receipts and absent notifications are excluded", async () => {
     row("ordinary"); row("posted"); receipt("posted", notify("posted"));
     row("fresh"); const old = notify("fresh"); receipt("fresh", old); const current = notify("fresh");
-    const full = vi.spyOn(repo, "waitingView"); const get = vi.spyOn(repo, "getById");
+    const waiting = vi.spyOn(repo, "waitingView"); const get = vi.spyOn(repo, "getById");
     const selected = await ports().listHumanAlerts({});
     expect(selected.map(q => q.notificationKey)).toEqual([current]);
-    expect(full.mock.calls.map(([id]) => id)).toEqual(["fresh"]);
-    expect(get.mock.calls.map(([id]) => id)).toEqual(["fresh"]);
+    // One full row read, for the fresh episode only. It skips the waiting projection, which an alert doesn't use.
+    expect(get.mock.calls).toEqual([["fresh", { waiting: false }]]);
+    expect(waiting).not.toHaveBeenCalled();
   });
 
   it("honors archived owner transitions and exact receipts without hiding a newer episode", async () => {

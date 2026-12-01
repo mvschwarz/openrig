@@ -4,7 +4,8 @@ import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { LegacyRigSpecCodec } from "../src/domain/rigspec-codec.js";
 import { LegacyRigSpecSchema } from "../src/domain/rigspec-schema.js";
 import type { LegacyRigSpec } from "../src/domain/types.js";
-import { defaultResolveOrchestrator, resolveRigRepresentative } from "../src/domain/queue-owner.js";
+import { resolveRigRepresentative } from "../src/domain/queue-owner.js";
+import { resolveEscalationOwner } from "../src/domain/escalation-owner.js";
 
 // One typed edge on an existing rig, through the real route, converge op and repository.
 describe("POST and DELETE /api/rigs/:rigId/edges", () => {
@@ -182,7 +183,7 @@ describe("an edge receipt names the routing it moves", () => {
     db = createFullTestDb();
     setup = createTestApp(db);
     rigId = setup.rigRepo.createRig("route-rig").id;
-    // Sessions oldest first: a seat's chosen orchestrator is its most recently started parent.
+    // Start times differ so choosing the newest parent cannot accidentally pass these checks.
     const seats: Array<[string, string, string]> = [
       ["ops.old", "ops-old@route-rig", "2026-09-01 00:00:00"],
       ["orch.lead", "orch-lead@route-rig", "2026-10-01 00:00:00"],
@@ -206,23 +207,50 @@ describe("an edge receipt names the routing it moves", () => {
   });
   type Receipt = { outcome: string; edge: { id: string }; routing?: unknown };
 
-  it("an add that changes a seat's chosen orchestrator says from whom to whom", async () => {
-    expect(defaultResolveOrchestrator(db, "dev-build@route-rig")).toBe("orch-lead@route-rig");
+  it("a second parent reports the existing fallback, not the newest parent; removing it restores the single parent", async () => {
+    expect(resolveEscalationOwner(db, "dev-build@route-rig").owner).toBe("orch-lead@route-rig");
     const receipt = await (await add("dev.qa", "dev.build")).json() as Receipt;
     expect(receipt.outcome).toBe("added");
-    expect(receipt.routing).toEqual({ orchestrator: { seat: "dev-build@route-rig", from: "orch-lead@route-rig", to: "dev-qa@route-rig" } });
-    expect(defaultResolveOrchestrator(db, "dev-build@route-rig")).toBe("dev-qa@route-rig");
+    expect(receipt.routing).toEqual({ orchestrator: { seat: "dev-build@route-rig", from: "orch-lead@route-rig", to: null } });
+    expect(resolveEscalationOwner(db, "dev-build@route-rig")).toMatchObject({ owner: null, outcome: "ambiguous" });
+    const removed = await (await setup.app.request(`/api/rigs/${rigId}/edges/${receipt.edge.id}`, { method: "DELETE" })).json() as Receipt;
+    expect(removed.routing).toEqual({ orchestrator: { seat: "dev-build@route-rig", from: null, to: "orch-lead@route-rig" } });
+  });
+
+  it("multiple parents use the declared escalation destination in both add and remove receipts", async () => {
+    setup.rigRepo.addEdge(rigId, ids["dev.build"]!, ids["ops.old"]!, "escalates_to");
+    const added = await (await add("dev.qa", "dev.build")).json() as Receipt;
+    expect(resolveEscalationOwner(db, "dev-build@route-rig")).toMatchObject({ owner: "ops-old@route-rig", outcome: "routed" });
+    expect(added.routing).toEqual({ orchestrator: { seat: "dev-build@route-rig", from: "orch-lead@route-rig", to: "ops-old@route-rig" } });
+    const removed = await (await setup.app.request(`/api/rigs/${rigId}/edges/${added.edge.id}`, { method: "DELETE" })).json() as Receipt;
+    expect(removed.routing).toEqual({ orchestrator: { seat: "dev-build@route-rig", from: "ops-old@route-rig", to: "orch-lead@route-rig" } });
+  });
+
+  it("a sole parent without a session retains the fallback even when an escalation destination exists", async () => {
+    db.prepare("DELETE FROM sessions WHERE node_id = ?").run(ids["orch.lead"]!);
+    setup.rigRepo.addEdge(rigId, ids["dev.build"]!, ids["ops.old"]!, "escalates_to");
+    expect(resolveEscalationOwner(db, "dev-build@route-rig")).toMatchObject({ owner: null, outcome: "parent" });
+    const added = await (await add("dev.qa", "dev.build")).json() as Receipt;
+    expect(added.routing).toEqual({ orchestrator: { seat: "dev-build@route-rig", from: null, to: "ops-old@route-rig" } });
+    const removed = await (await setup.app.request(`/api/rigs/${rigId}/edges/${added.edge.id}`, { method: "DELETE" })).json() as Receipt;
+    expect(removed.routing).toEqual({ orchestrator: { seat: "dev-build@route-rig", from: "ops-old@route-rig", to: null } });
   });
 
   it("an add that gives the rig a second delegation root says it lost its representative, and the rollback says it's back", async () => {
     expect(resolveRigRepresentative(db, "route-rig")).toBe("orch-lead@route-rig");
     const added = await (await add("ops.old", "dev.build")).json() as Receipt;
-    expect(added.routing).toEqual({ representative: { from: "orch-lead@route-rig", to: null } });
+    expect(added.routing).toEqual({
+      orchestrator: { seat: "dev-build@route-rig", from: "orch-lead@route-rig", to: null },
+      representative: { from: "orch-lead@route-rig", to: null },
+    });
     expect(resolveRigRepresentative(db, "route-rig")).toBeNull();
 
     const removed = await (await setup.app.request(`/api/rigs/${rigId}/edges/${added.edge.id}`, { method: "DELETE" })).json() as Receipt;
     expect(removed.outcome).toBe("removed");
-    expect(removed.routing).toEqual({ representative: { from: null, to: "orch-lead@route-rig" } });
+    expect(removed.routing).toEqual({
+      orchestrator: { seat: "dev-build@route-rig", from: null, to: "orch-lead@route-rig" },
+      representative: { from: null, to: "orch-lead@route-rig" },
+    });
   });
 
   it("an archived earlier generation with the rig's name doesn't hide that change", async () => {
@@ -230,12 +258,16 @@ describe("an edge receipt names the routing it moves", () => {
     setup.rigRepo.archiveRig(setup.rigRepo.createRig("route-rig").id);
     expect(resolveRigRepresentative(db, "route-rig")).toBe("orch-lead@route-rig");
     const added = await (await add("ops.old", "dev.build")).json() as Receipt;
-    expect(added.routing).toEqual({ representative: { from: "orch-lead@route-rig", to: null } });
+    expect(added.routing).toEqual({
+      orchestrator: { seat: "dev-build@route-rig", from: "orch-lead@route-rig", to: null },
+      representative: { from: "orch-lead@route-rig", to: null },
+    });
   });
 
   it("an ordinary add that moves nothing says nothing extra", async () => {
     setup.rigRepo.addEdge(rigId, ids["orch.lead"]!, ids["ops.old"]!, "delegates_to");
-    // dev.build keeps its more recent parent, and the rig keeps its one root.
+    // The escalation destination keeps recovery with the same owner, and the rig keeps one root.
+    setup.rigRepo.addEdge(rigId, ids["dev.build"]!, ids["orch.lead"]!, "escalates_to");
     const delegation = await (await add("ops.old", "dev.build")).json() as Receipt;
     expect(delegation.outcome).toBe("added");
     expect(delegation).not.toHaveProperty("routing");

@@ -9,12 +9,31 @@ import type { ComposerSnapshot } from "../domain/composer-prompts.js";
 import type { TerminalServerObservation } from "../domain/terminal-server-reachability.js";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { parentSessionEnvKeys, removeParentSessionEnv } from "../domain/parent-session-env.js";
-import { isTmuxCredentialEnvKey } from "./tmux-credential-env.js";
+import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
+import { isTmuxCredentialEnvKey, withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { addSeatRuntimeDir, seatRuntimeDir } from "../domain/seat-runtime-dir.js";
 import type { TmuxControlExec } from "./tmux-control.js";
 import { tmuxOnDaemonServer } from "./tmux-server.js";
 import { TMUX_SERVER_LIMIT_PREFIX, TMUX_SERVER_NO_SESSION_BUS, TMUX_SERVER_SESSION_BUS } from "../tmux-server-start.js";
 import { SEAT_SCOPE_SLICE, rigSeatSlice } from "./seat-slice.js";
+import { readProcessChildrenNow, readProcessTableCensusNow } from "../domain/process-table.js";
+
+export interface StandbyProcesses {
+  readonly pid: number;
+  readonly startedAt: string;
+  readonly group: number;
+  readonly rootGroup: number;
+  readonly members: ReadonlyMap<number, string>;
+}
+
+export interface StandbySignalWitness {
+  readonly target: { session: string; pane: string; nodeId: string };
+  readonly identity: string;
+  readonly processes: StandbyProcesses;
+  /** Every pre-signal observation this stop accepted, earliest first; the exit check reads all of them so a runner
+   *  first seen in a later look is still required to be gone. */
+  readonly observations?: StandbyProcesses[];
+}
 
 export type ExecFn = (cmd: string) => Promise<string>;
 
@@ -36,6 +55,8 @@ interface TmuxShellCommandOptions {
   /** The staged script is POSIX shell only (a Claude seat's token step): with sourceInPane, a POSIX pane still sources it,
    *  but a fish pane runs it with /bin/sh instead of sourcing it. */
   posix?: boolean;
+  /** Reports the exact line about to be sent to the pane, including any staging. */
+  onInvocation?: (invocation: string) => void;
 }
 
 /**
@@ -106,6 +127,12 @@ export type TmuxResult =
 /** How a launch treats a seat's limit it can't apply (#3253): a fresh launch is not started; a recovery (a handover, a
  *  provider switch, a restart in place) goes ahead without it, with a structured warning. */
 export type ProcessLimitsMode = "fresh" | "recovery";
+
+export interface SeatEnvironmentReconciliation {
+  pendingKeys?: string;
+  set: Readonly<Record<string, string>>;
+  remove: readonly string[];
+}
 
 /** What one launch learned about the seat's scope: the warning of a recovery without it, whether the command was
  *  capped (with its requested limit and the marker its command writes once it runs inside the scope), and (for the
@@ -1379,10 +1406,12 @@ export class TmuxAdapter {
         } catch { /* unknown version: keep the original readback */ }
       }
       // tmux normally copies these client values from the daemon on new-session.
-      // Read its configured names, but never reuse values stored on the server.
+      // Read its configured names, but never reuse values stored on the server, and, as the tmux client never has
+      // them, never copy the daemon's own credentials.
       const updated = (await this.run(["tmux", "show-options", "-gv", "update-environment"]))
         .trim().split(/\s+/).filter(key => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key));
-      const baseline = { ...Object.fromEntries(updated.map(key => [key, process.env[key]])), ...policy.env };
+      const fromDaemon = withoutTmuxCredentialEnv(Object.fromEntries(updated.map(key => [key, process.env[key]])));
+      const baseline = { ...fromDaemon, ...policy.env };
       removeParentSessionEnv(baseline);
       // A seat's own value (its env:, a one-off name, or a name in update-environment) wins over the runtime directory.
       const selected: Record<string, string | undefined> = { ...baseline, ...seatEnv };
@@ -2460,6 +2489,7 @@ export class TmuxAdapter {
         await this.fileOps.writeFile(path, `/bin/rm -f -- ${shellQuote(path)} 2>/dev/null || command rm -f -- ${shellQuote(path)} || true\n${options.execInScript ? "exec " : ""}${command}\n`, { mode: 0o600, flag: "wx" });
         created = true;
       }
+      options.onInvocation?.(invocation);
       const text = await this.sendText(target, invocation, beforeInput);
       if (!text.ok) return text;
       const enter = await this.sendKeys(target, ["Enter"], beforeInput);
@@ -2690,6 +2720,23 @@ export class TmuxAdapter {
       + `\`${tmuxOnDaemonServer()} kill-session -t ${shellQuote(`=${name}`)}\` and run the command again.` };
   }
 
+  /** A standby witness names the same pane on the same server, not merely a reusable pane id. */
+  async standbyPaneIdentity(target: { session: string; pane: string; nodeId: string }, dead: boolean): Promise<string | null> {
+    const { session, pane, nodeId } = target;
+    try {
+      const out = (await this.run(["tmux", "display-message", "-p", "-t", exactTarget(pane, "pane"),
+        "#{session_id}|#{pid}|#{start_time}|#{pane_id}|#{pane_dead}|#{session_name}|#{session_windows}|#{window_panes}"])).trim();
+      const [id, pid, start, foundPane, ended, name, windows, panes] = out.split("|");
+      if (!id || !/^\$\d+$/.test(id) || !pid || !/^\d+$/.test(pid) || !start || !/^\d+$/.test(start)
+        || foundPane !== pane || ended !== (dead ? "1" : "0") || name !== session || windows !== "1" || panes !== "1"
+        || await this.unprovenSeatSession(session, id, nodeId)) return null;
+      return `${id}|${pid}|${start}|${pane}`;
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      return null;
+    }
+  }
+
   /** Keep effect checks outside command catches so a selection refusal retains its code and phase. */
   private async killSessionUnchecked(name: string, beforeEffect?: () => void | Promise<void>, phase?: (value: StopPhase) => void,
     server?: { pid: string; start: string }): Promise<TmuxResult> {
@@ -2754,15 +2801,45 @@ export class TmuxAdapter {
       /** #3253: a bare respawn (no `env`) of this seat that keeps its limit in a new scope (seatProcessLimitsKeepPlan). */
       keepLimitOf?: string;
       /** #80: a bare respawn (no `env`) of this seat, which goes beneath its rig's slice when the rig groups its seats. */
-      groupSeatOf?: string },
+      groupSeatOf?: string;
+      /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
+      seatEnvironment?: SeatEnvironmentReconciliation },
   ): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
+      const warnings: string[] = [];
+      if (opts?.seatEnvironment) {
+        const { pendingKeys, remove, set } = opts.seatEnvironment;
+        const { [SEAT_ENV_KEYS_VAR]: declaredMarker, ...values } = set;
+        const retryKeys = new Set(parseSeatEnvKeys(declaredMarker));
+        const write = async (key: string, effect: () => Promise<void>) => {
+          beforeWrite();
+          try { await effect(); }
+          catch (error) {
+            if (error instanceof DeliveryGuardError) throw error;
+            if (key !== SEAT_ENV_KEYS_VAR) retryKeys.add(key);
+            warnings.push(`Could not reconcile ${key} for ${paneTarget} before respawn.`);
+          }
+        };
+        if (pendingKeys !== undefined) {
+          // A failed final marker write still leaves the names changed below available for a later retry.
+          await write(SEAT_ENV_KEYS_VAR, () => this.setSessionEnv(pane, SEAT_ENV_KEYS_VAR, pendingKeys));
+        }
+        for (const key of remove) {
+          await write(key, () => this.unsetSessionEnv(pane, key, { beforeWrite }));
+        }
+        for (const [key, value] of Object.entries(values)) {
+          await write(key, () => this.setSessionEnv(pane, key, value));
+        }
+        if (declaredMarker !== undefined) {
+          await write(SEAT_ENV_KEYS_VAR, () => this.setSessionEnv(pane, SEAT_ENV_KEYS_VAR, [...retryKeys].join(",")));
+        }
+      }
       beforeWrite();
       const result = await this.respawnPaneUnchecked(pane, command, opts);
       const guard = this.deliveryGuard;
       const target = guard?.maybeTarget(paneTarget);
       if (result.ok && target && guard!.ownsLifecycle(target.nodeId)) guard!.noteFreshLifecyclePane(target.nodeId, pane);
-      return result;
+      return result.ok && warnings.length ? { ...result, warnings: [...warnings, ...(result.warnings ?? [])] } : result;
     }, false, "respawn");
   }
 
@@ -2948,8 +3025,9 @@ export class TmuxAdapter {
    *  answers false, and the signal goes with this method's own checks.
    *  Stays on the shell-string path deliberately: this is a Unix `kill`,
    *  not a multiplexer command (Windows needs taskkill — named follow-up). */
-  async signalPaneProcess(paneId: string, signal: "TERM" | "HUP" | "KILL", paneChanged?: (pane: string) => Promise<boolean>): Promise<TmuxResult> {
-    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite, paneChanged));
+  async signalPaneProcess(paneId: string, signal: "TERM" | "HUP" | "KILL",
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
+    return this.guardedInput(paneId, (pane, beforeWrite) => this.signalPaneProcessUnchecked(pane, signal, beforeWrite, check));
   }
 
   /** #3901: signal one process in a seat's pane (its agent, which in a shell-backed pane runs under the shell), through
@@ -2968,20 +3046,86 @@ export class TmuxAdapter {
   }
 
   private async signalPaneProcessUnchecked(paneId: string, signal: "TERM" | "HUP" | "KILL", beforeWrite: () => void,
-    paneChanged?: (pane: string) => Promise<boolean>): Promise<TmuxResult> {
+    check?: ((pane: string) => Promise<boolean>) | StandbySignalWitness): Promise<TmuxResult> {
     const pid = await this.getPanePid(paneId);
     if (pid == null) {
       return { ok: false, code: "pane_pid_unavailable", message: `Could not resolve the pane pid for "${paneId}".` };
     }
-    if (paneChanged && await paneChanged(paneId)) {
+    const standby = typeof check === "object" ? check : undefined;
+    const current = standby ? await this.observeStandbyProcesses(paneId) : null;
+    if (standby && (!current || current.pid !== pid || pid !== standby.processes.pid || current.startedAt !== standby.processes.startedAt
+      || current.rootGroup !== standby.processes.rootGroup
+      || (current.group !== standby.processes.group && current.group !== current.rootGroup))) {
+      return { ok: false, code: "standby_process_unconfirmed", message: "The selected standby runner could not be re-verified." };
+    }
+    const paneChanged = standby ? paneId !== standby.target.pane || await this.standbyPaneIdentity(standby.target, false) !== standby.identity
+      : typeof check === "function" && await check(paneId);
+    if (paneChanged) {
       return { ok: false, code: "guard_target_changed", message: `Pane "${paneId}" is no longer in the tmux session and server it was first read in; nothing was signalled.` };
     }
+    // This observation was accepted by the checks above and is what the signal uses: keep it for the exit check too.
+    if (current && standby?.observations && !standby.observations.includes(current)) standby.observations.push(current);
     try {
       beforeWrite();
-      await this.exec(`kill -${signal} ${pid}`);
+      if (current && signal !== "HUP") await this.signalForegroundGroup(current.group, signal);
+      if (!current || current.group !== current.rootGroup || signal === "HUP") await this.exec(`kill -${signal} ${pid}`);
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);
+    }
+  }
+
+  async standbyProcessCensus(panePid?: number): ReturnType<typeof readProcessTableCensusNow> {
+    const census = await readProcessTableCensusNow();
+    if (panePid !== undefined) {
+      const children = await readProcessChildrenNow(panePid);
+      if (children?.some(pid => !census.rows.some(row => row.pid === pid && row.ppid === panePid))) {
+        throw new Error("The pane's child processes could not all be observed.");
+      }
+    }
+    return census;
+  }
+
+  async observeStandbyProcesses(paneId: string): Promise<StandbyProcesses | null> {
+    const pid = await this.getPanePid(paneId);
+    if (pid === null || pid <= 1) return null;
+    const census = await this.standbyProcessCensus(pid).catch(() => null);
+    const root = census?.rows.find(row => row.pid === pid);
+    if (!census || census.permissionHiddenPids.length > 0 || !root || root.state === "Z"
+      || !Number.isSafeInteger(root.tpgid) || root.tpgid <= 1) return null;
+    const foreground = census.rows.filter(row => row.pgid === root.tpgid && row.state !== "Z");
+    if (!foreground.some(row => row.tpgid === root.tpgid)) return null;
+    const children = new Map<number, typeof census.rows>();
+    for (const row of census.rows) {
+      const siblings = children.get(row.ppid);
+      if (siblings) siblings.push(row);
+      else children.set(row.ppid, [row]);
+    }
+    // Follow PPIDs before signalling; after the shell exits only PID + start time still identifies an orphaned runner.
+    const members = new Map<number, string>();
+    const pending = [root, ...foreground];
+    for (const row of pending) {
+      if (members.has(row.pid)) continue;
+      members.set(row.pid, row.startedAt);
+      for (const child of children.get(row.pid) ?? []) pending.push(child);
+    }
+    return { pid, startedAt: root.startedAt, group: root.tpgid, rootGroup: root.pgid, members };
+  }
+
+  async standbyProcessesGone(processes: StandbyProcesses): Promise<boolean> {
+    const census = await this.standbyProcessCensus().catch(() => null);
+    return census !== null && census.permissionHiddenPids.length === 0 && !census.rows.some(row => row.state !== "Z"
+      && (row.pgid === processes.group || processes.members.get(row.pid) === row.startedAt
+        || (row.pid === processes.pid && row.startedAt === processes.startedAt)));
+  }
+
+  private async signalForegroundGroup(group: number, signal: "TERM" | "KILL"): Promise<void> {
+    try {
+      await this.exec(`kill -${signal} -${group}`);
+    } catch (err) {
+      // A group already gone (the graceful TERM took the runner with it) is not a failure; any other refusal is,
+      // since a runner may still be in it.
+      if (!/no such process/i.test(err instanceof Error ? err.message : String(err))) throw err;
     }
   }
 
@@ -3088,11 +3232,12 @@ export class TmuxAdapter {
   /** Remove one variable from a session's environment. Ordinary names inherit the server's value
    *  afterwards, if any. Credentials and the launching session's own identity are marked removed
    *  instead, so they cannot come back from the server's global environment. */
-  async unsetSessionEnv(session: string, key: string): Promise<void> {
+  async unsetSessionEnv(session: string, key: string, opts?: { beforeWrite?: () => void }): Promise<void> {
     if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) throw new Error("Invalid session environment key.");
     const target = exactTarget(session, "session");
     const mustNotInherit = isTmuxCredentialEnvKey(key) || parentSessionEnvKeys(await this.globalEnvironment()).includes(key);
     const flag = mustNotInherit ? "-r" : "-u";
+    opts?.beforeWrite?.();
     await this.run(["tmux", "set-environment", "-t", target, flag, key],
       `tmux set-environment -t ${shellQuote(target)} ${flag} ${shellQuote(key)}`);
   }
@@ -3303,11 +3448,15 @@ export class TmuxAdapter {
    * screen, NOT `-S -<lines>` scrollback: scrollback reintroduces the row drift
    * the absolute-paint seed exists to eliminate.
    */
-  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean }): Promise<string | null> {
+  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> {
     const target = exactTarget(paneId, "pane");
+    const flags = [
+      ...(opts?.escapeSequences ? ["-e"] : []),
+      ...(opts?.joinWrappedLines ? ["-J"] : []),
+    ];
     try {
-      const output = await this.run(["tmux", "capture-pane", "-p", ...(opts?.escapeSequences ? ["-e"] : []), "-t", target],
-        `tmux capture-pane -p${opts?.escapeSequences ? " -e" : ""} -t ${shellQuote(target)}`);
+      const output = await this.run(["tmux", "capture-pane", "-p", ...flags, "-t", target],
+        ["tmux", "capture-pane", "-p", ...flags, "-t", shellQuote(target)].join(" "));
       return output || null;
     } catch {
       return null;

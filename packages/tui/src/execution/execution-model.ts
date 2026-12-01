@@ -279,8 +279,10 @@ function explicitCloseWord(slice: SliceFacts): string | null {
 }
 function stateWord(slice: SliceFacts): string {
   const problem = problemText(slice);
-  if (problem) return problem.startsWith("needs input") ? "needs input" : problem.startsWith("waits on") ? "blocked" : "waiting";
+  if (problem?.startsWith("needs input")) return "needs input";
+  // A builder at work reads as working even while a row of its slice waits on something; the card shows that wait beside it.
   if (record(slice.lane?.["activity"])["activity"] === "working") return "working";
+  if (problem) return problem.startsWith("waits on") ? "blocked" : "waiting";
   if (slice.work.length) return slice.work.some(w => w["state"] === "blocked") ? "waiting" : "assigned";
   const explicitClose = explicitCloseWord(slice);
   if (explicitClose) return explicitClose;
@@ -290,6 +292,14 @@ function stateWord(slice: SliceFacts): string {
   if (stageText(slice) === "retired" || declaredText(slice) === "retired") return "retired";
   if (declaredText(slice) === "deferred") return "deferred";
   return declaredDone(slice.ladder, declaredText(slice)) ? "declared done" : "planned";
+}
+
+/** The state word with what the slice waits on beside it, in the daemon's own words: a person sees the reason on the card
+ *  without opening the slice. Needs-input says its reason. */
+function stateWithWait(slice: SliceFacts, state: string): string {
+  const problem = problemText(slice);
+  if (!problem) return state;
+  return state === "needs input" ? problem : `${state} · ${problem}`;
 }
 
 function proofText(scope: SliceScopeSnap | null): string | null {
@@ -382,7 +392,7 @@ function graphNode(slice: SliceFacts, width: number, planned: string | null): Co
   ], width);
   return [
     semantic([{ text: "┌" + padCell(`─ ${slice.id} `, inside).replace(/ +$/, m => "─".repeat(m.length)) + "┐", token: "accentBright" }], width),
-    cell(slice.name, "bright"), cell(`${stateMark(state)} ${state}`, stateToken(state)),
+    cell(slice.name, "bright"), cell(`${stateMark(state)} ${stateWithWait(slice, state)}`, stateToken(state)),
     cell(owners ? `Owner: ${owners}` : planned === null ? "" : `Planned: ${planned}`, "dim"),
     cell(`After: ${after}`, "dim"),
     semantic([{ text: `└${"─".repeat(inside)}┘`, token: "chrome" }], width),

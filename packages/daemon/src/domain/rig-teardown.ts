@@ -145,7 +145,7 @@ export class RigTeardownOrchestrator {
     const currentLiveGuidanceTargets = () => this.liveGuidanceTargets(rigId);
 
     // 2. Get latest session per node
-    const liveSessions = this.getLatestLiveSessions(rigId);
+    const liveSessions = this.deps.sessionRegistry.getLatestLiveSessions(rigId, true);
 
     // 3. Check if already stopped
     if (liveSessions.length === 0) {
@@ -189,7 +189,8 @@ export class RigTeardownOrchestrator {
         // A live namesake cannot supply resume metadata for an archived row.
         // Keep that row's own token in the snapshot, just as the kill below
         // leaves the other owner's session alone.
-        const refreshableSessions = archived.archived_at === null ? liveSessions : liveSessions.filter(
+      const running = liveSessions.filter(session => session.status !== "exited");
+      const refreshableSessions = archived.archived_at === null ? running : running.filter(
           session => findOtherSessionOwner(this.db, session.sessionName, session.nodeId, { ignoreArchived: true }) === null,
         );
         await this.deps.resumeMetadataRefresher.refresh(refreshableSessions);
@@ -729,7 +730,7 @@ export class RigTeardownOrchestrator {
 
   /** What a Claude seat may still use, by the same rule as guidance files: the cwd of a Claude seat of any other rig that
    *  isn't archived, or of one of this rig's Claude seats still live (a failed stop, an inconclusive probe, an attached
-   *  CLI) or released and not seen gone. Each cwd's settings file, collector, `.claude` and `.openrig` are keyed by
+   *  CLI) or released and not seen gone. Each cwd's settings file, legacy collector, `.claude` and `.openrig` are keyed by
    *  their own identity too, so a target another directory reaches through a symlink or a hardlink counts as in use. */
   private claudeTargetsInUse(rigId: string): Set<string> {
     const rows = this.db.prepare(`

@@ -6,14 +6,22 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
+import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
+import { AUTHORIZATION_KIND, parseAuthorization } from "../src/domain/queue-transfer-records.js";
+import { QueueTransferSource } from "../src/domain/queue-transfer-relinquish.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 
-const person = "reader@external", asker = "author@rig", relaySeat = "reviewer@rig";
-const registry = { ok: true as const, entities: [{ entityId: "reader", class: "human" as const, displayName: "Reader", address: person,
-  connectorBindings: [], prefs: { deliveryClass: "A" as const } }] };
+const person = "reader@external", secondPerson = "second-reader@external", asker = "author@rig", relaySeat = "reviewer@rig";
+const registry = { ok: true as const, entities: [
+  { entityId: "reader", class: "human" as const, displayName: "Reader", address: person,
+    connectorBindings: [], prefs: { deliveryClass: "A" as const } },
+  { entityId: "second-reader", class: "human" as const, displayName: "Second Reader", address: secondPerson,
+    connectorBindings: [], prefs: { deliveryClass: "A" as const } },
+] };
 const questions = ["first", "second"].map(id => ({ id, question: id,
   options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }));
 const closes: (() => void)[] = [];
@@ -46,8 +54,9 @@ async function fixture(structured = false, extraQuestion = false, sharedChannel?
     headers: { "Content-Type": "application/json", "X-OpenRig-Session": actor }, body: JSON.stringify(body) });
   const relay = (fields: object = {}) => post(`/api/queue/${ask.qitemId}/relayed-answer`, relaySeat,
     { attributedTo: person, channel: "voice call", text: "  Not this week.\n", ...fields });
-  const correct = (fields: object) => post("/api/mission-control/action", person, { actorSession: person, verb: "answer", qitemId: ask.qitemId, ...fields });
-  return { db, bus, repo, contract, ask, relay, correct, post, history: () => repo.answersForAsk(ask.qitemId) };
+  const correct = (fields: object, actorSession = person) => post("/api/mission-control/action", actorSession,
+    { actorSession, verb: "answer", qitemId: ask.qitemId, ...fields });
+  return { app, db, bus, repo, contract, ask, relay, correct, post, history: () => repo.answersForAsk(ask.qitemId) };
 }
 
 it("returns an ordinary relay from a different seat with the verbatim words and honest provenance", async () => {
@@ -89,6 +98,41 @@ it("keeps other questions open and commits one return across failures and repeat
   expect(f.repo.getById(f.ask.qitemId)?.closureReason).toBe("relayed-answer");
 });
 
+it.each([false, true])("keeps partial and final fenced answers as history without return work (direct=%s)", async direct => {
+  const f = await fixture(true);
+  const { qitemId } = f.ask;
+  f.db.exec("INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled')");
+  const { archive: archiveText } = buildQueueTransfer(f.db, { kind: "qitems", names: [qitemId] });
+  const archive = parseQueueTransfer(archiveText);
+  const authorization = parseAuthorization({ kind: AUTHORIZATION_KIND, operationId: "op", archiveDigest: archive.digest,
+    origin: archive.origin, destination: { hostId: "target", authorizedAt: "3", seatMapping: [] },
+    intervention: { kind: "online-handshake", actor: "operator", recordedAt: "3", limits: "local" } });
+  new QueueTransferSource(f.repo).relinquish({ archiveText, authorization, intervention: "dispatch relinquished", actor: { actorSession: "operator" } });
+  const scheduler = () => f.db.prepare(`SELECT state, claimed_at, blocked_on, closure_required_at, closure_reason
+    FROM queue_items WHERE qitem_id = ?`).get(qitemId);
+  const before = scheduler();
+  const partial = await f.relay({ questionId: "first", optionId: "no" });
+  expect(partial.status, await partial.text()).toBe(200);
+  const history = [expect.objectContaining({ kind: "relayed-answer", questionId: "first", qitemId: null })];
+  expect(f.history()).toEqual(history);
+  expect(scheduler()).toEqual(before);
+
+  const outbox = f.db.prepare("SELECT * FROM outbox_entries");
+  const beforeOutbox = outbox.all();
+  const final = { questionId: "second", optionId: "yes" };
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  const completion = await (direct ? f.correct(final) : f.relay(final));
+  const response = await completion.json();
+  expect(completion.status, JSON.stringify(response)).toBe(200);
+  if (!direct) expect(response).toMatchObject({ historyOnly: true, replyQitemId: null });
+  expect(f.history()).toEqual([...history, expect.objectContaining({ questionId: "second", kind: direct ? "direct-answer" : "relayed-answer" })]);
+  expect(f.repo.transitionLog.listForQitem(qitemId).at(-1)?.transitionNote).toContain(direct ? "Yes" : "Not this week.");
+  expect(outbox.all()).toEqual(beforeOutbox);
+  expect(scheduler()).toEqual(before);
+  expect(f.db.prepare("SELECT qitem_id FROM queue_transfer_relinquished").pluck().all()).toEqual([qitemId]);
+  expect(f.db.prepare("SELECT qitem_id FROM queue_items WHERE reply_to = ?").all(qitemId)).toEqual([]);
+});
+
 it("returns an exact-question direct correction without replacing the relay or reopening the ask", async () => {
   const f = await fixture(true);
   for (const question of questions) expect((await f.relay({ questionId: question.id, optionId: "no" })).status).toBe(200);
@@ -127,6 +171,29 @@ it("returns an unplaced app reply verbatim without settling an ambiguous questio
     body: expect.stringContaining(text) });
   const body = f.repo.getById(replies[0]?.qitemId ?? "")?.body;
   for (const question of ["first: first", "second: second", "third: third"]) expect(body).toContain(question);
+});
+
+it("shows an unplaced direct reply receipt as ambiguous on a claimed ask", async () => {
+  const f = await fixture(true);
+  const { qitemId } = f.ask;
+  expect((await f.relay({ questionId: "first" })).status).toBe(200);
+  f.repo.claim({ qitemId, destinationSession: person });
+  const note = "Check the revised schedule.";
+  expect((await f.post(`/api/queue/${qitemId}/update`, asker, { transitionNote: note })).status).toBe(200);
+
+  const reply = "I need more time.";
+  expect((await f.correct({ decision: reply }, secondPerson)).status).toBe(200);
+  expect(f.history()).toContainEqual(expect.objectContaining({ kind: "unplaced-reply", by: secondPerson, text: reply }));
+  const shown = await f.app.request(`/api/queue/${qitemId}`);
+  expect(shown.status).toBe(200);
+  expect(await shown.json()).toMatchObject({
+    state: "in-progress",
+    notesSinceClaim: {
+      count: 1, latest: { actorSession: asker, excerpt: note },
+      ambiguous: { kind: "note-or-receipt", count: 1,
+        latest: { actorSession: secondPerson, excerpt: "Direct reply returned without placing it" } },
+    },
+  });
 });
 
 it("keeps the actual person's earlier click in the history when the first relay is written", async () => {

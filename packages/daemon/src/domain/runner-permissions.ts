@@ -15,8 +15,9 @@
 import type Database from "better-sqlite3";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { isHumanSeatSessionRef } from "./session-name.js";
-import { routeOnThisHost } from "./return-route.js";
+import { handedOnRoutedRow, routeOnThisHost } from "./return-route.js";
 import { redactTranscriptContent } from "./transcript-redaction.js";
 import { resolveRegisteredHumanAddress, type LoadResult } from "./gateway/human-registry.js";
 import { resolveDefaultPerson } from "./gateway/participants.js";
@@ -24,6 +25,8 @@ import { MAX_OPTION_LABEL, MAX_QUESTION_TEXT } from "./human-questions.js";
 import type { QueueItem, QueueRepository } from "./queue-repository.js";
 import type { EventBus } from "./event-bus.js";
 import type { StreamStore } from "./stream-store.js";
+
+const { permissionRequestId } = createRequire(import.meta.url)("../../assets/plugins/openrig-core/hooks/scripts/permission-request-id.cjs");
 
 export const RUNNER_PERMISSION_TAG = "runner-permission";
 /** The stream tag on OpenRig's record of each permit it decided by default. */
@@ -68,7 +71,7 @@ const CALL_TAG = "permission-call:";
 const ACTOR_TAG = "permission-actor:";
 /** Until when the harness's hook takes an answer here; after it (and a grace), an open native ask is over. */
 const ANSWER_BY_TAG = "permission-answer-by:";
-/** Which owner source a native ask went to: chosen-person, return-route or default-person. */
+/** Which owner source a native ask went to: chosen-person or return-route (an ask made before 0.7.25 can say default-person). */
 const ASKED_TAG = "permission-asked:";
 /** Each option a native ask offers. An ask to a conversation can't carry questions (only a person's ask does), so its
  *  options travel as these. */
@@ -402,8 +405,7 @@ export class RunnerPermissions {
 
   /** One ask per live agent request: the same seat generation, conversation and request id always name the same ask. */
   static askIdFor(seat: RunnerPermissionSeat, request: Pick<RunnerPermissionRequest, "nativeRef" | "requestId">): string {
-    const key = JSON.stringify([seat.nodeId, seat.generation, request.nativeRef, request.requestId]);
-    return `qitem-runner-permission-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+    return permissionRequestId(seat, request);
   }
 
   async submit(seat: RunnerPermissionSeat, request: RunnerPermissionRequest): Promise<SubmitResult> {
@@ -560,10 +562,13 @@ export class RunnerPermissions {
         `- **Its options here:** ${optionNames}. A remembered choice ("don't ask again") is only in the seat's terminal.`,
         "",
         ...(byRoute ? [
-          "Ask your person, showing them the action above. Then record their answer:",
-          `- **A plain yes or no is their own answer.** Pass it on exactly, with no second confirmation: \`rig seat decide-permission ${askId} --option ${allowId} --relay --person-said "<their exact words>"\` (or \`--option ${rejectId}\`). It's recorded as relayed by you, with their words as you report them: unconfirmed, since OpenRig doesn't get it from them.`,
-          `- **Words or a condition** ("yes, but not on main"): judge whether this exact action meets them. If it does, \`--option ${allowId}\`; if it doesn't, \`--option ${rejectId}\`, each with \`--reason "<why>" --person-said "<their exact words>"\`. A deny takes their words back to ${seat.sessionName}'s agent so it can adapt; it's recorded as your judgment, not their no, with their words as you report them. If you can't tell what they meant, ask them again.`,
-          "- **Never decide without their answer.** If they don't answer, leave it: the prompt waits in the seat's terminal.",
+          "Ask your person, showing them the action above, unless they've already told you how to handle actions like it. Then record their answer:",
+          "- **Their words go to OpenRig as data, never through the shell.** The openrig plugin's `rig_seat_decide_permission` tool takes them as they are. With the command, keep their words and your reason in single quotes, as below, and write each `'` inside them as `'\\''`. Inside double quotes, a backtick or `$(` in their words would run as a command before OpenRig records them.",
+          `- **A plain yes or no is their own answer.** Pass it on exactly, with no second confirmation: \`rig seat decide-permission ${askId} --option ${allowId} --relay --person-said='<their exact words>'\` (or \`--option ${rejectId}\`). It's recorded as relayed by you, with their words as you report them: unconfirmed, since OpenRig doesn't get it from them.`,
+          `- **Words or a condition** ("yes, but not on main"): judge whether this exact action meets them. If it does, \`--option ${allowId}\`; if it doesn't, \`--option ${rejectId}\`, each with \`--reason='<why>' --person-said='<their exact words>'\`. A deny takes their words back to ${seat.sessionName}'s agent so it can adapt; it's recorded as your judgment, not their no, with their words as you report them. If you can't tell what they meant, ask them again.`,
+          `- **A standing instruction of theirs covers it** ("don't ask me about running the tests"): check what this exact action touches against what they asked to be asked about. If their earlier words clearly cover it, decide it under them without asking again (\`--option ${allowId}\`, or \`--option ${rejectId}\` if their words say no), with \`--reason='<why their words cover this>' --person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`,
+          "- **Never decide without their answer or a standing instruction of theirs that covers this action.** If there's neither, leave it: the prompt waits in the seat's terminal.",
+          `- **If they say to stop asking,** act on what they mean, and ask back once only if it stays unclear: routine work they've already allowed (decide prompts like this one under their words, as above); a lasting setting for the seat (offer \`rig seat set-permissions\` for the seats and actions they name, which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it); or pausing or stopping the work (do that, rather than muting the prompts).`,
           `- **Answer here, not in ${seat.sessionName}'s terminal,** even when you see its prompt there: keys typed into the seat answer the prompt in the terminal and end this ask. The openrig plugin's \`rig_seat_decide_permission\` tool takes the same answer as the command.`,
         ] : [
           `Answer with ${optionNames}, or in your own words. A choice, or a plain yes or no, is your own answer: it goes to the prompt as you gave it. Your own words go to this host's receiving agent, which judges whether this exact action meets them: it allows it if it does, and otherwise denies it with your words, so the agent can adapt. It asks you back when your words aren't clear.`,
@@ -578,9 +583,10 @@ export class RunnerPermissions {
   }
 
   /** Who answers a native prompt: the person chosen for the seat (`rig seat set-permissions-to`), else the return route of
-   *  the work the seat is running (the person's own conversation; `seatReturnRoute`), else the default person. Nobody, and
-   *  nothing is asked. */
-  private nativeOwner(seat: RunnerPermissionSeat): { ok: true; address: string; source: "chosen-person" | "return-route" | "default-person"; why: string }
+   *  the work the seat is running (the person's own conversation; `seatReturnRoute`). With neither, nothing is asked: the
+   *  default person isn't asked by implication, since an open ask would hold back the seat's usual prompt escalation (its
+   *  prompt alert and routed relay). A runner's request still goes to the default person (`resolve`). */
+  private nativeOwner(seat: RunnerPermissionSeat): { ok: true; address: string; source: "chosen-person" | "return-route"; why: string }
     | { ok: false; why: string } {
     const selected = this.deps.ownerOf(seat.nodeId);
     if (selected === PERMISSIONS_DENY) {
@@ -594,14 +600,15 @@ export class RunnerPermissions {
       chosenProblem = chosen.message;
     }
     const route = this.seatReturnRoute(seat.sessionName);
+    if (route?.handedOnMinutesAgo !== undefined) return { ok: true, address: route.address, source: "return-route",
+      why: `your conversation's work (${route.row}) was handed on by ${seat.sessionName} ${route.handedOnMinutesAgo} min ago, and this address is that work's return route; the seat holds no open work with a route and nothing in progress, so its prompt comes to the conversation it last worked for` };
     if (route) return { ok: true, address: route.address, source: "return-route",
       why: route.routes > 1 && !route.inProgress
         ? `your conversation handed ${seat.sessionName} its newest open work (${route.row}), and this address is that work's return route; it holds open work from ${route.routes} conversations, and none is in progress`
         : `your conversation handed ${seat.sessionName} the work it's running (${route.row}), and this address is that work's return route${route.routes > 1 ? `; it holds open work from ${route.routes} conversations, and this one's is in progress` : ""}` };
-    const fallback = defaultPermissionOwner(this.deps.humanRegistry);
-    if (fallback.ok) return { ok: true, address: fallback.address, source: "default-person",
-      why: "you are the default person, and no one else is chosen for this seat or reached by its work's return route" };
-    return { ok: false, why: `No one can be asked${chosenProblem ? ` (the person chosen for this seat: ${chosenProblem})` : ""}: the seat's work carries no return route on this host, and ${fallback.message}` };
+    return { ok: false, why: chosenProblem
+      ? `no one can be asked (the person chosen for this seat: ${chosenProblem}), and the seat's work carries no return route on this host; the prompt goes through the seat's usual escalation instead`
+      : "no one is chosen for this seat (rig seat set-permissions-to) and its work carries no return route on this host, so no one is asked by implication; the prompt goes through the seat's usual escalation instead" };
   }
 
   /** The return route of the open work addressed to the seat (pending, in progress or blocked), with the row that carries
@@ -610,7 +617,8 @@ export class RunnerPermissions {
    *  the work in its hands, and an older row it never claimed (a review's result, say) doesn't silence the conversation
    *  that handed it that work. A route that is the seat's own address is never one; when the chosen work's route names
    *  another host, there's none. */
-  private seatReturnRoute(sessionName: string): { address: string; row: string; routes: number; inProgress: boolean } | null {
+  private seatReturnRoute(sessionName: string):
+    { address: string; row: string; routes: number; inProgress: boolean; handedOnMinutesAgo?: number } | null {
     let rows: Array<{ qitem_id: string; return_route: string; state: string }>;
     try {
       rows = this.deps.db.prepare(`SELECT qitem_id, return_route, state FROM queue_items WHERE destination_session = ?
@@ -619,9 +627,17 @@ export class RunnerPermissions {
     } catch { return null; }
     const routed = rows.filter((row) => routeOnThisHost(row.return_route) !== sessionName);
     const chosen = routed[0];
-    const address = chosen ? routeOnThisHost(chosen.return_route) : null;
-    if (!chosen || !address) return null;
+    if (!chosen) return this.handedOnRoute(sessionName);
+    const address = routeOnThisHost(chosen.return_route);
+    if (!address) return null;
     return { address, row: chosen.qitem_id, routes: new Set(routed.map((row) => row.return_route)).size, inProgress: chosen.state === "in-progress" };
+  }
+
+  /** With no open routed work, the route of the routed work this seat just handed on (handedOnRoutedRow). */
+  private handedOnRoute(sessionName: string): { address: string; row: string; routes: number; inProgress: boolean; handedOnMinutesAgo: number } | null {
+    const handed = handedOnRoutedRow(this.deps.db, sessionName);
+    const address = handed ? routeOnThisHost(handed.route) : null;
+    return handed && address ? { address, row: handed.qitemId, routes: 1, inProgress: false, handedOnMinutesAgo: handed.minutes } : null;
   }
 
   /** A grant's seat carries its launch generation: it reads only its own launch's requests. Only the current
@@ -1153,14 +1169,39 @@ function nativeDecisionMessage(input: { decider: string; relay: boolean; denies:
 export function nativeAskHoldsPrompt(db: Database.Database, sessionName: string, now = Date.now()): boolean {
   try {
     // The seat's native asks only (the partial index), not every row it ever sent: the wake ladder asks this on its ticks.
-    const rows = db.prepare(`SELECT tags FROM queue_items WHERE source_session = ? AND state IN ('pending','in-progress','blocked','handed-off')
-      AND ${NATIVE_ASK_ROWS} ORDER BY ts_created DESC LIMIT 20`).all(sessionName) as Array<{ tags: string | null }>;
-    return rows.some(({ tags }) => {
+    // Stream the indexed asks: decided handoffs must not consume a row limit and hide an older open ask. An ask's answer-by is
+    // at most MAX_HOLD_SECONDS after it was created, so older asks (handed-off ones stay handed-off) are never read.
+    if (!Number.isFinite(now)) return false;
+    const since = new Date(now - MAX_HOLD_SECONDS * 1000 - NATIVE_GRACE_MS).toISOString();
+    const rows = db.prepare(`SELECT qitem_id, state, tags FROM queue_items WHERE source_session = ? AND ts_created >= ?
+      AND (state IN ('pending','in-progress','blocked','handed-off') OR (state = 'done' AND closure_reason = 'handed_off_to'))
+      AND ${NATIVE_ASK_ROWS} ORDER BY ts_created DESC`).iterate(sessionName, since) as Iterable<{ qitem_id: string; state: string; tags: string | null }>;
+    const handedOff: string[] = [];
+    for (const { qitem_id, state, tags } of rows) {
       let parsed: unknown;
-      try { parsed = JSON.parse(tags ?? "[]"); } catch { return false; }
+      try { parsed = JSON.parse(tags ?? "[]"); } catch { continue; }
       const by = Array.isArray(parsed) ? parsed.find((tag): tag is string => typeof tag === "string" && tag.startsWith(ANSWER_BY_TAG)) : undefined;
       const until = Date.parse(by?.slice(ANSWER_BY_TAG.length) ?? "");
-      return Array.isArray(parsed) && parsed.includes(RUNNER_PERMISSION_TAG) && Number.isFinite(until) && now <= until;
-    });
+      if (!Array.isArray(parsed) || !parsed.includes(RUNNER_PERMISSION_TAG) || !Number.isFinite(until) || !(now <= until)) continue;
+      // Handed on (handed-off, or done by handoff-and-complete): its chain decides, below.
+      if (state !== "handed-off" && state !== "done") return true;
+      handedOff.push(qitem_id);
+    }
+    if (handedOff.length === 0) return false;
+    // Follow the same newest, addressed successor as liveEnd. UNION makes cycles converge. An unrepresented
+    // handoff (including one off-host) is not proof of a decision, so it still holds until answer-by.
+    return db.prepare(`WITH RECURSIVE chain(qitem_id, state, handed_off_to, closure_reason) AS (
+      SELECT qitem_id, state, handed_off_to, closure_reason FROM queue_items
+        WHERE qitem_id IN (SELECT value FROM json_each(?))
+      UNION
+      SELECT next.qitem_id, next.state, next.handed_off_to, next.closure_reason FROM chain
+        JOIN queue_items next ON next.rowid = (
+          SELECT rowid FROM queue_items WHERE handed_off_from = chain.qitem_id AND destination_session = chain.handed_off_to
+          ORDER BY ts_created DESC, rowid DESC LIMIT 1)
+        WHERE chain.state = 'handed-off' OR (chain.state = 'done' AND chain.closure_reason = 'handed_off_to')
+    ) SELECT 1 FROM chain WHERE state IN ('pending','in-progress','blocked')
+      OR ((state = 'handed-off' OR (state = 'done' AND closure_reason = 'handed_off_to')) AND NOT EXISTS (
+        SELECT 1 FROM queue_items WHERE handed_off_from = chain.qitem_id AND destination_session = chain.handed_off_to))
+      LIMIT 1`).get(JSON.stringify(handedOff)) !== undefined;
   } catch { return false; }
 }

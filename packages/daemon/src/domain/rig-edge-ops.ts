@@ -2,7 +2,8 @@ import { isEscalationTargetRef } from "./escalation-target-ref.js";
 import type { RigRepository } from "./rig-repository.js";
 import type { Edge, NodeWithBinding } from "./types.js";
 import { VALID_EDGE_KINDS } from "./rigspec-schema.js";
-import { defaultResolveOrchestrator, resolveRigRepresentative } from "./queue-owner.js";
+import { resolveRigRepresentative } from "./queue-owner.js";
+import { resolveEscalationOwner } from "./escalation-owner.js";
 
 /** Edge-only mutations: no node, binding, session or snapshot writes. */
 const LAUNCH_DEPENDENCY_KINDS = new Set(["delegates_to", "spawned_by"]);
@@ -39,7 +40,7 @@ export interface EdgeOpSuccess {
 
 /** What a delegates_to change moved, as the queue's own resolvers read it before and after. */
 export interface RoutingChange {
-  /** The target seat's orchestrator: where its stuck-row findings and recovery go. */
+  /** The topology-selected recovery owner. Null retains the stuck sweep's existing fallback. */
   orchestrator?: { seat: string; from: string | null; to: string | null };
   /** The rig's representative: where a person's Slack message in the rig's mapped channel goes, unless that channel
    *  names an inbound seat. Null is none. */
@@ -91,7 +92,7 @@ function routingView(repo: RigRepository, rigName: string, targetNodeId: string)
     .get(targetNodeId) as { session_name: string } | undefined)?.session_name ?? null;
   return {
     seat,
-    orchestrator: seat ? defaultResolveOrchestrator(repo.db, seat) : null,
+    orchestrator: seat ? resolveEscalationOwner(repo.db, seat).owner : null,
     representative: resolveRigRepresentative(repo.db, rigName),
   };
 }

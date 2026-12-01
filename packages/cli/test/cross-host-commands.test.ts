@@ -526,6 +526,43 @@ describe("ps --host (cross-host short-circuit)", () => {
     expect(process.exitCode).toBe(1);
   });
 
+  // A remote `rig ps --nodes` that couldn't read one rig exits 3 and prints the rest: that partial result is forwarded
+  // with exit 3, as a local partial read does, whichever way its stderr warning gets classified.
+  const PARTIAL_STDOUT = '{"entries":[{"canonicalSessionName":"dev-impl@alpha"}],"totalNodes":1,"truncated":false,"skippedRigs":[{"rigId":"rB","rigName":"beta","error":"HTTP 503"}]}\n';
+  const PARTIAL_STDERR = 'Warning: failed to fetch nodes for rig "beta" (HTTP 503). List rigs with: rig ps\n';
+  it.each(["remote-command-failed", "remote-daemon-unreachable"] as const)("--nodes: a remote partial read (exit 3, %s) is forwarded with exit 3", async (failedStep) => {
+    const cmd = psCommand(psDeps({
+      run: async () => ({ ok: false, failedStep, stdout: PARTIAL_STDOUT, stderr: PARTIAL_STDERR, remoteExitCode: 3 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--nodes", "-A", "--json"], { from: "user" });
+    expect(captured.stdoutWrites.join("")).toBe(PARTIAL_STDOUT);
+    expect(captured.stdoutLines.join("\n")).not.toContain("cross_host");
+    expect(captured.stderrWrites.join("")).toBe(PARTIAL_STDERR);
+    expect(process.exitCode).toBe(3);
+  });
+
+  it("--nodes: a remote partial read is forwarded in human output too, with exit 3", async () => {
+    const cmd = psCommand(psDeps({
+      run: async () => ({ ok: false, failedStep: "remote-command-failed", stdout: "RIG  SESSION\nalpha  dev-impl@alpha\n", stderr: PARTIAL_STDERR, remoteExitCode: 3 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--nodes", "-A"], { from: "user" });
+    expect(captured.stdoutLines.join("\n")).toContain("[via host=vm-a");
+    expect(captured.stdoutWrites.join("")).toContain("dev-impl@alpha");
+    expect(captured.stderrWrites.join("")).toBe(PARTIAL_STDERR);
+    expect(captured.stderrLines.join("\n")).not.toContain("remote rig command on host=vm-a failed");
+    expect(process.exitCode).toBe(3);
+  });
+
+  it("--nodes: any other remote failure (exit 2) keeps the cross-host error and exit 1", async () => {
+    const cmd = psCommand(psDeps({
+      run: async () => ({ ok: false, failedStep: "remote-command-failed", stdout: "", stderr: "Failed to fetch rig list (HTTP 503)", remoteExitCode: 2 }),
+    }));
+    await cmd.parseAsync(["--host", "vm-a", "--nodes", "-A", "--json"], { from: "user" });
+    expect(captured.stdoutLines.join("\n")).toContain('"ok":false');
+    expect(captured.stdoutWrites.join("")).toBe("");
+    expect(process.exitCode).toBe(1);
+  });
+
   it("unknown host id surfaces friendly error with discoverability hint", async () => {
     const cmd = psCommand(psDeps());
     await cmd.parseAsync(["--host", "vm-bogus"], { from: "user" });

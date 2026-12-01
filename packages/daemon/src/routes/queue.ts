@@ -1,3 +1,4 @@
+import { shellQuote } from "../adapters/shell-quote.js";
 import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { Hono, type Context } from "hono";
@@ -16,8 +17,8 @@ import type { QueueItem, QueueCreateInput } from "../domain/queue-repository.js"
 import { NO_TIMED_BACKSTOP } from "../domain/queue-waiting.js";
 import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.js";
 import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient } from "./require-sender-identity.js";
-import { conversationIssuedAddress, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
-  routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
+import { conversationIssuedAddress, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
+  RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
 import { hostname as osHostname } from "node:os";
 import type { InboxHandler } from "../domain/inbox-handler.js";
 import { InboxHandlerError } from "../domain/inbox-handler.js";
@@ -36,6 +37,8 @@ import {
   deriveRole,
   deriveWorkCandidates,
   listProjectMissions,
+  resolveWorkNodeDirs,
+  tagValues,
   evaluateCreateScope,
   skippedCreateScopeAdvisory,
   toCreateScopeAdvisory,
@@ -45,7 +48,7 @@ import {
   type RoleOrientation,
 } from "../domain/current-work.js";
 import { listProjects, namesProject, projectCatalogPaths, projectIds as projectIdsOf } from "../domain/workspace/project-read.js";
-import { inferCatalogProject, ProjectReadError, readProjectCatalog, rigFromSession, selectCatalogProject } from "../domain/workspace/project-catalog.js";
+import { catalogRigClaims, inferCatalogProject, ProjectReadError, readProjectCatalog, rigFromSession, selectCatalogProject } from "../domain/workspace/project-catalog.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 import type { WhoamiService } from "../domain/whoami-service.js";
 import type Database from "better-sqlite3";
@@ -73,6 +76,7 @@ import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
 // (same class as mission-control's REMOTE_ACTION_TIMEOUT_MS). remoteJsonRequest
 // never hangs — a timeout surfaces as a structured host-named failure.
 const QUEUE_FORWARD_TIMEOUT_MS = 10_000;
+const EARLY_START_PARK_WARNING = "An older receiving daemon may save this row as pending, where the owner or scheduler can start work early.";
 /** OPR.0.7.0.12 — held and next rows listed in a refocus packet; past this the packet says the list was cut. */
 const WORK_CANDIDATE_LIST_LIMIT = 50;
 /** Private request opt-in for CLI diagnostics; its response acknowledgement is never forwarded. */
@@ -84,6 +88,33 @@ const LIST_LIMIT_HEADER = "X-OpenRig-Limit";
 const LIST_TRUNCATED_HEADER = "X-OpenRig-Truncated";
 /** QueueRepository's default for list and listAttention, applied here so the route can read one row past it. */
 const LIST_DEFAULT_LIMIT = 100;
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unconfirmedParkWarning(state: unknown, extraMessage?: string): Record<string, unknown> {
+  const messages: string[] = [];
+  if (state === "pending") {
+    messages.push("The row is live and may start early.", EARLY_START_PARK_WARNING, "This request suppresses only the direct nudge.");
+  } else if (state === "blocked") {
+    messages.push("The row is blocked, but the requested blocker or timer is not confirmed.");
+  } else if (state === "in-progress") {
+    messages.push("The row is live and has already been claimed.");
+  } else if (typeof state === "string" && ["done", "failed", "denied", "canceled", "handed-off"].includes(state)) {
+    messages.push(`The row exists in state ${state}; the park was not confirmed.`);
+  }
+  if (extraMessage) messages.unshift(extraMessage);
+  if (messages.length === 0) messages.push("The receiving daemon did not confirm the requested blocker and timer.");
+  return { code: "qitem_park_not_confirmed", message: [...new Set(messages)].join(" ") };
+}
+
+function rowConfirmsPark(row: Record<string, unknown>, blockedOn: string | null, wakeAfterSeconds: number | null): boolean {
+  if (row.state !== "blocked" || (row.blockedOn ?? null) !== blockedOn) return false;
+  // The forwarded row exposes a next backstop, not proof that this request's
+  // live one-shot timer is armed.
+  return wakeAfterSeconds === null;
+}
 
 // OPR.0.4.6.MH3 D-4 (FR-2/R2a): the cross-host provenance shape appended to a
 // FORWARDED body's tags — a marker (`cross-host`) + the forwarding daemon's
@@ -327,6 +358,22 @@ export function queueRoutes(): Hono {
       message: `No wake is set for this park: nothing wakes ${item.destinationSession} on a timer while ${item.qitemId} waits on ${item.blockedOn}. To add one, park it again with --wake-after <duration> (or --wake-watchdog <job-id>). When ${item.blockedOn} clears, rig queue resolve ${item.qitemId} --decision <evidence> unparks it.`,
     };
   }
+  /** A note added to another agent seat's open row is recorded in its history, and it doesn't wake that seat. When the
+   *  owner needs it now, a message or a row of its own reaches them, so the reply says so to whoever wrote the note. It
+   *  speaks only about the row's owner: a wait another seat has parked on this row still wakes that seat. Context, not a
+   *  refusal: the note stands, and since it's already written, a read that fails here leaves the reply without the advice
+   *  rather than reporting the note as failed. */
+  function noteWithoutWakeAdvisory(repo: QueueRepository, item: QueueItem, actorSession: string) {
+    let owner: string | null;
+    try { owner = repo.noteLeavesOwnerUnwoken(item.qitemId, actorSession); } catch { return null; }
+    if (!owner) return null;
+    return {
+      code: "note_without_wake",
+      qitemId: item.qitemId,
+      owner,
+      message: `Recorded on ${item.qitemId}'s history. This note does not wake ${owner}. If they need it now, send them a message or create a queue item addressed to them: rig send ${owner} "<message>", or rig queue create --destination ${owner} --summary "<what they need>" --body-file <file>.`,
+    };
+  }
   /** A summary or evidence ref the update asked for but the stored row doesn't carry (a blank one, which isn't stored
    *  because it would erase what the row has, or one the repository couldn't write): read from the stored row, so the
    *  caller is told whatever the reason. */
@@ -400,10 +447,24 @@ export function queueRoutes(): Hono {
   function createInputRefusal(
     c: { get: (key: string) => unknown; json: (body: unknown, status?: number) => Response },
     sourceSession: string,
-    body: { destinationSession?: string; body?: string; targetRepo?: string | null },
+    body: { destinationSession?: string; body?: string; targetRepo?: string | null; blockedOn?: unknown; wakeAfterSeconds?: unknown },
   ): Response | null {
     if (!body.destinationSession) return c.json({ error: "destinationSession is required" }, 400);
     if (!body.body) return c.json({ error: "body is required" }, 400);
+    if (body.blockedOn !== undefined && body.blockedOn !== null && typeof body.blockedOn !== "string") {
+      return c.json({ error: "invalid_blocked_on", field: "blockedOn", message: "blockedOn must be a string when supplied." }, 400);
+    }
+    if (typeof body.blockedOn === "string" && body.blockedOn.trim().length === 0) {
+      return c.json({ error: "invalid_blocked_on", field: "blockedOn", message: "blockedOn must not be blank." }, 400);
+    }
+    if (body.wakeAfterSeconds !== undefined && body.wakeAfterSeconds !== null
+      && (typeof body.wakeAfterSeconds !== "number" || !Number.isInteger(body.wakeAfterSeconds) || body.wakeAfterSeconds <= 0)) {
+      return c.json({
+        error: "wake_after_invalid",
+        field: "wakeAfterSeconds",
+        message: "wakeAfterSeconds must be a positive integer.",
+      }, 400);
+    }
     if (body.targetRepo) {
       const validation = validateTargetRepo(c, sourceSession, body.targetRepo);
       if (!validation.ok) return c.json({ error: validation.error, message: validation.message, ...(validation.meta ?? {}) }, 400);
@@ -426,6 +487,7 @@ export function queueRoutes(): Hono {
         : err.code === "reopen_not_applicable" ? 400
         : err.code === "claim_destination_mismatch" ? 403
         : err.code === "qitem_not_claimable" ? 409
+        : err.code === "qitem_fenced" ? 409
         : err.code === "qitem_not_in_progress" ? 409
         : err.code === "qitem_already_terminal" ? 409
         : err.code === "relayed_answer_refused" ? 409
@@ -449,6 +511,7 @@ export function queueRoutes(): Hono {
         : err.code === "reply_to_requires_update" ? 400
         : err.code === "reply_to_not_found" ? 400
         : err.code === "invalid_human_questions" ? 400
+        : err.code === "late_answer_refused" ? 400
         // OPR.0.4.6.WF3 FR-6: the frontier close-path guard — operator
         // misuse of a queue verb on a live workflow packet; structured
         // 400 with the what/why/fix message, never a 500.
@@ -637,6 +700,7 @@ export function queueRoutes(): Hono {
       toSession: string;
       body?: string;
       transitionNote?: string;
+      resolution?: string;
       priority?: QueuePriority;
       tier?: string;
       tags?: string[];
@@ -727,6 +791,7 @@ export function queueRoutes(): Hono {
         closureTarget: closeTarget,
         terminalState,
         transitionNote: body.transitionNote,
+        resolution: body.resolution,
         identityProvenance: body.identityProvenance ?? null,
         claimedAtBeforeForward: source.claimedAt ?? null,
         successorQitemId: successorId,
@@ -836,6 +901,8 @@ export function queueRoutes(): Hono {
       tier?: string;
       tags?: string[];
       expiresAt?: string;
+      blockedOn?: unknown;
+      wakeAfterSeconds?: number;
       chainOfRecord?: string[];
       targetRepo?: string;
       humanIntent?: "decision" | "update" | null;
@@ -843,6 +910,7 @@ export function queueRoutes(): Hono {
       humanDetail?: string | null;
       replyTo?: string | null;
       humanQuestions?: HumanQuestion[] | null; // shape validated by the repository (invalid_human_questions)
+      lateAnswerRecipient?: unknown; // supplied by the authenticated local MCP adapter from its grant
       summary?: string | null;
       evidenceRef?: string | null;
       nudge?: boolean;
@@ -909,6 +977,15 @@ export function queueRoutes(): Hono {
     // branch is a no-op without hostId).
     const refusal = createInputRefusal(c, sourceSession, body);
     if (refusal) return refusal;
+    const recorded = resolveRecordedIdentity(c, identity);
+    const lateAnswerRecipient = body.lateAnswerRecipient;
+    if (lateAnswerRecipient !== undefined && (recorded.identityPrincipal === null
+      || typeof lateAnswerRecipient !== "string" || !/^[a-z0-9][a-z0-9._-]*@external$/.test(lateAnswerRecipient)
+      || (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())))) {
+      return c.json({ error: "late_answer_refused", message: "A late answer needs an authenticated local caller with a registered person." }, 400);
+    }
+
+    const parkRequested = body.blockedOn != null || body.wakeAfterSeconds != null;
 
     // OPR.0.4.6.MH3 FR-2 (C1): cross-host CREATE. A registered remote host id
     // forwards the write to that host's daemon; the qitem lives in the origin
@@ -929,6 +1006,9 @@ export function queueRoutes(): Hono {
       const { hostId: _dropped, returnRoute: _route, returnRouteBasis: _basis, ...rest } = body;
       const forwardBody: Record<string, unknown> = {
         ...rest,
+        // An older receiving daemon may ignore park fields. Suppress its ordinary
+        // create nudge so a requested park never wakes the owner immediately.
+        ...(parkRequested ? { nudge: false } : {}),
         ...(route && carried ? { returnRoute: carried, returnRouteBasis: route.basis } : {}),
         qitemId: mintedId,
         // 51-09 incr 4a — stamp-at-FORWARD: this forwarding daemon is the origin,
@@ -944,26 +1024,71 @@ export function queueRoutes(): Hono {
       const skippedScope = skippedCreateScopeAdvisory(body.tags);
       const payload = fwd.payload;
       // A same-id retry returns the row the receiver already stored: say the route wasn't carried only when it has none.
-      const returnedRoute = payload !== null && typeof payload === "object" && !Array.isArray(payload)
-        && typeof (payload as { returnRoute?: unknown }).returnRoute === "string";
+      const returnedRoute = isObjectRecord(payload) && typeof payload.returnRoute === "string";
       const added = [...(skippedScope ? [toCreateScopeAdvisory(skippedScope)] : []),
         ...(routeNotCarried && !returnedRoute ? [{ code: RETURN_ROUTE_NOT_CARRIED, message: routeNotCarried }] : [])];
-      if (!added.length || payload === null || typeof payload !== "object" || Array.isArray(payload))
-        return c.json(payload, fwd.status as 200);
-      const objectPayload = payload as Record<string, unknown>;
-      const existingAdvisories = Array.isArray(objectPayload.advisories) ? objectPayload.advisories : [];
-      return c.json({ ...objectPayload, advisories: [...existingAdvisories, ...added] }, fwd.status as 200);
+      if (!parkRequested) {
+        if (!isObjectRecord(payload)) return c.json(payload, fwd.status as 200);
+        const { parkWarning: _parkWarning, ...ordinaryCreate } = payload;
+        const existingAdvisories = Array.isArray(ordinaryCreate.advisories) ? ordinaryCreate.advisories : [];
+        return added.length
+          ? c.json({ ...ordinaryCreate, advisories: [...existingAdvisories, ...added] }, fwd.status as 200)
+          : c.json(ordinaryCreate, fwd.status as 200);
+      }
+
+      const responseStatus = (fwd.status === 204 ? 200 : fwd.status) as 200;
+      if (!isObjectRecord(payload)) return c.json(payload, responseStatus);
+      const outputRow = payload;
+      const existingAdvisories = Array.isArray(outputRow.advisories) ? outputRow.advisories : [];
+      const requestedBlocker = typeof body.blockedOn === "string" ? body.blockedOn : null;
+      const requestedWakeAfter = typeof body.wakeAfterSeconds === "number" ? body.wakeAfterSeconds : null;
+      const receivedParkWarning = isObjectRecord(outputRow.parkWarning) ? outputRow.parkWarning : undefined;
+      const hasParkWarning = Object.prototype.hasOwnProperty.call(outputRow, "parkWarning");
+      const malformedParkWarning = hasParkWarning && outputRow.parkWarning !== null && !isObjectRecord(outputRow.parkWarning);
+      const bodyNotSaved = isObjectRecord(outputRow.createWarning) && outputRow.createWarning.code === "qitem_body_not_saved";
+      const hasDirectConfirmation = !bodyNotSaved && !malformedParkWarning && hasParkWarning
+        && outputRow.parkWarning === null
+        && rowConfirmsPark(outputRow, requestedBlocker, null);
+      const parkConfirmed = !bodyNotSaved && !malformedParkWarning
+        && (rowConfirmsPark(outputRow, requestedBlocker, requestedWakeAfter) || hasDirectConfirmation);
+      const timerUnconfirmed = requestedWakeAfter !== null
+        && rowConfirmsPark(outputRow, requestedBlocker, null)
+        && !parkConfirmed;
+      const extraWarning = [
+        bodyNotSaved ? "The supplied body was not saved. The requested park is not confirmed." : "",
+        timerUnconfirmed ? "The requested timer is not confirmed by the receiving daemon." : "",
+      ].filter(Boolean).join(" ");
+      const parkWarning = receivedParkWarning ?? (parkConfirmed ? undefined : unconfirmedParkWarning(
+        outputRow.state,
+        extraWarning || undefined,
+      ));
+      return c.json({
+        ...outputRow,
+        ...(parkWarning ? { parkWarning } : { parkWarning: null }),
+        ...(added.length ? { advisories: [...existingAdvisories, ...added] } : {}),
+      }, responseStatus);
     }
 
     try {
       const fence = classificationRefusal(c, sourceSession, body.classificationBinding);
       if (fence) return fence;
-      // Work a seat gives out as a new row keeps the route of the one routed row it holds, so its prompts still reach the
+      // Work a seat gives out as a new row keeps the route of the routed work it holds, so its prompts still reach the
       // person's conversation (return-route.ts). A route named here, or none at all, is unchanged.
+      const repo = getRepo(c); const db = repo.db;
+      // A person's conversation: an address OpenRig issued, or one that named itself as its work's route and is no seat
+      // (QueueRepository's own reading, as the stuck sweep uses). Its own address is the person's route.
+      const isConversation = (address: string) => repo.isIssuedConversation(address) || repo.isSelfRoutedConversation(address);
       if (requestedRoute === undefined && !route) {
-        const inherited = inheritedReturnRoute(getRepo(c).db, sourceSession, body.destinationSession!);
+        const inherited = inheritedReturnRoute(db, sourceSession, body.destinationSession!, isConversation(sourceSession));
         if (inherited) route = { address: inherited, basis: "inherited" };
       }
+      // A seat that names its own address (`self`, or itself by name) while it holds a person's conversation's work keeps it,
+      // as named: that may be the person's choice. The create says whose route it isn't, so a seat that only wanted the
+      // result back can retire it with its receiver and create a replacement without one, asking for the result by handoff.
+      const ownAddressOver = route && route.address === sourceSession && !isConversation(sourceSession)
+        ? inheritedReturnRoute(db, sourceSession, body.destinationSession!, false) : null;
+      const personRouteNotTaken = ownAddressOver && isConversation(ownAddressOver) ? ownAddressOver : null;
+      let created: boolean | undefined;
       const item = await getRepo(c).create({
         qitemId: createId,
         sourceSession,
@@ -973,6 +1098,8 @@ export function queueRoutes(): Hono {
         tier: body.tier,
         tags: withRouteNotCarriedTag(body.tags, routeNotKept),
         expiresAt: body.expiresAt,
+        blockedOn: typeof body.blockedOn === "string" ? body.blockedOn : undefined,
+        wakeAfterSeconds: body.wakeAfterSeconds,
         chainOfRecord: body.chainOfRecord,
         targetRepo: body.targetRepo,
         humanIntent: body.humanIntent,
@@ -984,14 +1111,64 @@ export function queueRoutes(): Hono {
         evidenceRef: body.evidenceRef,
         evidenceRefRoots: evidenceRefRootsFrom(c),
         nudge: (body as { nudge?: boolean }).nudge,
-        ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
+        ...recorded, // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
+        ...(typeof lateAnswerRecipient === "string" ? { lateAnswerRecipient } : {}),
         ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
-      });
-      const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, item.tags) : null;
-      const advisories = [destinationAdvisory(c, item.destinationSession), sharedChannelAskAdvisory(item.destinationSession, body.humanIntent), scopeAdvisory,
+      }, undefined, (value) => { created = value; });
+      // Response metadata only: CLI row JSON and same-id retry behavior stay unchanged.
+      if (created !== undefined) c.header("X-OpenRig-Queue-Created", created ? "1" : "0");
+      let responseItem = item;
+      let parkWarning: Record<string, unknown> | undefined = item.parkWarning;
+      let parkConfirmed = false;
+      if (parkRequested) {
+        try {
+          const snapshot = getRepo(c).getParkSnapshot(item.qitemId);
+          if (snapshot.item) {
+            responseItem = {
+              ...snapshot.item,
+              ...(item.createWarning ? { createWarning: item.createWarning } : {}),
+              ...(item.parkWarning ? { parkWarning: item.parkWarning } : {}),
+            };
+            const requestedBlocker = typeof body.blockedOn === "string" ? body.blockedOn : null;
+            // Only a live one-shot timer confirms --wake-after: a re-park can replace it with a repeating timer
+            // (owned by the stuck sweep) on the same blocker and interval before this snapshot.
+            const timerConfirmed = body.wakeAfterSeconds == null
+              || (snapshot.wake?.kind === "timer" && snapshot.wake.live && snapshot.wake.recoveryOwner === undefined
+                && snapshot.wake.intervalSeconds === body.wakeAfterSeconds);
+            parkConfirmed = item.createWarning?.code !== "qitem_body_not_saved"
+              && responseItem.state === "blocked"
+              && responseItem.blockedOn === requestedBlocker
+              && timerConfirmed;
+            if (!parkConfirmed && !parkWarning) parkWarning = unconfirmedParkWarning(responseItem.state);
+          } else if (!parkWarning) {
+            parkWarning = {
+              code: "qitem_park_not_confirmed",
+              message: "The row was created, but the daemon could not read its current park status. Check this row by its ID before retrying.",
+            };
+          }
+        } catch {
+          // The write already committed. A failed read adds a warning and never repeats the create.
+          parkWarning ??= {
+            code: "qitem_park_not_confirmed",
+            message: "The row was created, but the daemon could not read its current park status. Check this row by its ID before retrying.",
+          };
+        }
+      }
+      const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
+      const advisories = [destinationAdvisory(c, responseItem.destinationSession), sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
+        parkRequested ? parkWithoutWakeAdvisory(responseItem) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
-        routeNotKept && !item.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null].filter(Boolean);
-      return c.json({ ...item, ...(advisories.length ? { advisories } : {}) }, 201);
+        routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
+        personRouteNotTaken && responseItem.returnRoute === sourceSession
+          ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null].filter(Boolean);
+      // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
+      const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);
+      return c.json({
+        ...responseItem,
+        ...(lateAnswer ? { lateAnswer } : {}),
+        ...(parkRequested ? { parkWarning: parkConfirmed && !parkWarning ? null : parkWarning } : {}),
+        ...(advisories.length ? { advisories } : {}),
+      }, 201);
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -1215,11 +1392,29 @@ export function queueRoutes(): Hono {
         evidenceRefRoots: evidenceRefRootsFrom(c),
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
       });
-      const advisories = [body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null, ...unstoredAdvisories(body, item)]
+      const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
+      const advisories = [body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
+        noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item)]
         .filter((advisory) => advisory !== null);
-      return c.json({ ...item, ...(advisories.length > 0 ? { advisories } : {}) });
+      const lateAnswer = getRepo(c).lateAnswerStatus(item);
+      return c.json({ ...item, ...(lateAnswer ? { lateAnswer } : {}), ...(advisories.length > 0 ? { advisories } : {}) });
     } catch (err) {
       return errorResponse(c, err);
+    }
+  });
+
+  // The MCP adapter writes this independently of the canceled read's signal.
+  app.post("/:qitemId/wait-stopped", async (c) => {
+    const identity = requireSenderIdentity(c, { verb: "record a stopped queue wait" });
+    if (!identity.ok) return identity.response;
+    const { identityPrincipal } = resolveRecordedIdentity(c, identity);
+    if (!identityPrincipal) return c.json({ error: "late_answer_refused", message: "An authenticated local caller must own this wait." }, 403);
+    const { recipient } = await c.req.json<{ recipient?: unknown }>().catch(() => ({ recipient: undefined }));
+    if (typeof recipient !== "string") return c.json({ error: "late_answer_refused", message: "The caller's registered recipient is required." }, 400);
+    try {
+      return c.json({ lateAnswer: getRepo(c).stopLateAnswerWait(c.req.param("qitemId"), identity.session, identityPrincipal, recipient) });
+    } catch (error) {
+      return errorResponse(c, error);
     }
   });
 
@@ -1356,6 +1551,7 @@ export function queueRoutes(): Hono {
       toSession?: string;
       body?: string;
       transitionNote?: string;
+      resolution?: string;
       priority?: QueuePriority;
       tier?: string;
       tags?: string[];
@@ -1382,7 +1578,9 @@ export function queueRoutes(): Hono {
       if (!validation.ok) return c.json({ error: validation.error, message: validation.message, ...(validation.meta ?? {}) }, 400);
     }
 
+    const resolution = typeof body.resolution === "string" ? body.resolution : undefined;
     const crossHostBody = {
+      resolution,
       fromSession,
       toSession: body.toSession,
       body: body.body,
@@ -1414,6 +1612,7 @@ export function queueRoutes(): Hono {
         toSession: body.toSession,
         body: body.body,
         transitionNote: body.transitionNote,
+        resolution,
         priority: body.priority,
         tier: body.tier,
         tags: body.tags,
@@ -1599,10 +1798,31 @@ export function queueRoutes(): Hono {
         } else workProject = unselected(error);
       }
     }
+    // A row that names a mission but no project is read in the one healthy catalog project this seat's rig is associated
+    // with (workspace.yaml `projects[].rigs`, the rule inferCatalogProject applies), labelled as inferred, never as the
+    // row's own declaration: the project the rig selects, or the only catalog entry when that entry lists this rig. Any
+    // other selection (an only entry that doesn't list the rig, the seat's folder, the only unclaimed entry), none, or an
+    // unhealthy entry keeps the configured root, as before.
+    const rigName = rigFromSession(session);
+    const rigProject = workProject && "root" in workProject && (workProject.selectedBy === "rig"
+      || (workProject.selectedBy === "single" && rigName && catalogPath
+        && catalogRigClaims(catalogPath).claims.get(workProject.id)?.includes(rigName))) ? workProject.id : null;
+    const rigProjectRoot = rigProject ? projectMissionsRoots.get(rigProject) : undefined;
+    const inferredRoot = rigProject && rigProjectRoot?.root && !rigProjectRoot.error ? rigProjectRoot.root : null;
     const currentWorkRoot: MissionsRootResolver = (row: CurrentWorkRow) => {
-      const projectIds = [...new Set((row.tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim()))
-        .filter((tag) => tag.startsWith("project:") && tag.slice("project:".length).trim())
-        .map((tag) => tag.slice("project:".length).trim()))];
+      const projectTags = (row.tags ?? []).flatMap((tag) => tag.split(",").map((part) => part.trim()))
+        .filter((tag) => tag.startsWith("project:"));
+      const projectIds = [...new Set(projectTags.map((tag) => tag.slice("project:".length).trim()).filter(Boolean))];
+      // It stands in for the row's own project, and the configured root could hold a mission of the same name: ambiguous,
+      // so a held or pending row's scope carries the label too.
+      if (projectTags.length === 0 && inferredRoot) {
+        // A row that resolves under the configured root today, and whose mission the inferred root doesn't hold, keeps
+        // the configured root, unlabelled as before: two roots in a fixed order, never a search for the mission.
+        const missions = tagValues(row.tags ?? [], "mission:");
+        if (missionsRoot && missions.length === 1 && resolveWorkNodeDirs(inferredRoot, missions[0]!).length === 0
+          && resolveWorkNodeDirs(missionsRoot, missions[0]!).length === 1) return { root: missionsRoot };
+        return { root: inferredRoot, reason: `project ${rigProject} inferred from this seat's rig; the row names no project; add project:<id> to the row to name it`, ambiguous: true };
+      }
       if (projectIds.length === 0) return { root: missionsRoot };
       // Whether another root could hold a same-named mission when the configured root stands in for the row's project:
       // an unreadable catalogue can't say, and a readable one can only if it lists project roots. With no catalogue
@@ -1975,7 +2195,7 @@ export function queueRoutes(): Hono {
   app.get("/:qitemId/transitions", (c) => {
     const qitemId = c.req.param("qitemId");
     const repo = getRepo(c);
-    if (!repo.getById(qitemId)) return c.json({ error: "qitem_not_found" }, 404);
+    if (!repo.getById(qitemId, { waiting: false })) return c.json({ error: "qitem_not_found" }, 404);
     return c.json(repo.listTransitions(qitemId));
   });
 
@@ -1995,8 +2215,13 @@ export function queueRoutes(): Hono {
     // The owner notification level is what the Slack selector keys on: a registered person who
     // is also a seat with a pane is pane-bound, yet the gateway may still post the row to them.
     const closing = repo.closingTransition(qitemId, item.state);
+    const lateAnswer = repo.lateAnswerStatus(item);
+    const notes = repo.notesSinceClaim(item);
+    const transfer = repo.transferFence(qitemId);
     return c.json({
       ...item,
+      ...(transfer ? { transfer } : {}),
+      ...(lateAnswer ? { lateAnswer } : {}),
       ...(waited ? { waited } : {}),
       // #2446: what a settling Mission Control act can be guarded with (expectedRevision).
       decisionRevision: repo.decisionRevision(item),
@@ -2004,6 +2229,10 @@ export function queueRoutes(): Hono {
       // Only this daemon's rows are read: an answer another host holds isn't in them, so empty isn't proof of none.
       answers: repo.answersForAsk(qitemId),
       answersFrom: "this-daemon",
+      ...(notes ? { notesSinceClaim: {
+        ...notes,
+        transitionsCommand: `rig queue transitions ${shellQuote(qitemId)} --full`,
+      } } : {}),
       // A closed row's outcome (its note and reason) lives only in the transition log; omitted while the row is open.
       ...(closing ? { closingTransition: {
         transitionId: closing.transitionId,
