@@ -1103,9 +1103,13 @@ setting to set or clear) and what is `unknown`.
   running since before OpenRig recorded launches still finds its installation's launcher after an update. An explicit
   executable isn't looked up. A wrapper's own choice of Claude is kept. When only the file Claude runs can be found (no
   launcher), the relaunch runs that same file, and the plan says an update can't be seen.
+  A custom wrapper's `--version` answer is a prediction of the Claude it will select. It's asked in the seat's
+  environment (the running Claude's, as the OS reads it). When that can't be read, the wrapper's selection is unknown,
+  so its answer can't make a restart `nothing_to_change`.
 - **Observed after:** what the replacement's own launch recorded. The target's version is credited to it only when the
-  target was unchanged between reading its version and the launch, and the OS names that file for the replacement
-  (or the target is a custom wrapper, which runs another file by design).
+  target was unchanged between reading its version and the launch, and the OS names that file for the replacement.
+  Behind a custom wrapper, it's the version of the file the OS names for the replacement, unchanged since it started;
+  otherwise unknown, never the wrapper's prediction.
 
 **What is kept.** The relaunch resumes the exact conversation ID, never `--continue`, a fork or a fresh start. Claude's
 own rotation of the ID is accepted only when the replacement's own first hook recorded it. The running options are

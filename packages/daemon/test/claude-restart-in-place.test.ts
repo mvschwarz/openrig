@@ -86,6 +86,10 @@ interface WorldOptions {
   cwd?: { claude?: string; shell?: string };
   /** The target's version can't be read. */
   versionUnreadable?: boolean;
+  /** The running Claude's environment as the OS reads it; null: unreadable. Default: readable, empty. */
+  seatEnv?: Record<string, string> | null;
+  /** What a file answers to --version when asked in the seat's environment, where that differs from `versions`. */
+  versionsInSeatEnv?: Record<string, string>;
   /** #3766 slice 03: what the running Claude's launch recorded (for the verified process unless `pid` says otherwise). */
   launchRecord?: Partial<ClaudeLaunchRecord>;
   /** What each launcher selects now (default: itself, not a script). */
@@ -301,7 +305,10 @@ function world(options: WorldOptions = {}) {
     },
     launcherTarget: (launcher) => (options.realLauncher ? realTarget(launcher)
       : options.launcherNow && launcher in options.launcherNow ? options.launcherNow[launcher]! : { target: launcher, customScript: false }),
-    readVersion: async (executable) => (versionReads++, options.versionUnreadable ? null : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
+    readVersion: async (executable, env) => (versionReads++, options.versionUnreadable ? null
+      : env && options.versionsInSeatEnv && executable in options.versionsInSeatEnv ? options.versionsInSeatEnv[executable]!
+      : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
+    readEnvironment: async () => (options.seatEnv === null ? null : options.seatEnv ?? {}),
     statFile: () => options.targetCtimeMs === null ? null
       : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: (options.targetReplacedAtLaunch && relaunched) || (options.targetReplacedDuringRunRead && versionReads >= 2) ? 8 : 7, size: 100 },
     authReference: () => ({ label: authLabel, kind: "subscription_token" }),
@@ -530,19 +537,49 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(w.builds).toEqual([]);
   });
 
+  // The fixed-wrapper control: asked in the seat's environment, a wrapper that keeps its Claude is nothing to change.
   it("a custom wrapper that keeps its version: its choice is kept, nothing to change, and no update is claimed", async () => {
     const WRAPPER = "/home/u/bin/claude";
     const w = world({ launchRecord: { launcher: WRAPPER, executable: WRAPPER }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
-      versions: { [WRAPPER]: "2.1.300", [CLAUDE]: "2.1.301" } });
+      versions: { [WRAPPER]: "2.1.300", [CLAUDE]: "2.1.300" } });
     const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
     expect(plan).toMatchObject({ launcher: { launcher: WRAPPER, target: WRAPPER, customScript: true, detail: expect.stringContaining("custom launcher script") },
-      versions: { runningBefore: { value: "2.1.300" }, target: { executable: WRAPPER, value: "2.1.300" } }, change: { applies: false, reasons: [] } });
+      versions: { runningBefore: { value: "2.1.300" }, target: { executable: WRAPPER, value: "2.1.300", detail: expect.stringContaining("in the seat's environment") } },
+      change: { applies: false, reasons: [], unknown: [] } });
     expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change" });
-    // Restarted anyway, it runs the wrapper, not a Claude behind it.
+    // Restarted anyway, it runs the wrapper, not a Claude behind it; the after-version is the replacement's own file's.
     const anyway = await planThenRun(w, { restartAnyway: true });
-    expect(anyway).toMatchObject({ outcome: "restarted", versions: { observedAfter: { value: "2.1.300",
-      detail: expect.stringContaining("The file stamped is the custom launcher script") } } });
+    expect(anyway).toMatchObject({ outcome: "restarted", versions: { observedAfter: { executable: CLAUDE, value: "2.1.300",
+      detail: expect.stringContaining("the file the OS names for the replacement") } } });
     expect(w.builds[0]!.executable).toBe(WRAPPER);
+  });
+
+  // The maintainer's item 4: a wrapper's --version answer is a prediction, not what ran.
+  it("a wrapper whose selected Claude is replaced between the probe and the launch: the after-version is the replacement file's, not the prediction", async () => {
+    const WRAPPER = "/home/u/bin/claude", SELECTED = "/opt/claude/current/claude";
+    // The probe asks the wrapper (2.1.300, from the Claude it selected then); by the launch, that file holds 2.1.301.
+    const w = world({ launchRecord: { launcher: WRAPPER, executable: WRAPPER, version: "2.1.299" }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      versions: { [WRAPPER]: "2.1.300", [SELECTED]: "2.1.301" }, replacementExecutable: SELECTED });
+    const result = await planThenRun(w) as Record<string, any>;
+    expect(result).toMatchObject({ outcome: "restarted", versions: { target: { value: "2.1.300" },
+      observedAfter: { executable: SELECTED, value: "2.1.301", detail: expect.stringContaining("predicted 2.1.300") } } });
+    expect(w.launchRecord()).toMatchObject({ pid: 300, executable: WRAPPER, version: "2.1.301" });
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ versions: { observedAfter: { value: "2.1.301" } } });
+  });
+
+  it("a wrapper that chooses by environment is asked in the seat's; with the seat's environment unread, its answer can't justify nothing to change", async () => {
+    const WRAPPER = "/home/u/bin/claude";
+    const base = { launchRecord: { launcher: WRAPPER, executable: WRAPPER, version: "2.1.300" }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      // In the daemon's environment it picks the Claude the seat already runs; in the seat's, a newer one.
+      versions: { [WRAPPER]: "2.1.300" }, versionsInSeatEnv: { [WRAPPER]: "2.1.301" } };
+    const seat = world({ ...base, seatEnv: { CLAUDE_CHANNEL: "latest" } });
+    expect(await seat.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ versions: { target: { value: "2.1.301" } },
+      change: { applies: true, reasons: [expect.stringContaining("2.1.300 → 2.1.301")] } });
+    const unread = world({ ...base, seatEnv: null });
+    const plan = await unread.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ versions: { target: { value: "2.1.300", detail: expect.stringContaining("the daemon's environment") } },
+      change: { applies: true, unknown: [expect.stringContaining("the Claude the custom launcher script selects in the seat's environment")] } });
+    expect(await planThenRun(unread)).toMatchObject({ outcome: "restarted" });
   });
 
   it("unreadable versions: no update is claimed before or after", async () => {
