@@ -112,6 +112,23 @@ OPENRIG_RELAY_INBOUND_TOKEN=sec_inbound_token_value
 - `replyRef`: Fixed-size opaque base64url token (`<= 4,096` characters for any supported ID lengths — `246`–`266` characters in protocol v1, hashing the canonical frozen `RelayReplyRefPayload` and binding `connectorHash`, `mode`, and optional `digest: true`) for actionable decisions; `null` for informational updates (and `null` at the top level of multi-item digests).
 - `items`: Present when `outcome` is `"digest"`. Array of objects with `qitemId`, `notificationKey`, `summary`, optional `body`, and per-item `replyRef` (or `null`).
 
+### Rolling upgrades and rollback
+
+A release without these fields checks every pending envelope against a closed key
+list, so it cannot read an envelope frozen with `qitemId` and `notificationKey`, even
+though the fields are optional in protocol v1. If a rolling upgrade or a rollback
+lets such a release read the same pending deliveries, that connector's pull outbox
+answers `503 dispatch_buffer_unavailable` for its whole list (`Pending relay envelope
+for <deliveryId> is invalid: relay envelope has unknown key "qitemId"`), an
+acknowledgement of one of those deliveries answers the same `503`, and push refuses
+each of them as an invalid envelope and keeps it pending. Let each connector's pending
+deliveries be acknowledged and drained before moving its daemon back to a release
+without these fields, and keep its bridge running while it drains. If a rollback has
+already stalled a connector, move its daemon forward again, let it drain, then roll
+back. Do not remove or rewrite the frozen envelopes to downgrade them. If an external
+bridge also validates outbound envelopes against a closed key list, update that bridge
+to accept the optional fields before upgrading the daemon.
+
 ### Pull Outbox Endpoints (`GET /api/gateway/relay/outbox` & `POST /api/gateway/relay/outbox/ack`)
 
 Both endpoints require a direct loopback TCP peer (`127.0.0.1/8` or `::1`), reject browser cross-origin headers (`403`), and authenticate the caller via `Authorization: Bearer <OPENRIG_RELAY_INBOUND_TOKEN>` (`401`). If the human registry, `DispatchBuffer` (`pendingStrict()`), or outbound `SeenStore` cannot be read, both return `503` (`human_registry_unavailable`, `dispatch_buffer_unavailable`, `seen_store_unavailable`, `queue_store_unavailable`, or `receipt_write_failed`) rather than returning an empty `deliveries` array.
