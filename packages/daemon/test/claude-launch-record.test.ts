@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { isCustomLauncherScript, isVersionFile, launcherTarget, parseClaudeLaunchRecord, resolveClaudeLauncher, runsUnchangedFile } from "../src/domain/claude-launch-record.js";
+import { isCustomLauncherScript, isRunningFileItself, isVersionFile, launcherTarget, parseClaudeLaunchRecord, resolveClaudeLauncher, runsUnchangedFile } from "../src/domain/claude-launch-record.js";
 import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
 
 const roots: string[] = [];
@@ -68,10 +68,35 @@ describe("resolveClaudeLauncher", () => {
   it("an absolute argv[0] is the launcher; a version-specific one, or only the OS's file, is no launcher, just the file", () => {
     expect(resolveClaudeLauncher({ argv: ["/home/u/.local/bin/claude"], env: null, cwd: null, executablePath: "/x" }).launcher).toBe("/home/u/.local/bin/claude");
     expect(resolveClaudeLauncher({ argv: ["/v/2.1.300", "--resume", "t"], env: null, cwd: null, executablePath: "/v/2.1.300" }))
-      .toMatchObject({ launcher: null, file: "/v/2.1.300", how: expect.stringContaining("version-specific") });
+      .toMatchObject({ launcher: null, file: "/v/2.1.300", how: expect.stringContaining("only the file it runs") });
     expect(resolveClaudeLauncher({ argv: ["claude"], env: { PATH: "/nonexistent" }, cwd: null, executablePath: "/v/2.1.300" }))
       .toMatchObject({ launcher: null, file: "/v/2.1.300", how: expect.stringContaining("not a launcher") });
     expect(resolveClaudeLauncher({ argv: ["claude"], env: null, cwd: null, executablePath: null })).toMatchObject({ launcher: null, file: null });
+  });
+
+  // The re-checks' shared must: "file, not launcher" decided by structure, not by a version-shaped name.
+  it("Homebrew's cask: its resolved file (named claude) run as argv[0] is the file, not a launcher; its bin link is the launcher", () => {
+    const t = tree();
+    const cask = t.file("Caskroom/claude-code/2.1.300/claude", "\x7fELF cask");
+    const link = t.link("bin/claude", cask);
+    expect(resolveClaudeLauncher({ argv: [cask, "--resume", "x"], env: null, cwd: null, executablePath: cask }))
+      .toMatchObject({ launcher: null, file: cask, how: expect.stringContaining("only the file it runs") });
+    expect(resolveClaudeLauncher({ argv: [link, "--resume", "x"], env: null, cwd: null, executablePath: cask })).toMatchObject({ launcher: link });
+    // The OS not naming the running file leaves it a launcher (the name backstop applies only to version files).
+    expect(resolveClaudeLauncher({ argv: [cask], env: null, cwd: null, executablePath: null })).toMatchObject({ launcher: cask });
+  });
+
+  it("the running file itself: plain, the OS's own file; never a symlink, a script, or another file", () => {
+    const t = tree();
+    const cask = t.file("Caskroom/claude-code/2.1.300/claude", "\x7fELF cask");
+    const other = t.file("opt/claude", "\x7fELF other");
+    const wrapper = t.file("wrap/claude", `#!/bin/sh\nexec ${cask} "$@"\n`);
+    expect(isRunningFileItself(cask, cask)).toBe(true);
+    expect(isRunningFileItself(t.link("bin/claude", cask), cask)).toBe(false);
+    expect(isRunningFileItself(wrapper, cask)).toBe(false);
+    expect(isRunningFileItself(other, cask)).toBe(false);
+    expect(isRunningFileItself(cask, null)).toBe(false);
+    expect(isRunningFileItself("/v/2.1.300", null), "the version-file name is a backstop").toBe(true);
   });
 
   it("a native version file is recognized by its name", () => {

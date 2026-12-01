@@ -540,7 +540,8 @@ export class ClaudeInPlaceRestart {
     let recorded: ClaudeLaunchRecord | null = null;
     try { recorded = this.deps.sessionRegistry.claudeLaunch(target.sessionId); } catch { /* unread: reconstructed */ }
     if (recorded && (recorded.pid !== process.pid || recorded.startedAt !== process.startedAt)) recorded = null;
-    // A record that names only a version-specific file has no launcher to keep (a record written before that rule).
+    // A record that names only a version-specific file has no launcher to keep (a backstop: every writer now records no
+    // launcher when only the running file is named).
     const launcher = recorded?.launcher && !isVersionFile(recorded.launcher) ? this.recordedLauncher(recorded)
       // A classic seat with no configured executable launched by typing a bare `claude`, so its shell's PATH lookup comes first.
       : await this.io.resolveLauncher({ pid: process.pid, argv, executablePath,

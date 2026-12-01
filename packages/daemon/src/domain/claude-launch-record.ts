@@ -71,6 +71,25 @@ export function isVersionFile(path: string): boolean {
   return /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(nodePath.basename(path));
 }
 
+/** A regular file that is neither a symlink nor a `#!` script: Claude itself, not something that selects it. */
+export function isPlainFile(path: string): boolean {
+  try { return fs.lstatSync(path).isFile() && !fileStartsWithShebang(path); } catch { return false; }
+}
+
+/**
+ * Whether a path a command line *names* is only the file the Claude process runs, not the installation's launcher:
+ * decided by structure. A named path that is the process's own running file (the OS names it) and is itself neither a
+ * symlink nor a script is the resolved file (a native version file, a Homebrew cask's
+ * `Caskroom/claude-code/<version>/claude`, a managed or kept-pane launch's realpath). A launcher selects such a file: a
+ * symlink (native, npm, Homebrew's bin link) or a wrapper script. The version-file name is a backstop for when the OS
+ * doesn't name the running file. A `claude` found by a PATH lookup is never judged by this: that lookup is the
+ * installation's own selection, and a plain file there is replaced in place by its updater (as npm's is).
+ */
+export function isRunningFileItself(path: string, executablePath: string | null, plainFile: (path: string) => boolean = isPlainFile): boolean {
+  if (isVersionFile(path)) return true;
+  return !!executablePath && samePath(path, executablePath) && plainFile(path);
+}
+
 export function samePath(a: string, b: string): boolean {
   try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return a === b; }
 }
@@ -112,8 +131,8 @@ export function resolveClaudeLauncher(input: { argv: readonly string[]; env: Rea
     return { launcher: argv1, file: null, how: `the script its runtime runs (${nodePath.basename(argv0)} ${argv1})` };
   }
   if (argv0 && nodePath.isAbsolute(argv0)) {
-    return isVersionFile(argv0)
-      ? { launcher: null, file: argv0, how: `its command line names only a version-specific file (${argv0}), not the installation's launcher` }
+    return isRunningFileItself(argv0, input.executablePath)
+      ? { launcher: null, file: argv0, how: `its command line names only the file it runs (${argv0}), not the installation's launcher` }
       : { launcher: argv0, file: null, how: "its command line names it" };
   }
   if (argv0 && !argv0.includes("/")) {

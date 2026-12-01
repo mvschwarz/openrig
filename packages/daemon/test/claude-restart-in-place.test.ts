@@ -15,11 +15,14 @@ import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { HarnessLaunchResult, NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { ClaudeLauncherEvidence, ClaudeRestartIo } from "../src/domain/claude-restart-in-place.js";
-import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
+import { isCustomLauncherScript, launcherTarget, resolveClaudeLauncher, type ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
+import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
 import type { OwnedSettingSelection } from "../src/domain/claude-restart-compose.js";
 
 const LSTART = "Mon Oct 12 21:00:00 2026";
 const LATER = "Mon Oct 12 21:05:00 2026";
+/** The start of each later relaunch's replacement, after the first's (pid 300 at LATER). */
+const LATER_STARTS = ["Mon Oct 12 21:10:00 2026", "Mon Oct 12 21:15:00 2026"];
 const TOKEN = "11111111-1111-4111-8111-111111111111";
 const ROTATED = "22222222-2222-4222-8222-222222222222";
 const OLD = "33333333-3333-4333-8333-333333333333";
@@ -85,6 +88,10 @@ interface WorldOptions {
   replacementExecutable?: string;
   /** The target file is replaced while the run reads its version (the second read): after the run's stamp, before its read. */
   targetReplacedDuringRunRead?: boolean;
+  /** The file the running Claude (and each replacement) runs, named as its argv[0] and by the OS (default CLAUDE). */
+  runningFile?: string;
+  /** The launcher is read from real files: the real reconstruction and launcher targets. */
+  realLauncher?: boolean;
 }
 
 const dbs: Database.Database[] = [];
@@ -145,6 +152,8 @@ function world(options: WorldOptions = {}) {
     { pid: 700, ppid: verified, pgid: verified, tpgid: verified, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: LSTART },
     { pid: 701, ppid: verified, pgid: verified, tpgid: verified, executableName: "node", command: "node /home/u/.claude/plugins/cache/tools/server.js --stdio", startedAt: LSTART },
   ] : [];
+  const asRunningFile = (row: NativeProcessRow): NativeProcessRow => !options.runningFile || row.executablePath !== CLAUDE ? row
+    : { ...row, executablePath: options.runningFile, command: row.command.replace(CLAUDE, options.runningFile) };
   let rows: NativeProcessRow[] = shape === "shell_backed"
     ? options.shim
       ? [shellRow(100, 200), claudeRow(200, 100, runningArgs), shimChild(201, 200), ...siblingRows]
@@ -152,6 +161,7 @@ function world(options: WorldOptions = {}) {
     : options.shim
       ? [claudeRow(100, 1, runningArgs), shimChild(101, 100), ...siblingRows]
       : [claudeRow(100, 1, runningArgs), ...claudeChildren, ...siblingRows];
+  rows = rows.map(asRunningFile);
   let authLabel = "team-sub";
   /** The Claude processes still running when each resume was dispatched. */
   const runningAtDispatch: number[][] = [];
@@ -164,10 +174,14 @@ function world(options: WorldOptions = {}) {
   const calls: string[] = [];
   const builds: Array<{ args: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
 
+  let relaunches = 0;
   const relaunch = () => {
-    const replacement = { ...(shape === "shell_backed" ? claudeRow(300, 100, ["--resume", TOKEN, ...runningOptions], LATER)
-      : claudeRow(300, 1, ["--resume", TOKEN, ...runningOptions], LATER)), ...(options.replacementExecutable ? { executablePath: options.replacementExecutable } : {}) };
-    rows = [...(shape === "shell_backed" ? [shellRow(100, 300)] : []), replacement, ...siblingRows];
+    // The first replacement is pid 300 at LATER; each later one is a new process.
+    const pid = 300 + 10 * relaunches, startedAt = relaunches === 0 ? LATER : LATER_STARTS[relaunches - 1]!;
+    relaunches++;
+    const replacement = { ...asRunningFile(shape === "shell_backed" ? claudeRow(pid, 100, ["--resume", TOKEN, ...runningOptions], startedAt)
+      : claudeRow(pid, 1, ["--resume", TOKEN, ...runningOptions], startedAt)), ...(options.replacementExecutable ? { executablePath: options.replacementExecutable } : {}) };
+    rows = [...(shape === "shell_backed" ? [shellRow(100, pid)] : []), replacement, ...siblingRows];
     relaunched = true;
     paneCommand = "claude";
     dead = false;
@@ -240,13 +254,22 @@ function world(options: WorldOptions = {}) {
   };
 
   let versionReads = 0;
+  const realTarget = (path: string | null) => { const target = path ? launcherTarget(path) : null; return target ? { target, customScript: isCustomLauncherScript(target) } : null; };
   const launcherInputs: Array<{ typed?: string | null }> = [];
   const io: Partial<ClaudeRestartIo> = {
-    readProcess: async (pid) => ({ cwd: pid === 100 && shape === "shell_backed" ? options.cwd?.shell ?? "/work" : options.cwd?.claude ?? "/work", exe: CLAUDE, env: {} }),
+    readProcess: async (pid) => ({ cwd: pid === 100 && shape === "shell_backed" ? options.cwd?.shell ?? "/work" : options.cwd?.claude ?? "/work", exe: options.runningFile ?? CLAUDE, env: {} }),
     readConfigDir: async (pid) => (pid === 600 ? "/home/u/.claude-seat" : undefined),
     captureLaunch: async () => ({ args: [...runningOptions], configDir: "/home/u/.claude-seat", warnings: [], dropped: [] }),
-    resolveLauncher: async (input) => (launcherInputs.push(input), { launcher: CLAUDE, retained: false, target: CLAUDE, detail: "reconstructed from the running Claude", ...options.launcher }),
-    launcherTarget: (launcher) => (options.launcherNow && launcher in options.launcherNow ? options.launcherNow[launcher]! : { target: launcher, customScript: false }),
+    resolveLauncher: async (input) => {
+      launcherInputs.push(input);
+      if (options.realLauncher) {
+        const found = resolveClaudeLauncher({ argv: input.argv, env: null, cwd: null, executablePath: input.executablePath, typed: input.typed });
+        return reconstructedLauncher(found, realTarget(found.launcher ?? found.file));
+      }
+      return { launcher: CLAUDE, retained: false, target: CLAUDE, detail: "reconstructed from the running Claude", ...options.launcher };
+    },
+    launcherTarget: (launcher) => (options.realLauncher ? realTarget(launcher)
+      : options.launcherNow && launcher in options.launcherNow ? options.launcherNow[launcher]! : { target: launcher, customScript: false }),
     readVersion: async (executable) => (versionReads++, options.versionUnreadable ? null : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
     statFile: () => options.targetCtimeMs === null ? null
       : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: (options.targetReplacedAtLaunch && relaunched) || (options.targetReplacedDuringRunRead && versionReads >= 2) ? 8 : 7, size: 100 },
@@ -530,6 +553,61 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(result).toMatchObject({ outcome: "restarted" });
     expect(w.builds[0]!.executable).toBe(V300);
     expect(w.launchRecord()).toMatchObject({ pid: 300, launcher: null, launcherHow: expect.stringContaining("no launcher") });
+  });
+
+  // The re-checks' shared must: "file, not launcher" by structure, not a version-shaped name. A Homebrew cask's resolved
+  // file is `Caskroom/claude-code/<version>/claude`; a managed launch runs it as argv[0].
+  describe("a Homebrew cask's resolved file, on real files", () => {
+    const roots: string[] = [];
+    afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+    function cask() {
+      const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-claude-cask-")));
+      roots.push(root);
+      const version = (v: string) => { const at = nodePath.join(root, "Caskroom", "claude-code", v, "claude");
+        fs.mkdirSync(nodePath.dirname(at), { recursive: true }); fs.writeFileSync(at, "\x7fELF", { mode: 0o755 }); return at; };
+      const C300 = version("2.1.300"), C301 = version("2.1.301");
+      const bin = nodePath.join(root, "bin", "claude");
+      fs.mkdirSync(nodePath.dirname(bin));
+      fs.symlinkSync(C300, bin);
+      const repoint = () => { fs.unlinkSync(bin); fs.symlinkSync(C301, bin); };
+      return { C300, C301, bin, repoint, versions: { [C300]: "2.1.300", [C301]: "2.1.301" } };
+    }
+    const notFalseNoOp = (plan: Record<string, any>) => expect(plan.change.applies === false && plan.change.unknown.length === 0).toBe(false);
+
+    it("a managed seat with no record, restarted twice, then bin/claude repointed: the launcher is unknown, never a no-op", async () => {
+      const c = cask();
+      const w = world({ managedCwd: "/work", runningFile: c.C300, realLauncher: true, versions: c.versions });
+      for (let restart = 0; restart < 2; restart++) {
+        const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+        expect(plan, `restart ${restart + 1}`).toMatchObject({ launcher: { launcher: null, retained: false, target: c.C300 },
+          change: { applies: true, unknown: [expect.stringContaining("the installation's launcher")] } });
+        expect(await planThenRun(w), `restart ${restart + 1}`).toMatchObject({ outcome: "restarted" });
+        expect(w.launchRecord(), `restart ${restart + 1}`).toMatchObject({ pid: 300 + 10 * restart, launcher: null, launcherHow: expect.stringContaining("no launcher") });
+      }
+      c.repoint();
+      const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      notFalseNoOp(plan);
+      expect(plan).toMatchObject({ launcher: { launcher: null, target: c.C300 }, change: { applies: true, unknown: [expect.stringContaining("the installation's launcher")] } });
+    });
+
+    it("a record naming its bin link: the relaunch follows the link to the new version", async () => {
+      const c = cask();
+      c.repoint();
+      const linked = world({ managedCwd: "/work", runningFile: c.C300, realLauncher: true, versions: c.versions,
+        launchRecord: { launcher: c.bin, executable: c.C300 } });
+      expect(await linked.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ launcher: { launcher: c.bin, retained: true, target: c.C301 },
+        versions: { runningBefore: { value: "2.1.300" }, target: { executable: c.C301, value: "2.1.301" } }, change: { applies: true, reasons: [expect.stringContaining("2.1.300 → 2.1.301")] } });
+    });
+  });
+
+  // dev-review2's re-check gap B: a launcher the restart itself reconstructed is recorded as one, and read back as one.
+  it("a launcher the restart reconstructs is recorded as a reconstruction, and the next plan doesn't retain it", async () => {
+    const w = world();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", launcher: { launcher: CLAUDE, retained: false } });
+    expect(w.launchRecord()).toMatchObject({ pid: 300, launcher: CLAUDE, launcherReconstructed: true,
+      launcherHow: "reconstructed by the in-place restart from the previous Claude's command line and PATH", by: "restart_in_place" });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ launcher: { launcher: CLAUDE, retained: false,
+      detail: expect.stringContaining("a reconstruction, carried forward") } });
   });
 
   it("a reconstruction looks up the `claude` a classic seat's launch typed on its PATH first; a managed seat's names its file", async () => {

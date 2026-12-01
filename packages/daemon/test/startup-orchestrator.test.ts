@@ -3366,7 +3366,7 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
 
   async function launch(opts: { rows: Array<Record<string, unknown>>; argv?: string[]; env?: Record<string, string>;
     launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
-    version?: string | null; resumeToken?: string }) {
+    version?: string | null; resumeToken?: string; launchedProcess?: { pid: number; startedAt: string } }) {
     db = createFullTestDb();
     const sessions = new SessionRegistry(db);
     const rigs = new RigRepository(db);
@@ -3381,7 +3381,8 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
         readVersion: async (file) => { versionsRead.push(file); return opts.version === undefined ? "2.1.301" : opts.version; } } });
     const adapter = mockAdapter({ launchHarness: vi.fn(async (_binding, o) => ({ ok: true as const,
       ...(o.resumeToken ? { resumeToken: o.resumeToken, resumeType: "claude_id" } : {}),
-      ...(opts.launchedExecutable ? { launchedExecutable: opts.launchedExecutable } : {}) })) });
+      ...(opts.launchedExecutable ? { launchedExecutable: opts.launchedExecutable } : {}),
+      ...(opts.launchedProcess ? { launchedProcess: opts.launchedProcess } : {}) })) });
     const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
       adapter, plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false, ...(opts.resumeToken ? { resumeToken: opts.resumeToken } : {}) });
     expect(result.ok).toBe(true);
@@ -3455,10 +3456,46 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
       .toMatchObject({ launcher: n.stable, launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true, executable: n.V300, version: "2.1.300" });
   });
 
+  // The re-checks' shared must: "file, not launcher" by structure, where a path is named. A Homebrew cask's resolved file
+  // is named `claude`, not a version: a classic launch whose PATH has no `claude` and whose command line names that file
+  // records no launcher. A plain `claude` its PATH lookup finds is the launcher, though it is the file it runs: its updater
+  // replaces it in place.
+  it("Homebrew's cask file named on the command line is no launcher; a plain `claude` found on its PATH is one", async () => {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const cask = nodePath.join(root, "Caskroom", "claude-code", "2.1.300", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(cask), { recursive: true });
+    nodeFs.writeFileSync(cask, "\x7fELF", { mode: 0o755 });
+    expect((await launch({ rows: paneClaude(cask, cask), argv: [cask], env: { PATH: "/nonexistent" }, version: "2.1.300" })).record)
+      .toMatchObject({ launcher: null, launcherHow: expect.stringContaining("only the file it runs"), executable: cask, version: "2.1.300" });
+    db.close();
+    const onPath = nodePath.join(root, "bin", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(onPath));
+    nodeFs.writeFileSync(onPath, "\x7fELF", { mode: 0o755 });
+    expect((await launch({ rows: paneClaude("claude", onPath), argv: ["claude"], env: { PATH: nodePath.dirname(onPath) }, version: "2.1.300" })).record)
+      .toMatchObject({ launcher: onPath, executable: onPath, version: "2.1.300" });
+  });
+
+  // dev-review2's re-check gap C: a resume's record is the process its readiness pinned, seen once more; another process
+  // in the pane by the time of the record (or the same pid started again) records nothing.
+  it("a resume records only the process its readiness pinned", async () => {
+    const n = native("2.1.300");
+    const resume = (launchedProcess: { pid: number; startedAt: string }) => launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t",
+      version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, launchedProcess });
+    expect((await resume({ pid: 4242, startedAt: STARTED })).record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable });
+    db.close();
+    expect((await resume({ pid: 4243, startedAt: STARTED })).record).toBeNull();
+    db.close();
+    expect((await resume({ pid: 4242, startedAt: BEFORE_FILES })).record).toBeNull();
+  });
+
   it("a launch that named only a version-specific file records no launcher", async () => {
     const n = native("2.1.300");
     const { record } = await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false } });
     expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("named only the file it runs"), executable: n.V300, version: "2.1.300" });
+    db.close();
+    // A backstop: a version file given as the launcher is no launcher either.
+    expect((await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false, launcher: n.V300 } })).record)
+      .toMatchObject({ launcher: null, executable: n.V300 });
   });
 
   // dev-review's slice 03 should-fix: the version is the running process's only for the file it runs, unchanged since it

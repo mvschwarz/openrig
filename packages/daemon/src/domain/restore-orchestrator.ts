@@ -37,7 +37,7 @@ import type { OmpResumeAdapter } from "../adapters/omp-resume.js";
 import type { TranscriptStore } from "./transcript-store.js";
 import { assessNativeResumeProbe } from "./native-resume-probe.js";
 import { resumeProbeEvidence, type NativeResumeProbeEvidence } from "./native-resume-probe-evidence.js";
-import { resolveClaudeLauncher } from "./claude-launch-record.js";
+import { isVersionFile, resolveClaudeLauncher } from "./claude-launch-record.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { observeClaudeDelivery, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess, verifyClaudePaneRuntime, verifyPaneIdleShell, type ClaudeLaunchedProcess, type NativeProcessRow } from "./native-process-lineage.js";
 import type { NodeBinding } from "./runtime-adapter.js";
@@ -2000,7 +2000,8 @@ export class RestoreOrchestrator {
       accessSync(executable, constants.X_OK);
       if (!statSync(executable).isFile()) return undefined;
       const selected = realpathSync(executable);
-      const launcher = await this.claudeContinuationLauncher(nodeId, native.process);
+      const osExecutable = native.process.executablePath ?? (await readNativeExecutablePaths([native.process.pid]).catch(() => new Map<number, string>())).get(native.process.pid) ?? null;
+      const launcher = await this.claudeContinuationLauncher(nodeId, native.process, osExecutable);
       if (!keepLaunch) return { executable: selected, ...(launcher ? { launcher } : {}) };
       const launch = await captureClaudeContinuation(native.process.pid, selected, session ? env => this.tmuxAdapter.differingSessionEnv(session, env) : undefined);
       const current = await verifyClaudePaneRuntime({ target: pane, tmux: this.tmuxAdapter,
@@ -2013,15 +2014,18 @@ export class RestoreOrchestrator {
   /** #3766: a kept pane relaunches the running Claude's resolved file, which is no launcher; the installation's launcher is
    *  carried forward for the relaunch's record, so a later restart still sees an update it selects: the running Claude's
    *  launch record when it names that process, else a reconstruction from its command line and PATH, labelled as one. */
-  private async claudeContinuationLauncher(nodeId: string | undefined, running: NativeProcessRow): Promise<NonNullable<NodeBinding["claudeLauncher"]> | undefined> {
+  private async claudeContinuationLauncher(nodeId: string | undefined, running: NativeProcessRow, osExecutable: string | null):
+    Promise<NonNullable<NodeBinding["claudeLauncher"]> | undefined> {
     if (nodeId && running.startedAt) {
       const record = this.sessionRegistry.claudeLaunchOfProcess(nodeId, { pid: running.pid, startedAt: running.startedAt });
-      if (record) return record.launcher ? { path: record.launcher, how: record.launcherHow, reconstructed: record.launcherReconstructed === true } : undefined;
+      // A record with no launcher (or, a backstop, one naming a version file) has none to carry.
+      if (record) return record.launcher && !isVersionFile(record.launcher)
+        ? { path: record.launcher, how: record.launcherHow, reconstructed: record.launcherReconstructed === true } : undefined;
     }
     const read = await readNativeProcessLaunch(running.pid).catch(() => null);
     const launch = read?.argv.length ? read : null;
     const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(running.command), env: launch?.env ?? null, cwd: null,
-      executablePath: running.executablePath ?? null });
+      executablePath: osExecutable });
     return found.launcher ? { path: found.launcher, how: `reconstructed when the pane was kept, from the previous Claude (${found.how})`, reconstructed: true } : undefined;
   }
 
