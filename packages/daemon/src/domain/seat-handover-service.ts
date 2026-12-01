@@ -360,6 +360,7 @@ export class SeatHandoverService {
   private eventBus: EventBus;
   private tmuxAdapter: TmuxAdapter;
   private successorLauncher: SuccessorSessionLauncher;
+  private readonly codexAdapter?: RuntimeAdapter;
   private captureDeps: ResumeTokenCaptureDeps;
   private occupantInvalidator: OccupantInvalidator | null;
   private predecessorRecapResolver: PredecessorRecapResolver | null;
@@ -388,6 +389,7 @@ export class SeatHandoverService {
     this.discoveryRepo = deps.discoveryRepo;
     this.eventBus = deps.eventBus;
     this.tmuxAdapter = deps.tmuxAdapter;
+    this.codexAdapter = deps.runtimeAdapters?.codex;
     this.occupantInvalidator = deps.occupantInvalidator ?? null;
     this.activityOracle = deps.activityOracle ?? null;
     this.predecessorRecapResolver = deps.predecessorRecapResolver ?? null;
@@ -665,6 +667,18 @@ export class SeatHandoverService {
     // or any seat rebuilt into a working directory that doesn't hold them. A block OpenRig wrote whose source changed is
     // refreshed; one left as it is (edited, or possibly stale) is named here and in the successor's packet.
     const guidancePutBack = this.putBackGuidance(node.id, node.cwd, statusResult.status.rig_id);
+    let guidanceBudgetNote: string | undefined;
+    if (guidancePutBack.codexGuidanceBytes !== undefined && node.runtime === "codex" && node.cwd && this.codexAdapter?.guidanceBudgetWarning) {
+      try {
+        guidanceBudgetNote = await this.codexAdapter.guidanceBudgetWarning({
+          nodeId: node.id, tmuxSession: latestSession.session_name, cwd: node.cwd,
+          codexConfigProfile: node.codex_config_profile ?? undefined, launchWrapper,
+          launchPosture: effectivePosture, codexPermissions: permissionOverride.codexPermissions, codexRebuildPermissions,
+        }, guidancePutBack.codexGuidanceBytes);
+      } catch {
+        guidanceBudgetNote = `AGENTS.md for Codex agent ${latestSession.session_name} is ${guidancePutBack.codexGuidanceBytes} bytes. OpenRig could not check project_doc_max_bytes (the successor launch settings could not be checked).`;
+      }
+    }
     const guidanceNote = keptGuidanceSeatLine(guidancePutBack.notes);
     // #2456: a fresh or rebuild successor is a new conversation no start delivered to, so its first turn points to the seat's
     // send_text startup files, role first. A fork carries its parent's conversation; a discovered successor was prepared.
@@ -740,7 +754,7 @@ export class SeatHandoverService {
     // #3915: the warnings this launch raised: openrig-core's copy notes (from retiring its copies before the successor
     // starts), then the launch's own, such as an unreadable environment marker's. A failure from here on reports them
     // as a success does.
-    const raisedWarnings = [...coreCopyNotes, ...(launch.warnings ?? [])];
+    const raisedWarnings = [...(guidanceBudgetNote ? [guidanceBudgetNote] : []), ...coreCopyNotes, ...(launch.warnings ?? [])];
     if (!launch.ok) {
       // #3253: a respawn that went on without the seat's limit says so in the failure too.
       const limitsFailure = launch.processLimits ? { processLimits: launch.processLimits } : {};

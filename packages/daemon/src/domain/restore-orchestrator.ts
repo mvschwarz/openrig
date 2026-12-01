@@ -11,7 +11,7 @@ import { planModelAliasNotice } from "../adapters/yolo-mode.js";
 import { effortPrecedence, readSeatEffort, type LaunchEffortSelection } from "./seat-effort.js";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { folderPresent, insideMissingFolder } from "./cwd-resolution.js";
 import { SEAT_SKILLS_BOOTSTRAP_BLOCK_ID, ensureSeatSkillPlugin, followSeatSkills, hasFollowingSeatSkills, hasSeatSkillRecords, rehydrateSeatSkills, seatSkillPaths, seatSkillPathsForNode, seatCatalogKeptNote, seatSkillReplay, writeSeatSkillCatalog, type SeatSkillRehydration, type SeatSkillSelection, writeSeatSkillRouter, seatRouterKeptNote } from "./seat-skill-storage.js";
 import type Database from "better-sqlite3";
@@ -2605,6 +2605,22 @@ export class RestoreOrchestrator {
         }
         for (const kept of repair.kept) warnings?.push(`Restore guidance: ${node.logicalId}: ${kept}`);
         for (const gap of repair.gaps) warnings?.push(`Restore guidance: ${node.logicalId}: ${gap}`);
+        const codex = opts?.adapters?.codex;
+        if (repair.writtenBytes !== undefined && warnings && codex?.guidanceBudgetWarning
+          && startupCtx?.runtime === "codex" && liveRuntime === "codex" && resolve(guidance.targetPath) === resolve(launchCwd, "AGENTS.md")) {
+          const nodeId = launchResult.session.nodeId;
+          try {
+            const binding = new NativePermissionStore(this.db).apply({ ...launchResult.binding, cwd: launchCwd,
+              codexConfigProfile: this.liveCodexProfile(rigId, node, selected?.nodeId) ?? undefined,
+              launchPosture: this.resolveRestorePosture(nodeId, rigId),
+              launchWrapper: readSeatLaunchWrapper(this.db, nodeId),
+            }, "codex");
+            const note = await codex.guidanceBudgetWarning(binding, repair.writtenBytes);
+            if (note) warnings.push(note);
+          } catch {
+            warnings.push(`AGENTS.md for Codex agent ${sessionName} is ${repair.writtenBytes} bytes. OpenRig could not check project_doc_max_bytes (the restore launch settings could not be checked).`);
+          }
+        }
       }
     }
 

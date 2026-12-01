@@ -79,9 +79,11 @@ describe("SeatHandoverService", () => {
   let getPaneCommand: ReturnType<typeof vi.fn>;
   let service: SeatHandoverService;
   let currentCodexPermissions: ReturnType<typeof vi.fn>;
+  const guidanceBudgetWarning = vi.fn<NonNullable<RuntimeAdapter["guidanceBudgetWarning"]>>();
 
   beforeEach(() => {
     db = createFullTestDb();
+    guidanceBudgetWarning.mockReset();
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     discoveryRepo = new DiscoveryRepository(db);
@@ -131,7 +133,7 @@ describe("SeatHandoverService", () => {
   }
 
   function codexAdapter(): RuntimeAdapter {
-    return { runtime: "codex", launchHarness, checkReady } as unknown as RuntimeAdapter;
+    return { runtime: "codex", launchHarness, checkReady, guidanceBudgetWarning } as unknown as RuntimeAdapter;
   }
 
   function newService(adapter: TmuxAdapter = tmux(), occupantInvalidator: OccupantInvalidator = { invalidateRetiringOccupant }, runtime = "codex"): SeatHandoverService {
@@ -225,7 +227,7 @@ describe("SeatHandoverService", () => {
       db.prepare("UPDATE nodes SET cwd = ? WHERE id = ?").run(root, node.id);
       const culture = path.join(root, "spec", "culture.md");
       fs.mkdirSync(path.dirname(culture), { recursive: true });
-      fs.writeFileSync(culture, "Team culture.\n");
+      fs.writeFileSync(culture, "Team culture. 📚\n");
       db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'codex')")
         .run(node.id, JSON.stringify([{ category: "guidance", effectiveId: "culture.md", sourceSpec: "base", sourcePath: path.dirname(culture),
           resourcePath: "culture.md", absolutePath: culture, mergeStrategy: "managed_block", target: "AGENTS.md" }]));
@@ -235,7 +237,11 @@ describe("SeatHandoverService", () => {
         atLaunch = fs.existsSync(agents) ? fs.readFileSync(agents, "utf8") : null;
         return { ok: true, resumeToken: "codex-launch-tok", resumeType: "codex_id", appliedLaunch: observeCodexSandbox(" -s workspace-write") };
       });
-      expect(await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace occupant", source })).toMatchObject({ ok: true });
+      guidanceBudgetWarning.mockImplementation(async (binding, bytes) => `${binding.tmuxSession}: ${bytes} project guidance bytes`);
+      const handover = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "replace occupant", source });
+      expect(handover).toMatchObject({ ok: true, result: { warnings: expect.arrayContaining([
+        `dev-impl@seat-rig: ${fs.statSync(agents).size} project guidance bytes`,
+      ]) } });
       expect(atLaunch).toContain("Team culture.");
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
