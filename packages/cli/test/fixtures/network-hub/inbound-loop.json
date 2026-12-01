@@ -53,7 +53,7 @@
     },
     {
       "pass": 2,
-      "does": "The local seat picked it up and closed it done: pickup note, a check that the hub item is still open, the close, and its readback."
+      "does": "The local seat picked it up and closed it done before this pass: a check that the hub item is still open, the close, and its readback. A pickup note would no longer be news, so none is sent."
     },
     {
       "pass": 3,
@@ -959,90 +959,6 @@
             ],
             "structuredContent": {
               "items": []
-            }
-          }
-        }
-      }
-    },
-    {
-      "pass": 2,
-      "required": true,
-      "request": {
-        "method": "POST",
-        "path": "/mcp",
-        "headers": {
-          "authorization": "Bearer <TOKEN>"
-        },
-        "body": {
-          "method": "tools/call",
-          "params": {
-            "name": "rig_queue_update",
-            "arguments": {
-              "qitemId": "qitem-hub-1",
-              "note": "Picked up by the local seat at 2026-01-01T00:00:13.000Z."
-            }
-          },
-          "jsonrpc": "2.0",
-          "id": 4
-        }
-      },
-      "response": {
-        "status": 200,
-        "headers": {
-          "content-type": "application/json"
-        },
-        "body": {
-          "jsonrpc": "2.0",
-          "id": 4,
-          "result": {
-            "content": [
-              {
-                "type": "text",
-                "text": "{\"pickup\":{\"state\":\"working\"},\"waiting\":{\"owner\":\"alex@team\",\"state\":\"in-progress\"},\"qitemId\":\"qitem-hub-1\",\"tsCreated\":\"2026-01-01T00:00:01.000Z\",\"tsUpdated\":\"2026-01-01T00:00:21.000Z\",\"sourceSession\":\"lead@team\",\"destinationSession\":\"alex@team\",\"state\":\"in-progress\",\"priority\":\"routine\",\"tier\":null,\"tags\":null,\"blockedOn\":null,\"handedOffTo\":null,\"handedOffFrom\":null,\"expiresAt\":null,\"chainOfRecord\":null,\"body\":\"Summarize the release notes. Reply with the word ok.\",\"summary\":\"Summarize the notes\",\"evidenceRef\":null,\"humanIntent\":null,\"humanDetail\":null,\"replyTo\":null,\"humanQuestions\":null,\"humanAnswers\":null,\"delegatedDecision\":null,\"closureReason\":null,\"closureTarget\":null,\"closureRequiredAt\":null,\"claimedAt\":\"2026-01-01T00:00:09.000Z\",\"lastNudgeAttempt\":null,\"lastNudgeResult\":null,\"lastNudgeWireResult\":null,\"lastHeartbeat\":null,\"resolution\":null,\"targetRepo\":null,\"deliveryOutcome\":null}"
-              }
-            ],
-            "structuredContent": {
-              "pickup": {
-                "state": "working"
-              },
-              "waiting": {
-                "owner": "alex@team",
-                "state": "in-progress"
-              },
-              "qitemId": "qitem-hub-1",
-              "tsCreated": "2026-01-01T00:00:01.000Z",
-              "tsUpdated": "2026-01-01T00:00:21.000Z",
-              "sourceSession": "lead@team",
-              "destinationSession": "alex@team",
-              "state": "in-progress",
-              "priority": "routine",
-              "tier": null,
-              "tags": null,
-              "blockedOn": null,
-              "handedOffTo": null,
-              "handedOffFrom": null,
-              "expiresAt": null,
-              "chainOfRecord": null,
-              "body": "Summarize the release notes. Reply with the word ok.",
-              "summary": "Summarize the notes",
-              "evidenceRef": null,
-              "humanIntent": null,
-              "humanDetail": null,
-              "replyTo": null,
-              "humanQuestions": null,
-              "humanAnswers": null,
-              "delegatedDecision": null,
-              "closureReason": null,
-              "closureTarget": null,
-              "closureRequiredAt": null,
-              "claimedAt": "2026-01-01T00:00:09.000Z",
-              "lastNudgeAttempt": null,
-              "lastNudgeResult": null,
-              "lastNudgeWireResult": null,
-              "lastHeartbeat": null,
-              "resolution": null,
-              "targetRepo": null,
-              "deliveryOutcome": null
             }
           }
         }

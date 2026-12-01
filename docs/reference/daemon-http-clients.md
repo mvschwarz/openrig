@@ -615,8 +615,8 @@ Detail reads remain separate; clients need not fetch every body just to label co
   request, the daemon reads the slice list, candidate walks, queue counts, configured-root project ownership, and
   slice and project readiness through each configured root's captured physical target rather than re-traversing a
   symlink alias; this pins the configured root target for the request, not a filesystem snapshot of mutations inside
-  that target or of separate catalog roots. Duplicate roots are removed after this normalization. A missing or
-  unreadable root behaves as before.
+  that target or of separate catalog roots. Duplicate roots are removed after this normalization. Known missing configured or catalog project roots are excluded;
+  unreadable roots and other catalog project errors make queue counts unknown.
   If the primary root's capture fails while another configured root is ready, the list request still returns 200 with the slices read from the other ready roots and `primaryRootReadiness: { state: "unknown" }` without re-reading the primary root through its configured spelling; when the primary root's capture succeeds, `primaryRootReadiness` is omitted (and a later failure reading project readiness from that captured primary root still returns 500).
   `rig scope slice ls --with-queue` and `--derived <state>` read this list once and
   join by physical slice path, only when it can confirm the daemon is this home's own (its `/healthz` instance id

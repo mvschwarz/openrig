@@ -217,6 +217,10 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "usage.pi_openrouter_charge",
       "transport.verify_input_box",
       "transport.local_user_guard",
+      "transport.retry_enabled",
+      "transport.retry_base_ms",
+      "transport.retry_cap_ms",
+      "transport.retry_attempts",
       "transport.draft_delivery",
       // Slice 22 (OPR.0.7.2.22) — typed decisions, off by default.
       "decisions.enabled",
@@ -351,11 +355,15 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
   it("transport.verify_input_box defaults off, resolves its env twin, and appears in the resolved config", () => {
     const store = new ConfigStore(configPath);
     expect(store.resolveWithSource("transport.verify_input_box")).toMatchObject({ value: false, source: "default", defaultValue: false });
-    expect(store.resolve().transport).toEqual({ verifyInputBox: false, localUserGuard: false, draftDelivery: "deliver" });
+    const transportDefaults = {
+      localUserGuard: false, draftDelivery: "deliver", retryEnabled: true,
+      retryBaseMs: 1_000, retryCapMs: 30_000, retryAttempts: 6,
+    };
+    expect(store.resolve().transport).toEqual({ ...transportDefaults, verifyInputBox: false });
     try {
       process.env.OPENRIG_TRANSPORT_VERIFY_INPUT_BOX = "1";
       expect(store.resolveWithSource("transport.verify_input_box")).toMatchObject({ value: true, source: "env" });
-      expect(store.resolve().transport).toEqual({ verifyInputBox: true, localUserGuard: false, draftDelivery: "deliver" });
+      expect(store.resolve().transport).toEqual({ ...transportDefaults, verifyInputBox: true });
     } finally {
       delete process.env.OPENRIG_TRANSPORT_VERIFY_INPUT_BOX;
     }
@@ -1497,5 +1505,20 @@ describe("compaction preparation root", () => {
     store.set(key, root);
     expect(() => store.set(key, value)).toThrow(/absolute path/);
     expect(store.resolve().policies.claudeCompaction.preparationRoot).toBe(root);
+  });
+});
+
+
+describe("transport.retry_enabled normalization (#4169 review)", () => {
+  it("reads a file-written string as its boolean meaning for resolveTransport", () => {
+    for (const k of Object.keys(process.env)) if (k.startsWith("OPENRIG_TRANSPORT_RETRY")) delete process.env[k];
+    const dir = mkdtempSync(join(tmpdir(), "retry-enabled-"));
+    const configPath = join(dir, "config.json");
+    writeFileSync(configPath, JSON.stringify({ transport: { retryEnabled: "false" } }));
+    expect(new ConfigStore(configPath).resolveTransport().retryEnabled).toBe(false);
+
+    writeFileSync(configPath, JSON.stringify({ transport: { retryEnabled: "true" } }));
+    expect(new ConfigStore(configPath).resolveTransport().retryEnabled).toBe(true);
+    rmSync(dir, { recursive: true, force: true });
   });
 });

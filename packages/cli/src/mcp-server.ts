@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createHash, randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import nodePath from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { ToolAnnotations } from "@modelcontextprotocol/server";
 import { DaemonClient, DaemonConnectionError, DaemonTimeoutError, operatorAuthHeaders, remoteDaemonClient, terminalAuthHeaders, type DaemonResponse } from "./client.js";
 import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer, type HostRegistryLoadResult } from "./host-registry.js";
@@ -17,6 +18,7 @@ import { ConfigStore } from "./config-store.js";
 import { readRosters, rosterTeamName, teamPhrase, type RosterMember } from "./commands/roster.js";
 import { mcpPresenceFilePath, readPresence } from "./mcp-presence.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "./queue-artifact.js";
+import { noteAdvisoriesForHost } from "./queue-receipt.js";
 
 /** Endpoint-owned content, delivered beside Core's caller-scoped coordination guidance. */
 export type McpInstructionExtension = {
@@ -26,6 +28,8 @@ export type McpInstructionExtension = {
 
 const LONG_RUNNING_UP_TIMEOUT_MS = 120_000;
 const WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS = 5_000;
+const WAIT_STOP_RETRY_DELAYS_MS = [0, 100, 250];
+const WAIT_STOP_ATTEMPT_TIMEOUT_MS = 1_000;
 /** The most text rig_context_get and rig_artifact_read return in one call; a longer file or section is cut, and says so. */
 const CONTEXT_TEXT_LIMIT = 48_000;
 
@@ -406,6 +410,13 @@ const OUT_OF_SCOPE_NOTE: Readonly<Record<string, string>> = {
   blocked_on: "parked (out of scope)",
 };
 
+function externalNoteGroup(value: unknown) {
+  const group = structured(value);
+  if (typeof group.count !== "number") return undefined;
+  const { ts } = structured(group.latest);
+  return { count: group.count, ...(typeof ts === "string" ? { latest: { ts } } : {}) };
+}
+
 /**
  * One projection for every row an external caller receives (show's item and transitions, list rows, create's return).
  * The row's facts stay (state, closure reason); a party it names that the external caller may not see goes, whatever put
@@ -419,6 +430,15 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   const { shows, names } = view;
   const fields = { ...(row as Record<string, unknown>) };
   if (typeof fields.transitionNote === "string") fields.transitionNote = maskNote(fields.transitionNote, fields.qitemId, names);
+  // The daemon clips previews before this projection. Keep only counts and timestamps here.
+  if ("notesSinceClaim" in fields) {
+    const notes = structured(fields.notesSinceClaim);
+    const definite = externalNoteGroup(notes);
+    const ambiguous = externalNoteGroup(notes.ambiguous);
+    if (definite) {
+      fields.notesSinceClaim = { ...definite, ...(ambiguous ? { ambiguous: { kind: "note-or-receipt", ...ambiguous } } : {}) };
+    } else delete fields.notesSinceClaim;
+  }
   // A transition's wake arrangement names what it waits on (a blocker's id).
   const wake = fields.wake as { ref?: unknown } | null | undefined;
   if (wake && typeof wake === "object" && wake.ref != null && !shows(wake.ref)) delete fields.wake;
@@ -448,6 +468,10 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
   }
   const pickup = fields.pickup as { state?: unknown } | null | undefined;
   if (pickup && typeof pickup === "object") fields.pickup = { state: pickup.state };
+  if (fields.lateAnswer && typeof fields.lateAnswer === "object") {
+    const { deliveryId, state, deliveryOutcome } = structured(fields.lateAnswer);
+    fields.lateAnswer = { deliveryId, state, deliveryOutcome };
+  }
   return fields as T;
 }
 
@@ -1962,14 +1986,20 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         tier: z.string().optional().describe("Tier (as rig queue create --tier)"),
         qitemId: z.string().optional().describe("A request id you choose, unique to this request (for example qitem- and random letters), so an uncertain create can be checked by it; pass the same one to retry, never a new one (default: a new id)"),
         revises: z.string().optional().describe("The qitemId of the work this asks to revise"),
+        lateAnswer: z.boolean().optional().describe("Explicitly ask for the selected lead's recorded answer as a gateway update if a positive wait ends without the answer. Requires an authenticated local grant bound to the registered recipient and an explicit destination."),
         returnRoute: z.string().optional().describe("Where this work's questions and its seats' prompts come back to you as tasks (as rig queue create --return-route): auto issues an address for this conversation, and is the default in a person's own Claude Code or Codex conversation whose key this server can read, even with a seat configured here, but not in a seat OpenRig launched; self takes this seat's own address."),
         alert: z.boolean().optional().describe("For an ask to a person that's urgent: something only they can do, or an approval whose wait costs now (as rig queue create --alert). It stands out in Slack. Without it the ask still posts to Slack unless the person's Slack subscription is urgent-only, in which case it waits on Steering and the TUI"),
         host: z.string().min(1).optional().describe("Act on a REGISTERED remote host's daemon instead of this one (rig host list shows the hosts; as --host on the matching rig verb); a write there names this server's seat (rig_whoami) as its sender, as a local write does"),
       }),
     },
-    async ({ destination, body, summary, tags, priority, tier, qitemId, revises, alert, host, returnRoute }) => {
+    async ({ destination, body, summary, tags, priority, tier, qitemId, revises, lateAnswer, alert, host, returnRoute }) => {
       const target = hostTarget(host);
       if ("content" in target) return target;
+      const recipient = lateAnswer ? personOf(access) : undefined;
+      if (lateAnswer && (!recipient || !options.principalSource || target.remote || !destination?.includes("@"))) {
+        const message = "A late answer needs your authenticated local connection's registered person and an explicit lead address (member@rig).";
+        return errorResult(message, "late_answer_refused", message);
+      }
       // The server's one receiver counts for this connection only when its grant reaches it. Then a refused destination
       // says how to reach it, so the assistant retries instead of telling the person the connection lacks access. It
       // never names the receiver.
@@ -2092,7 +2122,15 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           tags: key && route === "auto" ? [...(sentTags ?? []), conversationKeyTag(key)] : sentTags,
           ...(alert ? { humanAlert: true } : {}),
           ...(lineage ? { chainOfRecord: lineage.chainOfRecord } : {}),
+          ...(recipient ? { lateAnswerRecipient: `${recipient}@external` } : {}),
         });
+        if (recipient && res.status >= 200 && res.status < 300) {
+          const binding = structured(structured(res.data).lateAnswer);
+          if (binding.recipient !== `${recipient}@external` || typeof binding.deliveryId !== "string" || !binding.deliveryId) {
+            const message = `The daemon did not confirm late-answer registration. The question may already exist under qitemId ${id}. Keep this id to follow up on the same question.`;
+            return errorResult(message, "late_answer_unconfirmed", message, { qitemId: id, status: res.status });
+          }
+        }
         // The address OpenRig issued this stdio server's create on its own daemon: the team's questions about this work come
         // there, and this conversation answers them as that address (ownConversationAddress), with or without a key.
         const created = (res.status < 400 ? res.data ?? {} : {}) as { returnRoute?: unknown; returnRouteBasis?: unknown };
@@ -2143,6 +2181,19 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
       }),
     },
     async ({ qitemId, host, waitSeconds }, ctx) => {
+      let recordStop: (() => Promise<DaemonResponse<unknown> | undefined>) | undefined;
+      const withFollowUpOnError = async (failure: TextResult): Promise<TextResult> => {
+        if (!recordStop) return failure;
+        const stop = await recordStop();
+        const followUp = stop && stop.status < 400 ? "recorded" : "unconfirmed";
+        return {
+          ...failure,
+          content: followUp === "unconfirmed"
+            ? [...failure.content, { type: "text", text: "The follow-up could not be confirmed." }]
+            : failure.content,
+          structuredContent: { ...failure.structuredContent, followUp },
+        };
+      };
       try {
         const target = hostTarget(host);
         if ("content" in target) return target;
@@ -2151,21 +2202,57 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         if (item.status >= 400) return mapResult(item);
         if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
         let waited: unknown;
+        let followUp: "recorded" | "unconfirmed" | undefined;
+        const httpSignal = options.requestSignal;
+        const signal = httpSignal ? AbortSignal.any([ctx.mcpReq.signal, httpSignal]) : ctx.mcpReq.signal;
+        const question = structured(item.data);
+        const person = personOf(access);
+        if (waitSeconds && httpSignal && !target.remote && options.principalSource && !access?.readOnly && person
+          && structured(question.lateAnswer).recipient === `${person}@external` && question.sourceSession === seatOf()) {
+          let stopped: Promise<DaemonResponse<unknown> | undefined> | undefined;
+          const writeStop = async () => {
+            for (const delay of WAIT_STOP_RETRY_DELAYS_MS) {
+              if (delay) await sleep(delay);
+              const result = await hostPost(target, `/api/queue/${id}/wait-stopped`, { recipient: `${person}@external` },
+                { timeoutMs: WAIT_STOP_ATTEMPT_TIMEOUT_MS }).catch(() => undefined);
+              if (result && result.status < 500) return result;
+            }
+            return undefined;
+          };
+          recordStop = () => stopped ??= writeStop();
+          // The stop write must survive the canceled read and the loss of a response containing a ready answer.
+          const stopWait = recordStop;
+          const onStop = () => { void stopWait().then(result => {
+            if (!result || result.status >= 400) console.error("MCP queue wait ended without a confirmed follow-up record");
+          }); };
+          // The SDK also aborts its own request signal during normal handler teardown.
+          if (httpSignal.aborted) onStop();
+          else httpSignal.addEventListener("abort", onStop, { once: true });
+        }
         if (waitSeconds && ["pending", "in-progress"].includes(String(structured(item.data).state))) {
           // Scope is checked before parking and again after: the item may have changed parties while waiting.
           // Only this call gets a longer deadline; the client's ordinary five-second default stays intact.
           item = await hostGet(target, `/api/queue/${id}?waitSeconds=${waitSeconds}`, {
             timeoutMs: waitSeconds * 1000 + WAIT_FOR_IDLE_REQUEST_OVERHEAD_MS,
-            signal: options.requestSignal ? AbortSignal.any([ctx.mcpReq.signal, options.requestSignal]) : ctx.mcpReq.signal,
+            signal,
           });
-          if (item.status >= 400) return mapResult(item);
+          if (item.status >= 400) return withFollowUpOnError(mapResult(item));
           if (scope && !scope.item(item.data)) return outOfScope(`Item ${qitemId}`);
           const { waited: marker, ...row } = structured(item.data);
           waited = marker;
           item = { ...item, data: row };
         }
+        if (recordStop && structured(structured(item.data).lateAnswer).hasAnswer !== true) {
+          const stop = await recordStop();
+          followUp = stop && stop.status < 400 ? "recorded" : "unconfirmed";
+          if (stop && stop.status < 400) item = { ...item, data: { ...structured(item.data), lateAnswer: structured(stop.data).lateAnswer } };
+          if (waited) {
+            waited = { ...structured(waited), followUp };
+            followUp = undefined;
+          }
+        }
         const transitions = await hostGet(target, `/api/queue/${id}/transitions`);
-        if (transitions.status >= 400) return mapResult(transitions);
+        if (transitions.status >= 400) return withFollowUpOnError(mapResult(transitions));
         const row = (item.data ?? {}) as { state?: unknown; closureReason?: unknown; closureTarget?: unknown };
         const handedOn = row.state === "handed-off" || row.closureReason === "handed_off_to";
         const view = externalView(scope);
@@ -2176,9 +2263,9 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
           ? labelActors({ item: projectForExternal(shownItem, view), transitions: Array.isArray(transitions.data) ? transitions.data.map((t) => projectForExternal(t, view)) : transitions.data },
             { seat: seatOf() ?? null, principal: access?.principal ?? null, grant: access?.external?.grant?.id ?? null })
           : { item: shownItem, transitions: transitions.data };
-        return mapResult({ status: 200, data: { ...data, ...(handedOn ? { successor } : {}), ...(waited ? { waited } : {}) } }, undefined, { structured: true });
+        return mapResult({ status: 200, data: { ...data, ...(handedOn ? { successor } : {}), ...(waited ? { waited } : {}), ...(followUp ? { followUp } : {}) } }, undefined, { structured: true });
       } catch (err) {
-        return caught(err);
+        return withFollowUpOnError(caught(err));
       }
     },
   );
@@ -2336,9 +2423,11 @@ export function createMcpServer(client: DaemonClient, options: { seat?: string; 
         const res = await hostPost(host ? target : { ...target, client: await clientFor(qitemId) }, `/api/queue/${encodeURIComponent(qitemId)}/update`, {
           state, closureReason, closureTarget, summary, evidenceRef, blockedOn, wakeAfterSeconds, transitionNote: note, resolution, reopen,
         });
+        // A note on another host's item gets that daemon's advice; its commands run from here, so they carry the host.
+        const routed = target.remote && res.status < 400 ? { ...res, data: noteAdvisoriesForHost(res.data, target.name) } : res;
         // An external caller's updated item goes through the same projection as show and list.
         const view = externalView(scope);
-        return mapResult(view && res.status < 400 ? { ...res, data: projectForExternal(res.data, view) } : res, undefined, { structured: true });
+        return mapResult(view && routed.status < 400 ? { ...routed, data: projectForExternal(routed.data, view) } : routed, undefined, { structured: true });
       } catch (err) {
         return caught(err);
       }

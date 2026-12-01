@@ -601,6 +601,30 @@ describe("Send CLI", () => {
     expect(logs.join("\n")).not.toContain("typed, never submitted");
   });
 
+  it.each([false, true])("fan-out distinguishes an unconfirmed submission from a reported one (verify: %s)", async verify => {
+    const client = {
+      post: vi.fn(async (route: string) => {
+        if (route === "/api/transport/broadcast") return { status: 200, data: {
+          total: 2, sent: 2, failed: 0, results: [
+            { sessionName: "worker@test", ok: true, submission: "reported" },
+            { sessionName: "sibling@test", ok: true, submission: "unconfirmed", envelopeOmitted: true },
+          ],
+        } };
+        if (route === "/api/transport/capture") return { status: 500, data: { error: "capture unavailable" } };
+        throw new Error("unexpected request");
+      }),
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client })
+      .parseAsync(["node", "rig", "send", "--to", "worker@test,sibling@test", "hello", ...(verify ? ["--verify"] : [])]));
+    expect(logs.join("\n")).toContain("worker@test: sent");
+    const uncheckedDetail = verify ? " (effect UNCHECKED: capture unavailable — transport verdict only)" : "";
+    expect(logs).toContain("Typed into sibling@test, unconfirmed: OpenRig couldn't confirm the agent took it." + uncheckedDetail);
+    expect(logs).toContain("Note: sent as exact text, without the From/To envelope, because sibling@test is a terminal seat.");
+    expect(logs.join("\n")).not.toContain("sibling@test: sent");
+    expect(logs).toContain("1/2 delivered, 1 submission-unconfirmed");
+    expect(exitCode ?? 0).toBe(0);
+  });
+
   it("fan-out text output keeps each recipient's own advisory, such as unreadable input", async () => {
     const unreadable = "Input could not be read and was not cleared; this send may join or submit existing text.";
     const client = {
@@ -1893,6 +1917,7 @@ describe("Send CLI", () => {
     });
 
     it("R7 RED: REAL down fails honestly — actual connection error names the target; the bare preflight restart line never appears", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -1933,6 +1958,7 @@ describe("Send CLI", () => {
     // "characterization" while it is an intentional RED is exactly the kind of
     // stale label this slice keeps finding elsewhere.
     it("R7b RED: fan-out REAL down fails honestly too — target-specific connection error, exit 1, no restart line, and the same remediation as single-seat", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -1964,6 +1990,7 @@ describe("Send CLI", () => {
     // discriminator is unambiguous: stdout carries exactly one JSON record and
     // stderr is empty (and the human path is the mirror image).
     it("R7c RED: single-seat --json transport failure emits exactly one parseable stdout JSON envelope, empty stderr, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -1986,6 +2013,7 @@ describe("Send CLI", () => {
     });
 
     it("R7d RED: fan-out --json transport failure emits exactly one parseable stdout JSON envelope, empty stderr, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -2006,6 +2034,7 @@ describe("Send CLI", () => {
     });
 
     it("R7e: single-seat HUMAN transport failure keeps stdout empty (mirror of R7c) — the 3 remediation lines are stderr-only, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -2020,7 +2049,50 @@ describe("Send CLI", () => {
       expect(err).toContain("Inspect the configured target with 'rig status'; a failed health probe does not prove the daemon is stopped.");
     });
 
+    it.each(["human", "json"])("keeps the final %s send failure separate from retry diagnostics", async (mode) => {
+      vi.stubEnv("OPENRIG_URL", refusedUrl);
+      vi.stubEnv("RIGGED_URL", "");
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "true");
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_BASE_MS", "2");
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_CAP_MS", "2");
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ATTEMPTS", "2");
+      const argv = ["node", "rig", "send", "dev-impl@my-rig", "hello"];
+      if (mode === "json") argv.push("--json");
+      const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      const stderrWrite = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+      try {
+        const { stdout, stderr, exitCode } = await captureChannels(async () => {
+          await makeCmd(probeFailNoStateDeps(recordingRealClient().factory)).parseAsync(argv);
+        });
+
+        expect(exitCode).toBe(1);
+        expect(stdoutWrite).not.toHaveBeenCalled();
+        expect(stderrWrite.mock.calls.map(([chunk]) => chunk)).toEqual([
+          expect.stringMatching(/^\[openrig\] Daemon request retry: attempt 2\/2, waiting [01]ms\.\n$/),
+          expect.stringMatching(/^\[openrig\] Gave up after 2 attempts over \d+(?:\.\d+)?s; the last error follows\.\n$/),
+        ]);
+        const fact = expect.stringContaining(`Cannot connect to the OpenRig daemon at ${refusedUrl}:`);
+        const consequence = "The message was not sent.";
+        const action = "Inspect the configured target with 'rig status'; a failed health probe does not prove the daemon is stopped. " +
+          "If the target is wrong, check OPENRIG_URL / RIGGED_URL or daemon.host + daemon.port. " +
+          "If the daemon is confirmed stopped, run 'rig daemon start'.";
+        if (mode === "json") {
+          expect(stdout).toHaveLength(1);
+          expect(JSON.parse(stdout[0])).toEqual({ error: { fact, consequence, action } });
+          expect(stderr).toEqual([]);
+        } else {
+          expect(stdout).toEqual([]);
+          expect(stderr).toEqual([fact, `  ${consequence}`, `  ${action}`]);
+        }
+      } finally {
+        stdoutWrite.mockRestore();
+        stderrWrite.mockRestore();
+      }
+    });
+
     it("R7f: fan-out HUMAN transport failure keeps stdout empty (mirror of R7d) — stderr-only remediation, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();

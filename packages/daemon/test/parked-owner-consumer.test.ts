@@ -215,6 +215,19 @@ describe("parked-owner-consumer policy — unit contract (OPR.0.5.6.24)", () => 
     expect(result.message).not.toContain("OPR.0.5.5.1");
   });
 
+  it("a seat waiting on a person's answer to its question is told to read that question and hold on it, not on the person", async () => {
+    const result = await makeParkedOwnerConsumerPolicy(
+      makeDeps([parkedSeat()], new RowStore()),
+    ).evaluate(makeJob());
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect(result.message).toContain("read that question first (rig queue show <question id>), and if it's answered, carry on with their words");
+    expect(result.message).toContain("rig queue block <id> --on <question id> --wake-after <duration>, so their answer resumes it");
+    // The person's address is a hold only for asking a registered person who hasn't been asked.
+    expect(result.message).not.toContain("hold the row with rig queue block <id> --on <who>");
+    expect(result.message).toContain("Hold on a person's own address (--on <who>) only to ask a registered person you haven't asked yet");
+  });
+
   it("a no-longer-parked episode closure does not claim that its agent resumed", async () => {
     const store = new RowStore();
     await makeParkedOwnerConsumerPolicy(makeDeps([parkedSeat()],store)).evaluate(makeJob());

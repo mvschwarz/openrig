@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from "vitest";
 import http from "node:http";
 import { DaemonClient, DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
 import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "../src/long-request-fetch.js";
@@ -8,6 +8,7 @@ import { FETCH_HEADERS_TIMEOUT_MS, nodeHttpFetch } from "../src/long-request-fet
 describe("a request allowed 300 s or more", () => {
   let server: http.Server;
   let baseUrl: string;
+  afterEach(() => { vi.unstubAllEnvs(); });
   const seen: Array<{ method?: string; path?: string; session?: string; body: string }> = [];
 
   beforeAll(async () => {
@@ -98,6 +99,8 @@ describe("a request allowed 300 s or more", () => {
   });
 
   it("a refused connection keeps its code, so it reads as not connected", async () => {
+    // One attempt: this checks the error's code, not the retry's jittered waits against a real refused port.
+    vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
     const closed = http.createServer();
     await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
     const port = (closed.address() as { port: number }).port;
