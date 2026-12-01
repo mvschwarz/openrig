@@ -72,7 +72,8 @@ export function listSharedHistories(
     ids.add(row.id);
   }
   const rows = allRows.filter((row) => row.nodeId === node.id);
-  const seat: RestoreSeatFacts = { savedRuntime: savedNode.runtime, currentRuntime: node.runtime, recordedSessions: rows };
+  const seat: RestoreSeatFacts = { savedRuntime: savedNode.runtime, currentRuntime: node.runtime, recordedSessions: rows,
+    declaredRestorePolicy: node.restorePolicy ?? savedNode.restorePolicy };
   const histories: SelectableHistory[] = [];
   for (const row of rows) {
     if (selection && row.id !== selection.historySessionId) continue;

@@ -38,6 +38,10 @@ export interface OperatorDeliveryEngine {
     reason: string,
     /** Fresh admission for the originating work, checked after readiness and before a new dispatch. */
     deliveryDeferred?: () => boolean,
+    /** One occurrence within the row's episode (a new prompt on an open prompt alert): its own delivery, and its own relay
+     *  task at the route the caller resolved from the seat's current work, keyed `<episode key>|<key>`. A repeat of the same
+     *  occurrence reuses that delivery. */
+    occurrence?: { key: string; route: string; anchors: string[] },
   ) => Promise<{ decision: string; resolved: boolean; notificationKey?: string; dispatched?: boolean; decisionId?: string }>;
 }
 
@@ -152,11 +156,12 @@ export function makeOperatorDeliveryEngine(deps: {
       return resolvedFor(row, key) !== null || isEpisodeRelay(deps.queueRepo.getById(relayTaskId(key)), row.qitemId, key, OPENRIG_SENDER)
         || new DispatchBuffer(deps.home).pending().some(d => d.decisionId === `operator:${key}`);
     },
-    async dispatchEscalation(row: QueueItem, reason: string, deliveryDeferred?: () => boolean) {
+    async dispatchEscalation(row: QueueItem, reason: string, deliveryDeferred?: () => boolean,
+      occurrence?: { key: string; route: string; anchors: string[] }) {
       // The episode identity the receipt must carry (Slice 14's ledger accepts
       // the current qitemId:transitionId key; an ordinary row without an owner
       // transition uses its meaningful-progress episode in the synthetic key).
-      const notificationKey = notificationKeyFor(row);
+      const notificationKey = occurrence ? `${notificationKeyFor(row)}|${occurrence.key}` : notificationKeyFor(row);
 
       const decisionId = `operator:${notificationKey}`;
       const accepted = () => new DispatchBuffer(deps.home).pending().some(d => d.decisionId === decisionId);
@@ -187,7 +192,10 @@ export function makeOperatorDeliveryEngine(deps: {
       };
       // A goal handed over with a return route takes its new escalations to that conversation as one relay task per episode,
       // ahead of the registry and any connector (return-route.ts). An episode the gateway already accepted stays with it (above).
-      const routed = resolveEscalationReturnRoute(deps.queueRepo.db, row);
+      // An occurrence carries the route its caller resolved from the seat's current work: an alert that already went out
+      // keeps the record of work that has since left it, and that record isn't where this prompt's person is.
+      const routed = occurrence ? { kind: "route" as const, route: occurrence.route, anchors: occurrence.anchors }
+        : resolveEscalationReturnRoute(deps.queueRepo.db, row);
       const local = routed.kind === "route" ? routeOnThisHost(routed.route) : null;
       if (routed.kind === "route" && local && existing) {
         // Another row holds the relay's id. It isn't this episode's relay: it's left as it is, and the existing route is used.

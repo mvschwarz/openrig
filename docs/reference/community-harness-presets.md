@@ -2,7 +2,8 @@
 
 A community harness is a coding harness an outside contributor maintains. You install it as one small data file, and a
 rig member runs it by naming it as its `runtime`. OpenRig doesn't qualify every installed harness. It shows them as community
-harnesses; plain presets use screen observations, while declared runners and hosted Pi-RPC programs report their activity.
+harnesses; plain presets use screen observations, or the hooks they declare their own script posts, while declared runners
+and hosted Pi-RPC programs report their activity.
 
 For what an integration author owns end to end, including a runner's duties and running a harness somewhere else, see
 the draft [integration author contracts](author-contracts.md).
@@ -18,14 +19,15 @@ it never reads an unsupported capability as idle, working, ready or verified.
 | Delivery | yes | `rig send` and queue wakes paste the text into the pane and press Enter, as for any seat. A pane that's back at a shell is refused (`target_runtime_unverified`) and nothing is typed. OpenRig doesn't confirm the harness took the message; `rig send --verify` checks the pane afterwards. |
 | Identity | when declared | With `launch_result`, the conversation is shown as reported by its launcher; with `names_conversation`, as named by OpenRig. Neither is observed by OpenRig. Without either, the identity is unavailable. |
 | Resume | when declared | `resume: true` with one of the two above (see [Reopening a conversation](#reopening-a-conversation-resume-true)). Without it, a resume says `Resume is unsupported: community harness "<name>" is launch-only`, and a restore stops and asks. |
-| Activity | partly | Read from the screen only; there are no activity hooks. Work and attention the screen shows are kept, but a screen that looks idle reads `unknown`, never idle, because a quiet prompt can be an approval or a pause. A [runner preset](#runner-presets-runner-true)'s own reports decide it instead. |
-| Attention | partly | Read from the screen: a permission question or numbered choice that OpenRig recognizes reads as needing attention, and `rig send` won't type into it. A prompt it doesn't recognize reads `unknown`. |
+| Activity | partly | Read from the screen only, unless the preset declares hooks. Work and attention the screen shows are kept, but a screen that looks idle reads `unknown`, never idle, because a quiet prompt can be an approval or a pause. A preset that declares the hooks its own script posts ([`activity_hooks`](#hook-reporting-presets-activity_hooks)) has them decide it instead, as a [runner preset](#runner-presets-runner-true)'s own reports do. |
+| Attention | partly | Read from the screen: a permission question or numbered choice that OpenRig recognizes reads as needing attention, and `rig send` won't type into it. Once the harness prints its next empty prompt (a line holding only `❯`, `›` or `»`) below an answered one, the answered one is history, even while it stays on screen. A prompt it doesn't recognize reads `unknown`. With [declared hooks](#hook-reporting-presets-activity_hooks), a screen reading counts only while it's newer than the latest hook. |
 | Approval | no | Approvals stay in the harness's own pane. OpenRig relays none, so a person answers them there. A [runner preset](#runner-presets-runner-true) is the exception: its runner submits the agent's permission requests to OpenRig, which asks a person, and the default is permit (section 7 of the [harness and runner contract](harness-runner-contract.md)). |
 | Cancel | no | A plain preset has no live native cancellation consumer. Its own manual controls remain available; `/abort` is ordinary input unless that program defines it. An implemented runner can support the [named native command](harness-runner-contract.md#optional-run-bound-native-input-and-wake-version-1), subject to its own capability and turn mapping. `rig seat stop` and `rig down` end the seat's tmux session; work outside that pane, such as a gateway, has separate custody and lifecycle. List those limits in the preset. Restarting in place and switching harness are refused. |
 | Transport | yes | The seat is a tmux pane like any other, so `rig capture`, `rig send` and `--host` work as they do for any seat. |
+| Handover | yes | `rig seat handover <seat> --source fresh` (or `rebuild`) launches the successor from the installed preset and records the harness, its runner declaration and any declared conversation on the successor's session, so its next relaunch or restore uses them. A missing preset or a launch wrapper the preset can't apply is refused before the previous occupant is ended. Whether the harness's command starts, signs in or gets ready is known only after that: such a failure leaves the binding unchanged, possibly with an unadopted successor running in the pane, so check it with `rig capture` before acting. `--recover` adopts only Claude Code successors, and a fork handover is refused before anything changes (only Claude Code and Codex conversations can be forked). A seat bound or reconciled onto a community harness, or handed over by an earlier version, has no recorded harness, which a relaunch or restore needs; a fresh handover launches its installed preset and records it. |
 
-**Not placed:** guidance, skills and startup files (a launch warns that they weren't delivered), and the model: set it in the harness's own
-configuration, or let a launcher that opts in take the seat's declared model (`passes_model`, below).
+**Not placed:** guidance, skills and the model. Set the model in the harness's own
+configuration, or let a launcher that opts in take the seat's declared model (`passes_model`, below). Startup files aren't placed either, except as text in the identity turn. If the preset sets `first_input` (below), its startup text files go in the first input, and a launch warns about any file it did not deliver. Without `first_input`, only the first file with an explicit `delivery_hint: send_text` joins the typed identity turn, if it's readable and not empty, and the launch warns about each file that doesn't join.
 
 **Check that the harness answers on its own first.** Before writing a preset, start the harness in a terminal outside OpenRig, with the
 same configuration and credentials your launcher will give it, and send it one prompt. Use the folder your launcher gives the seat, not
@@ -50,17 +52,18 @@ launch_result: true             # optional: the launcher reports the conversatio
 # names_conversation: true      # optional, instead of launch_result: OpenRig names the conversation (below)
 resume: true                    # optional, needs one of those two; declare it only once your harness's resume is checked
 startup_assisted: true           # optional: startup submission needs a person's check (below)
-first_input: true                # optional: launcher takes the first turn from OPENRIG_FIRST_INPUT (below)
+first_input: true                # optional: launcher takes the first turn, with every readable startup text file in order, from OPENRIG_FIRST_INPUT (below)
 # runner: true                  # optional, needs launch_result: the launcher reports the seat's activity (below)
 # passes_model: true            # optional: the launcher takes the seat's declared model from OPENRIG_MODEL (below)
 # launch_wrapper: true          # optional: a runner applies OPENRIG_LAUNCH_WRAPPER to its native child (below)
+# activity_hooks: [PreToolUse, PostToolUse, Stop]   # optional: the hooks the harness's own hook script posts (below)
 ```
 
 - **`command`** is a single program and its arguments. Shell syntax such as `|`, `&&`, `;`, redirections or `$(…)`
   is refused: put it in a script and name the script.
 - **Built-in runtime names are reserved.** A preset can't replace `claude-code`, `codex` or the other built-ins.
 - **Unknown fields are refused,** so a preset written for a newer OpenRig says so instead of half-working.
-- **Fork isn't supported, and resume only as described below.** Neither is placing skills, guidance or startup files. Except
+- **Fork isn't supported, and resume only as described below.** Neither is placing skills or guidance, or startup files other than as text in the identity turn: with `first_input`, the readable, non-empty startup text files that fit its 100 KiB budget; without it, only the first file with an explicit `delivery_hint: send_text`, if it's readable and not empty. Except
   for assisted startup below, the seat is called ready while something other than a shell runs in its pane, which says
   nothing about which conversation it is.
 
@@ -195,6 +198,62 @@ one at a time and in order, without making the agent wait. It finds the address 
 
 A runner declaration is not a native-input or wake declaration. The optional [run-bound channel](harness-runner-contract.md#optional-run-bound-native-input-and-wake-version-1) advertises implemented operations through an authenticated live hello; Core supports preset-owned consumers plus input-only managed OMP and hosted Pi-RPC consumers. The dsh example implements input, dedicated wake and named cancellation using its own invocation mapping. Typed remains every program's default, native selection is explicit per seat, and a Pi-compatible wrapper does not qualify or adopt another program's native operations.
 
+## Hook-reporting presets (`activity_hooks`)
+
+Some harnesses run hook scripts of their own at points in a turn. When yours does, its script can report those points to
+OpenRig, and the preset lists the events it posts. The seat's activity and attention then follow those posts, in `rig ps`,
+the MCP team read and the TUI graph. There's no runner and no extra credential: the script posts on the install-token path
+the seat's pane already has.
+
+```yaml
+activity_hooks: [PreToolUse, PostToolUse, Stop]   # the events your script posts; declare a turn start where it posts one
+```
+
+**What the script posts.** Each event goes to `POST <OPENRIG_URL>/api/activity/hooks` with `OPENRIG_ACTIVITY_HOOK_TOKEN`
+as the bearer token, both from the pane's environment. Every post names:
+- the seat, as `sessionName` (`OPENRIG_SESSION_NAME`) and `nodeId` (`OPENRIG_NODE_ID`);
+- `runtime` (`OPENRIG_RUNTIME`, the preset's name) and `generation` (`OPENRIG_OCCUPANT_GENERATION`);
+- `occurredAt`, stamped when the hook fires, and an increasing `sequence` where the harness can supply one, as a
+  runner's posts do;
+- `hookEvent` and `subtype`, as in the table.
+
+| The script posts | The seat reads |
+|---|---|
+| `UserPromptSubmit` or `active` (a turn start) | working |
+| `PreToolUse` or `PostToolUse` | working |
+| `Notification` / `permission_prompt` | needs input |
+| `Stop` / the turn's stop reason | idle |
+
+**The turn-start rule.** Whether a `Stop`'s idle lasts depends on whether the preset declares a turn start
+(`UserPromptSubmit` or `active`):
+- **With one,** idle holds until the next post, as for a runner, so it depends on that turn start's post arriving. A post
+  that states `livenessSeconds` still lapses after two missed intervals.
+- **Without one,** idle lasts the 15-second hook window, and then the screen decides: a changing screen reads working, a
+  quiet one `unknown`, never idle. So a turn your script doesn't report can read idle for the rest of that window.
+- **A working post** counts for 15 seconds. A long tool call with no hook then reads from the screen, never working forever.
+
+**Order.** Posts are taken in the order they happened (`occurredAt`, then `sequence`), not the order they arrived, so a
+delayed `Stop` doesn't read a working seat idle. OpenRig still records the late post. A post without `occurredAt` is
+stamped when it arrives, so a late one can be taken as current: send `occurredAt`. Nothing is refused for missing it.
+
+**Attention from the screen.** A permission question or numbered choice that OpenRig recognizes on screen reads as needs
+input while that reading is fresh (5 seconds) and its capture started after the seat's latest hook. The next hook post
+ends it, as does a screen showing no dialog or a failed read. A draft in the input box isn't a dialog: someone typing,
+or type-ahead during a long tool call, isn't a question. A dialog OpenRig doesn't recognize reads as the hooks and the
+turn-start rule say.
+
+**Good to know:**
+- **The declaration is fixed at launch,** as `runner` is: each launch, a handover's successor included, records it on the
+  session. Editing the preset changes the next launch, not a running seat.
+- **OpenRig trusts the declaration.** A script that doesn't post what the preset declares reads wrongly until the preset
+  is fixed; nothing demotes its hooks automatically.
+- **Ignored with a runner.** With `runner: true` or `protocol: pi-rpc`, the runner's reports decide, and `activity_hooks`
+  is ignored, not refused.
+- **The generation attributes a post; it isn't authentication,** as for a runner. A post with an earlier occupant's
+  generation doesn't count for the live seat.
+- **What to read:** `rig ps`'s ACTIVITY column, and `activity` in `rig ps --json`, show OpenRig's decision.
+  `agentActivity` is the older hook-and-screen reading and can differ from it.
+
 ## Pi-compatible RPC harnesses (`protocol: pi-rpc`)
 
 For a community harness that is a fork of Pi or speaks Pi's CLI and JSONL RPC protocol (such as OmO Native on senpi or Prime Agent), set `protocol: pi-rpc`.
@@ -234,6 +293,14 @@ Agent's CLI.
 - **The launcher:** it creates the session OpenRig named (`-c <name> --create-if-missing`), and on a resume reopens it
   without `--create-if-missing`, with its own Hermes home per seat. A name that matches nothing ends with Hermes's own
   "No session found" error.
+- **First startup input:** the preset declares `first_input: true`. With Hermes v0.23.4, the launcher passes
+  `OPENRIG_FIRST_INPUT` as `--query-file <path>`. Hermes v0.23.4's source seeds that text as the first turn of an
+  interactive terminal session. The launcher passes no first input on a resume. A missing, unreadable or empty file stops the
+  launch with an error; the startup text is never truncated to fit a command-line argument. This transport is covered
+  with a stand-in; unattended startup still needs checking with the installed Hermes.
+  A fresh handover passes its complete restore packet through the same `--query-file` route, with no later typed
+  duplicate. Submission and consumption remain unconfirmed; do not resend the packet or repeat the handover because
+  uptake is unknown. This native handover path still needs checking with the installed Hermes.
 - **Settings go in the seat's Hermes `config.yaml`, not in flags:** Hermes's CLI creates a named session with no launch
   flags and then reopens it, refusing any creation flag (model, provider, `--max-turns`) that differs. So the preset's
   command carries none, and each seat's `config.yaml`, in its Hermes home, sets them before the seat's first start:
@@ -276,8 +343,11 @@ Copy the launcher and the preset for your mode, and maintain them as your own.
 processes, a gateway say, may keep running after it. OpenRig doesn't stop them, and whether they survive isn't exercised
 by OpenRig's tests, so check the harness's own processes after `rig down`. Each preset's limits say what to expect.
 
-**Not supported for community harnesses:** restarting a seat in place (`rig seat restart` is for Codex seats) and
-switching harness on a running seat. Each says so before anything changes.
+**Not supported for community harnesses:** restarting a seat in place (`rig seat restart` is for Codex seats). It says
+so before anything changes. To move a running single-pane seat to or from an installed harness, use
+`rig seat set-runtime <seat> --runtime <target> --reason <text>`, where the target is the harness's name, or `codex`,
+`claude-code` or `pi` to move off it. It starts a new conversation with a handover. A later resume of a harness
+successor's conversation works only when that harness's preset declares `resume`.
 
 ## An example: Cursor
 
@@ -296,6 +366,84 @@ CLI.
   `<unknown sender>`; that doesn't mean the receiving Cursor seat lost its identity.
 
 Copy both and maintain them as your own.
+
+## An example: agy
+
+[`community-harness-examples/agy/`](community-harness-examples/agy/) has two presets for the Antigravity CLI (`agy`).
+Neither is a Google-supported integration.
+- **`agy.yaml` is the default:** a runner over `agy acp`, on Gemini API-key auth.
+- **`agy-plain.yaml` is the fallback:** agy's own terminal UI, read from the screen.
+- **Both use the same key handling:** `"modelProvider": "gemini"` in the seat's agy home, and a key file read into agy's
+  environment. Google's [Authenticate page](https://antigravity.google/docs/install/) ("Using a Gemini API key") says the
+  key variable alone has no effect, and that agy won't start with that setting and no key.
+- **Choose data sharing yourself, for either preset.** In both checks, a fresh agy home's first start of agy's own terminal
+  UI showed a "Terms & Data Use" screen with data sharing already checked. The choice isn't in `settings.json`, so start
+  agy once in the seat's agy home and make it before the seat uses that home.
+
+### The runner: `agy.yaml` and `openrig-agy-runner.mjs`
+
+- **What one run checked,** with agy 1.5.13, a Gemini API key and Gemini 4 Neon High, on OpenRig 0.7.20:
+  - idle and working;
+  - the model line in `rig ps`, `gemini-4-neon-high`, reported by the runner;
+  - a same-conversation resume: the same `nativeRef` before and after, and agy recalled a word given before the restart;
+  - permissions through OpenRig. With no registered person, OpenRig permits each of agy's requests (`allow_once`), so its
+    shell commands run unattended, with `GEMINI_API_KEY` in their environment. Register a person to answer them;
+  - a queue wake, typed in within seconds.
+
+  It didn't rerun the plain preset, `rig acp serve`, or a missing-conversation refusal through a full restore.
+- **Auth, by name:**
+  - **The setting:** in the seat's agy home, `.gemini/antigravity-cli/settings.json` sets `"modelProvider": "gemini"`.
+  - **The key:** the runner reads it from the file `--key-file` names, and sets `GEMINI_API_KEY` in agy's environment
+    only. It never goes in the runner's arguments, its output or the preset.
+  - **The limit:** agy's shell tools inherit `GEMINI_API_KEY`.
+- **Pin the model.** On API-key auth, agy's default is Gemini 3.1 Pro (Low). After the conversation opens, the runner
+  sends `session/set_model` with `--model`, then reports that model. `rig acp run -- agy acp` can't pin a model, so it runs
+  agy's default.
+- **When agy carries on by itself,** after a background task finishes, it sends output or a permission request with no
+  prompt open. The runner treats that as a turn the agent started:
+  - the seat reads working while agy talks, and idle after 20 seconds of quiet;
+  - the permission request goes through OpenRig.
+
+  In the check, this also fired once right after a resume, harmlessly.
+- **The credential:** the runner holds the launch's activity credential and makes the reports, and agy and its tools
+  don't receive it. As with any runner, the credential identifies the reporting launch, not an independently verified
+  native conversation or model.
+- **Resume** uses `session/resume` only, because agy's `session/load` of an unknown id succeeds silently. A conversation
+  that won't reopen is reported missing only when every page of agy's own list was read and none names it. That treats
+  agy's list as complete, which agy doesn't document. Any other failure leaves the resume unconfirmed, and nothing new
+  starts.
+- **Its base:** it's adapted from an earlier version of the [dsh example runner](#an-example-runner-dsh). It takes input
+  typed into the pane and doesn't use the runner channel.
+- **Quote each `limits:` item in your copy.** An unquoted item containing `: ` is read as a mapping, not text, and
+  OpenRig refuses the preset with "limits must be a list of non-empty strings".
+
+### The fallback: `agy-plain.yaml` and `openrig-agy-launch`
+
+The plain preset runs agy's own terminal UI and doesn't use `agy acp`. It was checked twice, with agy 1.5.13 and Gemini 4
+Neon: once on an agy sign-in, and once on a Gemini API key on OpenRig 0.7.20, where a queue wake and a same-conversation
+resume worked.
+- **The key and the model:** `--key-file` and `--model` work as the runner's do. On an agy sign-in, leave them out and
+  don't set `modelProvider`.
+- **A fresh launch spends one small model turn.** agy allocates a conversation id only at its first prompt. So the
+  launcher runs one headless turn (`agy -p "Reply with exactly: ready" --output-format json`), reads `conversation_id`
+  from its JSON, reports it, then opens that conversation with `agy --conversation <id>`. On a key, that turn measured
+  about 8.9k input tokens, about $0.03 at Gemini 4 Neon's list price, once per fresh launch (one launch measured). A
+  resume runs no such turn.
+- **The resume check:** `agy --conversation <unknown id>` doesn't fail; it starts a new conversation without refusing.
+  So on a resume the launcher checks that `conversations/<id>.db` exists in the seat's agy home. When it doesn't, the
+  launcher reports `error: "missing"` and starts nothing. That check was run on the launcher directly, not through an
+  OpenRig restore.
+- **Setup goes in the preset's `command`.** The seat's pane gets only the daemon's minimal environment. So the preset
+  passes the seat's agy home, the agy executable and the folder holding `rig` as the launcher's arguments (`--agy-home`,
+  `--agy`, `--rig-path`), and agy must be reachable from the pane.
+- **Let agy run `rig`, mostly:** agy asks before each shell command. `permissions.allow: ["command(rig)"]` in
+  `.gemini/antigravity-cli/settings.json` under the seat's agy home covers a lone `rig …` command only. Anything with `;`,
+  `&&`, `|` or a redirect still prompts, even when every part is allowed, and agy chains commands often. So a person stays
+  needed at the pane; OpenRig relays no approvals here.
+- **What OpenRig reads:** activity comes from the screen only. In both checks the seat read `working` at rest and at
+  agy's prompt, and the model reads unknown.
+
+Copy what you use and maintain it as your own.
 
 ## An example: Pi's terminal UI
 
@@ -349,7 +497,7 @@ Its [README](community-harness-examples/dsh/README.md) has the setup and a check
 and maintain them as your own.
 
 The launcher is the contributor's code, in the contributor's package. OpenRig runs no code from a preset and loads no
-module into its daemon. A preset that sets `launch_result`, `names_conversation`, `startup_assisted`, `first_input`, `runner`, `passes_model` or `launch_wrapper` is refused by an older
+module into its daemon. A preset that sets `launch_result`, `names_conversation`, `startup_assisted`, `first_input`, `runner`, `passes_model`, `launch_wrapper` or `activity_hooks` is refused by an older
 OpenRig that doesn't know the field.
 
 ## Community-maintained runner: nodecode (@smota)
@@ -372,13 +520,32 @@ A runner preset for [nodecode](https://nodecode.ai), a self-modifying Common Lis
 
 ## Pass the first startup input at launch
 
-A format-1 preset may set `first_input: true` (a boolean, default false). OpenRig composes the same initial identity turn it would otherwise paste, including the first merged text file, durable-obligation guidance and any selected orientation challenge. Before launch it writes that text to a per-attempt 0600 file under its own `state/first-input/` folder and passes the path as `OPENRIG_FIRST_INPUT`. The typed launch command carries the path, not the text; an argument-based launcher still puts the text in the native harness’s argv.
+A format-1 preset may set `first_input: true` (a boolean, default false). OpenRig composes the same initial identity turn it would otherwise paste, including every readable, non-empty startup file delivered as text (an explicit `delivery_hint: send_text`, or `auto` resolving to text) in its existing order, durable-obligation guidance and any selected orientation challenge. Before launch it writes that text to a per-attempt 0600 file under its own `state/first-input/` folder and passes the path as `OPENRIG_FIRST_INPUT`. The typed launch command carries the path, not the text; an argument-based launcher still puts the text in the native harness’s argv.
 
-The contributor-owned launcher reads the file and uses its harness’s supported initial-prompt route: the Cursor example passes one positional prompt; OpenClaw uses `--message`. Core knows neither flag. If no initial identity turn is due (an ordinary resume, for example), the variable is absent and the launcher starts without a first message. Later startup files and actions use their existing delivery paths; they are not folded into the launch file.
+The contributor-owned launcher reads the file and uses its harness’s supported initial-prompt route: the Cursor example passes one positional prompt; OpenClaw uses `--message`; Hermes uses `--query-file <path>` to avoid putting the text on argv. Core does not choose these native options. If no initial identity turn is due (an ordinary resume, for example), the variable is absent and the launcher starts without a first message. Those files are in the launch file and are not delivered a second time; an empty or unreadable one is left out and still warned about as not delivered. Startup actions after the identity turn use their existing delivery paths. Presets without `first_input` are unchanged: only the first file with an explicit `delivery_hint: send_text` joins the identity turn, and only if it is readable and not empty. That check reads the hint as written, so an `auto` file that resolves to text never joins, even when it is listed first. A community harness isn't sent the files that don't join; the launch warns about each one, as before.
+
+Startup files fold into the first input while the whole input stays within 100 KiB of UTF-8. A launcher that passes it as one argument, as the Cursor, OpenClaw and Pi-TUI examples do, is bound by Linux's limit of 128 KiB for a single argument, so a startup file that would take the input past 100 KiB is left out whole, with the files after it, and warned about as not delivered. The generated identity text, durable-obligation guidance and any orientation challenge always go in whole and aren't limited: if they alone pass 100 KiB, the first input does too, and every startup file is left out.
 
 OpenRig records `node.startup_first_input_passed` with the path and `submission: unconfirmed`. This says the input was passed at launch, not that the native harness submitted or read it. An uncertain launch is not permission to replay it. Readiness remains process-only. `startup_assisted` is independent: when declared, startup still requires a person’s acknowledgement, including when the first input was passed at launch.
 
+A fresh `rig seat handover --source fresh` to a community preset that declares `first_input` passes the complete restore packet as that one launch input. The packet carries the seat identity, startup-file references and predecessor context; OpenRig does not type a second packet afterward. `seat.handover_first_input_passed` records the file path separately from the later handover commit. The result and completed record keep the packet's submission and consumption unconfirmed; passing the file does not prove the native harness submitted or read it. Unknown uptake does not trigger a resend or another handover. Resumes keep their existing path. A native Hermes handover still needs qualification with the installed harness.
+
 Presets without `first_input` and built-in runtimes keep their existing behavior. Older OpenRig versions reject this new field as unknown. The private input file remains for diagnostics; it can contain private startup context. A launcher that turns its contents into one argument is subject to the platform’s argument-size limit; the launcher must report a launch error rather than silently truncate the turn. The examples’ argument transport is covered with stand-ins; native unattended startup still requires qualification with the installed harness.
+
+## Declare a model catalog
+
+A format-1 preset may include advisory model choices for settings clients.
+
+```yaml
+model_catalog:
+  runtime_version: "1.2.3"
+  models:
+    - id: example/model-a
+      effort_levels: [low, high]
+    - id: example/model-b
+```
+
+Omit `runtime_version` when it is unknown and omit `effort_levels` when the preset has no per-model effort information. The API's `runtimeVersion` is this declaration. OpenRig does not read the installed harness version for this response. An explicit `models: []` declares an empty list. Missing or invalid catalog metadata makes the [seat catalog](seat-node-targeting.md#model-and-effort-catalog) unavailable and leaves preset launch behavior unchanged. Older OpenRig versions may reject `model_catalog` as an unknown field.
 
 ## Pass the seat's declared model at launch
 
@@ -408,8 +575,17 @@ model a resumed session runs stays unknown unless the harness's own evidence say
   `config.yaml.example` already has a config, so set its model there. Hermes v0.22.4 fixes a session's
   launch settings when it creates it (its own source), so a resumed Hermes session runs with what it was created with.
 
-Both example presets ship with `passes_model: false` until that mapping has been checked with the real harness. Presets
-without the field and built-in runtimes are unchanged, and older OpenRig versions reject it as unknown.
+The Cursor example ships with `passes_model: true`: it was checked with OpenRig 0.7.19 and Cursor CLI 2026.10.19-6bbf2c4
+for a new chat only, and resume is not verified. The Hermes example still ships with `passes_model: false` until its
+mapping has been checked with the real harness. Notes from the Cursor check, for that version:
+- Cursor keeps the passed model as its own default: the seat's `cli-config.json` changed to it, so later chats in that
+  config folder start on it even without `--model`.
+- A fresh start in a folder whose `.cursor/mcp.json` lists MCP servers stops at Cursor's approval screen for them before
+  the chat opens. The example launcher's approval flags are unchanged.
+- `rig ps` still reads the effective model as unknown for a community harness. The model passed to the launcher and the
+  one shown on Cursor's screen are separate facts.
+
+Presets without the field and built-in runtimes are unchanged, and older OpenRig versions reject it as unknown.
 
 ## Interactive Pi in a terminal seat: the coordination skills
 
@@ -419,7 +595,7 @@ Pi agent directory (`$OPENRIG_HOME/state/pi/<session>/agent/skills/`), or for Wo
 copies (openrig-world's `PI-SKILLS.md`). The [`pi-tui` example](#an-example-pis-terminal-ui) above does step 1 for its
 seats in its launcher.
 
-OpenRig installs no skills for a terminal or community seat: it skips their resources and startup files, and `rig skill
+OpenRig installs no skills for a terminal or community seat: it skips their resources, places startup files only as text in a community seat's identity turn (with `first_input`, the readable, non-empty startup text files that fit its 100 KiB budget; without it, only the first file with an explicit `delivery_hint: send_text`, if it's readable and not empty), and `rig skill
 loadout` covers Claude Code and Codex only. Without the coordination skills, the agent there doesn't know the queue's habits,
 such as parking a row that waits on CI instead of leaving it in progress, or handing work on so the next row names its
 source. The seat's setup does two things.

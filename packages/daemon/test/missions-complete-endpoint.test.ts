@@ -18,6 +18,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
+import { migrate } from "../src/db/migrate.js";
+import { coreSchema } from "../src/db/migrations/001_core_schema.js";
+import { eventsSchema } from "../src/db/migrations/003_events.js";
+import { streamItemsSchema } from "../src/db/migrations/023_stream_items.js";
+import { queueItemsSchema } from "../src/db/migrations/024_queue_items.js";
 import { SliceIndexer } from "../src/domain/slices/slice-indexer.js";
 import { missionsRoutes } from "../src/routes/missions.js";
 import { slicesRoutes } from "../src/routes/slices.js";
@@ -247,6 +252,36 @@ describe("POST /api/missions/:missionId/complete", () => {
     expect(res.status).toBe(503);
   });
 
+  it("finds the mission folder without reading queue_items on a cold index (#3354)", async () => {
+    const queueDb = createDb(":memory:");
+    migrate(queueDb, [coreSchema, eventsSchema, streamItemsSchema, queueItemsSchema]);
+    const insert = queueDb.prepare(
+      `INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, tags, body)
+       VALUES (?, '2026-05-04T00:00:00.000Z', '2026-05-04T00:00:00.000Z', 'src@r', 'dst@r', 'pending', 'routine', NULL, ?)`,
+    );
+    for (let i = 0; i < 20; i++) insert.run(`q-${i}`, `work on mission-${i % 4} slice-${i}`);
+    for (let m = 0; m < 4; m++) {
+      writeMissionReadme(missionsRoot, `mission-${m}`, "---\nstatus: active\n---\n# Mission\n");
+      writeSliceInMission(missionsRoot, `mission-${m}`, `slice-${m}`);
+    }
+    const coldIndexer = new SliceIndexer({ slicesRoot: missionsRoot, dogfoodEvidenceRoot: null, db: queueDb });
+    const statements: string[] = [];
+    const prepare = queueDb.prepare.bind(queueDb);
+    queueDb.prepare = ((sql: string) => {
+      statements.push(sql);
+      return prepare(sql);
+    }) as typeof queueDb.prepare;
+    try {
+      const res = await buildApp(coldIndexer).request("/api/missions/mission-2/complete", { method: "POST" });
+      expect(res.status).toBe(200);
+      const readme = fs.readFileSync(path.join(missionsRoot, "mission-2", "README.md"), "utf-8");
+      expect(readme).toContain("status: complete");
+      expect(statements.filter((sql) => /queue_items/i.test(sql))).toEqual([]);
+    } finally {
+      queueDb.close();
+    }
+  });
+
   it("preserves unrelated frontmatter fields when updating status", async () => {
     writeMissionReadme(
       missionsRoot,
@@ -265,6 +300,90 @@ describe("POST /api/missions/:missionId/complete", () => {
     expect(readme).toContain("status: complete");
     expect(readme).toContain("id: preserves");
   });
+
+  it("writes the walked physical mission folder when slicesRoot contains .. across a symlink", async () => {
+    const realBase = path.join(cleanupRoot, "real-base");
+    const realLinkTarget = path.join(realBase, "nested");
+    const realMissions = path.join(realBase, "missions");
+    const decoyMissions = path.join(cleanupRoot, "missions");
+    fs.mkdirSync(realLinkTarget, { recursive: true });
+    fs.mkdirSync(realMissions, { recursive: true });
+
+    writeMissionReadme(realMissions, "m-dotdot", "---\nstatus: active\n---\n# Real mission\n");
+    writeSliceInMission(realMissions, "m-dotdot", "s-dotdot");
+    writeMissionReadme(decoyMissions, "m-dotdot", "---\nstatus: active\n---\n# Decoy lexical mission\n");
+    writeSliceInMission(decoyMissions, "m-dotdot", "s-dotdot");
+
+    const linkPath = path.join(cleanupRoot, "link");
+    fs.symlinkSync(realLinkTarget, linkPath);
+    const dotDotRoot = `${linkPath}${path.sep}..${path.sep}missions`;
+
+    const dotDotIndexer = new SliceIndexer({ slicesRoot: dotDotRoot, dogfoodEvidenceRoot: null, db });
+    const expectedMissionPath = path.join(fs.realpathSync.native(realMissions), "m-dotdot");
+    expect(dotDotIndexer.missionPath("m-dotdot")).toBe(expectedMissionPath);
+
+    const app = buildApp(dotDotIndexer);
+    const post = await app.request("/api/missions/m-dotdot/complete", { method: "POST" });
+    expect(post.status).toBe(200);
+
+    expect(fs.readFileSync(path.join(realMissions, "m-dotdot", "README.md"), "utf-8")).toContain("status: complete");
+    expect(fs.readFileSync(path.join(decoyMissions, "m-dotdot", "README.md"), "utf-8")).toContain("status: active");
+
+    const after = await app.request("/api/missions/m-dotdot", { method: "GET" });
+    expect(after.status).toBe(200);
+    const afterBody = (await after.json()) as { status: string | null; missionPath: string };
+    expect(afterBody.missionPath).toBe(expectedMissionPath);
+    expect(afterBody.status).toBe("complete");
+  });
+
+  it("keeps alias spelling and completes the target mission folder when slicesRoot is a symlink alias without ..", async () => {
+    const realTarget = path.join(cleanupRoot, "real-alias-target");
+    const otherTarget = path.join(cleanupRoot, "other-target");
+    fs.mkdirSync(realTarget, { recursive: true });
+    fs.mkdirSync(otherTarget, { recursive: true });
+
+    writeMissionReadme(realTarget, "m-alias", "---\nstatus: active\n---\n# Alias target mission\n");
+    writeSliceInMission(realTarget, "m-alias", "s-alias");
+    writeMissionReadme(otherTarget, "m-alias", "---\nstatus: active\n---\n# Unrelated sibling mission\n");
+    writeSliceInMission(otherTarget, "m-alias", "s-alias");
+
+    const aliasRoot = path.join(cleanupRoot, "alias-missions");
+    fs.symlinkSync(realTarget, aliasRoot);
+
+    const aliasIndexer = new SliceIndexer({ slicesRoot: aliasRoot, dogfoodEvidenceRoot: null, db });
+    const expectedAliasMissionPath = path.join(path.resolve(aliasRoot), "m-alias");
+    expect(aliasIndexer.missionPath("m-alias")).toBe(expectedAliasMissionPath);
+
+    const app = buildApp(aliasIndexer);
+    const before = await app.request("/api/missions/m-alias", { method: "GET" });
+    expect(before.status).toBe(200);
+    const beforeBody = (await before.json()) as { status: string | null; missionPath: string };
+    expect(beforeBody.missionPath).toBe(expectedAliasMissionPath);
+    expect(beforeBody.status).toBe("active");
+
+    const post = await app.request("/api/missions/m-alias/complete", { method: "POST" });
+    expect(post.status).toBe(200);
+
+    expect(fs.readFileSync(path.join(realTarget, "m-alias", "README.md"), "utf-8")).toContain("status: complete");
+    expect(fs.readFileSync(path.join(otherTarget, "m-alias", "README.md"), "utf-8")).toContain("status: active");
+
+    const after = await app.request("/api/missions/m-alias", { method: "GET" });
+    expect(after.status).toBe(200);
+    const afterBody = (await after.json()) as { status: string | null; missionPath: string };
+    expect(afterBody.missionPath).toBe(expectedAliasMissionPath);
+    expect(afterBody.status).toBe("complete");
+  });
+
+  it("completes a mission posted with a JSON null body, as with no body", async () => {
+    writeMissionReadme(missionsRoot, "nullbody", "---\nid: nullbody\nstatus: active\n---\n# Body\n");
+    writeSliceInMission(missionsRoot, "nullbody", "s");
+    const app = buildApp(indexer);
+    const res = await app.request("/api/missions/nullbody/complete", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "null",
+    });
+    expect(res.status).toBe(200);
+    expect(fs.readFileSync(path.join(missionsRoot, "nullbody", "README.md"), "utf-8")).toContain("status: complete");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -277,7 +396,7 @@ describe("POST /api/missions/:missionId/complete", () => {
 type SidecarBody = { missions: Record<string, { authoredStatus: string | null; readiness: unknown }> };
 
 const legacyReadiness = {
-  name: "relx", state: "legacy", historicalStatus: null, slices: [], issues: [],
+  name: "relx", state: "legacy", historicalStatus: null, slices: [], issues: [], activeSlices: 0,
   revision: expect.stringMatching(/^[a-f0-9]{64}$/),
 };
 
@@ -337,5 +456,90 @@ describe("VM-005 B1 — read-after-write coherence at the daemon's own API", () 
     expect(indexer.get("target")).toBe(recordBefore);
     // ...while the sidecar rebuilt from disk with the new word.
     expect(indexer.missionAuthoredStatuses()["relx"]).toEqual({ authoredStatus: "complete" });
+  });
+});
+
+// #3616 — `rig scope mission set --status` writes any status word with the complete writer, through the daemon, so
+// the slice list's cached word is refreshed; it names the mission folder it resolved.
+describe("POST /api/missions/:missionId/status", () => {
+  const post = (app: Hono, id: string, body: unknown) => app.request(`/api/missions/${id}/status`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const authored = (root: string, id: string, status: string) => {
+    const mission = path.join(root, id), slice = path.join(mission, "slices", "intro");
+    fs.mkdirSync(slice, { recursive: true });
+    fs.writeFileSync(path.join(mission, "SPEC.md"), "# Mission\n");
+    fs.writeFileSync(path.join(slice, "slice.yaml"), "kind: slice\n");
+    fs.writeFileSync(path.join(slice, "SPEC.md"), "# Intro\n");
+    fs.writeFileSync(path.join(mission, "mission.yaml"), `kind: mission\nmetadata:\n  name: ${id}\n  status: ${status} # comment kept\ncomposition:\n  slices:\n    - ref: slices/intro/slice.yaml\n      order: 1\n`);
+    return mission;
+  };
+
+  it("writes the word, refreshes the slice list's cached word, and returns what the readers now serve", async () => {
+    const mission = authored(missionsRoot, "authored", "planned");
+    const app = buildAppWithSlices(indexer);
+    const primed = await (await app.request("/api/slices?filter=all")).json() as SidecarBody;
+    expect(primed.missions.authored!.authoredStatus).toBe("planned");
+    const res = await post(app, "authored", { status: "active" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ missionId: "authored", missionPath: mission, status: "active", outcome: "written",
+      served: { status: "active", countsTowardReadiness: true } });
+    const hot = await (await app.request("/api/slices?filter=all")).json() as SidecarBody;
+    expect(hot.missions.authored!.authoredStatus).toBe("active");
+    expect(fs.readFileSync(path.join(mission, "mission.yaml"), "utf8")).toContain("status: active # comment kept");
+    expect(await (await post(app, "authored", { status: "active" })).json()).toMatchObject({ outcome: "unchanged" });
+  });
+
+  it("keeps a legacy commented status in lockstep across the write result, route and refreshed slice list", async () => {
+    writeMissionReadme(missionsRoot, "legacy-comment", "---\nstatus: planned # keep comment\n---\n# Mission\n");
+    writeSliceInMission(missionsRoot, "legacy-comment", "intro");
+    const app = buildAppWithSlices(indexer);
+    const primed = await (await app.request("/api/slices?filter=all")).json() as SidecarBody;
+    expect(primed.missions["legacy-comment"]!.authoredStatus).toBe("planned");
+    const response = await post(app, "legacy-comment", { status: "active" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ served: { status: "active" } });
+    const route = await (await app.request("/api/missions/legacy-comment")).json() as { status: string };
+    expect(route.status).toBe("active");
+    const hot = await (await app.request("/api/slices?filter=all")).json() as SidecarBody;
+    expect(hot.missions["legacy-comment"]!.authoredStatus).toBe("active");
+    expect(fs.readFileSync(path.join(missionsRoot, "legacy-comment", "README.md"), "utf8")).toContain("status: active # keep comment");
+  });
+
+  it("writes the folder it's named, which needn't be under this daemon's roots, and only a folder named for the mission", async () => {
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "missions-elsewhere-"));
+    try {
+      const mission = authored(elsewhere, "named", "planned");
+      const app = buildApp(indexer);
+      const wrong = await post(app, "other", { status: "active", missionPath: mission });
+      expect(wrong.status).toBe(404);
+      expect(fs.readFileSync(path.join(mission, "mission.yaml"), "utf8")).toContain("status: planned");
+      const res = await post(app, "named", { status: "release-candidate", missionPath: mission });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ missionPath: mission, served: { status: "release-candidate", countsTowardReadiness: true } });
+    } finally {
+      fs.rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+
+  it("needs one non-empty line of status, and writes nothing otherwise", async () => {
+    const mission = authored(missionsRoot, "authored", "planned");
+    const app = buildApp(indexer);
+    for (const body of [{}, null, { status: "  " }, { status: "active\nkind: x" }]) {
+      const res = await post(app, "authored", body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "status_required" });
+    }
+    expect(fs.readFileSync(path.join(mission, "mission.yaml"), "utf8")).toContain("status: planned # comment kept");
+  });
+
+  it("leaves a mission.yaml it can't parse as it was, and says so", async () => {
+    const mission = authored(missionsRoot, "authored", "planned");
+    const broken = "kind: mission\nmetadata: [unclosed\n";
+    fs.writeFileSync(path.join(mission, "mission.yaml"), broken);
+    const res = await post(buildApp(indexer), "authored", { status: "active", missionPath: mission });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error: "mission_status_write_failed", message: expect.stringContaining("it can't be parsed") });
+    expect(fs.readFileSync(path.join(mission, "mission.yaml"), "utf8")).toBe(broken);
   });
 });

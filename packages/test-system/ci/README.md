@@ -83,6 +83,12 @@ content, and the four server instruction lines. The captured MCP results and dir
 daemon error readback are in the case report. Both MCP children close before teardown;
 this adds no container, YAML verb, provider client or model call.
 
+`../scenarios/seat-pool-adds-an-agent-for-waiting-rows.yaml` (`seat-pool-add`) runs the same way, healthy
+only. It brings up a one-member stub rig whose member is the model of a pool of one (`pool-stub.yaml`), puts two
+rows in the model's queue, and asserts through the shipped `rig ps` and `rig queue list` that the armed `seat-pool`
+job adds `work-worker-s1@pool-stub` and moves a row to it. Its planted failure (the policy left out of the watchdog
+engine) is a product-code mutation, so it stays per-PR evidence outside CI.
+
 The other library scenarios are **unadmitted**. Several need step-time `emit`,
 `policy`, `mutate`, or `restore`. Others have incomplete assertions or setup:
 clean-lifecycle has no post-down residue assertion, ps-scope neither brings up its
@@ -111,10 +117,10 @@ DOCKER_HOST=ssh://your-test-executor bash scripts/run-pr-scenarios.sh \
 Leave `DOCKER_CONTEXT` unset when selecting `DOCKER_HOST`, so a saved context cannot
 override the explicitly selected executor. This does not change Docker configuration.
 Use a fresh output directory for each retained run. Without `--mode` the selected
-seeded case runs healthy / lost-baton / healthy. Without `--case` all nine cases run,
-fifteen container runs by default: the `fixture` and `library` seeded pairs (healthy /
+seeded case runs healthy / lost-baton / healthy. Without `--case` all ten cases run,
+sixteen container runs by default: the `fixture` and `library` seeded pairs (healthy /
 lost-baton / healthy each), the `refocus-parked` seeded pair (healthy / seeded /
-healthy), and the six passing-only cases (healthy once each). A single healthy run
+healthy), and the seven passing-only cases (healthy once each). A single healthy run
 establishes only that leg; it is not the paired seeded-regression proof.
 
 The client can be macOS/arm64 while Docker is Linux/amd64: the build reads the
@@ -141,7 +147,7 @@ images or other agents' containers.
 
 ## Refocus context regression controls
 
-`refocus-parked` runs the real typed blocked-row setup, daemon `queue whoami`, shipped refocus hook and trace. The `hook_context` observation carries the hook's exact raw JSON stdout and its parsed `additionalContext`; pane text is not evidence. The emit step switches the work packet on (`packet: true`), so the healthy context must show the row under `HELD WORK (blocked; this is not next)` with its blocker, and never the slice as current work. The same fresh scenario runs healthy, seeded, healthy. Its fault substitutes a scratch Python launcher for this hook's trace child, verifies the packet carried exactly that one real held row, then moves it into the candidates as the seat's current work and runs the real trace. The hook's own emitted context must then fail step4, rendering the held row's slice as `WORK FROM QUEUE EVIDENCE`. An unrelated timeout/action failure or mere exit1 is rejected. `refocus-parked-off` is the packet-off control (`packet: false`): the same parked row keeps today's labelled root fallback. `refocus-active` claims the equivalent typed row and requires that work node's intent with no fallback. The emitter gives the hook its selectable 20 s budget, since these scenarios assert content, not latency.
+`refocus-parked` runs the real typed blocked-row setup, daemon `queue whoami`, shipped refocus hook and trace. The `hook_context` observation carries the hook's exact raw JSON stdout and its parsed `additionalContext`; pane text is not evidence. The emit step switches the work packet on (`packet: true`), so the healthy context must show the row under `HELD WORK (blocked; this is not next)` with its blocker, and its slice only as labelled context (`CONTEXT FROM HELD AND PENDING WORK`), never as current work. The freshly built seat also holds OpenRig's pending roster-ready notice, which names no mission: it must stay listed, and is set aside when deciding the mission (`1 OpenRig notice set aside`). The same fresh scenario runs healthy, seeded, healthy. Its fault substitutes a scratch Python launcher for this hook's trace child, verifies the packet carried exactly that one real held row, then moves it into the candidates as the seat's current work and runs the real trace. The hook's own emitted context must then fail step4, rendering the held row's slice as `WORK FROM QUEUE EVIDENCE`. An unrelated timeout/action failure or mere exit1 is rejected. `refocus-parked-off` is the packet-off control (`packet: false`): the same parked row reaches the trace from the plain `queue whoami` answer and is shown the same way, as labelled context with its held row and the listed roster notice, never as current work and with no root fallback. `refocus-active` claims the equivalent typed row and requires that work node's intent with no fallback. The emitter gives the hook its selectable 20 s budget, since these scenarios assert content, not latency.
 
 These are controlled hook invocations against the actual scenario daemon, not native Claude/Codex hook scheduling or agent consumption. Fixtures and fault launchers stay under the scenario scaffold; installed hooks are unchanged. The pre-existing queue-durability and passing-only cases are retained.
 

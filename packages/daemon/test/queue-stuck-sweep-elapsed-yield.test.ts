@@ -367,3 +367,31 @@ describe("the pass yields on elapsed time, across awaits, and still every 50 row
     expect(runs[1]).toBe(50);
   });
 });
+
+describe("aged stopped candidates yield while consolidating", () => {
+  it("honors elapsed work under the row budget and keeps every stop diagnosis", async () => {
+    const count = 12;
+    expect(count).toBeLessThan(STUCK_SWEEP_YIELD_EVERY_ROWS);
+    for (let i = 0; i < count; i++) row(`qitem-stop-${i}`, { state: "pending", destination: "stopped@r",
+      created: hoursAgo(3), updated: hoursAgo(3), nudge: "awaiting-pickup: stopped" });
+    const time = stubClock();
+    const turns = ticker();
+    const seen: number[] = [];
+    const classify = repo.classifyDestinationOf.bind(repo);
+    vi.spyOn(repo, "classifyDestinationOf").mockImplementation(session => {
+      if (session !== "stopped@r") return classify(session);
+      seen.push(turns.now());
+      time.t += ELAPSED_MS + 1; // one classification consumes the elapsed budget, without sleeping
+      return { class: "unroutable", stopped: true, teaching: "awaiting-pickup: stopped; pickup is not promised." };
+    });
+    try {
+      const result = await runStuckSweep({ db, queueRepo: repo, log: () => {}, unclaimedAgeMinutes: 60,
+        resolveOrchestrator: () => "lead@r", sessionConfirmedMissing: () => false,
+        resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null, isRegisteredHost: () => false });
+      expect(result.findings.filter(f => f.kind === "undelivered-wake" && f.action === "created")).toHaveLength(count);
+      expect(seen.length).toBeGreaterThanOrEqual(2 * count); // delivery and consolidation both classified the rows
+      // A row's atomic work may classify more than once; a whole candidate backlog must not stay on one turn.
+      expect(Math.max(...stretches(seen))).toBeLessThanOrEqual(3);
+    } finally { turns.stop(); }
+  });
+});

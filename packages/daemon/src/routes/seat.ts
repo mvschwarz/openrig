@@ -1,6 +1,6 @@
 import { RunnerChannel } from "../domain/runner-channel.js";
 import type { ClaudeCompactionEnforcer } from "../domain/claude-compaction-enforcer.js";
-import { OutboxHandler } from "../domain/outbox-handler.js";
+import { OutboxHandler, heldMessagesNotice } from "../domain/outbox-handler.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
@@ -25,7 +25,7 @@ import { OPENRIG_HOME } from "../openrig-compat.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import type { SessionTransport } from "../domain/session-transport.js";
-import { DeliveryGuardError } from "../domain/seat-delivery-guard.js";
+import { DeliveryGuardError, UNATTRIBUTED_GUARD_ACTOR } from "../domain/seat-delivery-guard.js";
 import { PERMISSIONS_DENY } from "../domain/runner-permissions.js";
 
 export const seatRoutes = new Hono();
@@ -131,8 +131,14 @@ seatRoutes.post("/set-typing-guard/:seatRef", async c => {
   const actor = transportSenderSession(c) ?? null;
   try {
     const target = guard.target(c.req.param("seatRef"));
-    const preference = await guard.set(target.nodeId, { mode: body.mode ?? (body.enabled ? "hold" : "off") }, actor, body.reason);
-    return c.json({ ...preference, tradeoff: "Hold retains all automatic input. Each draft-aware request attempts input or immediately holds with the exact refusal reason; retrying is a new attempt. Off permits new sends. Changing mode does not flush earlier held messages." }, preference.pending ? 202 : 200);
+    const preference = await guard.set(target.nodeId, { mode: body.mode ?? (body.enabled ? "hold" : "off") }, actor, body.reason,
+      undefined, () => {
+        // Leaving hold: one notice follows the effective transition. Nothing held is typed.
+        const notice = heldMessagesNotice(guard.db, target.nodeId, target.session);
+        const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
+        if (notice && transport) void transport.send(target.session, `Automatic input is no longer held. ${notice}`, { openrigNotice: true }).catch(() => undefined);
+      });
+    return c.json({ ...preference, tradeoff: "Hold retains all automatic input. Each draft-aware request attempts input or immediately holds with the exact refusal reason; retrying is a new attempt. Off permits new sends. Changing mode flushes no held message; a message held only for a draft is typed once draft-aware delivery sees a clear input." }, preference.pending ? 202 : 200);
   } catch (error) {
     return c.json({ error: (error as Error).message, code: (error as { code?: string }).code }, error instanceof DeliveryGuardError && error.code === "invalid_typing_guard" ? 400 : 409);
   }
@@ -165,8 +171,9 @@ seatRoutes.post("/retire-held-message/:seatRef/:id", async c => {
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter).deliveryGuard;
   if (!guard) return c.json({ error: "Delivery guard unavailable" }, 503);
   const body = await c.req.json<Record<string, unknown>>();
-  const actor = transportSenderSession(c);
-  if (!actor || typeof body.reason !== "string" || !body.reason.trim()) return c.json({ error: "Sender identity and reason required" }, 400);
+  // The transport alone names the actor; an ordinary terminal has no seat identity (#3587).
+  const actor = transportSenderSession(c) ?? UNATTRIBUTED_GUARD_ACTOR;
+  if (typeof body.reason !== "string" || !body.reason.trim()) return c.json({ error: "Reason required" }, 400);
   try {
     const target = guard.target(c.req.param("seatRef"));
     const outbox = new OutboxHandler(guard.db); const id = c.req.param("id");
@@ -179,6 +186,7 @@ seatRoutes.post("/retire-held-message/:seatRef/:id", async c => {
 seatRoutes.get("/status/:seatRef", async (c) => {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
   const service = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
+    seatActivity: c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined,
     compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined });
   const result = service.getStatus(c.req.param("seatRef")!);
 
@@ -232,6 +240,7 @@ seatRoutes.get("/status/node/:nodeId", (c) => {
   const rigRepo = c.get("rigRepo" as never) as RigRepository;
   const nodeId = c.req.param("nodeId")!.trim();
   const result = new SeatStatusService({ rigRepo, activityStore: c.get("agentActivityStore" as never) as import("../domain/agent-activity-store.js").AgentActivityStore | undefined,
+    seatActivity: c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined,
     compactionEnforcer: c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined }).getStatusByNodeId(nodeId);
   if (!result.ok) return c.json(result, result.code === "seat_ref_required" ? 400 : 404);
   const guard = (c.get("tmuxAdapter" as never) as TmuxAdapter | undefined)?.deliveryGuard;
@@ -483,6 +492,8 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     tmuxAdapter: c.get("tmuxAdapter" as never) as TmuxAdapter,
     nodeLauncher: c.get("nodeLauncher" as never) as import("../domain/node-launcher.js").NodeLauncher,
     startupOrchestrator: (c.get("startupOrchestrator" as never) as import("../domain/startup-orchestrator.js").StartupOrchestrator | undefined) ?? undefined,
+    inspectStartupActions: (rigId, nodeId) => (c.get("podInstantiator" as never) as import("../domain/rigspec-instantiator.js").PodRigInstantiator).inspectStartupActions(rigId, nodeId),
+    armContinuity: (c.get("armSeatContinuity" as never) as import("../domain/seat-lifecycle-service.js").SeatLifecycleDeps["armContinuity"]) ?? undefined,
     runtimeAdapters: (c.get("runtimeAdapters" as never) as Record<string, import("../domain/runtime-adapter.js").RuntimeAdapter> | undefined) ?? undefined,
     occupantInvalidator: (c.get("occupantInvalidator" as never) as import("../domain/occupant-invalidator.js").OccupantInvalidator | undefined) ?? undefined,
     activityOracle: (c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined) ?? undefined,
@@ -575,6 +586,21 @@ const setModelHandler = async (c: Context) => {
 };
 seatRoutes.post("/set-model/:seatRef", setModelHandler);
 seatRoutes.post("/set-model/node/:nodeId", setModelHandler);
+
+seatRoutes.post("/set-startup-text/:seatRef", async c => {
+  const value: unknown = await c.req.json().catch(() => null);
+  const body = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const result = await seatLifecycleService(c).setStartupText({ seatRef: c.req.param("seatRef"), inspect: body.inspect === true, clearOverride: body.clearOverride === true, overrideIndex: body.overrideIndex, layer: body.layer,
+    recipeIndex: body.recipeIndex, contextIndex: body.contextIndex, value: body.value, expectedRevision: body.expectedRevision });
+  return c.json(result, result.ok ? 200 : result.code === "invalid_startup_text" ? 400 : result.code === "seat_not_found" ? 404 : 409);
+});
+
+const modelCatalogHandler = (c: Context) => {
+  const result = seatLifecycleService(c).modelCatalog(settingTarget(c));
+  return c.json(result, result.ok ? 200 : seatLifecycleStatus(result.code));
+};
+seatRoutes.get("/model-catalog/:seatRef", modelCatalogHandler);
+seatRoutes.get("/model-catalog/node/:nodeId", modelCatalogHandler);
 
 seatRoutes.post("/set-cwd/:seatRef", async (c) => {
   const value: unknown = await c.req.json().catch(() => null);
@@ -741,10 +767,15 @@ seatRoutes.get("/stop-precondition/:seatRef", c => {
 
 seatRoutes.post("/stop/:seatRef", async (c) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
+  // Record the transport sender, else the body's --operator (the CLI's documented contract).
+  // Neither source may name an internal daemon actor, so a caller cannot forge reaper attribution.
+  const sender = transportSenderSession(c);
+  const claimed = sender ?? (typeof body["operator"] === "string" ? body["operator"] : null);
+  const operator = claimed?.startsWith("daemon:") ? null : claimed;
   const result = await seatLifecycleService(c).stopSeat({
     seatRef: c.req.param("seatRef")!,
     reason: typeof body["reason"] === "string" ? body["reason"] : "",
-    operator: typeof body["operator"] === "string" ? body["operator"] : null,
+    operator,
     ...(Object.prototype.hasOwnProperty.call(body, "expected") ? { expected: body["expected"] } : {}),
   });
   if (result.ok) return c.json(result);

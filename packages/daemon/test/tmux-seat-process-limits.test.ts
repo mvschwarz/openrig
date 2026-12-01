@@ -79,6 +79,9 @@ function makeAdapter(opts: { limits?: Record<string, number | "invalid" | { task
   const files = { writeFile: async (_p: string, content: string) => { writes.push(content); }, unlink: async () => {},
     tmpName: () => `/tmp/synthetic-seat-env-${++n}`, bufferName: () => "unused" };
   const adapter = new TmuxAdapter(exec, files, argvExec);
+  // #3253: the calls pinned here are a daemon's that has already checked its server's bus once (on Linux, a daemon's
+  // first launch runs startServer first; tmux-server-systemd-scope.test.ts covers that).
+  (adapter as unknown as { sessionBusRestorePending: boolean }).sessionBusRestorePending = false;
   adapter.resolveExecutable = (name) => (opts.missing?.includes(name) ? null : `/usr/bin/${name}`);
   adapter.dirExists = () => opts.runDir === true;
   // By default a capped start is seen at once: its marker emptied (its command ran in the scope) and the pane's process
@@ -994,6 +997,39 @@ describe("a bare respawn that keeps the seat's limit (a restart in place of a se
     expect(respawn.slice(respawn.indexOf("/usr/bin/systemd-run"), sep)).toContain("TasksMax=256");
     expect(normalize(respawn.slice(sep + 1))).toEqual(["/bin/sh", "-c", ': > "$0" && exec "$@"', "/tmp/F",
       "/usr/bin/env", "DBUS_SESSION_BUS_ADDRESS=disabled:", `XDG_RUNTIME_DIR=${RT}`, "/bin/bash", "-c", "codex resume 'T'"]);
+  });
+
+  it("#3328: the launch dir a restart passes is set on the replacement with -e, and the respawn still keeps its scope", async () => {
+    const h = makeAdapter({ limits: { "node-a": 256 }, sessionEnv: "DBUS_SESSION_BUS_ADDRESS=disabled:\n", globalEnv: `XDG_RUNTIME_DIR=${RT}\n` });
+    const result = await h.adapter.respawnPane("%1", "codex resume T",
+      { cwd: "/work/b", keepLimitOf: "node-a", launchEnv: { OPENRIG_SEAT_LAUNCH_DIR: "/work/b" } });
+    expect(result).toEqual({ ok: true });
+    const respawn = h.writes.find(w => w.startsWith("respawn-pane"))!;
+    expect(respawn).toContain("-e 'OPENRIG_SEAT_LAUNCH_DIR=/work/b'");
+    // The kept-scope command, not a seat launch's scoped `env -i` one, which would drop the -e value.
+    expect(respawn).toContain("TasksMax=256");
+    expect(respawn).toContain("'/bin/bash' '-c' 'codex resume T'");
+    expect(respawn).not.toContain("env -i");
+  });
+
+  it("#3328: a bare respawn with a launch dir stays bare: the value is set with -e and nothing else is added", async () => {
+    const h = makeAdapter({});
+    const result = await h.adapter.respawnPane("%1", "codex", { cwd: "/work/b", launchEnv: { OPENRIG_SEAT_LAUNCH_DIR: "/work/b" } });
+    expect(result).toEqual({ ok: true });
+    expect(h.writes.find(w => w.startsWith("respawn-pane"))).toBe("respawn-pane -t '%1' -c '/work/b' -e 'OPENRIG_SEAT_LAUNCH_DIR=/work/b' 'codex'\n");
+  });
+
+  it("#3328: a seat launch given launchEnv as well exports it inside its env -i, and env wins on a shared name", async () => {
+    const h = makeAdapter({});
+    const result = await h.adapter.respawnPane("%1", "codex", { cwd: "/work/b", processLimitsMode: "recovery",
+      env: { OPENRIG_NODE_ID: "node-a", OPENRIG_SEAT_LAUNCH_DIR: "/from/env" },
+      launchEnv: { OPENRIG_SEAT_LAUNCH_DIR: "/from/launch-env", OPENRIG_EXTRA_LAUNCH_META: "/work/b" } });
+    expect(result).toEqual({ ok: true });
+    const exports = h.writes.find(w => w.includes("export OPENRIG_NODE_ID="))!;
+    expect(exports).toContain("export OPENRIG_EXTRA_LAUNCH_META='/work/b'");
+    expect(exports).toContain("export OPENRIG_SEAT_LAUNCH_DIR='/from/env'");
+    expect(exports).not.toContain("/from/launch-env");
+    expect(h.writes.find(w => w.startsWith("respawn-pane"))).toContain("env -i");
   });
 
   it("a session that removed a variable gets it removed, not the server's", async () => {

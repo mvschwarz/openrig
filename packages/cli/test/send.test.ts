@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import http from "node:http";
+import Database from "better-sqlite3";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -200,6 +201,14 @@ describe("Send CLI", () => {
             res.writeHead(failed ? 502 : 200, { "Content-Type": "application/json" });
             res.end(JSON.stringify(failed ? { ok: false, sessionName: parsed.session, error: "paste failed", managedCompaction }
               : { ok: true, sessionName: parsed.session, managedCompaction }));
+          } else if (parsed.session === "limited-seat") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, sessionName: "limited-seat", outcome: "delivered",
+              usageLimit: { asOf: "2026-11-19T19:40:00.000Z", resetsAt: "2026-11-19T23:00:00.000Z", notice: "limited-seat was at its usage limit when this send started." } }));
+          } else if (parsed.session === "request-seat") {
+            const inputRequest = { observedAt: "2026-11-20T03:30:00.000Z", notice: "request-seat's main session made a permission or elicitation request (as recorded). That doesn't establish that a dialog is open." };
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, sessionName: parsed.session, inputRequest }));
           } else if (parsed.session === "unknown-advisory") {
             // OPR.0.4.3.28 — unknown telemetry now PROCEEDS with a non-blocking advisory (warning).
             res.writeHead(200, { "Content-Type": "application/json" });
@@ -213,7 +222,7 @@ describe("Send CLI", () => {
         }
       });
     });
-    await new Promise<void>((resolve) => { server.listen(0, resolve); });
+    await new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); });
     port = (server.address() as { port: number }).port;
     // Use an actual connection refusal: fetch blocks port1 before connecting,
     // without a cause code, so it cannot exercise the coded no-connect branch.
@@ -247,6 +256,43 @@ describe("Send CLI", () => {
   });
   afterEach(() => { vi.unstubAllEnvs(); });
 
+  it.each([false, true].flatMap(remote => ["issued", "unrecorded", "missing-db"].map(record => ({ remote, record }))))(
+    "direct send reads its origin's issued-conversation fact (%j)", async ({ remote, record }) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "send-issued-"));
+      const sender = "conversation-0123456789ab@kernel";
+      vi.stubEnv("OPENRIG_HOME", home);
+      vi.stubEnv("OPENRIG_SESSION_NAME", sender);
+      try {
+        if (record !== "missing-db") {
+          const db = new Database(path.join(home, "openrig.sqlite"));
+          try {
+            db.exec("CREATE TABLE queue_items (return_route TEXT, return_route_basis TEXT)");
+            if (record === "issued") db.prepare("INSERT INTO queue_items VALUES (?, ?)").run(sender, "issued-actor");
+          } finally { db.close(); }
+        }
+        let posted: Record<string, unknown> | undefined;
+        const post = vi.fn(async (_path: string, body: Record<string, unknown>) => {
+          posted = body;
+          return { status: 200, data: { ok: true, sessionName: "worker@rig" } };
+        });
+        const deps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient,
+          hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "remote-fixture", transport: "http", url: "http://fixture.test:7433" }] } }) };
+        const result = await captureChannels(() => makeCmd(deps).parseAsync([
+          "node", "rig", "send", "worker@rig", "Please review this.", ...(remote ? ["--host", "remote-fixture"] : []),
+        ]));
+        expect(result.exitCode).toBeUndefined();
+        expect(post).toHaveBeenCalledTimes(1);
+        expect(posted?.exactText).toBe("Please review this.");
+        const text = String(posted?.text);
+        const label = text.split("\n")[0]!.slice("From: ".length);
+        expect(label.startsWith(sender)).toBe(true);
+        expect(text.split("\n").at(-1)).toBe(record === "issued"
+          ? `↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${label} --summary "<one line>" --body "..." --verify`
+          : `↩ Reply: rig send ${label} "..."`);
+      } finally { fs.rmSync(home, { recursive: true, force: true }); }
+    },
+  );
+
   it("send prints success output", async () => {
     const { logs } = await captureLogs(async () => {
       await makeCmd().parseAsync(["node", "rig", "send", "dev-impl@my-rig", "hello world"]);
@@ -270,6 +316,51 @@ describe("Send CLI", () => {
     expect(result.stdout.join("\n")).not.toContain("Sent to");
     if (json) { expect(result.stdout).toHaveLength(1); const encoded = JSON.parse(result.stdout[0]!); expect(remote ? encoded.result.data : encoded).toEqual(data); }
     else { expect(result.stdout.join("\n")).toContain("Recorded, not delivered"); expect(result.stderr.join("\n")).toContain("No live seat"); }
+  });
+
+  it("a --host text send prints the remote seat's usage-limit notice, as a local send does", async () => {
+    const seat = ["limited", "remote-rig"].join("@");
+    const notice = "The seat was at its usage limit when this send started (OpenRig recorded it at 2026-11-19T19:40:00.000Z; it resets at 2026-11-19T23:00:00.000Z). The message reached its input, or may have; the agent isn't expected to read it before then.";
+    const post = vi.fn(async () => ({ status: 200, data: { ok: true, sessionName: seat, outcome: "delivered",
+      usageLimit: { asOf: "2026-11-19T19:40:00.000Z", resetsAt: "2026-11-19T23:00:00.000Z", notice } } }));
+    const testDeps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient,
+      hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "remote-fixture", transport: "http", url: "http://fixture.test:7433" }] } }) };
+    const result = await captureChannels(() => makeCmd(testDeps).parseAsync(["node", "rig", "send", seat, "hello", "--host", "remote-fixture"]));
+    expect(result.stdout.join("\n")).toContain(`Sent to ${seat}`);
+    expect(result.stdout).toContain(`Notice: ${notice}`);
+  });
+
+  it.each([
+    { submission: "unconfirmed", first: "Typed into dev-impl@my-rig, unconfirmed: OpenRig couldn't confirm the agent took it." },
+    { submission: "reported", first: "Sent to dev-impl@my-rig" },
+  ])("#14: a typed message whose daemon confirmation reads $submission prints that first, keeps the reason, and exits 0", async ({ submission, first }) => {
+    const warning = submission === "unconfirmed"
+      ? "OpenRig couldn't confirm 'dev-impl@my-rig' took this message: the message is still in its input box, unsent, after OpenRig pressed Enter on it 3 times. See it with: rig capture dev-impl@my-rig."
+      : undefined;
+    const post = vi.fn(async (path: string) => path === "/api/transport/send"
+      ? { status: 200, data: { ok: true, sessionName: "dev-impl@my-rig", submission, verified: submission === "reported",
+        outcome: submission === "reported" ? "delivered" : "rendered-unconfirmed", ...(warning ? { warning } : {}) } }
+      : { status: 404, data: {} });
+    const testDeps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient };
+    const result = await captureChannels(() => makeCmd(testDeps).parseAsync(["node", "rig", "send", "dev-impl@my-rig", "hello"]));
+    expect(result.stdout[0]).toBe(first);
+    if (warning) {
+      expect(result.stdout.join("\n")).not.toContain("Sent to");
+      expect(result.stdout).toContain(`Advisory: ${warning}`);
+    }
+    expect(result.exitCode ?? 0).toBe(0);
+  });
+
+  it("a --host text send that fails with the usage-limit record (HTTP 502) prints the notice beside the failure", async () => {
+    const seat = ["limited", "remote-rig"].join("@");
+    const notice = "The seat was at its usage limit when this send started (OpenRig recorded it at 2026-11-19T19:40:00.000Z; it resets at 2026-11-19T23:00:00.000Z). The message reached its input, or may have; the agent isn't expected to read it before then.";
+    const post = vi.fn(async () => ({ status: 502, data: { ok: false, sessionName: seat, error: "delivery uncertain: the paste may not have landed",
+      usageLimit: { asOf: "2026-11-19T19:40:00.000Z", resetsAt: "2026-11-19T23:00:00.000Z", notice } } }));
+    const testDeps: SendDeps = { ...runningDeps(port), clientFactory: () => ({ post }) as unknown as DaemonClient,
+      hostRegistryLoader: () => ({ ok: true, registry: { hosts: [{ id: "remote-fixture", transport: "http", url: "http://fixture.test:7433" }] } }) };
+    const result = await captureChannels(() => makeCmd(testDeps).parseAsync(["node", "rig", "send", seat, "hello", "--host", "remote-fixture"]));
+    expect(result.stdout.join("\n")).not.toContain("Sent to");
+    expect(result.stderr).toContain(`Notice: ${notice}`);
   });
 
   it.each([false, true])("native pending and unknown receipts bypass every pane check and remedial Enter (json=%s)", async json => {
@@ -508,6 +599,30 @@ describe("Send CLI", () => {
     expect(exitCode).toBe(1);
     expect(logs.join("\n")).toContain("guarded Enter was refused");
     expect(logs.join("\n")).not.toContain("typed, never submitted");
+  });
+
+  it.each([false, true])("fan-out distinguishes an unconfirmed submission from a reported one (verify: %s)", async verify => {
+    const client = {
+      post: vi.fn(async (route: string) => {
+        if (route === "/api/transport/broadcast") return { status: 200, data: {
+          total: 2, sent: 2, failed: 0, results: [
+            { sessionName: "worker@test", ok: true, submission: "reported" },
+            { sessionName: "sibling@test", ok: true, submission: "unconfirmed", envelopeOmitted: true },
+          ],
+        } };
+        if (route === "/api/transport/capture") return { status: 500, data: { error: "capture unavailable" } };
+        throw new Error("unexpected request");
+      }),
+    } as unknown as DaemonClient;
+    const { logs, exitCode } = await captureLogs(() => makeCmd({ ...runningDeps(port), clientFactory: () => client })
+      .parseAsync(["node", "rig", "send", "--to", "worker@test,sibling@test", "hello", ...(verify ? ["--verify"] : [])]));
+    expect(logs.join("\n")).toContain("worker@test: sent");
+    const uncheckedDetail = verify ? " (effect UNCHECKED: capture unavailable — transport verdict only)" : "";
+    expect(logs).toContain("Typed into sibling@test, unconfirmed: OpenRig couldn't confirm the agent took it." + uncheckedDetail);
+    expect(logs).toContain("Note: sent as exact text, without the From/To envelope, because sibling@test is a terminal seat.");
+    expect(logs.join("\n")).not.toContain("sibling@test: sent");
+    expect(logs).toContain("1/2 delivered, 1 submission-unconfirmed");
+    expect(exitCode ?? 0).toBe(0);
   });
 
   it("fan-out text output keeps each recipient's own advisory, such as unreadable input", async () => {
@@ -817,6 +932,11 @@ describe("Send CLI", () => {
 
   // OPR.0.4.3.28 correction — an unknown-telemetry send PROCEEDS and PRINTS the advisory on
   // human output (not only in --json).
+  it("prints the input-request notice beside the send's own result", async () => {
+    const sent = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "send", "request-seat", "hello"]); });
+    expect(sent.logs.join("\n")).toContain("Sent to request-seat\nNotice: request-seat's main session made a permission or elicitation request (as recorded). That doesn't establish that a dialog is open.");
+  });
+
   it("prints the managed compaction notice beside the send's own result, sent or failed", async () => {
     const sent = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "send", "restoring-seat", "hello"]); });
     expect(sent.logs.join("\n")).toContain("Sent to restoring-seat\nNotice: restoring-seat was mid-restore (as recorded). This doesn't mean the restore has finished.");
@@ -825,6 +945,12 @@ describe("Send CLI", () => {
     expect(failed.logs.join("\n")).toContain("Notice: restoring-seat was mid-restore");
     expect(failed.logs.join("\n")).not.toContain("Sent to");
     expect(failed.exitCode).toBe(2);
+  });
+
+  it("prints the usage-limit record beside a delivered send's own result", async () => {
+    const sent = await captureLogs(async () => { await makeCmd().parseAsync(["node", "rig", "send", "limited-seat", "hello"]); });
+    expect(sent.logs.join("\n")).toContain("Sent to limited-seat\nNotice: limited-seat was at its usage limit when this send started.");
+    expect(sent.exitCode ?? 0).toBe(0);
   });
 
   it("prints the Advisory on an unknown-proceed send (human output)", async () => {
@@ -942,7 +1068,7 @@ describe("Send CLI", () => {
         setTimeout(() => res.socket?.destroy(), 20);
       });
     });
-    await new Promise<void>((resolve) => { cut.listen(0, resolve); });
+    await new Promise<void>((resolve) => { cut.listen(0, "127.0.0.1", resolve); });
     try {
       let thrown: unknown;
       const { logs } = await captureLogs(async () => {
@@ -1791,6 +1917,7 @@ describe("Send CLI", () => {
     });
 
     it("R7 RED: REAL down fails honestly — actual connection error names the target; the bare preflight restart line never appears", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -1831,6 +1958,7 @@ describe("Send CLI", () => {
     // "characterization" while it is an intentional RED is exactly the kind of
     // stale label this slice keeps finding elsewhere.
     it("R7b RED: fan-out REAL down fails honestly too — target-specific connection error, exit 1, no restart line, and the same remediation as single-seat", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -1862,6 +1990,7 @@ describe("Send CLI", () => {
     // discriminator is unambiguous: stdout carries exactly one JSON record and
     // stderr is empty (and the human path is the mirror image).
     it("R7c RED: single-seat --json transport failure emits exactly one parseable stdout JSON envelope, empty stderr, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -1884,6 +2013,7 @@ describe("Send CLI", () => {
     });
 
     it("R7d RED: fan-out --json transport failure emits exactly one parseable stdout JSON envelope, empty stderr, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -1904,6 +2034,7 @@ describe("Send CLI", () => {
     });
 
     it("R7e: single-seat HUMAN transport failure keeps stdout empty (mirror of R7c) — the 3 remediation lines are stderr-only, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();
@@ -1918,7 +2049,50 @@ describe("Send CLI", () => {
       expect(err).toContain("Inspect the configured target with 'rig status'; a failed health probe does not prove the daemon is stopped.");
     });
 
+    it.each(["human", "json"])("keeps the final %s send failure separate from retry diagnostics", async (mode) => {
+      vi.stubEnv("OPENRIG_URL", refusedUrl);
+      vi.stubEnv("RIGGED_URL", "");
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "true");
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_BASE_MS", "2");
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_CAP_MS", "2");
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ATTEMPTS", "2");
+      const argv = ["node", "rig", "send", "dev-impl@my-rig", "hello"];
+      if (mode === "json") argv.push("--json");
+      const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      const stderrWrite = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+      try {
+        const { stdout, stderr, exitCode } = await captureChannels(async () => {
+          await makeCmd(probeFailNoStateDeps(recordingRealClient().factory)).parseAsync(argv);
+        });
+
+        expect(exitCode).toBe(1);
+        expect(stdoutWrite).not.toHaveBeenCalled();
+        expect(stderrWrite.mock.calls.map(([chunk]) => chunk)).toEqual([
+          expect.stringMatching(/^\[openrig\] Daemon request retry: attempt 2\/2, waiting [01]ms\.\n$/),
+          expect.stringMatching(/^\[openrig\] Gave up after 2 attempts over \d+(?:\.\d+)?s; the last error follows\.\n$/),
+        ]);
+        const fact = expect.stringContaining(`Cannot connect to the OpenRig daemon at ${refusedUrl}:`);
+        const consequence = "The message was not sent.";
+        const action = "Inspect the configured target with 'rig status'; a failed health probe does not prove the daemon is stopped. " +
+          "If the target is wrong, check OPENRIG_URL / RIGGED_URL or daemon.host + daemon.port. " +
+          "If the daemon is confirmed stopped, run 'rig daemon start'.";
+        if (mode === "json") {
+          expect(stdout).toHaveLength(1);
+          expect(JSON.parse(stdout[0])).toEqual({ error: { fact, consequence, action } });
+          expect(stderr).toEqual([]);
+        } else {
+          expect(stdout).toEqual([]);
+          expect(stderr).toEqual([fact, `  ${consequence}`, `  ${action}`]);
+        }
+      } finally {
+        stdoutWrite.mockRestore();
+        stderrWrite.mockRestore();
+      }
+    });
+
     it("R7f: fan-out HUMAN transport failure keeps stdout empty (mirror of R7d) — stderr-only remediation, exit 1", async () => {
+      vi.stubEnv("OPENRIG_TRANSPORT_RETRY_ENABLED", "false");
       vi.stubEnv("OPENRIG_URL", refusedUrl);
       vi.stubEnv("RIGGED_URL", "");
       const rc = recordingRealClient();

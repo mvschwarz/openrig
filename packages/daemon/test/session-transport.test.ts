@@ -201,6 +201,42 @@ describe("agent pane activity classifier", () => {
     }
   });
 
+  it("reads completed Working prose right above an empty prompt as idle (#3544)", () => {
+    const prose = "• Working tree is clean; ready for an assignment.";
+    for (const pane of [
+      [prose, "", ...CODEX_0158_FOOTER],
+      [prose, "", "› "],
+      ["• Working directory: /tmp/project", "", "› "],
+      ["• Working (as requested), I updated the tests.", "", "› "],
+      ["• Working... then I committed it.", "", "› "],
+      ["• Working… then I committed it.", "", "› "],
+      ["• Working tree is clean (2 files committed).", "", "› "],
+      ["• Working (2 files committed).", "", "› "],
+      ["• Working… (2 files committed).", "", "› "],
+      ["• Working on the tests (2s per test), I found the bottleneck.", "", "› "],
+      ["• Working (2s per test), I found the bottleneck.", "", "› "],
+      ["• Working on it (3s), then I committed.", "", "› "],
+    ]) {
+      const result = classifyPaneActivity(pane.join("\n"));
+
+      expect(result.state, pane[0]).toBe("agent_idle");
+      expect(result.reason, pane[0]).toBe("idle_prompt");
+    }
+  });
+
+  it("still reads a live Working row right above an empty prompt as active", () => {
+    for (const status of ["⠋ Working", "Working…", "• Working", "Working...", "◦ Working (3s • esc to interrupt)",
+      "✻ Working… (12s)", "• Working ( 3s", "• Working on the test fixtures (6m 12s",
+      "• Working on the test fixtures (3s", "• Working on the test fixtures (6m 12s • esc to interrupt)",
+      "• Working on the test fixtures (6m 1", "• Working (1h 2m 3s)", "• Working on the test fixtures (6",
+      "• Working (6"]) {
+      const result = classifyPaneActivity([status, "", "› "].join("\n"));
+
+      expect(result.state, status).toBe("agent_active");
+      expect(result.reason, status).toBe("mid_work_pattern");
+    }
+  });
+
   it("reads a far turn-status row with a reasoning-summary header as active", () => {
     const result = classifyPaneActivity([
       "• Exploring the test fixtures (2m 03s • esc to interrupt)",
@@ -259,6 +295,13 @@ describe("agent pane activity classifier", () => {
 
     const unknown = classifyPaneActivity(currentClaudeUpdateLayout("❯ ", "unrecognized output"), { runtime: "claude-code" });
     expect(unknown).toMatchObject({ state: "unknown", reason: "no_activity_signal" });
+  });
+
+  it.each(["/rc failed", "/rc connecting…", "/rc active", "/rc reconnecting"])("reads the empty prompt above Claude's %j indicator as idle, and nothing like it", indicator => {
+    expect(classifyPaneActivity(currentClaudeUpdateLayout("❯ ", indicator), { runtime: "claude-code" })).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
+    expect(classifyPaneActivity(currentClaudeUpdateLayout("❯ deploy the release", indicator), { runtime: "claude-code" }).state).not.toBe("agent_idle");
+    const selected = classifyPaneActivity(currentClaudeUpdateLayout("❯ ", `${indicator} · Enter to view`), { runtime: "claude-code" });
+    expect(selected).toMatchObject({ state: "unknown", reason: "no_activity_signal" });
   });
 
   it("classifies typed Claude prompt text above an idle footer as attention, not idle", () => {
@@ -691,6 +734,32 @@ describe("SessionTransport", () => {
     expect(result.sent).not.toBe(true);
     expect(sendText).not.toHaveBeenCalled();
     expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  // A preset's own hook script (`activity_hooks`) can post PreToolUse and then show a dialog it posts no Notification
+  // for; a fresh hook mustn't let a send type into that dialog.
+  it.each([
+    ["PreToolUse", "Bash", " Do you want to proceed?\n❯ 1. Yes\n  2. No, and tell the agent what to do differently", false],
+    ["Stop", "end_turn", "› 1. Yes, continue\n  2. No, cancel\n\nPress enter to continue", false],
+    ["PreToolUse", "Bash", "  · working 3/20\n❯ ", true],
+  ])("community contract: a fresh %s/%s hook from the preset's own script doesn't let a send type into a dialog (case %#)", async (hookEvent, subtype, screen, delivers) => {
+    const { session } = seedCanonicalRig("synth");
+    sessionRegistry.recordCommunityHarnessSelection(session.id, "synth", false, ["PostToolUse", "PreToolUse", "Stop"]);
+    const agentActivityStore = new AgentActivityStore({ db, eventBus: new EventBus(db) });
+    agentActivityStore.recordHookEvent({ runtime: "synth", sessionName: "dev-impl@my-rig", hookEvent, subtype });
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const sendKeys = vi.fn(async () => ({ ok: true as const }));
+    const transport = createTransport(mockTmux({ getPaneCommand: async () => "node", capturePaneContent: async () => screen, sendText, sendKeys }),
+      { agentActivityStore, sleep: async () => {} });
+    const result = await transport.send("dev-impl@my-rig", "ordinary work");
+    if (delivers) {
+      expect(result.ok).toBe(true);
+      expect(sendText).toHaveBeenCalledOnce();
+    } else {
+      expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    }
   });
 
   function seedExternalCliRig() {
@@ -3129,6 +3198,21 @@ describe("SessionTransport", () => {
     }
   });
 
+  it("an issued conversation's broadcast offers its queue reply instead of a missing-session line", async () => {
+    migrate(db, ALL_MIGRATIONS);
+    seedCanonicalRig();
+    const sender = "conversation-0123456789ab@kernel";
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    await queue.create({ sourceSession: "operator@kernel", destinationSession: "dev-impl@my-rig", body: "goal",
+      nudge: false, returnRoute: sender, returnRouteBasis: "issued-actor" });
+    const sent: string[] = [];
+    const transport = createTransport(mockTmux({ sendText: async (_t, text) => { sent.push(text); return { ok: true }; } }));
+    await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "status", { envelopeSender: sender });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.split("\n").at(-1)).toBe(`↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify`);
+  });
+
+
   it("#2895 (a): a fan-out from a sender with no session here ends with the plain note; a known sender keeps the rig send line", async () => {
     seedCanonicalRig(); // dev-impl@my-rig
     seedLegacyRig(); // r00-legacy-worker-a
@@ -4323,7 +4407,9 @@ describe("startup readiness reconciliation on session interaction (#7)", () => {
         checkReady: vi.fn(async () => readiness(panes[Math.min(reads++, panes.length - 1)]!)),
         launchHarness: vi.fn(async () => ({ ok: true })),
       };
-      const orchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: mockTmux(), sleep: async () => {} });
+      const tmux = mockTmux({ listPanes: async () => [{ id: "%1" }], getPaneCommand: async () => "claude" });
+      tmux.getPanePid = async () => 4242;
+      const orchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {} });
       const result = await orchestrator.startNode({
         rigId: rig.id, nodeId: node.id, sessionId: session.id,
         binding: { id: "b1", nodeId: node.id, tmuxSession: "worker-1@test-rig", tmuxWindow: null, tmuxPane: null,
