@@ -73,6 +73,9 @@ export interface RestoreFleetStatus {
 
 export interface TerminalOpenResult {
   provider: string;
+  workspaceId?: string;
+  /** CLI-local Orca navigation outcome, independent of placement and connection. */
+  orcaFocus?: { state: "confirmed" | "skipped" | "unconfirmed"; reason?: string };
   ok: boolean;
   opened: string[];
   absent: Array<{ seat: string; reason: string }>;

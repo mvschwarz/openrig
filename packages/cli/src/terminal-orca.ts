@@ -1,6 +1,6 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { terminalAuthHeaders, type DaemonClient } from "./client.js";
-import type { OpenViewResult } from "./commands/terminal.js";
+import type { OpenViewResult, OrcaFocusResult } from "./commands/terminal.js";
 import { defaultWindowDeps, type WindowDeps } from "./terminal-window.js";
 import { isLocalTmuxHost } from "./tmux-attachment.js";
 
@@ -55,7 +55,8 @@ async function missingTerminalCommand(deps: OrcaDeps, orca: string, split: boole
 
 /** CLI-local: the daemon only composes the view. It cannot launch terminals in an Orca profile. */
 export async function openOrcaView(client: DaemonClient, view: string, selector?: string, deps: OrcaDeps = defaultWindowDeps(), expectedPlan?: string, reveal = false): Promise<OpenViewResult> {
-  const result: OpenViewResult = { provider: "orca", ok: false, opened: [], remote: [], absent: [], degraded: [], pages: 0 };
+  const result: OpenViewResult = { provider: "orca", ok: false, opened: [], remote: [], absent: [], degraded: [], pages: 0,
+    ...(reveal ? { orcaFocus: { state: "skipped" } } : {}) };
   const fail = (code: string, error: string) => ({ ...result, code, error });
   if (deps.platform !== "darwin") return fail("orca_unsupported_platform", "The experimental Orca provider supports macOS only.");
   const env = deps.env;
@@ -74,7 +75,8 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
   if (!isLocalTmuxHost(client.baseUrl) || !await client.isLocalInstance()) {
     return fail("orca_local_daemon_required", "Open Orca views on the machine running this OpenRig instance, using its OpenRig home.");
   }
-  const preview = await client.get<Preview | OpenViewResult>(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=herdr`, { headers: terminalAuthHeaders() });
+  const readPreview = () => client.get<Preview | OpenViewResult>(`/api/terminal/preview?view=${encodeURIComponent(view)}&provider=herdr`, { headers: terminalAuthHeaders() });
+  const preview = await readPreview();
   if (preview.status >= 400 || !preview.data || !("composed" in preview.data)) {
     return fail("orca_preview_failed", (preview.data as OpenViewResult | undefined)?.error ?? "The daemon did not return a terminal view.");
   }
@@ -155,7 +157,7 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
   const exact = workspaceId.startsWith("folder:") ? workspaceId : identity?.key ? `identity:${identity.key}` : `id:${workspaceId}`;
   // Titles are only for display and recovery, never used to choose a pane or workspace.
   const label = `OpenRig: ${view.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100)}`;
-  const confirmed = new Set<Tile>();
+  const confirmed = new Map<Tile, Terminal>();
   const notes: string[] = [];
   async function connectedTerminal(handle: string, tabId?: string): Promise<Terminal | undefined> {
     // Inspect only attachment identity and connection, never terminal output.
@@ -165,31 +167,50 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
     return terminal.connected === true && terminal.orphaned === false ? terminal : undefined;
   }
   const canSwitch = reveal && await supportsTerminalCommand(deps, orca, "switch", "--terminal");
-  const origin = canSwitch && callerHandle ? await connectedTerminal(callerHandle).catch(() => undefined) : undefined;
+  const origin = reveal && callerHandle ? await connectedTerminal(callerHandle).catch(() => undefined) : undefined;
   if (interrupted) return fail("orca_workspace_unavailable", "The local Orca runtime changed during preflight. Refresh the preview before opening.");
-  let firstTab: Terminal | undefined;
 
-  async function revealNote(): Promise<string> {
-    const skipped = "Did not switch tabs: ";
-    if (!canSwitch) return skipped + "Orca CLI did not confirm local terminal switch support.";
-    if (origin?.executionHostId !== "local") return skipped + "The calling Orca terminal could not be confirmed in this workspace.";
-    if (!firstTab || interrupted || confirmed.size !== tiles.length) return skipped + "Not all planned local panes could be confirmed.";
-    // Both ends must still be live immediately before the one navigation request.
-    for (const pane of [origin, firstTab]) {
+  async function focusFirstTab(): Promise<OrcaFocusResult> {
+    const skip = (reason: string): OrcaFocusResult => ({ state: "skipped", reason });
+    if (interrupted || confirmed.size !== tiles.length) return skip("Not all planned local panes could be confirmed.");
+    if (!canSwitch) return skip("The Orca CLI did not confirm local terminal switch support.");
+    if (origin?.executionHostId !== "local") return skip("The calling Orca terminal could not be confirmed in this workspace.");
+    const firstTile = tiles[0]!;
+    const firstTab = confirmed.get(firstTile)!;
+    // The plan may have changed while the tabs were opening. Keep the tabs but do not focus an old plan.
+    const current = await readPreview().catch(() => undefined);
+    if (!current?.data || current.status >= 400 || !("composed" in current.data) || current.data.planId !== expectedPlan) {
+      return skip("The preview plan changed or could not be reconfirmed. The tabs were left in place.");
+    }
+    // Earlier pages may have disconnected while later pages were opening. These are read-only checks.
+    const stillConnected = async (pane: Terminal) => {
       const live = await connectedTerminal(pane.handle, pane.tabId).catch(() => undefined);
-      if (live?.executionHostId !== "local" || live.incarnationId !== pane.incarnationId) {
-        return skipped + "The calling terminal or first new tab was no longer confirmed.";
+      return live?.executionHostId === "local" && live.incarnationId === pane.incarnationId;
+    };
+    let reconfirmed = true;
+    // Leave the first tab and caller checks until last, closest to navigation.
+    for (const tile of [...tiles.slice(1), firstTile]) {
+      const pane = confirmed.get(tile)!;
+      if (!await stillConnected(pane)) {
+        confirmed.delete(tile);
+        result.degraded.push({ seat: tile.seat, host: "local", code: "pane_unconfirmed",
+          reason: `Orca pane ${pane.handle} was no longer confirmed before switching tabs. Check the Orca workspace.` });
+        reconfirmed = false;
       }
     }
+    if (!reconfirmed) return skip("Not all planned local panes could be reconfirmed.");
+    if (!await stillConnected(origin)) return skip("The calling Orca terminal was no longer confirmed.");
     type Focus = Pick<Terminal, "handle" | "tabId" | "worktreeId"> & { navigated: boolean };
     const reply = await call<{ focus?: Focus }>(["terminal", "switch", "--terminal", firstTab.handle], OPEN_TIMEOUT_MS).catch(() => undefined);
     const focus = reply?.focus;
     if (focus?.navigated === true && focus.handle === firstTab.handle && focus.tabId === firstTab.tabId && focus.worktreeId === workspaceId) {
-      return "Orca showed the first new tab.";
+      return { state: "confirmed" };
     }
     // Navigation may have landed. Keep the placement result; never retry the switch.
-    return "Orca opened the tabs, but did not confirm switching to the first tab. Check the Orca tab bar; no switch was retried.";
+    return { state: "unconfirmed", reason: "Check the Orca tab bar; no switch was retried." };
   }
+  const createdTabs = new Set<string>();
+  const createdHandles = new Set<string>();
   for (const [pageIndex, page] of pages.entries()) {
     const title = pages.length === 1 ? label : `${label} (${pageIndex + 1}/${pages.length})`;
     const handles = new Map<number, string>();
@@ -212,8 +233,9 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
           const { terminal } = await call<{ terminal: Terminal }>(["terminal", "create", "--worktree", exact, "--title", title, "--command", command], OPEN_TIMEOUT_MS);
           if (terminal.worktreeId !== workspaceId || !terminal.tabId || (terminal.executionHostId !== undefined && terminal.executionHostId !== "local")
             || (terminal.hostPlatform !== undefined && terminal.hostPlatform !== "darwin")
-            || (origin && (terminal.tabId === origin.tabId || terminal.handle === origin.handle))) throw new Error("Orca tab unconfirmed");
+            || (reveal && (terminal.tabId === origin?.tabId || createdTabs.has(terminal.tabId)))) throw new Error("Orca tab unconfirmed");
           ({ tabId, handle } = terminal);
+          if (reveal) createdTabs.add(tabId);
         } else {
           const across = index % columns !== 0;
           const anchor = handles.get(index - (across ? 1 : columns));
@@ -222,7 +244,10 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
           if (split.tabId !== tabId) throw new Error("Orca split unconfirmed");
           handle = split.handle;
         }
-        if (!/^term_[\w-]+$/.test(handle) || [...handles.values()].includes(handle)) throw new Error("Orca terminal handle unconfirmed");
+        if (!/^term_[\w-]+$/.test(handle) || (reveal ? handle === callerHandle || createdHandles.has(handle) : [...handles.values()].includes(handle))) {
+          throw new Error("Orca terminal handle unconfirmed");
+        }
+        if (reveal) createdHandles.add(handle);
         handles.set(index, handle);
       } catch {
         interrupted = true;
@@ -230,7 +255,6 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
         notes.push(`Inspect the Orca workspace for ${JSON.stringify(title)} before retrying. No command was retried.`);
       }
     }
-    let placed = false;
     for (const [index, handle] of handles) {
       const pane = page[index]!;
       try {
@@ -241,19 +265,20 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
           terminal = await connectedTerminal(handle, tabId);
         }
         if (!terminal) throw new Error("Orca pane not connected");
-        if (reveal && pageIndex === 0 && index === 0 && terminal.executionHostId === "local") firstTab = terminal;
-        confirmed.add(pane);
-        placed = true;
+        confirmed.set(pane, terminal);
       } catch {
+        // The TUI stops writing after a failed confirmation. Still read the other panes already created.
+        if (reveal) interrupted = true;
         result.degraded.push({ seat: pane.seat, host: "local", code: "pane_unconfirmed", reason: `Orca did not confirm a connected pane for ${handle}; inspect ${JSON.stringify(title)} before retrying.` });
       }
     }
-    if (placed) result.pages++;
   }
+  if (reveal) result.orcaFocus = await focusFirstTab();
   result.opened = tiles.filter(pane => confirmed.has(pane)).map(pane => pane.seat);
+  result.pages = pages.filter(page => page.some(pane => confirmed.has(pane))).length;
   result.ok = result.opened.length > 0;
   result.workspaceId = workspaceId;
-  if (result.ok) notes.push(reveal ? await revealNote() : "Connected Orca panes were confirmed. Check them in Orca to verify the seat view.");
+  if (result.ok && !reveal) notes.push("Connected Orca panes were confirmed. Check them in Orca to verify the seat view.");
   if (notes.length) result.notes = notes;
   return result.ok ? result : fail(interrupted ? "orca_outcome_unknown" : "orca_panes_unconfirmed", "No connected Orca panes could be confirmed.");
 }

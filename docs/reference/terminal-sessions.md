@@ -276,12 +276,13 @@ in Orca's settings if needed, and use `orca worktree ps --json` to find workspac
 selectors. The OpenRig for Orca plugin and Herdr are not required.
 
 Run `rig tui` directly in a macOS Orca terminal and choose **Open terminals**
-to open the view in that Orca workspace. OpenRig shows the first new tab only
-if it confirms the calling terminal, the new tab, and all planned local panes
-in the same local runtime and workspace. The preview marks remote seats as
-unsupported; refresh it if the plan has changed. For a remote daemon, the TUI
-shows manual attach instructions instead of offering to open Orca panes. It never launches a different terminal app as
-a fallback. A shared dashboard or a TUI running in tmux does not infer the Orca
+to open the view in that Orca workspace. OpenRig asks Orca to show the first
+new tab only if the preview still matches and the calling terminal and all
+planned local panes are reconfirmed in the same local runtime and workspace.
+The preview marks remote seats as unsupported; refresh it if the plan has
+changed. For a remote daemon, the TUI shows manual attach instructions instead
+of offering to open Orca panes. It never launches a different terminal app as a
+fallback. A shared dashboard or a TUI running in tmux does not infer the Orca
 workspace of the person viewing it.
 
 With `--provider orca`, the CLI defaults to the calling Orca terminal's
@@ -300,13 +301,16 @@ Closing the Orca tab disconnects the viewers without stopping the OpenRig seats.
 
 The CLI opens without requesting focus by default; Orca may still activate a
 tab when splitting a multi-seat page. An unsupported, skipped, or unconfirmed
-TUI switch leaves tabs in place without retrying. A connected Orca pane
-confirms placement, not a working tmux view. If the CLI, required commands,
-or workspace cannot be confirmed during preflight, no tab is opened. If a tab
-or split is unconfirmed after opening starts, inspect Orca before retrying.
-The CLI never retries a create or split automatically. `--window`, `--all`,
-`--follow`, named sessions, and provider-specific `terminal status` or
-`close` are not supported for Orca yet.
+TUI switch leaves tabs in place without retrying. The TUI reports the workspace
+and tabs with confirmed panes, pane connection, first-tab switch, and agent
+attachment separately. A connected Orca pane does not prove a working tmux
+view or live agent attachment. If the CLI, required commands, or workspace
+cannot be confirmed during preflight, no tab is opened. If a create, split, or
+pane connection cannot be confirmed, the TUI stops creating tabs and panes,
+leaves anything already opened in place, and reports what it confirmed. Inspect
+Orca before retrying. The CLI never retries a create or split automatically.
+`--window`, `--all`, `--follow`, named sessions, and provider-specific
+`terminal status` or `close` are not supported for Orca yet.
 
 ### Orca CLI compatibility
 

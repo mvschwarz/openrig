@@ -8,13 +8,27 @@ import { helperCwd } from "../helper-cwd.js";
 import type { TerminalOpenResult } from "../daemon-client.js";
 import { inOrcaTerminal, orcaDaemonMayBeLocal } from "./orca.js";
 
+function orcaOpenDetails(result: TerminalOpenResult): string[] {
+  if (result.provider !== "orca") return [];
+  const tabCount = result.pages === 1 ? "1 tab" : `${result.pages} tabs`;
+  const focus = result.orcaFocus;
+  return [
+    `Orca workspace: ${result.workspaceId ? JSON.stringify(result.workspaceId) : "not confirmed"} — ${result.pages
+      ? `${tabCount} with confirmed panes` : "no tabs confirmed"}.`,
+    `Orca pane connection: ${result.opened.length} confirmed.`,
+    `First Orca tab switch: ${focus?.state ?? "not reported"}.${focus?.reason ? ` ${focus.reason}` : ""}`,
+    "Agent attachment: not verified by OpenRig. Check the seat view in Orca.",
+  ];
+}
+
 export function terminalWindowNotice(view: string, result: TerminalOpenResult): string {
   const core = result.ok && result.placement?.mode === "core" ? result.placement : null;
   return [
     `Terminal view requested: ${view}`,
     ...(core ? [`Placed in herdr-core on ${core.host} as view ${core.viewId}. Any herdr-app connected to ${core.host} shows it; OpenRig can't see that window.`] : []),
     ...(result.ok && result.reusedWorkspace ? [`Reused Herdr workspace ${result.reusedWorkspace.id}; existing contents were kept.`] : []),
-    `${result.opened.length} tiles prepared; ${result.absent.length} absent; ${result.degraded.length} degraded.`,
+    ...(result.provider === "orca" ? orcaOpenDetails(result)
+      : [`${result.opened.length} tiles prepared; ${result.absent.length} absent; ${result.degraded.length} degraded.`]),
     ...(result.error ? [result.error] : []),
     ...result.absent.map(member => `Absent: ${member.seat} — ${member.reason}`),
     ...result.degraded.map(member => `${member.code === "pane_unconfirmed" ? "Unconfirmed" : "Skipped"}: ${member.seat} — ${member.reason}`),
@@ -187,6 +201,7 @@ export async function openTerminalInWindow(view: string, endpoint: string, cliEn
     if (!result.window && !result.opened.length && ((result.code === "terminal_window_failed" && result.windowAttempted === false)
       || (target.provider === "orca" && result.code === "orca_local_daemon_required"))) onUnavailable?.();
     throw new Error([result.error ?? executionError ?? "No terminals were confirmed open.",
+      ...orcaOpenDetails(result),
       ...(cmux && result.code === "cmux_unavailable" ? [CMUX_SOCKET_HINT] : []), ...(result.notes ?? []),
       ...result.absent.map(member => `Absent: ${member.seat} — ${member.reason}`),
       ...result.degraded.map(member => `${member.code === "pane_unconfirmed" ? "Unconfirmed" : "Skipped"}: ${member.seat} — ${member.reason}`),

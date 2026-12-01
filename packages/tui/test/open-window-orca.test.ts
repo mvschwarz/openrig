@@ -102,7 +102,7 @@ describe("TUI Orca placement", () => {
     const text = lines.map(line => line.text).join("\n");
     expect(text).toContain("Opens in this Orca workspace");
     expect(text).not.toContain("Cmd+W");
-    expect(text).toContain("Shows the first new tab when the calling terminal and all planned local panes are confirmed.");
+    expect(text).toContain("Requests the first new tab only after reconfirming the preview, the calling terminal, and all planned local panes.");
     expect(text).toContain("remote: The experimental Orca provider does not open remote seats.");
     expect(text).not.toContain("Headless or remote");
     expect(text).toContain("If Orca cannot open the view");
@@ -154,12 +154,41 @@ describe("TUI Orca placement", () => {
     expect(recover).toHaveBeenCalledOnce();
   });
 
-  it("preserves successful placement and shows an unconfirmed switch without a fallback", async () => {
-    const note = "Orca opened the tabs, but did not confirm switching to the first tab.";
-    const cli = cliFixture({ provider: "orca", ok: true, opened: ["local"], absent: [], degraded: [], pages: 1, notes: [note] });
+  it.each([
+    [{ state: "confirmed" }, "confirmed."],
+    [{ state: "skipped", reason: "Not all panes could be verified." }, "skipped. Not all panes could be verified."],
+    [{ state: "unconfirmed", reason: "Check the Orca tab bar; no switch was retried." }, "unconfirmed. Check the Orca tab bar; no switch was retried."],
+  ])("reports successful placement, pane connection, switch and agent attachment separately (%j)", async (orcaFocus, focusText) => {
+    const partial = orcaFocus.state === "skipped";
+    const cli = cliFixture({ provider: "orca", ok: true, workspaceId: workspace, opened: ["local"], absent: [], pages: 1, orcaFocus,
+      degraded: partial ? [{ seat: "second", reason: "Pane connection not confirmed.", code: "pane_unconfirmed" }] : [] });
     const recover = vi.fn();
     const result = await openTerminalInWindow(view, endpoint, cli.entry, "current-plan", recover);
-    expect(terminalWindowNotice(view, result)).toContain(note);
+    expect(terminalWindowNotice(view, result).split("\n")).toEqual([
+      `Terminal view requested: ${view}`,
+      `Orca workspace: "${workspace}" — 1 tab with confirmed panes.`,
+      "Orca pane connection: 1 confirmed.",
+      `First Orca tab switch: ${focusText}`,
+      "Agent attachment: not verified by OpenRig. Check the seat view in Orca.",
+      ...(partial ? ["Unconfirmed: second — Pane connection not confirmed."] : []),
+    ]);
+    expect(cli.calls()).toHaveLength(1);
+    expect(recover).not.toHaveBeenCalled();
+  });
+
+  it("reports the destination but does not claim placement when no pane could be confirmed", async () => {
+    const cli = cliFixture({ provider: "orca", ok: false, workspaceId: workspace, opened: [], absent: [], pages: 0,
+      orcaFocus: { state: "skipped" }, code: "orca_outcome_unknown", error: "No connected Orca panes could be confirmed.",
+      degraded: [{ seat: "local", reason: "The create may have landed.", code: "pane_unconfirmed" }] }, 1);
+    const recover = vi.fn();
+    await expect(openTerminalInWindow(view, endpoint, cli.entry, "current-plan", recover)).rejects.toThrow([
+      "No connected Orca panes could be confirmed.",
+      `Orca workspace: "${workspace}" — no tabs confirmed.`,
+      "Orca pane connection: 0 confirmed.",
+      "First Orca tab switch: skipped.",
+      "Agent attachment: not verified by OpenRig. Check the seat view in Orca.",
+      "Unconfirmed: local — The create may have landed.",
+    ].join("\n"));
     expect(cli.calls()).toHaveLength(1);
     expect(recover).not.toHaveBeenCalled();
   });

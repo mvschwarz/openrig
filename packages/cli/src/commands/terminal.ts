@@ -65,9 +65,15 @@ export interface FollowControls {
   pin?: string[]; unpin?: string[]; suppress?: string[]; unsuppress?: string[]; suppressionMs?: number;
 }
 
-/** The one shared open-result shape (mirrors the daemon `OpenViewResult`). */
+export type OrcaFocusResult =
+  | { state: "confirmed" }
+  | { state: "skipped"; reason?: string }
+  | { state: "unconfirmed"; reason: string };
+
+/** The shared open-result shape, with optional local CLI placement details. */
 export interface OpenViewResult {
   workspaceId?: string;
+  orcaFocus?: OrcaFocusResult;
   following?: { id: string; enabled: boolean; state: "following" | "empty" | "retained" | "disabled";
     maxTiles: number; tiles: Array<{ key: string; seat: string; departedAt?: number; reason?: string }>;
     events: string[]; overflow: Array<{ key: string; seat: string; reason: string }>; nextAt?: number };
@@ -184,6 +190,10 @@ function humanOpen(r: OpenViewResult, viaWindow: boolean): string {
   for (const seat of r.opened) lines.push(`  ● ${seat}`);
   for (const a of r.absent) lines.push(`  ○ ${a.seat} — absent: ${a.reason}`);
   for (const d of r.degraded) lines.push(`  ▲ ${d.seat} — ${d.code === "pane_unconfirmed" ? "unconfirmed" : "skipped"} (${d.host}): ${d.reason}`);
+  if (r.orcaFocus) {
+    const detail = "reason" in r.orcaFocus ? r.orcaFocus.reason : undefined;
+    lines.push(`  First Orca tab switch: ${r.orcaFocus.state}.${detail ? ` ${detail}` : ""}`);
+  }
   for (const n of r.notes ?? []) lines.push(`  note: ${n}`);
   return lines.join("\n");
 }
