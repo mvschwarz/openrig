@@ -275,23 +275,41 @@ and Orca desktop. Register the [Orca CLI](https://orca.dev/docs/cli/reference)
 in Orca's settings if needed, and use `orca worktree ps --json` to find workspace
 selectors. The OpenRig for Orca plugin and Herdr are not required.
 
-By default, the view opens in the calling Orca terminal's workspace, even if
-its shell has changed directories. Pass `--orca-workspace` to choose another
-existing local workspace, or to run the command from outside Orca.
+Run `rig tui` directly in a macOS Orca terminal and choose **Open terminals**
+to open the view in that Orca workspace. OpenRig asks Orca to show the first
+new tab only if the preview still matches and the calling terminal and all
+planned local panes are reconfirmed in the same local runtime and workspace.
+The preview marks remote seats as unsupported; refresh it if the plan has
+changed. For a remote daemon, the TUI shows manual attach instructions instead
+of offering to open Orca panes. It never launches a different terminal app as a
+fallback. A shared dashboard or a TUI running in tmux does not infer the Orca
+workspace of the person viewing it.
+
+With `--provider orca`, the CLI defaults to the calling Orca terminal's
+workspace, even if its shell has changed directories. Pass `--orca-workspace`
+to choose another existing local workspace, or to run the command from outside
+Orca. Plain `rig terminal open` does not auto-select Orca.
 
 It never creates a worktree or launches an agent. It opens one Orca tab per
 view page and splits it into panes for the existing local seats, preserving
-read-only views. Closing the Orca tab does not stop the seats. The provider is
-CLI-only: it does not change setup, provider selection defaults, or the daemon
-API. Remote seats and remote Orca workspaces are not supported.
+read-only views. Orca placement runs on the CLI side and does not change setup
+or the daemon API. Remote seats and remote Orca workspaces are not supported.
 
-OpenRig does not pass `--focus` when creating a tab, but Orca may activate the
-tab when it splits a multi-seat page. A connected Orca pane confirms placement,
-not a working tmux view; check the tab in Orca. If the CLI, required commands,
-or workspace cannot be confirmed during preflight, no tab is opened. If a tab
-or split is unconfirmed after opening starts, inspect Orca before retrying.
-The CLI never retries a create or split automatically. `--window`, `--all`,
-`--follow`, named sessions, `--expected-plan`, and provider-specific
+To close a split Orca tab all at once, click the **×** on the tab itself.
+With a terminal pane focused, Orca's default **⌘W** closes that pane instead.
+Closing the Orca tab disconnects the viewers without stopping the OpenRig seats.
+
+The CLI opens without requesting focus by default; Orca may still activate a
+tab when splitting a multi-seat page. An unsupported, skipped, or unconfirmed
+TUI switch leaves tabs in place without retrying. The TUI reports the workspace
+and tabs with confirmed panes, pane connection, first-tab switch, and agent
+attachment separately. A connected Orca pane does not prove a working tmux
+view or live agent attachment. If the CLI, required commands, or workspace
+cannot be confirmed during preflight, no tab is opened. If a create, split, or
+pane connection cannot be confirmed, the TUI stops creating tabs and panes,
+leaves anything already opened in place, and reports what it confirmed. Inspect
+Orca before retrying. The CLI never retries a create or split automatically.
+`--window`, `--all`, `--follow`, named sessions, and provider-specific
 `terminal status` or `close` are not supported for Orca yet.
 
 ### Orca CLI compatibility
@@ -321,6 +339,9 @@ updating this integration:
   `runtime.reachable`. The terminal replies supply `handle`, `tabId` and
   `worktreeId`, plus `executionHostId` and `hostPlatform` where available;
   `terminal show` supplies `connected` and `orphaned` for pane confirmation.
+  The optional `terminal switch` uses `--environment local` too; OpenRig
+  reports navigation as confirmed only if its `focus` reply names the expected
+  terminal, tab and workspace and sets `navigated: true`.
 
 ## HTTP API
 
