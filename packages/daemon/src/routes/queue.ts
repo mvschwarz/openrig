@@ -26,7 +26,7 @@ import { recordRefusal, refusalReason } from "../domain/refusal-trace.js";
 import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
-import { ackStagedPulls, acceptPulledItem, attributeToEntry, getStagedPull, hasPullReceipt, listStagedPulls, pullPayloadDigest, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { ackStagedPulls, acceptPulledItem, attributeToEntry, getStagedPull, listStagedPulls, pullReceiptFromOrigin, pullPayloadDigest, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -1063,6 +1063,21 @@ export function queueRoutes(): Hono {
         ? inheritedReturnRoute(db, sourceSession, body.destinationSession!, false) : null;
       const personRouteNotTaken = ownAddressOver && isConversation(ownAddressOver) ? ownAddressOver : null;
       let created: boolean | undefined;
+      // #3269: the origin a late push is checked against: the daemon that relayed it, with the host its source names. A
+      // relayed source that names no host may have started at another daemon (a relay of a relay), so its origin is
+      // unknown. A proven local create (a client on this machine that named its seat in the sender header, not a
+      // forwarded create) is its own origin and names no other host. Any other request with no relay, including a forward
+      // that reached this machine through a tunnel (it carries the cross-host tag) or a bare body claim, has an unknown
+      // origin too (null): every receipt for the id counts.
+      const relayedBy = c.req.header(RELAY_HEADER)?.trim();
+      const sourceHost = sourceSession.split("@")[2];
+      const forwarded = (body.tags ?? []).includes(CROSS_HOST_TAG);
+      // A client that marks its origin unknown (it couldn't establish its host id) isn't a proven local create.
+      const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && c.req.header(ORIGIN_UNKNOWN_HEADER) !== "true";
+      const pullOrigin = !createId ? undefined
+        : relayedBy ? (sourceHost ? [relayedBy, sourceHost] : null)
+        : provenLocal ? (sourceHost ? [sourceHost] : undefined)
+        : null;
       const item = await getRepo(c).create({
         qitemId: createId,
         sourceSession,
@@ -1086,10 +1101,12 @@ export function queueRoutes(): Hono {
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
         ...(route ? { returnRoute: route.address, returnRouteBasis: route.basis } : {}),
       }, createId ? () => {
-        // #3269: an id this host already accepted by pull, under its own local id, is that item: a late or retried push
-        // of it (an entry switched between push and pull) is refused before anything is written, never a second row.
-        // The same row's own retry (a receipt that maps to this id) stays the ordinary idempotent answer.
-        const pulledAs = hasPullReceipt(getRepo(c).db, createId);
+        // #3269: an id this host already accepted by pull from the same origin, under its own local id, is that item: a
+        // late or retried push of it (an entry switched between push and pull) is refused before anything is written,
+        // never a second row. A push from any other host, or a local create, keeps its own id; one whose origin is
+        // unknown is checked against every receipt. The same row's own retry (a receipt that maps to this id) stays the
+        // ordinary idempotent answer.
+        const pulledAs = pullOrigin !== undefined ? pullReceiptFromOrigin(getRepo(c).db, createId, pullOrigin) : null;
         if (pulledAs && pulledAs !== createId) {
           throw new QueueRepositoryError("pull_receipt_conflict", `qitem ${createId} was already accepted on this host by pull, as ${pulledAs}; this write was not saved`, { qitemId: createId, localQitemId: pulledAs });
         }
@@ -1206,7 +1223,9 @@ export function queueRoutes(): Hono {
     const isString = (v: unknown) => typeof v === "string";
     const isStringList = (v: unknown) => Array.isArray(v) && v.every((s) => typeof s === "string");
     const rawSource = create.sourceSession;
-    if (typeof rawSource !== "string" || !/^[^@\s]+@[^@\s]+(@[^@\s]+)?$/.test(rawSource)) invalid.push("sourceSession");
+    // The forms staging keeps: a bare name (a sender that couldn't qualify it, forwarded as is by a push too),
+    // member@rig, and member@rig@host.
+    if (typeof rawSource !== "string" || !/^[^@\s]+(@[^@\s]+){0,2}$/.test(rawSource)) invalid.push("sourceSession");
     const destination = optional<string>("destinationSession", isString);
     const text = optional<string>("body", isString);
     const fields = {
@@ -1260,7 +1279,7 @@ export function queueRoutes(): Hono {
       const result = await acceptPulledItem(getRepo(c), {
         senderEntry: entry.id,
         senderHostId,
-        ...(entry.hostId ? { declaredSenderHostId: entry.hostId } : {}),
+        originalSourceSession: rawSource as string,
         remoteQitemId: item.qitemId,
         digest: item.digest,
         create: {

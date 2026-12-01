@@ -1,5 +1,8 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { CrossHostResult, RunCrossHostCommandOpts } from "./cross-host-executor.js";
 import type { HostEntry, HostRegistryLoadResult, SshHostEntry } from "./host-registry.js";
+import { getDefaultOpenRigPath } from "./openrig-compat.js";
 
 /**
  * #3269 — `rig queue pull`: this host collects the queue rows that its registered SSH senders staged for it. This host
@@ -11,6 +14,11 @@ import type { HostEntry, HostRegistryLoadResult, SshHostEntry } from "./host-reg
  * /api/queue/pull/accept: ordinary create plus a receipt in one transaction), then acknowledge only that page's accepted
  * items back to that entry (`rig queue staged-ack`). An item that isn't accepted is never acknowledged, so it stays
  * staged on its sender; the next page starts after it, so items this host keeps refusing never hide newer ones.
+ *
+ * One pull takes at most PULL_MAX_PAGES pages from an entry. When it stops before the end of the listing, it remembers
+ * where (per entry and receiver name, in queue-pull-cursors.json in this home), and the next pull starts there. A pull
+ * that reaches the end forgets it, so the next one starts from the first page again and retries what was refused.
+ * However long a refused prefix is, repeated pulls reach the items after it.
  *
  * Every item is accepted into the daemon this command reached, so a pull runs only when that daemon is this home's
  * own: the registry and the receiver name come from this home, and a sender clears what that daemon accepted.
@@ -25,6 +33,60 @@ export const PULL_ACK_TIMEOUT_MS = 60_000;
 export const PULL_PAGE_LIMIT = 200;
 export const PULL_MAX_PAGES = 50;
 
+/** Where the last pull of an entry stopped: the listing cursor its next pull starts after. Either call may throw. */
+export interface PullCursorStore {
+  get: (entry: string, receiver: string) => string | undefined;
+  /** undefined forgets the entry's cursor. */
+  set: (entry: string, receiver: string, after: string | undefined) => void;
+}
+
+export function defaultPullCursorPath(): string {
+  return getDefaultOpenRigPath("queue-pull-cursors.json");
+}
+
+interface PullCursorFile {
+  version: 1;
+  cursors: Record<string, { receiver: string; after: string }>;
+}
+
+function readCursorFile(path: string): PullCursorFile {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf-8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, cursors: {} };
+    throw err;
+  }
+  const parsed = JSON.parse(text) as Partial<PullCursorFile> | null;
+  if (!parsed || parsed.version !== 1 || !parsed.cursors || typeof parsed.cursors !== "object" || Array.isArray(parsed.cursors)) throw new Error(`${path} is not a pull cursor file`);
+  return parsed as PullCursorFile;
+}
+
+/** The cursor store in this home. Each write replaces the file through a temp file and a rename. Two pulls running at
+ *  once can drop each other's cursor: that pull then starts from an earlier page, which is safe. */
+export function filePullCursorStore(path: string = defaultPullCursorPath()): PullCursorStore {
+  return {
+    get: (entry, receiver) => {
+      const saved = readCursorFile(path).cursors[entry];
+      return saved && saved.receiver === receiver && typeof saved.after === "string" ? saved.after : undefined;
+    },
+    set: (entry, receiver, after) => {
+      let file: PullCursorFile;
+      try {
+        file = readCursorFile(path);
+      } catch {
+        file = { version: 1, cursors: {} }; // an unreadable file is replaced
+      }
+      if (after === undefined) delete file.cursors[entry];
+      else file.cursors[entry] = { receiver, after };
+      mkdirSync(dirname(path), { recursive: true });
+      const tmp = join(dirname(path), `.queue-pull-cursors.json.tmp-${process.pid}`);
+      writeFileSync(tmp, `${JSON.stringify(file, null, 2)}\n`, "utf-8");
+      renameSync(tmp, path);
+    },
+  };
+}
+
 export interface QueuePullDeps {
   loadRegistry: () => HostRegistryLoadResult;
   crossHostRun: (host: HostEntry, argv: readonly string[], opts?: RunCrossHostCommandOpts) => Promise<CrossHostResult>;
@@ -36,6 +98,8 @@ export interface QueuePullDeps {
   isLocalDaemon: () => Promise<boolean>;
   /** That daemon's URL, for the refusal message. */
   daemonUrl?: string;
+  /** Where each entry's last pull stopped. */
+  cursorStore: PullCursorStore;
 }
 
 export type PullItemOutcome = "accepted" | "already-accepted" | "conflict" | "refused";
@@ -129,54 +193,107 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
     return { ...report, outcome: "failed", error: "this host's id is unknown, so the sender can't tell which rows are for it; set queue_pull_as on the entry" };
   }
   const notes: string[] = [];
-  let cursor: string | undefined;
+  const receiver = report.receiver;
+  // Where the last pull stopped. A store that can't be read means the first page.
+  let saved: string | undefined;
+  let storeUnread = false;
+  try {
+    saved = deps.cursorStore.get(entry.id, receiver);
+  } catch (err) {
+    storeUnread = true;
+    notes.push(`couldn't read where the last pull stopped (${(err as Error).message}); listed from the first page`);
+  }
+  let cursor = saved;
+  // The after id of the first page this pull hasn't finished: the next pull starts there. undefined: the first page.
+  let resumeAfter: string | undefined;
+  const remember = (): void => {
+    if (resumeAfter === saved && !storeUnread) return;
+    try {
+      deps.cursorStore.set(entry.id, receiver, resumeAfter);
+    } catch (err) {
+      notes.push(`couldn't save where this pull stopped (${(err as Error).message}); the next pull may start from an earlier page`);
+    }
+  };
+  const fail = (outcome: PullEntryOutcome, error: string): PullEntryReport => {
+    remember();
+    return { ...report, outcome, error: [error, ...notes].join("; ") };
+  };
   for (let page = 1; ; page += 1) {
-    const argv = ["rig", "queue", "staged", "--for", report.receiver, "--limit", String(PULL_PAGE_LIMIT), ...(cursor ? ["--after", cursor] : []), "--json"];
-    const listing = await deps.crossHostRun(entry, argv, { timeoutMs: PULL_LIST_TIMEOUT_MS });
+    resumeAfter = cursor;
+    const argv = ["rig", "queue", "staged", "--for", receiver, "--limit", String(PULL_PAGE_LIMIT), ...(cursor ? ["--after", cursor] : []), "--json"];
+    let listing: CrossHostResult;
+    try {
+      listing = await deps.crossHostRun(entry, argv, { timeoutMs: PULL_LIST_TIMEOUT_MS });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return page > 1
+        ? fail("failed", `the listing after ${cursor} failed (${msg}); the items listed before it were handled`)
+        : fail("failed", `the listing failed (${msg}); nothing there was listed or cleared`);
+    }
+    if (page === 1 && cursor !== undefined && remoteErrorCode(listing) === "pull_cursor_unknown") {
+      // The sender no longer knows where the last pull stopped (it was reset, say): this pull lists from the first page.
+      notes.push(`the sender doesn't know ${cursor}, where the last pull stopped; listed from the first page`);
+      cursor = undefined;
+      page -= 1;
+      continue;
+    }
     const parsed = listing.ok
       ? parseJson(listing.stdout.trim()) as { protocol?: unknown; senderHostId?: unknown; items?: unknown; nextAfter?: unknown } | undefined
       : undefined;
     const usable = !!parsed && parsed.protocol === QUEUE_PULL_PROTOCOL && Array.isArray(parsed.items);
-    if (!usable && cursor) {
+    if (!usable && page > 1) {
       // The earlier pages were accepted and acknowledged; only what follows the cursor waits for the next pull.
       const why = listing.ok ? null : classifyRemoteFailure(listing);
       const detail = !why || why.outcome === "unsupported" ? "the sender's answer is not a queue pull listing" : why.error;
-      return { ...report, outcome: "failed", error: `the listing after ${cursor} failed (${detail}); the items listed before it were handled` };
+      return fail("failed", `the listing after ${cursor} failed (${detail}); the items listed before it were handled`);
     }
-    if (!listing.ok) return { ...report, ...classifyRemoteFailure(listing) };
-    if (!usable) {
-      return { ...report, outcome: "unsupported", error: "the sender's answer is not a queue pull listing; nothing there was cleared" };
+    if (!listing.ok) {
+      const why = classifyRemoteFailure(listing);
+      return fail(why.outcome, why.error);
     }
+    if (!usable) return fail("unsupported", "the sender's answer is not a queue pull listing; nothing there was cleared");
     if (page === 1) {
       report.senderHostId = typeof parsed!.senderHostId === "string" ? parsed!.senderHostId : null;
       if (entry.hostId !== undefined && report.senderHostId !== entry.hostId) {
         report.configFinding = `entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${report.senderHostId ?? "no id"}'; items are still delivered and attributed to '${entry.id}'`;
+      }
+    } else {
+      // The first page's sender is this pull's sender. A page from another one is refused whole; the next pull starts
+      // at this page and takes the sender's id from its own first page.
+      const pageSender = typeof parsed!.senderHostId === "string" ? parsed!.senderHostId : null;
+      if (pageSender !== report.senderHostId) {
+        return fail("failed", `page ${page} came from a sender reporting '${pageSender ?? "no id"}', not '${report.senderHostId ?? "no id"}' as the first page did; nothing on it was accepted or acknowledged`);
       }
     }
     const listed = parsed!.items as unknown[];
     report.listed += listed.length;
     const ackFailure = await acceptPage(deps, entry, report, listed);
     if (ackFailure !== undefined) {
-      // Paging stops here: what follows waits on the sender, and this page is acknowledged again on the next pull.
-      return { ...report, outcome: "failed", error: `accepted here, but the acknowledgement failed (${ackFailure}); the next pull acknowledges again without a second row` };
+      // Paging stops here: the next pull lists this page again and acknowledges it without a second row.
+      return fail("failed", `accepted here, but ${ackFailure}; the next pull acknowledges again what the sender still lists, without a second row`);
     }
     // A sender from before paging sends no nextAfter: its one page is the whole pull, as before.
     const next = typeof parsed!.nextAfter === "string" && parsed!.nextAfter !== "" ? parsed!.nextAfter : undefined;
-    if (!next) break;
+    if (!next) {
+      resumeAfter = undefined;
+      break;
+    }
+    resumeAfter = next;
     if (page >= PULL_MAX_PAGES) {
-      notes.push(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, so run the pull again`);
+      notes.push(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, and the next pull continues from there`);
       break;
     }
     cursor = next;
   }
+  remember();
   const unsettled = report.items.some((i) => i.outcome === "conflict" || i.outcome === "refused" || ((i.outcome === "accepted" || i.outcome === "already-accepted") && !i.acked));
   if (unsettled) notes.unshift("some items were not accepted or not acknowledged; they stay staged on the sender");
   if (notes.length > 0) report.error = notes.join("; ");
   return report;
 }
 
-/** Accepts one listed page here, then acknowledges that page's accepted items to the sender. Returns why the
- *  acknowledgement failed, or undefined when it was sent or there was nothing to acknowledge. */
+/** Accepts one listed page here, then acknowledges that page's accepted items to the sender. Returns what went wrong
+ *  with the acknowledgement, or undefined when it was sent or there was nothing to acknowledge. */
 async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: PullEntryReport, listed: unknown[]): Promise<string | undefined> {
   const wellFormed = (i: unknown): i is ListedItem => !!i && typeof i === "object"
     && typeof (i as ListedItem).qitemId === "string" && typeof (i as ListedItem).digest === "string";
@@ -215,8 +332,18 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
   report.items.push(...pageItems);
   if (acks.length === 0) return undefined;
 
-  const ack = await deps.crossHostRun(entry, ["rig", "queue", "staged-ack", "--for", report.receiver!, "--json"], { stdin: JSON.stringify({ acks }), timeoutMs: PULL_ACK_TIMEOUT_MS });
-  if (!ack.ok) return classifyRemoteFailure(ack).error;
+  let ack: CrossHostResult;
+  try {
+    ack = await deps.crossHostRun(entry, ["rig", "queue", "staged-ack", "--for", report.receiver!, "--json"], { stdin: JSON.stringify({ acks }), timeoutMs: PULL_ACK_TIMEOUT_MS });
+  } catch (err) {
+    // The sender may or may not have cleared them: the items stay unacknowledged here.
+    return `the acknowledgement outcome is unknown (${(err as Error).message})`;
+  }
+  if (!ack.ok) {
+    // A timed-out acknowledgement may still have been committed on the sender.
+    const timedOut = "sshStderr" in ack && ack.sshStderr.startsWith("timed out after");
+    return `the acknowledgement ${timedOut ? "outcome is unknown" : "failed"} (${classifyRemoteFailure(ack).error})`;
+  }
   const results = (parseJson(ack.stdout.trim()) as { results?: unknown } | undefined)?.results;
   const cleared = new Set(Array.isArray(results)
     ? results.filter((r) => r && typeof r === "object" && ["accepted", "already-accepted"].includes((r as { outcome?: string }).outcome ?? ""))
@@ -252,6 +379,7 @@ export async function runQueuePull(deps: QueuePullDeps, opts: { hosts?: readonly
     return { ok: false, error: "no ssh entry in hosts.yaml has queue_pull: true. Opt a sender in with: rig host edit <id> --queue-pull" };
   }
   const selfId = selected.every((h) => h.queue_pull_as) ? undefined : await deps.selfHostId().catch(() => undefined);
+  // pullEntry reports its own failures; this catch is a last resort.
   const entries = await Promise.all(selected.map((entry) => pullEntry(deps, entry, selfId).catch((err: unknown): PullEntryReport => ({
     entry: entry.id, target: entry.target, receiver: entry.queue_pull_as ?? selfId ?? null, outcome: "failed", senderHostId: null,
     listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0, items: [], error: (err as Error).message,

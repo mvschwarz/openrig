@@ -214,6 +214,26 @@ export function findUnroutableNotice(
     : null;
 }
 
+// A closed notice whose latest close was the sweep's own resolution (done, no-follow-on): the condition went away, so
+// it isn't a person's dismissal and doesn't silence the same work coming back.
+function closedBySweepResolution(db: Database.Database, qitemId: string, state: string): boolean {
+  if (state !== "done") return false;
+  const latestClose = db.prepare(
+    `SELECT actor_session, closure_reason FROM (
+       SELECT transition_id, state, actor_session, closure_reason,
+              LAG(state) OVER (ORDER BY transition_id) AS previous_state
+         FROM (
+           SELECT transition_id, state, actor_session, closure_reason FROM queue_transitions WHERE qitem_id = ?
+           UNION ALL
+           SELECT transition_id, state, actor_session, closure_reason FROM queue_transitions_archive WHERE qitem_id = ?
+         )
+     ) WHERE state IN ('done', 'canceled')
+         AND (state IS NOT previous_state OR closure_reason IS NOT NULL)
+       ORDER BY transition_id DESC LIMIT 1`,
+  ).get(qitemId, qitemId) as { actor_session: string; closure_reason: string | null } | undefined;
+  return latestClose?.actor_session === STUCK_SWEEP_SESSION && latestClose?.closure_reason === "no-follow-on";
+}
+
 function unroutableNoticeEvidenceRef(destination: string): string {
   return `rig queue list --destination ${destination} --state pending`;
 }
@@ -2597,22 +2617,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     ): { qitemId: string; tsUpdated: string } | null => {
       const closed = findUnroutableNotice(deps.db, source, destination, { states: ["done", "canceled"] });
       if (!closed) return null;
-      const latestClose = deps.db.prepare(
-        `SELECT actor_session, closure_reason FROM (
-           SELECT transition_id, state, actor_session, closure_reason,
-                  LAG(state) OVER (ORDER BY transition_id) AS previous_state
-             FROM (
-               SELECT transition_id, state, actor_session, closure_reason FROM queue_transitions WHERE qitem_id = ?
-               UNION ALL
-               SELECT transition_id, state, actor_session, closure_reason FROM queue_transitions_archive WHERE qitem_id = ?
-             )
-         ) WHERE state IN ('done', 'canceled')
-             AND (state IS NOT previous_state OR closure_reason IS NOT NULL)
-           ORDER BY transition_id DESC LIMIT 1`,
-      ).get(closed.qitemId, closed.qitemId) as { actor_session: string; closure_reason: string | null } | undefined;
-      return closed.state === "done"
-        && latestClose?.actor_session === "stuck-sweep@system"
-        && latestClose?.closure_reason === "no-follow-on"
+      return closedBySweepResolution(deps.db, closed.qitemId, closed.state)
         ? null
         : { qitemId: closed.qitemId, tsUpdated: closed.tsUpdated };
     };
@@ -3037,19 +3042,20 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // #3269 — rows staged for a host that receives by pull aren't queue rows, so no rule above reads them as undelivered or
     // unroutable: waiting for the receiver's pull is expected. One notice per (source seat, receiver) while it's open,
     // once the oldest row waits past the unclaimed age; a separate one when the registry no longer names that receiver
-    // (nothing will collect the rows). A notice someone closed comes back only for rows staged after it closed. Each
-    // closes in the resolution below once its condition no longer holds.
+    // (nothing will collect the rows). A notice someone closed comes back only for rows staged after it closed; one the
+    // sweep closed itself (its condition went away) doesn't hold the same rows back. Each closes in the resolution below
+    // once its condition no longer holds.
     {
       const isPullReceiver = deps.isPullReceiver ?? defaultIsPullReceiver(log);
       const pullAgeMinutes = deps.unclaimedAgeMinutes ?? resolveStuckSweepUnclaimedAgeMinutes();
       const withTag = (open: boolean, tag: string) => deps.db.prepare(
-        `SELECT qitem_id, ts_updated FROM queue_items
+        `SELECT qitem_id, state, ts_updated, body, summary FROM queue_items
           WHERE ${open ? "+state IN ('pending', 'in-progress', 'blocked')" : "+state NOT IN ('pending', 'in-progress', 'blocked')"}
             AND tags LIKE '%"stuck-sweep:%' AND json_valid(tags)
             AND EXISTS (SELECT 1 FROM json_each(tags) j WHERE typeof(j.value) = 'text' AND j.value = ?)
             AND EXISTS (SELECT 1 FROM json_each(tags) j WHERE typeof(j.value) = 'text' AND j.value = ?)
           ORDER BY ts_updated DESC LIMIT 1`,
-      ).get(STUCK_SWEEP_FINDING_TAG, tag) as { qitem_id: string; ts_updated: string } | undefined;
+      ).get(STUCK_SWEEP_FINDING_TAG, tag) as { qitem_id: string; state: string; ts_updated: string; body: string; summary: string | null } | undefined;
       for (const group of stagedPullGroups(deps.db)) {
         if (dueToYield()) await yieldLoop();
         const verdict = isPullReceiver(group.receiver);
@@ -3066,14 +3072,21 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
         if (!kind) continue;
         const tag = findingDedupTag(kind, key);
         liveDedupTags.add(tag);
+        const text = pullNoticeText(kind, seat, group.receiver, group.count, group.oldestStagedAt);
         const open = withTag(true, tag);
         if (open) {
+          // The open notice keeps its id and custody; only its count and oldest time follow the rows still staged.
+          // No transition, event or wake: the seat already has this notice.
+          if (text.body !== open.body || text.summary !== open.summary) {
+            deps.db.prepare("UPDATE queue_items SET body = ?, summary = ? WHERE qitem_id = ? AND body = ? AND summary IS ? AND state IN ('pending', 'in-progress', 'blocked')")
+              .run(text.body, text.summary, open.qitem_id, open.body, open.summary);
+          }
           findings.push({ kind, qitemId: key, findingQitemId: open.qitem_id, action: "refreshed" });
           continue;
         }
         const closed = withTag(false, tag);
-        if (closed && !evidenceIsNewer(group.newestStagedAt, closed.ts_updated)) continue;
-        const text = pullNoticeText(kind, seat, group.receiver, group.count, group.oldestStagedAt);
+        if (closed && !closedBySweepResolution(deps.db, closed.qitem_id, closed.state)
+          && !evidenceIsNewer(group.newestStagedAt, closed.ts_updated)) continue;
         try {
           const created = await deps.queueRepo.create({
             sourceSession: STUCK_SWEEP_SESSION,

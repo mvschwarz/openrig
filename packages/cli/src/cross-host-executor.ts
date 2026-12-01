@@ -148,22 +148,39 @@ export async function runCrossHostCommand(
   let timedOut = false;
   let ended = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
-  // SIGTERM first; an ssh that hasn't closed KILL_GRACE_MS later gets SIGKILL, so the limit really ends it.
+  // The first of close, error or the end of the grace period settles; later events are ignored.
+  let settle: (code: number) => void = () => {};
+  const settled = new Promise<number>((resolve) => {
+    settle = (code) => {
+      if (ended) return;
+      ended = true;
+      resolve(code);
+    };
+  });
+  child.on("close", (code: number | null) => settle(code ?? -1));
+  child.on("error", (err: Error) => {
+    if (!ended) stderr += `\n[spawn error] ${err.message}`;
+    settle(-1);
+  });
+  // SIGTERM first; an ssh that hasn't closed KILL_GRACE_MS later gets SIGKILL, so the limit really ends it. The call
+  // settles then without waiting for close: a helper holding a stdio stream open could delay close for ever.
   const timer = opts.timeoutMs !== undefined
     ? setTimeout(() => {
       timedOut = true;
       child.kill("SIGTERM");
-      killTimer = setTimeout(() => { if (!ended) child.kill("SIGKILL"); }, KILL_GRACE_MS);
+      killTimer = setTimeout(() => {
+        if (ended) return;
+        child.kill("SIGKILL");
+        settle(-1);
+        // Release the pipes and the handle so they can't keep this process alive.
+        for (const stream of [child.stdin, child.stdout, child.stderr]) {
+          if (stream && typeof stream.destroy === "function") stream.destroy();
+        }
+        if (typeof child.unref === "function") child.unref();
+      }, KILL_GRACE_MS);
     }, opts.timeoutMs)
     : undefined;
-  const exitCode: number = await new Promise((resolve) => {
-    child.on("close", (code: number | null) => resolve(code ?? -1));
-    child.on("error", (err: Error) => {
-      stderr += `\n[spawn error] ${err.message}`;
-      resolve(-1);
-    });
-  });
-  ended = true;
+  const exitCode = await settled;
   if (timer) clearTimeout(timer);
   if (killTimer) clearTimeout(killTimer);
 

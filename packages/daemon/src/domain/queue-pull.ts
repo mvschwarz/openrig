@@ -274,23 +274,63 @@ function erasedHere(db: Database.Database, qitemId: string): boolean {
 type AcceptInput = {
   senderEntry: string;
   senderHostId: string | null;
-  /** The hostId the operator declared on the entry: the only id that ties a row pushed earlier to this entry. */
-  declaredSenderHostId?: string;
+  /** The source as the sender sent it, before it was attributed to the entry. A row pushed earlier is compared with this,
+   *  never with the displayed attribution (which can name the entry for a different sender's seat). */
+  originalSourceSession: string;
   remoteQitemId: string;
   digest: string;
   create: Omit<QueueCreateInput, "qitemId">;
   now?: Date;
 };
 
+/** The host part of a three-part session (member@rig@host), else null: a local seat names no other host. */
+function hostOf(session: string): string | null {
+  const parts = session.split("@");
+  return parts.length === 3 && parts.every(Boolean) ? parts[2]! : null;
+}
+
+type ExistingRow = { qitem_id: string; source_session: string };
+
+/** The host this pull came from: the id its sender reported, or null when it reported none. The entry's declared hostId
+ *  is a registry claim, not a delivery record, so it never stands in; a mismatch is a configuration finding. */
+function deliveryOrigin(input: AcceptInput): string | null {
+  return input.senderHostId ?? null;
+}
+
+/**
+ * A row with the pulled item's remote id that may be this entry's own item. When the origin is uncertain the answer is
+ * yes, so the item becomes a conflict and stays staged: a row is unrelated work only when that is proven. The same item
+ * keeps its sender's member and rig whichever transport carried it (only the host part is stamped). A row whose host is
+ * the one this pull came from is the same origin. Otherwise a row with another member and rig is another item; with the
+ * same member and rig, the row is unrelated only when both it and the pulled item name a host and those hosts differ.
+ */
+function originRow(repo: QueueRepository, input: AcceptInput): ExistingRow | null {
+  const row = repo.db.prepare(`SELECT qitem_id, source_session FROM queue_items WHERE qitem_id = ?`)
+    .get(input.remoteQitemId) as ExistingRow | undefined;
+  if (!row) return null;
+  if (row.source_session === input.originalSourceSession) return row;
+  const rowHost = hostOf(row.source_session);
+  const pulledFrom = deliveryOrigin(input);
+  // The same origin under the same id, even for another seat: id reuse by one sender, a conflict as on the push path.
+  if (rowHost !== null && rowHost === pulledFrom) return row;
+  const memberRig = (session: string) => session.split("@").slice(0, 2).join("@");
+  if (memberRig(row.source_session) !== memberRig(input.originalSourceSession)) return null;
+  if (rowHost !== null && hostOf(input.originalSourceSession) !== null && pulledFrom !== null) return null;
+  // A row with no host part may be a local create or another host's direct create; nothing here proves which.
+  return row;
+}
+
 /**
  * What this host already holds under a pulled item's remote id, read in one transaction. null means nothing: a new row
  * can be made. Otherwise the answer, and nothing new is made:
  * - this entry's receipt: accepted before (or a conflict, if the payload differs);
- * - an id queue erasure deleted here: a conflict. Erased work isn't created again, whichever transport retries it;
- * - a row with that id: the same item only when it can be tied to this entry safely, as a push from this entry's sender
- *   (the hostId declared on the entry, never the sender's own report; the same full source and destination; no other
- *   receipt owns the row). Then it gets this entry's receipt, or a conflict when its body differs. A row that can't be
- *   tied safely is a conflict too: the item stays staged on the sender and the pull reports it.
+ * - an id queue erasure deleted here: a conflict. The marker keeps only the id, so it can't tell this origin's erased
+ *   row from unrelated work; erased work isn't created again, whichever transport retries it;
+ * - a row with that id that may be this item (originRow): a conflict, never adopted. This host keeps no record of which
+ *   daemon sent a push, so even a genuine switch between push and pull can't be proven to be one item: the item stays
+ *   staged on the sender, and the pull reports why.
+ * Any other row with that id, proven unrelated (another member and rig, or another host), keeps it: the pulled item
+ * gets its own row.
  */
 function priorUse(repo: QueueRepository, input: AcceptInput): PullAcceptResult | null {
   const receipt = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
@@ -300,31 +340,15 @@ function priorUse(repo: QueueRepository, input: AcceptInput): PullAcceptResult |
   if (erasedHere(repo.db, id)) {
     return { outcome: "conflict", message: `a row with id ${id} was erased on this host, and erased work isn't created again; ${stays}` };
   }
-  const row = repo.db.prepare(`SELECT qitem_id, source_session, destination_session, body FROM queue_items WHERE qitem_id = ?`)
-    .get(id) as { qitem_id: string; source_session: string; destination_session: string; body: string } | undefined;
+  const row = originRow(repo, input);
   if (!row) return null;
-  // The pulled source as attributed here names this entry when it came from the sender itself: member@rig@<entry>.
-  const pulled = input.create.sourceSession.split("@");
-  const host = input.declaredSenderHostId;
-  const sameItem = !!host && pulled.length === 3 && pulled[2] === input.senderEntry
-    && row.source_session === `${pulled[0]}@${pulled[1]}@${host}`
-    && row.destination_session === input.create.destinationSession
-    && !repo.db.prepare(`SELECT 1 FROM queue_pull_receipts WHERE local_qitem_id = ?`).get(row.qitem_id);
-  if (!sameItem) {
-    return {
-      outcome: "conflict",
-      localQitemId: row.qitem_id,
-      message: `a row with id ${id} already exists here and can't be tied to entry '${input.senderEntry}' (that needs the hostId declared on the entry, the same source and the same destination); ${stays}`,
-    };
-  }
-  if (row.body !== input.create.body) {
-    return { outcome: "conflict", localQitemId: row.qitem_id, message: `remote item ${id} matches a row this sender pushed here earlier, with a different body; ${stays}` };
-  }
-  repo.db.prepare(
-    `INSERT INTO queue_pull_receipts (sender_entry, remote_qitem_id, local_qitem_id, digest, sender_host_id, accepted_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-  ).run(input.senderEntry, id, row.qitem_id, input.digest, host, (input.now ?? new Date()).toISOString());
-  return { outcome: "already-accepted", localQitemId: row.qitem_id };
+  // Never adopted: this host keeps no record of which daemon sent a push, so a row with this id can't be proven to be this
+  // item. It stays a conflict, reported, and nothing is made again.
+  return {
+    outcome: "conflict",
+    localQitemId: row.qitem_id,
+    message: `a row with id ${id} already exists here and may be this same item, delivered earlier by push. This host keeps no record of which daemon sent a push, so it can't tell, and it makes no second row. If it is the same work, it is already here as ${row.qitem_id}; ${stays}`,
+  };
 }
 
 /** Thrown inside the create's transaction when the id gained a prior use after the first check (a concurrent push or pull). */
@@ -332,11 +356,20 @@ class PriorUseChanged extends Error {
   constructor() { super("prior use changed"); }
 }
 
-/** Whether a row was pulled under this remote id by any entry. The push path checks it before it creates a row with that
- *  id. A database without the table has none. */
-export function hasPullReceipt(db: Database.Database, remoteQitemId: string): string | null {
+/**
+ * Whether this origin's item with this id already arrived here by pull: a receipt for the id whose sender reported one of
+ * these hosts at delivery. The registry is never consulted. A receipt whose sender reported no host matches any origin.
+ * `null` means the push's origin is unknown, so any receipt for the id counts. The push path checks it before it creates a row with that id; a push from any other host,
+ * or a local create, keeps its own id. A database without the table has none.
+ */
+export function pullReceiptFromOrigin(db: Database.Database, remoteQitemId: string, originHosts: readonly string[] | null): string | null {
   try {
-    const row = db.prepare(`SELECT local_qitem_id FROM queue_pull_receipts WHERE remote_qitem_id = ? LIMIT 1`).get(remoteQitemId) as { local_qitem_id: string } | undefined;
+    const row = (originHosts === null
+      ? db.prepare(`SELECT local_qitem_id FROM queue_pull_receipts WHERE remote_qitem_id = ? LIMIT 1`).get(remoteQitemId)
+      : db.prepare(
+        `SELECT local_qitem_id FROM queue_pull_receipts
+          WHERE remote_qitem_id = ? AND (sender_host_id IN (SELECT value FROM json_each(?)) OR sender_host_id IS NULL) LIMIT 1`,
+      ).get(remoteQitemId, JSON.stringify(originHosts))) as { local_qitem_id: string } | undefined;
     return row ? row.local_qitem_id : null;
   } catch (err) {
     if (err instanceof Error && /no such table: queue_pull_receipts/.test(err.message)) return null;
@@ -371,9 +404,9 @@ export async function acceptPulledItem(repo: QueueRepository, input: AcceptInput
   let created: boolean | undefined;
   try {
     const item = await repo.create({ ...input.create, qitemId: localQitemId }, () => {
-      // Checked again inside the create's own transaction: a push or pull of the same id may have landed since.
+      // Checked again inside the create's own transaction: this origin's push or pull of the same id may have landed since.
       if (getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId) || erasedHere(repo.db, input.remoteQitemId)
-        || repo.db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ?`).get(input.remoteQitemId)) {
+        || originRow(repo, input)) {
         throw new PriorUseChanged();
       }
       repo.db.prepare(

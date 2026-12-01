@@ -10,7 +10,7 @@ import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
 import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
-import { formatQueuePullReport, runQueuePull, type QueuePullDeps } from "../queue-pull.js";
+import { filePullCursorStore, formatQueuePullReport, runQueuePull, type PullCursorStore, type QueuePullDeps } from "../queue-pull.js";
 import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolvePullReceiver, resolveRemoteBearer } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
@@ -60,6 +60,8 @@ export interface QueueDeps extends StatusDeps {
   conversationKey?: () => string | null;
   /** `rig queue pull` runs `rig` on each sender over its SSH entry; tests give their own. */
   crossHostRun?: QueuePullDeps["crossHostRun"];
+  /** Where each entry's last `rig queue pull` stopped (default: queue-pull-cursors.json in this home); tests give their own. */
+  pullCursorStore?: PullCursorStore;
   /** This host's id for `rig queue pull`; tests give their own. */
   selfHostId?: () => Promise<string | undefined>;
   /** stdin for `rig queue staged-ack`; tests give their own. */
@@ -2674,6 +2676,7 @@ Examples:
           accept: (body) => client.post("/api/queue/pull/accept", body),
           isLocalDaemon: () => client.isLocalInstance(),
           daemonUrl: client.baseUrl,
+          cursorStore: deps.pullCursorStore ?? filePullCursorStore(),
         }, { hosts: opts.host });
         if (!("entries" in report)) {
           if (opts.json) console.log(JSON.stringify(report));

@@ -2,7 +2,7 @@
 // undelivered/unroutable finding is made for it. One pull-wait notice goes to the source seat per (seat, receiver)
 // while rows wait past the unclaimed age, and it closes once they are acknowledged. A receiver the registry no longer
 // names gives a distinct pull-receiver-missing notice. No registry verdict leaves an open notice as it is.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -27,6 +27,7 @@ beforeEach(() => {
   setSelfHostId("host-sender");
 });
 afterEach(async () => {
+  vi.useRealTimers();
   setSelfHostId(null);
   await new Promise<void>((resolve) => setImmediate(resolve));
   db.close();
@@ -76,6 +77,60 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
     expect((await sweep(() => true)).findings).toEqual([]);
   });
 
+  it("an open notice follows the rows still staged: same id, new count and oldest time, no wake or new row", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    const send = vi.fn(async () => ({ ok: true, verified: true, sent: true, inputPhase: "written" as const }));
+    repo.attachTransport({ send });
+    const a = stage("qitem-s1", 90);
+    const b = stage("qitem-s2", 70);
+    const eventCount = () => (db.prepare("SELECT COUNT(*) AS n FROM events").get() as { n: number }).n;
+    const rowCount = () => (db.prepare("SELECT COUNT(*) AS n FROM queue_items").get() as { n: number }).n;
+
+    await sweep(() => true);
+    const [notice] = notices(WAIT_TAG);
+    expect(notice!.summary).toContain(`2 staged rows from orch@rig-a since ${a.stagedAt}`);
+    expect(notice!.body).toContain(`count: 2 staged rows, oldest staged ${a.stagedAt}`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    // The instruments see the notice's own wake and events, so a second wake or event would show.
+    const sends = send.mock.calls.length;
+    expect(sends).toBeGreaterThan(0);
+    const events = eventCount();
+    expect(events).toBeGreaterThan(0);
+    const rows = rowCount();
+
+    ackStagedPulls(db, "laptop", [{ qitemId: "qitem-s1", digest: a.digest }], NOW);
+    const after = await sweep(() => true);
+    expect(after.findings).toEqual([{ kind: "pull-wait", qitemId: KEY, findingQitemId: notice!.qitemId, action: "refreshed" }]);
+    const refreshed = repo.getById(notice!.qitemId)!;
+    expect(refreshed.summary).toContain(`1 staged row from orch@rig-a since ${b.stagedAt}`);
+    expect(refreshed.body).toContain(`count: 1 staged row, oldest staged ${b.stagedAt}`);
+    expect(refreshed.body).not.toContain(a.stagedAt);
+    expect(refreshed).toMatchObject({ state: notice!.state, destinationSession: notice!.destinationSession, claimedAt: notice!.claimedAt });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(send.mock.calls.length).toBe(sends);
+    expect(eventCount()).toBe(events);
+    expect(rowCount()).toBe(rows);
+    expect(notices(WAIT_TAG)).toHaveLength(1);
+  });
+
+  it("a pass that finds the notice text unchanged writes nothing", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    stage("qitem-s1", 90);
+    await sweep(() => true);
+    const [notice] = notices(WAIT_TAG);
+    const changes = () => (db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+    const before = changes();
+    const events = (db.prepare("SELECT COUNT(*) AS n FROM events").get() as { n: number }).n;
+
+    const again = await sweep(() => true);
+    expect(again.findings).toEqual([{ kind: "pull-wait", qitemId: KEY, findingQitemId: notice!.qitemId, action: "refreshed" }]);
+    expect(changes()).toBe(before);
+    expect((db.prepare("SELECT COUNT(*) AS n FROM events").get() as { n: number }).n).toBe(events);
+    expect(repo.getById(notice!.qitemId)).toMatchObject({ body: notice!.body, summary: notice!.summary, tsUpdated: notice!.tsUpdated });
+  });
+
   it("rows younger than the unclaimed age make no notice", async () => {
     stage("qitem-young", 10);
     expect((await sweep(() => true)).findings).toEqual([]);
@@ -117,6 +172,9 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
   });
 
   it("a pull-wait notice someone closed comes back only for rows staged after it closed", async () => {
+    // One time source: the close writes ts_updated from the clock, so the clock is NOW, like the staged rows.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
     stage("qitem-s1", 90);
     await sweep(() => true);
     const [wait] = notices(WAIT_TAG);
@@ -125,14 +183,58 @@ describe("stuck sweep: rows staged for a pull receiver (#3269)", () => {
     expect((await sweep(() => true)).findings).toEqual([]);
     expect(notices(WAIT_TAG).filter(isOpen)).toHaveLength(0);
 
-    // A row staged after the close (the closed notice's ts_updated is wall-clock now) brings it back.
+    // A row staged after the close (the closed notice's ts_updated is NOW) brings it back.
     stagePull(db, {
-      qitemId: "qitem-later", receiver: "laptop", now: new Date(Date.now() + 60_000),
+      qitemId: "qitem-later", receiver: "laptop", now: new Date(NOW.getTime() + 60_000),
       payload: { create: { qitemId: "qitem-later", sourceSession: "orch@rig-a@host-sender", destinationSession: "dev@rig-b", body: "more" }, carriedProvenance: null },
     });
     const back = await sweep(() => true);
     expect(back.findings).toEqual([{ kind: "pull-wait", qitemId: KEY, findingQitemId: expect.any(String), action: "created" }]);
     expect(notices(WAIT_TAG).filter(isOpen)).toHaveLength(1);
+  });
+
+  it("a pull-wait notice the sweep closed itself comes back for the same rows when the receiver is restored", async () => {
+    // Same clock as the staged rows, so nothing is staged after any close below.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    stage("qitem-s1", 90);
+    await sweep(() => true);
+    const [wait] = notices(WAIT_TAG);
+
+    // Registry stops naming the receiver: the sweep closes pull-wait itself and opens pull-receiver-missing.
+    const removed = await sweep(() => false);
+    expect(removed.findings).toEqual(expect.arrayContaining([
+      { kind: "pull-receiver-missing", qitemId: KEY, findingQitemId: expect.any(String), action: "created" },
+      { kind: "pull-wait", qitemId: KEY, findingQitemId: wait!.qitemId, action: "closed" },
+    ]));
+    const [missing] = notices(MISSING_TAG);
+    expect(repo.getById(wait!.qitemId)!.state).toBe("done");
+
+    // Registry names it again, nothing new staged: pull-receiver-missing closes and pull-wait comes back.
+    const restored = await sweep(() => true);
+    expect(restored.findings).toEqual(expect.arrayContaining([
+      { kind: "pull-wait", qitemId: KEY, findingQitemId: expect.any(String), action: "created" },
+      { kind: "pull-receiver-missing", qitemId: KEY, findingQitemId: missing!.qitemId, action: "closed" },
+    ]));
+    expect(restored.findings).toHaveLength(2);
+    const reopened = notices(WAIT_TAG).filter(isOpen);
+    expect(reopened).toHaveLength(1);
+    expect(reopened[0]!.qitemId).not.toBe(wait!.qitemId);
+    expect(reopened[0]!.body).toContain("1 staged row");
+  });
+
+  it("a pull-wait notice someone closed stays silent for the same rows after a receiver remove and restore", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    stage("qitem-s1", 90);
+    await sweep(() => true);
+    const [wait] = notices(WAIT_TAG);
+    await repo.update({ qitemId: wait!.qitemId, actorSession: "orch@rig-a", state: "done", closureReason: "no-follow-on" });
+
+    await sweep(() => false);
+    const restored = await sweep(() => true);
+    expect(restored.findings).toEqual([{ kind: "pull-receiver-missing", qitemId: KEY, findingQitemId: expect.any(String), action: "closed" }]);
+    expect(notices(WAIT_TAG).filter(isOpen)).toHaveLength(0);
   });
 
   it("groups by (source seat, receiver): two receivers give two notices", async () => {

@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { QueueDeps } from "../src/commands/queue.js";
 import type { CrossHostResult } from "../src/cross-host-executor.js";
 import type { HostEntry } from "../src/host-registry.js";
-import { QUEUE_PULL_PROTOCOL } from "../src/queue-pull.js";
+import { QUEUE_PULL_PROTOCOL, type PullCursorStore } from "../src/queue-pull.js";
 import { createProgram } from "../src/index.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
@@ -59,6 +59,11 @@ const listing = (senderHostId: string, items: Array<{ qitemId: string; digest: s
   stdout: JSON.stringify({ protocol: QUEUE_PULL_PROTOCOL, senderHostId, receiver: "laptop-host",
     items: items.map((i) => ({ ...i, payload: { create: { body: i.qitemId } } })) }),
 });
+/** A cursor store in memory, so no pull here reads or writes this home's queue-pull-cursors.json. */
+const memoryCursors = (): PullCursorStore => {
+  const saved = new Map<string, string>();
+  return { get: (entry) => saved.get(entry), set: (entry, _receiver, after) => { if (after === undefined) saved.delete(entry); else saved.set(entry, after); } };
+};
 const acked = (ids: string[]): CrossHostResult => ({
   ok: true, failedStep: "none", remoteExitCode: 0, stderr: "",
   stdout: JSON.stringify({ protocol: QUEUE_PULL_PROTOCOL, results: ids.map((qitemId) => ({ qitemId, outcome: "accepted" })) }),
@@ -94,6 +99,7 @@ describe("rig queue pull", () => {
     }, {
       hostRegistryLoader: () => ({ ok: true, registry: { hosts, pullReceivers: [] } }),
       selfHostId: async () => "laptop-host",
+      pullCursorStore: memoryCursors(),
       crossHostRun: async (host, argv, opts) => {
         remote.push({ host: host.id, argv, stdin: opts?.stdin });
         return answerFor[host.id](argv, opts?.stdin);
@@ -402,7 +408,7 @@ describe("rig queue create answered with a staged row", () => {
   });
 });
 
-// #3269 round 2: the sender's protocol commands act for this account's own daemon only.
+// #3269: the sender's protocol commands act for this account's own daemon only.
 describe("rig queue staged and staged-ack refuse a daemon that isn't this home's own", () => {
   it("staged lists nothing: no request reaches the daemon, pull_sender_not_local, exit 1", async () => {
     const { deps, calls } = makeDeps({ localInstance: false, get: () => ({ status: 200, data: { protocol: QUEUE_PULL_PROTOCOL, items: [] } }) });
@@ -434,6 +440,7 @@ describe("rig queue staged and staged-ack refuse a daemon that isn't this home's
         stdout: JSON.stringify({ error: "pull_sender_not_local", message: "x" }) }),
       selfHostId: async () => "laptop-host",
       accept: async () => { throw new Error("must not accept"); },
+      cursorStore: memoryCursors(),
     });
     expect("entries" in report && report.entries[0]).toMatchObject({ entry: "team-a", outcome: "failed", acked: 0, listed: 0 });
   });
