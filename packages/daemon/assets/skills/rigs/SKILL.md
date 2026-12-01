@@ -111,8 +111,9 @@ has the cases.
   Claude Code it does nothing here until the person types `/reload-plugins` (you can't run it), so ask for that and
   for any message after it, such as "done"; then check for its tools. In Codex, its hooks run here only after the
   person exits, resumes this conversation (`codex resume <its id>`), trusts them when Codex asks and sends any
-  message. If OpenRig isn't a global install with the default home, the short command Codex prints on exit won't
-  bring the team's replies here: give them the full one (the reference has it). Tell the person whether it's active.
+  message. When the hooks can't find this install's `rig` or its home by themselves (OpenRig inside the project with
+  its own home folder, say), give them the full command, not the short one Codex prints on exit (the reference has
+  both). Tell the person whether it's active.
   On no, install nothing, and offer it once more only after the team's first question you bring them (step 2, "When a
   question arrives"). [references/install-and-plugin.md](references/install-and-plugin.md) has each app's commands and
   how to check it's active; open it before the offer if `command -v rig` prints nothing, since the offer then says
@@ -257,9 +258,10 @@ commands; if the two ever differ, this step is right.
         until OPENRIG_SESSION_NAME='<address>' rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done
 
     When it ends, claim each pending task at once (claiming isn't answering), handle it (below), then start the wait
-    again. Tell the person the team's results will come back here by themselves only while a wait is running or the
-    plugin is active here (in Claude Code, for two hours after each turn). Otherwise say what's true, such as that you'll
-    check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
+    again. Tell the person the team's results will come back here by themselves only while a wait is running in an app
+    that wakes you when it ends, or while the plugin is active here (in Claude Code, for two hours after each turn; an
+    older Codex, such as 0.162.1, holds them until the person's next message). Otherwise say what's true, such as that
+    you'll check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
   - **When a question arrives at your address,** read it in full (`rig queue show <id> --full`), show the person the
     whole question in the team's words, and record only what they tell you, a condition included: claim it, then
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
