@@ -379,6 +379,7 @@ export class SuccessorSessionLauncher {
         code: (respawned as { code?: string }).code ?? "respawn_failed",
         step: "create_successor",
         replacementStarted: true,
+        ...(folderWarning ? { warnings: [folderWarning] } : {}),
         message: `Could not respawn the successor into pane "${pane.id}" of "${departingSession}": ${(respawned as { message?: string }).message ?? "respawn-pane failed"}`,
       };
     }

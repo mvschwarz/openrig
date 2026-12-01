@@ -31,7 +31,9 @@ export type LaunchResult =
     processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
   | { ok: false; code: string; message: string;
     /** #3253: a refused launch's limit problem (`process_limits_*`), and whether a retry may succeed. */
-    retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem };
+    retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem;
+    /** #3870: a kept-pane takeover's failed session update, when its shell then couldn't start. */
+    warnings?: string[] };
 
 interface LaunchOpts {
   /** Startup selected-history only: refuse a same-name replacement. */
@@ -278,7 +280,8 @@ export class NodeLauncher {
     if (!tmuxResult.ok) {
       return { ok: false, code: tmuxResult.code, message: tmuxResult.message,
         ...(tmuxResult.retryable !== undefined ? { retryable: tmuxResult.retryable } : {}),
-        ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}) };
+        ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
+        ...("warnings" in tmuxResult && tmuxResult.warnings?.length ? { warnings: tmuxResult.warnings } : {}) };
     }
     // A replacement during the awaited terminal creation must never receive
     // this attempt's new session row. The pane's present owner cannot be
@@ -428,7 +431,8 @@ export class NodeLauncher {
   private async takeOverPane(sessionName: string, pane: string, cwd: string | undefined, env: Record<string, string>, nodeId: string,
     runtime: string | null, standby?: import("./seat-standby.js").StandbyStop):
     Promise<{ ok: true; warnings?: string[]; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
-      | { ok: false; code: string; message: string; retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem }> {
+      | { ok: false; code: string; message: string; retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem;
+        warnings?: string[] }> {
     let panes: Array<{ id: string }> = [];
     try { panes = await this.tmuxAdapter.listPanes(sessionName); } catch { /* an unreadable session holds no pane to keep */ }
     // #3901: the pane's terminal (its session's immutable id and the tmux server), which the stop's effects are held to.
@@ -459,7 +463,8 @@ export class NodeLauncher {
     const shell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
     const respawned = await this.tmuxAdapter.respawnPane(inputTarget, shell, { ...(cwd ? { cwd } : {}), env, processLimitsMode: "recovery" });
     if (!respawned.ok) {
-      return { ok: false, code: "pane_not_respawned", message: `The seat's process in pane ${pane} ended, but a shell couldn't start there: ${respawned.message}` };
+      return { ok: false, code: "pane_not_respawned", ...(folderWarning ? { warnings: [folderWarning] } : {}),
+        message: `The seat's process in pane ${pane} ended, but a shell couldn't start there: ${respawned.message}` };
     }
     const warnings = [...(folderWarning ? [folderWarning] : []), ...(respawned.warnings ?? [])];
     return { ok: true, ...(warnings.length ? { warnings } : {}),

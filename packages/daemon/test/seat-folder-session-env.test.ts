@@ -13,7 +13,7 @@ import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
-import { SEAT_LAUNCH_DIR_ENV, launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "../src/domain/seat-launch-environment.js";
+import { SEAT_LAUNCH_DIR_ENV, launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "../src/domain/seat-launch-environment.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
 
 // #3870: the tmux session's stored copy of the seat-folder variables (OPENRIG_SEAT_LAUNCH_DIR, OPENRIG_SEAT_PROJECT_DIR)
@@ -215,6 +215,35 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
     expect(result).toMatchObject({ result: { warnings: expect.arrayContaining([expect.stringContaining(SEAT_PROJECT_DIR_ENV)]) } });
     expect(await sessionValue(seat.session, SEAT_LAUNCH_DIR_ENV)).toBe(`${SEAT_LAUNCH_DIR_ENV}=${b}`);
   }, 60_000);
+
+  /** setSessionEnv fails for the project dir, and the respawn after it fails too. */
+  const failWriteThenRespawn = (seat: Awaited<ReturnType<typeof codexSeat>>) => {
+    const real = seat.tmuxAdapter.setSessionEnv.bind(seat.tmuxAdapter);
+    vi.spyOn(seat.tmuxAdapter, "setSessionEnv").mockImplementation(async (session, name, value) => {
+      if (name === SEAT_PROJECT_DIR_ENV) throw new Error("fixture write failed");
+      return real(session, name, value);
+    });
+    vi.spyOn(seat.tmuxAdapter, "respawnPane").mockResolvedValue({ ok: false, code: "respawn_failed", message: "fixture respawn failed" } as never);
+  };
+
+  it.runIf(available)("a handover whose respawn fails after a failed session update still names the update", async () => {
+    const seat = await codexSeat(seatFolder("respawn A"));
+    failWriteThenRespawn(seat);
+    const result = await seat.handover(seatFolder("respawn B"), { expectOk: false });
+    expect(JSON.stringify(result)).toContain("fixture respawn failed");
+    expect(JSON.stringify(result)).toContain(`Could not update ${SEAT_PROJECT_DIR_ENV}`);
+  }, 60_000);
+
+  it.runIf(available)("a kept-pane launch whose shell can't start after a failed session update still names the update", async () => {
+    const a = seatFolder("kept respawn A"), b = seatFolder("kept respawn B");
+    const seat = await codexSeat(a);
+    await seat.graceful();
+    expect(seat.rigRepo.setNodeCwd(seat.node.id, b, a)).toBe(true);
+    failWriteThenRespawn(seat);
+    const relaunched = await seat.launcher.launchNode(seat.rigId, "dev.impl", { sessionName: seat.session, keepPane: seat.pane, pluginPaths: [vendored] });
+    expect(relaunched).toMatchObject({ ok: false, code: "pane_not_respawned",
+      warnings: [expect.stringContaining(`Could not update ${SEAT_PROJECT_DIR_ENV}`)] });
+  }, 60_000);
 });
 
 describe("recordSeatFolderEnvInSession", () => {
@@ -235,5 +264,13 @@ describe("recordSeatFolderEnvInSession", () => {
     expect(seatFolderEnvWarning("s", [])).toBeUndefined();
     expect(seatFolderEnvWarning("s", [SEAT_LAUNCH_DIR_ENV])).toContain(SEAT_LAUNCH_DIR_ENV);
     expect(seatFolderEnvWarning("s", [SEAT_LAUNCH_DIR_ENV, "/secret/value"])).not.toContain("=");
+  });
+
+  it("seatFolderEnvWarningIn finds the warning inside a longer message, and nothing in one without it", () => {
+    const warning = seatFolderEnvWarning("dev@rig", [SEAT_LAUNCH_DIR_ENV])!;
+    expect(seatFolderEnvWarningIn(`the predecessor couldn't be retired (Could not update x); env failed. ${warning}`)).toBe(warning);
+    expect(seatFolderEnvWarningIn(warning)).toBe(warning);
+    expect(seatFolderEnvWarningIn("the seat's session environment couldn't be updated (boom).")).toBeUndefined();
+    expect(seatFolderEnvWarningIn(null)).toBeUndefined();
   });
 });

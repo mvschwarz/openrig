@@ -55,11 +55,22 @@ export async function recordSeatFolderEnvInSession(tmux: Pick<TmuxAdapter, "setS
   return failed;
 }
 
+const SEAT_FOLDER_ENV_WARNING_HEAD = "Could not update ";
+const SEAT_FOLDER_ENV_WARNING_TAIL = "; the seat runs with this launch's value, "
+  + "but a later restart in place or a new pane in that session may start with an earlier launch's folder.";
+
 /** The launch warning for names `recordSeatFolderEnvInSession` couldn't update. It carries no value. */
 export function seatFolderEnvWarning(session: string, failed: readonly string[]): string | undefined {
   if (!failed.length) return undefined;
-  return `Could not update ${failed.join(" and ")} in tmux session "${session}"; the seat runs with this launch's value, `
-    + "but a later restart in place or a new pane in that session may start with an earlier launch's folder.";
+  return `${SEAT_FOLDER_ENV_WARNING_HEAD}${failed.join(" and ")} in tmux session "${session}"${SEAT_FOLDER_ENV_WARNING_TAIL}`;
+}
+
+/** The `seatFolderEnvWarning` inside a stored message, so a later attempt that can't redo the update can still report it. */
+export function seatFolderEnvWarningIn(text: string | null | undefined): string | undefined {
+  const end = text?.indexOf(SEAT_FOLDER_ENV_WARNING_TAIL) ?? -1;
+  if (!text || end < 0) return undefined;
+  const start = text.lastIndexOf(SEAT_FOLDER_ENV_WARNING_HEAD, end);
+  return start < 0 ? undefined : text.slice(start, end + SEAT_FOLDER_ENV_WARNING_TAIL.length);
 }
 
 export function publicSeatEnvironment(env: Readonly<Record<string, string | undefined>>): Record<string, string> {

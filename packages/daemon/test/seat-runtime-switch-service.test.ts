@@ -526,6 +526,21 @@ profiles:
     expect(row.attention).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
   });
 
+  it("#3870: a recovery that can't redo the session update (staging gone) still reports the earlier failure", async () => {
+    fakeTmux.setSessionEnv.mockRejectedValue(new Error("fixture write failed"));
+    fakeTmux.setRuntimeSwitchEnvironment.mockResolvedValueOnce({ ok: false, message: "fixture env failed" });
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
+    expect(openSwitch()!.attention).toMatch(/Could not update/);
+    // The first finish retired the staging session, so the recovery's finish skips the session update.
+    fakeTmux.setSessionEnv.mockClear();
+    expect(await service().recover(nodeId)).toMatchObject({ ok: true });
+    expect(fakeTmux.setSessionEnv).not.toHaveBeenCalled();
+    const row = openSwitch()!;
+    expect(row).toMatchObject({ phase: "finished", attention: null });
+    expect(row.outcome).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
+  });
+
   it("an ordinary runtime switch without an account override retains legacy launch semantics", async () => {
     const target = adapter("claude-code");
     vi.mocked(target.launchHarness).mockImplementation(async binding => {
