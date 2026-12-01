@@ -283,9 +283,17 @@ function notePreview({ actorSession, ts, transitionNote }: QueueNote) {
   return { actorSession, ts, excerpt };
 }
 
+const FIXED_ANSWER_RECEIPTS = new Set([
+  "RELAYED answer set returned to the asking seat",
+  "Direct correction to a RELAYED answer",
+  "Direct reply returned without placing it",
+  "RELAYED answer recorded",
+  "Direct answer recorded",
+]);
+
 /** Older transitions store supplied text and generated receipts in the same column. */
 function couldBeQueueNoteReceipt({ actorSession, transitionNote }: QueueNote): boolean {
-  if (transitionNote === "summary updated" || transitionNote === "Direct reply returned without placing it"
+  if (transitionNote === "summary updated" || FIXED_ANSWER_RECEIPTS.has(transitionNote)
     || parseRelayOwnerNotificationAccepted(transitionNote) || parseRelayOwnerNotificationTransportFailed(transitionNote)
     || /^slack-owner-notification-(?:posted|marked|transport-failed) notification_key=\S+/.test(transitionNote)) return true;
   if (/^blocker custody moved from .+ to .+$/.test(transitionNote)
