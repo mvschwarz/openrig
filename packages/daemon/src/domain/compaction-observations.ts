@@ -44,6 +44,8 @@ export interface OccupantCompactions {
   /** Reports confirmed as the seat's own. Not counted here: `unattributedCount`. */
   count: number;
   unattributedCount: number;
+  /** False when `count` is 0 but reports exist that were not confirmed as the seat's: the real number is unknown, not 0. */
+  countKnown: boolean;
   observations: CompactionObservation[];
 }
 
@@ -182,13 +184,14 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
     const group = (gen: string | null): OccupantCompactions => {
       const key = isCurrent(gen) ? live : gen;
       let g = groups.get(key);
-      if (!g) groups.set(key, g = { occupantGeneration: key, current: key !== null && key === live, count: 0, unattributedCount: 0, observations: [] });
+      if (!g) groups.set(key, g = { occupantGeneration: key, current: key !== null && key === live, count: 0, unattributedCount: 0, countKnown: true, observations: [] });
       return g;
     };
     const add = (gen: string | null, o: CompactionObservation): void => {
       const g = group(gen);
       g.observations.push(o);
       if (o.attribution === "own") g.count += 1; else g.unattributedCount += 1;
+      g.countKnown = !(g.count === 0 && g.unattributedCount > 0);
     };
     let helperSessionReports = 0;
     if (reader === "claude_session_start_compact") {

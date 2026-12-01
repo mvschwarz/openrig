@@ -64,7 +64,7 @@ describe("observed compactions (#4219)", () => {
     hook("SessionStart", "resume", T0);
     hook("PreCompact", null, T0);
     expect(read()).toEqual({ status: "known", reader: "claude_session_start_compact", helperSessionReports: 0,
-      occupants: [{ occupantGeneration: "g1", current: true, count: 0, unattributedCount: 0, observations: [] }] });
+      occupants: [{ occupantGeneration: "g1", current: true, count: 0, unattributedCount: 0, countKnown: true, observations: [] }] });
     hook("SessionStart", "compact", T0);
     hook("SessionStart", "compact", T0); // the same report again
     expect(read().occupants).toMatchObject([{ occupantGeneration: "g1", current: true, count: 1 }]);
@@ -157,7 +157,7 @@ describe("observed compactions (#4219)", () => {
     hook("SessionStart", "compact", "2026-04-24T12:20:00.000Z", "g1", null); // no id on the hook
     const r = read();
     expect(r.helperSessionReports).toBe(1);
-    expect(r.occupants[0]).toMatchObject({ count: 1, unattributedCount: 1 });
+    expect(r.occupants[0]).toMatchObject({ count: 1, unattributedCount: 1, countKnown: true });
     expect(r.occupants[0].observations.map((o: any) => o.attribution)).toEqual(["own", "unknown"]);
     const stamped = db.prepare("SELECT json_extract(payload,'$.activity.hookSessionId') AS sid, json_extract(payload,'$.activity.sessionOwnership') AS own FROM events WHERE node_id = ? AND json_extract(payload,'$.activity.rawSubtype') = 'compact' ORDER BY seq")
       .all(nodeId);
@@ -170,7 +170,7 @@ describe("observed compactions (#4219)", () => {
     hook("SessionStart", "compact", "2026-04-24T12:10:00.000Z", "g1", "own-session");
     db.prepare("UPDATE events SET payload = json_remove(payload, '$.activity.sessionOwnership', '$.activity.hookSessionId') WHERE node_id = ? AND json_extract(payload,'$.activity.eventAt') = ?")
       .run(nodeId, "2026-04-24T12:10:00.000Z");
-    expect(read().occupants[0]).toMatchObject({ count: 0, unattributedCount: 2 });
+    expect(read().occupants[0]).toMatchObject({ count: 0, unattributedCount: 2, countKnown: false });
   });
 
   it("the enforcer's read skips a helper's report and accepts an unconfirmed one: one attribution for both", () => {
