@@ -189,7 +189,7 @@ export interface ClaudeSiblingReport {
 export type ClaudeRestartVerifyResult =
   | {
       ok: true; runtime: "claude-code"; seat: ClaudeRestartTarget["seat"]; message: string;
-      cutover: { state: "verified" | "not_in_pane" | "seat_restarted_since"; detail: string };
+      cutover: { state: "verified" | "not_in_pane" | "seat_restarted_since" | "unknown"; detail: string };
       conversation: { requested: string; stored: string | null; state: "same" | "rotated_with_proof" | "unproven"; detail: string };
       settings: Array<{ name: string; result: string; live: "emitted" | "not_emitted" | "unknown"; detail: string }>;
       versions: { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null; value: string | null; detail: string } };
@@ -468,7 +468,8 @@ export class ClaudeInPlaceRestart {
     if (finished.runtime !== "claude-code" || finished.outcome !== "restarted") {
       return { ok: false, code: "restart_not_completed", message: `The latest in-place restart ended ${finished.outcome}; there is nothing to verify.` };
     }
-    const rows2 = await this.listProcesses();
+    // A failed or empty process read shows nothing about the replacement: unknown, never "no longer running".
+    const rows2 = await Promise.resolve().then(() => this.listProcesses()).catch(() => [] as NativeProcessRow[]);
     const row = rows2.find((candidate) => candidate.pid === finished.newPid && (candidate.startedAt ?? null) === finished.newStartedAt);
     // Running somewhere isn't enough: it must still be the pane's own Claude on the requested conversation (as the
     // Codex verify requires), not, say, a background job after the pane's shell took the foreground back. The process is
@@ -476,7 +477,9 @@ export class ClaudeInPlaceRestart {
     // process group, beneath the pane, naming the conversation.
     const panePid = row && target.binding.tmuxPane ? await this.deps.tmux.getPanePid(target.binding.tmuxPane).catch(() => null) : null;
     const inPane = row && panePid !== null && paneForegroundHolds(rows2, panePid, row, finished.conversationId);
-    const cutover = !row
+    const cutover = rows2.length === 0
+      ? { state: "unknown" as const, detail: "The process table couldn't be read, so whether the restart's replacement still runs in the pane isn't known." }
+      : !row
       ? { state: "seat_restarted_since" as const, detail: "The restart's replacement process is no longer running; what runs in the pane now wasn't started by this restart." }
       : inPane
         ? { state: "verified" as const, detail: `Process ${finished.newPid}, started ${finished.newStartedAt}, the restart's replacement, is still the pane's Claude.` }

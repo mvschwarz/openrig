@@ -1083,4 +1083,23 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     w.setRows([shellRow(100, 300), claudeRow(300, 100, ["--resume", TOKEN], "Mon Oct 12 22:00:00 2026")]);
     expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true, cutover: { state: "seat_restarted_since" } });
   });
+
+  it("--verify is read-only: no event, session, binding or launch record changes, and nothing reaches the pane", async () => {
+    const w = world();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    const snapshot = () => JSON.stringify({ tables: ["events", "sessions", "bindings", "nodes"].map((table) => w.db.prepare(`SELECT * FROM ${table}`).all()),
+      record: w.launchRecord(), calls: [...w.calls] });
+    const before = snapshot();
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true, cutover: { state: "verified" } });
+    w.setRows([]);
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true, cutover: { state: "unknown" } });
+    expect(snapshot()).toBe(before);
+  });
+
+  it("--verify: a process table that couldn't be read is unknown, not a seat restarted since", async () => {
+    const w = world();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    w.setRows([]);
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true, cutover: { state: "unknown", detail: expect.stringContaining("couldn't be read") } });
+  });
 });

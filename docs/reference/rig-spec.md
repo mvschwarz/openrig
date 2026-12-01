@@ -1170,8 +1170,8 @@ as `lastRestart`.
 - `runtime_adapter_missing`: this daemon has no Claude runtime adapter that can restart in place.
 - The same seat checks as a Codex seat's restart, such as `claimed_session` for a seat OpenRig didn't launch.
 
-**`--verify`** re-reads the last restart's evidence and restarts nothing. It shows:
-- whether its replacement still runs in the pane;
+**`--verify`** re-reads the last restart's evidence; it restarts nothing and writes nothing. It shows:
+- whether its replacement still runs in the pane (`unknown` when the process table can't be read);
 - whether the conversation is the requested one or a proven rotation;
 - whether the replacement's arguments carry each setting it composed;
 - the replacement's recorded version.
