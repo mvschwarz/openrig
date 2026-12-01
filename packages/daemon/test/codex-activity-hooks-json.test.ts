@@ -1,7 +1,9 @@
 // A Codex home that keeps its hooks in hooks.json gets OpenRig's activity hooks there too, so Codex never sees both formats in
 // one layer. The user's hooks stay where they are; only OpenRig's own groups are written, moved or removed.
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import nodeFs from "node:fs";
+import * as ownedRecords from "../src/domain/codex-owned-plugin-trust.js";
+afterEach(() => vi.restoreAllMocks());
 import { parse as parseToml } from "smol-toml";
 import { CodexRuntimeAdapter, computeCodexHookTrust, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -10,6 +12,7 @@ const RELAY = "/daemon/assets/plugins/openrig-core/hooks/scripts/activity-relay.
 const HOME = "/home/test/.codex";
 const CONFIG = `${HOME}/config.toml`;
 const HOOKS = `${HOME}/hooks.json`;
+const DISABLES = `${HOME}/.openrig-activity-hook-disables.json`;
 const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
 const LABEL = { SessionStart: "session_start", UserPromptSubmit: "user_prompt_submit", Stop: "stop", PermissionRequest: "permission_request" };
 const USER_GROUP = { matcher: "startup", hooks: [{ type: "command", command: "echo hello", timeout: 10 }] };
@@ -17,6 +20,13 @@ const USER_GROUP = { matcher: "startup", hooks: [{ type: "command", command: "ec
 function mockCodexFs(files?: Record<string, string>) {
   const store: Record<string, string> = { ...files };
   const writes: string[] = [];
+  vi.spyOn(ownedRecords, "readOwnedCodexRecord").mockImplementation(file => store[file]);
+  vi.spyOn(ownedRecords, "writeOwnedCodexRecord").mockImplementation((file, content) => {
+    if (store[file] === content) return;
+    writes.push(file);
+    if (content === undefined) delete store[file];
+    else store[file] = content;
+  });
   const fs = {
     readFile: (p: string) => { if (p in store) return store[p]!; throw new Error(`Not found: ${p}`); },
     writeFile: (p: string, c: string) => { writes.push(p); store[p] = c; },
@@ -234,7 +244,8 @@ describe("Codex activity hooks with a hooks.json keep the person's own state (#1
     a.removeCodexActivityHooks();
     expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([USER_GROUP, later]);
     const off = state(m.store[CONFIG]!);
-    expect(sources.map(source => off[`${source}:stop:2:0`])).toEqual([undefined, undefined, { enabled: false }]);
+    expect(sources.map(source => off[`${source}:stop:2:0`])).toEqual([undefined, undefined, undefined]);
+    expect(JSON.parse(m.store[DISABLES]!)).toEqual({ schema: 1, disabledEvents: ["Stop"] });
     a.ensureCodexActivityHooks();
     expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([USER_GROUP, later, ours()]);
     const on = state(m.store[CONFIG]!);
@@ -254,6 +265,173 @@ describe("Codex activity hooks with a hooks.json keep the person's own state (#1
     expect(m.store[CONFIG]).toContain('model = "gpt"');
   });
 
+  it("keeps a disabled OpenRig hook with OpenRig when a user group is appended while hooks are off", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay", [HOOKS]: JSON.stringify({ hooks: {} }) });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${HOOKS}:stop:0:0"]\n`,
+      `[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n`);
+    a.removeCodexActivityHooks();
+    const document = JSON.parse(m.store[HOOKS]!);
+    document.hooks.Stop = [USER_GROUP];
+    m.store[HOOKS] = JSON.stringify(document);
+    a.ensureCodexActivityHooks();
+    expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([USER_GROUP, ours()]);
+    expect(state(m.store[CONFIG]!)[`${HOOKS}:stop:0:0`]).toBeUndefined();
+    expect(state(m.store[CONFIG]!)[`${HOOKS}:stop:1:0`]?.enabled).toBe(false);
+  });
+
+  it.each([false, true])("an inline removed disable returns only to OpenRig (next source JSON: %s)", json => {
+    const m = mockCodexFs({ [RELAY]: "// relay" });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${CONFIG}:stop:0:0"]\n`,
+      `[hooks.state."${CONFIG}:stop:0:0"]\nenabled = false\n`);
+    a.removeCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]).toBeUndefined();
+    expect(JSON.parse(m.store[DISABLES]!)).toEqual({ schema: 1, disabledEvents: ["Stop"] });
+    const source = json ? HOOKS : CONFIG;
+    if (json) m.store[HOOKS] = JSON.stringify({ hooks: { Stop: [USER_GROUP] } });
+    else m.store[CONFIG] += '\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo user"\n';
+    a.ensureCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[`${source}:stop:0:0`]).toBeUndefined();
+    expect(state(m.store[CONFIG]!)[`${source}:stop:1:0`]?.enabled).toBe(false);
+    expect(m.store[DISABLES]).toBeUndefined();
+  });
+
+  it("a JSON removed disable survives selecting inline hooks and never overwrites the user's state", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay", [HOOKS]: JSON.stringify({ hooks: {} }) });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${HOOKS}:stop:0:0"]\n`,
+      `[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n`);
+    a.removeCodexActivityHooks();
+    delete m.store[HOOKS];
+    m.store[CONFIG] += '\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo user"\n';
+    m.store[CONFIG] += `\n[hooks.state."${CONFIG}:stop:0:0"]\ntrusted_hash = "person"\nenabled = true\n`;
+    a.ensureCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]).toEqual({ trusted_hash: "person", enabled: true });
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:1:0`]?.enabled).toBe(false);
+    expect(state(m.store[CONFIG]!)[`${HOOKS}:stop:0:0`]).toBeUndefined();
+  });
+
+  it("consumes a parked disable so a later native re-enable stays enabled", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay", [HOOKS]: JSON.stringify({ hooks: {} }) });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${HOOKS}:stop:0:0"]\n`,
+      `[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n`);
+    a.removeCodexActivityHooks();
+    a.ensureCodexActivityHooks();
+    expect(m.store[DISABLES]).toBeUndefined();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n`,
+      `[hooks.state."${HOOKS}:stop:0:0"]\nenabled = true\n`);
+    a.ensureCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[`${HOOKS}:stop:0:0`]?.enabled).toBe(true);
+    a.removeCodexActivityHooks();
+    a.ensureCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[`${HOOKS}:stop:0:0`]?.enabled).not.toBe(false);
+  });
+
+  it("keeps parked choices within their Codex home and retains them through an unreadable hooks source", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay", [HOOKS]: JSON.stringify({ hooks: {} }) });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${HOOKS}:stop:0:0"]\n`,
+      `[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n`);
+    a.removeCodexActivityHooks();
+    const parked = m.store[DISABLES];
+    a.ensureCodexActivityHooks("/other/codex");
+    expect(state(m.store["/other/codex/config.toml"]!)["/other/codex/config.toml:stop:0:0"]?.enabled).toBeUndefined();
+    expect(m.store[DISABLES]).toBe(parked);
+    m.store[HOOKS] = "not JSON";
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    try { a.ensureCodexActivityHooks(); } finally { warn.mockRestore(); }
+    expect(m.store[DISABLES]).toBe(parked);
+  });
+
+  it("keeps the parked disable until the native config write succeeds", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay", [HOOKS]: JSON.stringify({ hooks: {} }) });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${HOOKS}:stop:0:0"]\n`,
+      `[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n`);
+    a.removeCodexActivityHooks();
+    const parked = m.store[DISABLES];
+    const write = m.fs.writeFile;
+    const failure = vi.spyOn(m.fs, "writeFile").mockImplementation((file, content) => {
+      if (file === CONFIG) throw new Error("injected config write failure");
+      write(file, content);
+    });
+    try { expect(() => a.ensureCodexActivityHooks()).toThrow("injected config write failure"); }
+    finally { failure.mockRestore(); }
+    expect(m.store[DISABLES]).toBe(parked);
+    a.ensureCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[`${HOOKS}:stop:0:0`]?.enabled).toBe(false);
+    expect(m.store[DISABLES]).toBeUndefined();
+  });
+
+  it("leaves a foreign parked-choice file alone and continues native provisioning", () => {
+    const foreign = '{"schema":9,"anotherApplication":true}';
+    const m = mockCodexFs({ [RELAY]: "// relay", [HOOKS]: JSON.stringify({ hooks: {} }), [DISABLES]: foreign });
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    try { adapter(m.fs).ensureCodexActivityHooks(); } finally { warn.mockRestore(); }
+    expect(m.store[DISABLES]).toBe(foreign);
+    expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([ours()]);
+  });
+
+  it("unions captured events across repeated removal passes", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay", [HOOKS]: JSON.stringify({ hooks: {} }) });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${HOOKS}:stop:0:0"]\n`,
+      `[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n`);
+    a.removeCodexActivityHooks();
+    const document = JSON.parse(m.store[HOOKS]!);
+    document.hooks.PermissionRequest = [ours()];
+    m.store[HOOKS] = JSON.stringify(document);
+    m.store[CONFIG] += `\n[hooks.state."${HOOKS}:permission_request:0:0"]\nenabled = false\n`;
+    a.removeCodexActivityHooks();
+    expect(JSON.parse(m.store[DISABLES]!)).toEqual({ schema: 1, disabledEvents: ["PermissionRequest", "Stop"] });
+    a.ensureCodexActivityHooks();
+    for (const event of ["stop", "permission_request"]) expect(state(m.store[CONFIG]!)[`${HOOKS}:${event}:0:0`]?.enabled).toBe(false);
+    expect(m.store[DISABLES]).toBeUndefined();
+  });
+
+  it("moves a later inline user's trust and disable with its group while OpenRig is off", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay" });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${CONFIG}:stop:0:0"]\n`,
+      `[hooks.state."${CONFIG}:stop:0:0"]\nenabled = false\n`);
+    m.store[CONFIG] += '\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo later"\n';
+    m.store[CONFIG] += `\n[hooks.state."${CONFIG}:stop:1:0"]\ntrusted_hash = "person"\nenabled = false\n`;
+    a.removeCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]).toEqual({ trusted_hash: "person", enabled: false });
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:1:0`]).toBeUndefined();
+    a.ensureCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]).toEqual({ trusted_hash: "person", enabled: false });
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:1:0`]?.enabled).toBe(false);
+  });
+
+  it("retains an unapplied event when a markerless inline block is partial", () => {
+    const m = mockCodexFs({ [RELAY]: "// relay" });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${CONFIG}:stop:0:0"]\n`,
+      `[hooks.state."${CONFIG}:stop:0:0"]\nenabled = false\n`);
+    a.removeCodexActivityHooks();
+    const parked = m.store[DISABLES];
+    m.store[CONFIG] = `[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(`node "${RELAY}"`)}\ntimeout = 5\n`;
+    a.ensureCodexActivityHooks();
+    expect(m.store[DISABLES]).toBe(parked);
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]).toBeUndefined();
+    m.store[CONFIG] = "";
+    a.ensureCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]?.enabled).toBe(false);
+    expect(m.store[DISABLES]).toBeUndefined();
+  });
+
   // A person's disable of OpenRig's hook is their choice for OpenRig's activity, not for a position: turning hooks off and
   // on again (runtime.codex.hooks_enabled) must not silently re-enable it, even when a later group of theirs moves up.
   it("keeps a disable of OpenRig's group across hooks off and on, with a later user group", () => {
@@ -271,8 +449,9 @@ describe("Codex activity hooks with a hooks.json keep the person's own state (#1
     expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([later]);
     const off = state(m.store[CONFIG]!);
     expect(off[`${HOOKS}:stop:0:0`]).toEqual({ enabled: false, trusted_hash: "sha256:person" });
-    // Only the explicit choice waits where OpenRig's group comes back; its trust does not, and nothing else is kept.
-    expect(off[`${HOOKS}:stop:1:0`]).toEqual({ enabled: false });
+    // No native position is reserved; only the event's choice waits in OpenRig's record.
+    expect(off[`${HOOKS}:stop:1:0`]).toBeUndefined();
+    expect(JSON.parse(m.store[DISABLES]!)).toEqual({ schema: 1, disabledEvents: ["Stop"] });
     expect(off[`${HOOKS}:session_start:0:0`]).toBeUndefined();
     const removedOnce = m.store[CONFIG];
     a.removeCodexActivityHooks();
