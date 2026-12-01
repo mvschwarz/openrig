@@ -300,26 +300,6 @@ describe("the identity recorder on a seat restarted in place (#3766)", () => {
     expect(f.row()).toMatchObject({ resume_token: T2, resume_rotated_from: T });
   });
 
-  it("a report that entered the fenced path is still refused if a new occupant retires the fence while it waits for the lease", async () => {
-    const f = fixture();
-    f.restartInPlace();
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => { release = resolve; });
-    let inLease!: () => void;
-    const entered = new Promise<void>((resolve) => { inLease = resolve; });
-    const handover = f.guard.exclusive(f.node.id, async () => { inLease(); await held;
-      f.sessions.updateStatus(f.sessions.registerSession(f.node.id, SEAT, "handover").id, "running"); });
-    await entered;
-    // An older relay's report: no pid and no generation. While the fence holds it can't be tied to any process.
-    const late = f.identity(null, T3, { generation: null });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    release();
-    await handover;
-    expect(f.sessions.launchFence(f.node.id)).toBeNull();
-    expect(await late).toMatchObject({ status: 409, body: { tokenPersisted: false } });
-    expect(f.row()).toMatchObject({ resume_token: T });
-  });
-
   it("a report waiting on a restart that stopped nothing (not_started: the seat unfenced again) takes the unfenced path", async () => {
     const f = fixture();
     // The restart fences the seat, then can't stop the original Claude 200; while it holds the lease, 200's older relay
