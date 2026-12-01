@@ -240,7 +240,8 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
           const across = index % columns !== 0;
           const anchor = handles.get(index - (across ? 1 : columns));
           if (!anchor) throw new Error("Orca split anchor unconfirmed");
-          const { split } = await call<{ split: Pick<Terminal, "handle" | "tabId"> }>(["terminal", "split", "--terminal", anchor, "--direction", across ? "horizontal" : "vertical", "--command", command], OPEN_TIMEOUT_MS);
+          // Orca names the divider: vertical puts the new pane to the right, horizontal puts it below.
+          const { split } = await call<{ split: Pick<Terminal, "handle" | "tabId"> }>(["terminal", "split", "--terminal", anchor, "--direction", across ? "vertical" : "horizontal", "--command", command], OPEN_TIMEOUT_MS);
           if (split.tabId !== tabId) throw new Error("Orca split unconfirmed");
           handle = split.handle;
         }

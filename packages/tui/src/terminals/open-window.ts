@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { helperCwd } from "../helper-cwd.js";
-import type { TerminalOpenResult } from "../daemon-client.js";
+import type { DaemonClient, TerminalOpenResult } from "../daemon-client.js";
 import { inOrcaTerminal, orcaDaemonMayBeLocal } from "./orca.js";
 
 function orcaOpenDetails(result: TerminalOpenResult): string[] {
@@ -155,6 +155,15 @@ export async function windowTarget(viewer: () => Promise<NodeJS.ProcessEnv | und
 /** The provider the terminal action will use from this TUI, so a preview's plan matches the open. */
 export async function windowProvider(viewer: () => Promise<NodeJS.ProcessEnv | undefined> = viewerTerminalEnv): Promise<WindowTarget["provider"]> {
   return (await windowTarget(viewer)).provider;
+}
+
+/** Bind a direct Topology open to a fresh plan; never replace a plan the user already previewed. */
+export async function topologyTerminalPlan(client: Pick<DaemonClient, "baseUrl" | "previewOrcaTerminal">, view: string,
+  provider: WindowTarget["provider"], expectedPlan?: string): Promise<string | undefined> {
+  if (provider !== "orca" || expectedPlan !== undefined || !orcaDaemonMayBeLocal(client.baseUrl)) return expectedPlan;
+  const planId = (await client.previewOrcaTerminal(view))?.planId;
+  if (typeof planId !== "string" || !planId.trim()) throw new Error("The daemon did not confirm a terminal preview plan for Orca.");
+  return planId;
 }
 
 /** Reuse the installed CLI, preserving this TUI's daemon. In cmux or Orca, request that provider explicitly instead
