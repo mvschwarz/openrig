@@ -1,3 +1,4 @@
+import { shellQuote } from "../adapters/shell-quote.js";
 import { recordedQueueGraph } from "../domain/queue-recorded-graph.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { Hono, type Context } from "hono";
@@ -2086,6 +2087,7 @@ export function queueRoutes(): Hono {
     // is also a seat with a pane is pane-bound, yet the gateway may still post the row to them.
     const closing = repo.closingTransition(qitemId, item.state);
     const lateAnswer = repo.lateAnswerStatus(item);
+    const notes = repo.notesSinceClaim(item);
     const transfer = repo.transferFence(qitemId);
     return c.json({
       ...item,
@@ -2098,6 +2100,10 @@ export function queueRoutes(): Hono {
       // Only this daemon's rows are read: an answer another host holds isn't in them, so empty isn't proof of none.
       answers: repo.answersForAsk(qitemId),
       answersFrom: "this-daemon",
+      ...(notes ? { notesSinceClaim: {
+        ...notes,
+        transitionsCommand: `rig queue transitions ${shellQuote(qitemId)} --full`,
+      } } : {}),
       // A closed row's outcome (its note and reason) lives only in the transition log; omitted while the row is open.
       ...(closing ? { closingTransition: {
         transitionId: closing.transitionId,

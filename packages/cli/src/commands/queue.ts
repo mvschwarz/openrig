@@ -2292,10 +2292,21 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         const client = target.client;
         const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}`, target.options);
         const json = opts.json ?? false;
-        const item = res.data;
-        // --full is a pure passthrough of today's COMPLETE item shape (the
-        // compatibility contract — body byte-identical to pre-0.4.3.03). Also
-        // passthrough on error responses / non-object payloads, where there is
+        let item = res.data;
+        // The daemon's command is local to that daemon. Preserve the host used for this read.
+        if (target.remote && res.status < 400 && isRecordWithStringBody(item)) {
+          const notes = item.notesSinceClaim;
+          if (notes && typeof notes === "object" && "transitionsCommand" in notes) {
+            item = {
+              ...item,
+              notesSinceClaim: {
+                ...notes, transitionsCommand: `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full`,
+              },
+            };
+          }
+        }
+        // --full preserves the complete record, with its host-aware follow-up command.
+        // Also passthrough on error responses / non-object payloads, where there is
         // no string body to preview.
         if (opts.full || res.status >= 400 || !isRecordWithStringBody(item)) {
           await printQueueItemResult(client, qitemId, json, item, res.status, null, target.remote);

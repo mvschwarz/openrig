@@ -1168,6 +1168,195 @@ describe("queue routes", () => {
     });
   });
 
+  describe("GET /:qitemId notes since claim", () => {
+    const create = () => queueRepo.create({ sourceSession: "a@r", destinationSession: "b@r", body: "work", nudge: false });
+    const update = (id: string, actor: string, body: Record<string, unknown>) => app.request(`/api/queue/${id}/update`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": actor },
+      body: JSON.stringify(body),
+    });
+    const show = async (id: string) => {
+      const res = await app.request(`/api/queue/${id}`);
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+
+    it.each(["none", "before claim", "holder only"])("omits the field with %s", async (scenario) => {
+      const row = await create();
+      if (scenario === "before claim") {
+        expect((await update(row.qitemId, "a@r", { transitionNote: "earlier context" })).status).toBe(200);
+        expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+      }
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      if (scenario === "holder only") {
+        expect((await update(row.qitemId, "b@r", { transitionNote: "holder progress" })).status).toBe(200);
+      }
+      expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+    });
+
+    it.each(["claim", "update"])("shows the latest outside note and a full log command after %s", async (pickup) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-19T12:59:00Z"));
+      try {
+        const row = await create();
+        expect((await update(row.qitemId, "a@r", { transitionNote: "before pickup" })).status).toBe(200);
+        if (pickup === "claim") {
+          queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+        } else {
+          expect((await update(row.qitemId, "b@r", { state: "in-progress" })).status).toBe(200);
+        }
+        expect((await update(row.qitemId, "a@r", { transitionNote: "first note" })).status).toBe(200);
+        const latest = ` latest\n${"😀".repeat(120)} `;
+        expect((await update(row.qitemId, "c@r", { transitionNote: latest })).status).toBe(200);
+        expect((await update(row.qitemId, "b@r", { transitionNote: "holder progress" })).status).toBe(200);
+        queueRepo.transitionLog.append({
+          qitemId: row.qitemId, state: "in-progress", actorSession: "system:queue-audit", transitionNote: "internal audit receipt",
+        });
+        const before = queueRepo.listTransitions(row.qitemId);
+        expect(await show(row.qitemId)).toMatchObject({
+          state: "in-progress",
+          notesSinceClaim: {
+            count: 2,
+            latest: { actorSession: "c@r", ts: "2026-11-19T12:59:00.000Z", excerpt: `latest ${"😀".repeat(112)}…` },
+            transitionsCommand: `rig queue transitions '${row.qitemId}' --full`,
+          },
+        });
+        expect(queueRepo.listTransitions(row.qitemId)).toEqual(before);
+        expect(before.find(t => t.actorSession === "c@r")?.transitionNote).toBe(latest);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("starts a new note window when the holder reopens directly to in-progress", async () => {
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "a@r", { transitionNote: "old note" })).status).toBe(200);
+      expect((await update(row.qitemId, "b@r", { state: "done", closureReason: "no-follow-on" })).status).toBe(200);
+      expect((await update(row.qitemId, "b@r", { state: "in-progress", reopen: true, transitionNote: "reopen work" })).status).toBe(200);
+      expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+      expect((await update(row.qitemId, "a@r", { transitionNote: "new note" })).status).toBe(200);
+      expect((await show(row.qitemId)).notesSinceClaim).toMatchObject({ count: 1, latest: { excerpt: "new note" } });
+    });
+
+    it("marks receipt-shaped entries as ambiguous without replacing the latest known note", async () => {
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      const note = `tags added: ["review"]`;
+      const tags = await app.request(`/api/queue/${row.qitemId}/tags`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "a@r" },
+        body: JSON.stringify({ add: ["review"] }),
+      });
+      expect(tags.status).toBe(200);
+      const onlyReceipt = (await show(row.qitemId)).notesSinceClaim;
+      expect(onlyReceipt).toMatchObject({
+        count: 0, ambiguous: { kind: "note-or-receipt", count: 1, latest: { actorSession: "a@r", excerpt: note } },
+      });
+      expect(onlyReceipt).not.toHaveProperty("latest");
+
+      expect((await update(row.qitemId, "a@r", { transitionNote: "also do Y" })).status).toBe(200);
+      expect((await update(row.qitemId, "a@r", { summary: "new subject" })).status).toBe(200);
+      expect((await update(row.qitemId, "a@r", { transitionNote: note })).status).toBe(200);
+      expect((await show(row.qitemId)).notesSinceClaim).toMatchObject({
+        count: 1, latest: { actorSession: "a@r", excerpt: "also do Y" },
+        ambiguous: { kind: "note-or-receipt", count: 3, latest: { actorSession: "a@r", excerpt: note } },
+      });
+    });
+
+    it.each([
+      ["relay accepted", "relay-owner-notification-accepted "],
+      ["relay failed", "relay-owner-notification-transport-failed "],
+      ["Slack posted", "slack-owner-notification-posted "],
+      ["Slack failed", "slack-owner-notification-transport-failed "],
+    ])("omits a system %s receipt and keeps matching notes ambiguous", async (scenario, prefix) => {
+      const row = await create();
+      const id = row.qitemId;
+      queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
+      expect((await update(id, "b@r", { state: "blocked", blockedOn: "external:approval" })).status).toBe(200);
+      expect((await update(id, "a@r", { transitionNote: "check the revised plan" })).status).toBe(200);
+
+      if (scenario === "relay accepted") {
+        queueRepo.recordRelayOwnerNotificationAccepted({ qitemId: id, notificationKey: "episode", deliveryId: "delivered" });
+      } else if (scenario === "relay failed") {
+        queueRepo.recordRelayOwnerNotificationTransportFailed({
+          qitemId: id, notificationKey: "episode", failureClass: "transport", detail: "closed",
+        });
+      } else {
+        const detail = scenario === "Slack posted"
+          ? "level=NOTICE kind=human-required message_ts=1.0 thread_ts=1.0"
+          : "class=transport error=closed";
+        queueRepo.update({ qitemId: id, actorSession: "daemon@kernel", transitionNote: `${prefix}notification_key=episode ${detail}` });
+      }
+
+      const receipt = queueRepo.listTransitions(id).at(-1)?.transitionNote;
+      expect(receipt).toMatch(new RegExp(`^${prefix}`));
+      expect((await show(id)).notesSinceClaim).not.toHaveProperty("ambiguous");
+      // A real note with the same text still appears, even under a different actor.
+      expect((await update(id, "a@r", { transitionNote: receipt })).status).toBe(200);
+      expect((await show(id)).notesSinceClaim).toMatchObject({
+        count: 1, latest: { actorSession: "a@r", excerpt: "check the revised plan" },
+        ambiguous: {
+          kind: "note-or-receipt", count: 1,
+          latest: { actorSession: "a@r", excerpt: expect.stringContaining(prefix) },
+        },
+      });
+    });
+
+    it("keeps the latest outside note when the parked item's blocker is handed off", async () => {
+      const row = await create();
+      const blocker = await queueRepo.create({ sourceSession: "a@r", destinationSession: "c@r", body: "blocker", nudge: false });
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "b@r", { state: "blocked", blockedOn: blocker.qitemId })).status).toBe(200);
+      expect((await update(row.qitemId, "a@r", { transitionNote: "outside note" })).status).toBe(200);
+      const handoff = await app.request(`/api/queue/${blocker.qitemId}/handoff`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "c@r" },
+        body: JSON.stringify({ toSession: "d@r", transitionNote: "carry on" }),
+      });
+      expect(handoff.status).toBe(201);
+      const { created: { qitemId: next } } = await handoff.json();
+      expect(await show(row.qitemId)).toMatchObject({
+        blockedOn: next,
+        notesSinceClaim: {
+          count: 1, latest: { excerpt: "outside note" },
+          ambiguous: {
+            kind: "note-or-receipt", count: 1,
+            latest: { actorSession: "c@r", excerpt: `blocker custody moved from ${blocker.qitemId} to ${next}` },
+          },
+        },
+      });
+    });
+
+    it.each([
+      ['human-answer-recorded: {"questionId":"choice","optionId":"yes"}'],
+      ["runner-permission-call-resolved: a tool batch resolved this denied call; no tool completion is claimed."],
+      ["relinquished: ownership moved to host2 for transfer abc (archive 1234567890ab); fenced: awaiting reconciliation"],
+    ])("keeps a possible user note visible when it matches an audit form", async (receipt) => {
+      const row = await create();
+      const id = row.qitemId;
+      queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
+      expect((await update(id, "a@r", { transitionNote: "outside note" })).status).toBe(200);
+      // These audit paths write text under a human, asking seat, or transfer operator.
+      queueRepo.transitionLog.append({ qitemId: id, state: "in-progress", actorSession: "owner@external", transitionNote: receipt });
+      expect((await update(id, "a@r", { transitionNote: receipt })).status).toBe(200);
+      expect((await show(id)).notesSinceClaim).toMatchObject({
+        count: 1, latest: { excerpt: "outside note" },
+        ambiguous: { kind: "note-or-receipt", count: 2, latest: { actorSession: "a@r", excerpt: receipt } },
+      });
+    });
+
+    it("uses the new claim after unclaim and omits the summary on close", async () => {
+      const row = await create();
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect((await update(row.qitemId, "a@r", { transitionNote: "old note" })).status).toBe(200);
+      queueRepo.unclaim(row.qitemId, "b@r", "return");
+      queueRepo.claim({ qitemId: row.qitemId, destinationSession: "b@r" });
+      expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+      expect((await update(row.qitemId, "a@r", { transitionNote: "new note" })).status).toBe(200);
+      expect(await show(row.qitemId)).toMatchObject({ notesSinceClaim: { count: 1, latest: { excerpt: "new note" } } });
+      expect((await update(row.qitemId, "b@r", { state: "done", closureReason: "no-follow-on" })).status).toBe(200);
+      expect(await show(row.qitemId)).not.toHaveProperty("notesSinceClaim");
+    });
+  });
+
   describe("GET /:qitemId closing transition", () => {
     const update = (qitemId: string, body: Record<string, unknown>) => app.request(`/api/queue/${qitemId}/update`, {
       method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "b@r" },
