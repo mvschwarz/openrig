@@ -29,10 +29,11 @@ import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
-import { launcherTarget, resolveClaudeLauncher } from "./claude-launch-record.js";
+import { isVersionFile, launcherTarget, resolveClaudeLauncher, runsUnchangedFile } from "./claude-launch-record.js";
+import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../adapters/community-harness-runtime-adapter.js";
 import { join } from "node:path";
@@ -288,7 +289,9 @@ interface StartupOrchestratorDeps {
   resolveClaudeFragments?: ResolveClaudeFragments;
   /** #3766: a Claude launch's record reads the launched process's own command line and environment, and the selected
    *  file's version (bounded). */
-  claudeLaunchIo?: { readLaunch(pid: number): Promise<NativeProcessLaunch | null>; readVersion(executable: string): Promise<string | null> };
+  claudeLaunchIo?: { readLaunch(pid: number): Promise<NativeProcessLaunch | null>; readVersion(executable: string): Promise<string | null>;
+    /** The OS's file for a process, when the process table didn't name it. */
+    readExecutable?(pid: number): Promise<string | null> };
 }
 
 /**
@@ -335,7 +338,8 @@ export class StartupOrchestrator {
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.readinessSettings = deps.readinessSettings ?? new SettingsStore();
     this.listProcesses = deps.listProcesses;
-    this.claudeLaunchIo = deps.claudeLaunchIo ?? { readLaunch: readNativeProcessLaunch, readVersion: claudeVersion };
+    this.claudeLaunchIo = deps.claudeLaunchIo ?? { readLaunch: readNativeProcessLaunch, readVersion: claudeVersion,
+      readExecutable: async (pid) => (await readNativeExecutablePaths([pid])).get(pid) ?? null };
     this.resolveClaudeFragments = deps.resolveClaudeFragments;
     this.appliedLaunchStore = new AppliedLaunchObservationStore(deps.db);
     this.sessionTransport = new SessionTransport({
@@ -377,30 +381,44 @@ export class StartupOrchestrator {
   }
 
   /** #3766: what this Claude launch started, for a later in-place restart's "running before": the launched process (the
-   *  pane's one stable foreground Claude), the installation's launcher (the one the launch named, else the process's
-   *  `claude` looked up on its own PATH), the file it selected, and that file's version, read now. Every Claude launch path
-   *  (classic, managed, restore, fork) comes through here. Unobserved, nothing is recorded, and the version stays unknown. */
+   *  pane's one stable foreground Claude; for a resume, the process its readiness pinned, seen once more), the
+   *  installation's launcher (the one the launch named, else the process's `claude` looked up on its own PATH; none when
+   *  only the selected file is known), the file it selected, and that file's version. The version is credited only when
+   *  that file is the one the process runs, unchanged since it started: an update landing between the launch and this
+   *  read would otherwise be recorded as the running version. startNode's launches (classic, managed, pod-aware restore,
+   *  fork) come through here; a handover's successor and a legacy node's restore don't yet. Unobserved, nothing is
+   *  recorded, and the version stays unknown. */
   private async recordClaudeLaunch(sessionId: string, target: string | null | undefined, cwd: string | undefined,
-    launched: { path: string; isScript: boolean; launcher?: string } | undefined): Promise<void> {
+    launched: { path: string; isScript: boolean; launcher?: string } | undefined, pinned: ClaudeLaunchedProcess | undefined): Promise<void> {
     try {
       if (!target) return;
-      const observed = await verifyClaudePaneRuntime({ target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
-        ...(launched ? { selectedExecutable: launched.path, scriptLaunch: launched.isScript } : {}) });
+      const observation = { target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
+        ...(launched ? { selectedExecutable: launched.path, scriptLaunch: launched.isScript } : {}) };
+      const observed = pinned ? await observeClaudePaneRuntime(observation) : await verifyClaudePaneRuntime(observation);
       if (!observed?.process.startedAt) return;
+      if (pinned && (observed.process.pid !== pinned.pid || observed.process.startedAt !== pinned.startedAt)) return;
+      const process = { pid: observed.process.pid, startedAt: observed.process.startedAt,
+        executablePath: observed.process.executablePath ?? await this.claudeLaunchIo.readExecutable?.(observed.process.pid).catch(() => null) ?? null };
       let launcher: string | null;
       let how: string;
+      let executable: string | null;
       if (launched) {
-        launcher = launched.launcher ?? launched.path;
-        how = launched.launcher ? "the launch's `claude`, found on its PATH" : "the executable the launch named";
+        const named = launched.launcher ?? launched.path;
+        launcher = isVersionFile(named) ? null : named;
+        how = launched.launcher && launcher ? "the launch's `claude`, found on its PATH" : launcher ? "the executable the launch named"
+          : `the launch named only a version-specific file (${named}), not the installation's launcher`;
+        executable = launched.path;
       } else {
-        const launch = await this.claudeLaunchIo.readLaunch(observed.process.pid).catch(() => null);
-        ({ launcher, how } = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(observed.process.command), env: launch?.env ?? null,
-          cwd: cwd ?? null, executablePath: observed.process.executablePath ?? null }));
+        const launch = await this.claudeLaunchIo.readLaunch(process.pid).catch(() => null);
+        const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(observed.process.command), env: launch?.env ?? null,
+          cwd: cwd ?? null, executablePath: process.executablePath });
+        ({ launcher, how } = found);
+        executable = launcher ? launcherTarget(launcher) : found.file;
       }
-      const executable = launched?.path ?? (launcher ? launcherTarget(launcher) : null);
-      const version = executable ? await this.claudeLaunchIo.readVersion(executable).catch(() => null) : null;
-      this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: observed.process.pid, startedAt: observed.process.startedAt, launcher,
-        launcherHow: how, executable, version, by: "startup", recordedAt: new Date().toISOString() });
+      const runs = executable ? runsUnchangedFile(executable, process) : "the launch's file couldn't be established";
+      const version = runs === true ? await this.claudeLaunchIo.readVersion(executable!).catch(() => null) : null;
+      this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,
+        launcherHow: how, executable, version, ...(runs === true ? {} : { versionNote: runs }), by: "startup", recordedAt: new Date().toISOString() });
     } catch { /* unrecorded: a later restart reports the running version as unknown */ }
   }
 
@@ -807,7 +825,7 @@ export class StartupOrchestrator {
             }
             if (input.adapter.runtime === "claude-code") {
               await this.recordClaudeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, input.binding.cwd ?? undefined,
-                launchResult.launchedExecutable);
+                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined);
             }
             const notice = nonInterruptiveNotice(input.adapter.runtime, input.binding);
             if (notice) warnings.push(`${input.sessionName ?? input.nodeId}: ${notice}`);

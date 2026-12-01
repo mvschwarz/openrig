@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { isCustomLauncherScript, launcherTarget, parseClaudeLaunchRecord, resolveClaudeLauncher } from "../src/domain/claude-launch-record.js";
+import { isCustomLauncherScript, isVersionFile, launcherTarget, parseClaudeLaunchRecord, resolveClaudeLauncher, runsUnchangedFile } from "../src/domain/claude-launch-record.js";
 import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
 
 const roots: string[] = [];
@@ -37,7 +37,7 @@ describe("resolveClaudeLauncher", () => {
     process.env.PATH = `${nodePath.dirname(a)}:${daemonPath ?? ""}`;
     try {
       expect(resolveClaudeLauncher({ argv: ["claude", "--resume", "x"], env: { PATH: `${nodePath.dirname(b)}:${nodePath.dirname(a)}` }, cwd: t.root, executablePath: null }))
-        .toEqual({ launcher: b, how: "`claude` looked up on its own PATH" });
+        .toEqual({ launcher: b, file: null, how: "`claude` looked up on its own PATH" });
     } finally { process.env.PATH = daemonPath; }
   });
 
@@ -54,11 +54,18 @@ describe("resolveClaudeLauncher", () => {
       .toMatchObject({ launcher: "/opt/homebrew/bin/claude" });
   });
 
-  it("an absolute argv[0] is the launcher; without any, only the OS executable (named as such) or nothing", () => {
+  it("an absolute argv[0] is the launcher; a version-specific one, or only the OS's file, is no launcher, just the file", () => {
     expect(resolveClaudeLauncher({ argv: ["/home/u/.local/bin/claude"], env: null, cwd: null, executablePath: "/x" }).launcher).toBe("/home/u/.local/bin/claude");
+    expect(resolveClaudeLauncher({ argv: ["/v/2.1.300", "--resume", "t"], env: null, cwd: null, executablePath: "/v/2.1.300" }))
+      .toMatchObject({ launcher: null, file: "/v/2.1.300", how: expect.stringContaining("version-specific") });
     expect(resolveClaudeLauncher({ argv: ["claude"], env: { PATH: "/nonexistent" }, cwd: null, executablePath: "/v/2.1.300" }))
-      .toMatchObject({ launcher: "/v/2.1.300", how: expect.stringContaining("not a launcher") });
-    expect(resolveClaudeLauncher({ argv: ["claude"], env: null, cwd: null, executablePath: null }).launcher).toBeNull();
+      .toMatchObject({ launcher: null, file: "/v/2.1.300", how: expect.stringContaining("not a launcher") });
+    expect(resolveClaudeLauncher({ argv: ["claude"], env: null, cwd: null, executablePath: null })).toMatchObject({ launcher: null, file: null });
+  });
+
+  it("a native version file is recognized by its name", () => {
+    for (const name of ["2.1.300", "2.1.300-beta.1", "10.0.0+build"]) expect(isVersionFile(`/v/${name}`), name).toBe(true);
+    for (const name of ["claude", "cli.js", "claude-2.1.300", "2.1"]) expect(isVersionFile(`/v/${name}`), name).toBe(false);
   });
 });
 
@@ -82,10 +89,28 @@ describe("a launcher's target and a custom script", () => {
     expect(isCustomLauncherScript(t.file("versions/2.1.301", "\x7fELF"))).toBe(false);
   });
 
+  it("the file a process runs, unchanged since its start: the OS's file itself, or a script under its runtime", () => {
+    const t = tree();
+    const v300 = t.file("versions/2.1.300", "\x7fELF");
+    const v301 = t.file("versions/2.1.301", "\x7fELF");
+    const after = "Fri Jan  1 00:00:00 2100", before = "Tue Dec  1 00:00:00 2026";
+    expect(runsUnchangedFile(v300, { executablePath: v300, startedAt: after })).toBe(true);
+    expect(runsUnchangedFile(t.link("bin/claude", v300), { executablePath: v300, startedAt: after })).toBe(true);
+    expect(runsUnchangedFile(v301, { executablePath: v300, startedAt: after })).toContain(`the process runs ${v300}`);
+    expect(runsUnchangedFile(v300, { executablePath: v300, startedAt: before })).toContain("changed after the process started");
+    expect(runsUnchangedFile(v300, { executablePath: null, startedAt: after })).toContain("didn't name");
+    const cli = t.file("lib/claude-code/cli.js", "#!/usr/bin/env node\n");
+    expect(runsUnchangedFile(cli, { executablePath: "/usr/local/bin/node", startedAt: after })).toBe(true);
+    expect(runsUnchangedFile(cli, { executablePath: "/usr/local/bin/node", startedAt: before })).toContain("changed after the process started");
+  });
+
   it("a reconstructed launcher says it is one, and is never retained", () => {
     expect(reconstructedLauncher({ launcher: "/b/claude", how: "`claude` looked up on its own PATH" }, { target: "/b/claude", customScript: false }))
       .toMatchObject({ launcher: "/b/claude", retained: false, target: "/b/claude", detail: expect.stringContaining("so this is a reconstruction") });
     expect(reconstructedLauncher({ launcher: null, how: "nothing" }, null)).toMatchObject({ launcher: null, retained: false, target: null });
+    // Only the running file: it is relaunched, with no launcher (so the plan can't see an update and says so).
+    expect(reconstructedLauncher({ launcher: null, file: "/v/2.1.300", how: "only the OS's name" }, { target: "/v/2.1.300", customScript: false }))
+      .toMatchObject({ launcher: null, retained: false, target: "/v/2.1.300", detail: expect.stringContaining("couldn't be established") });
   });
 });
 
@@ -93,6 +118,8 @@ describe("parseClaudeLaunchRecord", () => {
   it("reads a record, and refuses one that names no process", () => {
     expect(parseClaudeLaunchRecord(JSON.stringify({ pid: 3, startedAt: "x", launcher: "/l", launcherHow: "h", executable: "/e", version: "2.1.300", by: "startup", recordedAt: "t" })))
       .toEqual({ pid: 3, startedAt: "x", launcher: "/l", launcherHow: "h", executable: "/e", version: "2.1.300", by: "startup", recordedAt: "t" });
+    expect(parseClaudeLaunchRecord(JSON.stringify({ pid: 3, startedAt: "x", launcher: null, version: null, versionNote: "why" })))
+      .toMatchObject({ launcher: null, version: null, versionNote: "why" });
     expect(parseClaudeLaunchRecord(JSON.stringify({ launcher: "/l" }))).toBeNull();
     expect(parseClaudeLaunchRecord("not json")).toBeNull();
     expect(parseClaudeLaunchRecord(null)).toBeNull();

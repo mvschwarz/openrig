@@ -3357,7 +3357,9 @@ describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", 
 // #3766 slice 03: every Claude launch (classic, managed, restore and fork all come through startNode) records what it
 // started: the launched process, the installation's launcher, the file it selected and that file's version then.
 describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
-  const STARTED = "Tue Dec  1 05:00:00 2026";
+  // ps start times: one after the files these tests write, one before them.
+  const STARTED = "Fri Jan  1 00:00:00 2100";
+  const BEFORE_FILES = "Tue Dec  1 00:00:00 2026";
   let db: Database.Database;
   let root: string;
   afterEach(() => { db.close(); nodeFs.rmSync(root, { recursive: true, force: true }); });
@@ -3384,36 +3386,80 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     expect(result.ok).toBe(true);
     return { record: sessions.claudeLaunch(session.id), versionsRead };
   }
-  /** The pane's Claude; a native one's OS name is its version file's. */
-  const paneClaude = (command: string, executablePath?: string) =>
-    [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: nodePath.basename(command.split(" ")[0]!), command, startedAt: STARTED,
+  /** The pane's Claude; a native one's OS name is its version file's. It started after the test's files were written,
+   *  unless `startedAt` says otherwise. */
+  const paneClaude = (command: string, executablePath?: string, startedAt = STARTED) =>
+    [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: nodePath.basename(command.split(" ")[0]!), command, startedAt,
       ...(executablePath ? { executablePath } : {}) }];
+  /** A native installation: version files and the stable launcher symlinked to one of them. */
+  function native(selected: "2.1.300" | "2.1.301") {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const v = (name: string) => { const at = nodePath.join(root, "versions", name); nodeFs.mkdirSync(nodePath.dirname(at), { recursive: true });
+      nodeFs.writeFileSync(at, "\x7fELF", { mode: 0o755 }); return at; };
+    const V300 = v("2.1.300"), V301 = v("2.1.301");
+    nodeFs.mkdirSync(nodePath.join(root, "bin"));
+    const stable = nodePath.join(root, "bin", "claude");
+    nodeFs.symlinkSync(selected === "2.1.300" ? V300 : V301, stable);
+    return { V300, V301, stable, PATH: `${nodePath.join(root, "bin")}:/usr/bin` };
+  }
 
   it("classic (a bare `claude` its pane's shell ran): the launcher on the process's own PATH, the file it selects, its version", async () => {
-    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
-    const version = nodePath.join(root, "versions", "2.1.301");
-    nodeFs.mkdirSync(nodePath.dirname(version), { recursive: true });
-    nodeFs.writeFileSync(version, "\x7fELF", { mode: 0o755 });
-    nodeFs.mkdirSync(nodePath.join(root, "bin"));
-    nodeFs.symlinkSync(version, nodePath.join(root, "bin", "claude"));
-    const { record, versionsRead } = await launch({ rows: paneClaude("claude", version), argv: ["claude"], env: { PATH: `${nodePath.join(root, "bin")}:/usr/bin` } });
-    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: nodePath.join(root, "bin", "claude"), launcherHow: "`claude` looked up on its own PATH",
-      executable: version, version: "2.1.301", by: "startup" });
-    expect(versionsRead).toEqual([version]);
+    const n = native("2.1.301");
+    const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V301), argv: ["claude"], env: { PATH: n.PATH } });
+    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, launcherHow: "`claude` looked up on its own PATH",
+      executable: n.V301, version: "2.1.301", by: "startup" });
+    expect(versionsRead).toEqual([n.V301]);
   });
 
-  it("managed (and a resume): the launch's own launcher and the file it ran, with no process read of its own", async () => {
-    root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-"));
-    const V300 = "/home/u/.local/share/claude/versions/2.1.300";
-    const { record } = await launch({ rows: paneClaude(`${V300} --resume t`, V300), resumeToken: "t", version: "2.1.300",
-      launchedExecutable: { path: V300, isScript: false, launcher: "/home/u/.local/bin/claude" } });
-    expect(record).toMatchObject({ launcher: "/home/u/.local/bin/claude", executable: V300, version: "2.1.300", launcherHow: expect.stringContaining("on its PATH") });
+  it("managed (and a resume): the launch's own launcher and the file it ran", async () => {
+    const n = native("2.1.300");
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } });
+    expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, version: "2.1.300", launcherHow: expect.stringContaining("on its PATH") });
+  });
+
+  // dev-review's slice 03 must-fix: only the file Claude runs is known, so no launcher is recorded (a restart then reports
+  // the launcher unknown rather than comparing a version file with itself).
+  it("its environment unreadable (no PATH lookup): no launcher, only the file it runs and that file's version", async () => {
+    const n = native("2.1.300");
+    const { record } = await launch({ rows: paneClaude("claude", n.V300), version: "2.1.300" });
+    expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("not a launcher"), executable: n.V300, version: "2.1.300" });
+  });
+
+  it("a launch that named only a version-specific file records no launcher", async () => {
+    const n = native("2.1.300");
+    const { record } = await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false } });
+    expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("version-specific"), executable: n.V300, version: "2.1.300" });
+  });
+
+  // dev-review's slice 03 should-fix: the version is the running process's only for the file it runs, unchanged since it
+  // started; an update landing between the launch and the record would otherwise be recorded as the running version.
+  it("its launcher repointed by the time of the record: the new file isn't the one it runs, so no version is recorded", async () => {
+    const n = native("2.1.301");
+    const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V300), argv: ["claude"], env: { PATH: n.PATH } });
+    expect(record).toMatchObject({ launcher: n.stable, executable: n.V301, version: null, versionNote: expect.stringContaining(`the process runs ${n.V300}`) });
+    expect(versionsRead).toEqual([]);
+  });
+
+  it("npm: the script its runtime runs, credited only when unchanged since the process started", async () => {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const cli = nodePath.join(root, "lib", "node_modules", "@anthropic-ai", "claude-code", "cli.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    // Claude Code under node titles itself `claude`; the OS's file for it is node's.
+    const rows = (startedAt: string) => paneClaude("claude --resume t", "/usr/local/bin/node", startedAt);
+    const launched = { path: cli, isScript: true, launcher: nodePath.join(root, "bin", "claude") };
+    expect((await launch({ rows: rows(STARTED), launchedExecutable: launched })).record).toMatchObject({ executable: cli, version: "2.1.301" });
+    db.close();
+    // Replaced in place after the process started: the file's version now isn't the running one's.
+    expect((await launch({ rows: rows(BEFORE_FILES), launchedExecutable: launched })).record)
+      .toMatchObject({ executable: cli, version: null, versionNote: expect.stringContaining("changed after the process started") });
   });
 
   it("an unreadable version is recorded as unknown; an unobserved launch records nothing", async () => {
-    root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-"));
-    expect((await launch({ rows: paneClaude("/opt/claude", "/opt/claude"), version: null, launchedExecutable: { path: "/opt/claude", isScript: false } })).record)
-      .toMatchObject({ launcher: "/opt/claude", version: null });
+    const n = native("2.1.300");
+    expect((await launch({ rows: paneClaude(n.stable, n.V300), version: null, launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } })).record)
+      .toMatchObject({ launcher: n.stable, version: null });
     db.close();
     expect((await launch({ rows: [] })).record).toBeNull();
   });

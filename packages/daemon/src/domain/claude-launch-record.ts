@@ -5,7 +5,12 @@
 // wrapper) is kept apart from the file it selects: npm replaces that file in place, and the native installer repoints
 // its symlink at a new version directory while the old one still exists, so reopening the old file keeps the old version.
 // A launch records its launcher, the file it selected and that file's version then; nothing later can recover the version
-// of a file that has since been replaced.
+// of a file that has since been replaced. A launch that names only the selected file (a native version file, or nothing
+// but the OS's name for the running file) records no launcher: a restart can't then see an update, and says so.
+//
+// Recorded on: startNode's launch (classic, managed, pod-aware restore, fork) and an in-place restart's relaunch. Not
+// recorded (yet): a handover's successor launch and a legacy (pod-less) node's restore; their seats' running version is
+// unknown to a later restart.
 import fs from "node:fs";
 import nodePath from "node:path";
 import { fileStartsWithShebang } from "./claude-managed-launch.js";
@@ -20,8 +25,10 @@ export interface ClaudeLaunchRecord {
   launcherHow: string;
   /** The file the launcher selected at the launch. */
   executable: string | null;
-  /** `<executable> --version`, read at the launch; null when it couldn't be read. */
+  /** `<executable> --version`, read at the launch; null when it couldn't be read, or when the file couldn't be shown to be
+   *  the one the process runs, unchanged since it started (`versionNote` says which). */
   version: string | null;
+  versionNote?: string;
   /** Which path recorded it: a startup launch (classic, managed, restore, fork) or an in-place restart's relaunch. */
   by: "startup" | "restart_in_place";
   recordedAt: string;
@@ -37,6 +44,7 @@ export function parseClaudeLaunchRecord(json: string | null | undefined): Claude
       launcherHow: typeof value.launcherHow === "string" ? value.launcherHow : "",
       executable: typeof value.executable === "string" ? value.executable : null,
       version: typeof value.version === "string" ? value.version : null,
+      ...(typeof value.versionNote === "string" ? { versionNote: value.versionNote } : {}),
       by: value.by === "restart_in_place" ? "restart_in_place" : "startup",
       recordedAt: typeof value.recordedAt === "string" ? value.recordedAt : "",
     };
@@ -52,7 +60,33 @@ export function launcherTarget(launcher: string): string | null {
   } catch { return null; }
 }
 
-const SCRIPT_RUNTIMES = /^(?:node|nodejs|bun)$/;
+export const SCRIPT_RUNTIMES = /^(?:node|nodejs|bun)$/;
+
+/** A native installer's version-specific file (`…/claude/versions/2.1.300`): what a launcher selects, never the
+ *  installation's launcher. Relaunching it keeps that version after an update. */
+export function isVersionFile(path: string): boolean {
+  return /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(nodePath.basename(path));
+}
+
+export function samePath(a: string, b: string): boolean {
+  try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return a === b; }
+}
+
+/** Whether `file` is the one a process runs, unchanged since it started: the OS's file for it (or, under a script runtime,
+ *  the script it runs), last changed before its start. ps start times have whole seconds, so a change in the start's
+ *  second can't be ordered. Returns the reason when it can't be shown. */
+export function runsUnchangedFile(file: string, process: { executablePath?: string | null; startedAt: string },
+  stat: (path: string) => { ctimeMs: number } | null = (path) => { try { return fs.statSync(path); } catch { return null; } }): true | string {
+  const exe = process.executablePath ?? null;
+  if (!exe) return "the OS didn't name the file the process runs";
+  const script = SCRIPT_RUNTIMES.test(nodePath.basename(exe));
+  if (!script && !samePath(file, exe)) return `the process runs ${exe}, not ${file}, which its launcher selected by then`;
+  const started = Date.parse(process.startedAt);
+  const changed = stat(file)?.ctimeMs;
+  if (changed === undefined || Number.isNaN(started)) return `${file}'s change time or the process's start time couldn't be read`;
+  if (Math.floor(changed / 1000) >= Math.floor(started / 1000)) return `${file} changed after the process started (an update landing then)`;
+  return true;
+}
 
 /**
  * The launcher a Claude process was started through, from its own command line and environment:
@@ -60,27 +94,31 @@ const SCRIPT_RUNTIMES = /^(?:node|nodejs|bun)$/;
  * - an absolute argv[0]: that path;
  * - a bare name (`claude`, as a pane's shell runs it): looked up on the process's own PATH, as its shell did, never the
  *   daemon's;
- * - otherwise the OS's name for its executable, which is the resolved file, not a launcher.
+ * - otherwise no launcher: only the file it runs (a version-specific argv[0], or the OS's name for its executable).
  */
 export function resolveClaudeLauncher(input: { argv: readonly string[]; env: Readonly<Record<string, string>> | null; cwd: string | null;
-  executablePath: string | null }): { launcher: string | null; how: string } {
+  executablePath: string | null }): { launcher: string | null; file: string | null; how: string } {
   const [argv0, argv1] = input.argv;
   if (argv0 && SCRIPT_RUNTIMES.test(nodePath.basename(argv0)) && argv1 && nodePath.isAbsolute(argv1)) {
-    return { launcher: argv1, how: `the script its runtime runs (${nodePath.basename(argv0)} ${argv1})` };
+    return { launcher: argv1, file: null, how: `the script its runtime runs (${nodePath.basename(argv0)} ${argv1})` };
   }
-  if (argv0 && nodePath.isAbsolute(argv0)) return { launcher: argv0, how: "its command line names it" };
+  if (argv0 && nodePath.isAbsolute(argv0)) {
+    return isVersionFile(argv0)
+      ? { launcher: null, file: argv0, how: `its command line names only a version-specific file (${argv0}), not the installation's launcher` }
+      : { launcher: argv0, file: null, how: "its command line names it" };
+  }
   if (argv0 && !argv0.includes("/") && input.env?.PATH !== undefined) {
     for (const dir of input.env.PATH.split(nodePath.delimiter)) {
       const absolute = dir && nodePath.isAbsolute(dir) ? dir : dir && input.cwd ? nodePath.resolve(input.cwd, dir) : null;
       if (!absolute) continue;
       const candidate = nodePath.join(absolute, argv0);
-      if (launcherTarget(candidate)) return { launcher: candidate, how: `\`${argv0}\` looked up on its own PATH` };
+      if (launcherTarget(candidate)) return { launcher: candidate, file: null, how: `\`${argv0}\` looked up on its own PATH` };
     }
   }
   if (input.executablePath) {
-    return { launcher: input.executablePath, how: "only the OS's name for its executable (the resolved file, not a launcher) was found" };
+    return { launcher: null, file: input.executablePath, how: "only the OS's name for its executable (the resolved file, not a launcher) was found" };
   }
-  return { launcher: null, how: "neither its command line, its PATH nor the OS names it" };
+  return { launcher: null, file: null, how: "neither its command line, its PATH nor the OS names it" };
 }
 
 /** Whether a launcher's target is a script rather than Claude itself: a custom wrapper, whose own choice of Claude (and
