@@ -5,7 +5,7 @@ import type BetterSqlite3 from "better-sqlite3";
 import { shellQuote } from "../adapters/shell-quote.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import type { EventBus } from "./event-bus.js";
-import { claudeResumeRotation, type SessionRegistry } from "./session-registry.js";
+import { claudeResumeRotation, type ClaudeLaunchFenceSnapshot, type SessionRegistry } from "./session-registry.js";
 import type { HarnessLaunchResult, NodeBinding } from "./runtime-adapter.js";
 import type { PersistedEvent, RigEvent } from "./types.js";
 import {
@@ -87,6 +87,8 @@ export interface ClaudeRestartDeps {
   timing?: Partial<PaneCutoverTiming>;
   now?: () => Date;
   daemonStartedAt?: Date;
+  /** The hook bridge, whose in-memory arm for the seat ends when its Claude is about to be stopped (#3766). */
+  hookBridge?: { retireArm(nodeId: string): void } | null;
 }
 
 export interface ClaudeRestartTarget {
@@ -205,7 +207,8 @@ interface Observed {
   launchShell?: string;
 }
 
-interface Progress { stage: string; paneHeld: ClaudeRestartReport["paneHeld"] }
+/** `fence`: what the seat's launch fence replaced when this restart entered it (#3766); absent until then. */
+interface Progress { stage: string; paneHeld: ClaudeRestartReport["paneHeld"]; fence?: ClaudeLaunchFenceSnapshot | null }
 
 export class ClaudeInPlaceRestart {
   private readonly io: ClaudeRestartIo;
@@ -275,6 +278,8 @@ export class ClaudeInPlaceRestart {
     let result: ClaudeRestartReport;
     try {
       result = await this.restart(target, observed, progress);
+      // Nothing was stopped and the original Claude still runs: its waiters and hooks are admitted as before.
+      if (result.outcome === "not_started" && progress.fence !== undefined) this.deps.sessionRegistry.restoreLaunchFence(seat.nodeId, progress.fence);
     } catch (error) {
       result = {
         ...report, outcome: "native_unknown", recoveryCommand: this.recoveryCommand(observed),
@@ -324,6 +329,7 @@ export class ClaudeInPlaceRestart {
     let held: ClaudeRestartReport["paneHeld"];
     if (report.paneShape === "shell_backed") {
       progress.stage = "stop";
+      this.enterFence(target, progress);
       const stopped = await this.stopUnderShell(pane, panePid, observed.chain);
       if (stopped === "running") {
         return { ...report, outcome: "not_started", recoveryCommand, message: "Claude did not exit after TERM and KILL; nothing was restarted and the original process is still running." };
@@ -357,6 +363,7 @@ export class ClaudeInPlaceRestart {
         detail: "Left on so the pane survives for recovery; restored only after a verified replacement." };
       progress.paneHeld = held;
       progress.stage = "stop";
+      this.enterFence(target, progress);
       const terminated = await terminatePaneInPlace(this.deps.tmux, pane, this.timing, "Claude");
       if (!terminated.ok) return this.afterFailedStop(target, report, top, held, recoveryCommand, terminated.message, progress);
       // The pane's own process is gone. A Claude it started (a launcher shim's child) may outlive it: the whole chain must
@@ -694,6 +701,16 @@ export class ClaudeInPlaceRestart {
     }
     return { ...lastRestart, staleRestart: { startedAt: startedAt.toISOString(), oldPid: started.oldPid ?? null, pane: started.pane ?? null,
       detail: `Started before this daemon did (${this.daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.` } };
+  }
+
+  /** #3766, before the old Claude is stopped: the seat's launch fence goes pending for its current occupant and its
+   *  bridge arm is cleared (persisted and in memory), so no waiter or hook of the old process can act for the
+   *  replacement. Its process is published, and the fence required, when the launch path observes it (verifyReplacement,
+   *  under this lease, before any wait that depends on a hook). */
+  private enterFence(target: ClaudeRestartTarget, progress: Progress): void {
+    const generation = this.deps.sessionRegistry.currentOccupantTenure(target.seat.nodeId)?.generationUuid ?? null;
+    progress.fence = this.deps.sessionRegistry.enterLaunchFence(target.seat.nodeId, generation);
+    this.deps.hookBridge?.retireArm(target.seat.nodeId);
   }
 
   /** After the pane's own process is gone: wait for every process of the chain to be gone too (each by pid and start

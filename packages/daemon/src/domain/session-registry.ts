@@ -79,6 +79,24 @@ export function claudeResumeRotation(row: {
   return { token: from, process: { pid: hooked.pid, startedAt: hooked.startedAt } };
 }
 
+/** #3766: a Claude seat's launch fence, when it applies (set for the seat's current occupant generation). `process` is
+ *  the canonical process: the one the seat's latest launch path observed and published (`sessions.resume_launch_process`
+ *  of the node's latest session row), or null while none is published. */
+export interface ClaudeLaunchFence {
+  state: "pending" | "required";
+  generation: string | null;
+  process: ClaudeLaunchedProcess | null;
+}
+
+/** What a fence entry replaced, so a restart that stopped nothing can put it back. */
+export interface ClaudeLaunchFenceSnapshot {
+  existed: boolean;
+  launchFence: string | null;
+  generation: string | null;
+  armedGeneration: string | null;
+  armedAt: string | null;
+}
+
 /** Resume-token provenance precedence (OPR.0.4.0.22; adoption rung added by
  *  OPR.0.4.3.20 FR-3). Higher rank wins; a lower-rank write never overwrites a
  *  higher-rank persisted token.
@@ -743,14 +761,95 @@ export class SessionRegistry {
    *  Recorded before the launch, since the SessionStart hook can land before the launch returns. It
    *  certifies nothing: it only lets the first hook after this launch name the token it replaced. */
   recordResumeLaunch(sessionId: string, token: string | null): void {
-    this.db.prepare("UPDATE sessions SET resume_launch_token = ?, resume_launch_process = NULL WHERE id = ?").run(token?.trim() || null, sessionId);
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE sessions SET resume_launch_token = ?, resume_launch_process = NULL WHERE id = ?").run(token?.trim() || null, sessionId);
+      // #3766: every later launch of a fenced seat rebinds its fence: pending, with no arm, until this launch's own
+      // process is published. An unfenced seat is unchanged.
+      if (this.hasLaunchFence()) {
+        this.db.prepare(`UPDATE seat_hook_bridge SET launch_fence = 'pending', armed_generation = NULL, armed_at = NULL
+          WHERE node_id = (SELECT node_id FROM sessions WHERE id = ?) AND launch_fence IS NOT NULL`).run(sessionId);
+      }
+    })();
   }
 
   /** The process the launch path observed starting on `token`, right after that launch succeeded
-   *  (`observeClaudeResumeLaunch`). Only a rotation whose hook came from this process counts. */
+   *  (`observeClaudeResumeLaunch`). Only a rotation whose hook came from this process counts. On a fenced seat it is
+   *  published with the fence's `required` state in one write (#3766). */
   recordResumeLaunchProcess(sessionId: string, token: string, process: ClaudeLaunchedProcess): void {
-    this.db.prepare("UPDATE sessions SET resume_launch_process = ? WHERE id = ?")
-      .run(JSON.stringify({ token: token.trim(), pid: process.pid, startedAt: process.startedAt }), sessionId);
+    this.publishLaunchProcess(sessionId, JSON.stringify({ token: token.trim(), pid: process.pid, startedAt: process.startedAt }));
+  }
+
+  /** #3766: a fresh launch's process on a fenced seat, as the launch path observed it (the pane's one foreground Claude).
+   *  It carries no resume token, so it is process evidence for the fence and never resume-rotation proof. An unfenced seat
+   *  records nothing. */
+  recordFreshLaunchProcess(sessionId: string, process: ClaudeLaunchedProcess): void {
+    if (!this.hasLaunchFence()) return;
+    const fenced = this.db.prepare(`SELECT 1 FROM seat_hook_bridge WHERE node_id = (SELECT node_id FROM sessions WHERE id = ?)
+      AND launch_fence IS NOT NULL`).get(sessionId);
+    if (fenced) this.publishLaunchProcess(sessionId, JSON.stringify({ pid: process.pid, startedAt: process.startedAt }));
+  }
+
+  private publishLaunchProcess(sessionId: string, record: string): void {
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE sessions SET resume_launch_process = ? WHERE id = ?").run(record, sessionId);
+      if (this.hasLaunchFence()) {
+        this.db.prepare(`UPDATE seat_hook_bridge SET launch_fence = 'required'
+          WHERE node_id = (SELECT node_id FROM sessions WHERE id = ?) AND launch_fence IS NOT NULL`).run(sessionId);
+      }
+    })();
+  }
+
+  private launchFenceColumns: boolean | undefined;
+  /** Whether this database has the fence's columns (migration 205); a test schema without them has no fence. */
+  private hasLaunchFence(): boolean {
+    this.launchFenceColumns ??= (this.db.prepare("PRAGMA table_info(seat_hook_bridge)").all() as Array<{ name: string }>)
+      .some((column) => column.name === "launch_fence");
+    return this.launchFenceColumns;
+  }
+
+  /** #3766: the seat's launch fence, when it applies: set, and set for the seat's current occupant generation (a new
+   *  occupant retires it; the generation check already refuses the old one's waiters and hooks). Null for an unfenced
+   *  seat, whose paths are unchanged. */
+  launchFence(nodeId: string): ClaudeLaunchFence | null {
+    if (!this.hasLaunchFence()) return null;
+    const row = this.db.prepare("SELECT launch_fence, launch_fence_generation FROM seat_hook_bridge WHERE node_id = ?")
+      .get(nodeId) as { launch_fence: string | null; launch_fence_generation: string | null } | undefined;
+    if (row?.launch_fence !== "pending" && row?.launch_fence !== "required") return null;
+    if ((this.currentOccupantTenure(nodeId)?.generationUuid ?? null) !== row.launch_fence_generation) return null;
+    const latest = this.db.prepare("SELECT resume_launch_process FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { resume_launch_process: string | null } | undefined;
+    const process = launchedProcess(latest?.resume_launch_process);
+    return { state: row.launch_fence, generation: row.launch_fence_generation, process: process ? { pid: process.pid, startedAt: process.startedAt } : null };
+  }
+
+  /** #3766: an in-place restart fences the seat before it stops the old process: pending for the current occupant, and
+   *  the bridge's persisted arm cleared. A seat that never opted in to the bridge gets a row with no preference. Returns
+   *  what it replaced, for `restoreLaunchFence`. */
+  enterLaunchFence(nodeId: string, generation: string | null): ClaudeLaunchFenceSnapshot | null {
+    if (!this.hasLaunchFence()) return null;
+    return this.db.transaction(() => {
+      const before = this.db.prepare("SELECT launch_fence, launch_fence_generation, armed_generation, armed_at FROM seat_hook_bridge WHERE node_id = ?")
+        .get(nodeId) as { launch_fence: string | null; launch_fence_generation: string | null; armed_generation: string | null; armed_at: string | null } | undefined;
+      this.db.prepare(`INSERT INTO seat_hook_bridge (node_id, launch_fence, launch_fence_generation) VALUES (?, 'pending', ?)
+        ON CONFLICT(node_id) DO UPDATE SET launch_fence = 'pending', launch_fence_generation = excluded.launch_fence_generation,
+          armed_generation = NULL, armed_at = NULL`).run(nodeId, generation);
+      return { existed: !!before, launchFence: before?.launch_fence ?? null, generation: before?.launch_fence_generation ?? null,
+        armedGeneration: before?.armed_generation ?? null, armedAt: before?.armed_at ?? null };
+    })();
+  }
+
+  /** A restart that stopped nothing puts the fence and the persisted arm back as they were. */
+  restoreLaunchFence(nodeId: string, snapshot: ClaudeLaunchFenceSnapshot | null): void {
+    if (!snapshot || !this.hasLaunchFence()) return;
+    this.db.transaction(() => {
+      if (!snapshot.existed) {
+        this.db.prepare("DELETE FROM seat_hook_bridge WHERE node_id = ? AND desired IS NULL").run(nodeId);
+        this.db.prepare("UPDATE seat_hook_bridge SET launch_fence = NULL, launch_fence_generation = NULL WHERE node_id = ?").run(nodeId);
+        return;
+      }
+      this.db.prepare(`UPDATE seat_hook_bridge SET launch_fence = ?, launch_fence_generation = ?, armed_generation = ?, armed_at = ?
+        WHERE node_id = ?`).run(snapshot.launchFence, snapshot.generation, snapshot.armedGeneration, snapshot.armedAt, nodeId);
+    })();
   }
 
   /** True when this row's hook-recorded resume rotation started from `token`. */

@@ -147,6 +147,8 @@ export interface SeatLifecycleDeps {
   /** #3766: the Claude restart's process and file reads; injectable for tests. */
   claudeRestartIo?: Partial<ClaudeRestartIo>;
   inPlaceRestartTiming?: Partial<PaneCutoverTiming>;
+  /** The hook bridge: a Claude in-place restart ends the seat's in-memory waiter arm before its stop (#3766). */
+  hookBridge?: { retireArm(nodeId: string): void } | null;
   inPlaceRestartDaemonStartedAt?: Date;
   /** Where a session's native transcript is (the context-usage store); without it native effort is NOT VERIFIED. */
   transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPath(threadId: string): string | null };
@@ -416,6 +418,7 @@ export class SeatLifecycleService {
   private readonly activityOracle: SeatLifecycleDeps["activityOracle"] | null;
   private readonly inPlaceRestartIo?: Partial<InPlaceRestartIo>;
   private readonly claudeRestartIo?: Partial<ClaudeRestartIo>;
+  private readonly hookBridge?: { retireArm(nodeId: string): void } | null;
   private readonly inPlaceRestartTiming?: Partial<PaneCutoverTiming>;
   private readonly inPlaceRestartDaemonStartedAt?: Date;
   private readonly transcripts: SeatLifecycleDeps["transcripts"] | null;
@@ -443,6 +446,7 @@ export class SeatLifecycleService {
     this.activityOracle = deps.activityOracle ?? null;
     this.inPlaceRestartIo = deps.inPlaceRestartIo;
     this.claudeRestartIo = deps.claudeRestartIo;
+    this.hookBridge = deps.hookBridge;
     this.inPlaceRestartTiming = deps.inPlaceRestartTiming;
     this.inPlaceRestartDaemonStartedAt = deps.inPlaceRestartDaemonStartedAt;
     this.transcripts = deps.transcripts ?? null;
@@ -2333,6 +2337,7 @@ export class SeatLifecycleService {
       db: this.db, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus, tmux: this.tmuxAdapter,
       claude: adapter as InPlaceClaudeLauncher, activity, listProcesses: this.listProcesses,
       ...(this.claudeRestartIo ? { io: this.claudeRestartIo } : {}),
+      ...(this.hookBridge ? { hookBridge: this.hookBridge } : {}),
       ...(this.inPlaceRestartTiming ? { timing: this.inPlaceRestartTiming } : {}),
       ...(this.inPlaceRestartDaemonStartedAt ? { daemonStartedAt: this.inPlaceRestartDaemonStartedAt } : {}),
     });

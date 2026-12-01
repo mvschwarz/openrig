@@ -29,7 +29,7 @@ import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { observeClaudeResumeLaunch, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { observeClaudeResumeLaunch, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../adapters/community-harness-runtime-adapter.js";
 import { join } from "node:path";
@@ -355,6 +355,17 @@ export class StartupOrchestrator {
       const launched = await observeClaudeResumeLaunch({ target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses, token });
       if (launched) this.sessionRegistry.recordResumeLaunchProcess(sessionId, token, launched);
     } catch { /* best-effort: without it a rotation stays unproved, as before */ }
+  }
+
+  /** #3766: a fresh launch of a seat whose launch fence applies (it was restarted in place, same occupant) publishes its
+   *  process for the fence, as the launch observes it (the pane's one stable foreground Claude, no resume token): its own
+   *  waiters and hooks are then admitted, and the earlier process's are not. An unfenced seat observes nothing here. */
+  private async recordClaudeFreshLaunch(nodeId: string, sessionId: string, target: string | null | undefined): Promise<void> {
+    try {
+      if (!target || !this.sessionRegistry.launchFence(nodeId)) return;
+      const observed = await verifyClaudePaneRuntime({ target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
+      if (observed?.process.startedAt) this.sessionRegistry.recordFreshLaunchProcess(sessionId, { pid: observed.process.pid, startedAt: observed.process.startedAt });
+    } catch { /* unobserved: the fence stays pending, and the seat's delivery stays typed */ }
   }
 
   async startNode(input: StartupInput): Promise<StartupResult> {
@@ -755,6 +766,8 @@ export class StartupOrchestrator {
             launchedExecutable = launchResult.launchedExecutable;
             if (input.adapter.runtime === "claude-code" && launchResumeToken?.trim()) {
               await this.recordClaudeResumeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, launchResumeToken.trim(), launchResult.launchedProcess);
+            } else if (input.adapter.runtime === "claude-code") {
+              await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession);
             }
             const notice = nonInterruptiveNotice(input.adapter.runtime, input.binding);
             if (notice) warnings.push(`${input.sessionName ?? input.nodeId}: ${notice}`);

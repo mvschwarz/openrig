@@ -6,12 +6,18 @@
 //   install-wide hook token, or the seat's own activity grant, bound as the activity route binds it once the body has
 //   arrived (revoked, a run's standing, its runtime, its seat and generation). A waiter must name the seat's current
 //   occupant generation, so a replaced occupant's waiter is refused and exits.
+// - On a seat with a launch fence (#3766: a Claude restarted in place keeps its occupant generation), a waiter must also
+//   run under the seat's canonical Claude process: the daemon reads the waiter's nearest Claude from the pid it sends,
+//   for each request, and compares pid and start time. While the fence is pending a waiter is told to try again; one
+//   under another process, or naming no pid, is refused and exits.
 import { Hono, type Context } from "hono";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import type { AgentActivityStore } from "../domain/agent-activity-store.js";
 import { HOOK_BRIDGE_EXPIRE_MARGIN_SECONDS, HOOK_BRIDGE_TIMEOUT_SECONDS, HookBridgeError, UNATTRIBUTED_ACTOR, type HookBridge } from "../domain/hook-bridge.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { activityPrincipal, bindToGrant } from "./activity.js";
+import { hookPidOf, launchFenceVerdict } from "../domain/claude-launch-fence.js";
+import { observeNearestClaude, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 
 export const hookBridgeRoutes = new Hono();
@@ -70,6 +76,16 @@ async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string;
   // A body that isn't a JSON object (null, an array, a number) names no seat: it's refused below, never a crash.
   const parsed = await c.req.json<unknown>().catch(() => null);
   const raw = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  // A fenced seat's waiter is tied to its process here, before the checks: the process read is the only wait. Only a
+  // seat with a fence pays for it; its result is compared with the fence the checks read.
+  const hookPid = hookPidOf(raw);
+  let observed: ClaudeLaunchedProcess | null | undefined;
+  try {
+    const nodeId = principal.grant?.nodeId ?? guard.target(typeof raw.sessionName === "string" ? raw.sessionName : "").nodeId;
+    if (hookPid !== null && registry.launchFence(nodeId)) {
+      observed = await observeNearestClaude({ pid: hookPid, listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
+    }
+  } catch { /* an unknown seat is refused below; an unread fence is read again there */ }
   // Synchronous: nothing is awaited between these checks and what the route does next.
   const authorize = (): Response | { nodeId: string; sessionName: string; generation: string | null; body: Record<string, unknown> } => {
     let body = raw;
@@ -87,6 +103,10 @@ async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string;
     const generation = typeof body.generation === "string" ? body.generation : null;
     const current = registry.currentOccupantTenure(target.nodeId)?.generationUuid ?? null;
     if (generation !== current) return c.json({ ok: false, code: "hook_bridge_stale_occupant", stop: true, error: "This waiter's occupant was replaced." }, 409);
+    const verdict = launchFenceVerdict(registry.launchFence(target.nodeId), hookPid, observed);
+    if (!verdict.ok) {
+      return c.json({ ok: false, code: `hook_bridge_${verdict.code}`, ...(verdict.retry ? { retryAfterMs: 1000 } : { stop: true }), error: verdict.message }, 409);
+    }
     return { nodeId: target.nodeId, sessionName: target.session, generation, body };
   };
   const admitted = authorize();

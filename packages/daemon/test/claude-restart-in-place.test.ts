@@ -240,6 +240,7 @@ function world(options: WorldOptions = {}) {
     claudeRestartIo: io,
     inPlaceRestartTiming: { pollMs: 1, timeoutMs: 2, sleep: async () => {} },
     inPlaceRestartDaemonStartedAt: new Date("2000-01-01T00:00:00Z"),
+    hookBridge: { retireArm: (nodeId: string) => { calls.push(`retireArm ${nodeId}`); } },
   });
   const events = () => (db.prepare("SELECT type, payload FROM events WHERE type LIKE 'seat.restart_in_place%' ORDER BY seq").all() as Array<{ type: string; payload: string }>)
     .map((row) => ({ type: row.type, ...JSON.parse(row.payload) }));
@@ -259,7 +260,7 @@ async function planThenRun(w: ReturnType<typeof world>, extra: { restartAnyway?:
   return w.service.restartInPlace({ seatRef: SEAT, reason: "pick up the new Claude", fingerprint: plan.fingerprint, ...extra }) as Promise<Record<string, any>>;
 }
 
-const effects = (calls: string[]) => calls.filter((call) => call !== "restartSelections");
+const effects = (calls: string[]) => calls.filter((call) => call !== "restartSelections" && !call.startsWith("retireArm "));
 
 describe("rig seat restart --keep-conversation, Claude: the plan", () => {
   it("has no effects: nothing signalled, built, journalled or recorded", async () => {
@@ -535,6 +536,35 @@ describe("rig seat restart --keep-conversation, Claude: the stop", () => {
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "relaunch_unavailable",
       detail: { claudeCwd: "/work/sub", shellCwd: "/work" } });
     expect(effects(w.calls)).toEqual([]);
+  });
+});
+
+describe("rig seat restart --keep-conversation, Claude: the hook and identity fence (#3766 slice 02)", () => {
+  for (const shape of ["shell_backed", "direct_native"] as const) {
+    it(`${shape}: fences the seat before the stop, and publishes the replacement with the fence required`, async () => {
+      const w = world({ shape });
+      const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+      expect(w.calls.some((call) => call.startsWith("retireArm "))).toBe(false);
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint })).toMatchObject({ outcome: "restarted" });
+      const retire = w.calls.indexOf(`retireArm ${w.node.id}`);
+      expect(retire).toBeGreaterThanOrEqual(0);
+      expect(retire).toBeLessThan(w.calls.findIndex((call) => call.startsWith("signal")));
+      const sessions = new SessionRegistry(w.db);
+      expect(sessions.launchFence(w.node.id)).toMatchObject({ state: "required", process: { pid: 300, startedAt: LATER } });
+    });
+  }
+
+  it("a restart that stopped nothing puts the fence back: the seat is unfenced again, and the running Claude's proof is kept", async () => {
+    const w = world({ ignoresSignals: true, storedByRotation: true });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "not_started" });
+    expect(new SessionRegistry(w.db).launchFence(w.node.id)).toBeNull();
+    expect(w.db.prepare("SELECT COUNT(*) AS n FROM seat_hook_bridge WHERE node_id = ?").get(w.node.id)).toEqual({ n: 0 });
+  });
+
+  it("a restart whose replacement couldn't be proven leaves the fence pending: nothing old is admitted", async () => {
+    const w = world({ launch: { ok: false, error: "not proven" } as HarnessLaunchResult });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "incomplete" });
+    expect(new SessionRegistry(w.db).launchFence(w.node.id)).toMatchObject({ state: "pending", process: null });
   });
 });
 

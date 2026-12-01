@@ -1,0 +1,45 @@
+// #3766 — the one comparison a fenced Claude seat applies to its hook bridge's waiters (arm, re-arm, poll, ack, turn,
+// expired) and to its identity recorder: the hook's nearest Claude, which the daemon observed itself, must be the seat's
+// canonical process (the one its latest launch path observed and published), by pid and start time. An in-place
+// restart keeps the occupant generation, so the generation check alone would let a surviving old waiter, or a delayed
+// hook of the old process, act for the replacement. Callers run it synchronously, with nothing awaited between it and
+// the effect it admits.
+import type { ClaudeLaunchedProcess } from "./native-process-lineage.js";
+import type { ClaudeLaunchFence } from "./session-registry.js";
+
+export type LaunchFenceVerdict = { ok: true }
+  | { ok: false; code: "fence_pending" | "fence_unobserved" | "unproven_process" | "retired_process"; retry: boolean; message: string };
+
+/**
+ * - No fence: the seat's existing paths apply.
+ * - Pending (the restart's stop until its launch's process is published, or a launch whose process was never observed):
+ *   nothing is admitted; a waiter may try again.
+ * - Required: the hook must name its pid (a hook from before the fence names none: unproven), and its nearest Claude,
+ *   read for this request, must be the canonical process. One the walk couldn't read this time is tried again; one that
+ *   isn't the canonical process (another Claude, or none: its Claude exited) is refused for good.
+ */
+export function launchFenceVerdict(fence: ClaudeLaunchFence | null, hookPid: number | null,
+  observed: ClaudeLaunchedProcess | null | undefined): LaunchFenceVerdict {
+  if (!fence) return { ok: true };
+  if (fence.state === "pending" || !fence.process) {
+    return { ok: false, code: "fence_pending", retry: true,
+      message: "This seat's Claude is being relaunched in place; its new process isn't published yet." };
+  }
+  if (hookPid === null) {
+    return { ok: false, code: "unproven_process", retry: false,
+      message: "This hook named no process, so it can't be tied to the seat's current Claude launch." };
+  }
+  if (observed === undefined) {
+    return { ok: false, code: "fence_unobserved", retry: true, message: "The process table couldn't be read to check this hook's Claude." };
+  }
+  if (!observed || observed.pid !== fence.process.pid || observed.startedAt !== fence.process.startedAt) {
+    return { ok: false, code: "retired_process", retry: false,
+      message: "This hook's Claude isn't the seat's current Claude launch (an earlier process of the same occupant)." };
+  }
+  return { ok: true };
+}
+
+/** A hook's own pid from its post, or null. */
+export function hookPidOf(body: Record<string, unknown>): number | null {
+  return typeof body.hookPid === "number" && Number.isInteger(body.hookPid) && body.hookPid > 1 ? body.hookPid : null;
+}
