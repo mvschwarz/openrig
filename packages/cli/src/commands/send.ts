@@ -314,6 +314,9 @@ rig gateway human list gets a reply route):
 or join this shell to a seat so its sends carry the seat's name
 (rig attach --help covers adding the shell as a new member):
   eval "$(rig attach --self --rig <rigId> --node <logicalId> --print-env)"
+A message creates no task and no return route. To hand a seat work from your own
+conversation, so its questions come back to it, create a queue task instead:
+  rig queue create --destination <seat> --return-route auto --summary "<the goal in a sentence>" --body-file <file>
 
 The two-step send pattern (paste text, wait, submit Enter) is handled
 automatically. A typed message to a Claude Code seat counts as sent when Claude

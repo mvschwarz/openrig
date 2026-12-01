@@ -209,6 +209,10 @@ describe("Send CLI", () => {
             const inputRequest = { observedAt: "2026-11-20T03:30:00.000Z", notice: "request-seat's main session made a permission or elicitation request (as recorded). That doesn't establish that a dialog is open." };
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ok: true, sessionName: parsed.session, inputRequest }));
+          } else if (parsed.session === "team-unrouted") {
+            // The daemon's advisory for an unsigned send to one team seat, beside a submission it couldn't confirm.
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, sessionName: "team-unrouted", verified: false, submission: "unconfirmed", warning: "This message carries no sender identity, so team-unrouted has no way of knowing who sent it, and it created no queue task and no return route, so team-unrouted can't send its questions back to this conversation. If you're handing team-unrouted work, record the same goal as a queue task, which also signs it: `rig queue create --destination team-unrouted --return-route auto --summary \"<the goal in a sentence>\" --body-file <file>`." }));
           } else if (parsed.session === "unknown-advisory") {
             // OPR.0.4.3.28 — unknown telemetry now PROCEEDS with a non-blocking advisory (warning).
             res.writeHead(200, { "Content-Type": "application/json" });
@@ -962,6 +966,24 @@ describe("Send CLI", () => {
     expect(output).toContain("Advisory:");
     expect(output).toContain("daemon-ingest link DOWN");
     expect(exitCode).toBeUndefined();
+  });
+
+  it("shows the no-route advisory as the daemon gave it, and keeps the unconfirmed submission as it is", async () => {
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "send", "team-unrouted", "Build the login page"]);
+    });
+    const output = logs.join("\n");
+    expect(output).toContain("Typed into team-unrouted, unconfirmed");
+    expect(output).not.toContain("Sent to team-unrouted");
+    expect(output).toContain("Advisory: This message carries no sender identity");
+    expect(output).toContain("rig queue create --destination team-unrouted --return-route auto");
+    expect(exitCode).toBeUndefined();
+    const json = await captureLogs(async () => {
+      await makeCmd().parseAsync(["node", "rig", "send", "team-unrouted", "Build the login page", "--json"]);
+    });
+    const parsed = JSON.parse(json.logs.join("\n"));
+    expect(parsed.submission).toBe("unconfirmed");
+    expect(parsed.warning).toContain("--return-route auto");
   });
 
   it("carries the advisory as `warning` in --json output", async () => {
