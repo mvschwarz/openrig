@@ -40,7 +40,7 @@ import { assessNativeResumeProbe, buildCodexResumeCore, codexNonLoginShellArg, h
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
 import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultArg, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
 import { resolveCodexGitAddDirs, type CodexGitAddDirResolver } from "../domain/codex-git-add-dirs.js";
-import { isPerSeatRoleGuidance, managedBlockText, perSeatRoleSkipWarning } from "../domain/managed-blocks.js";
+import { findManagedBlocks, isPerSeatRoleGuidance, managedBlockBodyMatches, managedBlockText, perSeatRoleSkipWarning } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
 import { excludeNewGeneratedFiles } from "../domain/generated-file-hygiene.js";
 import { codexQueueStateRoot, codexTeamWorkspaceArg, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
@@ -1814,7 +1814,40 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // #2456: a block an earlier handover or resume left in AGENTS.md is refreshed by the same rule (the launch text asks
     // Codex to follow AGENTS.md where the two differ); nothing new is written there.
     writeManagedGuidanceBlock(this.fs, targetPath, blockId, content, { records: this.managedBlockRecords, onlyIfPresent: true, sourcePath, warnings });
+    // #4247: a block AGENTS.md now holds as its source reads, where Codex reads all of it, reaches Codex from that file, so
+    // the launch doesn't carry a second copy (as the resume's launch carries only absent blocks). An edited one still goes.
+    if (this.codexReadsCurrentBlock(binding!, targetPath, blockId, content)) queued.delete(blockId);
     return true;
+  }
+
+  /** Whether Codex reads `blockId` in the seat's AGENTS.md whole and as `content`: every copy matches it, no marker lost its
+   *  pair, no AGENTS.override.md takes the file's place, and the block ends within Codex's default 32 KiB project-document
+   *  budget, counted from the nearest `.git` folder up the tree (the seat's folder alone without one). A config layer setting
+   *  `project_doc_max_bytes`, or anything unreadable, answers no, so the launch carries the block. */
+  private codexReadsCurrentBlock(binding: NodeBinding, targetPath: string, blockId: string, content: string): boolean {
+    try {
+      const cwd = nodePath.dirname(targetPath);
+      if (!this.fs.exists(targetPath) || this.fs.exists(nodePath.join(cwd, "AGENTS.override.md"))) return false;
+      const text = this.fs.readFile(targetPath);
+      const found = findManagedBlocks(text, blockId);
+      if (found.unpaired > 0 || found.blocks.length === 0 || !found.blocks.every((block) => managedBlockBodyMatches(block.body, content))) return false;
+      if (this.configLayerSetting(binding, "project_doc_max_bytes")) return false;
+      let used = Buffer.byteLength(text.slice(0, found.blocks.at(-1)!.end));
+      const above: string[] = [];
+      for (let dir = cwd; !this.fs.exists(nodePath.join(dir, ".git"));) {
+        const parent = nodePath.dirname(dir);
+        if (parent === dir) { above.length = 0; break; }
+        dir = parent;
+        above.push(dir);
+      }
+      for (const dir of above) {
+        const doc = [nodePath.join(dir, "AGENTS.override.md"), nodePath.join(dir, "AGENTS.md")].find((path) => this.fs.exists(path));
+        if (doc) used += Buffer.byteLength(this.fs.readFile(doc));
+      }
+      return used <= CODEX_PROJECT_DOC_MAX_BYTES;
+    } catch {
+      return false;
+    }
   }
 
   /** The `-c developer_instructions` argument for a fresh launch, from the blocks its startup queued (#875). The value is a
@@ -1858,6 +1891,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /** The first visible Codex config layer that sets `developer_instructions` (at any depth, profiles included) or can't be
    *  read, as `profileRemainsReadOnly` reads the same layers. Null when none does. */
   private configuredDeveloperInstructions(binding: NodeBinding): string | null {
+    return this.configLayerSetting(binding, "developer_instructions");
+  }
+
+  /** The first visible Codex config layer that sets `key` or can't be read, by the layers `configuredDeveloperInstructions` reads. */
+  private configLayerSetting(binding: NodeBinding, key: string): string | null {
     const home = this.homeFor(binding) ?? nodePath.join(this.fs.homedir ?? os.homedir(), ".codex");
     const layers = [
       nodePath.join(this.codexSystemConfigDir, "config.toml"),
@@ -1875,7 +1913,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (!this.fs.exists(path)) continue;
       let value: unknown;
       try { value = parseToml(this.fs.readFile(path)); } catch { return `${path} can't be read as TOML`; }
-      if (holdsKey(value, "developer_instructions")) return `${path} sets developer_instructions`;
+      if (holdsKey(value, key)) return `${path} sets ${key}`;
     }
     return null;
   }
@@ -2480,6 +2518,9 @@ export function upsertCodexHookTrust(content: string, key: string, hash: string,
 }
 
 const LAUNCH_INSTRUCTIONS_PREAMBLE = "OpenRig seat guidance for this session follows. Where it conflicts with AGENTS.md guidance in the repository or the Codex home, follow AGENTS.md.";
+
+/** Codex's default `project_doc_max_bytes`: it reads the project's AGENTS.md files, root first, up to this many bytes (#4247). */
+const CODEX_PROJECT_DOC_MAX_BYTES = 32 * 1024;
 
 /** Codex 0.164.0 or later, where `developer_instructions` is a declared config key (#875). */
 export function codexAcceptsDeveloperInstructions(version: string): boolean {

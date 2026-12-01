@@ -779,7 +779,11 @@ A seat's role still arrives as startup text, and the seat-skills line, after the
 
 A launch that carries developer instructions writes no new blocks to the repository `AGENTS.md`. But blocks an earlier
 handover or resume left there are refreshed from their sources, by the same rule as every other managed block. That
-matters because the launch text asks Codex to follow `AGENTS.md` where the two differ.
+matters because the launch text asks Codex to follow `AGENTS.md` where the two differ. A block that file then holds as
+its source reads isn't sent with the launch as well, so Codex gets it once. The launch still carries it when the copy
+differs (an edit is kept), when the folder has an `AGENTS.override.md`, when a Codex config layer OpenRig reads sets
+`project_doc_max_bytes`, or when the block ends past Codex's default 32 KiB of project `AGENTS.md` text, counted from
+the repository root.
 
 **If your shell sets `CODEX_HOME`.** When neither the seat nor the daemon declares a `CODEX_HOME`, a seat's pane keeps
 its own, and OpenRig reads `~/.codex`. A `CODEX_HOME` that only your shell startup sets (in `~/.zshrc`, for example),
