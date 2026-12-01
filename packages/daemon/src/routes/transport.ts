@@ -21,6 +21,11 @@ import { physicalSessionName } from "../domain/session-registry.js";
 const UNKNOWN_SENDER_NOTICE =
   "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically; from anywhere else, send it as a declared sender, `rig queue create --source <you>@external --destination <seat> --summary \"<one line>\" --body-file <file>` (recorded as declared; a registered human gets a reply route), or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
 
+// The sign-it notice for a send relayed from another host leaves out the declared-sender queue create: run where the notice is
+// read, it would make the task on the caller's host, not the recipient's.
+const UNKNOWN_SENDER_RELAYED_NOTICE =
+  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically, or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
+
 // A fan-out where every recipient holds the text hasn't delivered yet, but the text still arrives unsigned.
 const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "Held for delivery");
 
@@ -40,7 +45,7 @@ function unroutedHandoverNotice(seat: string): string {
  *  routes on its own (return-route.ts `routeOnThisHost`). So no queue create is offered: followed there, it would make the
  *  task on the caller's host, not this one. */
 function crossHostUnroutedNotice(seat: string): string {
-  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route. It was sent from a different host than ${seat}'s, and a queue task created from there wouldn't bring ${seat}'s questions back to this conversation either: ${seat}'s host doesn't deliver to a return route on another host, so they'd take that host's usual path. A send from a seat's shell is signed with that seat's name.`;
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route. It was sent from a different host than ${seat}'s, and a queue task created from there wouldn't bring ${seat}'s questions back to this conversation either: ${seat}'s host doesn't deliver to a return route on another host, so they'd take the usual path on ${seat}'s host. A send from a seat's shell is signed with that seat's name.`;
 }
 
 // The unknown-sender From: marker, DERIVED from the canonical envelope wrapper
@@ -319,15 +324,17 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // the same goal as routed work. The kernel's operator, a terminal seat (read from the destination as send() reads it:
     // a raw or MCP send carries no exactText, so the result can't say), keys for a prompt, the bare Enter that submits
     // staged text and a fan-out keep the sign-it notice. A send relayed from another host says no task from there would
-    // bring the questions back, and offers no queue create.
+    // bring the questions back, and offers no queue create, in either notice.
     if (!derivedActor) {
       const only = resolved.sessions.length === 1 ? resolved.sessions[0]! : null;
       const message = !body.dangerouslyInteract && !body.submitOnly;
       const terminal = (name: string) => {
         try { return isBoundTerminalSeat(db, name) || isBoundTerminalSeat(db, physicalSessionName(db, name)); } catch { return true; }
       };
+      const relayed = body.fromAnotherHost === true;
       const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
-        ? (body.fromAnotherHost === true ? crossHostUnroutedNotice : unroutedHandoverNotice)(only.sessionName) : UNKNOWN_SENDER_NOTICE;
+        ? (relayed ? crossHostUnroutedNotice : unroutedHandoverNotice)(only.sessionName)
+        : relayed ? UNKNOWN_SENDER_RELAYED_NOTICE : UNKNOWN_SENDER_NOTICE;
       result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }
 

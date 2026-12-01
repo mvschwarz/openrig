@@ -8,7 +8,7 @@ import { getDaemonStatus, getDaemonUrl, fetchSelfHostId, resolveOriginSelfHostId
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { loadHostRegistry, resolveHost, hostDisplayTarget, type HttpHostEntry } from "../host-registry.js";
-import { runCrossHostCommand, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
+import { runCrossHostCommand, SEND_FROM_ANOTHER_HOST_ENV, type RunCrossHostCommandOpts } from "../cross-host-executor.js";
 import { emitCrossHostError, emitCrossHostFailure, emitRemoteHttpFailure } from "../cross-host-cli-helpers.js";
 import { resolveCrossHostTarget } from "../cross-host-target.js";
 import { requestMayHaveArrived, runRemoteHttpOp } from "../remote-host-ops.js";
@@ -580,6 +580,8 @@ agent@rig@host is sugar for --host when the suffix is a REGISTERED host id
           session, text: outboundText, exactText: raw ? undefined : payload, verify: opts.verify, force: opts.force, waitForIdleMs,
           dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
           ...(opts.urgent ? { urgent: true } : {}),
+          // Run by `rig send --host` over SSH for a caller on another host, which reads this receipt there.
+          ...(process.env[SEND_FROM_ANOTHER_HOST_ENV] === "1" ? { fromAnotherHost: true } : {}),
         }, transportRequestOptions(waitForIdleMs));
       } catch (err) {
         if (err instanceof DaemonConnectionError) {
@@ -936,7 +938,8 @@ async function runCrossHostSend(
   // remote's rig derives the ORIGIN identity from its env (the shipped derivation path), not its own
   // seat. --from STAYS on argv above (a pre-I4 remote still reads origin from it; the argv removal is a
   // separate P23-D1-gated increment). Same triple for both, composed once above.
-  const result = await runner(host, argv, originTriple ? { originTriple } : {});
+  // The remote `rig send` tells its daemon the caller is on this host, where its receipt is printed.
+  const result = await runner(host, argv, { ...(originTriple ? { originTriple } : {}), fromAnotherHost: true });
 
   if (opts.json) {
     console.log(JSON.stringify({
