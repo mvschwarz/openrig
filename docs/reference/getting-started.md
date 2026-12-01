@@ -94,8 +94,21 @@ paths must appear in the output. It starts from the PATH an app starts with on L
 to it; a login shell started from this terminal would also find what this terminal's PATH already has. Use Codex's tool
 shell for this check if it differs from Bash. For `rig`, `rig doctor`'s `rig_login_shell` row below is the same check.
 `rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
-an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. A warning there gives the line for
-your shell and the `OPENRIG_RIG_BIN` alternative; restart the app after the change.
+an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. When none of `OPENRIG_RIG_BIN`, the
+app's PATH, the project's own install and a login shell finds it, the openrig plugin runs the `rig` OpenRig's daemon
+recorded in OpenRig's home (the one the app uses) when it last started, so starting the daemon
+with the `rig` you installed (`rig daemon start`, after `rig daemon stop` if one is already running) is enough. The app
+reads that home from the environment it starts with (`OPENRIG_HOME`, else `~/.openrig`): if your terminal sets
+`OPENRIG_HOME` and the app doesn't, set the same `OPENRIG_HOME` in the environment the app starts with, so the app and
+the daemon use one home. An install from before this record doesn't write it however often its daemon restarts: update
+that same install where it is, then stop and start its daemon, or use `OPENRIG_RIG_BIN`. For an npm global install (its
+`rig` in a `bin` folder whose parent holds `lib/node_modules/@openrig/cli`), run
+`npm install -g --prefix <that parent folder> @openrig/cli`, so the update replaces that copy instead of adding one
+(`npm prefix -g` prints where npm installs now, which needn't be that folder). For an install in a project's
+`node_modules`, update that project's dependency with its own package manager; for any other install, use its own way
+of updating. A warning there gives the daemon step, the line for your
+shell and the `OPENRIG_RIG_BIN` alternative. Then reconnect the plugin's server where the app has `/mcp` (openrig,
+Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where

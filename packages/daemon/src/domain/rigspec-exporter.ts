@@ -21,14 +21,14 @@ function memberLocalId(logicalId: string): string {
   return logicalId.includes(".") ? logicalId.split(".").slice(1).join(".") : logicalId;
 }
 
-/** A node's restore policy: its latest session's (by creation, then id), else the node's own. */
+/** The node's declaration, else its latest session's policy (by creation, then id). */
 function restorePolicyOf(sessions: ReadonlyArray<{ nodeId: string; createdAt: string; id: string; restorePolicy?: string | null }>,
   node: { id: string; restorePolicy?: string | null }): string | undefined {
   const nodeSessions = sessions
     .filter((s) => s.nodeId === node.id)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
   const latest = nodeSessions.length > 0 ? nodeSessions[nodeSessions.length - 1]! : null;
-  return latest?.restorePolicy ?? node.restorePolicy ?? undefined;
+  return node.restorePolicy ?? latest?.restorePolicy ?? undefined;
 }
 
 interface RigSpecExporterDeps {
@@ -230,8 +230,8 @@ export class RigSpecExporter {
         ? nodeSessions[nodeSessions.length - 1]!
         : null;
 
-      const restorePolicy = latestSession?.restorePolicy
-        ?? node.restorePolicy
+      const restorePolicy = node.restorePolicy
+        ?? latestSession?.restorePolicy
         ?? undefined;
 
       if (!node.runtime) {

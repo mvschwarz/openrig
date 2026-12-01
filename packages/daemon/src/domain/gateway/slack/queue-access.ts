@@ -241,6 +241,7 @@ export function makeQueuePorts(
       const row = queueRepo.getById(qitemId, { waiting: false });
       if (!row) return [];
       const item = project(row, transition, slackPeople, channels);
+      if (item?.sharedChannel && queueRepo.isBoundLateAnswerDelivery(qitemId)) return [];
       return item ? [{ item, posted }] : [];
     });
   };

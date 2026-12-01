@@ -71,6 +71,22 @@ describe("the daemon run as the entry (#4101)", () => {
     expect(existsSync(join(scaffold!.openrigHome, "daemon.json")), "a cleanly stopped foreground daemon left its record").toBe(false);
   }, 120_000);
 
+  // An app that finds `rig` on no PATH (Claude Desktop's Code tab, with OpenRig in a folder only a terminal's profile adds)
+  // runs the `rig` this records: the node the daemon runs on and its paired CLI. It's written however the daemon starts,
+  // and kept when it stops, as the endpoint it sits beside is.
+  it.each([["with no launcher", {}], ["started by rig daemon start", { OPENRIG_DAEMON_STATE_BY_LAUNCHER: "1" }]] as const)(
+    "%s, it records the command that runs its own rig in OpenRig's home, and keeps it when it stops", async (_case, extra) => {
+      const port = await findFreePort();
+      const entry = runEntry(port, extra);
+      await ready(entry, port);
+      const file = join(scaffold!.openrigHome, "activity-endpoint.json");
+      const command = [process.execPath, resolve(HERE, "../../cli/dist/bin-wrapper.js")];
+      expect(JSON.parse(readFileSync(file, "utf8")).rigCommand).toEqual(command);
+      entry.child.kill("SIGTERM");
+      expect((await entry.exited).code).toBe(0);
+      expect(JSON.parse(readFileSync(file, "utf8")).rigCommand).toEqual(command);
+    }, 120_000);
+
   // #4181: a supervised daemon records the bearer checks it started with, from its own environment, as the launcher
   // records them for a daemon it starts. The tokens are disposable, distinct, and never reach the record or the output.
   // The guarded pair route shows the check that label names; /healthz and /api/views check no bearer either way.

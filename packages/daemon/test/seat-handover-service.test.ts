@@ -126,7 +126,8 @@ describe("SeatHandoverService", () => {
   });
 
   function tmux(): TmuxAdapter {
-    return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand } as unknown as TmuxAdapter;
+    return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand,
+      getSessionEnv: async () => undefined } as unknown as TmuxAdapter;
   }
 
   function codexAdapter(): RuntimeAdapter {
@@ -1661,6 +1662,89 @@ describe("SeatHandoverService", () => {
       expect((result as { guidance: string }).guidance).not.toMatch(/process_limits requested/);
     });
 
+  it.each([["readiness", true], ["launch", false]] as const)(
+    "#3915: a handover whose %s fails after its respawn keeps the launch's warnings", async (_step, launched) => {
+      seedSeat();
+      respawnPane.mockResolvedValue({ ok: true, warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
+      if (launched) checkReady.mockResolvedValue({ ready: false, reason: "harness not interactive" });
+      else launchHarness.mockResolvedValue({ ok: false, error: "codex binary not found" });
+
+      const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source: "fresh" });
+
+      expect(result).toMatchObject({ ok: false, code: "successor_create_failed", warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
+    });
+
+  it.each([
+    ["the fresh packet's delivery", "fresh", "context_delivery_failed", "deliver-restore-packet"],
+    ["the rebuild priming's delivery", "rebuild", "context_delivery_failed", "deliver-rebuild-priming"],
+    ["continuity", "fresh", "successor_tmux_absent", "not present"],
+    ["the commit", "fresh", "handover_commit_failed", ""],
+  ] as const)("#3915: a handover keeps the launch's warnings when %s fails after a successful launch", async (_step, source, code, said) => {
+    seedSeat();
+    respawnPane.mockResolvedValue({ ok: true, warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
+    if (code === "context_delivery_failed") sendText.mockResolvedValue({ ok: false, code: "session_not_found", message: "can't find session" });
+    if (code === "successor_tmux_absent") hasSession.mockResolvedValue(false);
+    if (code === "handover_commit_failed") vi.spyOn(eventBus, "persistWithinTransaction").mockImplementationOnce(() => { throw new Error("injected commit failure"); });
+
+    const result = await service.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source });
+
+    expect(result).toMatchObject({ ok: false, code, message: expect.stringContaining(said), warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
+  });
+
+  it.each([
+    ["readiness", "fresh", "successor_create_failed"],
+    ["the fresh packet's delivery", "fresh", "context_delivery_failed"],
+    ["the rebuild priming's delivery", "rebuild", "context_delivery_failed"],
+  ] as const)("#3915: a handover keeps openrig-core's copy notes when %s fails", async (step, source, code) => {
+    const saved = process.env["OPENRIG_HOME"];
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "handover-core-notes-"));
+    process.env["OPENRIG_HOME"] = home;
+    try {
+      // As in #2426's case: a seat that loads the vendored core itself, with a copy an earlier launch left.
+      const core = path.join(home, "plugins", "openrig-core");
+      fs.mkdirSync(path.join(core, ".claude-plugin"), { recursive: true });
+      fs.writeFileSync(path.join(core, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "openrig-core", version: "0.7.9" }));
+      fs.mkdirSync(path.join(core, "skills", "alpha"), { recursive: true });
+      fs.writeFileSync(path.join(core, "skills", "alpha", "SKILL.md"), "---\nname: alpha\ndescription: The alpha skill.\n---\n\nUse it.\n");
+      const { rig, node } = seedSeat({ runtime: "claude-code" });
+      db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')")
+        .run(node.id, JSON.stringify([{ category: "plugin", absolutePath: core }]));
+      const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "claude-code" });
+      ensureSeatSkillPlugin(paths);
+      expect(reconcileSkillLoadout({
+        loadout: { catalogRoot: home, catalogRevision: null, catalogDigest: null, projectSelectionDeclared: false, projectSelection: [],
+          entries: resolvePluginSkills({ pluginId: "openrig-core", pluginRoot: core, runtime: "claude-code" }).entries },
+        runtime: "claude-code", cwd: paths.root, apply: true, topologyOwner: "dev-impl@seat-rig", location: seatSkillLocation(paths),
+      }).errors).toEqual([]);
+      const note = "Seat skills: removed OpenRig's copy of openrig-core's alpha, which this seat now loads from the plugin itself";
+      const respawned = "Could not reconcile EXTRA for %7 before respawn.";
+      respawnPane.mockResolvedValue({ ok: true, warnings: [respawned] });
+      launchHarness.mockResolvedValue({ ok: true, resumeToken: "claude-successor-tok", resumeType: "claude_id" });
+      capturePaneScreen.mockResolvedValue("Claude Code v2.1.303\n❯ \n────────────────────\n  ⏵⏵ accept edits on (shift+tab to cycle)");
+      if (step === "readiness") checkReady.mockResolvedValue({ ready: false, reason: "harness not interactive" });
+      else sendText.mockResolvedValue({ ok: false, code: "session_not_found", message: "can't find session" });
+      const claude = new SeatHandoverService({
+        db, rigRepo, sessionRegistry, discoveryRepo, eventBus, tmuxAdapter: tmux(),
+        now: () => new Date("2026-04-24T18:30:00.000Z"), newSuccessorId: () => "01SUCCID0",
+        runtimeAdapters: { "claude-code": { runtime: "claude-code", launchHarness, checkReady } as unknown as RuntimeAdapter },
+        contextUsageStore: { readSidecar } as never, resumeTokenCapturer: { captureCodexThreadId } as never,
+        claudeProcessStartedAt: async () => "2026-04-24T18:29:59.000Z",
+        occupantInvalidator: { invalidateRetiringOccupant }, activityOracle: { declareOccupantSwap },
+        predecessorRecapResolver: resolvePredecessorRecap as never, readinessTimeoutMs: 50, sleep: async () => {},
+      });
+
+      const result = await claude.handover({ seatRef: "dev-impl@seat-rig", reason: "context-wall", source });
+
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: false, code });
+      const warnings = (result as { warnings?: string[] }).warnings ?? [];
+      expect(warnings).toEqual(expect.arrayContaining([note, respawned]));
+      expect(warnings.indexOf(note)).toBeLessThan(warnings.indexOf(respawned));   // the order a success reports them in
+    } finally {
+      if (saved === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = saved;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("maps a listPanes THROW resolving the departing pane to a loud successor_create_failed (no rejection, seat untouched)", async () => {
     const { node } = seedSeat();
     // The departing-pane probe rethrows BEFORE any respawn — the live retiree is wholly untouched.
@@ -1738,6 +1822,7 @@ describe("SeatHandoverService", () => {
       throw new Error("no server running on /private/tmp/tmux-501/w3");
     });
     vi.spyOn(adapter, "capturePaneScreen").mockResolvedValue("predecessor screen tail");
+    vi.spyOn(adapter, "getSessionEnv").mockResolvedValue(undefined);
     vi.spyOn(adapter, "listPanes").mockResolvedValue([
       { id: "%9", index: 0, cwd: "/project", width: 80, height: 24, active: true },
     ]);

@@ -3,10 +3,11 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, existsSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { HerdrViewer, type HerdrViewerRun } from "../src/domain/terminal/herdr-viewer.js";
-import { tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
+import { pinnedTileAttachArgv, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { tileAttachArgv078, tileAttachArgv079, tileAttachArgv0710 } from "../src/domain/terminal/earlier-tile-attach.js";
 import { composeView } from "../src/domain/terminal/view-composer.js";
 import { Hono } from "hono";
+import { shellQuote } from "../src/adapters/shell-quote.js";
 import { HerdrAdapter } from "../src/domain/terminal/herdr-adapter.js";
 import { TerminalService } from "../src/domain/terminal/terminal-service.js";
 import { terminalRoutes } from "../src/routes/terminal.js";
@@ -51,7 +52,7 @@ function fixture() {
       return "";
     }
     if (command === "pane process-info") return JSON.stringify({ result: { process_info: { foreground_processes: [{ argv: running
-      ? foreground ?? ["/usr/bin/tmux", "-S", "/tmp/own-tmux.sock", "attach", ...attachFlags, "-t", "$1"] : ["/bin/bash"] }] } } });
+      ? foreground ?? ["/usr/bin/tmux", "-S", "/tmp/own-tmux.sock", ...(attachFlags.includes("-r") ? [] : ["-u"]), "attach", ...attachFlags, "-t", "$1"] : ["/bin/bash"] }] } } });
     throw new Error(`Unexpected provider operation ${args}`);
   };
   const viewer = (viewerRoot = root, platform: NodeJS.Platform = "linux", status = {}) => new HerdrViewer(socket, async args => args[0] === "status" ? JSON.stringify({ running: true, version: "0.9.5", protocol: 22, socket, ...status }) : run(args), platform, viewerRoot, inspect);
@@ -68,6 +69,15 @@ function fixture() {
 }
 
 describe("owned Herdr viewer", () => {
+  it.each([true, false])("#4220 a pinned foreground client must request UTF-8 (flag: %s)", async utf8 => {
+    const f = fixture();
+    const old = f.target.attachArgv!;
+    const argv = pinnedTileAttachArgv(old[5]!, old.slice(6), old[4]!);
+    const target = { ...f.target, attachArgv: argv, paneCommand: argv.map(shellQuote).join(" ") };
+    f.setForeground([argv[5]!, ...argv.slice(6), ...(utf8 ? ["-u"] : []), "attach", "-t", "$1"]);
+    expect((await f.viewer().ensure(key, target)).ok).toBe(utf8);
+  });
+
   it("uses received creation IDs when the shell changed cwd before the reply", async () => {
     const f = fixture(); f.changeCreateCwd();
     expect(await f.viewer().ensure(key, f.target)).toMatchObject({ ok: true, created: true });
@@ -244,7 +254,7 @@ describe("owned Herdr viewer", () => {
   });
   it("a writable tile attaches immediately and sizes natively; a read-only tile remains an observer", () => {
     const rw = tileAttachArgv("tmux", [], "a@team", false)[2]!;
-    expect(rw).toBe(tileAttachArgv0710("tmux", [], "a@team", false)[2]);
+    expect(rw!.replaceAll('"$@" -u ', '"$@" ')).toBe(tileAttachArgv0710("tmux", [], "a@team", false)[2]);
     expect(rw).not.toContain("ignore-size");
     expect(rw).not.toContain("use()");
     const ro = tileAttachArgv("tmux", [], "a@team", true)[2]!;
@@ -329,15 +339,7 @@ describe("viewers kept from an earlier release", () => {
     return () => JSON.parse(readFileSync(file, "utf8")).entries[id] as { command: string; argv: string[] };
   }
 
-  it("keeps 0.7.10's already-sizing writable viewer unchanged", async () => {
-    const f = fixture(); await f.viewer().ensure(key, f.target);
-    const stored = keepFrom(f, tileAttachArgv0710, false);
-    expect(stored().command).toBe(f.target.paneCommand);
-    expect(await f.viewer().ensure(key, f.target)).toMatchObject({ ok: true, created: false });
-    expect(f.calls.filter(a => a[1] === "create")).toHaveLength(1);
-  });
-
-  it.each([["0.7.9", tileAttachArgv079], ["0.7.8", tileAttachArgv078]] as const)(
+  it.each([["0.7.10", tileAttachArgv0710], ["0.7.9", tileAttachArgv079], ["0.7.8", tileAttachArgv078]] as const)(
     "names the close-owned-viewer step for a kept %s writable client, without pretending argv migrated it", async (_, make) => {
       const f = fixture(); await f.viewer().ensure(key, f.target);
       const stored = keepFrom(f, make, false), before = stored();

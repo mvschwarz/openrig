@@ -467,7 +467,9 @@ function resolveSliceProjectLookup(
     canonicalProjectId = (id) => owners.get(id) ?? id;
     projects = listed.projects.map((p) => {
       const resolvedRoot = resolveCapturedOrRealpath(p.root);
-      const resolvedMissionsRoot = resolveCapturedOrRealpath(p.missionsRoot);
+      const resolvedMissionsRoot = !resolvedRoot.ok && resolvedRoot.missing
+        ? resolvedRoot
+        : resolveCapturedOrRealpath(p.missionsRoot);
       if ((!resolvedRoot.ok && !resolvedRoot.missing) || (!resolvedMissionsRoot.ok && !resolvedMissionsRoot.missing)) {
         rootUnreadable = true;
       }
@@ -475,7 +477,7 @@ function resolveSliceProjectLookup(
         id: p.id,
         root: resolvedRoot.ok ? resolvedRoot.path : null,
         missionsRoot: resolvedMissionsRoot.ok ? resolvedMissionsRoot.path : null,
-        error: p.error,
+        error: !resolvedRoot.ok && resolvedRoot.missing ? undefined : p.error,
       };
     });
   } catch {

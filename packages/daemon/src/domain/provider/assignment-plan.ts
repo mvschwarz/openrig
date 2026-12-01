@@ -309,7 +309,7 @@ export async function planAssignment(input: AssignmentPlanInput, check: (seat: P
   const codexHomes: AssignmentPlan["codexHomes"] = [];
   const keys = new Map<string, string>();
   for (const home of switching) { const key = input.resolveHome?.(home) ?? home; if (!keys.has(key)) keys.set(key, home); }
-  for (const [key, home] of [...keys].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [key, home] of [...keys].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
     const onHome = input.seats.filter((s) => s.runtime === "codex" && s.codexHome !== null && (input.resolveHome?.(s.codexHome) ?? s.codexHome) === key);
     // A restart reaches a seat by its session name: one the name doesn't reach alone gets no command.
     const shared = (s: PlanSeatFacts) => (input.restartReaches ? !input.restartReaches(s.session, s.rigId)

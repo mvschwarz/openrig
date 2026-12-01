@@ -513,11 +513,12 @@ describe("network connector", () => {
 
     const second = bind();
     expect(second.id).not.toBe(first.id);
-    expect(await pass(second.id)).toMatchObject({ taken: 0, pickupsSent: 2, resultsSent: 1, unknown: 1 });
+    // r-picked's pickup goes out; r-done finished before the reconnect, so its result goes alone, with no late pickup note.
+    expect(await pass(second.id)).toMatchObject({ taken: 0, pickupsSent: 1, resultsSent: 1, unknown: 1 });
     for (const id of ["r-queued", "r-picked", "r-done"]) expect(runs(id)).toHaveLength(1);
     expect(runs("r-gone")).toHaveLength(0);
     expect(hub.items.get("r-picked")!.notes.at(-1)).toMatch(/^Picked up by the local seat at /);
-    expect(hub.items.get("r-done")).toMatchObject({ state: "done", resolution: "Finished before the reconnect." });
+    expect(hub.items.get("r-done")).toMatchObject({ state: "done", resolution: "Finished before the reconnect.", notes: ["Queued for the connected local seat. Not picked up yet."] });
     expect(hub.items.get("r-gone")!.notes.at(-1)).toBe("This item's local record is gone, so whether it ran is unknown. It won't be run again.");
     expect(db.prepare("SELECT DISTINCT binding_id FROM network_receipts").all()).toEqual([{ binding_id: second.id }]);
     await pass(second.id);
@@ -745,6 +746,34 @@ describe("network connector", () => {
       expect((await runNetworkBindingPass(slow, bindings.get(b.id)!)).error).toBeUndefined();
     }
     expect(hubStates()).toEqual({ done: 30 });
+  });
+
+  it("an item that finished here before its stage notes went out gets its result alone, with no late queued or pickup note", async () => {
+    const b = bind();
+    hub.add("hub-late");
+    // Taken with no turn to report, so its queued note hasn't gone out.
+    await runNetworkBindingPass({ ...deps, reportLimit: 0 }, bindings.get(b.id)!);
+    expect(hub.items.get("hub-late")!.notes).toEqual([]);
+    const local = runs("hub-late")[0]!;
+    repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
+    await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Finished before any note." });
+    expect(await pass(b.id)).toMatchObject({ resultsSent: 1, pickupsSent: 0 });
+    expect(hub.items.get("hub-late")).toMatchObject({ state: "done", resolution: "Finished before any note.", notes: [] });
+    // Its stages count as reported: a later pass sends nothing more.
+    await pass(b.id);
+    expect(hub.items.get("hub-late")!.notes).toEqual([]);
+    expect(hub.closes).toBe(1);
+  });
+
+  it("an item picked up here before its queued note went out gets the pickup note, never \"Not picked up yet\"", async () => {
+    const b = bind();
+    hub.add("hub-picked");
+    await runNetworkBindingPass({ ...deps, reportLimit: 0 }, bindings.get(b.id)!);
+    repo.claim({ qitemId: runs("hub-picked")[0]!.qitemId, destinationSession: "dev-impl@lab" });
+    expect(await pass(b.id)).toMatchObject({ pickupsSent: 1 });
+    expect(hub.items.get("hub-picked")!.notes).toEqual([expect.stringMatching(/^Picked up by the local seat at /)]);
+    await pass(b.id);
+    expect(hub.items.get("hub-picked")!.notes).toHaveLength(1);
   });
 
   it("a long intake leaves reporting its window: what finished here reaches the hub in the same pass", async () => {
