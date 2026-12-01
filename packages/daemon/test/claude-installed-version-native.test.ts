@@ -17,6 +17,7 @@
 import { describe, it, expect, afterAll, beforeAll } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
@@ -41,7 +42,9 @@ const exec = async (cmd: string): Promise<string> => {
 };
 const tmux = (args: string) => exec(`tmux ${args}`);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const TOKEN = "3766c0de-0000-4000-8000-00000000a3e0";
+/** Per run: this file finds and stops its own Claudes by this conversation id, so two runs at once never touch each
+ *  other's. */
+const TOKEN = `3766c0de-0000-4000-8000-${randomBytes(6).toString("hex")}`;
 
 function available(): boolean {
   try {
@@ -224,7 +227,10 @@ describe.runIf(available()).sequential("Claude installed version, native (privat
     if (!sent.ok) throw new Error(sent.message);
     for (let i = 0; i < 200 && claudes().length === 0; i++) await sleep(100); // a new binary's first exec can be slow on macOS
     await sleep(500);
-    expect(claudes(), "one Claude, started in the pane").toHaveLength(1);
+    if (claudes().length !== 1) {
+      const strip = (t: string) => t.replaceAll(root, "<root>");
+      throw new Error(`one Claude, started in the pane: ${JSON.stringify(claudes().map((r) => ({ ...r, args: strip(r.args) })))}; pane: ${strip(await tmux(`capture-pane -p -t ${q(pane)} -S -40`))}`);
+    }
     const [first] = claudes();
 
     // The launch's record, by the startup path's own recorder.
@@ -239,7 +245,9 @@ describe.runIf(available()).sequential("Claude installed version, native (privat
       return { status: res.status, body: await res.json() as Record<string, any> };
     };
     const screen = async () => tmux(`capture-pane -p -t ${q(pane)} -S -300`);
-    return { first: first!, record, post, screen, db, sessionId: session.id };
+    const recordLaunch = (launched: unknown) => (setupApp.startupOrchestrator as unknown as { recordClaudeLaunch(sessionId: string, target: string, cwd: string,
+      launched: unknown): Promise<void> }).recordClaudeLaunch(session.id, pane, work, launched);
+    return { first: first!, record, recordLaunch, post, screen, db, sessionId: session.id, pane, seat, nodeId: node.id, adapter, app: setupApp };
   }
 
   /** Plan, run with its fingerprint (and `restartAnyway` when asked), and the one Claude after. */
@@ -392,6 +400,52 @@ describe.runIf(available()).sequential("Claude installed version, native (privat
     expect(plan.launcher, JSON.stringify(observation)).toMatchObject({ launcher: wrapper, customScript: true });
     expect(observation.wrapperRuns, `the forced relaunch went through the wrapper: ${JSON.stringify(observation)}`).toBe(2);
   }, 90_000);
+
+  it.each([["recorded", true], ["reconstructed", false]] as const)("a kept-pane relaunch (the provider switch) on a native install, its launcher %s, then the launcher repointed: an update, never 'nothing to change'", async (label, recorded) => {
+    const v300 = nodePath.join(native, "versions", "2.1.300");
+    const v301 = nodePath.join(native, "versions", "2.1.301");
+    const link = nodePath.join(nativeBin, "claude");
+    buildStub(v300, "2.1.300");
+    fs.mkdirSync(nativeBin, { recursive: true });
+    repoint(link, v300);
+    const ctx = await setup(`kept-${label}`, { seatPath: `${nativeBin}:${toolBin}:/usr/bin:/bin`, command: "claude" });
+    expect(ctx.record()).toMatchObject({ pid: ctx.first.pid, launcher: link, executable: v300, version: "2.1.300" });
+    if (!recorded) ctx.db.prepare("UPDATE sessions SET claude_launch = NULL WHERE id = ?").run(ctx.sessionId);
+
+    // The kept pane's read of the running Claude, by the restore path's own reader, before the takeover ends it.
+    const continuation = await (ctx.app.restoreOrchestrator as unknown as { claudeContinuationExecutable(pane: string, keepLaunch: boolean,
+      session: string, nodeId: string): Promise<{ executable: string; launcher?: { path: string; how: string; reconstructed: boolean } } | undefined> })
+      .claudeContinuationExecutable(ctx.pane, false, ctx.seat, ctx.nodeId);
+    expect(continuation, "the running Claude's resolved file, with the installation's launcher carried forward").toMatchObject({ executable: v300,
+      launcher: recorded ? { path: link, reconstructed: false } : { path: link, reconstructed: true, how: expect.stringContaining("reconstructed when the pane was kept") } });
+
+    // The takeover stops the running Claude and keeps the pane's shell; the real adapter relaunches in it with what the
+    // kept pane hands it (the resolved file as the executable, the launcher carried forward), and startup records it.
+    process.kill(ctx.first.pid, "SIGTERM");
+    for (let i = 0; i < 50 && claudes().length > 0; i++) await sleep(100);
+    expect(claudes()).toEqual([]);
+    await sleep(500);
+    const launched = await ctx.adapter.launchHarness({ nodeId: ctx.nodeId, tmuxSession: ctx.seat, tmuxPane: ctx.pane, cwd: work,
+      claudeExecutable: continuation!.executable, claudeLauncher: continuation!.launcher } as never, { name: ctx.seat, resumeToken: TOKEN });
+    expect(launched, JSON.stringify(launched)).toMatchObject({ ok: true, launchedExecutable: { path: v300, launcher: link } });
+    for (let i = 0; i < 200 && claudes().length === 0; i++) await sleep(100);
+    await sleep(500);
+    const relaunched = claudes();
+    expect(relaunched.map((row) => row.args.split(" ")[0]), "the kept pane relaunched the running file").toEqual([v300]);
+    await ctx.recordLaunch((launched as { launchedExecutable: unknown }).launchedExecutable);
+    expect(ctx.record(), "the relaunch's record names the launcher, never the file it runs").toMatchObject({ pid: relaunched[0]!.pid, launcher: link,
+      executable: v300, version: "2.1.300", ...(recorded ? {} : { launcherReconstructed: true }) });
+
+    // The installation updates: the launcher now selects 2.1.301, and 2.1.300's file stays.
+    buildStub(v301, "2.1.301");
+    repoint(link, v301);
+    const { plan, run } = await restart(ctx.post);
+    expect(plan, JSON.stringify(plan)).toMatchObject({ launcher: { launcher: link, retained: recorded, target: v301 },
+      versions: { runningBefore: { value: "2.1.300" }, target: { executable: v301, value: "2.1.301" } }, change: { applies: true } });
+    expect(plan.change.reasons.join(" | ")).toContain("2.1.300 → 2.1.301");
+    expect(run, JSON.stringify(run)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { value: "2.1.301" } } });
+    expect(argsOf(run.newProcess.pid)!.startsWith(`${v301} `)).toBe(true);
+  }, 120_000);
 
   it("an unreadable --version, at the launch or now: unknown, never 'nothing to change', and the restart goes ahead", async () => {
     const v300 = nodePath.join(native, "versions", "2.1.300");

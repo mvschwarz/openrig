@@ -10,7 +10,7 @@
 import { describe, it, expect, afterAll, beforeAll } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
@@ -41,7 +41,9 @@ const exec = async (cmd: string): Promise<string> => {
 };
 const tmux = (args: string) => exec(`tmux ${args}`);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const TOKEN = "3766c0de-0000-4000-8000-0000000f0e2c";
+// Per run: the harness finds (and kills) its stubs by `--resume <TOKEN>` across the machine's process table, so a fixed
+// token would let concurrent runs see and kill each other's.
+const TOKEN = randomUUID();
 const HOOK_TOKEN = randomBytes(24).toString("hex");
 
 const daemonDir = nodePath.resolve(import.meta.dirname, "..");

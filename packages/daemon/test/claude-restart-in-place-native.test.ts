@@ -12,6 +12,7 @@
 // Two harder stubs: a launcher shim (`claude` spawns a node-like Claude running …/claude-code/cli.js, and exits on TERM
 // without passing it on, while that Claude ignores TERM and HUP), and a Claude that ignores TERM while the harness
 // withholds the restart's KILL at the tmux adapter (no process can ignore KILL; that stands in for one that survives it).
+import { randomUUID } from "node:crypto";
 import { describe, it, expect, afterAll } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -40,9 +41,11 @@ const exec = async (cmd: string): Promise<string> => {
 };
 const tmux = (args: string) => exec(`tmux ${args}`);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const TOKEN = "3766c0de-0000-4000-8000-00000000c1a0";
+// Per run: the harness finds (and kills) its stubs by `--resume <TOKEN>` across the machine's process table, so a fixed
+// token would let concurrent runs see and kill each other's.
+const TOKEN = randomUUID();
 /** The conversation a recorded rotation started from: the running Claude names it, the seat stores TOKEN. */
-const OLD = "3766c0de-0000-4000-8000-0000000001d0";
+const OLD = randomUUID();
 /** A person's own settings on the running launch (no spaces, so ps shows it as one word); the restart keeps it. */
 const CUSTOM_SETTINGS = '{"includeCoAuthoredBy":false}';
 
