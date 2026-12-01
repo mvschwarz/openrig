@@ -179,14 +179,14 @@ function intendedActionFor(
   if (!occupant && absentHistory.stoppedCurrent) {
     return { intendedAction: "awaiting-decision", reason: stoppedSnapshotReason(absentHistory.logicalId, absentHistory.rigName) };
   }
-  // No occupant, but an earlier one left a resume token: apply stops for the same decision.
-  if (!occupant && absentHistory.row) {
+  const policy = effectiveRestorePolicy(seat, occupant?.restorePolicy);
+  // No occupant, but resumable history: apply stops for the same decision.
+  if (!occupant && absentHistory.row && (seat.declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible") {
     return {
       intendedAction: "awaiting-decision",
       reason: absentSeatResumeHistoryError(absentHistory.logicalId, absentHistory.row.resumeType, absentHistory.rigName),
     };
   }
-  const policy = effectiveRestorePolicy(seat, occupant?.restorePolicy);
   // As apply: a launch-only community harness (its preset declares no resume) forecasts a decision, not a resume.
   // The snapshot's saved runtime, as apply reads it.
   const savedRuntime = seat.savedRuntime ?? seat.currentRuntime;
@@ -351,6 +351,7 @@ export function buildRestorePlanPreview(
       : null;
     // The runtimes and recorded sessions restore reads the seat's policy through: the snapshot's own node, else the live one.
     const seat: RestoreSeatFacts = {
+      declaredRestorePolicy: node.restorePolicy ?? snapshot?.data.nodes?.find(saved => saved.logicalId === node.logicalId)?.restorePolicy,
       savedRuntime: snapshot?.data.nodes?.find(saved => saved.logicalId === node.logicalId)?.runtime ?? node.runtime,
       currentRuntime: node.runtime,
       recordedSessions: sessionRows.filter((row) => row.nodeId === savedNodeId),
@@ -364,7 +365,7 @@ export function buildRestorePlanPreview(
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
         resolution.kind === "ambiguous" ? resolution : null, freshRequested, seat,
-        { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId), stoppedCurrent });
+        { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId, seat.declaredRestorePolicy), stoppedCurrent });
     // OPR.0.4.3.20 FR-6 — per-seat token state (read-only), derived from the
     // RESOLVED occupant only — never from a historical row.
     const occupant = resolution.kind === "resolved" ? resolution.session : null;
@@ -383,7 +384,8 @@ export function buildRestorePlanPreview(
       // silent); runtime mismatches and broken relations cannot be resolved
       // by a fresh request, so --fresh must not be suggested as their remedy.
       // A terminal has no token to find and relaunches fresh on its own.
-      freshRequired: attached || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat),
+      freshRequired: attached || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat)
+        && effectiveRestorePolicy(seat, occupant?.restorePolicy) === "resume_if_possible",
       ...(runtimePrompt ? { runtimePrompt } : {}),
       ...(permissionOf && !attached ? { permission: permissionOf(restorePermissionSeat(rig.rig.name, node, snapshot, savedNodeId)) } : {}),
     };

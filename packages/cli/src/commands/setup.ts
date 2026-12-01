@@ -847,8 +847,10 @@ function buildDefaultDoctorDeps(setupDeps: SetupDeps): DoctorDeps {
 export function goldenPathNextSteps(): string[] {
   return [
     "Finish installing (full reference: rig context get reference/getting-started.md). Once setup has applied, steps 2 to 5 are",
-    "  part of the install, not extras: do them without stopping to ask whether to go on",
+    "  part of the install, not extras: do them without stopping to ask whether to go on. Step 1's plugin offer is the exception: wait for its answer",
     "  1. Check only selected logins: claude auth status or codex login status; one working provider is enough",
+    "     Installing agent: then offer this app's openrig plugin as its own question, and wait for the answer before step 2,",
+    "     unless the app already has it. It brings the team's questions into this conversation; the rigs skill's step 1 has its words and activation",
     "  2. rig daemon start                 If stopped. Starting OpenRig finishes the install; it is not a step beyond setup",
     "     A fresh instance also starts the kernel, including operator and advisor",
     "     The kernel is part of installation. Keep it for normal setup; --no-kernel is for automation or when requested",
@@ -900,8 +902,8 @@ export function goldenPathNextSteps(): string[] {
  * line and the permission menu, because an agent may read only the end of setup's output (`rig setup | tail -40`). */
 export function installingAgentReminderLines(): string[] {
   return [
-    "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one. If your skill tool doesn't",
-    "  list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
+    "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one, and step 1's plugin offer waits for an answer.",
+    "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }
 

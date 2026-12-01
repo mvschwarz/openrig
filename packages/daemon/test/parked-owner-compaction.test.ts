@@ -1,6 +1,6 @@
 // The real managed-compaction state, parked-owner policy, queue and watchdog engine;
 // recording transport only. No tmux server or native Claude Code is exercised.
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +13,9 @@ import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.j
 import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
 import { ClaudeCompactionEnforcer } from "../src/domain/claude-compaction-enforcer.js";
+import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
+import { COMPACTION_RESTORE_GRACE_MINUTES } from "../src/domain/queue-pickup.js";
+import { ViewProjector } from "../src/domain/view-projector.js";
 import type { SessionTransport } from "../src/domain/session-transport.js";
 import {
   makeParkedOwnerConsumerPolicy, makeRigAnchor, RESERVE_PREFIX,
@@ -86,7 +89,11 @@ async function fixture() {
     expect(writes.some(text => text.startsWith("/compact"))).toBe(true);
   };
   const drain = () => e.drainPendingPostCompactStage(high);
-  return { e, rows, jobs, job, deliveries, tick, reserveNotes, compact, drain, qitem,
+  const pickupCompaction = (session: string) => e.pickupCompaction(session);
+  rows.attachCompactionReader(pickupCompaction);
+  const views = new ViewProjector(db, bus);
+  views.setExecutionDeps({ db, slicesRoot: () => null, pickupCompaction });
+  return { e, home, rows, views, jobs, job, deliveries, tick, reserveNotes, compact, drain, qitem,
     addOtherSeat: async () => { seats.push(await addSeat("z-reviewer@demo")); },
   };
 }
@@ -172,8 +179,41 @@ it("#2661 (c): postCompactStageOwedSince is the /compact's clock while a stage i
   expect(f.e.postCompactStageOwedSince(seat)).toBeNull();
 });
 
-it("#2661 (c): startup gives the queue pickup and the execution view the same late-bound enforcer's restore clock", () => {
-  const source = readFileSync(new URL("../src/startup.ts", import.meta.url), "utf8");
-  expect(source).toMatch(/queueRepoInstance\.attachCompactionReader\(\(session\) => \{\s*const since = deps\.compactionEnforcer\?\.postCompactStageOwedSince\(physicalSessionName\(db, session\)\);/);
-  expect(source).toMatch(/compactionOwedSince: \(session\) => \{\s*const since = deps\.compactionEnforcer\?\.postCompactStageOwedSince\(physicalSessionName\(db, session\)\);/);
+it.each(["cancel", "replace occupant", "expire", "require input"])("the stuck sweep grants bounded grace during live preparation and detects the stall after %s", async (end) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const start = Date.now();
+    const f = await fixture();
+    expect(await f.e.maybeAutoCompact({ ...high, cwd: f.home })).toMatchObject({ triggered: true });
+    expect(f.e.observedCompaction(seat)?.stage).toBe("preparing");
+    expect(f.e.hasPendingPostCompactStage(seat)).toBe(false);
+    const sweep = () => runStuckSweep({ db: f.rows.db, queueRepo: f.rows, log: () => {} });
+    vi.setSystemTime(start + 4 * 60_000);
+    const pickup = f.rows.getById(f.qitem)?.pickup;
+    expect(pickup).toMatchObject({ state: "working", grace: "compaction-preparing" });
+    expect(f.views.show("pickup").rows).toContainEqual(expect.objectContaining({
+      qitem_id: f.qitem, pickup_state: "working", pickup_evidence: pickup?.evidence,
+    }));
+    const during = await sweep();
+    expect(during.error).toBeUndefined();
+    expect(during.findings).not.toContainEqual(expect.objectContaining({ qitemId: f.qitem, kind: "stalled-after-claim" }));
+
+    if (end === "cancel") f.e.cancelPreparation(seat);
+    if (end === "replace occupant") f.e.invalidateOccupant(seat);
+    if (end === "require input") f.rows.attachActivityReader(() => ({
+      activity: "idle-at-prompt", needsInput: { count: 1, reason: "permission_prompt" }, decidedBy: "self-report", backgroundWork: null,
+    }));
+    if (end === "expire") {
+      vi.setSystemTime(start + COMPACTION_RESTORE_GRACE_MINUTES * 60_000);
+      expect(f.rows.getById(f.qitem)?.pickup?.grace).toBe("compaction-preparing");
+      vi.setSystemTime(Date.now() + 1);
+    }
+    expect(f.rows.getById(f.qitem)).toMatchObject({
+      state: "in-progress", pickup: { state: end === "require input" ? "needs-input" : "stalled-after-claim" },
+    });
+    const after = await sweep();
+    expect(after.findings).toContainEqual(expect.objectContaining({ qitemId: f.qitem, kind: "stalled-after-claim", action: "created" }));
+  } finally {
+    vi.useRealTimers();
+  }
 });

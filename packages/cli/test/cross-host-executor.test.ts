@@ -188,6 +188,21 @@ describe("runCrossHostCommand", () => {
     expect(line.indexOf("OPENRIG_SESSION_NAME=")).toBeLessThan(line.indexOf("send")); // env precedes the command
   });
 
+  // A relayed `rig send` for a caller on this host: the remote CLI tells its daemon, whose receipt is printed back here.
+  it("prefixes OPENRIG_SEND_FROM_ANOTHER_HOST=1 into the sh -lc line after any origin, through the same quoting", async () => {
+    const triple = "dev50@v-rig@origin-host";
+    const argv = ["rig", "send", "dev-impl@rig", "hi"];
+    for (const [opts, inner] of [
+      [{ fromAnotherHost: true }, `OPENRIG_SEND_FROM_ANOTHER_HOST=1 ${argv.map(shellQuote).join(" ")}`],
+      [{ fromAnotherHost: true, originTriple: triple }, `OPENRIG_SESSION_NAME=${shellQuote(triple)} OPENRIG_SEND_FROM_ANOTHER_HOST=1 ${argv.map(shellQuote).join(" ")}`],
+    ] as const) {
+      const capture: { command?: string; args?: readonly string[] } = {};
+      const spawn = mockSpawnFor({ exitCode: 0, stdout: "ok\n", capture });
+      await runCrossHostCommand(HOST, argv, { spawn, ...opts });
+      expect(String(capture.args?.[capture.args.length - 1] ?? "")).toBe(`sh -lc ${shellQuote(inner)}`);
+    }
+  });
+
   it("A2 — NO originTriple ⇒ NO env prefix (backward-compatible; the local/no-origin path is byte-unchanged)", async () => {
     const capture: { command?: string; args?: readonly string[] } = {};
     const spawn = mockSpawnFor({ exitCode: 0, stdout: "ok\n", capture });

@@ -12,30 +12,46 @@ vi.mock("../src/daemon-lifecycle.js", async importOriginal => ({
 const pane = (name: string, host?: string) => ({ seat: `${name}@demo`, paneCommand: `tmux -S '/tmp/rig socket' attach -r -t '=${name}@demo'`, host });
 const command = (name: string) => `exec /usr/bin/env -u TMUX -u TMUX_PANE ${pane(name).paneCommand}`;
 const workspaceId = "repo::/work/project";
+const originHandle = "term_caller";
 const localView = [[pane("a"), pane("b"), pane("c"), pane("d")]];
 
 interface Options {
-  pages?: typeof localView; host?: string; baseUrl?: string; local?: boolean; env?: NodeJS.ProcessEnv;
-  id?: string; cwdWorkspaceId?: string; noWorkspace?: boolean; noIdentity?: boolean; noDesktop?: boolean; splitTimeout?: boolean; switchRuntime?: boolean;
+  pages?: typeof localView; planId?: string | null; laterPlanId?: string | null;
+  host?: string; baseUrl?: string; local?: boolean; env?: NodeJS.ProcessEnv;
+  id?: string; cwdWorkspaceId?: string; noWorkspace?: boolean; noIdentity?: boolean; noDesktop?: boolean;
+  createTimeout?: boolean; splitTimeout?: boolean; switchRuntime?: boolean;
   disconnected?: boolean; remount?: boolean; platform?: OrcaDeps["platform"];
-  noRuntimeIdentity?: boolean; missingCommand?: "create" | "show" | "split";
+  noRuntimeIdentity?: boolean; missingCommand?: "create" | "show" | "split" | "switch";
+  origin?: "other-workspace" | "replaced" | "runtime-changed";
+  reuseOriginTab?: boolean; reuseNewTab?: boolean; disconnectedHandle?: string;
+  recheckedPane?: { handle: string; change: "disconnected" | "replaced" };
+  navigation?: "not-navigated" | "wrong-tab" | "runtime-changed" | "timeout";
   localSelector?: "missing-from-help" | "status-rejects" | "workspace-rejects";
 }
 
-function fixture({ pages = localView, host = "local", baseUrl = "http://localhost:7433", local = true,
-  env = { ORCA_WORKTREE_ID: workspaceId, ORCA_CLI_COMMAND: "/Applications/Orca Dev.app/bin/orca", ORCA_USER_DATA_PATH: "/profiles/dev" },
-  id = workspaceId, cwdWorkspaceId = id, noWorkspace = false, noIdentity = false, noDesktop = false, splitTimeout = false, switchRuntime = false,
+function fixture({ pages = localView, planId = "fresh", laterPlanId, host = "local", baseUrl = "http://localhost:7433", local = true,
+  env = { ORCA_WORKTREE_ID: workspaceId, ORCA_TERMINAL_HANDLE: originHandle, TERM_PROGRAM: "Orca",
+    ORCA_CLI_COMMAND: "/Applications/Orca Dev.app/bin/orca", ORCA_USER_DATA_PATH: "/profiles/dev" },
+  id = workspaceId, cwdWorkspaceId = id, noWorkspace = false, noIdentity = false, noDesktop = false,
+  createTimeout = false, splitTimeout = false, switchRuntime = false,
   disconnected = false, remount = false, platform = "darwin", noRuntimeIdentity = false, missingCommand, localSelector,
+  origin, reuseOriginTab = false, reuseNewTab = false, disconnectedHandle, recheckedPane, navigation,
 }: Options = {}) {
   const absent = [{ seat: "stopped@demo", host: null, reason: "stopped" }];
-  const get = vi.fn(async () => ({ status: 200, data: {
-    composed: { pages, absent, degraded: [{ seat: "http@demo", host: "http", reason: "requires SSH" }] },
-  } }));
+  let previewReads = 0;
+  const get = vi.fn(async (_path: string, _options?: unknown) => {
+    const currentPlan = ++previewReads > 1 && laterPlanId !== undefined ? laterPlanId : planId;
+    return { status: 200, data: {
+      ...(currentPlan === null ? {} : { planId: currentPlan }),
+      composed: { pages, absent, degraded: [{ seat: "http@demo", host: "http", reason: "requires SSH" }] },
+    } };
+  });
   const isLocalInstance = vi.fn(async () => local);
   const client = { baseUrl, get, isLocalInstance } as unknown as DaemonClient;
   let tab = 0;
   let count = 0;
-  let showedFirstPane = false;
+  const paneReads = new Map<string, number>();
+  let originReads = 0;
   const handles = new Map<string, string>();
   const exec = vi.fn(async (_file: string, args: string[]) => {
     function reply(result: unknown, runtimeId = "orca-dev-runtime") { return JSON.stringify({ ok: true, result, _meta: { runtimeId } }); }
@@ -55,7 +71,8 @@ function fixture({ pages = localView, host = "local", baseUrl = "http://localhos
         create: "--worktree <selector> --title <name> --command <text>",
         split: "--terminal <handle> --direction <direction> --command <text>",
         show: "--terminal <handle>",
-      }[verb as "create" | "split" | "show"];
+        switch: "--terminal <handle>",
+      }[verb as "create" | "split" | "show" | "switch"];
       if (!usage) throw new Error(`unexpected help command: ${verb}`);
       return verb === missingCommand ? "Usage: orca terminal --help" : `Usage: orca terminal ${verb} ${usage} --json\n  --environment <selector> Local or paired Orca runtime\n`;
     }
@@ -70,19 +87,35 @@ function fixture({ pages = localView, host = "local", baseUrl = "http://localhos
     }
     if (verb === "create" || verb === "split") {
       if (verb === "create") tab++;
-      if (verb === "split" && splitTimeout) throw new Error("timed out after submission");
+      if ((verb === "create" && createTimeout) || (verb === "split" && splitTimeout)) throw new Error("timed out after submission");
       const handle = `term_${++count}`;
-      const tabId = `tab-${tab}`;
+      const tabId = reuseOriginTab ? "tab-caller" : `tab-${reuseNewTab ? 1 : tab}`;
       handles.set(handle, tabId);
       return reply(verb === "create" ? { terminal: { handle, tabId, worktreeId: id, executionHostId: host, hostPlatform: platform } } : { split: { handle, tabId } },
         verb === "split" && switchRuntime ? "other-runtime" : undefined);
     }
     if (verb === "show") {
       const handle = args[3]!;
-      const orphaned = disconnected || (remount && handle === "term_1" && !showedFirstPane);
-      if (handle === "term_1") showedFirstPane = true;
+      if (handle === originHandle) {
+        originReads++;
+        return reply({ terminal: { handle, tabId: "tab-caller", worktreeId: origin === "other-workspace" ? "folder:unrelated" : id,
+          connected: true, orphaned: false, executionHostId: host, incarnationId: origin === "replaced" && originReads > 1 ? "replaced" : "caller" } },
+        origin === "runtime-changed" ? "other-runtime" : undefined);
+      }
+      const reads = paneReads.get(handle) ?? 0;
+      paneReads.set(handle, reads + 1);
+      const change = reads > 0 && handle === recheckedPane?.handle ? recheckedPane.change : undefined;
+      const lost = disconnected || handle === disconnectedHandle || change === "disconnected";
+      const orphaned = lost || (remount && handle === "term_1" && reads === 0);
       return reply({ terminal: { handle, tabId: handles.get(handle), worktreeId: id,
-        connected: !disconnected, orphaned, executionHostId: host, preview: "never print terminal output" } });
+        connected: !lost, orphaned, executionHostId: host, incarnationId: `${change === "replaced" ? "new" : "original"}-${handle}`,
+        preview: "never print terminal output" } });
+    }
+    if (verb === "switch") {
+      if (navigation === "timeout") throw new Error("timed out after submission");
+      const handle = args[3]!;
+      return reply({ focus: { handle, tabId: navigation === "wrong-tab" ? "tab-unrelated" : handles.get(handle), worktreeId: id,
+        navigated: navigation !== "not-navigated" } }, navigation === "runtime-changed" ? "other-runtime" : undefined);
     }
     throw new Error(`unexpected Orca method: ${group} ${verb}`);
   });
@@ -90,7 +123,8 @@ function fixture({ pages = localView, host = "local", baseUrl = "http://localhos
   const commands = () => exec.mock.calls.map(([, argv]) => argv);
   const workspaceLookup = () => commands().find(([group, verb]) => group === "worktree" && verb === "show");
   const mutations = () => commands().filter(([, command, option]) => option !== "--help" && (command === "create" || command === "split"));
-  return { client, get, isLocalInstance, deps, exec, commands, workspaceLookup, mutations, absent };
+  const switches = () => commands().filter(([, verb, flag]) => verb === "switch" && flag === "--terminal");
+  return { client, get, isLocalInstance, deps, exec, commands, workspaceLookup, mutations, switches, absent };
 }
 
 const originalExitCode = process.exitCode;
@@ -106,11 +140,14 @@ describe("openOrcaView", () => {
     expect(f.exec.mock.calls.every(([file]) => file === f.deps.env.ORCA_CLI_COMMAND)).toBe(true);
     expect(f.commands().filter(argv => !argv.includes("--help")).every(argv => argv.slice(-3).join(" ") === "--environment local --json")).toBe(true);
     expect(f.workspaceLookup()?.slice(0, 4)).toEqual(["worktree", "show", "--worktree", `id:${workspaceId}`]);
+    expect(f.commands().some(([, verb]) => verb === "switch")).toBe(false);
+    expect(f.get).toHaveBeenCalledOnce();
+    // Reproduce the preview's A/B over C/D: C below A, B to the right of A, D to the right of C.
     expect(f.mutations().map(argv => argv.slice(0, -3))).toEqual([
       ["terminal", "create", "--worktree", "identity:identity-key", "--title", "OpenRig: rig:demo", "--command", command("a")],
-      ["terminal", "split", "--terminal", "term_1", "--direction", "vertical", "--command", command("c")],
-      ["terminal", "split", "--terminal", "term_1", "--direction", "horizontal", "--command", command("b")],
-      ["terminal", "split", "--terminal", "term_2", "--direction", "horizontal", "--command", command("d")],
+      ["terminal", "split", "--terminal", "term_1", "--direction", "horizontal", "--command", command("c")],
+      ["terminal", "split", "--terminal", "term_1", "--direction", "vertical", "--command", command("b")],
+      ["terminal", "split", "--terminal", "term_2", "--direction", "vertical", "--command", command("d")],
     ]);
   });
 
@@ -191,6 +228,126 @@ describe("openOrcaView", () => {
   });
 });
 
+describe("Orca tab reveal", () => {
+  const reveal = (f: ReturnType<typeof fixture>) => openOrcaView(f.client, "demo", undefined, f.deps, "fresh", true);
+
+  it("reconfirms the plan, caller and every local pane before switching once to the first new tab", async () => {
+    const writable = { ...pane("b"), paneCommand: pane("b").paneCommand.replace("attach -r", "attach") };
+    const f = fixture({ pages: [[pane("remote-only", "other")], [pane("a"), writable], [pane("c")]] });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: true, opened: ["a@demo", "b@demo", "c@demo"], pages: 2,
+      workspaceId, orcaFocus: { state: "confirmed" } });
+    expect(f.get).toHaveBeenCalledTimes(2);
+    expect(f.get.mock.calls[0]).toEqual(f.get.mock.calls[1]);
+    expect(f.mutations()[0]).toContain(command("a"));
+    expect(f.mutations()[1]).toContain(`exec /usr/bin/env -u TMUX -u TMUX_PANE ${writable.paneCommand}`);
+    expect(f.commands().filter(([group, , flag]) => group === "terminal" && flag !== "--help")
+      .map(([, verb, , target]) => [verb, target])).toEqual([
+      ["show", originHandle], ["create", "identity:identity-key"], ["split", "term_1"], ["show", "term_1"], ["show", "term_2"],
+      ["create", "identity:identity-key"], ["show", "term_3"], ["show", "term_2"], ["show", "term_3"], ["show", "term_1"],
+      ["show", originHandle], ["switch", "term_1"],
+    ]);
+    expect(f.switches()).toEqual([["terminal", "switch", "--terminal", "term_1", "--environment", "local", "--json"]]);
+  });
+
+  it.each([
+    [{ missingCommand: "switch" }, "did not confirm local terminal switch support"],
+    [{ origin: "other-workspace" }, "calling Orca terminal could not be confirmed"],
+    [{ origin: "replaced" }, "calling Orca terminal was no longer confirmed"],
+    [{ disconnectedHandle: "term_2" }, "Not all planned local panes could be confirmed"],
+    [{ splitTimeout: true }, "Not all planned local panes could be confirmed"],
+  ] as const)("preserves placement without switching when verification is not sufficient (%j)", async (options, reason) => {
+    const f = fixture({ ...options, pages: [[pane("first"), pane("second")]] });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: true, opened: expect.arrayContaining(["first@demo"]),
+      orcaFocus: { state: "skipped", reason: expect.stringContaining(reason) } });
+    expect(f.mutations()).toHaveLength(2);
+    expect(f.switches()).toEqual([]);
+  });
+
+  it("does not create more pages after a pane remains unconfirmed, but accounts for already created panes", async () => {
+    const f = fixture({ pages: [[pane("a"), pane("b")], [pane("c")]], disconnectedHandle: "term_1" });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: true, opened: ["b@demo"], pages: 1,
+      degraded: [expect.objectContaining({ seat: "http@demo" }), expect.objectContaining({ seat: "a@demo", code: "pane_unconfirmed" }),
+        expect.objectContaining({ seat: "c@demo", reason: expect.stringContaining("Not attempted") })],
+      orcaFocus: { state: "skipped" } });
+    expect(f.mutations().map(([, verb]) => verb)).toEqual(["create", "split"]);
+    expect(f.switches()).toEqual([]);
+  });
+
+  it("keeps ordinary CLI behavior after a pane connection cannot be confirmed", async () => {
+    const f = fixture({ pages: [[pane("a")], [pane("b")]], disconnectedHandle: "term_1" });
+    const result = await openOrcaView(f.client, "demo", undefined, f.deps);
+    expect(result).toMatchObject({ ok: true, opened: ["b@demo"], pages: 1 });
+    expect(result).not.toHaveProperty("orcaFocus");
+    expect(f.mutations().map(([, verb]) => verb)).toEqual(["create", "create"]);
+  });
+
+  it.each([
+    { handle: "term_1", change: "disconnected", seat: "a@demo", opened: ["b@demo", "c@demo"], pages: 2 },
+    { handle: "term_2", change: "replaced", seat: "b@demo", opened: ["a@demo", "c@demo"], pages: 2 },
+    { handle: "term_3", change: "disconnected", seat: "c@demo", opened: ["a@demo", "b@demo"], pages: 1 },
+  ] as const)("does not focus if a previously confirmed pane is $change: $handle", async ({ handle, change, seat, opened, pages }) => {
+    const f = fixture({ pages: [[pane("a"), pane("b")], [pane("c")]], recheckedPane: { handle, change } });
+    const result = await reveal(f);
+    expect(result).toMatchObject({ ok: true, opened, pages, workspaceId,
+      orcaFocus: { state: "skipped", reason: expect.stringContaining("could be reconfirmed") } });
+    expect(result.degraded).toContainEqual(expect.objectContaining({ seat, code: "pane_unconfirmed" }));
+    expect(f.mutations().map(([, verb]) => verb)).toEqual(["create", "split", "create"]);
+    expect(f.switches()).toEqual([]);
+  });
+
+  it.each(["changed", null])("keeps tabs without switching if the plan changes or is missing after opening (%s)", async laterPlanId => {
+    const f = fixture({ pages: [[pane("only")]], laterPlanId });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: true, opened: ["only@demo"], pages: 1,
+      orcaFocus: { state: "skipped", reason: expect.stringContaining("preview plan changed or could not be reconfirmed") } });
+    expect(f.mutations()).toHaveLength(1);
+    expect(f.switches()).toEqual([]);
+  });
+
+  it("does not retry an ambiguous create or create the next tab", async () => {
+    const f = fixture({ pages: [[pane("a"), pane("b")], [pane("c")]], createTimeout: true });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: false, code: "orca_outcome_unknown", opened: [], pages: 0, workspaceId,
+      orcaFocus: { state: "skipped" }, notes: [expect.stringContaining("No command was retried")] });
+    expect(f.mutations().map(([, verb]) => verb)).toEqual(["create"]);
+    expect(f.switches()).toEqual([]);
+  });
+
+  it("does not treat a reused tab as a new page or switch tabs", async () => {
+    const f = fixture({ pages: [[pane("a")], [pane("b")], [pane("c")]], reuseNewTab: true });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: true, opened: ["a@demo"], pages: 1, orcaFocus: { state: "skipped" } });
+    expect(f.mutations().map(([, verb]) => verb)).toEqual(["create", "create"]);
+    expect(f.switches()).toEqual([]);
+  });
+
+  it("stops before creating when the origin lookup changes runtimes", async () => {
+    const f = fixture({ origin: "runtime-changed" });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: false, code: "orca_workspace_unavailable" });
+    expect(f.mutations()).toEqual([]);
+    expect(f.switches()).toEqual([]);
+  });
+
+  it("never splits or switches if the create receipt names the calling tab", async () => {
+    const f = fixture({ reuseOriginTab: true });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: false, opened: [] });
+    expect(f.mutations().map(([, op]) => op)).toEqual(["create"]);
+    expect(f.switches()).toEqual([]);
+  });
+
+  it.each(["not-navigated", "wrong-tab", "runtime-changed", "timeout"] as const)("reports %s without retrying a switch or dropping the open result", async navigation => {
+    const f = fixture({ navigation, pages: [[pane("only")]] });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: true, opened: ["only@demo"],
+      orcaFocus: { state: "unconfirmed", reason: expect.stringContaining("no switch was retried") } });
+    expect(f.switches()).toHaveLength(1);
+    expect(f.mutations()).toHaveLength(1);
+  });
+
+  it.each([{}, { TMUX: "/tmp/socket,1,0" }, { TMUX_PANE: "%1" }])("refuses navigation without direct Orca terminal markers (%j)", async extra => {
+    const f = fixture({ env: { ORCA_WORKTREE_ID: workspaceId, ...(Object.keys(extra).length ? { ORCA_TERMINAL_HANDLE: originHandle, TERM_PROGRAM: "Orca", ...extra } : {}) } });
+    await expect(reveal(f)).resolves.toMatchObject({ ok: false, code: "invalid_arguments" });
+    expect(f.get).not.toHaveBeenCalled();
+    expect(f.exec).not.toHaveBeenCalled();
+  });
+});
+
 describe("Orca provider preflight", () => {
   it.each(["linux", "win32"] as const)("does not run Orca or contact the daemon on %s", async platform => {
     const f = fixture({ platform });
@@ -254,7 +411,39 @@ describe("rig terminal open --provider orca", () => {
     expect(f.workspaceLookup()?.[3]).toBe("path:/work/project");
   });
 
-  it.each([["demo", "--window"], ["demo", "--follow"], ["demo", "--expected-plan", "old"], ["--all"]])("rejects unsupported combinations before reading or changing Orca (%s)", async (...args) => {
+  it("opens when the expected plan matches the current daemon preview", async () => {
+    const f = fixture();
+    await expect(cli(f)("demo", "--provider", "orca", "--expected-plan", "fresh")).resolves.toMatchObject({ provider: "orca", ok: true });
+    expect(f.mutations()).toHaveLength(4);
+  });
+
+  it("requests navigation only with the explicit TUI flag", async () => {
+    const f = fixture({ pages: [[pane("only")]] });
+    await expect(cli(f)("demo", "--provider", "orca", "--orca-reveal", "--expected-plan", "fresh")).resolves.toMatchObject({
+      ok: true, orcaFocus: { state: "confirmed" },
+    });
+    expect(f.switches()).toHaveLength(1);
+  });
+
+  it.each([
+    ["--provider", "orca"],
+    ["--provider", "herdr", "--expected-plan", "fresh"],
+    ["--provider", "orca", "--expected-plan", "fresh", "--orca-workspace", "path:/work/project"],
+  ])("refuses reveal with incompatible or incomplete options (%s)", async (...args) => {
+    const f = fixture();
+    await expect(cli(f)("demo", ...args, "--orca-reveal")).resolves.toMatchObject({ ok: false, code: "invalid_arguments" });
+    expect(f.get).not.toHaveBeenCalled();
+    expect(f.exec).not.toHaveBeenCalled();
+  });
+
+  it.each(["changed", null])("rejects stale or unconfirmed preview plans before calling Orca (daemon plan: %s)", async planId => {
+    const f = fixture({ planId });
+    await expect(cli(f)("demo", "--provider", "orca", "--orca-reveal", "--expected-plan", "fresh")).resolves.toMatchObject({ provider: "orca", ok: false, code: "preview_changed", opened: [] });
+    expect(f.get).toHaveBeenCalledOnce();
+    expect(f.exec).not.toHaveBeenCalled();
+  });
+
+  it.each([["demo", "--window"], ["demo", "--follow"], ["--all"]])("rejects unsupported combinations before reading or changing Orca (%s)", async (...args) => {
     const f = fixture();
     await expect(cli(f)(...args, "--provider", "orca")).resolves.toMatchObject({ provider: "orca", ok: false });
     expect(f.get).not.toHaveBeenCalled();

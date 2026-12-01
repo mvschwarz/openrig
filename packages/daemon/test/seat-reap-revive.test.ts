@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { fixture } from "./seat-reaper-fixture.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
@@ -49,6 +49,49 @@ function wiring(f: ReturnType<typeof fixture>, processState: "gone" | "unknown" 
     inPlaceRestartTiming: { timeoutMs: 100, sleep: async () => {} } });
   return { guard, lifecycle, tmux, paneExited: () => dead };
 }
+
+it.each(["relaunch_fresh", "resume_if_possible"])("reaper standby honors declared policy over legacy session %s", async policy => {
+  const f = fixture(); f.db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = 'a'").run(policy);
+  const { guard, lifecycle, paneExited } = wiring(f); let at = 0;
+  const service = new SeatReaperService({ ...f.deps, guard, lifecycle, now: () => at });
+  for (let i = 0; i <= 60; i++) { at += 60_000; await service.tick(); }
+  expect(paneExited()).toBe(policy === "resume_if_possible");
+  expect(f.bus.replayAll(0).filter(e => e.type === "session.stopped")).toHaveLength(policy === "resume_if_possible" ? 1 : 0);
+});
+
+it.each([
+  ["relaunch_fresh", "resume_if_possible"], ["checkpoint_only", "resume_if_possible"], [null, "relaunch_fresh"],
+])("non-resume idle seats are ineligible without capture or failed passes (node=%s, session=%s)", async (policy, sessionPolicy) => {
+  const f = fixture(); const { guard, lifecycle } = wiring(f);
+  f.db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = 'a'").run(policy);
+  f.db.prepare("UPDATE sessions SET restore_policy = ? WHERE id = 's'").run(sessionPolicy);
+  const capture = vi.fn(f.deps.capture); let at = 0;
+  const service = new SeatReaperService({ ...f.deps, guard, lifecycle, capture, now: () => at });
+  const tick = async () => { at += 60_000; await service.tick(); };
+  await tick();
+  for (const id of ["b", "c"]) {
+    f.db.prepare("INSERT INTO nodes(id,rig_id,logical_id,runtime,cwd,restore_policy) VALUES (?, 'r', ?, 'pi', '/fixture', ?)").run(id, `worker-${id}`, policy);
+    f.db.prepare("INSERT INTO bindings(id,node_id,tmux_session,tmux_pane) VALUES (?, ?, ?, '%1')").run(`bind-${id}`, id, `worker-${id}@test`);
+    f.db.prepare("INSERT INTO sessions(id,node_id,session_name,status,origin,startup_status,resume_token,resume_type,restore_policy) VALUES (?, ?, ?, 'running', 'launched', 'ready', '/fixture/session.jsonl', 'pi_session_file', ?)").run(`s-${id}`, id, `worker-${id}@test`, sessionPolicy);
+    f.db.prepare("INSERT INTO occupant_tenures(id,node_id,generation_ordinal,generation_uuid,kind) VALUES (?, ?, 1, ?, 'fresh')").run(`g-${id}`, id, `generation-${id}`);
+    await tick();
+  }
+  // Staggered clocks reach the threshold in three consecutive passes; repeat across two idle thresholds.
+  for (let i = 3; i < 130; i++) await tick();
+  expect(f.db.prepare("SELECT terminal_reason FROM seat_reaper_control WHERE singleton=1").get()).toEqual({ terminal_reason: null });
+  expect(capture).not.toHaveBeenCalled();
+  expect(f.events().filter(e => e.phase === "effect" || e.phase === "terminal")).toEqual([]);
+  for (const id of ["a", "b", "c"]) {
+    const decisions = f.events().filter(e => e.nodeId === id && e.decision === "ineligible");
+    expect(decisions.length).toBeGreaterThan(0); expect(decisions.length).toBeLessThanOrEqual(3);
+  }
+  // The service is still live, not merely silent: a resumable seat reaps normally afterwards.
+  f.db.prepare("UPDATE nodes SET restore_policy = 'resume_if_possible' WHERE id = 'a'").run();
+  for (let i = 0; i <= 60; i++) await tick();
+  expect(capture).toHaveBeenCalledTimes(1);
+  expect(f.events()).toContainEqual(expect.objectContaining({ phase: "effect", result: expect.objectContaining({ ok: true }) }));
+  expect(f.db.prepare("SELECT status FROM sessions WHERE id='s'").get()).toEqual({ status: "exited" });
+});
 
 it("a reaper stop is recorded generation-exactly and classifies as revivable", async () => {
   // Given a real reaper over the real checked-stop path.

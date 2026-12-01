@@ -516,6 +516,7 @@ export class RestoreCheckService {
         fsOps: { exists: this.deps.exists },
         servicesRecord: input.servicesRecord,
         currentRuntimes: Object.fromEntries(inventory.map((current) => [current.logicalId, current.runtime])),
+        currentRestorePolicies: Object.fromEntries(inventory.map(current => [current.logicalId, current.restorePolicy])),
         currentCodexProfiles: Object.fromEntries(inventory.filter((current) => current.codexConfigProfile !== undefined)
           .map((current) => [current.logicalId, current.codexConfigProfile!])),
         // the shared-conversation report names the seats a restore would resume by their current record, as it names

@@ -1246,7 +1246,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   divergence.
 - **`rig seat set-cwd <seat> --cwd <absolute-path> --reason <text>`** — save an existing seat's
   launch directory, audited, for its next fresh launch or rebuild handover. Its node, address, queue
-  and history stay intact. It creates the folder (on the daemon's host) and writes nothing else there: launch writes the
+  and history stay intact. Optional `--expected-node-id <id>` and `--expected-cwd <absolute-path>`
+  refuse with `cwd_baseline_changed` before creating the folder or saving anything if the seat was
+  recreated or moved since inspection (an older daemon ignores them). It creates the folder (on the daemon's host) and writes nothing else there: launch writes the
   startup files, as today. Its preflight policy refuses, naming the paths, when the new directory
   holds an edited, unrecorded-and-different or doubly sourced copy that launch would place. The
   running process keeps its directory: adopt the new one with `rig seat launch <seat> --fresh
@@ -1443,10 +1445,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   cached hook keeps that trust, as with any hook trusted in Codex; the trust covers that
   `CODEX_HOME`, so your own Codex sessions there load the plugin too, and its hooks do nothing
   outside an OpenRig seat; adding your own Codex hook can trigger a re-review of one OpenRig hook.
-  On 0.7.17 and 0.7.18, when a Codex seat's `config.toml` or `hooks.json` is a symbolic link, OpenRig
-  records its hook trust under the link's target, as in 0.7.14, and such a seat may be asked to review hooks
-  again. With a linked `config.toml`, OpenRig can also miss a setting stored for it that turns
-  OpenRig's hooks off, and set those hooks up anyway when it moves them into `hooks.json` (#3078).
+  When a Codex seat's `config.toml` or `hooks.json` is a symbolic link, its hooks may need review
+  again, and with a linked `config.toml` OpenRig can miss a setting that turns its hooks off. Review
+  hook prompts yourself (#3078).
   Since 0.7.15, when a new openrig-core changes one of those six hook declarations, the boot or
   launch that installs it renews OpenRig's approvals from its own record, in the daemon's Codex
   home at boot and in a seat's own Codex home at its launch, instead of stopping at Codex's review.

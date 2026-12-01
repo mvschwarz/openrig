@@ -1560,11 +1560,12 @@ describe("queue routes", () => {
       });
       expect(onlyReceipt).not.toHaveProperty("latest");
 
-      expect((await update(row.qitemId, "a@r", { transitionNote: "also do Y" })).status).toBe(200);
+      const authored = "Direct answer recorded in the shared notes.";
+      expect((await update(row.qitemId, "a@r", { transitionNote: authored })).status).toBe(200);
       expect((await update(row.qitemId, "a@r", { summary: "new subject" })).status).toBe(200);
       expect((await update(row.qitemId, "a@r", { transitionNote: note })).status).toBe(200);
       expect((await show(row.qitemId)).notesSinceClaim).toMatchObject({
-        count: 1, latest: { actorSession: "a@r", excerpt: "also do Y" },
+        count: 1, latest: { actorSession: "a@r", excerpt: authored },
         ambiguous: { kind: "note-or-receipt", count: 3, latest: { actorSession: "a@r", excerpt: note } },
       });
     });
@@ -1634,6 +1635,11 @@ describe("queue routes", () => {
 
     it.each([
       ['human-answer-recorded: {"questionId":"choice","optionId":"yes"}'],
+      ["RELAYED answer set returned to the asking seat"],
+      ["Direct correction to a RELAYED answer"],
+      ["Direct reply returned without placing it"],
+      ["RELAYED answer recorded"],
+      ["Direct answer recorded"],
       ["runner-permission-call-resolved: a tool batch resolved this denied call; no tool completion is claimed."],
       ["relinquished: ownership moved to host2 for transfer abc (archive 1234567890ab); fenced: awaiting reconciliation"],
     ])("keeps a possible user note visible when it matches an audit form", async (receipt) => {
@@ -1641,7 +1647,7 @@ describe("queue routes", () => {
       const id = row.qitemId;
       queueRepo.claim({ qitemId: id, destinationSession: "b@r" });
       expect((await update(id, "a@r", { transitionNote: "outside note" })).status).toBe(200);
-      // These audit paths write text under a human, asking seat, or transfer operator.
+      // Seed the legacy text in the claim window, then check a matching user note too.
       queueRepo.transitionLog.append({ qitemId: id, state: "in-progress", actorSession: "owner@external", transitionNote: receipt });
       expect((await update(id, "a@r", { transitionNote: receipt })).status).toBe(200);
       expect((await show(id)).notesSinceClaim).toMatchObject({

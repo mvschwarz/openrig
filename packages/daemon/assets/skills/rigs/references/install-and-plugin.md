@@ -44,22 +44,16 @@ SKILL.md step 1 has the short version. This file has the install details and the
   tab, finds `rig` through a login shell, which is the lookup that row checks (setup's end lists it when it warns); when
   it warns, give the person its Fix before the offer.
   Bundled, it reads as skippable, and the person can't tell what they'd lose. Before running anything, tell the person in
-  plain words:
-  - **What it adds:** when I hand the team work, its questions come into this conversation without you telling me to
-    check. The plugin's hooks do this; they read only OpenRig's own record for this conversation.
-  - **What it doesn't do:** it types into no terminal and grants no authority: it only brings the question, and
-    answering stays yours.
-  - **Without it:** the team's questions reach you only when I check for them, when you next message me or while I'm
-    waiting in the background. With it, they arrive here on their own, even when I'm not checking.
-  - **It's your choice.** It's added for every session of this app on this computer, with a skill for working with the
-    team (and in Claude Code, OpenRig's MCP tools); a session that hands the team no work gives the hooks nothing to
-    read.
+  plain words what it adds, what it doesn't do, what happens without it, and that it's their choice: the skill's step 1
+  ([SKILL.md](../SKILL.md)) has the words.
 
   On their yes, use the commands from "Install" in the plugin's README (`daemon/assets/plugins/openrig/README.md` in the
   installed `@openrig/cli` package), which has the details. This route uses the `rig` CLI, so leave out the README's
   seat setting and `codex mcp add`: they're for the plugin's MCP tools. On no, install nothing. Offer it once more,
-  only when the team's first question reaches the person through your own check: say the plugin would have brought it
-  here by itself, and that the choice is still theirs. After a second no, don't offer it again.
+  only when the team's first question reaches the person through your own check, once their answer to it is recorded:
+  say the plugin would have brought it here by itself (in Claude Code, within two hours of a turn here; in an older
+  Codex, such as 0.162.1, at their next message), and that the choice is still theirs. After a second no, don't offer
+  it again.
   - **Claude Code:** on their yes, run the two commands yourself:
     `claude plugin marketplace add "$(npm root -g)/@openrig/cli/daemon/assets/plugins/openrig"`, then
     `claude plugin install openrig@openrig-app`. If your app refuses that run (Claude Code's auto mode can refuse a
@@ -89,11 +83,20 @@ SKILL.md step 1 has the short version. This file has the install details and the
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
     Offer the step that keeps this conversation: they exit Codex, run `codex resume <id>` with this conversation's id,
     and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
-    `--last` can pick a newer session. A new chat (`/new`) or a new session is a different conversation, which the
-    hooks don't
-    wake for work handed over here. If they'd rather not, or they don't trust the hooks, say that the team's questions
-    won't arrive here by themselves, and check at each turn (step 2); they can review the hooks later with `/hooks`,
-    then resume. A team seat's own hook-review prompt is about that seat: their answer there doesn't change how the
-    team reaches them here.
+    `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at
+    `OPENRIG_RIG_BIN`, on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or
+    as that home records it. When this install's home or `rig` isn't found that way (OpenRig inside the project with
+    its own home folder, say), put both in front, each path shell-quoted:
+    `OPENRIG_HOME='<its home>' OPENRIG_RIG_BIN='<its rig>' codex resume <id>`, and tell them
+    Codex's own exit message will show a shorter `codex resume <id>`, which won't bring the team's replies here, so they
+    use yours. Its "Disconnected from this task" line is normal on exit, not a failure. Once back, they send any
+    message: the hooks start with its first turn. Codex's background server (on by default in Codex 0.171.0) keeps the
+    environment it started with, so if one was already running before this install, the hooks may not get these two
+    values, and the team's results may not come back here by themselves: say so, and that you'll check when they next
+    write to you. Don't stop or restart their Codex server. A new chat (`/new`) or a new session is a different conversation,
+    which the hooks don't wake for work handed over here. If they'd rather not, or they don't trust the hooks, say
+    that the team's questions won't arrive here by themselves, and check at each turn (step 2); they can review the
+    hooks later with `/hooks`, then resume. A team seat's own hook-review prompt is about that seat: their answer
+    there doesn't change how the team reaches them here.
   - **Any other app** (OMP, for one): there's no wake there. Say so plainly, skip the plugin, and check at each turn
     (step 2).

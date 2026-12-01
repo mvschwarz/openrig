@@ -66,7 +66,7 @@ afterAll(() => {
   for (const signal of SIGNALS) process.removeListener(signal, onSignal);
 });
 
-async function fixture(onTestFinished: TestContext["onTestFinished"]) {
+async function fixture(onTestFinished: TestContext["onTestFinished"], pollClock = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wake-loop-"));
   let db: Database.Database | undefined;
   let server: ServerType | undefined;
@@ -99,6 +99,15 @@ async function fixture(onTestFinished: TestContext["onTestFinished"]) {
   fs.mkdirSync(path.join(root, "bin"));
   // The agent's `rig`: this checkout's built CLI.
   fs.writeFileSync(path.join(root, "bin", "rig"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(CLI))} "$@"\n`, { mode: 0o755 });
+  // For poll-sequence assertions, advance the loop's clock with HTTP polls, not CLI startup time.
+  // Other cases still exercise the shipped loop against the real clock and its deadline.
+  const clock = path.join(root, "clock");
+  if (pollClock) {
+    fs.writeFileSync(clock, "0\n");
+    fs.writeFileSync(path.join(root, "bin", "date"), `#!/bin/sh
+if [ "$*" = "+%s" ]; then cat ${JSON.stringify(clock)}; else exec /bin/date "$@"; fi
+`, { mode: 0o755 });
+  }
   db = createDb(":memory:");
   migrate(db, ALL_MIGRATIONS);
   const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
@@ -115,6 +124,7 @@ async function fixture(onTestFinished: TestContext["onTestFinished"]) {
       fetch: (request: Request) => {
         if (new URL(request.url).pathname === "/api/queue/list") {
           state.listCalls++;
+          if (pollClock) fs.writeFileSync(clock, `${state.listCalls}\n`);
           if (state.failLists > 0 || state.listCalls > state.failListsAfter) {
             if (state.failLists > 0) state.failLists--;
             return new Response(JSON.stringify({ error: "fixture: daemon busy" }), { status: 503 });
@@ -226,9 +236,11 @@ describe.skipIf(process.platform === "win32")("the skill's opt-in wake loop", ()
   }, 40_000);
 
   it("stays quiet when a failed poll is followed by a successful one", async ({ expect, onTestFinished }) => {
-    const { runLoop, state } = await fixture(onTestFinished);
+    const { runLoop, state } = await fixture(onTestFinished, true);
     state.failLists = 2; // two failures, then the daemon answers again (with no work)
-    const result = await runLoop(4);
+    const result = await runLoop(3); // exactly three polls, regardless of CLI startup or runner load
+    expect(state.listCalls).toBe(3);
+    expect(state.failLists).toBe(0);
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("No new work before the deadline");
     expect(result.stdout).not.toContain("Checking stopped working");
