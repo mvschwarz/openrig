@@ -160,53 +160,6 @@ describe("the bridge's waiters on a seat restarted in place (#3766)", () => {
       arm: { armId }, turn: { state: "idle" }, launchFence: { state: "required" } });
   });
 
-  it("the canonical process is recognised by pid and start time whatever it's named (a native install under $XDG_DATA_HOME)", async () => {
-    const f = fixture();
-    f.restartInPlace();
-    // The replacement runs as its version file, as a managed launch execs it: neither named claude nor under ~/.local/share.
-    const xdg = "/home/u/.xdg-data/claude/versions/2.1.285";
-    f.setRows(f.rows().map((r) => r.pid === 300 ? { ...r, executableName: "2.1.285", command: `${xdg} --resume ${T}` } : r));
-    expect(await f.waiter("arm", 310)).toMatchObject({ status: 200, body: { ok: true } });
-    expect(await f.identity(320, T)).toMatchObject({ status: 200, body: { ok: true, tokenPersisted: true } });
-    // Its old process, named the same way and still running outside the pane, isn't the canonical one.
-    f.setRows(f.rows().map((r) => r.pid === 200 ? { ...r, executableName: "2.1.284", command: `${xdg.replace("2.1.285", "2.1.284")} --resume ${T}` } : r));
-    expect(await f.waiter("arm", 210)).toMatchObject({ status: 409, body: { stop: true } });
-  });
-
-  it("an XDG-named replacement's hooks that arrive before it's published are checked again by pid and start time once it is", async () => {
-    const f = fixture();
-    f.restartInPlace(false);
-    const xdg = "/home/u/.xdg-data/claude/versions/2.1.285";
-    f.setRows(f.rows().map((r) => r.pid === 300 ? { ...r, executableName: "2.1.285", command: `${xdg} --resume ${T}` } : r));
-    // Pending: its waiter can't be tied to it yet, so it tries again rather than stopping for good.
-    expect(await f.waiter("arm", 310)).toMatchObject({ status: 409, body: { code: "hook_bridge_fence_pending", retryAfterMs: 1000 } });
-    // Its SessionStart identity arrives while the restart, holding the seat's lease, is still publishing it.
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => { release = resolve; });
-    let inLease!: () => void;
-    const entered = new Promise<void>((resolve) => { inLease = resolve; });
-    const publish = f.guard.exclusive(f.node.id, async () => { inLease(); await held;
-      f.sessions.recordResumeLaunchProcess(f.session.id, T, { pid: 300, startedAt: NEW_START }); });
-    await entered;
-    const first = f.identity(320, T);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    release();
-    await publish;
-    expect(await first).toMatchObject({ status: 200, body: { ok: true, tokenPersisted: true } });
-    expect(await f.waiter("arm", 310)).toMatchObject({ status: 200, body: { ok: true } });
-    // A hook no longer under the pane (its Claude gone) still stops while the fence is pending: left to init, or, on
-    // Linux, to a subreaper (systemd --user), a live parent that isn't pid 1.
-    f.restartInPlace(false);
-    expect(await f.waiter("arm", 230)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
-    f.setRows([...f.rows(), { pid: 40, ppid: 1, pgid: 40, tpgid: 0, executableName: "systemd", command: "/usr/lib/systemd/systemd --user", startedAt: OLD_START },
-      { pid: 240, ppid: 40, pgid: 240, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: OLD_START }]);
-    expect(await f.waiter("arm", 240)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
-    // Or under a `sh -c` that outlived its Claude.
-    f.setRows([...f.rows(), { pid: 250, ppid: 40, pgid: 250, tpgid: 0, executableName: "sh", command: "sh -c node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: OLD_START },
-      { pid: 251, ppid: 250, pgid: 250, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: OLD_START }]);
-    expect(await f.waiter("arm", 251)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
-  });
-
   it("a Claude with the canonical pid but another start time (a reused pid) is not the canonical process", async () => {
     const f = fixture();
     f.restartInPlace();

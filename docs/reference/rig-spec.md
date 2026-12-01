@@ -1176,7 +1176,9 @@ setting took effect.
 - An npm install of Claude Code 2.1.100 or older runs as `node …/cli.js` and isn't recognised as Claude. Native npm
   installs (about 2.1.120 and later) are.
 - A native install under `$XDG_DATA_HOME/claude/versions/` isn't recognised as Claude unless a managed launch pinned
-  the file it runs. The restart refuses such a seat with `resume_binding_unverified` and stops nothing.
+  the file it runs. The restart refuses such a seat with `resume_binding_unverified` and stops nothing. A managed seat
+  whose pinned file is there restarts, but its replacement's hooks aren't tied to it: sends stay typed and its session
+  identity isn't recorded until the seat's next OpenRig launch.
 - A managed Homebrew seat with no launch record refuses with `launch_unreadable` once brew has removed the version it
   runs, until the seat's next OpenRig launch records its `bin/claude`.
 

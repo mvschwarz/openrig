@@ -28,7 +28,7 @@ import { runtimeRungInventory } from "../domain/activity-taxonomy.js";
 import { validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import { claudeHookFromLaunchedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
-import { hookPidOf, launchFenceVerdict, nearestUnderFence, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
+import { hookPidOf, launchFenceVerdict, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
 import type { ClaudeLaunchFence } from "../domain/session-registry.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import { isClaudeRateLimitHook } from "../domain/provider/claude-interruption.js";
@@ -811,7 +811,7 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
         return c.json({ ok: false, code: "identity_fence_retired", tokenPersisted: false,
           error: "Claude session identity not recorded: the seat has a new occupant since this report arrived, and the report names no generation." }, 409);
       }
-      const verdict = launchFenceVerdict(current, hookPid, nearestUnderFence(seen, hookPid, current));
+      const verdict = launchFenceVerdict(current, hookPid, seen.nearest);
       if (!verdict.ok) {
         return c.json({ ok: false, code: `identity_${verdict.code}`, tokenPersisted: false,
           error: `Claude session identity not recorded: ${verdict.message}` }, 409);
