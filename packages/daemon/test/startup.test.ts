@@ -1,7 +1,11 @@
 import { execFileSync, spawn } from "node:child_process";
 import { serve } from "@hono/node-server";
 import { communityHarnessesDir } from "../src/domain/community-harness-presets.js";
-import type { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
+import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+import { collectorCommandScriptPath } from "../src/domain/claude-owned-settings.js";
+import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import fs from "node:fs";
@@ -403,13 +407,18 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     };
     const { db, deps } = await createDaemon({ cmuxFactory, tmuxExec: async () => "" });
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "startup-collector-wiring-"));
+    fs.rmSync(contextCollectorPath(OPENRIG_HOME), { force: true });
     const copy = vi.spyOn(fs, "copyFileSync");
     const rename = vi.spyOn(fs, "renameSync");
     try {
       const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
+      const dest = contextCollectorPath(OPENRIG_HOME);
       adapter.ensureContextCollector({ cwd });
       adapter.ensureContextCollector({ cwd });
-      const dest = path.join(cwd, ".openrig/context-collector.cjs");
+      expect(rename).toHaveBeenCalledTimes(1);
+      // An identical instance copy is left alone; removing it makes a later poll stage a fresh copy.
+      fs.rmSync(dest);
+      adapter.ensureContextCollector({ cwd });
       expect(rename).toHaveBeenCalledTimes(2);
       expect(rename).toHaveBeenCalledWith(expect.any(String), dest);
       expect(copy).toHaveBeenCalledTimes(2);
@@ -417,6 +426,227 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       expect(fs.readFileSync(dest, "utf8")).toBe(fs.readFileSync(copy.mock.calls[0]![0], "utf8"));
     } finally {
       copy.mockRestore(); rename.mockRestore(); db.close(); fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it.each([
+    ["saved cwd", true],
+    ["latest launched cwd", true],
+    ["archived running seat", true],
+    ["single agent resolved cwd", false],
+    ["archived stopped seat", false],
+    ["other runtime", false],
+    ["older launched cwd", false],
+    ["missing other collector", false],
+  ] as const)("guards legacy collector migration using the production seat inventory: %s", async (kind, keep) => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-shared-collector-"));
+    let prepare: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const cwd = path.join(root, "first"), otherCwd = path.join(root, "second"), elsewhere = path.join(root, "elsewhere");
+      fs.mkdirSync(path.join(cwd, ".openrig"), { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"));
+      fs.mkdirSync(path.join(otherCwd, ".claude"), { recursive: true });
+      if (kind !== "missing other collector") fs.symlinkSync(path.join(cwd, ".openrig"), path.join(otherCwd, ".openrig"), "dir");
+      const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
+      fs.writeFileSync(legacy, "// older shared collector\n");
+      const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+      fs.writeFileSync(settingsPath, JSON.stringify({ statusLine: {
+        type: "command", command: managedClaudeNodeCommand("node", legacy, "/context"),
+      } }));
+      const otherSettings = path.join(otherCwd, ".claude", "settings.local.json");
+      const otherText = JSON.stringify({ statusLine: { type: "command", command:
+        managedClaudeNodeCommand("node", path.join(otherCwd, ".openrig", "context-collector.cjs"), "/context") } });
+      fs.writeFileSync(otherSettings, otherText);
+
+      const rig = deps.rigRepo.createRig(`collector-${kind.replaceAll(" ", "-")}`);
+      const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
+      deps.sessionRegistry.registerSession(migrating.id, `first@${rig.name}`, "initial", undefined, { launchedCwd: `${cwd}/.` });
+      const otherRig = deps.rigRepo.createRig(`other-${kind.replaceAll(" ", "-")}`);
+      const launched = kind === "latest launched cwd" || kind === "older launched cwd";
+      const savedCwd = launched ? elsewhere : otherCwd;
+      if (kind !== "single agent resolved cwd") {
+        const other = deps.rigRepo.addNode(otherRig.id, "second", { runtime: kind === "other runtime" ? "codex" : "claude-code", cwd: savedCwd });
+        if (launched || kind.startsWith("archived")) {
+          const session = deps.sessionRegistry.registerSession(other.id, `second@${otherRig.name}`, "initial", undefined, { launchedCwd: launched ? otherCwd : savedCwd });
+          db.prepare("UPDATE sessions SET status = ?, created_at = '2026-01-01' WHERE id = ?")
+            .run(kind === "archived stopped seat" ? "stopped" : "running", session.id);
+          if (kind === "older launched cwd") {
+            const latest = deps.sessionRegistry.registerSession(other.id, `latest@${otherRig.name}`, "initial", undefined, { launchedCwd: elsewhere });
+            db.prepare("UPDATE sessions SET created_at = '2026-01-02' WHERE id = ?").run(latest.id);
+          }
+        }
+      }
+      if (kind.startsWith("archived")) deps.rigRepo.archiveRig(otherRig.id);
+
+      prepare = vi.spyOn(db, "prepare");
+      const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
+      adapter.ensureContextCollector({ nodeId: migrating.id, cwd });
+
+      expect(collectorCommandScriptPath(JSON.parse(fs.readFileSync(settingsPath, "utf8")).statusLine.command)).toBe(contextCollectorPath(OPENRIG_HOME));
+      expect(fs.existsSync(legacy)).toBe(keep);
+      expect(fs.readFileSync(otherSettings, "utf8")).toBe(otherText);
+      if (keep) expect(fs.readFileSync(path.join(otherCwd, ".openrig", "context-collector.cjs"), "utf8")).toBe("// older shared collector\n");
+
+      prepare.mockClear();
+      adapter.ensureContextCollector({ nodeId: migrating.id, cwd });
+      expect(prepare).not.toHaveBeenCalled(); // Repointed settings do not query the inventory on each poll.
+    } finally {
+      prepare?.mockRestore();
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it("keeps a project collector until the last live adopted session has stopped, including an older claim on the launching node", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "startup-adopted-collector-"));
+    try {
+      const rig = deps.rigRepo.createRig("collector-claims");
+      const node = deps.rigRepo.addNode(rig.id, "launch", { runtime: "claude-code", cwd });
+      const other = deps.rigRepo.addNode(rig.id, "other", { runtime: "claude-code", cwd });
+      const first = deps.sessionRegistry.registerClaimedSession(node.id, "adopted");
+      const second = deps.sessionRegistry.registerClaimedSession(other.id, "also-adopted");
+      const newer = deps.sessionRegistry.registerSession(node.id, "pod-launch@collector-claims");
+      deps.sessionRegistry.updateStatus(newer.id, "running");
+      const settings = path.join(cwd, ".claude", "settings.local.json");
+      fs.mkdirSync(path.dirname(settings));
+      const original = { statusLine: { type: "command", command:
+        managedClaudeNodeCommand("node", contextCollectorPath(OPENRIG_HOME), "/context", "/provider") }, env: { KEEP: "yes" } };
+      fs.writeFileSync(settings, JSON.stringify(original));
+      const adapter = deps.runtimeAdapters?.["claude-code"];
+      if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+      const migrate = () => {
+        const warnings: string[] = [];
+        adapter.removeLegacyLaunchSettings(cwd, node.id, warnings);
+        expect(warnings).toEqual([]);
+        return JSON.parse(fs.readFileSync(settings, "utf8"));
+      };
+
+      deps.sessionRegistry.updateStatus(second.id, "idle");
+      deps.sessionRegistry.updateStatus(first.id, "exited");
+      expect(migrate()).toEqual(original);
+      deps.sessionRegistry.updateStatus(second.id, "detached");
+      for (const status of ["running", "idle", "unknown"]) {
+        deps.sessionRegistry.updateStatus(first.id, status);
+        expect(migrate()).toEqual(original);
+      }
+      deps.sessionRegistry.updateStatus(first.id, "superseded");
+      expect(migrate()).toEqual({ env: original.env });
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it.each([
+    ["plain", "saved cwd"], ["throttled", "saved cwd"],
+    ["plain", "latest launched cwd"], ["throttled", "latest launched cwd"],
+  ] as const)("keeps a sibling's %s launch collector in the same folder via its %s", async (kind, folderSource) => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-same-folder-collector-"));
+    try {
+      const cwd = path.join(root, "repo"), contextDir = path.join(root, "context");
+      const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"));
+      fs.mkdirSync(contextDir);
+      fs.copyFileSync(path.join(import.meta.dirname, "../assets/claude-statusline-context.cjs"), legacy);
+      const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+      const plain = managedClaudeNodeCommand(process.execPath, legacy, contextDir);
+      fs.writeFileSync(settingsPath, JSON.stringify({ statusLine: { type: "command", command: plain } }));
+      const rig = deps.rigRepo.createRig(`same-folder-${kind}-${folderSource.replaceAll(" ", "-")}`);
+      const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
+      const other = deps.rigRepo.addNode(rig.id, "second", { runtime: "claude-code",
+        cwd: folderSource === "saved cwd" ? `${cwd}/.` : path.join(root, "elsewhere") });
+      const otherSession = `second@${rig.name}`;
+      deps.sessionRegistry.registerSession(other.id, otherSession, "initial", undefined,
+        folderSource === "latest launched cwd" ? { launchedCwd: `${cwd}/.` } : undefined);
+      // B's already-running process retains this --settings value when A rewrites the folder's settings.
+      const otherLaunchSettings = JSON.stringify({ statusLine: { type: "command", command: kind === "plain" ? plain
+        : throttledCollectorCommand({ collectorCommand: plain, contextDir, sessionName: otherSession, seconds: 30 }) } });
+      const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
+      const binding = { id: "collector-binding", nodeId: migrating.id, cwd, tmuxSession: `first@${rig.name}`,
+        updatedAt: "", tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null };
+
+      expect((await adapter.deliverStartup([], binding)).failed).toEqual([]);
+
+      expect(collectorCommandScriptPath(JSON.parse(fs.readFileSync(settingsPath, "utf8")).statusLine.command)).toBe(contextCollectorPath(OPENRIG_HOME));
+      expect(fs.existsSync(legacy)).toBe(true);
+      expect(fs.existsSync(path.dirname(legacy))).toBe(true);
+      const oldCommand = JSON.parse(otherLaunchSettings).statusLine.command;
+      expect(collectorCommandScriptPath(oldCommand)).toBe(legacy);
+      // Run B's retained plain/throttled command and prove its context sample still updates after A migrates.
+      execFileSync("/bin/sh", ["-c", oldCommand], { cwd, input: JSON.stringify({ session_id: "sibling-native",
+        session_name: otherSession, context_window: { used_percentage: 67 } }) });
+      expect(JSON.parse(fs.readFileSync(path.join(contextDir, `${otherSession}.json`), "utf8")).context_window.used_percentage).toBe(67);
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it.each([
+    ["target vanishes", true], ["other collector vanishes", false],
+    ["other collector EACCES", true], ["other collector EIO", true], ["other collector ELOOP", true],
+    ["target inode zero", true], ["other collector inode zero", true],
+  ] as const)("keeps provisioning and launch best-effort when the sharing check's %s", async (kind, keep) => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-collector-race-"));
+    const cwd = path.join(root, "first"), otherCwd = path.join(root, "second");
+    const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
+    const otherLegacy = path.join(otherCwd, ".openrig", "context-collector.cjs");
+    const statSync = fs.statSync;
+    let stat: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"));
+      fs.mkdirSync(otherCwd);
+      fs.symlinkSync(path.dirname(legacy), path.join(otherCwd, ".openrig"), "dir");
+      fs.writeFileSync(legacy, "// older collector\n");
+      const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+      fs.writeFileSync(settingsPath, JSON.stringify({ statusLine: {
+        type: "command", command: managedClaudeNodeCommand("node", legacy, "/context"),
+      } }));
+      const rig = deps.rigRepo.createRig(`collector-race-${kind.replaceAll(" ", "-")}`);
+      const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
+      deps.rigRepo.addNode(rig.id, "second", { runtime: "claude-code", cwd: otherCwd });
+      // Model ENOENT between cleanup's lstat and the inventory's stat, or while following the other seat's link.
+      stat = vi.spyOn(fs, "statSync").mockImplementation((target, options) => {
+        if (kind.endsWith("vanishes") && target === (kind === "target vanishes" ? legacy : otherLegacy)) {
+          throw Object.assign(new Error("gone"), { code: "ENOENT" });
+        }
+        if (target === otherLegacy && /EACCES|EIO|ELOOP/.test(kind)) {
+          throw Object.assign(new Error("could not stat other collector"), { code: kind.split(" ").at(-1) });
+        }
+        if (kind.endsWith("inode zero") && target === (kind === "target inode zero" ? legacy : otherLegacy)) {
+          return Object.assign(statSync(target, options), { ino: 0 });
+        }
+        return statSync(target, options);
+      });
+
+      const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
+      const binding = { id: "collector-binding", nodeId: migrating.id, cwd, tmuxSession: `first@${rig.name}`,
+        updatedAt: "", tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null };
+      expect((await adapter.deliverStartup([], binding)).failed).toEqual([]);
+      expect(collectorCommandScriptPath(JSON.parse(fs.readFileSync(settingsPath, "utf8")).statusLine.command)).toBe(contextCollectorPath(OPENRIG_HOME));
+      expect(fs.existsSync(legacy)).toBe(keep);
+      expect(fs.existsSync(path.dirname(legacy))).toBe(true);
+      expect(fs.existsSync(path.join(otherCwd, ".openrig"))).toBe(true); // The shared directory is protected too.
+      vi.spyOn(deps.tmuxAdapter, "getPaneCommand").mockResolvedValue("sh");
+      const identity: Record<string, string> = { OPENRIG_NODE_ID: migrating.id, OPENRIG_SESSION_NAME: binding.tmuxSession };
+      vi.spyOn(deps.tmuxAdapter, "getSessionEnv").mockImplementation(async (_session, key) => identity[key]);
+      const send = vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockResolvedValue({ ok: true });
+      expect(await adapter.launchHarness(binding, { name: binding.tmuxSession })).toMatchObject({ ok: true });
+      expect(send).toHaveBeenCalled();
+    } finally {
+      stat?.mockRestore();
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   }, 30000);
 

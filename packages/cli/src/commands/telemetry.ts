@@ -37,7 +37,7 @@ export function telemetryCommand(depsOverride?: StatusDeps): Command {
     const read = async (path: string, opts: ReadOptions) => {
         const deps = depsOverride ?? { lifecycleDeps: realDeps(), clientFactory: (url: string) => new DaemonClient(url) };
         const daemon = await getDaemonStatus(deps.lifecycleDeps);
-        if (!daemonStatusGuard(daemon))
+        if (!daemonStatusGuard(daemon, { json: opts.json }))
             return;
         const params = new URLSearchParams();
         for (const [key, value] of Object.entries({ cursor: opts.cursor, start: opts.start, limit: opts.limit, nodeId: opts.node, rigId: opts.rig, qitemId: opts.qitem })) {

@@ -5,6 +5,8 @@
 // OpenRig reads only that attempt's record, and only from its own folder. A record that's missing, malformed, from another
 // attempt or behind a link leaves the seat's identity unavailable; it never means the conversation is gone. A reported id
 // is what the launcher says, not proof the harness used it.
+// A Claude seat's own token step writes its record in the same folder, the same way: { "format": 1, "attempt": "<id>",
+// "claudeToken": "applied" | "fallback" } (claude-seat-token.ts).
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -38,9 +40,10 @@ export function newLaunchAttempt(session: string, root: string = launchResultRoo
   return { attempt, dir, file: path.join(dir, `${attempt}.json`) };
 }
 
-/** This attempt's record, or why there isn't a usable one. */
-export function readLaunchResult(attempt: LaunchAttempt, harness: string, root: string = launchResultRoot()): LaunchResultRead {
-  const unusable = (why: string): LaunchResultRead => ({ ok: false, reason: `${attempt.file} ${why}` });
+/** This attempt's record as a JSON object of the format and attempt OpenRig named, or why there isn't one. Shared by every
+ *  record in the folder: a community harness's launcher, and a Claude seat's token step (claude-seat-token.ts). */
+export function readLaunchRecord(attempt: LaunchAttempt, root: string = launchResultRoot()): { ok: true; record: Record<string, unknown> } | { ok: false; reason: string } {
+  const unusable = (why: string) => ({ ok: false as const, reason: `${attempt.file} ${why}` });
   let stat: fs.Stats;
   try { stat = fs.lstatSync(attempt.file); } catch { return unusable("wasn't written"); }
   if (!stat.isFile()) return unusable("isn't a plain file");
@@ -59,6 +62,15 @@ export function readLaunchResult(attempt: LaunchAttempt, harness: string, root: 
   const record = doc as Record<string, unknown>;
   if (record.format !== LAUNCH_RESULT_FORMAT) return unusable(`declares format ${JSON.stringify(record.format ?? null)}; this OpenRig reads format ${LAUNCH_RESULT_FORMAT}`);
   if (record.attempt !== attempt.attempt) return unusable("belongs to another launch attempt");
+  return { ok: true, record };
+}
+
+/** This attempt's record, or why there isn't a usable one. */
+export function readLaunchResult(attempt: LaunchAttempt, harness: string, root: string = launchResultRoot()): LaunchResultRead {
+  const unusable = (why: string): LaunchResultRead => ({ ok: false, reason: `${attempt.file} ${why}` });
+  const read = readLaunchRecord(attempt, root);
+  if (!read.ok) return read;
+  const record = read.record;
   if (record.harness !== harness) return unusable(`names harness ${JSON.stringify(record.harness ?? null)}, not "${harness}"`);
   // A resume the launcher refused because the conversation is gone: it started nothing.
   if (record.error === "missing") {

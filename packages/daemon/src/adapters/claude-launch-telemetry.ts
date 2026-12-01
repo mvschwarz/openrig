@@ -1,8 +1,9 @@
+import fs from "node:fs";
 import path from "node:path";
 import { projectRootForLocalSettings } from "../domain/claude-credential-precedence.js";
-import { isOwnedCollectorCommand, isOwnedRelayCommand, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
+import { isLaunchCollectorCommand, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
 import { type ActivityRelayEvent, managedClaudeNodeCommand, parseManagedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
-import { storedStatuslineThrottle, throttledCollectorCommand } from "../domain/claude-statusline-throttle.js";
+import { throttledCollectorCommand } from "../domain/claude-statusline-throttle.js";
 import { contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { composeClaudeLaunchSettings, readSettingsFile, type ClaudeSettingsSeat } from "./claude-settings-transport.js";
 
@@ -74,14 +75,28 @@ function hookEntries(settings: Settings | undefined, event: string): Settings[] 
   });
 }
 
+function reusableRelayCommand(command: unknown, relay: string): command is string {
+  if (typeof command !== "string") return false;
+  const parsed = parseManagedClaudeNodeCommand(command);
+  if (!parsed || parsed.args.length !== 1 || parsed.args[0] !== relay) return false;
+  // A durable settings layer's PATH lookup resolves in Claude's environment, not the daemon's.
+  if (parsed.executable === "node" || parsed.executable === process.execPath) return true;
+  try {
+    fs.accessSync(parsed.executable, fs.constants.X_OK);
+    return fs.statSync(parsed.executable).isFile();
+  } catch { return false; }
+}
+
 type LaunchMaterial = ClaudeSettingsSeat & {
   openrigHome: string;
   cwd: string;
   configDir: string;
-  collector: string;
+  collector: string | undefined;
   relay: string;
-  events: readonly ActivityRelayEvent[];
+  /** Undefined when the selected fallback or its manifest could not be staged. Keep the previous hooks in that case. */
+  events: readonly ActivityRelayEvent[] | undefined;
   throttleSeconds: number | null;
+  onComposed?: () => void;
 };
 
 /** Put OpenRig's telemetry in Claude's one launch-local settings value. Existing projects are read-only. */
@@ -90,45 +105,40 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
   const layers = settingsLayers(args, material.cwd, material.configDir, warnings);
   return composeClaudeLaunchSettings(args, material, material.cwd, warnings, settings => {
     const result = { ...settings };
-    const hooks = { ...asObject(settings.hooks) };
-    const removedRelay = stripOwnedRelayHooks(hooks);
-    const legacyHooks = [...layers, settings];
-    for (const { event, timeout } of material.events) {
-      const command = legacyHooks.flatMap(layer => hookEntries(layer, event))
-        .map(hook => hook.command).find(command => typeof command === "string" && isOwnedRelayCommand(command)
-          && parseManagedClaudeNodeCommand(command)?.args[0] === material.relay)
-        ?? managedClaudeNodeCommand(process.execPath, material.relay);
-      // Claude runs identical commands once across the loaded scopes. Reuse an old command while both layers coexist.
-      const group = { hooks: [{ type: "command", command, ...(timeout === undefined ? {} : { timeout }) }] };
-      const groups = hooks[event];
-      hooks[event] = [...(Array.isArray(groups) ? groups : []), group];
-    }
-    if (material.events.length > 0 || removedRelay) {
-      if (Object.keys(hooks).length > 0) result.hooks = hooks;
-      else delete result.hooks;
+    if (material.events) {
+      const hooks = { ...asObject(settings.hooks) };
+      const removedRelay = stripOwnedRelayHooks(hooks);
+      for (const { event, timeout } of material.events) {
+        // An existing settings layer may still load alongside this command. Reuse its working spelling for Claude's
+        // deduplication, but never carry a removed installation's interpreter forward from captured launch settings.
+        const command = layers.flatMap(layer => hookEntries(layer, event)).map(hook => hook.command)
+          .find((entry): entry is string => reusableRelayCommand(entry, material.relay))
+          ?? managedClaudeNodeCommand(process.execPath, material.relay);
+        const group = { hooks: [{ type: "command", command, ...(timeout === undefined ? {} : { timeout }) }] };
+        const groups = hooks[event];
+        hooks[event] = [...(Array.isArray(groups) ? groups : []), group];
+      }
+      if (material.events.length > 0 || removedRelay) {
+        if (Object.keys(hooks).length > 0) result.hooks = hooks;
+        else delete result.hooks;
+      }
     }
 
     const contextDir = contextUsageDirectory(material.openrigHome);
-    const collector = (script: string) => managedClaudeNodeCommand(process.execPath, script, contextDir,
-      providerUsageDirectory(material.openrigHome));
-    const collectorCommand = collector(material.collector);
-    const launchCollector = (command: string, seconds: number) => throttledCollectorCommand({
-      collectorCommand: command, contextDir, sessionName: material.session, seconds,
-    });
-    const ownedCollector = (command: string) => {
-      if (isOwnedCollectorCommand(command) || command === collectorCommand) return true;
-      const seconds = storedStatuslineThrottle(Number(/ -lt (\d+) \]; then exit 0; fi;;/.exec(command)?.[1]));
-      return seconds !== null && (command === launchCollector(collectorCommand, seconds)
-        || command === launchCollector(collector(path.join(material.cwd, ".openrig", "context-collector.cjs")), seconds));
-    };
+    const collectorCommand = material.collector && managedClaudeNodeCommand(process.execPath, material.collector,
+      contextDir, providerUsageDirectory(material.openrigHome));
+    const ownedCollector = (command: string) => isLaunchCollectorCommand(command, material.session, collectorCommand);
     const statusLine = asObject(settings.statusLine);
     const customLine = [...layers, settings].some(layer => {
       const command = asObject(layer?.statusLine)?.command;
       return typeof command === "string" && command.trim() !== "" && !ownedCollector(command);
     });
-    if (!customLine && !layers.includes(undefined)) {
-      const command = material.throttleSeconds === null ? collectorCommand : launchCollector(collectorCommand, material.throttleSeconds);
-      result.statusLine = { ...statusLine, type: "command", command };
+    if (collectorCommand && !customLine && !layers.includes(undefined)) {
+      const command = material.throttleSeconds === null ? collectorCommand : throttledCollectorCommand({
+        collectorCommand, contextDir, sessionName: material.session, seconds: material.throttleSeconds,
+      });
+      const statusFields = layers.reduce<Settings>((fields, layer) => ({ ...fields, ...asObject(layer?.statusLine) }), {});
+      result.statusLine = { ...statusFields, ...statusLine, type: "command", command };
     } else {
       if (statusLine && typeof statusLine.command === "string" && ownedCollector(statusLine.command)) {
         const { type: _type, command: _command, ...rest } = statusLine;
@@ -140,5 +150,5 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
       }
     }
     return result;
-  });
+  }, layers.includes(undefined) || !material.events ? undefined : material.onComposed);
 }

@@ -125,8 +125,8 @@ const READER_DECIDES = ["awaiting_intake", "in_intake", "intake_unknown", "defer
 
 export async function streamOutcome(client: Get, streamItemId: string) {
   const [base, actionsRes] = await Promise.all([routed(client, streamItemId),
-    client.get<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/actions`)]);
-  if (actionsRes.status !== 200 || !object(actionsRes.data) || !Array.isArray(actionsRes.data.current)) return { ...base, readers: "unavailable" };
+    client.get<unknown>(`/api/stream/${encodeURIComponent(streamItemId)}/actions`).catch(() => null)]);
+  if (actionsRes?.status !== 200 || !object(actionsRes.data) || !Array.isArray(actionsRes.data.current)) return { ...base, readers: "unavailable" };
   const current = actionsRes.data.current as ReaderAction[];
   if (!current.length) return base;
   const readers = current.map(a => ({ reader: a.readerSession, action: a.action, at: a.actedAt, ...(a.workQitemId ? { work: a.workQitemId } : {}),

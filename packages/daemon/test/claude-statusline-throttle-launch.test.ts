@@ -11,6 +11,7 @@ import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import { claudeCommandSessionToken, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
@@ -22,7 +23,7 @@ function fixture(throttle: number | null, ownSettings?: unknown) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "claude-statusline-launch-")));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "seat's workspace"), bin = path.join(root, "bin"), home = path.join(root, "home"), state = path.join(root, "openrig");
-  const collector = path.join(import.meta.dirname, "../assets/claude-statusline-context.cjs");
+  const collector = contextCollectorPath(state);
   const localSettings = path.join(cwd, ".claude", "settings.local.json");
   for (const dir of [cwd, bin, home, state]) fs.mkdirSync(dir);
   if (ownSettings !== undefined) {
@@ -82,10 +83,11 @@ describe("the status line throttle at launch (#3416 item 3)", () => {
     const result = await launch(f, mode);
     expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
     expect(f.args().filter(arg => arg === "--settings")).toHaveLength(1);
-    expect(f.settings()["statusLine"]).toMatchObject({ type: "command", command: expect.stringContaining('[ "$a" -lt 30 ]') });
-    const { command } = f.settings()["statusLine"] as { command: string };
-    expect(command).toContain(`f=${shellQuote(path.join(f.state, "state", "context-usage", "seat"))};`);
-    expect(command).toContain(shellQuote(f.collector));
+    const statusLine = f.settings()["statusLine"] as { type: string; command: string };
+    expect(statusLine.type).toBe("command");
+    expect(statusLine.command).toContain(`f=${shellQuote(path.join(f.state, "state", "context-usage", "seat"))};`);
+    expect(statusLine.command).toContain('[ "$a" -lt 30 ]');
+    expect(statusLine.command).toContain(shellQuote(contextCollectorPath(f.state)));
     expect(claudeCommandSessionToken(`claude ${f.args().join(" ")}`)).toBe(mode === "fresh" ? "fresh-id" : "history-id");
   });
 

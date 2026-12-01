@@ -57,6 +57,35 @@ describe("Claude settings file transport", () => {
     expect(fs.readFileSync(source, "utf8")).toBe(original);
   });
 
+  it("rereads each original settings path when resuming identical file-backed launches", () => {
+    const context = seat(), warnings: string[] = [];
+    const compose = (args: string[]) => composeClaudeLaunchSettings(args, context, context.openrigHome, warnings,
+      settings => ({ ...settings, statusLine: settings.statusLine ?? { type: "command", command: "echo launcher" } }));
+    const source = path.join(context.openrigHome, "dotfiles.json");
+    const link = path.join(context.openrigHome, "operator.json");
+    fs.writeFileSync(source, '{}');
+    fs.symlinkSync(source, link);
+    const sameBytes = compose(["--settings", "dotfiles.json"]);
+    const captured = compose(["--settings=operator.json"]);
+    const replacement = path.join(context.openrigHome, "edited.json");
+    const edited = '{"env":{"EDITOR":"private-marker"},"statusLine":{"type":"command","command":"echo custom"}}';
+    fs.writeFileSync(replacement, edited);
+    fs.unlinkSync(link);
+    fs.symlinkSync(replacement, link);
+
+    const replay = (args: string[]) => compose(resumedClaudeArguments({ args, warnings }, [], "same",
+      undefined, undefined, null, context));
+    const other = replay(sameBytes);
+    const resumed = replay(captured);
+    const file = resumed[0]!.slice("--settings=".length);
+    expect(JSON.parse(fs.readFileSync(other[1]!, "utf8"))).toMatchObject({ statusLine: { command: "echo launcher" } });
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(JSON.parse(edited));
+    expect(resumed.join(" ")).not.toContain("private-marker");
+    expect(fs.readFileSync(replacement, "utf8")).toBe(edited);
+    expect(fs.readlinkSync(link)).toBe(replacement);
+    expect(warnings).toEqual([]);
+  });
+
   it("does not follow a link in the seat's staged settings directory", () => {
     const context = seat(), warnings: string[] = [];
     const source = path.join(context.openrigHome, "operator.json");

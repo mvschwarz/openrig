@@ -1,7 +1,8 @@
 # Custom Claude status line
 
 OpenRig supplies its silent context collector in the managed Claude session's launch
-settings when your settings have no custom status line. Your status line stays in
+settings when your settings have no custom status line. For an adopted session,
+OpenRig configures the same instance collector in the project's `.claude/settings.local.json`. Your status line stays in
 use when configured, including a wrapper or a command composed with shell operators.
 If your command does not run the collector, context and
 provider usage stop updating, and Claude resume-token capture at adoption or
@@ -21,17 +22,17 @@ placeholder paths and `my-statusline` with your actual commands:
 #!/bin/sh
 input=$(cat)
 printf '%s' "$input" |
-  node '/installed/openrig/assets/claude-statusline-context.cjs' \
+  node '/instance/home/state/claude-context-collector/context-collector.cjs' \
     '/instance/home/state/context-usage' \
     '/instance/home/state/provider-usage' >/dev/null 2>&1
 printf '%s' "$input" | my-statusline
 ```
 
-Use the collector script shipped with the OpenRig installation and the selected
-instance's `OPENRIG_HOME` for the two state directories. Keep paths quoted, including paths with
-spaces. Each command needs the same status line JSON on stdin: simply running
-the collector and renderer in sequence against a single stdin lets the first
-consume the input.
+Use the selected instance's `OPENRIG_HOME` for the collector script and both directories, as in the example.
+Keep paths quoted. Save the status line input before running either command, since both need the same JSON.
+
+If you already have a wrapper, update its collector path to `<OpenRig home>/state/claude-context-collector/context-collector.cjs`.
+The old call fails quietly, so the context reading goes stale.
 
 In the Claude settings file that owns your renderer, add this field while preserving your other settings:
 
@@ -51,16 +52,16 @@ native Windows support.
 
 ## A throttled seat
 
-A seat with `statusline_throttle` (see the rig spec reference) applies the throttle to its launch-local collector.
+A seat with `statusline_throttle` (see the rig spec reference) applies the throttle to its launch's collector command.
 A status line command of your own, such as the wrapper above, keeps control of that status line.
 
 ## Earlier project-local installations
 
 Earlier releases wrote the collector and relay hooks into `.claude/settings.local.json`. Updating the daemon leaves
-those entries in place while a running seat may still depend on them. Use the existing `rig down` cleanup when
-you can stop the seats sharing that directory. It preserves unrelated settings and leaves malformed files for the owner.
-The next managed launch supplies its own settings. An ordinary Claude session can read any old project-local entries
-that still exist. An earlier local collector can also hide a status line configured at the user scope until cleanup.
+those entries in place until a managed launch or `rig down` cleans them up. A managed launch preserves the project
+collector when an adopted session still uses it. Cleanup preserves unrelated settings and leaves malformed files
+for the owner. Until cleanup, an ordinary Claude session can read those project-local entries, and the old collector
+can take precedence over a status line configured at the user scope.
 
 ## Check after an upgrade or instance change
 
@@ -76,6 +77,34 @@ directory: its timestamp should advance and its `session_id` should match the
 current Claude session. A visible custom status line alone does not verify
 collection or end-to-end adoption/handover recovery. The wrapper above suppresses
 collector errors; remove its stderr redirection temporarily when diagnosing it.
+
+## Raw context and configured budget
+
+Claude's raw percentage measures input tokens against the full model context
+window. `rig ps --nodes` also shows a configured-budget percentage when the
+collector sees `CLAUDE_CODE_AUTO_COMPACT_WINDOW` as a plain integer from 100,000
+to 1,000,000 tokens. The graph badge, its context ring, and seat context details
+show the same sampled budget. For example, 150,000 input tokens in a 1M window
+with a 200,000-token budget reads as 15% raw and 75% budget.
+
+The budget is capped at the reported model window. It is a configured limit,
+not an observed compaction trigger or countdown; OpenRig subtracts no fixed
+reserve. OpenRig deliberately leaves other native settings, defaults, suffix
+values such as `200k`, and out-of-range values unknown. Suffix support depends on
+the Claude version; settings can change during a session. OpenRig does not
+inspect native settings files to guess a limit. In particular, a budget set only
+through `autoCompactWindow`, `/autocompact` or `--autocompact` remains unknown.
+The CLI omits a budget footer when no budget is known; JSON and seat context
+details retain the unknown state. See Claude's
+[auto-compaction settings](https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction).
+
+The ratio uses current input, cache-read and cache-creation tokens, excluding
+output. Missing, invalid or all-zero current usage leaves the ratio unknown,
+including immediately after compaction. Budget data shares the raw sample's
+freshness and session/occupant checks. Existing watchdog thresholds, filters,
+health colors and compaction automation continue to use the raw percentage.
+JSON exposes the additional value as `contextUsage.configuredBudget`, with
+`tokens`, `usedPercentage` and `source`; older samples have no known budget.
 
 ## Claude usage-limit detection
 

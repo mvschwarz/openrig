@@ -43,7 +43,10 @@ All other edge kinds (`can_observe`, `collaborates_with`, `escalates_to`) do NOT
 ### Queue escalation
 
 `delegates_to` also names a seat's orchestrator for the queue: the source of the `delegates_to` edge into a seat. The
-wake ladder escalates an unacknowledged row to that orchestrator, and stuck-row findings and recovery go to it. A seat
+wake ladder escalates an unacknowledged row to that orchestrator, and stuck-row findings and recovery go to it. A
+finding about a claimed row goes to the row's owner first, and to the orchestrator when the owner can't act on it
+(waiting on input, missing or stopped) or has left the task unanswered for 30 min by default (the greater of 30 min or twice
+`queue.wake_retry_interval_seconds`). Claiming the finding alone does not answer the task. A seat
 with no incoming `delegates_to` edge has no default orchestrator. A seat with several incoming `delegates_to` edges has
 no single orchestrator either: its recovery goes to its declared `escalates_to` destination, or keeps the existing
 fallback, and the recovery says the parents were ambiguous. `spawned_by` plays no part here.
@@ -51,7 +54,8 @@ fallback, and the recovery says the parents were ambiguous. `spawned_by` plays n
 ### Fallback escalation across rigs
 
 A seat with **no declared `delegates_to` parent, or several**, may declare one `escalates_to` destination. The wake ladder and
-stuck sweep use it for new recovery rows; they do not move the original obligation or reassign an already-open recovery. A
+stuck sweep use it for new recovery rows; they do not move the original obligation or reassign an already-open recovery,
+except that an owner's unanswered finding about its claimed row is handed to this route once. A
 single stopped or unbound declared parent still takes precedence, preserving the existing parent route and its fallback.
 
 ```yaml

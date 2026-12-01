@@ -15,17 +15,25 @@ const directory = (seat: ClaudeSettingsSeat) => path.join(path.resolve(seat.open
 /** Read only this seat's own unchanged content-addressed file. Foreign settings files remain opaque. */
 export function ownClaudeSettings(value: string, seat?: ClaudeSettingsSeat): string | undefined {
   // Continuation may serialize this value back into argv. File-backed settings stay opaque to it.
-  return readStagedSettings(value, seat, false);
+  return readStagedSettings(value, seat, false)?.value;
 }
 
-function readStagedSettings(value: string, seat: ClaudeSettingsSeat | undefined, includePrivate: boolean): string | undefined {
+function privateName(source: string, settings: string): string {
+  return `private-${digest(source + "\0" + settings)}.json`;
+}
+
+function readStagedSettings(value: string, seat: ClaudeSettingsSeat | undefined, includePrivate: boolean): { value: string; source?: string } | undefined {
   const name = path.basename(value);
   const match = ownedName.exec(name);
   if (!seat || path.dirname(value) !== directory(seat) || !match || (match[1] && !includePrivate)) return undefined;
   try {
     if (!fs.lstatSync(value).isFile()) return undefined;
     const bytes = readSettingsFile(value);
-    return `${match[1] ?? ""}${digest(bytes)}.json` === name ? bytes : undefined;
+    // Plain and older private stages were named by contents alone.
+    if (`${match[1] ?? ""}${digest(bytes)}.json` === name) return { value: bytes };
+    if (!match[1]) return undefined;
+    const source = readSettingsFile(`${value}.source`);
+    return path.isAbsolute(source) && privateName(source, bytes) === name ? { value: bytes, source } : undefined;
   } catch { return undefined; }
 }
 
@@ -52,12 +60,15 @@ function entries(args: readonly string[]): SettingsEntry[] {
     : arg === "--settings" && args[at + 1] !== undefined ? [{ at, inline: false, value: args[at + 1]! }] : []);
 }
 
-function stageSettings(seat: ClaudeSettingsSeat, value: string, privateFile = false): string {
+/** Undefined for inline JSON; null for an older private stage whose source wasn't recorded. */
+function stageSettings(seat: ClaudeSettingsSeat, value: string, source?: string | null): string {
   const dir = directory(seat);
-  const file = path.join(dir, `${privateFile ? "private-" : ""}${digest(value)}.json`);
+  const file = path.join(dir, source ? privateName(source, value) : `${source === null ? "private-" : ""}${digest(value)}.json`);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (readStagedSettings(file, seat, true) !== value) publishSettings(file, value);
-  else fs.chmodSync(file, 0o600);
+  if (readStagedSettings(file, seat, true)?.value !== value) {
+    if (source) publishSettings(`${file}.source`, source);
+    publishSettings(file, value);
+  } else fs.chmodSync(file, 0o600);
   return file;
 }
 
@@ -87,39 +98,55 @@ export function readSettingsFile(file: string, { followSymlinks = false }: { fol
 
 /** Claude uses the last --settings argument. Compose that one and keep file-backed values out of argv. */
 export function composeClaudeLaunchSettings(args: string[], seat: ClaudeSettingsSeat, cwd: string, warnings: string[],
-  compose: (settings: Record<string, unknown>) => Record<string, unknown>): string[] {
+  compose: (settings: Record<string, unknown>) => Record<string, unknown>, onComposed?: () => void): string[] {
   const selected = entries(args).at(-1);
   const fileBacked = selected !== undefined && !selected.value.trimStart().startsWith("{");
   let raw = selected?.value ?? "{}";
+  let source: string | undefined;
   let settings: Record<string, unknown>;
+  const replaceSelected = (value: string) => {
+    if (!selected) return [...args, "--settings", value];
+    const result = [...args];
+    result[selected.inline ? selected.at : selected.at + 1] = selected.inline ? `--settings=${value}` : value;
+    return result;
+  };
+  let fallback = args;
   try {
     if (fileBacked) {
       const file = path.resolve(cwd, raw);
-      // User-selected files may be dotfile links. Resumed launches can also replay a file staged by this seat.
-      raw = readSettingsFile(file, { followSymlinks: path.dirname(file) !== directory(seat) });
+      if (path.dirname(file) === directory(seat)) {
+        const staged = readStagedSettings(file, seat, true);
+        if (!staged) throw new Error("invalid staged settings");
+        source = staged.source;
+        if (source) fallback = replaceSelected(source);
+        raw = staged.value;
+      } else source = file;
+      // Keep the path the person chose: a dotfiles manager can repoint the symlink between launches.
+      if (source) raw = readSettingsFile(source, { followSymlinks: true });
     }
     settings = settingsObject(raw);
   } catch {
     warnings.push(`OpenRig kept the original --settings ${fileBacked ? "file" : "value"} because it could not read a settings object.`);
-    return args;
+    return fallback;
   }
 
   const original = JSON.stringify(settings);
   const composed = JSON.stringify(compose(settings));
-  if (composed === original) return args;
+  if (composed === original) {
+    onComposed?.();
+    return fallback;
+  }
   if (fileBacked) {
     try {
       if (Buffer.byteLength(composed, "utf8") > MAX_SETTINGS_FILE_BYTES) throw new Error("settings too large");
-      raw = stageSettings(seat, composed, true);
+      raw = stageSettings(seat, composed, source ?? null);
     } catch {
       warnings.push("OpenRig kept the original --settings file because the composed launch settings could not be staged privately.");
-      return args;
+      return fallback;
     }
   } else raw = composed;
-  if (!selected) return [...args, "--settings", raw];
-  const result = [...args];
-  result[selected.inline ? selected.at : selected.at + 1] = selected.inline ? `--settings=${raw}` : raw;
-  return result;
+  onComposed?.();
+  return replaceSelected(raw);
 }
 
 /** After all composition, stage exact JSON bytes before dispatch; on write failure retain inline bytes and warn.
@@ -147,7 +174,12 @@ export function transportClaudeSettings(args: string[], seat: ClaudeSettingsSeat
     try {
       for (const name of fs.readdirSync(dir)) {
         const file = path.join(dir, name);
-        if (!keep.has(file) && readStagedSettings(file, seat, true) !== undefined) fs.unlinkSync(file);
+        if (keep.has(file)) continue;
+        const staged = readStagedSettings(file, seat, true);
+        if (staged) {
+          fs.unlinkSync(file);
+          if (staged.source) fs.unlinkSync(`${file}.source`);
+        }
       }
     } catch (error) { warnings.push(`Claude settings file pruning failed: ${(error as Error).message}`); }
   }

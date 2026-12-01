@@ -10,6 +10,9 @@ import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemet
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+import { removeOwnedClaudeSettings } from "../src/domain/claude-owned-settings.js";
+import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
+import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
 
 const fixtureRoots: string[] = [];
 afterEach(() => { for (const root of fixtureRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -20,7 +23,7 @@ function fixture() {
   const cwd = path.join(root, "project"), configDir = path.join(root, "user"), openrigHome = path.join(root, "state");
   fs.mkdirSync(path.join(cwd, ".claude"), { recursive: true });
   fs.mkdirSync(configDir);
-  const material = { cwd, configDir, openrigHome, session: "test@rig", collector: path.join(root, "collector.cjs"),
+  const material = { cwd, configDir, openrigHome, session: "test@rig", collector: contextCollectorPath(openrigHome),
     relay: claudeActivityRelayPath(openrigHome), events: [{ event: "SessionStart", timeout: 5 }], throttleSeconds: null };
   const warnings: string[] = [];
   const local = path.join(cwd, ".claude", "settings.local.json");
@@ -60,6 +63,52 @@ describe("Claude seat launch telemetry", () => {
     fs.writeFileSync(f.local, oldSettings);
     expect(f.read(f.compose()).hooks.SessionStart[0].hooks[0].command).toEqual(command);
     expect(fs.readFileSync(f.local, "utf8")).toBe(oldSettings);
+  });
+
+  it("keeps one runnable fallback after local cleanup and leaves core-provided events to the plugin", () => {
+    const f = fixture();
+    const prior = { type: "command", command: managedClaudeNodeCommand(path.join(f.cwd, "old", "bin", "node"), f.relay) };
+    const user = { type: "command", command: "printf observed" };
+    const settings = { hooks: { SessionStart: [{ hooks: [prior, user] }], Stop: [{ hooks: [prior] }] } };
+    fs.writeFileSync(f.local, JSON.stringify(settings));
+    const onComposed = () => {
+      const local = JSON.parse(fs.readFileSync(f.local, "utf8"));
+      removeOwnedClaudeSettings(local);
+      fs.writeFileSync(f.local, JSON.stringify(local));
+    };
+    const args = ["--settings", JSON.stringify({ hooks: { SessionStart: [{ hooks: [prior] }], Stop: [{ hooks: [prior] }] } })];
+    const launch = f.read(withClaudeLaunchTelemetry(args, { ...f.material, events: [{ event: "Stop" }], onComposed }, f.warnings));
+    expect(JSON.parse(fs.readFileSync(f.local, "utf8"))).toEqual({ hooks: { SessionStart: [{ hooks: [user] }] } });
+    expect(launch.hooks).toEqual({ Stop: [{ hooks: [{ type: "command", command: managedClaudeNodeCommand(process.execPath, f.relay) }] }] });
+  });
+
+  it("retains captured and local activity hooks when a selected fallback cannot be staged", () => {
+    const f = fixture();
+    const hook = { type: "command", command: managedClaudeNodeCommand(process.execPath, f.relay) };
+    const previous = JSON.stringify({ hooks: { Stop: [{ hooks: [hook] }] } });
+    fs.writeFileSync(f.local, previous);
+    const onComposed = vi.fn();
+    const launch = f.read(withClaudeLaunchTelemetry(["--settings", previous],
+      { ...f.material, events: undefined, onComposed }, f.warnings));
+    expect(launch.hooks).toEqual(JSON.parse(previous).hooks);
+    expect(fs.readFileSync(f.local, "utf8")).toBe(previous);
+    expect(onComposed).not.toHaveBeenCalled();
+  });
+
+  it("keeps the local relay when the composed file-backed settings cannot be published", () => {
+    const f = fixture();
+    const old = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: managedClaudeNodeCommand("node", f.relay) }] }] } });
+    fs.writeFileSync(f.local, old);
+    const source = path.join(f.cwd, "operator.json"), blockedHome = path.join(f.cwd, "unavailable-state");
+    fs.writeFileSync(source, "{}");
+    fs.writeFileSync(blockedHome, "not a directory");
+    const args = ["--settings", source];
+    const onComposed = vi.fn();
+    const result = withClaudeLaunchTelemetry(args, { ...f.material, openrigHome: blockedHome, onComposed }, f.warnings);
+    expect(result).toEqual(args);
+    expect(f.warnings).toContainEqual(expect.stringContaining("could not be staged privately"));
+    expect(fs.readFileSync(f.local, "utf8")).toBe(old);
+    expect(onComposed).not.toHaveBeenCalled();
   });
 
   it("keeps a malformed project settings file and does not override an unreadable status-line choice", () => {
@@ -133,24 +182,67 @@ describe("Claude seat launch telemetry", () => {
     expect(f.read(f.compose(prior)).statusLine.command).toMatch(/^exec /);
   });
 
-  it("composes telemetry into the captured settings on native resume", async () => {
+  describe("resuming a captured status line after an installation moved", () => {
+    const oldNode = "/previous node's bin/node", oldHome = "/previous state";
+    const contextDir = contextUsageDirectory(oldHome), providerDir = providerUsageDirectory(oldHome);
+    const asset = "/old install/daemon/assets/claude-statusline-context.cjs";
+    const plain = managedClaudeNodeCommand(oldNode, asset, contextDir, providerDir);
+    const throttle = throttledCollectorCommand({ collectorCommand: plain, contextDir, sessionName: "test@rig", seconds: 17 });
+
+    it.each([
+      { name: "plain collector", command: plain, rebase: true },
+      { name: "throttled collector", command: throttle, rebase: true },
+      { name: "user pipeline", command: `printf '%s' example | ${plain}`, rebase: false },
+      { name: "edited wrapper", command: throttle.replace("p=$(cat)", "p=example"), rebase: false },
+      { name: "different asset", command: managedClaudeNodeCommand(oldNode, "/personal/assets/claude-statusline-context.cjs",
+        contextDir, providerDir), rebase: false },
+      { name: "other outputs", command: managedClaudeNodeCommand(oldNode, asset, contextDir, "/personal/output"), rebase: false },
+    ])("$name", ({ command, rebase }) => {
+      const f = fixture();
+      const statusLine = { type: "command", padding: 4, command };
+      const captured = JSON.stringify({ statusLine, env: { EXAMPLE: "kept" } });
+      const resumed = f.read(f.compose(["--resume", "previous-id", "--settings", captured]));
+      const expected = rebase
+        ? managedClaudeNodeCommand(process.execPath, contextCollectorPath(f.openrigHome),
+          contextUsageDirectory(f.openrigHome), providerUsageDirectory(f.openrigHome))
+        : command;
+      expect(resumed).toMatchObject({ statusLine: { ...statusLine, command: expected }, env: { EXAMPLE: "kept" } });
+    });
+  });
+
+  it.each(["generated", "custom"])("keeps hooks and user fields when staging fails with a %s status line", kind => {
     const f = fixture();
-    const original = '{"custom":"kept"}';
-    fs.writeFileSync(path.join(f.cwd, "operator.json"), original);
+    const command = kind === "custom" ? "printf example" : managedClaudeNodeCommand("/previous/bin/node",
+      "/old/daemon/assets/claude-statusline-context.cjs", "/old/state/context-usage", "/old/state/provider-usage");
+    const statusLine = { type: "command", padding: 3, command };
+    const args = ["--settings", JSON.stringify({ statusLine, env: { EXAMPLE: "kept" } })];
+    const result = f.read(withClaudeLaunchTelemetry(args, { ...f.material, collector: undefined }, f.warnings));
+    expect(result.statusLine).toEqual(kind === "custom" ? statusLine : { padding: 3 });
+    expect(result.env).toEqual({ EXAMPLE: "kept" });
+    expect(result.hooks).toHaveProperty("SessionStart");
+  });
+
+  it("uses the person's edited settings when a native resume replays a staged launch", async () => {
+    const f = fixture();
+    const source = path.join(f.cwd, "operator.json");
+    fs.writeFileSync(source, '{"custom":"before"}');
+    const captured = f.compose(["--settings", "operator.json"]);
+    const edited = '{"env":{"EXAMPLE":"private revision"},"statusLine":{"type":"command","command":"echo custom"}}';
+    fs.writeFileSync(source, edited);
     const sendText = vi.fn(async (_session: string, _command: string) => ({ ok: false as const, message: "fixture stops before native dispatch" }));
     const adapter = new ClaudeResumeAdapter({ sendText } as unknown as TmuxAdapter, {
       openrigHome: f.openrigHome, launchTelemetry: async ({ args }) => f.compose(args),
     });
     await adapter.resume(f.session, "claude_id", "same", f.cwd, undefined, undefined, undefined, "node", undefined,
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, "/bin/claude", undefined, undefined,
-      { args: ["--settings", "operator.json"], warnings: [] });
+      { args: captured, warnings: [] });
     const command = sendText.mock.calls[0]?.[1] ?? "";
     const file = /'(\/[^']*private-[a-f0-9]{64}\.json)'/.exec(command)?.[1];
     expect(file).toBeDefined();
-    expect(JSON.parse(fs.readFileSync(file!, "utf8"))).toMatchObject({ custom: "kept",
-      statusLine: { type: "command", command: expect.stringContaining(f.collector) }, hooks: { SessionStart: expect.any(Array) } });
+    expect(JSON.parse(fs.readFileSync(file!, "utf8"))).toMatchObject({ ...JSON.parse(edited), hooks: { SessionStart: expect.any(Array) } });
     expect(command).toContain("'--resume' 'same'");
-    expect(fs.readFileSync(path.join(f.cwd, "operator.json"), "utf8")).toBe(original);
+    expect(command).not.toContain("private revision");
+    expect(fs.readFileSync(source, "utf8")).toBe(edited);
   });
 
   it.each(["fresh", "fork"] as const)("sends managed telemetry through the %s launch entry point without project settings writes", async kind => {

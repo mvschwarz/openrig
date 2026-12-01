@@ -45,8 +45,8 @@ export const PHASE_D_POLICIES = [
   "quiet-release",
   // A person's mode ends at its scheduled end: one job per application.
   "mode-scheduled-end",
-  // Seat pool (#3395): one job per model member with a `pool` block, ensured by the daemon. Accepted here so the
-  // ensure can register it; the watchdog engine does not run it until the activation change arms it.
+  // Seat pool (#3395): one job per model member with a `pool` block, ensured by the daemon on launch, re-apply and
+  // daemon start once the job is armed (see seat-pool-registration.ts).
   "seat-pool",
 ] as const;
 
@@ -54,8 +54,9 @@ export const PHASE_D_POLICIES = [
  * Policies daemon start ensures one active-or-stopped row for, keyed by the exact target session
  * (`ensureAutoRegistrationAtStartup`). `idle-gate-qitem` is left out: its key is the seat's whole
  * set of session aliases, and startup only audits it. `seat-pool` is left out too: it is also keyed by
- * aliases, and its ensure reports duplicates without picking one, so a hand registration never
- * replaces (and so never restarts) a job an operator stopped.
+ * aliases, and its own daemon-start loop passes them to `ensureAutoRegistrationAtStartup`; on launch and
+ * re-apply its ensure reports duplicates without picking one. So a hand registration never replaces (and
+ * so never restarts) a job an operator stopped.
  */
 export const AUTO_REGISTERED_POLICIES: readonly string[] = [
   "parked-owner-consumer",
@@ -557,18 +558,21 @@ export class WatchdogJobsRepository {
    * `ensureAutoRegistration` for daemon start (#3437): when the tuple already holds more than one
    * active/stopped row, keep one (a stopped row wins, as an operator opt-out; otherwise the newest),
    * retire the rest as terminal, warn with every job id, and ensure again. Startup never aborts on it.
+   * `historicalTargetSessions` are the target's other names, as `ensureAutoRegistration` takes them: the rows under
+   * any of them count as one tuple (by default only the target's own name, as before).
    */
   ensureAutoRegistrationResolvingDuplicates(
     input: EnsureAutoRegistrationInput,
     warn: (message: string) => void,
+    historicalTargetSessions: string[] = [input.targetSession],
   ): WatchdogJob {
     try {
-      return this.ensureAutoRegistration(input);
+      return this.ensureAutoRegistration(input, historicalTargetSessions);
     } catch (error) {
       if (!(error instanceof WatchdogJobsError) || error.code !== "auto_registration_ambiguous") throw error;
     }
     const targetGenerationUuid = input.targetGenerationUuid ?? null;
-    const rows = this.listExactTuple(input.policy, input.targetSession, targetGenerationUuid)
+    const rows = this.listAliasTuples(input.policy, historicalTargetSessions, targetGenerationUuid)
       .filter((row) => row.state === "active" || row.state === "stopped");
     const kept = [...rows].reverse().find((row) => row.state === "stopped") ?? rows[rows.length - 1]!;
     const retired = rows.filter((row) => row.jobId !== kept.jobId);
@@ -583,11 +587,13 @@ export class WatchdogJobsRepository {
     warn(
       `[watchdog] ${input.policy}/${input.targetSession} had ${rows.length} active/stopped jobs; ` +
       `kept ${kept.jobId} (${kept.state}) and retired ${retired.map((row) => `${row.jobId} (${row.state})`).join(", ")} as terminal. ` +
-      (kept.state === "stopped"
-        ? `To turn it back on, run 'rig watchdog register' for the same policy and target; it now replaces the stopped job.`
-        : `No action needed.`),
+      (kept.state !== "stopped"
+        ? `No action needed.`
+        : AUTO_REGISTERED_POLICIES.includes(input.policy)
+          ? `To turn it back on, run 'rig watchdog register' for the same policy and target; it now replaces the stopped job.`
+          : `It stays stopped: the daemon never restarts a job an operator stopped.`),
     );
-    return this.ensureAutoRegistration(input);
+    return this.ensureAutoRegistration(input, historicalTargetSessions);
   }
 
   /**
@@ -600,9 +606,10 @@ export class WatchdogJobsRepository {
   ensureAutoRegistrationAtStartup(
     input: EnsureAutoRegistrationInput,
     warn: (message: string) => void,
+    historicalTargetSessions: string[] = [input.targetSession],
   ): WatchdogJob | null {
     try {
-      return this.ensureAutoRegistrationResolvingDuplicates(input, warn);
+      return this.ensureAutoRegistrationResolvingDuplicates(input, warn, historicalTargetSessions);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const details = error instanceof WatchdogJobsError && error.details !== undefined
@@ -756,6 +763,15 @@ export class WatchdogJobsRepository {
     const rows = this.db
       .prepare(`SELECT * FROM watchdog_jobs WHERE state = 'active' ORDER BY registered_at ASC`)
       .all() as JobRow[];
+    return rows.map(rowToJob);
+  }
+
+  /** The active jobs whose stored spec contains `text` (an exact substring, not a pattern), in listActive's order. A
+   *  reader that keys on one value loads only those, instead of every active job. */
+  listActiveContaining(text: string): WatchdogJob[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM watchdog_jobs WHERE state = 'active' AND instr(spec_yaml, ?) > 0 ORDER BY registered_at ASC`)
+      .all(text) as JobRow[];
     return rows.map(rowToJob);
   }
 

@@ -16,6 +16,12 @@ import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { runStuckSweep } from "../../daemon/src/domain/queue-stuck-sweep.js";
+import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
+import { getSelfHostId, setSelfHostId } from "../../daemon/src/domain/hosts/fanout-contract.js";
+import { makeQueuePorts } from "../../daemon/src/domain/gateway/slack/queue-access.js";
+import { SlackNoticeContentDedup } from "../../daemon/src/domain/gateway/slack/notice-content-dedup.js";
+import { addHumanFragment, loadHumanRegistry, projectionPath, type LoadResult } from "../../daemon/src/domain/gateway/human-registry.js";
 import { addGrant, startMcpHttpServer } from "../src/mcp-http.js";
 
 const LEAD = "lead@team";
@@ -23,6 +29,7 @@ const LEAD = "lead@team";
 describe("bounded rig_queue_show over HTTP", () => {
   let db: Database.Database;
   let home: string;
+  let dbPath: string;
   let repo: QueueRepository;
   let bus: EventBus;
   let daemon: ServerType;
@@ -31,35 +38,81 @@ describe("bounded rig_queue_show over HTTP", () => {
   let client: Client;
   let token: string;
   let otherToken: string;
+  let recipientRegistered: boolean;
+  let recipientConnector: "slack" | "relay";
+  let onRegistryRead: (() => void) | undefined;
+  let registryUnreadable: boolean;
+  let useDiskRegistry: boolean;
+  let interceptDaemon: ((request: Request) => Promise<Response | undefined>) | undefined;
   const savedHome = process.env.OPENRIG_HOME;
+  const savedDb = process.env.OPENRIG_DB;
+  const savedSelf = getSelfHostId();
 
   beforeEach(async () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), "queue-wait-"));
     process.env.OPENRIG_HOME = home;
-    db = createDb(":memory:");
+    dbPath = path.join(home, "queue.sqlite");
+    process.env.OPENRIG_DB = dbPath;
+    db = createDb(dbPath);
     migrate(db, ALL_MIGRATIONS);
+    db.prepare("INSERT INTO self_host_identity VALUES (1, 'queue-wait-fixture', '', '')").run();
+    setSelfHostId("queue-wait-fixture");
     bus = new EventBus(db);
-    repo = new QueueRepository(db, bus, { validateRig: () => true });
-    const { app } = createTestApp(db, { appDeps: { queueRepo: repo, eventBus: bus } });
-    daemon = await new Promise<ServerType>(resolve => {
-      const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, () => resolve(server));
-    });
+    recipientRegistered = true;
+    recipientConnector = "slack";
+    onRegistryRead = undefined;
+    registryUnreadable = false;
+    useDiskRegistry = false;
+    interceptDaemon = undefined;
+    repo = makeRepo();
+    daemon = await startDaemon(0);
     daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
     const tokenFile = path.join(home, "tokens.json");
-    token = await addGrant(tokenFile, { name: "lead", seat: LEAD, rigs: [], roots: [], workspace: false, owner: false });
+    token = await addGrant(tokenFile, { name: "lead", seat: LEAD, rigs: [], roots: [], workspace: false, owner: false, person: "fixture-person" });
     otherToken = await addGrant(tokenFile, { name: "other", seat: "other@elsewhere", rigs: [], roots: [], workspace: false, owner: false });
     mcp = await startMcpHttpServer({ daemonUrl, host: "127.0.0.1", port: 0, tokenFile });
     client = new Client({ name: "wait-fixture", version: "1" });
     await client.connect(new StreamableHTTPClientTransport(new URL(mcp.url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
   });
 
+  function loadPeople(): LoadResult {
+    onRegistryRead?.();
+    if (useDiskRegistry) return loadHumanRegistry(home);
+    if (registryUnreadable) return { ok: false, error: "fixture registry unreadable" };
+    return { ok: true, entities: recipientRegistered
+      ? [{ entityId: "fixture-person", class: "human", address: "fixture-person@external", displayName: "Fixture Person",
+        connectorBindings: [{ kind: recipientConnector, connectorRef: "fixture", secretsRef: "fixture", role: "primary", handle: "U123456" }],
+        prefs: { deliveryClass: "A" } }] : [] };
+  }
+
+  function makeRepo() {
+    const queue = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: loadPeople });
+    queue.attachOutbox(new OutboxHandler(db));
+    return queue;
+  }
+
+  function startDaemon(port: number) {
+    const { app } = createTestApp(db, { appDeps: { queueRepo: repo, eventBus: bus } });
+    return new Promise<ServerType>(resolve => {
+      const server = serve({ fetch: async (request, env) => {
+        return await interceptDaemon?.(request) ?? app.fetch(request, env);
+      }, port, hostname: "127.0.0.1" }, () => resolve(server));
+    });
+  }
+
+  function stopDaemon() {
+    return new Promise<void>(resolve => { daemon.closeAllConnections(); daemon.close(() => resolve()); });
+  }
+
   afterEach(async () => {
     await client?.close();
     await mcp?.close();
-    await new Promise<void>(resolve => { daemon.closeAllConnections(); daemon.close(() => resolve()); });
+    await stopDaemon();
     db.close();
     fs.rmSync(home, { recursive: true, force: true });
     if (savedHome === undefined) delete process.env.OPENRIG_HOME; else process.env.OPENRIG_HOME = savedHome;
+    if (savedDb === undefined) delete process.env.OPENRIG_DB; else process.env.OPENRIG_DB = savedDb;
+    setSelfHostId(savedSelf);
   });
 
   const create = (qitemId: string, destinationSession = LEAD) => repo.create({ qitemId, sourceSession: destinationSession, destinationSession, body: "Question", nudge: false });
@@ -69,6 +122,528 @@ describe("bounded rig_queue_show over HTTP", () => {
     method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
       "MCP-Protocol-Version": "2025-06-18", ...(key ? { Authorization: `Bearer ${key}` } : {}) },
     body: JSON.stringify(body), signal,
+  });
+
+  const lateQuestion = async (qitemId: string, expectedState = "waiting") => {
+    const result = await client.callTool({ name: "rig_queue_create", arguments: {
+      qitemId, destination: LEAD, body: "Question", lateAnswer: true,
+    } });
+    expect(result.isError, JSON.stringify(result.structuredContent ?? result.content)).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ qitemId, lateAnswer: { state: expectedState } });
+    return (result.structuredContent?.lateAnswer as { deliveryId: string }).deliveryId;
+  };
+  const lateAnswer = (qitemId: string, sender = LEAD) => fetch(`${daemonUrl}/api/queue/${qitemId}/update`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": sender },
+    body: JSON.stringify({ state: "done", closureReason: "no-follow-on", resolution: "The lead answer" }),
+  });
+  const lateStatus = async (qitemId: string) => (await (await fetch(`${daemonUrl}/api/queue/${qitemId}`)).json()).lateAnswer;
+  const stop = (id: string, principal = "lead", recipient = "fixture-person@external") => fetch(`${daemonUrl}/api/queue/${id}/wait-stopped`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD,
+      "X-OpenRig-Principal": JSON.stringify({ source: "file", id: principal }) },
+    body: JSON.stringify({ recipient }),
+  });
+  const rawWait = (qitemId: string, id: number, signal: AbortSignal) => raw(token, {
+    jsonrpc: "2.0", id, method: "tools/call", params: { name: "rig_queue_show", arguments: { qitemId, waitSeconds: 50 } },
+  }, signal).catch(() => undefined);
+  const manualUpdate = (deliveryId: string, body = "Manual lead update") => fetch(`${daemonUrl}/api/queue/create`, {
+    method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": LEAD },
+    body: JSON.stringify({ qitemId: deliveryId, destinationSession: "fixture-person@external", humanIntent: "update", body, summary: body }),
+  });
+  const gatewayNotices = () => makeQueuePorts(repo, { loadHumanRegistry: loadPeople }).listHumanAlerts({});
+
+  it.each(["blocked", "handed-off"] as const)("records a normal %s wait return without an answer", async state => {
+    const id = `qitem-late-return-${state}`;
+    const deliveryId = await lateQuestion(id);
+    const subscriptions = bus.subscriberCount;
+    const waiting = show(id, 5);
+    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    if (state === "blocked") repo.update({ qitemId: id, actorSession: LEAD, state, blockedOn: "external:fixture-dependency" });
+    else await repo.handoff({ qitemId: id, fromSession: LEAD, toSession: "other@team", nudge: false });
+
+    expect((await waiting).structuredContent).toMatchObject({ item: { state }, followUp: "recorded" });
+    const { followUpId } = await lateStatus(id);
+    expect(repo.getById(followUpId)).toMatchObject({ destinationSession: LEAD, state: "pending" });
+    expect(await gatewayNotices()).toEqual([]);
+    if (state === "blocked") {
+      expect((await lateAnswer(id)).status).toBe(200);
+      expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, body: "The lead answer" })]);
+    }
+  });
+
+  it("retries the same disconnected wait stop after two transient failures", async () => {
+    const id = "qitem-late-retry-disconnect";
+    await lateQuestion(id);
+    let attempts = 0;
+    interceptDaemon = async request => {
+      if (new URL(request.url).pathname === `/api/queue/${id}/wait-stopped` && ++attempts <= 2) return new Response(null, { status: 503 });
+      return undefined;
+    };
+    const subscriptions = bus.subscriberCount;
+    const controller = new AbortController();
+    const waiting = rawWait(id, 122, controller.signal);
+    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    controller.abort();
+    await waiting;
+    await expect.poll(() => lateStatus(id)).toMatchObject({ state: "waiting-for-answer", followUpId: expect.any(String) });
+    expect(attempts).toBe(3);
+  });
+
+  it("queues one registered-person update when the caller hangs up before the lead answers", async () => {
+    const id = "qitem-late-disconnect";
+    const deliveryId = await lateQuestion(id);
+    const subscriptions = bus.subscriberCount;
+    const controller = new AbortController();
+    const waiting = rawWait(id, 120, controller.signal);
+    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    controller.abort();
+    await waiting;
+    await expect.poll(() => lateStatus(id)).toMatchObject({ deliveryId, state: "waiting-for-answer", followUpId: expect.any(String) });
+    const { followUpId } = await lateStatus(id);
+    expect(repo.getById(followUpId)).toMatchObject({ destinationSession: LEAD, state: "pending" });
+    expect((await lateAnswer(id)).status).toBe(200);
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, state: "queued" });
+    expect(repo.getById(deliveryId)).toMatchObject({ sourceSession: LEAD, destinationSession: "fixture-person@external",
+      humanIntent: "update", body: "The lead answer" });
+    expect(repo.getById(followUpId)?.state).toBe("done");
+  });
+
+  it("reconciles an already recorded answer when the caller's stop arrives afterward", async () => {
+    const id = "qitem-late-reverse";
+    const deliveryId = await lateQuestion(id);
+    expect((await lateAnswer(id)).status).toBe(200);
+    expect(repo.getById(deliveryId)).toBeNull();
+    for (const response of await Promise.all([stop(id), stop(id)])) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ lateAnswer: { deliveryId, state: "queued" } });
+    }
+    expect(repo.getById(deliveryId)).toMatchObject({ humanIntent: "update", body: "The lead answer" });
+  });
+
+  it("queues the ready answer if the HTTP response is lost after the lead closes the question", async () => {
+    const id = "qitem-late-lost-response";
+    const deliveryId = await lateQuestion(id);
+    const { promise, resolve: release } = Promise.withResolvers<void>();
+    let readingTransitions = false;
+    interceptDaemon = async request => {
+      if (new URL(request.url).pathname !== `/api/queue/${id}/transitions`) return;
+      readingTransitions = true;
+      await promise;
+    };
+    const subscriptions = bus.subscriberCount;
+    const controller = new AbortController();
+    const waiting = rawWait(id, 121, controller.signal);
+    try {
+      await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+      expect((await lateAnswer(id)).status).toBe(200);
+      await expect.poll(() => readingTransitions).toBe(true);
+      expect(repo.getById(deliveryId)).toBeNull();
+      controller.abort();
+      await waiting;
+      await expect.poll(() => lateStatus(id)).toMatchObject({ deliveryId, state: "queued" });
+      expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, body: "The lead answer" })]);
+    } finally {
+      release();
+    }
+  });
+
+  it("keeps the ready answer when reading its transitions fails", async () => {
+    const id = "qitem-late-transitions-error";
+    const deliveryId = await lateQuestion(id);
+    interceptDaemon = async request => {
+      if (new URL(request.url).pathname === `/api/queue/${id}/transitions`) {
+        return Response.json({ error: "transitions_unavailable", message: "Transitions unavailable" }, { status: 503 });
+      }
+    };
+    const subscriptions = bus.subscriberCount;
+    const waiting = show(id, 5);
+    await expect.poll(() => bus.subscriberCount).toBe(subscriptions + 1);
+    const answered = await lateAnswer(id);
+    expect(answered.status, await answered.text()).toBe(200);
+
+    expect(await waiting).toMatchObject({
+      isError: true,
+      structuredContent: { code: "transitions_unavailable", message: "Transitions unavailable", status: 503, followUp: "recorded" },
+    });
+    expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, body: "The lead answer" })]);
+  });
+
+  it.each(["recorded", "unconfirmed"] as const)("keeps the failed waited GET's error with a %s follow-up", async followUp => {
+    const id = "qitem-late-waited-get-error";
+    await lateQuestion(id);
+    interceptDaemon = async request => {
+      const url = new URL(request.url);
+      if (url.pathname === `/api/queue/${id}` && url.searchParams.has("waitSeconds")) {
+        return Response.json({ error: "wait_unavailable", message: "Wait unavailable" }, { status: 503 });
+      }
+      if (followUp === "unconfirmed" && url.pathname === `/api/queue/${id}/wait-stopped`) {
+        return new Response(null, { status: 503 });
+      }
+    };
+
+    expect(await show(id, 5)).toMatchObject({
+      isError: true,
+      structuredContent: { code: "wait_unavailable", message: "Wait unavailable", status: 503, followUp },
+    });
+    expect(await lateStatus(id)).toMatchObject({ state: followUp === "recorded" ? "waiting-for-answer" : "waiting" });
+  });
+
+  it("recovers a timed-out wait after reopening the daemon database and gives the gateway one stable update", async () => {
+    const id = "qitem-late-restart";
+    const deliveryId = await lateQuestion(id);
+    expect((await show(id, 1)).structuredContent).toMatchObject({ waited: { outcome: "timeout", seconds: 1, followUp: "recorded" } });
+    await stopDaemon();
+    db.close();
+    db = createDb(dbPath);
+    migrate(db, ALL_MIGRATIONS);
+    bus = new EventBus(db);
+    repo = makeRepo();
+    daemon = await startDaemon(0);
+    daemonUrl = `http://127.0.0.1:${(daemon.address() as AddressInfo).port}`;
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, state: "waiting-for-answer" });
+    expect((await lateAnswer(id)).status).toBe(200);
+    expect((await stop(id)).status).toBe(200);
+    expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, humanIntent: "update", body: "The lead answer" })]);
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, state: "queued", deliveryOutcome: null });
+  });
+
+  it.each(["manual", "automatic", "concurrent"])("coalesces the %s path and its retry into one gateway notice", async order => {
+    const id = `qitem-late-race-${order}`;
+    const deliveryId = await lateQuestion(id);
+    expect((await stop(id)).status).toBe(200);
+    const automatic = () => lateAnswer(id);
+    const manual = () => manualUpdate(deliveryId);
+    if (order === "concurrent") {
+      expect((await Promise.all([manual(), automatic()])).map(reply => reply.status)).toEqual([201, 200]);
+    } else if (order === "manual") {
+      expect((await manual()).status).toBe(201);
+      expect((await automatic()).status).toBe(200);
+    } else {
+      expect((await automatic()).status).toBe(200);
+      expect((await manual()).status).toBe(201);
+    }
+    const retry = await manual();
+    expect(await retry.json()).toMatchObject({ qitemId: deliveryId, humanIntent: "update" });
+    const expectedBody = order === "manual" ? "Manual lead update" : order === "automatic" ? "The lead answer" : expect.any(String);
+    expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, humanIntent: "update", body: expectedBody })]);
+    const status = await lateStatus(id);
+    const answerMatches = repo.getById(deliveryId)?.body === "The lead answer";
+    expect(status).toMatchObject({ deliveryId, state: answerMatches ? "queued" : "manual-required" });
+    expect(repo.getById(status.followUpId)?.state).toBe(answerMatches ? "done" : "pending");
+  });
+
+  it("treats a matching manual answer as queued and returns a reopened question to the lead", async () => {
+    const id = "qitem-late-reopened";
+    const deliveryId = await lateQuestion(id);
+    expect((await manualUpdate(deliveryId, "The lead answer")).status).toBe(201);
+    expect((await stop(id)).status).toBe(200);
+    expect((await lateAnswer(id)).status).toBe(200);
+    const { followUpId } = await lateStatus(id);
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, state: "queued" });
+    expect(repo.getById(followUpId)?.state).toBe("done");
+    repo.update({ qitemId: id, actorSession: LEAD, state: "pending", reopen: true, transitionNote: "Check the answer again" });
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, state: "manual-required", deliveryOutcome: null, followUpId });
+    expect(repo.getById(followUpId)?.state).toBe("pending");
+    expect((await lateAnswer(id)).status).toBe(200);
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, state: "manual-required" });
+    expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, body: "The lead answer" })]);
+  });
+
+  it("keeps a later episode's first written answer with the lead", async () => {
+    const id = "qitem-late-first-close-without-answer";
+    const deliveryId = await lateQuestion(id);
+    expect((await stop(id)).status).toBe(200);
+    repo.update({ qitemId: id, actorSession: LEAD, state: "done", closureReason: "no-follow-on" });
+    repo.update({ qitemId: id, actorSession: LEAD, state: "pending", reopen: true, transitionNote: "Review again" });
+    expect((await lateAnswer(id)).status).toBe(200);
+    const status = await lateStatus(id);
+    expect(status).toMatchObject({ deliveryId, hasAnswer: false, state: "manual-required" });
+    expect(repo.getById(id)?.resolution).toBe("The lead answer");
+    expect(repo.getById(status.followUpId)).toMatchObject({ state: "pending", destinationSession: LEAD });
+    expect(repo.getById(deliveryId)).toBeNull();
+    expect(await gatewayNotices()).toEqual([]);
+  });
+
+  async function stageForRevocation(id: string) {
+    const deliveryId = await lateQuestion(id);
+    expect((await stop(id)).status).toBe(200);
+    expect((await lateAnswer(id)).status).toBe(200);
+    const { followUpId } = await lateStatus(id);
+    expect(repo.getById(followUpId)?.state).toBe("done");
+    const alert = (await gatewayNotices()).find(item => item.qitemId === deliveryId);
+    if (!alert?.notificationKey) throw new Error("Staged update is missing its notification key");
+    return { deliveryId, followUpId, alert, key: alert.notificationKey };
+  }
+
+  async function sweepQueue() {
+    const result = await runStuckSweep({ db, queueRepo: repo });
+    expect(result.outcome, result.error).not.toBe("failed");
+  }
+
+  it("keeps a staged follow-up settled during a registry outage and reopens it after confirmed revocation", async () => {
+    const id = "qitem-late-revocation-after-outage";
+    const { deliveryId, followUpId } = await stageForRevocation(id);
+    const settled = repo.listTransitions(followUpId);
+    registryUnreadable = true;
+    await sweepQueue();
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId, state: "queued" });
+    expect((await stop(id)).status).toBe(200);
+    expect(repo.listTransitions(followUpId)).toEqual(settled);
+    expect(repo.getById(followUpId)?.state).toBe("done");
+    expect(repo.getById(deliveryId)).toMatchObject({ state: "pending", body: "The lead answer" });
+
+    registryUnreadable = false;
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId, state: "queued" });
+    recipientRegistered = false;
+    await sweepQueue();
+    expect(repo.getById(followUpId)).toMatchObject({ state: "pending", destinationSession: LEAD });
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId, state: "manual-required" });
+    expect(repo.getById(deliveryId)?.body).toBe("The lead answer");
+  });
+
+  it.each(["none", "posted", "marked", "accepted"] as const)("recovers a revoked recipient with a %s receipt", async receipt => {
+    if (receipt === "accepted") recipientConnector = "relay";
+    const id = `qitem-late-revocation-${receipt}`;
+    const { deliveryId, followUpId, alert, key } = await stageForRevocation(id);
+    if (receipt === "posted") {
+      repo.update({ qitemId: deliveryId, actorSession: "daemon@kernel", state: "done", closureReason: "no-follow-on",
+        transitionNote: `slack-owner-notification-posted notification_key=${key} message_ts=123.45` });
+    } else if (receipt === "marked") {
+      const message = { ts: "123.45", text: "The lead answer", blocks: [] };
+      const dedup = new SlackNoticeContentDedup({ queue: repo, token: "fixture", signal: new AbortController().signal,
+        seen: () => {}, log: () => {}, fetchImpl: async url => {
+          if (url.includes("/conversations.history?")) return Response.json({ ok: true, messages: [message] });
+          if (url.endsWith("/chat.update")) return Response.json({ ok: true, channel: "C123", ts: message.ts });
+          throw new Error(`Unexpected Slack fixture request: ${url}`);
+        } });
+      dedup.posted({ ...alert, qitemId: "qitem-previous-notice" }, message.ts, "C123");
+      await dedup.deliver(alert, async () => { throw new Error("Expected the previous message to be edited"); });
+      expect(repo.listTransitions(deliveryId).some(t =>
+        t.transitionNote?.startsWith(`slack-owner-notification-marked notification_key=${key} `))).toBe(true);
+    } else if (receipt === "accepted") {
+      repo.recordRelayOwnerNotificationAccepted({ qitemId: deliveryId, notificationKey: key, deliveryId: "fixture-delivery",
+        connectorRef: "fixture", level: "NOTICE", kind: "human-update" });
+    }
+    recipientRegistered = false;
+    await sweepQueue();
+    expect(repo.getById(followUpId)?.state).toBe(receipt === "none" ? "pending" : "done");
+    const outcome = receipt === "none" ? null : receipt === "marked" ? "posted" : receipt;
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId,
+      state: receipt === "none" ? "manual-required" : "queued", deliveryOutcome: outcome });
+    expect(await gatewayNotices()).toEqual([]);
+    expect(repo.getById(deliveryId)?.body).toBe("The lead answer");
+    const transitions = repo.listTransitions(followUpId);
+    await sweepQueue();
+    expect(repo.listTransitions(followUpId)).toEqual(transitions);
+    if (receipt === "none") {
+      const channel = { address: "fixture-person@external" };
+      const gateway = makeQueuePorts(repo, { loadHumanRegistry: loadPeople, sharedChannels: () => [channel] });
+      expect(await gateway.listHumanAlerts({})).toEqual([]);
+      repo.update({ qitemId: followUpId, actorSession: LEAD, state: "done", closureReason: "no-follow-on" });
+      await sweepQueue();
+      expect(repo.getById(followUpId)?.state).toBe("done");
+    }
+  });
+
+  it("settles the reopened lead follow-up when an in-flight relay update is accepted after revocation", async () => {
+    recipientConnector = "relay";
+    const id = "qitem-late-delayed-relay-receipt";
+    const { deliveryId, followUpId, key } = await stageForRevocation(id);
+    recipientRegistered = false;
+    await sweepQueue();
+    expect(repo.getById(followUpId)).toMatchObject({ state: "pending", destinationSession: LEAD });
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId, state: "manual-required", deliveryOutcome: null });
+
+    repo.recordRelayOwnerNotificationAccepted({ qitemId: deliveryId, notificationKey: key, deliveryId: "fixture-delivery",
+      connectorRef: "fixture", level: "NOTICE", kind: "human-update" });
+    expect(repo.getById(followUpId)?.state).toBe("done");
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId, state: "queued", deliveryOutcome: "accepted" });
+    expect(repo.getById(deliveryId)?.body).toBe("The lead answer");
+  });
+
+  it.each(["answer", "stop"] as const)("keeps the %s when gateway staging fails", async primary => {
+    const id = `qitem-late-stage-failure-${primary}`;
+    const deliveryId = await lateQuestion(id);
+    expect((await (primary === "answer" ? stop(id) : lateAnswer(id))).status).toBe(200);
+    db.exec(`CREATE TEMP TRIGGER fixture_gateway_failure BEFORE INSERT ON outbox_entries
+      WHEN NEW.destination_session = 'fixture-person@external'
+      BEGIN SELECT RAISE(ABORT, 'fixture gateway staging failed'); END;`);
+    expect((await (primary === "answer" ? lateAnswer(id) : stop(id))).status).toBe(200);
+    expect(repo.getById(id)).toMatchObject({ state: "done", resolution: "The lead answer",
+      lastNudgeResult: expect.stringContaining("fixture gateway staging failed") });
+    const status = await lateStatus(id);
+    expect(status).toMatchObject({ deliveryId, state: "manual-required", hasAnswer: true });
+    expect(repo.getById(status.followUpId)).toMatchObject({ state: "pending", destinationSession: LEAD });
+    expect(repo.getById(deliveryId)).toBeNull();
+    expect(await gatewayNotices()).toEqual([]);
+    db.exec("DROP TRIGGER fixture_gateway_failure");
+    expect((await stop(id)).status).toBe(200);
+    expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, body: "The lead answer" })]);
+  });
+
+  async function expectStopWithManualFollowUp(id: string, deliveryId: string, diagnostic: string): Promise<string> {
+    const response = await stop(id);
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(200);
+    expect(body).toMatchObject({ lateAnswer: { deliveryId, state: "manual-required", hasAnswer: true, followUpId: expect.any(String) } });
+    const { followUpId } = body.lateAnswer;
+    expect(db.prepare("SELECT stopped FROM queue_late_answers WHERE question_id = ?").get(id)).toEqual({ stopped: 1 });
+    expect(db.prepare("SELECT state, resolution, last_nudge_result FROM queue_items WHERE qitem_id = ?").get(id)).toMatchObject({
+      state: "done", resolution: "The lead answer", last_nudge_result: expect.stringContaining(diagnostic),
+    });
+    expect(db.prepare("SELECT state, destination_session FROM queue_items WHERE qitem_id = ?").get(followUpId))
+      .toEqual({ state: "pending", destination_session: LEAD });
+    expect(repo.getById(deliveryId)).toBeNull();
+    return followUpId;
+  }
+
+  it.each(["once", "through follow-up"] as const)("keeps the stop and lead follow-up when the recipient read fails %s", async duration => {
+    const id = "qitem-late-staging-registry-error";
+    const deliveryId = await lateQuestion(id);
+    expect((await lateAnswer(id)).status).toBe(200);
+    const stopped = db.prepare("SELECT 1 FROM queue_late_answers WHERE question_id = ? AND stopped = 1");
+    onRegistryRead = () => {
+      if (!stopped.get(id)) return;
+      if (duration === "once") onRegistryRead = undefined;
+      throw Object.assign(new Error("EIO: fixture recipient registry read failed"), { code: "EIO" });
+    };
+
+    const followUpId = await expectStopWithManualFollowUp(id, deliveryId, "EIO: fixture recipient registry read failed");
+    // The ordinary question and follow-up views also read the registry to classify people.
+    onRegistryRead = undefined;
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId, state: "manual-required" });
+    expect((await show(followUpId)).structuredContent).toMatchObject({ item: { state: "pending", destinationSession: LEAD } });
+  });
+
+  it("keeps the stop and lead follow-up if the registry becomes unreadable while staging the update", async () => {
+    const id = "qitem-late-registry-outage-during-staging";
+    const deliveryId = await lateQuestion(id);
+    expect((await lateAnswer(id)).status).toBe(200);
+    const delivery = db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?");
+    let outage = false;
+    onRegistryRead = () => {
+      // Start after the optional insert and keep failing even when its savepoint rolls back.
+      if (!outage && !delivery.get(deliveryId)) return;
+      outage = true;
+      throw Object.assign(new Error("EIO: registry unavailable during staging"), { code: "EIO" });
+    };
+
+    const followUpId = await expectStopWithManualFollowUp(id, deliveryId, "EIO: registry unavailable during staging");
+    onRegistryRead = undefined;
+    expect((await stop(id)).status).toBe(200);
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, followUpId, state: "queued" });
+    expect(repo.getById(followUpId)?.state).toBe("done");
+    expect(await gatewayNotices()).toEqual([expect.objectContaining({ qitemId: deliveryId, body: "The lead answer" })]);
+  });
+
+  it("refuses an ordinary person update during a registry read failure and classifies it on retry", async () => {
+    const people = loadPeople();
+    if (!people.ok) throw new Error(people.error);
+    expect(addHumanFragment(people.entities[0], home)).toMatchObject({ ok: true });
+    useDiskRegistry = true;
+    const id = "qitem-ordinary-update-registry-failure";
+    const projection = projectionPath(home);
+    const savedProjection = `${projection}.saved`;
+    fs.renameSync(projection, savedProjection);
+    fs.mkdirSync(projection);
+    try {
+      const response = await manualUpdate(id);
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({ error: "internal_error", message: expect.stringContaining("EISDIR") });
+      expect(repo.getById(id)).toBeNull();
+    } finally {
+      fs.rmdirSync(projection);
+      fs.renameSync(savedProjection, projection);
+    }
+    expect((await manualUpdate(id)).status).toBe(201);
+    expect(repo.listTransitions(id)).toEqual([expect.objectContaining({ ownerNotificationKind: "human-update", ownerNotificationLevel: "NOTICE" })]);
+    expect(await gatewayNotices()).toEqual([expect.objectContaining({
+      qitemId: id, destinationSession: "fixture-person@external", body: "Manual lead update",
+    })]);
+  });
+
+  it("reports a failure writing the question itself", async () => {
+    const id = "qitem-late-primary-failure";
+    const deliveryId = await lateQuestion(id);
+    expect((await stop(id)).status).toBe(200);
+    db.exec(`CREATE TEMP TRIGGER fixture_question_failure BEFORE UPDATE OF state ON queue_items
+      WHEN OLD.qitem_id = 'qitem-late-primary-failure'
+      BEGIN SELECT RAISE(ABORT, 'fixture cannot save the question'); END;`);
+    expect((await lateAnswer(id)).ok).toBe(false);
+    expect(repo.getById(id)).toMatchObject({ state: "pending", resolution: null });
+    expect(repo.getById(deliveryId)).toBeNull();
+  });
+
+  it("keeps the question and the grant binding when the registry cannot be read", async () => {
+    const id = "qitem-late-unreadable";
+    registryUnreadable = true;
+    const deliveryId = await lateQuestion(id, "manual-required");
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, recipient: "fixture-person@external", state: "manual-required" });
+    expect((await stop(id)).status).toBe(200);
+    expect((await lateAnswer(id)).status).toBe(200);
+    const { followUpId } = await lateStatus(id);
+    expect(repo.getById(followUpId)).toMatchObject({ destinationSession: LEAD, state: "pending" });
+    expect(repo.getById(deliveryId)).toBeNull();
+  });
+
+  it("keeps the ordinary answer read and rejects a stop from another grant or recipient", async () => {
+    const id = "qitem-late-normal";
+    const deliveryId = await lateQuestion(id);
+    expect((await stop(id, "other")).status).toBe(404);
+    expect((await stop(id, "lead", "somebody-else@external")).status).toBe(404);
+    expect((await lateAnswer(id)).status).toBe(200);
+    expect((await show(id, 50)).structuredContent).toMatchObject({ item: { state: "done", resolution: "The lead answer" } });
+    expect(await lateStatus(id)).toMatchObject({ deliveryId, state: "waiting" });
+    expect(await gatewayNotices()).toEqual([]);
+  });
+
+  it("leaves work for the selected lead if the person is removed or a different actor supplies the resolution", async () => {
+    for (const cause of ["recipient-removed", "other-actor"]) {
+      const id = `qitem-late-${cause}`;
+      recipientRegistered = true;
+      const deliveryId = await lateQuestion(id);
+      expect((await stop(id)).status).toBe(200);
+      if (cause === "recipient-removed") recipientRegistered = false;
+      expect((await lateAnswer(id, cause === "other-actor" ? "other@team" : LEAD)).status).toBe(200);
+      const status = await lateStatus(id);
+      expect(status).toMatchObject({ deliveryId, state: "manual-required", followUpId: expect.any(String) });
+      expect(repo.getById(status.followUpId)).toMatchObject({ destinationSession: LEAD, state: "pending" });
+      expect(repo.getById(deliveryId)).toBeNull();
+    }
+  });
+
+  it("keeps the question id when an older daemon creates the row without confirming a late answer", async () => {
+    // An older daemon accepts the create but ignores the new opt-in field.
+    interceptDaemon = async request => {
+      if (new URL(request.url).pathname === "/api/queue/create") {
+        const { qitemId } = await request.json();
+        return Response.json(await create(qitemId), { status: 201 });
+      }
+    };
+    const question = { destination: LEAD, body: "Question" };
+    const result = await client.callTool({ name: "rig_queue_create", arguments: { ...question, lateAnswer: true } });
+    const id = result.structuredContent?.qitemId;
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: { code: "late_answer_unconfirmed", qitemId: expect.any(String), message: expect.stringContaining("may already exist") },
+    });
+    if (typeof id !== "string") throw new Error("Missing question id");
+    expect(result.content).toEqual([{ type: "text", text: expect.stringContaining(id) }]);
+    expect(repo.getById(id)).toMatchObject({ qitemId: id, state: "pending" });
+
+    const ordinaryId = "qitem-older-daemon-ordinary";
+    const ordinary = await client.callTool({ name: "rig_queue_create", arguments: { ...question, qitemId: ordinaryId } });
+    expect(ordinary.isError).not.toBe(true);
+    expect(ordinary.structuredContent).toMatchObject({ qitemId: ordinaryId, state: "pending" });
+  });
+
+  it("rejects the opt-in without the grant's registered person or an explicit lead", async () => {
+    recipientRegistered = false;
+    for (const destination of ["lead", LEAD]) {
+      const id = `qitem-late-refused-${destination === LEAD ? "person" : "lead"}`;
+      const result = await client.callTool({ name: "rig_queue_create", arguments: { qitemId: id, destination, body: "Question", lateAnswer: true } });
+      expect(result.structuredContent).toMatchObject({ code: "late_answer_refused" });
+      expect(repo.getById(id)).toBeNull();
+    }
   });
 
   it("returns the answer when its pending item completes during the same call", async () => {

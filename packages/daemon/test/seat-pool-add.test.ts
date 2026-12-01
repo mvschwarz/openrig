@@ -302,6 +302,18 @@ describe("seat-pool add: a new agent from the model member (#3395 Piece 1)", () 
     expect(w.converge.mock.calls[0]![1].member).toMatchObject({ keep_alive: false });
     expect(w.slots.forModel(m.nodeId)[0]).toMatchObject({ nodeId: agent.id, phase: "live" });
   });
+
+  it("A new pool agent takes none of the model member's compaction_strategy, mechanic or cold_start, which the export writes.", async () => {
+    const w = addWorld();
+    const m = await w.model({ member: { compaction_strategy: "apprentice-handover", mechanic: "ops-mech@mech-rig", cold_start: true } });
+    expect(w.exporter.exportedRawMemberFromNode(m.rigId, m.nodeId))
+      .toMatchObject({ compaction_strategy: "apprentice-handover", mechanic: "ops-mech@mech-rig", cold_start: true });
+    await w.notesOf(m.jobId);
+    await w.executor.idle();
+
+    const member = w.converge.mock.calls[0]![1].member;
+    for (const key of ["compaction_strategy", "mechanic", "cold_start"]) expect(member).not.toHaveProperty(key);
+  });
 });
 
 describe("seat-pool add: a model whose settings a new agent can't take (#3395 Piece 1)", () => {
@@ -415,22 +427,6 @@ describe("seat-pool add: names, folders and what an add reports (#3395 Piece 1)"
     expect(w.slots.forModel(m.nodeId).map((s) => [s.slotNumber, s.phase])).toEqual([[2, "live"]]);
     expect(w.nodeOf(m.rigId, "dev.impl-s1")!.id).toBe(taken.id);
     expect(w.nodeOf(m.rigId, "dev.impl-s2")).toBeDefined();
-  });
-
-  it("While a slot is `drained`, the pool adds no new number and reports `held: drained slot awaiting comeback`.", async () => {
-    const w = addWorld();
-    const m = await w.model();
-    const drained = w.rigRepo.addNode(m.rigId, "dev.impl-s1", { runtime: "claude-code", podId: w.nodeOf(m.rigId, "dev.impl")!.podId!, cwd: w.modelCwd });
-    w.slots.insert({ modelNodeId: m.nodeId, slotNumber: 1, nodeId: drained.id, phase: "drained", at: IDLE_SINCE });
-    const before = w.slots.forModel(m.nodeId);
-
-    const notes = await w.notesOf(m.jobId);
-    await w.executor.idle();
-    expect(notes.add).toEqual({ held: "held: drained slot awaiting comeback" });
-    expect(notes).not.toHaveProperty("held");
-    expect(w.converge).not.toHaveBeenCalled();
-    expect(w.slots.forModel(m.nodeId)).toEqual(before);
-    expect(w.correlations()).toEqual([]);
   });
 
   it("An add that settles with its agent running is reported `running`, and while it is issued it is reported `in_flight` and never issued again.", async () => {

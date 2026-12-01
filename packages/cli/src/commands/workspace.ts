@@ -37,10 +37,11 @@ interface ValidationReport {
 
 async function withClient<T>(
   deps: WorkspaceDeps,
+  json: boolean | undefined,
   fn: (client: DaemonClient) => Promise<T>,
 ): Promise<T | undefined> {
   const status = await getDaemonStatus(deps.lifecycleDeps);
-  if (!daemonStatusGuard(status)) return undefined;
+  if (!daemonStatusGuard(status, { json })) return undefined;
   const client = deps.clientFactory(getDaemonUrl(status));
   return fn(client);
 }
@@ -119,7 +120,7 @@ export function workspaceCommand(depsOverride?: WorkspaceDeps): Command {
         }
         const root = path.resolve(rootArg ?? process.cwd());
         const deps = getDeps();
-        await withClient(deps, async (client) => {
+        await withClient(deps, opts.json, async (client) => {
           const res = await client.post<ValidationReport>("/api/workspace/validate", {
             root,
             workspaceKind: opts.kind,
@@ -167,7 +168,7 @@ export function workspaceCommand(depsOverride?: WorkspaceDeps): Command {
     )
     .action(async (opts: { workspace?: string; json?: boolean; strict?: boolean }) => {
       const deps = getDeps();
-      await withClient(deps, async (client) => {
+      await withClient(deps, opts.json, async (client) => {
         const requestBody: { workspaceRoot?: string; filesAllowlistOverride?: string } = {};
         if (opts.workspace) requestBody.workspaceRoot = path.resolve(opts.workspace);
         // FR-5e A2 — CLI-side env overlay for files.allowlist. The

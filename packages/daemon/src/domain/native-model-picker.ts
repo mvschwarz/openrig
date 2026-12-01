@@ -13,7 +13,7 @@ export function isModelPickerHeader(evidence: string | null | undefined): boolea
 }
 
 /** The choice rows between a picker's instruction and its footer hold exactly one highlighted, numbered row. */
-function oneHighlightedChoice(body: string[], pointer: string): boolean {
+export function oneHighlightedChoice(body: string[], pointer: string): boolean {
   const choice = new RegExp(`^(?:[↑↓]\\s*)?(?:${pointer}\\s*)?\\d+\\.\\s+\\S`);
   const highlighted = new RegExp(`^(?:[↑↓]\\s*)?${pointer}\\s*\\d+\\.\\s+\\S`);
   return body.some(line => choice.test(line)) && body.filter(line => highlighted.test(line)).length === 1;
