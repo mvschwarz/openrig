@@ -44,6 +44,8 @@ const ours = (relay = RELAY) => ({ hooks: [{ type: "command", command: `node "${
 const trustOf = (event: (typeof EVENTS)[number], groupIndex: number, relay = RELAY) =>
   computeCodexHookTrust(event, { keySource: HOOKS, command: `node "${relay}"`, timeoutSec: 5, groupIndex, statusMessage: "OpenRig activity" });
 
+const state = (config: string) => (parseToml(config) as { hooks?: { state?: Record<string, Record<string, unknown>> } }).hooks?.state ?? {};
+
 describe("Codex activity hooks with an existing hooks.json", () => {
   it("adds OpenRig's groups after the user's, trusts exactly them, and writes no inline block", () => {
     const user = { hooks: { SessionStart: [USER_GROUP] } };
@@ -145,7 +147,6 @@ describe("Codex activity hooks without a hooks.json", () => {
 });
 
 describe("Codex activity hooks with a hooks.json keep the person's own state (#1957 round 1)", () => {
-  const state = (config: string) => (parseToml(config) as { hooks?: { state?: Record<string, Record<string, unknown>> } }).hooks?.state ?? {};
   const inlineThenJson = (disableStop: boolean) => {
     const first = mockCodexFs({ [RELAY]: "// relay" });
     adapter(first.fs).ensureCodexActivityHooks();
@@ -581,5 +582,54 @@ describe("Codex activity hooks with a hooks.json keep the person's own state (#1
     expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([theirs, ours()]);
     a.removeCodexActivityHooks();
     expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([theirs]);
+  });
+});
+
+// #4269: a captured disable survives storage failures and TOML the line writer cannot extend.
+describe("captured disable write failures", () => {
+  it.each([false, true].flatMap(json => ["write failure", "foreign record"].map(failure => ({ json, failure }))))(
+    "keeps native groups and state when parking fails ($json, $failure)", ({ json, failure }) => {
+      const m = mockCodexFs({ [RELAY]: "// relay", ...(json ? { [HOOKS]: JSON.stringify({ hooks: {} }) } : {}) });
+      const a = adapter(m.fs);
+      a.ensureCodexActivityHooks();
+      const source = json ? HOOKS : CONFIG;
+      m.store[CONFIG] = m.store[CONFIG]!.replace(`[hooks.state."${source}:stop:0:0"]\n`,
+        `[hooks.state."${source}:stop:0:0"]\nenabled = false\n`);
+      const config = m.store[CONFIG], hooks = m.store[HOOKS];
+      if (failure === "foreign record") m.store[DISABLES] = '{"schema":9,"anotherApplication":true}';
+      else vi.mocked(ownedRecords.writeOwnedCodexRecord).mockImplementation(() => { throw new Error("injected park write failure"); });
+      const saved = m.store[DISABLES];
+      const warning = vi.spyOn(console, "error").mockImplementation(() => {});
+      expect(() => a.removeCodexActivityHooks()).not.toThrow();
+      expect(m.store[CONFIG]).toBe(config);
+      expect(m.store[HOOKS]).toBe(hooks);
+      expect(m.store[DISABLES]).toBe(saved);
+      expect(state(m.store[CONFIG]!)[`${source}:stop:0:0`]?.enabled).toBe(false);
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining("choice write warning"));
+    });
+
+  it.each(["inline", "dotted"])("keeps an unapplied parked disable in %s native state", form => {
+    const m = mockCodexFs({ [RELAY]: "// relay" });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    const original = m.store[CONFIG]!;
+    const key = `${CONFIG}:stop:0:0`;
+    const hash = state(original)[key]!.trusted_hash;
+    const table = `[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}`;
+    const entry = form === "inline"
+      ? `${JSON.stringify(key)} = { trusted_hash = ${JSON.stringify(hash)} }`
+      : `${JSON.stringify(key)}.trusted_hash = ${JSON.stringify(hash)}`;
+    expect(original).toContain(table);
+    m.store[CONFIG] = original.replace(table, `[hooks.state]\n${entry}`);
+    const parked = `${JSON.stringify({ schema: 1, disabledEvents: ["Stop"] }, null, 2)}\n`;
+    m.store[DISABLES] = parked;
+    a.ensureCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[key]?.enabled).toBeUndefined();
+    expect(m.store[DISABLES]).toBe(parked);
+    // Once the same entry is writable, the pending choice is applied and consumed.
+    m.store[CONFIG] = original;
+    a.ensureCodexActivityHooks();
+    expect(state(m.store[CONFIG]!)[key]?.enabled).toBe(false);
+    expect(m.store[DISABLES]).toBeUndefined();
   });
 });

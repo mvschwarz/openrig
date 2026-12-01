@@ -878,12 +878,16 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
       const disabled = remainingDisables.has(event) || keySources.some(source => state[`${source}:${label}:${groupIndex}:0`]?.enabled === false);
       const statusMessage = full.hooks?.[event]?.[groupIndex]?.hooks?.[0]?.statusMessage;
+      let applied = true;
       for (const keySource of keySources) {
         const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex, statusMessage });
         next = upsertCodexHookTrust(next, key, hash);
-        if (disabled && state[key]?.enabled === undefined) next = upsertCodexHookDisabled(next, key);
+        if (disabled && state[key]?.enabled === undefined) {
+          next = upsertCodexHookDisabled(next, key);
+          if (codexHookStateOf(parseToml(next))[key]?.enabled !== false) applied = false;
+        }
       }
-      remainingDisables.delete(event);
+      if (applied) remainingDisables.delete(event);
     }
     return next;
   }
@@ -901,15 +905,17 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
-  private writeParkedActivityHookDisables(configPath: string, disabled: Set<string>): void {
+  private writeParkedActivityHookDisables(configPath: string, disabled: Set<string>): boolean {
     const file = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
     try {
       const saved = readOwnedCodexRecord(file);
       if (saved !== undefined) parseParkedActivityHookDisables(saved);
       writeOwnedCodexRecord(file, disabled.size
         ? `${JSON.stringify({ schema: 1, disabledEvents: [...disabled].sort() }, null, 2)}\n` : undefined);
+      return true;
     } catch (err) {
       console.error(`[openrig] activity-hook choice write warning: ${file}: ${(err as Error).message}`);
+      return false;
     }
   }
 
@@ -954,7 +960,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           }
         }
         if (!sameToml(withoutEmptyHookTables(parseToml(config)), withoutEmptyHookTables(expected))) throw new Error("inline activity-hook state couldn't be moved exactly");
-        this.writeParkedActivityHookDisables(configPath, nextParked);
+        if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
+          throw new Error("the captured disable could not be saved");
+        }
         parked = nextParked;
         updated = config;
       } catch (err) {
@@ -998,7 +1006,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           throw new Error("its hooks' trust records couldn't be moved exactly");
         }
         const json = `${JSON.stringify(document, null, 2)}\n`;
-        this.writeParkedActivityHookDisables(configPath, nextParked);
+        if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
+          throw new Error("the captured disable could not be saved");
+        }
         if (json !== original) this.fs.writeFile(hooksPath, json);
         if (updated !== null) updated = config;
       } catch (err) {
