@@ -1040,4 +1040,22 @@ describe("erasure of a staged pull item", () => {
     sender.db.prepare(`INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-z6', '2026-12-01T00:00:00Z', 'erase-by-id')`).run();
     expect(stagedPullGroups(sender.db)).toEqual([]);
   });
+  it("a create that asks for a park isn't staged for a pull receiver: refused with a clear error, nothing staged", async () => {
+    for (const park of [{ blockedOn: "external:meeting", wakeAfterSeconds: 600 }, { blockedOn: "external:meeting" }, { wakeAfterSeconds: 600 }]) {
+      const res = await as("host-sender", () => sender.app.request("/api/queue/create", {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig-a" },
+        body: JSON.stringify({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "later", hostId: "laptop", qitemId: "qitem-park", ...park }),
+      }, LOCAL));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "pull_park_unsupported", message: expect.stringMatching(/pull/) });
+      expect(stagedCount("qitem-park")).toBe(0);
+    }
+    // Without the park, the same create is staged.
+    const ok = await as("host-sender", () => sender.app.request("/api/queue/create", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig-a" },
+      body: JSON.stringify({ sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "later", hostId: "laptop", qitemId: "qitem-park" }),
+    }, LOCAL));
+    expect(ok.status).toBe(202);
+    expect(stagedCount("qitem-park")).toBe(1);
+  });
 });

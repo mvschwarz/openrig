@@ -1082,6 +1082,13 @@ export function queueRoutes(): Hono {
       const alreadyStaged = createId && stagingRepo ? getStagedPull(stagingRepo.db, createId) : null;
       const pullReceiver = pullReceiverFor(c, body.hostId) ?? (alreadyStaged ? stagedRetryReceiver(c, body.hostId) ?? `unknown:${body.hostId}` : null);
       if (pullReceiver) {
+        // A park (blockedOn, wakeAfterSeconds) isn't carried by pull yet: refused before anything is staged, never dropped.
+        if (parkRequested) {
+          return c.json({
+            error: "pull_park_unsupported",
+            message: `host '${body.hostId}' receives queue rows by pull (queue_delivery: pull), which doesn't carry --blocked-on or --wake-after yet; nothing was staged. Create it without them, or park it on that host after it arrives.`,
+          }, 400);
+        }
         try {
           const staged = stagePull(getRepo(c).db, {
             qitemId: mintedId,
