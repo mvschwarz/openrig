@@ -4,7 +4,7 @@
 // restart keeps the occupant generation, so the generation check alone would let a surviving old waiter, or a delayed
 // hook of the old process, act for the replacement. Callers run it synchronously, with nothing awaited between it and
 // the effect it admits.
-import { listNativeProcesses, nearestClaudeIn, verifyClaudePaneRuntime, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { listNativeProcessesOrThrow, nearestClaudeIn, verifyClaudePaneRuntime, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import type { ClaudeLaunchFence } from "./session-registry.js";
 
 export type LaunchFenceVerdict = { ok: true }
@@ -12,7 +12,8 @@ export type LaunchFenceVerdict = { ok: true }
 
 /**
  * - No fence: the seat's existing paths apply.
- * - A hook whose nearest Claude was read and there is none (its Claude exited): refused for good, pending or not.
+ * - A hook whose whole chain was read, up to init, with no Claude in it (its Claude exited): refused for good, pending
+ *   or not. A read that couldn't show the chain (failed, or missing a link) is unknown: a waiter tries again.
  * - Pending (the restart's stop until its launch's process is published, or a launch whose process was never observed):
  *   nothing is admitted; a waiter may try again.
  * - Required: the hook must name its pid (a hook from before the fence names none: unproven), and its nearest Claude,
@@ -66,7 +67,9 @@ export interface HookClaude {
 export async function observeHookClaude(input: { hookPid: number; fence: ClaudeLaunchFence; paneTarget: string | null | undefined;
   tmux: { getPanePid(target: string): Promise<number | null> } | undefined; listProcesses?: NativeProcessLister }): Promise<HookClaude> {
   let rows;
-  try { rows = await (input.listProcesses ?? listNativeProcesses)(); } catch { return { nearest: undefined }; }
+  // A failed read is unknown, never an empty table: an empty table would read every hook as orphaned and retire a live
+  // replacement's waiters for good.
+  try { rows = await (input.listProcesses ?? listNativeProcessesOrThrow)(); } catch { return { nearest: undefined }; }
   const nearest = nearestClaudeIn(rows, input.hookPid);
   const canonical = input.fence.state === "required" ? input.fence.process : null;
   if (!nearest || !canonical || sameProcess(nearest, canonical) || !input.paneTarget || !input.tmux) return { nearest };

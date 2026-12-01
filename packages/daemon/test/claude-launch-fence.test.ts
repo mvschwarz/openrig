@@ -14,6 +14,14 @@ import { HookBridge } from "../src/domain/hook-bridge.js";
 import { hookBridgeRoutes } from "../src/routes/hook-bridge.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+
+// The daemon's own process-table read, for a fixture that leaves the routes on their default reader (`productionReader`).
+// It can fail on demand; the executable-path helper never runs against the fixture's pids.
+const table = vi.hoisted(() => ({ rows: [] as unknown[], failures: 0 }));
+vi.mock("../src/domain/process-table.js", async (original) => ({ ...(await original<object>()),
+  readProcessTable: async () => { if (table.failures > 0) { table.failures--; throw new Error("ps: the process table couldn't be read"); } return table.rows; } }));
+vi.mock("../src/domain/native-process-executable.js", async (original) => ({ ...(await original<object>()),
+  readNativeExecutablePaths: async () => new Map() }));
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -36,7 +44,7 @@ const hook = (pid: number, claudePid: number): NativeProcessRow[] => [
   { pid, ppid: pid - 5, pgid: claudePid, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: NEW_START },
 ];
 
-function fixture() {
+function fixture(options: { productionReader?: boolean } = {}) {
   const db = createDb();
   migrate(db, ALL_MIGRATIONS);
   cleanups.push(() => db.close());
@@ -67,7 +75,7 @@ function fixture() {
     c.set("eventBus" as never, eventBus as never);
     c.set("tmuxAdapter" as never, { deliveryGuard: guard, getPanePid: async () => 100 } as never);
     c.set("hookBridge" as never, bridge as never);
-    c.set("listProcesses" as never, (async () => rows) as never);
+    if (options.productionReader) table.rows = rows; else c.set("listProcesses" as never, (async () => rows) as never);
     await next();
   });
   app.route("/api/hook-bridge", hookBridgeRoutes);
@@ -113,6 +121,8 @@ function fixture() {
       rows = [{ pid: 100, ppid: 1, pgid: 100, tpgid: 500, executableName: "bash", command: "-bash", startedAt: OLD_START },
         claude(500, 100, "", HAND_START, true), ...hook(510, 500), ...hook(520, 500),
         { pid: 310, ppid: 1, pgid: 310, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: NEW_START },
+        // The old Claude's orphaned waiter, still running.
+        { pid: 230, ppid: 1, pgid: 230, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: OLD_START },
         ...(canonicalSurvives ? [{ ...claude(300, 1, `--resume ${T}`, NEW_START), tpgid: 0 }, ...hook(320, 300)] : [])];
     },
     /** The daemon restarts: the bridge's in-memory state is gone; the database stays. */
@@ -137,6 +147,42 @@ describe("the bridge's waiters on a seat restarted in place (#3766)", () => {
     for (const [route, extra] of [["arm", {}], ["poll", { armId: armed.body.armId }]] as const) {
       expect(await f.waiter(route, 310, extra)).toMatchObject({ status: 409, body: { code: "hook_bridge_fence_pending", retryAfterMs: 1000 } });
     }
+  });
+
+  it("a process table that couldn't be read (the daemon's own reader) is unknown, not an orphan: the replacement's waiter keeps its arm", async () => {
+    const f = fixture({ productionReader: true });
+    f.restartInPlace();
+    const armed = await f.waiter("arm", 310);
+    expect(armed).toMatchObject({ status: 200, body: { ok: true } });
+    // One failed read: try again, never stop.
+    table.failures = 1;
+    expect(await f.waiter("poll", 310, { armId: armed.body.armId })).toMatchObject({ status: 409, body: { code: "hook_bridge_fence_unobserved", retryAfterMs: 1000 } });
+    table.failures = 1;
+    expect(await f.identity(320, T)).toMatchObject({ status: 409, body: { code: "identity_fence_unobserved", tokenPersisted: false } });
+    // The next read succeeds, and the same arm still polls.
+    expect(await f.waiter("poll", 310, { armId: armed.body.armId })).toMatchObject({ status: 200, body: { ok: true } });
+    expect(f.bridge.preference(f.node.id)).toMatchObject({ armedGeneration: f.sessions.currentOccupantTenure(f.node.id)!.generationUuid });
+    // The controls still hold with the same reader: the old Claude's orphan, and a reused pid, stop.
+    expect(await f.waiter("arm", 230)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
+    expect(await f.waiter("arm", 210)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
+  });
+
+  it("a read missing a link of the hook's chain is unknown; only a whole chain up to init with no Claude is an orphan, whatever reaped it", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    const armed = await f.waiter("arm", 310);
+    // The replacement (300) is missing from this read, though its waiter names it as parent: unknown, try again.
+    f.setRows(f.rows().filter((r) => r.pid !== 300));
+    expect(await f.waiter("poll", 310, { armId: armed.body.armId })).toMatchObject({ status: 409, body: { code: "hook_bridge_fence_unobserved", retryAfterMs: 1000 } });
+    // The waiter itself isn't in the read: unknown too.
+    f.restartInPlace();
+    f.setRows(f.rows().filter((r) => r.pid !== 310));
+    expect(await f.waiter("poll", 310, { armId: armed.body.armId })).toMatchObject({ status: 409, body: { code: "hook_bridge_fence_unobserved" } });
+    // An orphan reaped by a subreaper (systemd --user), its whole chain read, stops.
+    f.restartInPlace();
+    f.setRows([...f.rows(), { pid: 40, ppid: 1, pgid: 40, tpgid: 0, executableName: "systemd", command: "/usr/lib/systemd/systemd --user", startedAt: OLD_START },
+      { pid: 240, ppid: 40, pgid: 240, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: OLD_START }]);
+    expect(await f.waiter("arm", 240)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
   });
 
   it("only the replacement's own waiters arm, re-arm, poll, ack, turn and expire; a surviving or orphaned old waiter, or one naming no pid, is refused and stops", async () => {
