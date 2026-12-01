@@ -126,4 +126,32 @@ describe("an unsigned send to one team seat says it created no task or return ro
     const body = (await (await post({ sessions: team, result: sent, sender: "dev-qa@my-team" })).json()) as Record<string, unknown>;
     expect(body.warning).toBeUndefined();
   });
+
+  // The same send relayed from another host (`rig send --host`, MCP rig_send with a host). A queue task created from there
+  // can't bring the seat's questions back: its route names the caller's host, and this host delivers only to routes on its
+  // own. So the receipt says so and offers no queue create, which, followed there, would make the task on the caller's host.
+  const relayed = { fromAnotherHost: true };
+  it("relayed from another host, says a task from there wouldn't bring the questions back, and offers no queue create", async () => {
+    const body = (await (await post({ sessions: team, result: sent, extra: relayed })).json()) as Record<string, unknown>;
+    const warning = String(body.warning);
+    expect(warning).toContain("dev-impl@my-team has no way of knowing who sent it");
+    expect(warning).toContain("created no queue task and no return route");
+    expect(warning).toContain("It was sent from a different host than dev-impl@my-team's");
+    expect(warning).toContain("dev-impl@my-team's host doesn't deliver to a return route on another host");
+    expect(warning).toContain("wouldn't bring dev-impl@my-team's questions back to this conversation");
+    expect(warning).not.toContain("rig queue create");
+    expect(warning).not.toContain("--return-route");
+    expect({ ok: body.ok, verified: body.verified, submission: body.submission }).toEqual({ ok: true, verified: false, submission: "reported" });
+  });
+
+  it("relayed from another host, keeps the sign-it notice where a local send keeps it, and adds nothing to a signed send", async () => {
+    const operator = [{ sessionName: "operator-agent@kernel", rigName: "kernel" }];
+    const kernel = (await (await post({ sessions: operator, result: { ...sent, sessionName: "operator-agent@kernel" }, extra: relayed })).json()) as Record<string, unknown>;
+    expect(String(kernel.warning)).toMatch(/^Delivered without sender identity/);
+    seedTerminalSeat();
+    const terminal = (await (await post({ sessions: shell, result: shellSent, extra: relayed })).json()) as Record<string, unknown>;
+    expect(String(terminal.warning)).toMatch(/^Delivered without sender identity/);
+    const signed = (await (await post({ sessions: team, result: sent, sender: "dev-qa@my-team", extra: relayed })).json()) as Record<string, unknown>;
+    expect(signed.warning).toBeUndefined();
+  });
 });

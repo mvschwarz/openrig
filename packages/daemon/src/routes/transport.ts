@@ -35,6 +35,14 @@ function unroutedHandoverNotice(seat: string): string {
   return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation. If you're handing ${seat} work, record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
 }
 
+/** The same send relayed from another host (`rig send --host`, MCP `rig_send` with a host). A queue task created from there
+ *  can't bring the seat's questions back either: its return route names the caller's host, and this host delivers only to
+ *  routes on its own (return-route.ts `routeOnThisHost`). So no queue create is offered: followed there, it would make the
+ *  task on the caller's host, not this one. */
+function crossHostUnroutedNotice(seat: string): string {
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route. It was sent from a different host than ${seat}'s, and a queue task created from there wouldn't bring ${seat}'s questions back to this conversation either: ${seat}'s host doesn't deliver to a return route on another host, so they'd take that host's usual path. A send from a seat's shell is signed with that seat's name.`;
+}
+
 // The unknown-sender From: marker, DERIVED from the canonical envelope wrapper
 // (pane-envelope.ts SENDER_FALLBACK is unexported and its literal is
 // canonicity-guarded to exactly two twin sites) — deriving at module load keeps
@@ -68,6 +76,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** The unwrapped text; typed instead of `text` when the recipient is a terminal seat. */
       exactText?: string;
       urgent?: boolean;
+      /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
+       *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
+      fromAnotherHost?: boolean;
     }>();
 
     let expectedIdentity: ExpectedConversation | undefined;
@@ -307,7 +318,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // To one agent seat on a team, a message says instead that the send created no task or return route, and how to record
     // the same goal as routed work. The kernel's operator, a terminal seat (read from the destination as send() reads it:
     // a raw or MCP send carries no exactText, so the result can't say), keys for a prompt, the bare Enter that submits
-    // staged text and a fan-out keep the sign-it notice.
+    // staged text and a fan-out keep the sign-it notice. A send relayed from another host says no task from there would
+    // bring the questions back, and offers no queue create.
     if (!derivedActor) {
       const only = resolved.sessions.length === 1 ? resolved.sessions[0]! : null;
       const message = !body.dangerouslyInteract && !body.submitOnly;
@@ -315,7 +327,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         try { return isBoundTerminalSeat(db, name) || isBoundTerminalSeat(db, physicalSessionName(db, name)); } catch { return true; }
       };
       const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
-        ? unroutedHandoverNotice(only.sessionName) : UNKNOWN_SENDER_NOTICE;
+        ? (body.fromAnotherHost === true ? crossHostUnroutedNotice : unroutedHandoverNotice)(only.sessionName) : UNKNOWN_SENDER_NOTICE;
       result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }
 

@@ -317,6 +317,7 @@ or join this shell to a seat so its sends carry the seat's name
 A message creates no task and no return route. To hand a seat work from your own
 conversation, so its questions come back to it, create a queue task instead:
   rig queue create --destination <seat> --return-route auto --summary "<the goal in a sentence>" --body-file <file>
+A task created on another host (--host) doesn't bring the seat's questions back here.
 
 The two-step send pattern (paste text, wait, submit Enter) is handled
 automatically. A typed message to a Claude Code seat counts as sent when Claude
@@ -959,11 +960,12 @@ async function runCrossHostSend(
  * OPR.0.4.6.MH4 C1 — cross-host send over http, CLI-DIRECT to the remote
  * daemon's shipped POST /api/transport/send (zero daemon-side changes).
  * Wrap parity BY CONSTRUCTION: the body is built exactly as the LOCAL path
- * builds it (same wrapSendBody call, same fields), so the remote daemon
- * receives what its own local CLI would post. `actorSession` is the local
- * sender verbatim — honest provenance; unknown on the remote it degrades to
- * the shipped non-blocking advisory, never a refusal. `--verify` prints the
- * REMOTE route's verified/outcome verbatim (remote-authoritative, never
+ * builds it (same wrapSendBody call, same fields, plus `fromAnotherHost`),
+ * so the remote daemon receives what its own local CLI would post.
+ * `actorSession` is the local sender verbatim — honest provenance; unknown
+ * on the remote it degrades to the shipped non-blocking advisory, never a
+ * refusal. `--verify` prints the REMOTE route's verified/outcome verbatim
+ * (remote-authoritative, never
  * locally synthesized). Deadline: SEND_RESPONSE_TIMEOUT_MS, plus waitForIdleMs
  * when --wait-for-idle. A send that may have arrived reads as unconfirmed.
  *
@@ -1009,6 +1011,8 @@ async function runHttpHostSend(
     session, text: outboundText, exactText: raw ? undefined : text, verify: opts.verify, force: opts.force, waitForIdleMs,
     dangerouslyInteract: opts.dangerouslyInteract, typeWithoutChecking: opts.typeWithoutChecking, reason: opts.reason, actorSession: senderSession ?? null,
     ...(opts.urgent ? { urgent: true } : {}),
+    // The caller's conversation is on this host, not the remote's: an unsigned send's receipt there offers no queue create.
+    fromAnotherHost: true,
   }, deps, { timeoutMs: (waitForIdleMs ?? 0) + SEND_RESPONSE_TIMEOUT_MS });
 
   // A send that may have reached the remote is unconfirmed, not unreachable: it may have been delivered, and a
