@@ -1125,8 +1125,8 @@ are left for the person.
 
 **Outcomes.** `restarted` and `nothing_to_change` exit 0. The others exit 1 and are never retried. Each gives a
 recovery command where one applies:
-- `not_started`: the original still runs. When the relaunch command couldn't be built, nothing was stopped and there's
-  nothing to recover.
+- `not_started`: nothing was stopped and the original still runs, so there's no recovery command: running one beside it
+  would put a second Claude on the conversation.
 - `incomplete`: it exited, but the resume wasn't proven; the pane may be held for recovery.
 - `native_unknown`: what happened couldn't be observed. When the resume started but the process in the pane couldn't be
   proven to be the replacement, there's no recovery command: look at the pane (`rig capture <seat>`) first.

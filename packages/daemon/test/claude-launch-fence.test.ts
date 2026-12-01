@@ -173,6 +173,32 @@ describe("the bridge's waiters on a seat restarted in place (#3766)", () => {
     expect(await f.waiter("arm", 210)).toMatchObject({ status: 409, body: { stop: true } });
   });
 
+  it("an XDG-named replacement's hooks that arrive before it's published are checked again by pid and start time once it is", async () => {
+    const f = fixture();
+    f.restartInPlace(false);
+    const xdg = "/home/u/.xdg-data/claude/versions/2.1.285";
+    f.setRows(f.rows().map((r) => r.pid === 300 ? { ...r, executableName: "2.1.285", command: `${xdg} --resume ${T}` } : r));
+    // Pending: its waiter can't be tied to it yet, so it tries again rather than stopping for good.
+    expect(await f.waiter("arm", 310)).toMatchObject({ status: 409, body: { code: "hook_bridge_fence_pending", retryAfterMs: 1000 } });
+    // Its SessionStart identity arrives while the restart, holding the seat's lease, is still publishing it.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let inLease!: () => void;
+    const entered = new Promise<void>((resolve) => { inLease = resolve; });
+    const publish = f.guard.exclusive(f.node.id, async () => { inLease(); await held;
+      f.sessions.recordResumeLaunchProcess(f.session.id, T, { pid: 300, startedAt: NEW_START }); });
+    await entered;
+    const first = f.identity(320, T);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await publish;
+    expect(await first).toMatchObject({ status: 200, body: { ok: true, tokenPersisted: true } });
+    expect(await f.waiter("arm", 310)).toMatchObject({ status: 200, body: { ok: true } });
+    // A hook left to init (its Claude gone) still stops while the fence is pending.
+    f.restartInPlace(false);
+    expect(await f.waiter("arm", 230)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
+  });
+
   it("a Claude with the canonical pid but another start time (a reused pid) is not the canonical process", async () => {
     const f = fixture();
     f.restartInPlace();
@@ -331,6 +357,26 @@ describe("the identity recorder on a seat restarted in place (#3766)", () => {
     expect(f.sessions.launchFence(f.node.id)).toBeNull();
     expect(await late).toMatchObject({ status: 409, body: { tokenPersisted: false } });
     expect(f.row()).toMatchObject({ resume_token: T });
+  });
+
+  it("a report waiting on a restart that stopped nothing (not_started: the seat unfenced again) takes the unfenced path", async () => {
+    const f = fixture();
+    // The restart fences the seat, then can't stop the original Claude 200; while it holds the lease, 200's older relay
+    // reports a new conversation (no generation).
+    const snapshot = f.sessions.enterLaunchFence(f.node.id, f.sessions.currentOccupantTenure(f.node.id)!.generationUuid);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let inLease!: () => void;
+    const entered = new Promise<void>((resolve) => { inLease = resolve; });
+    const restart = f.guard.exclusive(f.node.id, async () => { inLease(); await held; f.sessions.restoreLaunchFence(f.node.id, snapshot); });
+    await entered;
+    const late = f.identity(220, T3, { generation: null });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await restart;
+    expect(f.sessions.launchFence(f.node.id)).toBeNull();
+    expect(await late).toMatchObject({ status: 200, body: { ok: true, tokenPersisted: true } });
+    expect(f.row()).toMatchObject({ resume_token: T3 });
   });
 
   it("a hook proved against the old canonical process before a cutover is checked again after it, at the write", async () => {

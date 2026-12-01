@@ -694,7 +694,9 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     // Nothing was dispatched, so the running Claude's rotation proof (#1077) is untouched and it can be planned again.
     expect(w.resumeRow()).toEqual(before);
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, conversation: { proof: "rotation" } });
-    expect(result).toMatchObject({ ok: true, outcome: "not_started", recoveryCommand: RECOVERY });
+    expect(result).toMatchObject({ ok: true, outcome: "not_started" });
+    // The original Claude still runs: a resume run beside it would put a second Claude on the conversation.
+    expect(result).not.toHaveProperty("recoveryCommand");
     if (shape === "direct_native") expect(result).toMatchObject({ observedAfterStop: { pane: "present", process: "running" } });
     expect(w.calls.some((call) => call.startsWith("send ") || call.startsWith("respawn "))).toBe(false);
     expect(w.events().at(-1)).toMatchObject({ type: "seat.restart_in_place_finished" });
@@ -890,6 +892,7 @@ describe("rig seat restart --keep-conversation, Claude: requests and the journal
     expect(result, JSON.stringify(result)).toMatchObject({ outcome: "not_started", observedAfterStop: { pane: "present", process: "running" },
       message: expect.stringMatching(/^The Claude the pane started is still running/) });
     expect(result).not.toHaveProperty("remainingStep");
+    expect(result, "no resume offered while it runs").not.toHaveProperty("recoveryCommand");
     expect(w.calls.some((call) => call.startsWith("respawn "))).toBe(false);
   });
 
@@ -958,6 +961,16 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     w.setRows([shellRow(100, 100), claudeRow(300, 100, ["--resume", TOKEN], LATER)]);
     const verified = await w.service.verifyRestartInPlace({ seatRef: SEAT });
     expect(verified).toMatchObject({ ok: true, cutover: { state: "not_in_pane" }, message: "The restart's evidence doesn't hold now; see each part." });
+  });
+
+  it("--verify: the replacement is checked as itself, by pid and start time, whatever its file is named ($XDG_DATA_HOME)", async () => {
+    const w = world();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    // dev-review2's probe: pid 300 keeps its start time and the pane's foreground; only its file reads as a native
+    // install outside Claude's known layouts, named by its version.
+    const xdg = "/home/u/.xdg-data/claude/versions/2.1.300";
+    w.setRows(w.rows.map((r) => r.pid === 300 ? { ...r, executableName: "2.1.300", executablePath: xdg, command: r.command.replace(CLAUDE, xdg) } : r));
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true, cutover: { state: "verified" } });
   });
 
   it("--verify: a reused pid (same number, another start time) is not the replacement", async () => {

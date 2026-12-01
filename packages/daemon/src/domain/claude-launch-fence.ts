@@ -4,7 +4,7 @@
 // restart keeps the occupant generation, so the generation check alone would let a surviving old waiter, or a delayed
 // hook of the old process, act for the replacement. Callers run it synchronously, with nothing awaited between it and
 // the effect it admits.
-import { listNativeProcesses, nearestClaudeIn, verifyClaudePaneRuntime, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { listNativeProcesses, nearestClaudeIn, verifyClaudePaneRuntime, type ClaudeLaunchedProcess, type NativeProcessLister, type NativeProcessRow } from "./native-process-lineage.js";
 import type { ClaudeLaunchFence } from "./session-registry.js";
 
 export type LaunchFenceVerdict = { ok: true }
@@ -60,6 +60,16 @@ export interface HookClaude {
    *  command): the fence is required, its canonical process is gone from the same read, and the hook's nearest Claude is
    *  the pane's one stable foreground Claude. The caller publishes it under the seat's lease (`adoptRelaunchedClaude`). */
   relaunch?: { retired: ClaudeLaunchedProcess; process: ClaudeLaunchedProcess };
+  /** The process table this was read from, kept for `nearestUnderFence`. */
+  rows?: NativeProcessRow[];
+}
+
+/** The hook's nearest Claude against the fence read under the seat's lease. A replacement published while the hook waited
+ *  for the lease is its canonical process now: recognised by pid and start time in the table read at entry, whatever its
+ *  file is named (a version file under $XDG_DATA_HOME), as the walk would have recognised it after the publish. */
+export function nearestUnderFence(seen: HookClaude, hookPid: number | null, fence: ClaudeLaunchFence | null): ClaudeLaunchedProcess | null | undefined {
+  if (seen.nearest || hookPid === null || !seen.rows || fence?.state !== "required" || !fence.process) return seen.nearest;
+  return nearestClaudeIn(seen.rows, hookPid, fence.process);
 }
 
 /** One process-table read for a hook on a fenced seat; the pane is read too only when a hand-started Claude is possible. */
@@ -69,13 +79,20 @@ export async function observeHookClaude(input: { hookPid: number; fence: ClaudeL
   try { rows = await (input.listProcesses ?? listNativeProcesses)(); } catch { return { nearest: undefined }; }
   const canonical = input.fence.state === "required" ? input.fence.process : null;
   const nearest = nearestClaudeIn(rows, input.hookPid, canonical);
-  if (!nearest || !canonical || sameProcess(nearest, canonical) || !input.paneTarget || !input.tmux) return { nearest };
+  // Before its process is published, a replacement whose file the walk doesn't know (a version file under
+  // $XDG_DATA_HOME) can't be told from no Claude. A hook still under a live parent isn't known to have lost its Claude:
+  // unread for now, and checked again by pid and start time once the process is published. One left to init has.
+  if (nearest === null && !canonical) {
+    const parent = rows.find((row) => row.pid === input.hookPid)?.ppid;
+    if (parent !== undefined && parent > 1 && rows.some((row) => row.pid === parent)) return { nearest: undefined, rows };
+  }
+  if (!nearest || !canonical || sameProcess(nearest, canonical) || !input.paneTarget || !input.tmux) return { nearest, rows };
   // A canonical process that still runs (in the pane or outside it) keeps the seat bound to it.
-  if (rows.some((row) => row.pid === canonical.pid && row.startedAt === canonical.startedAt)) return { nearest };
+  if (rows.some((row) => row.pid === canonical.pid && row.startedAt === canonical.startedAt)) return { nearest, rows };
   let pane;
   try {
     pane = await verifyClaudePaneRuntime({ target: input.paneTarget, tmux: input.tmux, ...(input.listProcesses ? { listProcesses: input.listProcesses } : {}) });
-  } catch { return { nearest }; }
+  } catch { return { nearest, rows }; }
   return pane?.process.startedAt && sameProcess({ pid: pane.process.pid, startedAt: pane.process.startedAt }, nearest)
-    ? { nearest, relaunch: { retired: canonical, process: nearest } } : { nearest };
+    ? { nearest, rows, relaunch: { retired: canonical, process: nearest } } : { nearest, rows };
 }

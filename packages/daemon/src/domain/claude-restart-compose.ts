@@ -25,7 +25,9 @@ export interface OwnedSettingSelection {
 }
 
 /** kept: the restart sends it as the running Claude has it. set / cleared: the restart changes it. not_applied: OpenRig
- *  selects something it can't carry into this launch; the running value stays. */
+ *  selects something it can't carry into this launch, and `composed` says what the launch sends instead: the running value
+ *  stays, except the hook bridge's own hooks when this daemon has no bridge script, which are dropped (they would call a
+ *  script it doesn't ship). */
 export type OwnedSettingResult = "kept" | "set" | "cleared" | "not_applied";
 
 export interface OwnedSettingOutcome {

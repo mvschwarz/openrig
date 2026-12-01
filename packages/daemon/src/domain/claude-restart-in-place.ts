@@ -9,7 +9,7 @@ import { claudeResumeRotation, type ClaudeLaunchFenceSnapshot, type SessionRegis
 import type { HarnessLaunchResult, NodeBinding } from "./runtime-adapter.js";
 import type { PersistedEvent, RigEvent } from "./types.js";
 import {
-  commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess,
+  claudeCommandSessionToken, commandNamesClaude, listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess,
   type ClaudeLaunchedProcess, type NativeProcessLister, type NativeProcessRow,
 } from "./native-process-lineage.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
@@ -293,8 +293,13 @@ export class ClaudeInPlaceRestart {
     let result: ClaudeRestartReport;
     try {
       result = await this.restart(target, observed, progress);
-      // Nothing was stopped and the original Claude still runs: its waiters and hooks are admitted as before.
-      if (result.outcome === "not_started" && progress.fence !== undefined) this.deps.sessionRegistry.restoreLaunchFence(seat.nodeId, progress.fence);
+      // Nothing was stopped and the original Claude still runs: its waiters and hooks are admitted as before, and no
+      // recovery command is offered (run beside it, it would put a second Claude on the conversation).
+      if (result.outcome === "not_started") {
+        if (progress.fence !== undefined) this.deps.sessionRegistry.restoreLaunchFence(seat.nodeId, progress.fence);
+        const { recoveryCommand: _running, ...rest } = result;
+        result = rest;
+      }
     } catch (error) {
       result = {
         ...report, outcome: "native_unknown", recoveryCommand: this.recoveryCommand(observed),
@@ -449,12 +454,14 @@ export class ClaudeInPlaceRestart {
     const rows2 = await this.listProcesses();
     const row = rows2.find((candidate) => candidate.pid === finished.newPid && (candidate.startedAt ?? null) === finished.newStartedAt);
     // Running somewhere isn't enough: it must still be the pane's own Claude on the requested conversation (as the
-    // Codex verify requires), not, say, a background job after the pane's shell took the foreground back.
-    const inPane = row && target.binding.tmuxPane ? await observeClaudeResumeLaunch({ target: target.binding.tmuxPane, tmux: this.deps.tmux,
-      listProcesses: this.listProcesses, token: finished.conversationId }) : null;
+    // Codex verify requires), not, say, a background job after the pane's shell took the foreground back. The process is
+    // known by pid and start time, so it's checked as itself, whatever its file is named: in the pane's foreground
+    // process group, beneath the pane, naming the conversation.
+    const panePid = row && target.binding.tmuxPane ? await this.deps.tmux.getPanePid(target.binding.tmuxPane).catch(() => null) : null;
+    const inPane = row && panePid !== null && paneForegroundHolds(rows2, panePid, row, finished.conversationId);
     const cutover = !row
       ? { state: "seat_restarted_since" as const, detail: "The restart's replacement process is no longer running; what runs in the pane now wasn't started by this restart." }
-      : inPane?.pid === finished.newPid && inPane.startedAt === finished.newStartedAt
+      : inPane
         ? { state: "verified" as const, detail: `Process ${finished.newPid}, started ${finished.newStartedAt}, the restart's replacement, is still the pane's Claude.` }
         : { state: "not_in_pane" as const, detail: `Process ${finished.newPid}, the restart's replacement, still runs, but it isn't the pane's Claude on the requested conversation now.` };
     const conversation = this.conversationAfter(target, finished.conversationId, finished.newPid !== null && finished.newStartedAt !== null
@@ -1067,4 +1074,16 @@ export function reconstructedLauncher(found: { launcher: string | null; file?: s
   if (!now) return { launcher: found.launcher, retained: false, target: null, detail: `reconstructed as ${found.launcher} (${found.how}), but it isn't an executable file now` };
   return { launcher: found.launcher, retained: false, target: now.target, customScript: now.customScript,
     detail: `reconstructed now from the running Claude (${found.how}); OpenRig didn't record its launch, so this is a reconstruction. It selects ${now.target} now${now.customScript ? CUSTOM_SCRIPT_NOTE : ""}` };
+}
+
+/** Whether `row` is the pane's foreground process holding `token`: in the foreground process group of the pane's own
+ *  process, at or beneath it, and naming the conversation. */
+function paneForegroundHolds(rows: NativeProcessRow[], panePid: number, row: NativeProcessRow, token: string): boolean {
+  const root = rows.find((candidate) => candidate.pid === panePid);
+  if (!root?.tpgid || root.tpgid <= 0 || row.pgid !== root.tpgid || claudeCommandSessionToken(row.command) !== token) return false;
+  const byPid = new Map(rows.map((candidate) => [candidate.pid, candidate]));
+  for (let at: NativeProcessRow | undefined = row, hops = 0; at && hops <= rows.length; at = byPid.get(at.ppid), hops++) {
+    if (at.pid === panePid) return true;
+  }
+  return false;
 }

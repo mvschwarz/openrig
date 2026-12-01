@@ -28,7 +28,7 @@ import { runtimeRungInventory } from "../domain/activity-taxonomy.js";
 import { validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import { claudeHookFromLaunchedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
-import { hookPidOf, launchFenceVerdict, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
+import { hookPidOf, launchFenceVerdict, nearestUnderFence, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
 import type { ClaudeLaunchFence } from "../domain/session-registry.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import { isClaudeRateLimitHook } from "../domain/provider/claude-interruption.js";
@@ -801,14 +801,17 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       if (seen.relaunch) { try { sessionRegistry.adoptRelaunchedClaude(resolved.nodeId, seen.relaunch); } catch { /* checked below */ } }
       let current: ClaudeLaunchFence | null;
       try { current = sessionRegistry.launchFence(resolved.nodeId); } catch { current = fence; }
-      // A new occupant retired the fence while this report waited for the lease. One that names its generation meets the
-      // earlier-occupant check in finish(); one that names none (an older relay) came from before that occupant, so it
-      // isn't let through to the unfenced path it no longer belongs to.
-      if (!current && !stringOrNull(body.generation)) {
+      // The fence went while this report waited for the lease. A restart that stopped nothing put an unfenced seat back
+      // (the same occupant): the report takes the unfenced path, as it would have. A new occupant retired it: one that
+      // names its generation meets the earlier-occupant check in finish(); one that names none (an older relay) came from
+      // before that occupant, so it isn't let through to the unfenced path it no longer belongs to.
+      let occupant: string | null = fence.generation;
+      try { occupant = sessionRegistry.currentOccupantTenure(resolved.nodeId)?.generationUuid ?? null; } catch { /* as at entry */ }
+      if (!current && !stringOrNull(body.generation) && occupant !== fence.generation) {
         return c.json({ ok: false, code: "identity_fence_retired", tokenPersisted: false,
           error: "Claude session identity not recorded: the seat has a new occupant since this report arrived, and the report names no generation." }, 409);
       }
-      const verdict = launchFenceVerdict(current, hookPid, seen.nearest);
+      const verdict = launchFenceVerdict(current, hookPid, nearestUnderFence(seen, hookPid, current));
       if (!verdict.ok) {
         return c.json({ ok: false, code: `identity_${verdict.code}`, tokenPersisted: false,
           error: `Claude session identity not recorded: ${verdict.message}` }, 409);
