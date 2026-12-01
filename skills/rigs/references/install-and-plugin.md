@@ -83,10 +83,11 @@ SKILL.md step 1 has the short version. This file has the install details and the
     offer the upgrade (Codex 0.171.0 starts the turn by itself).
     Offer the step that keeps this conversation: they exit Codex, run `codex resume <id>` with this conversation's id,
     and trust the hooks when Codex asks. Give them the exact command (the id is `$CODEX_SESSION_ID` in your shell):
-    `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` on
-    `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or as that home records
-    it. When this install's home or `rig` isn't found that way (OpenRig inside the project with its own home folder,
-    say), put both in front: `OPENRIG_HOME=<its home> OPENRIG_RIG_BIN=<its rig> codex resume <id>`, and tell them
+    `--last` can pick a newer session. The hooks use the home in `OPENRIG_HOME`, else `~/.openrig`, and find `rig` at
+    `OPENRIG_RIG_BIN`, on `PATH` (the app's or a login shell's), in `node_modules/.bin` of the folder Codex runs in, or
+    as that home records it. When this install's home or `rig` isn't found that way (OpenRig inside the project with
+    its own home folder, say), put both in front, each path shell-quoted:
+    `OPENRIG_HOME='<its home>' OPENRIG_RIG_BIN='<its rig>' codex resume <id>`, and tell them
     Codex's own exit message will show a shorter `codex resume <id>`, which won't bring the team's replies here, so they
     use yours. Its "Disconnected from this task" line is normal on exit, not a failure. Once back, they send any
     message: the hooks start with its first turn. Codex's background server (on by default in Codex 0.171.0) keeps the
