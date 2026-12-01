@@ -1,0 +1,315 @@
+// #3766 slice 02 — the hook and identity fence on a real pane. A REAL tmux server on a private -L socket (and a private
+// TMUX_TMPDIR), a compiled stub `claude` that runs the REAL hook scripts the way Claude runs a SessionStart hook (its own
+// child, `/bin/sh -c`, the hook input on stdin): assets/claude-hook-bridge.cjs `waiter` and the openrig-core plugin's
+// activity-relay.cjs, which reports the session identity. The daemon is the production app (createTestApp: real routes,
+// SeatLifecycleService, HookBridge, delivery guard, the default process readers) served over HTTP on 127.0.0.1 only, on
+// a port the OS picks, with a token made for this run; the hooks reach it by OPENRIG_URL as a seat's hooks do.
+//
+// Observation only: the server's fetch is wrapped to record each hook request, the daemon's answer, and which stub the
+// hook ran under at that moment (walked up from the hook's pid with ps). Nothing the product checks is replaced.
+import { describe, it, expect, afterAll, beforeAll } from "vitest";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
+import type { AddressInfo } from "node:net";
+import { serve, type ServerType } from "@hono/node-server";
+import { TmuxAdapter } from "../src/adapters/tmux.js";
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { HookBridge } from "../src/domain/hook-bridge.js";
+import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { migrate } from "../src/db/migrate.js";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+
+const pexec = promisify(execFile);
+const SOCK = `openrig-claude-fence-${process.pid}`;
+const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-claude-fence-native-")));
+const tmuxDir = nodePath.join(root, "tmux");
+fs.mkdirSync(tmuxDir, { recursive: true, mode: 0o700 });
+const cleanEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxDir };
+delete cleanEnv.TMUX;
+delete cleanEnv.TMUX_PANE;
+const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+const exec = async (cmd: string): Promise<string> => {
+  const safe = cmd.startsWith("tmux ") ? `tmux -L ${SOCK} ${cmd.slice(5)}` : cmd;
+  const { stdout } = await pexec("sh", ["-c", safe], { env: cleanEnv });
+  return stdout;
+};
+const tmux = (args: string) => exec(`tmux ${args}`);
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const TOKEN = "3766c0de-0000-4000-8000-0000000f0e2c";
+const HOOK_TOKEN = randomBytes(24).toString("hex");
+
+const daemonDir = nodePath.resolve(import.meta.dirname, "..");
+const BRIDGE = nodePath.join(daemonDir, "assets", "claude-hook-bridge.cjs");
+const RELAY = nodePath.join(daemonDir, "assets", "plugins", "openrig-core", "hooks", "scripts", "activity-relay.cjs");
+
+function available(): boolean {
+  try {
+    execFileSync("sh", ["-c", "command -v tmux && command -v cc && command -v ps"], { env: cleanEnv, stdio: "ignore" });
+    return (process.platform === "darwin" || fs.existsSync("/proc/self/environ")) && fs.existsSync(BRIDGE) && fs.existsSync(RELAY);
+  } catch { return false; }
+}
+
+const HELP = [
+  "Usage: claude [options] [command] [prompt]", "", "Options:",
+  "  --model <model>                 Model for the current session",
+  "  --settings <file-or-json>       Path to a settings JSON file or a JSON string",
+  "  -n, --name <name>               A name for this session",
+  "  -r, --resume [value]            Resume a conversation by session ID",
+  "",
+].join("\\n");
+
+// On start the stub runs Claude's SessionStart hooks as its own children, through /bin/sh -c, the hook input on stdin:
+// the bridge's waiter at once, and the identity relay after STUB_IDENTITY_DELAY seconds when that is set (a delayed hook).
+const STUB_C = `
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+static void bye(int s) { (void)s; _exit(0); }
+static void hook(const char *script, const char *mode, const char *conversation, const char *delay) {
+  char pre[64] = "";
+  char cmd[8192];
+  if (delay && *delay) snprintf(pre, sizeof pre, "sleep %s; ", delay);
+  snprintf(cmd, sizeof cmd, "%sprintf '%%s' '{\\"hook_event_name\\":\\"SessionStart\\",\\"session_id\\":\\"%s\\",\\"source\\":\\"resume\\"}' | '%s' '%s' %s >> '%s' 2>&1",
+    pre, conversation, NODE_BIN, script, mode, HOOK_LOG);
+  if (fork() == 0) { execl("/bin/sh", "sh", "-c", cmd, (char *)0); _exit(127); }
+}
+int main(int argc, char **argv) {
+  if (argc > 1 && strcmp(argv[1], "--version") == 0) { puts("2.1.999 (Claude Code)"); return 0; }
+  if (argc > 1 && strcmp(argv[1], "--help") == 0) { fputs("${HELP}", stdout); return 0; }
+  signal(SIGTERM, bye);
+  signal(SIGCHLD, SIG_IGN);
+  const char *conversation = "?";
+  for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--resume") == 0 || strcmp(argv[i], "-r") == 0) conversation = argv[i + 1];
+  printf(" Claude Code v2.1.999-stub\\nstub conversation %s pid %d\\n", conversation, (int)getpid());
+  printf("\\xe2\\x94\\x80\\xe2\\x94\\x80\\xe2\\x94\\x80\\n\\xe2\\x9d\\xaf \\n\\xe2\\x94\\x80\\xe2\\x94\\x80\\xe2\\x94\\x80\\n");
+  fflush(stdout);
+  if (getenv("OPENRIG_URL")) {
+    hook(BRIDGE, "waiter", conversation, NULL);
+    hook(RELAY, "", conversation, getenv("STUB_IDENTITY_DELAY"));
+  }
+  for (;;) pause();
+}
+`;
+
+const bin = nodePath.join(root, "bin");
+const stub = nodePath.join(bin, "claude");
+const configDir = nodePath.join(root, "claude-config");
+const work = nodePath.join(root, "work");
+const hookLog = nodePath.join(root, "hooks.log");
+const launchPath = `${bin}:/usr/bin:/bin`;
+
+type Row = { pid: number; ppid: number; args: string };
+const PS_ARGS = ["-A", "-ww", "-o", "pid=,ppid=,args="];
+function parseTable(out: string): Row[] {
+  return out.split("\n").flatMap((line) => {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), args: m[3]! }] : [];
+  });
+}
+function processTable(): Row[] { return parseTable(execFileSync("ps", PS_ARGS, { env: cleanEnv, encoding: "utf8" })); }
+const isStub = (row: Row) => row.args === stub || row.args.startsWith(`${stub} `);
+function stubPids(): number[] { return processTable().filter(isStub).map((row) => row.pid); }
+/** This file's hook processes still running: waiters and relays started from a stub (by their script path). */
+function hookProcesses(): Row[] { return processTable().filter((row) => row.args.includes(BRIDGE) || row.args.includes(RELAY)); }
+/** The stub a process runs under, walking up its parents; null when none (its Claude is gone). */
+function stubAbove(rows: Row[], pid: number): number | null {
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  let current = byPid.get(pid);
+  for (let hops = 0; current && hops < 20; hops++) {
+    if (isStub(current)) return current.pid;
+    current = byPid.get(current.ppid);
+  }
+  return null;
+}
+function killOwn(): void {
+  for (const row of processTable()) {
+    if (isStub(row) || row.args.includes(BRIDGE) || row.args.includes(RELAY) || (row.args.startsWith("sh -c ") && row.args.includes(hookLog))) {
+      try { process.kill(row.pid, "SIGKILL"); } catch { /* gone */ }
+    }
+  }
+}
+
+/** Each hook request the daemon answered: route, the hook's pid and the stub above it then, and the answer. */
+interface Seen { at: number; route: string; hookPid: number | null; under: number | null; family: string | null; status: number;
+  ok: unknown; code: unknown; stop: unknown; retryAfterMs: unknown; tokenPersisted: unknown; armId: unknown; error?: unknown }
+const seen: Seen[] = [];
+let currentApp: { fetch(request: Request): Response | Promise<Response> } | null = null;
+let server: ServerType | null = null;
+let baseUrl = "";
+
+beforeAll(async () => {
+  if (!available()) return;
+  server = serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
+    if (!currentApp) return new Response("no app", { status: 503 });
+    const url = new URL(request.url);
+    const watched = url.pathname.startsWith("/api/hook-bridge/") || url.pathname === "/api/activity/hooks";
+    const body = watched ? await request.clone().json().catch(() => null) as Record<string, unknown> | null : null;
+    const hookPid = typeof body?.hookPid === "number" ? body.hookPid : null;
+    const under = hookPid ? stubAbove(parseTable((await pexec("ps", PS_ARGS, { env: cleanEnv })).stdout), hookPid) : null;
+    const response = await currentApp.fetch(request);
+    if (watched && body) {
+      const out = await response.clone().json().catch(() => ({})) as Record<string, unknown>;
+      seen.push({ at: Date.now(), route: url.pathname.replace(/^\/api\//, ""), hookPid, under, family: typeof body.eventFamily === "string" ? body.eventFamily : null,
+        status: response.status, ok: out.ok, code: out.code, stop: out.stop, retryAfterMs: out.retryAfterMs, tokenPersisted: out.tokenPersisted, armId: out.armId, ...(response.status >= 500 ? { error: (await response.clone().text()).slice(0, 200) } : {}) });
+    }
+    return response;
+  } });
+  await new Promise<void>((resolve) => server!.once("listening", () => resolve()));
+  const address = server.address() as AddressInfo;
+  expect(address.address).toBe("127.0.0.1");
+  baseUrl = `http://127.0.0.1:${address.port}`;
+});
+
+afterAll(async () => {
+  await tmux("kill-server").catch(() => {}); // -L ${SOCK}: this file's private server only (see exec)
+  killOwn();
+  await new Promise<void>((resolve) => server ? server.close(() => resolve()) : resolve());
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+async function waitFor<T>(what: string, read: () => T | undefined | null | false, ms = 20_000): Promise<T> {
+  const until = Date.now() + ms;
+  for (;;) {
+    const value = read();
+    if (value) return value;
+    if (Date.now() > until) throw new Error(`Timed out waiting for ${what}. Seen: ${JSON.stringify(seen.slice(-12))}`);
+    await sleep(100);
+  }
+}
+
+describe.runIf(available()).sequential("Claude launch fence, native (private tmux socket, stub claude running the real hooks)", () => {
+  it("shell_backed: old hooks refused after an in-place restart, the replacement's accepted, a hand relaunch adopted, orphans stopped", async () => {
+    fs.mkdirSync(nodePath.dirname(stub), { recursive: true });
+    for (const dir of [configDir, work, nodePath.join(root, "tmp")]) fs.mkdirSync(dir, { recursive: true });
+    const source = nodePath.join(root, "claude.c");
+    fs.writeFileSync(source, STUB_C);
+    execFileSync("cc", [`-DNODE_BIN="${process.execPath}"`, `-DBRIDGE="${BRIDGE}"`, `-DRELAY="${RELAY}"`, `-DHOOK_LOG="${hookLog}"`, "-o", stub, source], { env: cleanEnv });
+    fs.writeFileSync(nodePath.join(bin, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    expect(execFileSync("/bin/sh", ["-c", "command -v claude"], { env: { PATH: launchPath }, encoding: "utf8" }).trim()).toBe(stub);
+
+    const seat = "dev-claude@fence-rig";
+    const db = createFullTestDb();
+    migrate(db, ALL_MIGRATIONS); // the delivery guard's tables, which the full test database leaves out
+    const realTmux = new TmuxAdapter(exec);
+    const guard = new SeatDeliveryGuard(db, (name) => resolveGuardTarget(db, name), async () => {});
+    realTmux.deliveryGuard = guard;
+    const hookBridge = new HookBridge(db, { lease: (id, fn) => guard.exclusive(id, fn) });
+    const seatLaunchEnvironment = new SeatLaunchEnvironment(realTmux, { PATH: launchPath, OPENRIG_HOME: root }, work, nodePath.join(bin, "rig"));
+    const adapter = new ClaudeCodeAdapter({ tmux: realTmux, seatLaunchEnvironment, stateDir: root,
+      fsOps: { readFile: (p) => fs.readFileSync(p, "utf8"), writeFile: () => {}, exists: (p) => fs.existsSync(p), mkdirp: () => {}, homedir: root } });
+    const setupApp = createTestApp(db, { tmux: realTmux, adapters: { "claude-code": adapter }, activityHookToken: HOOK_TOKEN,
+      appDeps: { hookBridge } });
+    currentApp = setupApp.app;
+    const rig = setupApp.rigRepo.createRig(seat.split("@")[1]!);
+    const node = setupApp.rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: work });
+    const session = setupApp.sessionRegistry.registerSession(node.id, seat);
+    setupApp.sessionRegistry.updateStatus(session.id, "running");
+    setupApp.sessionRegistry.updateResumeToken(session.id, "claude_id", TOKEN, "scrape");
+    hookBridge.setPreference(node.id, true, "dev-qa@test", "native fence harness");
+    const generation = setupApp.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid ?? null;
+
+    // The seat's environment, as a launched seat's hooks see it. TMPDIR keeps the relay's local records in this run's folder.
+    const seatEnv: Record<string, string> = { PATH: launchPath, HOME: root, TMPDIR: nodePath.join(root, "tmp"), CLAUDE_CONFIG_DIR: configDir,
+      OPENRIG_HOME: root, OPENRIG_URL: baseUrl, OPENRIG_ACTIVITY_HOOK_TOKEN: HOOK_TOKEN, OPENRIG_SESSION_NAME: seat, OPENRIG_NODE_ID: node.id,
+      OPENRIG_RUNTIME: "claude-code", ...(generation ? { OPENRIG_OCCUPANT_GENERATION: generation } : {}), TERM: "screen" };
+    const envFlags = Object.entries(seatEnv).map(([k, v]) => `-e ${q(`${k}=${v}`)}`).join(" ");
+    const cleanStart = ["env", "-i", ...Object.entries(seatEnv).map(([k, v]) => `${k}=${v}`)];
+    const shell = fs.existsSync("/bin/zsh") ? ["/bin/zsh", "-f"] : ["/bin/sh"];
+    await tmux(`-f /dev/null new-session -d -s ${q(seat)} -x 120 -y 30 -c ${q(work)} ${envFlags} ${[...cleanStart, ...shell].map(q).join(" ")}`);
+    await sleep(300);
+    const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`)).trim();
+    setupApp.sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: seat, tmuxPane: pane });
+    // The first Claude: its identity hook is delayed 8 s, so it lands after the restart (a delayed hook of the old process).
+    const launch = [stub, "--model", "stub-model", "--name", seat, "--resume", TOKEN].map(q).join(" ");
+    const sent = await realTmux.sendShellCommand(seat, `STUB_IDENTITY_DELAY=8 exec ${launch}`);
+    if (!sent.ok) throw new Error(sent.message);
+    const [oldClaude] = await waitFor("the first stub", () => { const p = stubPids(); return p.length === 1 ? p : null; });
+    // Before any fence: the old Claude's waiter arms as today.
+    const oldArm = await waitFor("the old waiter's arm", () => seen.find((s) => s.route === "hook-bridge/arm" && s.under === oldClaude && s.ok === true));
+    const oldWaiterPid = oldArm.hookPid!;
+    expect(setupApp.sessionRegistry.launchFence(node.id), "no fence before the restart").toBeNull();
+
+    const sessionRow = () => db.prepare("SELECT resume_token, resume_launch_token, resume_launch_process FROM sessions WHERE id = ?").get(session.id) as
+      { resume_token: string; resume_launch_token: string | null; resume_launch_process: string | null };
+    const post = async (route: string, body: Record<string, unknown> = {}) => {
+      const res = await setupApp.app.request(`/api/seat/${route}/${encodeURIComponent(seat)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      return { status: res.status, body: await res.json() as Record<string, any> };
+    };
+
+    // (1) The in-place restart.
+    const plan = await post("restart-plan");
+    expect(plan.status, JSON.stringify(plan.body)).toBe(200);
+    const restartAt = Date.now();
+    const result = await post("restart", { reason: "native fence", fingerprint: plan.body.fingerprint });
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body, JSON.stringify(result.body)).toMatchObject({ ok: true, outcome: "restarted" });
+    const replacement = result.body.newProcess.pid as number;
+    expect(stubPids()).toEqual([replacement]);
+    const fence = setupApp.sessionRegistry.launchFence(node.id);
+    expect(fence, "the fence is required on the replacement").toMatchObject({ state: "required", process: { pid: replacement } });
+
+    // The replacement's own hooks: its waiter arms (after any "try again" while pending) and its identity is recorded.
+    await waitFor("the replacement's waiter armed", () => seen.find((s) => s.route === "hook-bridge/arm" && s.under === replacement && s.ok === true));
+    await waitFor("the replacement's identity recorded", () => seen.find((s) => s.route === "activity/hooks" && s.family === "session_identity"
+      && s.under === replacement && s.ok === true && s.tokenPersisted === true));
+    // The old Claude's leftover waiter: its next request after the restart is refused with stop, and it exits.
+    const oldStop = await waitFor("the old waiter refused", () => seen.find((s) => s.hookPid === oldWaiterPid && s.at > restartAt && s.stop === true));
+    expect(oldStop, JSON.stringify(oldStop)).toMatchObject({ status: 409, code: "hook_bridge_retired_process", under: null });
+    await waitFor("the old waiter to exit", () => !processTable().some((row) => row.pid === oldWaiterPid));
+    // The old Claude's delayed identity hook lands after the restart: not recorded.
+    const oldIdentity = await waitFor("the old identity hook", () => seen.find((s) => s.route === "activity/hooks" && s.family === "session_identity"
+      && s.at > restartAt && s.under === null), 20_000);
+    expect(oldIdentity, JSON.stringify(oldIdentity)).toMatchObject({ status: 409, code: "identity_retired_process", tokenPersisted: false });
+    expect(sessionRow().resume_token).toBe(TOKEN);
+
+    // A Claude of the same occupant still running outside the pane (another tmux session, the seat's environment): its
+    // waiter and its identity are refused, and it doesn't take the seat over.
+    const otherSession = "dev-claude-stray";
+    await tmux(`-f /dev/null new-session -d -s ${q(otherSession)} -x 120 -y 30 -c ${q(work)} ${envFlags} ${[...cleanStart, stub, "--resume", TOKEN].map(q).join(" ")}`);
+    const stray = await waitFor("the stray stub", () => stubPids().find((pid) => pid !== replacement));
+    const strayArm = await waitFor("the stray waiter's answer", () => seen.find((s) => s.route === "hook-bridge/arm" && s.under === stray));
+    expect(strayArm, JSON.stringify(strayArm)).toMatchObject({ status: 409, code: "hook_bridge_retired_process", stop: true });
+    const strayIdentity = await waitFor("the stray identity's answer", () => seen.find((s) => s.route === "activity/hooks" && s.family === "session_identity" && s.under === stray));
+    expect(strayIdentity, JSON.stringify(strayIdentity)).toMatchObject({ status: 409, code: "identity_retired_process", tokenPersisted: false });
+    expect(setupApp.sessionRegistry.launchFence(node.id)).toMatchObject({ state: "required", process: { pid: replacement } });
+    await tmux(`kill-session -t ${q(otherSession)}`);
+    await waitFor("the stray stub to exit", () => !stubPids().includes(stray));
+
+    // (2) The person quits the replacement and starts Claude by hand in the pane: that launch is recorded.
+    const replacementWaiter = seen.find((s) => s.route === "hook-bridge/arm" && s.under === replacement && s.ok === true)!.hookPid!;
+    process.kill(replacement, "SIGTERM");
+    await waitFor("the replacement to exit", () => !stubPids().includes(replacement));
+    await sleep(500);
+    const handAt = Date.now();
+    await tmux(`send-keys -t ${q(pane)} -l -- ${q(`${q(stub)} --model stub-model --resume ${TOKEN}`)}`);
+    await tmux(`send-keys -t ${q(pane)} Enter`);
+    const hand = await waitFor("the hand-started stub", () => stubPids()[0]);
+    await waitFor("the hand-started waiter armed", () => seen.find((s) => s.route === "hook-bridge/arm" && s.under === hand && s.ok === true));
+    await waitFor("the hand-started identity recorded", () => seen.find((s) => s.route === "activity/hooks" && s.family === "session_identity"
+      && s.under === hand && s.ok === true && s.tokenPersisted === true));
+    const adopted = setupApp.sessionRegistry.launchFence(node.id);
+    expect(adopted, "the hand launch is the seat's canonical process now").toMatchObject({ state: "required", process: { pid: hand } });
+    const row = sessionRow();
+    expect(JSON.parse(row.resume_launch_process!)).toMatchObject({ pid: hand });
+    expect(JSON.parse(row.resume_launch_process!).token, "fresh evidence: no token, never rotation proof").toBeUndefined();
+    expect(row.resume_launch_token).toBeNull();
+    // (3) The replacement's waiter, left behind when it quit: told to stop, and gone.
+    const leftStop = await waitFor("the replacement's leftover waiter refused", () => seen.find((s) => s.hookPid === replacementWaiter && s.at > handAt - 2000 && s.stop === true));
+    expect(leftStop, JSON.stringify(leftStop)).toMatchObject({ status: 409, code: "hook_bridge_retired_process", under: null });
+    await waitFor("the replacement's leftover waiter to exit", () => !processTable().some((p) => p.pid === replacementWaiter));
+    // Only the hand-started Claude's waiter is still running.
+    const waiters = hookProcesses().filter((p) => p.args.startsWith(`${process.execPath} ${BRIDGE}`)); // the node waiter, not its sh -c
+    expect(waiters.map((p) => stubAbove(processTable(), p.pid)), "only the current Claude's waiter remains").toEqual([hand]);
+
+    fs.writeFileSync(nodePath.join(process.env["QA_DUMP"] ?? root, "fence-seen.json"), JSON.stringify({ oldClaude, replacement, stray, hand, seen }, null, 1));
+  }, 180_000);
+});
