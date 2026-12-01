@@ -158,6 +158,8 @@ export class SeatDeliveryGuard {
    *  is attached; a rejection when that can't be known. */
   private inputActivity?: (target: GuardTarget) => Promise<number | null>;
   private inputAbsent?: (target: GuardTarget) => Promise<boolean>;
+  /** Leaves the tmux mode a seat's pane is in (copy mode, say), through the seat's address: the exit deliver() uses. */
+  private leaveMode?: (target: GuardTarget) => Promise<unknown>;
   private readonly hasModeConfig: boolean;
 
   constructor(
@@ -169,10 +171,11 @@ export class SeatDeliveryGuard {
   }
 
   attachInputInspection(inspect: (target: GuardTarget, owned?: ComposerOwnership) => Promise<ComposerInput | null>, absent: (target: GuardTarget) => Promise<boolean>,
-    activity?: (target: GuardTarget) => Promise<number | null>): void {
+    activity?: (target: GuardTarget) => Promise<number | null>, leaveMode?: (target: GuardTarget) => Promise<unknown>): void {
     this.inspectInput = inspect;
     this.inputAbsent = absent;
     this.inputActivity = activity;
+    this.leaveMode = leaveMode;
   }
 
   /** Startup-only, before exposing routes or starting writers. A stopped operation cannot
@@ -554,6 +557,13 @@ export class SeatDeliveryGuard {
     };
     const unknown = (reading: ComposerInput | null) => new DeliveryGuardError("draft_input_unknown", "The current input cannot be read. Automatic delivery is held.", inputReadDiagnostic("draft-aware", reading));
     let input = await read();
+    // A pane left in a tmux mode (copy mode, after a person scrolled back) shows no input to read, and that's no sign of a
+    // draft. deliver() leaves every mode before it types (#331); leave it here first, the same way, so the input is read
+    // as it is (#4272). A mode that can't be left still reads unknown and holds, as before.
+    if (input?.state === "unknown" && input.unknownReason === "pane_in_mode" && this.leaveMode) {
+      await this.leaveMode(target).catch(() => undefined);
+      input = await read();
+    }
     // Claude may still be redrawing this lease's own paste, or showing its paste hint: bounded re-reads before refusing
     // its Enter. Each read checks this lease again, so input from a person through OpenRig still ends the wait.
     let rereads = 0;
