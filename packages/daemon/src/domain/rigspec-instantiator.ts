@@ -2328,6 +2328,8 @@ export class PodRigInstantiator {
     onSessionRegistered?: (sessionId: string) => void;
     /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
     keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
   }) {
     return this.launchBinding(input);
   }
@@ -2367,6 +2369,8 @@ export class PodRigInstantiator {
     onSessionRegistered?: (sessionId: string) => void;
     /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
     keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string;
     warnings?: string[]; retryable?: boolean; processLimits?: LaunchLimits }> {
     return input.member.agentRef === "builtin:terminal"
@@ -2396,6 +2400,8 @@ export class PodRigInstantiator {
       onSessionRegistered?: (sessionId: string) => void;
     /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
     keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
     },
   ): Promise<{ status: "launched" | "failed" | "attention_required"; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
     processLimits?: SeatProcessLimitsNotice }> {
@@ -2444,7 +2450,7 @@ export class PodRigInstantiator {
       ...(opts?.cwdOverride ? { launchCwd: opts.cwdOverride, createCwd: true } : {}),
       ...(opts?.beforeNativeDispatch ? { beforeNativeDispatch: opts.beforeNativeDispatch } : {}),
       ...(opts?.onSessionRegistered ? { onSessionRegistered: opts.onSessionRegistered } : {}),
-      ...(opts?.keepPane ? { keepPane: opts.keepPane } : {}),
+      ...(opts?.keepPane ? { keepPane: opts.keepPane, ...(opts.sessionName ? { sessionName: opts.sessionName } : {}) } : {}),
     });
     const advisories = resolveResult?.ok ? agentSpecAdvisoryWarnings(node.logicalId, resolveResult) : [];
     // #3253: the recovery notice is what a restore reports; a fresh refusal's problem stays in the code and message.
@@ -2754,6 +2760,8 @@ export class PodRigInstantiator {
     onSessionRegistered?: (sessionId: string) => void;
     /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
     keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
   }): Promise<{ status: "launched" | "failed" | "attention_required"; code?: string; error?: string; evidence?: string; sessionName?: string; warnings?: string[];
     retryable?: boolean; processLimits?: LaunchLimits }> {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
@@ -2811,7 +2819,9 @@ export class PodRigInstantiator {
       return { status: "failed", error: sessionNameErrors.join("; ") };
     }
 
-    const canonicalSessionName = deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
+    // A retained pane keeps the name selected by restore, including an adopted name.
+    const canonicalSessionName = input.keepPane && input.sessionName
+      ? input.sessionName : deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
     const keptSkillWarnings: string[] = [];
     // OPR.0.7.0.13 — a team seat's skills go to storage OpenRig owns for this rig and logical seat, not into the
     // person's project: for Claude, reached through the seat's own plugin; for Codex, through the catalog its per-seat
@@ -2923,7 +2933,7 @@ export class PodRigInstantiator {
       pluginPaths: selectedPluginPaths(configResult.config.selectedResources),
       ...(input.processLimitsMode ? { processLimitsMode: input.processLimitsMode } : {}),
       ...(input.onSessionRegistered ? { onSessionRegistered: input.onSessionRegistered } : {}),
-      ...(input.keepPane ? { keepPane: input.keepPane } : {}),
+      ...(input.keepPane ? { keepPane: input.keepPane, ...(input.sessionName ? { keepsBoundSessionName: true } : {}) } : {}),
     });
     if (!launchResult.ok) {
       // #3253: a refusal for the seat's limit says whether a retry may pass and why, also past this launcher.
@@ -3263,6 +3273,8 @@ export class PodRigInstantiator {
     onSessionRegistered?: (sessionId: string) => void;
     /** Restore keeps its existing terminal and scrollback during the fresh harness launch. */
     keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
   }): Promise<{ status: "launched" | "failed"; code?: string; error?: string; sessionName?: string; warnings?: string[];
     retryable?: boolean; processLimits?: LaunchLimits }> {
     const guard = this.deps.tmuxAdapter?.deliveryGuard;
@@ -3285,7 +3297,9 @@ export class PodRigInstantiator {
       return { status: "failed", error: sessionNameErrors.join("; ") };
     }
 
-    const canonicalSessionName = deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
+    // A retained pane keeps the name selected by restore, including an adopted name.
+    const canonicalSessionName = input.keepPane && input.sessionName
+      ? input.sessionName : deriveCanonicalSessionName(input.pod.id, input.member.id, input.rigSpec.name);
     // #3253: the terminal reads a seat's process limits as it creates the pane, so the authored value is written
     // before this launch (unlike launch_wrapper, read later at the harness command); `{}` clears; absent keeps.
     if (input.member.processLimits !== undefined) {
@@ -3303,7 +3317,7 @@ export class PodRigInstantiator {
       ...(input.launchCwd ? { cwd: input.launchCwd } : {}), env: input.envOverride,
       ...(input.processLimitsMode ? { processLimitsMode: input.processLimitsMode } : {}),
       ...(input.onSessionRegistered ? { onSessionRegistered: input.onSessionRegistered } : {}),
-      ...(input.keepPane ? { keepPane: input.keepPane } : {}) });
+      ...(input.keepPane ? { keepPane: input.keepPane, ...(input.sessionName ? { keepsBoundSessionName: true } : {}) } : {}) });
     if (!launchResult.ok) {
       // #3253: a refusal for the seat's limit says whether a retry may pass and why, also past this launcher.
       return { status: "failed", code: launchResult.code, error: launchResult.message,

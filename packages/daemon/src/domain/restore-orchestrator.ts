@@ -294,6 +294,8 @@ export interface RestoreOrchestratorDeps {
     cwdOverride?: string;
     /** Keep the restore's bound terminal and scrollback for an in-place fresh launch. */
     keepPane?: string;
+    /** The selected retained terminal name, paired with keepPane. */
+    sessionName?: string;
     /** #2940: asked just before the native dispatch into the new shell; false dispatches nothing. Absent asks nothing. */
     beforeNativeDispatch?: () => boolean;
     /** Told the new session's id as soon as its row is committed (NodeLauncher's onSessionRegistered). */
@@ -2768,7 +2770,7 @@ export class RestoreOrchestrator {
         if (nativeAllowed && !nativeAllowed()) {
           return { nodeId: node.id, logicalId: node.logicalId, status: "failed", error: "The daemon is shutting down; the seat wasn't relaunched." };
         }
-        // The recipe launcher takes over a kept pane through NodeLauncher; it retires the provisional row itself.
+        // Keep the terminal for NodeLauncher; retire the provisional row when its replacement commits.
         const retired = opts?.keepPane ? { ok: true as const }
           : await this.retireProvisionalSession(launchResult.session.nodeId, sessionName, launchResult.session.id);
         if (!retired.ok) {
@@ -2809,7 +2811,7 @@ export class RestoreOrchestrator {
           let outcome: ShutdownRollback;
           if (replacement) {
             const { rolledBack, terminalStopped, stopUnconfirmed } = await this.rollbackToZeroSession(launchResult.session.nodeId, replacement.sessionName,
-              replacement.id, priorState);
+              replacement.id, priorState, undefined, opts?.keepPane);
             outcome = { compensated: rolledBack && terminalStopped && !!priorState,
               ...(stopUnconfirmed ? { unconfirmed: replacement.sessionName } : {}) };
           } else {
@@ -2821,20 +2823,28 @@ export class RestoreOrchestrator {
         // The replacement's own session, when this restore follows the sessions it launches (daemon start's automatic
         // restore adopts it into a keep_alive incident).
         const onSessionLaunched = opts?.onSessionLaunched;
+        let replacementRegistered = false;
         try {
           // #3253: this replaces the provisional shell of a restore, so it is a recovery too: a limit that can't be
           // applied doesn't stop the seat, and its notice is the node's. The replacement launches where the provisional
           // shell did: this run's `--cwd`, else the saved folder.
           const fresh = await this.freshLaunch(rigId, launchResult.session.nodeId,
             { processLimitsMode: "recovery", ...(opts?.cwdOverride ? { cwdOverride: opts.cwdOverride } : {}),
-              ...(opts?.keepPane && launchResult.binding.tmuxPane ? { keepPane: launchResult.binding.tmuxPane } : {}),
+              ...(opts?.keepPane && launchResult.binding.tmuxPane ? { keepPane: launchResult.binding.tmuxPane, sessionName } : {}),
               ...(replacementNativeAllowed ? { beforeNativeDispatch: replacementNativeAllowed } : {}),
-              ...(onSessionLaunched ? { onSessionRegistered: (sessionId: string) => onSessionLaunched(launchResult.session.nodeId, sessionId) } : {}) });
+              ...((opts?.keepPane || onSessionLaunched) ? { onSessionRegistered: (sessionId: string) => {
+                if (opts?.keepPane) {
+                  this.sessionRegistry.updateStatus(launchResult.session.id, "superseded");
+                  replacementRegistered = true;
+                }
+                onSessionLaunched?.(launchResult.session.nodeId, sessionId);
+              } } : {}) });
           if (fresh.warnings?.length) warnings?.push(...fresh.warnings);
           // The replacement's own outcome, also when it applied the limit (no notice): the retired provisional shell's
           // notice no longer describes the seat (the key is set either way, so the caller doesn't fall back to it).
           const limits = { processLimits: fresh.processLimits };
           if (fresh.status === "launched") {
+            if (opts?.keepPane && !replacementRegistered) this.sessionRegistry.updateStatus(launchResult.session.id, "superseded");
             return { nodeId: node.id, logicalId: node.logicalId, status: "fresh-primed", ...limits };
           }
           if (refusedInLaunch) {

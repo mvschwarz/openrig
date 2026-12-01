@@ -1,3 +1,10 @@
+import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
+import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
+import { CheckpointStore } from "../src/domain/checkpoint-store.js";
+import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
+import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { readStandbyStop } from "../src/domain/seat-standby.js";
 import { createHash } from "node:crypto";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { execFileSync } from "node:child_process";
@@ -1032,6 +1039,62 @@ profiles:
       expect((tmux.sendText as ReturnType<typeof vi.fn>).mock.calls.some(([, text]) => typeof text === "string" && text.includes("worker only"))).toBe(true);
     } finally { db.close(); }
   });
+
+  it.each(["dev-impl@test-rig", "retained-worker@older-rig", "Adopted Worker", "Adopted Worker (refused harness)"])(
+    "fresh standby recipe keeps %s and one active occupant through the real launch chain",
+    async testName => {
+      const refusedHarness = testName.endsWith(" (refused harness)");
+      const retainedName = refusedHarness ? "Adopted Worker" : testName;
+      const { db, rigRepo, sessionRegistry, eventBus, inst, adapter, tmux } = setup();
+      try {
+        migrate(db, ALL_MIGRATIONS);
+        const made = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+        expect(made.ok).toBe(true); if (!made.ok) return;
+        const rigId = made.result.rigId, node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+        const original = sessionRegistry.getSessionsForRig(rigId).find(s => s.nodeId === node.id)!;
+        db.prepare("UPDATE nodes SET restore_policy='relaunch_fresh' WHERE id=?").run(node.id);
+        db.prepare("UPDATE sessions SET session_name=? WHERE id=?").run(retainedName, original.id);
+        sessionRegistry.updateBinding(node.id, { tmuxSession: retainedName, tmuxPane: "%1" });
+        sessionRegistry.markIntentionallyStopped(original.id);
+        db.prepare("DELETE FROM node_startup_context WHERE node_id=?").run(node.id);
+        const identity = "$1|42|100|%1";
+        eventBus.emit({ type: "session.stopped", rigId, nodeId: node.id, sessionId: original.id, sessionName: retainedName,
+          operator: "daemon:seat-reaper", reason: "idle_reap", standbyPane: identity });
+        const standby = readStandbyStop(db, node.id); expect(standby).not.toBeNull();
+        const guard = new SeatDeliveryGuard(db, target => resolveGuardTarget(db, target)); tmux.deliveryGuard = guard;
+        Object.assign(tmux, {
+          getDefaultShell: vi.fn(async () => "/bin/sh"), standbyPaneIdentity: vi.fn(async () => identity),
+          respawnPane: vi.fn(async () => ({ ok: true as const })), setRemainOnExit: vi.fn(async () => ({ ok: true as const })),
+          isPaneDead: vi.fn(async () => true), signalPaneProcess: vi.fn(async () => ({ ok: true as const })),
+        });
+        const snapshotRepo = new SnapshotRepository(db), checkpointStore = new CheckpointStore(db);
+        const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
+        const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture, checkpointStore,
+          nodeLauncher: (inst as any).deps.nodeLauncher, tmuxAdapter: tmux,
+          claudeResume: { canResume: () => false, resume: vi.fn() } as never,
+          codexResume: { canResume: () => false, resume: vi.fn() } as never,
+          freshLaunch: (id, nodeId, opts) => inst.launchPersistedFresh(id, nodeId, opts),
+        });
+        const registrations = vi.spyOn(sessionRegistry, "registerSession");
+        vi.mocked(adapter.launchHarness!).mockClear(); vi.mocked(tmux.createSession).mockClear(); vi.mocked(tmux.killSession).mockClear();
+        if (refusedHarness) vi.mocked(adapter.launchHarness!).mockResolvedValue({ ok: false, code: "harness_refused", message: "fixture harness refused" });
+        const result = await guard.lifecycle([node.id], () => restore.launchSingleNode(rigId, node.logicalId, { standby: standby! }));
+        expect(result.launched?.[0], JSON.stringify(result)).toMatchObject({ status: refusedHarness ? "failed" : "fresh-primed" });
+        expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
+        expect(tmux.killSession).not.toHaveBeenCalled(); expect(tmux.createSession).not.toHaveBeenCalled();
+        const registered = registrations.mock.results.map(call => call.value);
+        expect(registered).toHaveLength(2);
+        const [provisional, replacement] = registered;
+        const sessions = sessionRegistry.getSessionsForRig(rigId);
+        expect(sessions.find(s => s.id === provisional.id)?.status).toBe("superseded");
+        expect(sessions.filter(s => s.nodeId === node.id && s.status === "running").map(s => s.id)).toEqual([replacement.id]);
+        expect(replacement.sessionName).toBe(retainedName);
+        expect(sessionRegistry.getBindingForNode(node.id)).toMatchObject({ tmuxSession: retainedName, tmuxPane: "%1" });
+        expect(snapshotCapture.captureSnapshot(rigId, "auto-periodic").data.activeOccupantsByNode?.[node.id])
+          .toEqual({ kind: "resolved", sessionId: replacement.id });
+      } finally { db.close(); }
+    },
+  );
 
   it("persisted fresh launch forwards the retained pane to the existing node launcher", async () => {
     const { db, rigRepo, sessionRegistry, inst, adapter } = setup();
