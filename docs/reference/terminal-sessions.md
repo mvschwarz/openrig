@@ -276,10 +276,11 @@ in Orca's settings if needed, and use `orca worktree ps --json` to find workspac
 selectors. The OpenRig for Orca plugin and Herdr are not required.
 
 Run `rig tui` directly in a macOS Orca terminal and choose **Open terminals**
-to open the view in that Orca workspace. The preview shows local seats and
-marks remote seats as unsupported. If the plan has changed, refresh it before
-opening. For a remote daemon, the TUI shows manual attach instructions instead
-of offering to open Orca panes. It never launches a different terminal app as
+to open the view in that Orca workspace. OpenRig shows the first new tab only
+if it confirms the calling terminal, the new tab, and all planned local panes
+in the same local runtime and workspace. The preview marks remote seats as
+unsupported; refresh it if the plan has changed. For a remote daemon, the TUI
+shows manual attach instructions instead of offering to open Orca panes. It never launches a different terminal app as
 a fallback. A shared dashboard or a TUI running in tmux does not infer the Orca
 workspace of the person viewing it.
 
@@ -294,9 +295,10 @@ read-only views. Closing the Orca tab does not stop the seats. Orca placement
 runs on the CLI side and does not change setup or the daemon API. Remote seats
 and remote Orca workspaces are not supported.
 
-OpenRig does not pass `--focus` when creating a tab, but Orca may activate the
-tab when it splits a multi-seat page. A connected Orca pane confirms placement,
-not a working tmux view; check the tab in Orca. If the CLI, required commands,
+The CLI opens without requesting focus by default; Orca may still activate a
+tab when splitting a multi-seat page. An unsupported, skipped, or unconfirmed
+TUI switch leaves tabs in place without retrying. A connected Orca pane
+confirms placement, not a working tmux view. If the CLI, required commands,
 or workspace cannot be confirmed during preflight, no tab is opened. If a tab
 or split is unconfirmed after opening starts, inspect Orca before retrying.
 The CLI never retries a create or split automatically. `--window`, `--all`,
@@ -330,6 +332,9 @@ updating this integration:
   `runtime.reachable`. The terminal replies supply `handle`, `tabId` and
   `worktreeId`, plus `executionHostId` and `hostPlatform` where available;
   `terminal show` supplies `connected` and `orphaned` for pane confirmation.
+  The optional `terminal switch` uses `--environment local` too; OpenRig
+  reports navigation as confirmed only if its `focus` reply names the expected
+  terminal, tab and workspace and sets `navigated: true`.
 
 ## HTTP API
 

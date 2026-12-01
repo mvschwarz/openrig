@@ -3,7 +3,7 @@ import type { TerminalPreview } from "./terminal-model.js";
 
 /** Direct macOS Orca terminals only. A tmux server can carry stale markers from another viewer. */
 export function inOrcaTerminal(env: NodeJS.ProcessEnv): boolean {
-  return process.platform === "darwin" && !env["TMUX"] && env["TERM_PROGRAM"]?.toLowerCase() === "orca"
+  return process.platform === "darwin" && !env["TMUX"] && !env["TMUX_PANE"] && env["TERM_PROGRAM"]?.toLowerCase() === "orca"
     && /^term_[\w-]+$/.test(env["ORCA_TERMINAL_HANDLE"] ?? "") && !!(env["ORCA_WORKSPACE_ID"]?.trim() || env["ORCA_WORKTREE_ID"]?.trim());
 }
 

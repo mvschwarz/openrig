@@ -17,7 +17,7 @@
 // down, every seat absent/degraded) → non-zero. `views`/`status` are always
 // exit 0 unless the daemon is unreachable.
 
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { DaemonClient, terminalAuthHeaders } from "../client.js";
 import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-lifecycle.js";
 import { realDeps } from "./daemon.js";
@@ -300,6 +300,7 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
     .option("--all", "Open one viewer per local rig in sorted rig-name order")
     .option("--provider <name>", "herdr, herdr-app, cmux, rex or orca: open in the running provider without a desktop window; herdr focuses a workspace that still shows this view with live attachments, otherwise each open adds a new workspace, and herdr-app opens a Rig view in the herdr-app window this runs in, which must be answering; with no window on the daemon's machine, it places the view in that machine's herdr-core, where a herdr-app connected to it shows it. orca is experimental and macOS-only. tmux requires --window. Inside Rex, the default opens in Rex")
     .option("--orca-workspace <selector>", "Existing local Orca workspace for --provider orca (defaults to the calling Orca terminal's workspace)")
+    .addOption(new Option("--orca-reveal", "TUI: show the first verified new Orca tab").hideHelp())
     .option("--session <name>", "Herdr session on the daemon's host; --session default selects Herdr's default session")
     .option("--window", "Open a new desktop terminal tab/window (the default when --provider is omitted outside herdr-app); inside a herdr-app terminal --window still asks for a desktop window, and plain open reuses herdr-app")
     .option("--app-home <dir>", "herdr-app: the client to open in (default: herdr-app's own home, from HERDR_APP_HOME or ~/.config/herdr-app)")
@@ -315,7 +316,7 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
     .option("--grace-ms <ms>", "Departure grace, default 4000, at most 60000", Number)
     .option("--focus-retention-ms <ms>", "Extra focused-reading retention, default 12000, at most 300000", Number)
     .option("--json", "JSON output for agents")
-    .action(async (view: string | undefined, opts: { all?: boolean; provider?: string; session?: string; json?: boolean; window?: boolean; expectedPlan?: string; appHome?: string; orcaWorkspace?: string;
+    .action(async (view: string | undefined, opts: { all?: boolean; provider?: string; session?: string; json?: boolean; window?: boolean; expectedPlan?: string; appHome?: string; orcaWorkspace?: string; orcaReveal?: boolean;
       follow?: boolean; maxTiles?: number; pin?: string[]; unpin?: string[]; suppress?: string[]; unsuppress?: string[];
       suppressionMs?: number; graceMs?: number; focusRetentionMs?: number }) => {
       const deps = getDeps();
@@ -327,13 +328,17 @@ export function terminalCommand(depsOverride?: TerminalDeps): Command {
         printResult(opts.json ?? false, { ok: false, code: "invalid_arguments", error: "--orca-workspace requires --provider orca." }, 400);
         return;
       }
+      if (opts.orcaReveal && (named !== "orca" || opts.all)) {
+        printResult(opts.json ?? false, { ok: false, code: "invalid_arguments", error: "Showing an Orca tab requires --provider orca without --all." }, 400);
+        return;
+      }
       if (named === "orca" && !opts.all) {
         if (!view || opts.window || session !== undefined || opts.appHome !== undefined || opts.follow !== undefined || hasControls) {
           printResult(opts.json ?? false, { ok: false, provider: "orca", code: "invalid_arguments", error: "Use <view> --provider orca [--orca-workspace <selector>] without window, session, app-home or following options." }, 400);
           return;
         }
         await withClient(deps, async client => {
-          printOpen(opts.json ?? false, await openOrcaView(client, view, opts.orcaWorkspace, deps.windowDeps, opts.expectedPlan), 200);
+          printOpen(opts.json ?? false, await openOrcaView(client, view, opts.orcaWorkspace, deps.windowDeps, opts.expectedPlan, opts.orcaReveal), 200);
         });
         return;
       }

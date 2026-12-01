@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DaemonClient } from "../src/daemon-client.js";
 import { demoSnapshot } from "../src/demo-data.js";
 import { createViewState } from "../src/state.js";
-import { openTerminalInWindow, windowTarget } from "../src/terminals/open-window.js";
+import { openTerminalInWindow, terminalWindowNotice, windowTarget } from "../src/terminals/open-window.js";
 import { readTerminals, terminalLines } from "../src/terminals/terminal-model.js";
 
 const platform = process.platform;
@@ -43,7 +43,7 @@ console.log(${JSON.stringify(JSON.stringify(result))});process.exitCode=${exitCo
 
 beforeEach(() => {
   Object.defineProperty(process, "platform", { value: "darwin" });
-  for (const key of ["TMUX", "HERDR_ENV", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "REX_SESSION", "REX_BLOCK", "REX_SERVER", "CMUX_SOCKET_PATH", "CMUX_SURFACE_ID", "ORCA_WORKTREE_ID"]) vi.stubEnv(key, undefined);
+  for (const key of ["TMUX", "TMUX_PANE", "HERDR_ENV", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "REX_SESSION", "REX_BLOCK", "REX_SERVER", "CMUX_SOCKET_PATH", "CMUX_SURFACE_ID", "ORCA_WORKTREE_ID"]) vi.stubEnv(key, undefined);
   vi.stubEnv("TERM_PROGRAM", "Orca");
   vi.stubEnv("ORCA_TERMINAL_HANDLE", "term_fixture");
   vi.stubEnv("ORCA_WORKSPACE_ID", workspace);
@@ -68,7 +68,7 @@ describe("TUI Orca placement", () => {
     expect(await windowTarget(viewer)).toEqual({ provider: "orca" });
   });
 
-  it.each([["TERM_PROGRAM", "ghostty"], ["ORCA_TERMINAL_HANDLE", undefined], ["ORCA_WORKSPACE_ID", undefined], ["TMUX", "/tmp/shared,1,0"]])(
+  it.each([["TERM_PROGRAM", "ghostty"], ["ORCA_TERMINAL_HANDLE", undefined], ["ORCA_WORKSPACE_ID", undefined], ["TMUX", "/tmp/shared,1,0"], ["TMUX_PANE", "%1"]])(
     "does not infer Orca from incomplete or inherited markers (%s)", async (key, value) => {
       vi.stubEnv(key!, value);
       expect(await windowTarget(viewer)).toEqual({ provider: "herdr" });
@@ -101,6 +101,7 @@ describe("TUI Orca placement", () => {
     const lines = terminalLines(terminalState(), { ...demoSnapshot(), terminals: read }, 300);
     const text = lines.map(line => line.text).join("\n");
     expect(text).toContain("Opens in this Orca workspace");
+    expect(text).toContain("Shows the first new tab when the calling terminal and all planned local panes are confirmed.");
     expect(text).toContain("remote: The experimental Orca provider does not open remote seats.");
     expect(text).not.toContain("Headless or remote");
     expect(text).toContain("If Orca cannot open the view");
@@ -110,7 +111,7 @@ describe("TUI Orca placement", () => {
     const cli = cliFixture({ provider: "orca", ok: true, opened: ["local"], absent: [], degraded: [], pages: 1 });
     await expect(openTerminalInWindow(action.view, endpoint, cli.entry, action.expectedPlan)).resolves.toMatchObject({ provider: "orca", ok: true });
     expect(cli.calls()).toEqual([{ url: endpoint, workspace,
-      args: ["terminal", "open", "--provider", "orca", "--json", "--expected-plan", "current-plan", "--", view] }]);
+      args: ["terminal", "open", "--provider", "orca", "--orca-reveal", "--json", "--expected-plan", "current-plan", "--", view] }]);
   });
 
   it("does not offer Open for an all-remote view or a view with no confirmed plan", async () => {
@@ -143,11 +144,21 @@ describe("TUI Orca placement", () => {
     expect(recover).toHaveBeenCalledOnce();
   });
 
+  it("preserves successful placement and shows an unconfirmed switch without a fallback", async () => {
+    const note = "Orca opened the tabs, but did not confirm switching to the first tab.";
+    const cli = cliFixture({ provider: "orca", ok: true, opened: ["local"], absent: [], degraded: [], pages: 1, notes: [note] });
+    const recover = vi.fn();
+    const result = await openTerminalInWindow(view, endpoint, cli.entry, "current-plan", recover);
+    expect(terminalWindowNotice(view, result)).toContain(note);
+    expect(cli.calls()).toHaveLength(1);
+    expect(recover).not.toHaveBeenCalled();
+  });
+
   it("returns to passive guidance when the CLI rejects the identity of a loopback daemon", async () => {
     const cli = cliFixture({ provider: "orca", ok: false, opened: [], absent: [], degraded: [],
       code: "orca_local_daemon_required", error: "The selected daemon is not this local instance." }, 1);
     const recover = vi.fn();
-    await expect(openTerminalInWindow(view, endpoint, cli.entry, undefined, recover)).rejects.toThrow("not this local instance");
+    await expect(openTerminalInWindow(view, endpoint, cli.entry, "current-plan", recover)).rejects.toThrow("not this local instance");
     expect(cli.calls()).toHaveLength(1);
     expect(recover).toHaveBeenCalledOnce();
   });
@@ -155,7 +166,7 @@ describe("TUI Orca placement", () => {
   it.each(["orca_cli_unavailable", "orca_outcome_unknown"])("reports %s without an unrelated desktop fallback", async code => {
     const cli = cliFixture({ provider: "orca", ok: false, opened: [], absent: [], degraded: [], code, error: "Orca could not open this view." }, 1);
     const recover = vi.fn();
-    await expect(openTerminalInWindow(view, endpoint, cli.entry, undefined, recover)).rejects.toThrow("Orca could not open this view.");
+    await expect(openTerminalInWindow(view, endpoint, cli.entry, "current-plan", recover)).rejects.toThrow("Orca could not open this view.");
     expect(cli.calls()).toHaveLength(1);
     expect(recover).not.toHaveBeenCalled();
   });

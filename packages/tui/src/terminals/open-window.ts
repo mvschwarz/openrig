@@ -160,7 +160,7 @@ export async function openTerminalInWindow(view: string, endpoint: string, cliEn
   // herdr-app opens in that client's own window, through the daemon: no desktop window, no display needed.
   const placement = target.provider === "herdr-app"
     ? ["--provider", "herdr-app", "--app-home", target.appHome]
-    : target.provider === "orca" ? ["--provider", "orca"]
+    : target.provider === "orca" ? ["--provider", "orca", "--orca-reveal"]
       : cmux ? ["--provider", "cmux"] : ["--window"];
   const args = ["terminal", "open", ...placement, "--json", ...(expectedPlan !== undefined ? ["--expected-plan", expectedPlan] : []), "--", view];
   let stdout: string;

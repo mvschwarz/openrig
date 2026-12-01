@@ -8,7 +8,7 @@ interface OrcaReply<T> { ok: boolean; _meta?: { runtimeId?: string }; result?: T
 interface Workspace { id: string; hostId?: string; identity?: { key?: string; executionHostId?: string } }
 interface Terminal {
   handle: string; tabId: string; worktreeId: string; connected?: boolean; orphaned?: boolean;
-  executionHostId?: string; hostPlatform?: string;
+  executionHostId?: string; hostPlatform?: string; incarnationId?: string;
 }
 interface OrcaStatus { app?: { running?: boolean; desktopWindowStatus?: string }; runtime?: { reachable?: boolean } }
 interface Tile { seat: string; paneCommand: string; host?: string }
@@ -33,31 +33,38 @@ function rejectedLocalSelector(text: string, fixedStatusArgs: boolean): boolean 
   catch { return false; }
 }
 
-/** Check the documented CLI, not Windows-only runtime capability flags or a guessed minimum version. */
+/** Check the documented CLI, not a guessed minimum version. */
+async function supportsTerminalCommand(deps: OrcaDeps, orca: string, verb: string, ...flags: string[]): Promise<boolean> {
+  try {
+    const help = await deps.exec(orca, ["terminal", verb, "--help"], 4_000);
+    const usage = help.split(/\r?\n/).find(line => line.startsWith("Usage:") && line.includes(` terminal ${verb} `));
+    return !!usage && [...flags, "--json"].every(flag => usage.includes(flag)) && hasLocalRuntimeFlag(help);
+  } catch { return false; }
+}
+
 async function missingTerminalCommand(deps: OrcaDeps, orca: string, split: boolean): Promise<string | undefined> {
   const commands = [
     ["create", "--worktree", "--title", "--command"],
     ["show", "--terminal"],
     ...(split ? [["split", "--terminal", "--direction", "--command"]] : []),
   ];
-  const missing = await Promise.all(commands.map(async ([verb, ...flags]) => {
-    try {
-      const help = await deps.exec(orca, ["terminal", verb!, "--help"], 4_000);
-      const usage = help.split(/\r?\n/).find(line => line.startsWith("Usage:") && line.includes(` terminal ${verb} `));
-      if (usage && [...flags, "--json"].every(flag => usage.includes(flag)) && hasLocalRuntimeFlag(help)) return undefined;
-    } catch { /* Help is read-only; a failed probe cannot authorize a write. */ }
-    return `terminal ${verb}`;
-  }));
-  return missing.find(command => command !== undefined);
+  const supported = await Promise.all(commands.map(([verb, ...flags]) => supportsTerminalCommand(deps, orca, verb!, ...flags)));
+  const missing = commands[supported.indexOf(false)];
+  return missing && `terminal ${missing[0]}`;
 }
 
 /** CLI-local: the daemon only composes the view. It cannot launch terminals in an Orca profile. */
-export async function openOrcaView(client: DaemonClient, view: string, selector?: string, deps: OrcaDeps = defaultWindowDeps(), expectedPlan?: string): Promise<OpenViewResult> {
+export async function openOrcaView(client: DaemonClient, view: string, selector?: string, deps: OrcaDeps = defaultWindowDeps(), expectedPlan?: string, reveal = false): Promise<OpenViewResult> {
   const result: OpenViewResult = { provider: "orca", ok: false, opened: [], remote: [], absent: [], degraded: [], pages: 0 };
   const fail = (code: string, error: string) => ({ ...result, code, error });
   if (deps.platform !== "darwin") return fail("orca_unsupported_platform", "The experimental Orca provider supports macOS only.");
   const env = deps.env;
   const caller = env.ORCA_WORKSPACE_ID?.trim() || env.ORCA_WORKTREE_ID?.trim();
+  const callerHandle = env.ORCA_TERMINAL_HANDLE;
+  if (reveal && (selector !== undefined || !expectedPlan?.trim() || !caller || env.TERM_PROGRAM?.toLowerCase() !== "orca"
+    || env.TMUX || env.TMUX_PANE || !/^term_[\w-]+$/.test(callerHandle ?? ""))) {
+    return fail("invalid_arguments", "Showing an Orca tab requires a confirmed preview and a direct Orca terminal in the destination workspace.");
+  }
   const orca = env.ORCA_CLI_COMMAND?.trim() || (env.ORCA_DEV_REPO_ROOT ? "orca-dev" : "orca");
   // The calling Orca terminal's workspace stays the default even after the shell changes directory.
   const target = selector === undefined ? (caller?.startsWith("folder:") ? caller : caller && `id:${caller}`) : selector.trim();
@@ -84,6 +91,7 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
     return false;
   })).filter(page => page.length > 0);
   if (!pages.length) return fail("orca_no_local_tiles", "No local conversations are attachable.");
+  const tiles = pages.flat();
 
   let runtimeId: string | undefined;
   let interrupted = false;
@@ -149,6 +157,39 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
   const label = `OpenRig: ${view.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 100)}`;
   const confirmed = new Set<Tile>();
   const notes: string[] = [];
+  async function connectedTerminal(handle: string, tabId?: string): Promise<Terminal | undefined> {
+    // Inspect only attachment identity and connection, never terminal output.
+    const { terminal } = await call<{ terminal: Terminal }>(["terminal", "show", "--terminal", handle]);
+    if (terminal.handle !== handle || terminal.worktreeId !== workspaceId || !terminal.tabId || (tabId !== undefined && terminal.tabId !== tabId)
+      || (terminal.executionHostId !== undefined && terminal.executionHostId !== "local")) throw new Error("Orca pane identity changed");
+    return terminal.connected === true && terminal.orphaned === false ? terminal : undefined;
+  }
+  const canSwitch = reveal && await supportsTerminalCommand(deps, orca, "switch", "--terminal");
+  const origin = canSwitch && callerHandle ? await connectedTerminal(callerHandle).catch(() => undefined) : undefined;
+  if (interrupted) return fail("orca_workspace_unavailable", "The local Orca runtime changed during preflight. Refresh the preview before opening.");
+  let firstTab: Terminal | undefined;
+
+  async function revealNote(): Promise<string> {
+    const skipped = "Did not switch tabs: ";
+    if (!canSwitch) return skipped + "Orca CLI did not confirm local terminal switch support.";
+    if (origin?.executionHostId !== "local") return skipped + "The calling Orca terminal could not be confirmed in this workspace.";
+    if (!firstTab || interrupted || confirmed.size !== tiles.length) return skipped + "Not all planned local panes could be confirmed.";
+    // Both ends must still be live immediately before the one navigation request.
+    for (const pane of [origin, firstTab]) {
+      const live = await connectedTerminal(pane.handle, pane.tabId).catch(() => undefined);
+      if (live?.executionHostId !== "local" || live.incarnationId !== pane.incarnationId) {
+        return skipped + "The calling terminal or first new tab was no longer confirmed.";
+      }
+    }
+    type Focus = Pick<Terminal, "handle" | "tabId" | "worktreeId"> & { navigated: boolean };
+    const reply = await call<{ focus?: Focus }>(["terminal", "switch", "--terminal", firstTab.handle], OPEN_TIMEOUT_MS).catch(() => undefined);
+    const focus = reply?.focus;
+    if (focus?.navigated === true && focus.handle === firstTab.handle && focus.tabId === firstTab.tabId && focus.worktreeId === workspaceId) {
+      return "Orca showed the first new tab.";
+    }
+    // Navigation may have landed. Keep the placement result; never retry the switch.
+    return "Orca opened the tabs, but did not confirm switching to the first tab. Check the Orca tab bar; no switch was retried.";
+  }
   for (const [pageIndex, page] of pages.entries()) {
     const title = pages.length === 1 ? label : `${label} (${pageIndex + 1}/${pages.length})`;
     const handles = new Map<number, string>();
@@ -170,7 +211,8 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
         if (index === 0) {
           const { terminal } = await call<{ terminal: Terminal }>(["terminal", "create", "--worktree", exact, "--title", title, "--command", command], OPEN_TIMEOUT_MS);
           if (terminal.worktreeId !== workspaceId || !terminal.tabId || (terminal.executionHostId !== undefined && terminal.executionHostId !== "local")
-            || (terminal.hostPlatform !== undefined && terminal.hostPlatform !== "darwin")) throw new Error("Orca tab unconfirmed");
+            || (terminal.hostPlatform !== undefined && terminal.hostPlatform !== "darwin")
+            || (origin && (terminal.tabId === origin.tabId || terminal.handle === origin.handle))) throw new Error("Orca tab unconfirmed");
           ({ tabId, handle } = terminal);
         } else {
           const across = index % columns !== 0;
@@ -192,18 +234,14 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
     for (const [index, handle] of handles) {
       const pane = page[index]!;
       try {
-        async function connected(): Promise<boolean> {
-          // `show` may include a terminal output preview. Inspect only identity and connection fields.
-          const { terminal } = await call<{ terminal: Terminal }>(["terminal", "show", "--terminal", handle]);
-          if (terminal.handle !== handle || terminal.worktreeId !== workspaceId || terminal.tabId !== tabId
-            || (terminal.executionHostId !== undefined && terminal.executionHostId !== "local")) throw new Error("Orca pane identity changed");
-          return terminal.connected === true && terminal.orphaned === false;
-        }
-        if (!await connected()) {
+        let terminal = await connectedTerminal(handle, tabId);
+        if (!terminal) {
           // Splitting can remount an existing pane; allow its renderer to reconnect. Only retry the read.
           await wait(250);
-          if (!await connected()) throw new Error("Orca pane not connected");
+          terminal = await connectedTerminal(handle, tabId);
         }
+        if (!terminal) throw new Error("Orca pane not connected");
+        if (reveal && pageIndex === 0 && index === 0 && terminal.executionHostId === "local") firstTab = terminal;
         confirmed.add(pane);
         placed = true;
       } catch {
@@ -212,10 +250,10 @@ export async function openOrcaView(client: DaemonClient, view: string, selector?
     }
     if (placed) result.pages++;
   }
-  result.opened = pages.flat().filter(pane => confirmed.has(pane)).map(pane => pane.seat);
+  result.opened = tiles.filter(pane => confirmed.has(pane)).map(pane => pane.seat);
   result.ok = result.opened.length > 0;
   result.workspaceId = workspaceId;
-  if (result.ok) notes.push("Connected Orca panes were confirmed. Check them in Orca to verify the seat view.");
+  if (result.ok) notes.push(reveal ? await revealNote() : "Connected Orca panes were confirmed. Check them in Orca to verify the seat view.");
   if (notes.length) result.notes = notes;
   return result.ok ? result : fail(interrupted ? "orca_outcome_unknown" : "orca_panes_unconfirmed", "No connected Orca panes could be confirmed.");
 }

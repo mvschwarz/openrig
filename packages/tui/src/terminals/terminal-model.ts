@@ -173,7 +173,7 @@ export function terminalLines(state: ViewState, snap: FleetSnapshot, width: numb
   for (const member of [...plan.absent, ...plan.degraded]) lines.push({ text: `Unavailable · ${member.seat}: ${member.reason}` });
   if (orca && page.length) {
     lines.push({ text: "Opens in this Orca workspace (experimental): one new tab per page, split for local seats only. Pane sizes may differ from the diagram. Existing conversations stay in place." });
-    lines.push({ text: "Opening checks that the Orca CLI, workspace, and OpenRig daemon are local and available. It will not fall back to another terminal app." });
+    lines.push({ text: "Shows the first new tab when the calling terminal and all planned local panes are confirmed. It will not fall back to another terminal app." });
   } else if (page.length && preview.provider === "herdr-app") {
     if (preview.status.placement === "core") {
       // No window here: what OpenRig knows is where it places the view, not who shows it.
