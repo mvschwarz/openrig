@@ -102,7 +102,7 @@ interface ClaimServiceDeps {
   tmuxAdapter?: TmuxAdapter;
   transcriptStore?: TranscriptStore;
   claudeContextProvisioner?: {
-    ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+    ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   };
   // OPR.0.4.3.20 FR-3 — adoption-boundary resume-token capture. Both optional
   // and structurally typed (avoid a domain import cycle; older wirings / tests
@@ -260,10 +260,11 @@ export class ClaimService {
     if (!result.ok) console.warn(`[claim] ${describeHintFailure(tmuxSession, result)}`);
   }
 
-  private maybeProvisionContextCollector(runtime: string | null | undefined, cwd: string | null | undefined, tmuxSession: string): void {
+  private maybeProvisionContextCollector(nodeId: string, runtime: string | null | undefined, cwd: string | null | undefined, tmuxSession: string): void {
     if (runtime !== "claude-code") return;
     try {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId,
         cwd: cwd ?? undefined,
         tmuxSession,
       });
@@ -435,7 +436,7 @@ export class ClaimService {
           rigId: opts.rigId, rigName: rig!.rig.name, logicalId: opts.logicalId,
         });
       } catch { /* best-effort */ }
-      this.maybeProvisionContextCollector(node.runtime ?? discoveredRuntime, node.cwd ?? discovered.cwd, discovered.tmuxSession);
+      this.maybeProvisionContextCollector(nodeId, node.runtime ?? discoveredRuntime, node.cwd ?? discovered.cwd, discovered.tmuxSession);
       try {
         await startTmuxTranscriptCapture(this.tmuxAdapter, this.transcriptStore, rig!.rig.name, discovered.tmuxSession);
       } catch { /* best-effort */ }
@@ -882,7 +883,7 @@ export class ClaimService {
           rigId: opts.rigId, rigName: rig!.rig.name, logicalId,
         });
       } catch { /* best-effort */ }
-      this.maybeProvisionContextCollector(discoveredRuntime, discovered.cwd, discovered.tmuxSession);
+      this.maybeProvisionContextCollector(nodeId, discoveredRuntime, discovered.cwd, discovered.tmuxSession);
       try {
         await startTmuxTranscriptCapture(this.tmuxAdapter, this.transcriptStore, rig!.rig.name, discovered.tmuxSession);
       } catch { /* best-effort */ }

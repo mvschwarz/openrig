@@ -5,9 +5,24 @@ import { getDaemonStatus, getDaemonUrl , daemonStatusGuard} from "../daemon-life
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 import { resolveIdentitySource } from "./whoami.js";
-import { runWake, DEFAULT_WAKE_TIMEOUT_MS, defaultWakeRunner, defaultWakeFileLocator, type WakeRunner } from "../ask-wake.js";
+import { runWake, DEFAULT_WAKE_TIMEOUT_MS, defaultWakeRunner, defaultWakeFileLocator, seatClaudeHomeNote, type WakeRunner } from "../ask-wake.js";
 
 interface NativeWakeReceipt { requestId: string; stage: string; erasedAt?: string; reconciliation?: string; result?: { kind?: string; completion?: string; answer?: string | null } }
+/** Where a seat's Claude home comes from, in words. */
+const CLAUDE_HOME_SOURCE: Record<string, string> = { member: "the member's env:", rig: "the rig's env:",
+  "account-switch": "its account switch", daemon_environment: "the daemon's environment" };
+
+/** The Claude home a seat declares, from the existing runtime-home read. Null when it can't be read, so the wake's report
+ *  never fails for it; it waits only for that one read, on the failure path. */
+async function readSeatClaudeHome(client: DaemonClient, seat: string): Promise<{ home: string | null; source: string } | null> {
+  try {
+    const res = await client.get<{ home?: unknown; source?: unknown; variable?: unknown }>(`/api/seat/runtime-home/${encodeURIComponent(seat)}`);
+    if (res.status >= 400 || res.data?.variable !== "CLAUDE_CONFIG_DIR") return null;
+    const source = typeof res.data.source === "string" ? res.data.source : "";
+    return { home: typeof res.data.home === "string" ? res.data.home : null, source: CLAUDE_HOME_SOURCE[source] ?? "its configuration" };
+  } catch { return null; }
+}
+
 async function askLiveRunner(client: DaemonClient, seat: string, question: string, timeoutMs: number, json: boolean): Promise<boolean> {
   try {
     const view = await client.get<{ inputRoute?: string; nativeInput?: { wake?: boolean }; seat_ref?: string; rig_id?: string; rig_name?: string;
@@ -197,6 +212,8 @@ Exit codes:
 
       let token = target;
       let runtime = opts.runtime ?? "claude";
+      let seatClient: DaemonClient | undefined;
+      let seatRef: string | undefined;
 
       if (target.includes("@")) {
         const status = await getDaemonStatus(deps.lifecycleDeps);
@@ -229,6 +246,8 @@ Exit codes:
         }
         token = resolution.token;
         runtime = resolution.runtime;
+        seatClient = client;
+        seatRef = seat;
       }
 
       if (runtime === "claude-code") runtime = "claude";
@@ -241,6 +260,12 @@ Exit codes:
       const runner = deps.wakeRunner ?? defaultWakeRunner;
       const fileLocator = deps.wakeFileLocator ?? defaultWakeFileLocator;
       const outcome = await runWake({ runner, fileLocator }, { question, token, runtime, timeoutMs });
+      // A seat-resolved Claude wake that didn't answer: a seat with its own Claude home keeps its sessions there, which
+      // this shell's `claude` doesn't read. Say so with the exact variable; nothing is chosen for the person.
+      if ((outcome.timedOut || outcome.failed) && runtime === "claude" && seatClient && seatRef) {
+        const note = seatClaudeHomeNote(await readSeatClaudeHome(seatClient, seatRef), process.env.CLAUDE_CONFIG_DIR || undefined);
+        if (note) outcome.message = `${outcome.message} ${note}`;
+      }
 
       if (opts.json) {
         console.log(JSON.stringify(outcome));

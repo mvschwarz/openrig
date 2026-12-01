@@ -60,6 +60,17 @@ describe("SnapshotCapture", () => {
     return { rig, n1, n2 };
   }
 
+  it.each(["relaunch_fresh", "resume_if_possible"])("periodic carry follows declaration over legacy row %s", policy => {
+    const { rig, n2 } = seedRig();
+    const row = sessionRegistry.registerSession(n2.id, "r01-worker");
+    sessionRegistry.updateStatus(row.id, "running"); sessionRegistry.updateResumeToken(row.id, "codex_id", "old-thread");
+    capture.captureSnapshot(rig.id, "auto-pre-down");
+    sessionRegistry.updateStatus(row.id, "exited");
+    db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, n2.id);
+    const carried = capture.captureSnapshot(rig.id, "auto-periodic").data.periodicResumeSourcesByNode?.[n2.id];
+    expect(carried?.id).toBe(policy === "resume_if_possible" ? row.id : undefined);
+  });
+
   it("#1822 carries an absent agent's whole authoritative source across periodic snapshots without reviving it", () => {
     const { rig, n1, n2 } = seedRig();
     const lead = sessionRegistry.registerSession(n1.id, "r01-lead");

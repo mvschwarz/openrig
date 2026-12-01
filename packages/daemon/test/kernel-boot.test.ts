@@ -7,7 +7,7 @@
 // runs in the background. Tests await microtasks to observe the
 // post-bootstrap tracker state.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -101,6 +101,11 @@ function makeBaseDeps(
 }
 
 let tmpSpecsDir: string;
+
+// An ambient no-kernel opt-out is an operator override. These tests exercise the flag themselves, so
+// start from unset and restore the ambient value when the file ends, even after a failure.
+beforeAll(() => { vi.stubEnv("OPENRIG_NO_KERNEL", undefined); });
+afterAll(() => { vi.unstubAllEnvs(); });
 
 beforeEach(() => {
   tmpSpecsDir = mkdtempSync(join(tmpdir(), "kernel-boot-"));

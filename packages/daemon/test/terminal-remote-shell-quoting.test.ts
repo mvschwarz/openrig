@@ -14,13 +14,13 @@ it.each(["inherit", "isolated"] as const)("keeps remote session names intact thr
   writeFileSync(join(bin, "ssh"), '#!/bin/sh\n[ "$1" = -t ] || exit 64\nshift 2\nexec /bin/sh -c "$*"\n', { mode: 0o700 });
   // Inherited replacement tracking needs only remote tmux and a POSIX shell, not rig. The tile reads the seat's
   // activity and screen once; with no sleep on this PATH, its view then ends rather than reading again at once.
-  writeFileSync(join(bin, "tmux"), '#!/bin/sh\ncase $1 in display-message) printf "%s\\n" "$4" >> "$OPR_ARGS"; case $5 in "#{pid} #{window_activity}") [ -e "$OPR_ARGS.seen" ] && exit 0; : > "$OPR_ARGS.seen"; printf "7 1\\n";; *) target=$4; target=${target#=}; printf "7 session-id:%s\\n" "${target%:}";; esac;; show-environment) exit 1;; attach) printf "%s\\n" "$@" >> "$OPR_ARGS";; esac\n', { mode: 0o700 });
+  writeFileSync(join(bin, "tmux"), '#!/bin/sh\nif [ "$1" = -u ]; then printf "%s\\n" "$1" >> "$OPR_ARGS"; shift; fi\ncase $1 in display-message) printf "%s\\n" "$4" >> "$OPR_ARGS"; case $5 in "#{pid} #{window_activity}") [ -e "$OPR_ARGS.seen" ] && exit 0; : > "$OPR_ARGS.seen"; printf "7 1\\n";; *) target=$4; target=${target#=}; printf "7 session-id:%s\\n" "${target%:}";; esac;; show-environment) exit 1;; attach) printf "%s\\n" "$@" >> "$OPR_ARGS";; esac\n', { mode: 0o700 });
   if (mode === "isolated") {
     writeFileSync(join(bin, "rig"), '#!/bin/sh\nprintf "%s\\n" "$OPENRIG_HOST_SELECTED" "$@" > "$OPR_ARGS"\n', { mode: 0o700 });
   }
   const argsFile = join(root, "args");
   try {
-    for (const session of ["seat-normal", "seat space", "seat'quote", "-seat-option", "seat$(false)"]) {
+    for (const session of ["seat-normal", "seat雪", "seat space", "seat'quote", "-seat-option", "seat$(false)"]) {
       for (const readOnly of [false, true]) {
         const view = composeView("fixture", [{
           seat: session, label: session, tmuxSession: session, host: "edge", readOnly, alive: true,
@@ -34,7 +34,7 @@ it.each(["inherit", "isolated"] as const)("keeps remote session names intact thr
         });
         expect(readFileSync(argsFile, "utf8").trimEnd().split("\n")).toEqual(mode === "isolated"
           ? ["local", "terminal", "attach", ...(readOnly ? ["--read-only"] : []), "--", session]
-          : [`=${session}:`, ...(readOnly ? [] : ["attach", "-t"]), "session-id"]);
+          : ["-u", `=${session}:`, ...(readOnly ? [] : ["-u", "attach", "-t"]), "session-id"]);
         expect(view.opened[0]!.paneCommand).not.toContain("/local/only/socket");
         writeFileSync(argsFile, "");
         execFileSync("/bin/sh", ["-c", view.opened[0]!.recoveryCommand!], {

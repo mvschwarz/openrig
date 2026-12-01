@@ -80,7 +80,8 @@ export interface DeadlinePacketView {
  * restated rather than imported; the derivation is this sentence).
  * Workflow step packets carry tier "mode2" with no SLA entry, so this
  * constant is the effective deadline for both unclaimed anchors and
- * the claimed-null-deadline anchor.
+ * the claimed-null-deadline anchor. Queue pickup also uses it as the working-activity ceiling
+ * since the last meaningful task change.
  */
 export const WORKFLOW_STEP_STUCK_THRESHOLD_SECONDS = 4 * 60 * 60;
 
