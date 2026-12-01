@@ -291,9 +291,12 @@ Orca. Plain `rig terminal open` does not auto-select Orca.
 
 It never creates a worktree or launches an agent. It opens one Orca tab per
 view page and splits it into panes for the existing local seats, preserving
-read-only views. Closing the Orca tab does not stop the seats. Orca placement
-runs on the CLI side and does not change setup or the daemon API. Remote seats
-and remote Orca workspaces are not supported.
+read-only views. Orca placement runs on the CLI side and does not change setup
+or the daemon API. Remote seats and remote Orca workspaces are not supported.
+
+To close a split Orca tab all at once, click the **×** on the tab itself.
+With a terminal pane focused, Orca's default **⌘W** closes that pane instead.
+Closing the Orca tab disconnects the viewers without stopping the OpenRig seats.
 
 The CLI opens without requesting focus by default; Orca may still activate a
 tab when splitting a multi-seat page. An unsupported, skipped, or unconfirmed

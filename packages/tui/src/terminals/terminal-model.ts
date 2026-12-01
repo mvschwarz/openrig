@@ -145,6 +145,9 @@ export function terminalLines(state: ViewState, snap: FleetSnapshot, width: numb
     lines.push({ text: "Orca cannot open views from this remote daemon. Use the manual attach commands below when available." });
   } else if (plan.opened.length && !herdrAppUnavailable) {
     lines.push({ text: `Open terminals ▸ all ${plan.pages.length} pages`, action: { type: "act", act: "open-terminal", view: preview.view, expectedPlan: preview.planId } });
+    if (orca && plan.pages.some(page => page.length > 1)) {
+      lines.push({ text: "Click the tab's × to close it. Cmd+W closes only the focused pane." });
+    }
   } else if (!plan.opened.length) lines.push({ text: "Nothing attachable; no space will be opened." });
   lines.push({ text: "Refresh preview", action: { type: "terminal-preview", view: preview.view } });
   if (plan.pages.length > 1) {

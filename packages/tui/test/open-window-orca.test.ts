@@ -101,6 +101,7 @@ describe("TUI Orca placement", () => {
     const lines = terminalLines(terminalState(), { ...demoSnapshot(), terminals: read }, 300);
     const text = lines.map(line => line.text).join("\n");
     expect(text).toContain("Opens in this Orca workspace");
+    expect(text).not.toContain("Cmd+W");
     expect(text).toContain("Shows the first new tab when the calling terminal and all planned local panes are confirmed.");
     expect(text).toContain("remote: The experimental Orca provider does not open remote seats.");
     expect(text).not.toContain("Headless or remote");
@@ -112,6 +113,15 @@ describe("TUI Orca placement", () => {
     await expect(openTerminalInWindow(action.view, endpoint, cli.entry, action.expectedPlan)).resolves.toMatchObject({ provider: "orca", ok: true });
     expect(cli.calls()).toEqual([{ url: endpoint, workspace,
       args: ["terminal", "open", "--provider", "orca", "--orca-reveal", "--json", "--expected-plan", "current-plan", "--", view] }]);
+  });
+
+  it("shows how to close the whole tab when the Orca view opens a split", async () => {
+    const f = terminalFixture([[local, { ...local, seat: "second" }]]);
+    const terminals = await readTerminals(f.client, view);
+    const lines = terminalLines(terminalState(), { ...demoSnapshot(), terminals }, 300);
+    const open = lines.findIndex(line => line.action?.type === "act");
+    expect(open).toBeGreaterThanOrEqual(0);
+    expect(lines[open + 1]?.text).toContain("Click the tab's × to close it. Cmd+W closes only the focused pane.");
   });
 
   it("does not offer Open for an all-remote view or a view with no confirmed plan", async () => {
