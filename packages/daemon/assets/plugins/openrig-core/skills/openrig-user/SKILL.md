@@ -1446,8 +1446,8 @@ other seats keep running.
 3. **Read the result:**
    - `restarted` gives the new process and `versions.observedAfter`, the version the replacement's launch
      recorded. The target's version is a prediction, never proof of what runs.
-   - `not_started`, `incomplete` and `native_unknown` give a recovery command where one applies. There's
-     none when the relaunch command couldn't be built, or when the new process couldn't be identified. Never restart a
+   - `incomplete` and `native_unknown` give a recovery command where one applies; there's none when the new process
+     couldn't be identified. `not_started` never gives one: nothing was stopped and the original still runs. Never restart a
      second time because a result is uncertain: read `--plan`'s `lastRestart` and the pane
      (`rig capture <seat>`) first.
    - After `incomplete`, or `native_unknown` before the new process was recorded, sends to the seat are

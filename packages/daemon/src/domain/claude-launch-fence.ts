@@ -80,11 +80,13 @@ export async function observeHookClaude(input: { hookPid: number; fence: ClaudeL
   const canonical = input.fence.state === "required" ? input.fence.process : null;
   const nearest = nearestClaudeIn(rows, input.hookPid, canonical);
   // Before its process is published, a replacement whose file the walk doesn't know (a version file under
-  // $XDG_DATA_HOME) can't be told from no Claude. A hook still under a live parent isn't known to have lost its Claude:
-  // unread for now, and checked again by pid and start time once the process is published. One left to init has.
-  if (nearest === null && !canonical) {
-    const parent = rows.find((row) => row.pid === input.hookPid)?.ppid;
-    if (parent !== undefined && parent > 1 && rows.some((row) => row.pid === parent)) return { nearest: undefined, rows };
+  // $XDG_DATA_HOME) can't be told from no Claude. A hook still beneath the pane's own process isn't known to have lost
+  // its Claude: unread for now, and checked again by pid and start time once the process is published. One no longer
+  // under the pane has: an orphan, reparented to init or, on Linux, to a subreaper (systemd --user, a container's init).
+  if (nearest === null && !canonical && input.paneTarget && input.tmux) {
+    let panePid: number | null = null;
+    try { panePid = await input.tmux.getPanePid(input.paneTarget); } catch { /* unknown: not shown to be under the pane */ }
+    if (panePid !== null && beneath(rows, input.hookPid, panePid)) return { nearest: undefined, rows };
   }
   if (!nearest || !canonical || sameProcess(nearest, canonical) || !input.paneTarget || !input.tmux) return { nearest, rows };
   // A canonical process that still runs (in the pane or outside it) keeps the seat bound to it.
@@ -95,4 +97,13 @@ export async function observeHookClaude(input: { hookPid: number; fence: ClaudeL
   } catch { return { nearest, rows }; }
   return pane?.process.startedAt && sameProcess({ pid: pane.process.pid, startedAt: pane.process.startedAt }, nearest)
     ? { nearest, rows, relaunch: { retired: canonical, process: nearest } } : { nearest, rows };
+}
+
+/** Whether `pid` is `ancestor` or runs beneath it, by the parent links of one process-table read. */
+function beneath(rows: NativeProcessRow[], pid: number, ancestor: number): boolean {
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  for (let at = byPid.get(pid), hops = 0; at && hops <= rows.length; at = byPid.get(at.ppid), hops++) {
+    if (at.pid === ancestor) return true;
+  }
+  return false;
 }

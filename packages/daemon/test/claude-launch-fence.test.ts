@@ -194,9 +194,17 @@ describe("the bridge's waiters on a seat restarted in place (#3766)", () => {
     await publish;
     expect(await first).toMatchObject({ status: 200, body: { ok: true, tokenPersisted: true } });
     expect(await f.waiter("arm", 310)).toMatchObject({ status: 200, body: { ok: true } });
-    // A hook left to init (its Claude gone) still stops while the fence is pending.
+    // A hook no longer under the pane (its Claude gone) still stops while the fence is pending: left to init, or, on
+    // Linux, to a subreaper (systemd --user), a live parent that isn't pid 1.
     f.restartInPlace(false);
     expect(await f.waiter("arm", 230)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
+    f.setRows([...f.rows(), { pid: 40, ppid: 1, pgid: 40, tpgid: 0, executableName: "systemd", command: "/usr/lib/systemd/systemd --user", startedAt: OLD_START },
+      { pid: 240, ppid: 40, pgid: 240, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: OLD_START }]);
+    expect(await f.waiter("arm", 240)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
+    // Or under a `sh -c` that outlived its Claude.
+    f.setRows([...f.rows(), { pid: 250, ppid: 40, pgid: 250, tpgid: 0, executableName: "sh", command: "sh -c node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: OLD_START },
+      { pid: 251, ppid: 250, pgid: 250, tpgid: 0, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: OLD_START }]);
+    expect(await f.waiter("arm", 251)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
   });
 
   it("a Claude with the canonical pid but another start time (a reused pid) is not the canonical process", async () => {

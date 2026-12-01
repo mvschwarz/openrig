@@ -463,7 +463,9 @@ export class ClaudeInPlaceRestart {
       ? { state: "seat_restarted_since" as const, detail: "The restart's replacement process is no longer running; what runs in the pane now wasn't started by this restart." }
       : inPane
         ? { state: "verified" as const, detail: `Process ${finished.newPid}, started ${finished.newStartedAt}, the restart's replacement, is still the pane's Claude.` }
-        : { state: "not_in_pane" as const, detail: `Process ${finished.newPid}, the restart's replacement, still runs, but it isn't the pane's Claude on the requested conversation now.` };
+        : { state: "not_in_pane" as const, detail: panePid === null
+          ? `Process ${finished.newPid}, the restart's replacement, still runs, but the pane's process couldn't be read, so it isn't shown to be the pane's Claude.`
+          : `Process ${finished.newPid}, the restart's replacement, still runs, but it isn't the pane's Claude on the requested conversation now.` };
     const conversation = this.conversationAfter(target, finished.conversationId, finished.newPid !== null && finished.newStartedAt !== null
       ? { pid: finished.newPid, startedAt: finished.newStartedAt } : null);
     const argv = row ? processArgv(row.command) : null;
