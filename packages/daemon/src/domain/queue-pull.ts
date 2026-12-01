@@ -107,6 +107,62 @@ export function getStagedPull(db: Database.Database, qitemId: string): StagedPul
  * stage (the create's own retry rule); `bodyNotSaved` says a different payload was not saved. Any other reuse of the id
  * is `qitem_id_reuse`, as it is for a pushed create.
  */
+/**
+ * Staged rows still awaiting their receiver's pull, among these ids. Queue erasure removes them with the id (their body
+ * is still held here); an accepted stage keeps only ids, endpoints, digest and times, and stays for repeated
+ * acknowledgements. A database without the table has none.
+ */
+export function awaitingStagedPulls(db: Database.Database, qitemIds: readonly string[]): string[] {
+  if (qitemIds.length === 0) return [];
+  try {
+    return (db.prepare(`SELECT qitem_id FROM queue_pull_staged WHERE accepted_at IS NULL AND qitem_id IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(qitemIds)) as Array<{ qitem_id: string }>).map((row) => row.qitem_id);
+  } catch (err) {
+    if (err instanceof Error && /no such table: queue_pull_staged/.test(err.message)) return [];
+    throw err;
+  }
+}
+
+/**
+ * Staged rows still awaiting their receiver's pull that an account's seats sent: the stored source is a member, as
+ * stored or with this host's id (the forward's stamp) taken off. `addressedOnly` lists the ones whose destination alone
+ * names a member: a destination is a seat on the receiving host, so they aren't the account's to remove. A database
+ * without the table has none.
+ */
+export function awaitingStagedPullsOf(db: Database.Database, members: ReadonlySet<string>, selfHostId: string | null): { sent: string[]; addressedOnly: string[] } {
+  const none = { sent: [], addressedOnly: [] };
+  if (members.size === 0) return none;
+  let rows: Array<{ qitem_id: string; source_session: string; destination_session: string }>;
+  try {
+    rows = db.prepare(`SELECT qitem_id, source_session, destination_session FROM queue_pull_staged WHERE accepted_at IS NULL`)
+      .all() as typeof rows;
+  } catch (err) {
+    if (err instanceof Error && /no such table: queue_pull_staged/.test(err.message)) return none;
+    throw err;
+  }
+  const seat = (session: string): string => {
+    const parts = session.split("@");
+    return parts.length === 3 && selfHostId !== null && parts[2] === selfHostId ? `${parts[0]}@${parts[1]}` : session;
+  };
+  const sentBy = (row: { source_session: string }) => members.has(row.source_session) || members.has(seat(row.source_session));
+  return {
+    sent: rows.filter(sentBy).map((row) => row.qitem_id),
+    addressedOnly: rows.filter((row) => !sentBy(row) && members.has(row.destination_session)).map((row) => row.qitem_id),
+  };
+}
+
+/** Deletes these staged rows while they still await a pull: the body, details and tags go with the row. */
+export function removeAwaitingStagedPulls(db: Database.Database, qitemIds: readonly string[]): number {
+  if (qitemIds.length === 0) return 0;
+  try {
+    return db.prepare(`DELETE FROM queue_pull_staged WHERE accepted_at IS NULL AND qitem_id IN (SELECT value FROM json_each(?))`)
+      .run(JSON.stringify(qitemIds)).changes;
+  } catch (err) {
+    if (err instanceof Error && /no such table: queue_pull_staged/.test(err.message)) return 0;
+    throw err;
+  }
+}
+
 export function stagePull(
   db: Database.Database,
   input: { qitemId: string; receiver: string; payload: StagedPullPayload; now?: Date },
@@ -119,6 +175,15 @@ export function stagePull(
   const digest = pullPayloadDigest(input.payload);
   return db.transaction(() => {
     const existing = stagedRow(db, input.qitemId);
+    // Erased work isn't staged again, as a local create isn't made again (qitem_erased); a waiting stage whose id was
+    // erased (before erasure removed staged items) counts as erased too.
+    if ((!existing || existing.accepted_at === null) && erasedHere(db, input.qitemId)) {
+      throw new QueueRepositoryError("qitem_erased", `qitem ${input.qitemId} was erased on this host; it is not staged again`, { qitemId: input.qitemId });
+    }
+    // One id names one thing here: a queue row's id isn't staged, so an erasure or a ledger replay by id is never ambiguous.
+    if (!existing && db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ?`).get(input.qitemId)) {
+      throw new QueueRepositoryError("qitem_id_reuse", `qitem ${input.qitemId} is already a queue row on this host; it is not also staged`, { qitemId: input.qitemId });
+    }
     if (existing) {
       if (existing.receiver === input.receiver && existing.source_session === source && existing.destination_session === destination) {
         return { item: toItem(existing), created: false, bodyNotSaved: existing.digest !== digest };
@@ -155,6 +220,8 @@ export function listStagedPulls(
   const state = opts.state ?? "awaiting-pull";
   if (state === "awaiting-pull") where.push("accepted_at IS NULL");
   else if (state === "accepted") where.push("accepted_at IS NOT NULL");
+  // A waiting stage whose id was erased is never listed.
+  where.push("NOT (accepted_at IS NULL AND EXISTS (SELECT 1 FROM queue_erased_ids e WHERE e.qitem_id = queue_pull_staged.qitem_id))");
   if (opts.after !== undefined) {
     const cursor = db.prepare(`SELECT rowid AS seq, receiver FROM queue_pull_staged WHERE qitem_id = ?`).get(opts.after) as { seq: number; receiver: string } | undefined;
     if (!cursor || (opts.receiver !== undefined && cursor.receiver !== opts.receiver)) {
@@ -191,7 +258,9 @@ export function ackStagedPulls(
 ): Array<{ qitemId: string; outcome: PullAckOutcome }> {
   return db.transaction(() => acks.map((ack) => {
     const row = stagedRow(db, ack.qitemId);
-    if (!row || row.receiver !== receiver) return { qitemId: ack.qitemId, outcome: "not-staged-for-receiver" as const };
+    if (!row || row.receiver !== receiver || (!row.accepted_at && erasedHere(db, ack.qitemId))) {
+      return { qitemId: ack.qitemId, outcome: "not-staged-for-receiver" as const };
+    }
     if (row.digest !== ack.digest) return { qitemId: ack.qitemId, outcome: "digest-mismatch" as const };
     if (row.accepted_at) return { qitemId: ack.qitemId, outcome: "already-accepted" as const };
     // Accepted work now lives in the receiver's queue: the sender keeps only what a repeated acknowledgement needs (ids,
@@ -235,16 +304,22 @@ export function getPullReceipt(db: Database.Database, senderEntry: string, remot
 
 /**
  * A queue id a pulled item names (its replyTo) as this host knows it. The sender wrote its own id, so it's looked up in
- * this entry's receipts: a remote id accepted before becomes its local row. An id that is already one of this entry's
- * local rows (a sender that read it back from `rig queue staged`) stays. Anything else is null: it names no row here
- * that came from this entry, and must never be read as some other local row with the same id.
+ * this entry's receipts from the same sender (the same reported id): a remote id accepted before becomes its local row.
+ * An id that is already one of those local rows (a sender that read it back from `rig queue staged`) stays. Anything
+ * else is null: it names no row here that came from this sender, and must never be read as some other local row.
  */
-export function resolvePulledReference(db: Database.Database, senderEntry: string, id: string): string | null {
+export function resolvePulledReference(db: Database.Database, senderEntry: string, id: string, senderHostId: string | null): string | null {
   const byRemote = getPullReceipt(db, senderEntry, id);
-  if (byRemote) return byRemote.localQitemId;
-  const local = db.prepare(`SELECT local_qitem_id FROM queue_pull_receipts WHERE sender_entry = ? AND local_qitem_id = ?`)
-    .get(senderEntry, id) as { local_qitem_id: string } | undefined;
-  return local ? local.local_qitem_id : null;
+  if (byRemote) return sameSender(byRemote.senderHostId, senderHostId) ? byRemote.localQitemId : null;
+  const local = db.prepare(`SELECT local_qitem_id, sender_host_id FROM queue_pull_receipts WHERE sender_entry = ? AND local_qitem_id = ?`)
+    .get(senderEntry, id) as { local_qitem_id: string; sender_host_id: string | null } | undefined;
+  return local && sameSender(local.sender_host_id, senderHostId) ? local.local_qitem_id : null;
+}
+
+/** Whether a receipt's recorded sender is this pull's sender: both reported the same id. An id missing on either side
+ *  proves nothing, so it never matches. */
+function sameSender(recorded: string | null, reported: string | null): boolean {
+  return recorded !== null && recorded === reported;
 }
 
 /** A pulled row's session on this host: the sender's own host id becomes the registry entry it was pulled from, and a
@@ -333,10 +408,19 @@ function originRow(repo: QueueRepository, input: AcceptInput): ExistingRow | nul
  * gets its own row.
  */
 function priorUse(repo: QueueRepository, input: AcceptInput): PullAcceptResult | null {
-  const receipt = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
-  if (receipt) return fromReceipt(receipt, input.digest);
   const id = input.remoteQitemId;
   const stays = "it is not acknowledged and stays staged on the sender";
+  const receipt = getPullReceipt(repo.db, input.senderEntry, input.remoteQitemId);
+  if (receipt) {
+    // The receipt answers only for the sender that reported the same id then (an entry can be pointed at another host
+    // since). Anything else, an unknown id on either side included, is a conflict, never already accepted.
+    if (sameSender(receipt.senderHostId, input.senderHostId)) return fromReceipt(receipt, input.digest);
+    return {
+      outcome: "conflict",
+      localQitemId: receipt.localQitemId,
+      message: `remote item ${id} was accepted from entry '${input.senderEntry}' before as ${receipt.localQitemId}, from a sender that reported ${receipt.senderHostId ?? "no id"}; this pull's sender reports ${input.senderHostId ?? "no id"}, so it can't be told to be the same item; ${stays}`,
+    };
+  }
   if (erasedHere(repo.db, id)) {
     return { outcome: "conflict", message: `a row with id ${id} was erased on this host, and erased work isn't created again; ${stays}` };
   }
@@ -443,6 +527,7 @@ export function stagedPullGroups(db: Database.Database): StagedPullGroup[] {
     return db.prepare(
       `SELECT source_session AS sourceSession, receiver, COUNT(*) AS count, MIN(staged_at) AS oldestStagedAt, MAX(staged_at) AS newestStagedAt
          FROM queue_pull_staged WHERE accepted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM queue_erased_ids e WHERE e.qitem_id = queue_pull_staged.qitem_id)
         GROUP BY source_session, receiver ORDER BY source_session, receiver`,
     ).all() as StagedPullGroup[];
   } catch (err) {

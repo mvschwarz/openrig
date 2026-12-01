@@ -52,7 +52,7 @@ import { catalogRigClaims, inferCatalogProject, ProjectReadError, readProjectCat
 import { physicalSessionName } from "../domain/session-registry.js";
 import type { WhoamiService } from "../domain/whoami-service.js";
 import type Database from "better-sqlite3";
-import { EraseRefusal, eraseQueue, type EraseAction, type EraseScope, type HostClass } from "../domain/queue-erasure.js";
+import { EraseRefusal, eraseQueue, STAGED_PULL_STATE, type EraseAction, type EraseScope, type HostClass } from "../domain/queue-erasure.js";
 import { HumanModeService } from "../domain/gateway/human-operating-modes.js";
 import { HUMAN_ALERT_TAG } from "../domain/gateway/human-registry.js";
 import type { HumanQuestion } from "../domain/human-questions.js";
@@ -1075,6 +1075,8 @@ export function queueRoutes(): Hono {
       // A client that marks its origin unknown (it couldn't establish its host id) isn't a proven local create.
       const provenLocal = fromLocalClient(c) && !forwarded && !!transportSenderSession(c) && c.req.header(ORIGIN_UNKNOWN_HEADER) !== "true";
       const pullOrigin = !createId ? undefined
+        // A request marked origin-unknown stays unknown, whoever relayed it.
+        : c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? null
         : relayedBy ? (sourceHost ? [relayedBy, sourceHost] : null)
         : provenLocal ? (sourceHost ? [sourceHost] : undefined)
         : null;
@@ -1106,6 +1108,10 @@ export function queueRoutes(): Hono {
         // never a second row. A push from any other host, or a local create, keeps its own id; one whose origin is
         // unknown is checked against every receipt. The same row's own retry (a receipt that maps to this id) stays the
         // ordinary idempotent answer.
+        // One id names one thing here: an id staged on this host for a pull receiver isn't also a queue row.
+        if (getStagedPull(getRepo(c).db, createId)) {
+          throw new QueueRepositoryError("qitem_id_reuse", `qitem ${createId} is staged on this host for a pull receiver; it is not also a queue row`, { qitemId: createId });
+        }
         const pulledAs = pullOrigin !== undefined ? pullReceiptFromOrigin(getRepo(c).db, createId, pullOrigin) : null;
         if (pulledAs && pulledAs !== createId) {
           throw new QueueRepositoryError("pull_receipt_conflict", `qitem ${createId} was already accepted on this host by pull, as ${pulledAs}; this write was not saved`, { qitemId: createId, localQitemId: pulledAs });
@@ -1256,10 +1262,10 @@ export function queueRoutes(): Hono {
     const route = attributedRoute && isRouteAddress(attributedRoute) ? attributedRoute : null;
     // The sender names its own ids. A replyTo is kept only as the local row this entry's receipts map it to; one that
     // maps to nothing is dropped (and named in a tag), never read as an unrelated local row with the same id.
-    const replyTo = fields.replyTo ? resolvePulledReference(getRepo(c).db, entry.id, fields.replyTo) : null;
+    const replyTo = fields.replyTo ? resolvePulledReference(getRepo(c).db, entry.id, fields.replyTo, senderHostId) : null;
     // The lineage names the sender's ids too. Each one maps the same way; one that maps to nothing is kept qualified by the
     // entry (`pulled:<entry>:<id>`), so no lineage check here ever reads it as an unrelated local row with that id.
-    const chainOfRecord = fields.chainOfRecord?.map((id) => resolvePulledReference(getRepo(c).db, entry.id, id) ?? `pulled:${entry.id}:${id}`);
+    const chainOfRecord = fields.chainOfRecord?.map((id) => resolvePulledReference(getRepo(c).db, entry.id, id, senderHostId) ?? `pulled:${entry.id}:${id}`);
     // The tags this host writes for a pulled row (and the sweep's own) come only from this host.
     const reservedPrefixes = ["pulled-from:", "pull-remote-id:", "pull-sender-host:", "pull-reply-to-unresolved:", "stuck-sweep"];
     const reserved = (t: string): boolean =>
@@ -1346,9 +1352,13 @@ export function queueRoutes(): Hono {
         && typeof (entry as { committed?: unknown }).committed === "boolean";
       const commits = raw.filter(isMark).map(({ batch, committed }) => ({ batch, committed }));
       const listed = raw.filter((entry) => !isMark(entry));
-      const entries = listed.map((entry) => typeof entry === "string" ? { qitemId: entry, action: fallback as EraseAction }
+      // A staged pull item's ledger line (record) or report entry (state) stays one: its replay never reaches a queue row.
+      const stagedRecord = (entry: object): boolean => (entry as { record?: unknown }).record === STAGED_PULL_STATE
+        || (entry as { state?: unknown }).state === STAGED_PULL_STATE;
+      type Listed = { qitemId: unknown; action: unknown; batch?: unknown; record?: typeof STAGED_PULL_STATE };
+      const entries = listed.map((entry): Listed | null => typeof entry === "string" ? { qitemId: entry, action: fallback as EraseAction }
         : entry && typeof entry === "object" ? { qitemId: (entry as { qitemId?: unknown }).qitemId, action: (entry as { action?: unknown }).action ?? fallback,
-          batch: (entry as { batch?: unknown }).batch }
+          batch: (entry as { batch?: unknown }).batch, ...(stagedRecord(entry) ? { record: STAGED_PULL_STATE } : {}) }
         : null);
       if (listed.length === 0 || entries.some((entry) => !entry || typeof entry.qitemId !== "string" || entry.qitemId.length === 0
         || entry.qitemId.trim() !== entry.qitemId || (entry.batch !== undefined && typeof entry.batch !== "string"))) {
@@ -1356,7 +1366,8 @@ export function queueRoutes(): Hono {
       }
       if (entries.some((entry) => !isAction(entry!.action))) return refuse("erase_action_invalid", "action must be delete or scrub.");
       scope = { kind: "ids", entries: entries.map((entry) => ({ qitemId: entry!.qitemId as string, action: entry!.action as EraseAction,
-        ...(typeof entry!.batch === "string" ? { batch: entry!.batch } : {}) })), ...(commits.length > 0 ? { commits } : {}) };
+        ...(typeof entry!.batch === "string" ? { batch: entry!.batch } : {}),
+        ...(entry!.record ? { record: STAGED_PULL_STATE } : {}) })), ...(commits.length > 0 ? { commits } : {}) };
     } else {
       const days = (key: string): number => {
         const value = settings?.resolveOne(key).value;
