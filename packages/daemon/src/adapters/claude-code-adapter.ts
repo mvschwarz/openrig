@@ -725,7 +725,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const warnings: string[] = [];
     const settingsSeat = { openrigHome: this.stateDir, session: binding.tmuxSession };
-    const composed = [...opts.args, "--resume", opts.resumeToken];
+    let composed = [...opts.args, "--resume", opts.resumeToken];
+    // The same step a native resume runs on captured arguments: a collector a launch sent from the seat's folder (before it
+    // moved to instance state) is rewritten to this install's copy.
+    if (this.stateDir && binding.cwd) composed = rewriteLegacyCollectorSettings(composed, { cwd: binding.cwd, stateDir: this.stateDir }, settingsSeat);
     const packetEnv = compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken });
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, opts.args);
     if (binding.permissionMode !== undefined) {

@@ -86,6 +86,18 @@ describe("composing a Claude restart", () => {
     expect(outcome(composed, "status_line")).toMatchObject({ result: "not_applied", composed: "on" });
   });
 
+  // The maintainer's item 7: a plain collector an earlier launch sent, from any install's path, is OpenRig's, not the person's.
+  it("a plain OpenRig collector as the status line is OpenRig's: replaced with the one selected now, or cleared", () => {
+    const plain = { type: "command", command: "node /old/install/.openrig/context-collector.cjs /state/ctx /state/usage" };
+    const captured = ["--settings", JSON.stringify({ permissions: { allow: ["Read"] }, statusLine: plain })];
+    const on = composeClaudeRestartArguments(captured, { hookBridge: { on: false }, statusLine: { value: throttled } }, undefined, script);
+    expect(settingsOf(on.args)).toEqual({ permissions: { allow: ["Read"] }, statusLine: throttled });
+    expect(outcome(on, "status_line")).toMatchObject({ running: "on", composed: "on", result: "set" });
+    const cleared = composeClaudeRestartArguments(captured, off, undefined, script);
+    expect(settingsOf(cleared.args)).toEqual({ permissions: { allow: ["Read"] } });
+    expect(outcome(cleared, "status_line")).toMatchObject({ composed: "off", result: "cleared" });
+  });
+
   it("an inline --settings= value keeps its form, and earlier values only lose OpenRig's entries", () => {
     const captured = [`--settings=${JSON.stringify({ hooks: bridgeHooks, model: "x" })}`, "--settings", JSON.stringify({ permissions: {} })];
     const composed = composeClaudeRestartArguments(captured, { hookBridge: { on: true }, statusLine: { value: null } }, undefined, script);

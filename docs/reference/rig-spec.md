@@ -1114,7 +1114,8 @@ setting to set or clear) and what is `unknown`.
 **What is kept.** The relaunch resumes the exact conversation ID, never `--continue`, a fork or a fresh start. Claude's
 own rotation of the ID is accepted only when the replacement's own first hook recorded it. The running options are
 kept in order, with the config directory, the folder Claude runs in and a launch wrapper. Only OpenRig's own settings
-entries are replaced. An option that can't be carried is named, never dropped silently. It doesn't choose an account,
+entries are replaced: its hook bridge hooks and its status line collector (throttled or plain, from any install's path).
+As on a native resume, a collector a launch sent from the seat's folder is rewritten to this install's copy. An option that can't be carried is named, never dropped silently. It doesn't choose an account,
 model or permission mode: the relaunch uses the seat's current auth reference, shown in the plan by name, as any OpenRig
 launch does. That may differ from the reference the running Claude started with, which isn't recorded. Native prompts
 are left for the person.

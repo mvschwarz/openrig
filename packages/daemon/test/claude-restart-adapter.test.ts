@@ -14,6 +14,8 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 
 const TOKEN = "11111111-1111-4111-8111-111111111111";
 const CLAUDE = "/usr/local/bin/claude";
@@ -117,6 +119,21 @@ describe("buildRestartCommand, managed launch (a seat with a permission mode)", 
     expect(built.command).toContain(`OPENRIG_RESUME_LAUNCH=${TOKEN}`);
     expect(built.command).toContain(`:: --model opus --resume ${TOKEN}`);
     expect(resumes(built.command)).toBe(1);
+  });
+
+  // The maintainer's item 7: the restart runs captured arguments through the same step a native resume does.
+  it("a collector a launch sent from the seat's folder is rewritten to this install's copy, as a resume does", async () => {
+    let sent: readonly string[] = [];
+    const prepare = vi.fn(async () => ({ warnings: [], command: (args: readonly string[]) => { sent = args; return "MANAGED"; } }));
+    const stateDir = tmpdir();
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir, sleep: async () => {},
+      claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch });
+    const legacy = managedClaudeNodeCommand("node", "/work/sub/.openrig/context-collector.cjs", "/s/ctx", "/s/usage");
+    const settings = JSON.stringify({ permissions: { allow: ["Read"] }, statusLine: { type: "command", command: legacy } });
+    expect(await adapter.buildRestartCommand(binding({ permissionMode: "auto", cwd: "/work/sub" }),
+      { resumeToken: TOKEN, executable: CLAUDE, args: ["--settings", settings], configDir: null })).toMatchObject({ ok: true });
+    const statusLine = JSON.parse(sent[sent.indexOf("--settings") + 1]!).statusLine;
+    expect(statusLine.command).toBe(managedClaudeNodeCommand("node", contextCollectorPath(stateDir), "/s/ctx", "/s/usage"));
   });
 
   it("the real managed launch takes the seat's recorded folder as recorded, and refuses the OS's resolved spelling of it", async () => {

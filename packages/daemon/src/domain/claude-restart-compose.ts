@@ -145,8 +145,10 @@ export function composeClaudeRestartArguments(captured: readonly string[], selec
   const last = values.length - 1;
   const runningBridge = values.some((value) => bridgeEntries(value).length > 0);
   const running = values.map((value) => statusLineOf(value)).filter((line): line is Settings => !!line);
-  const ownStatus = running.length > 0 && running.every((line) => isThrottledStatusLineCommand(line["command"]));
-  const customStatus = running.some((line) => !isThrottledStatusLineCommand(line["command"]));
+  // OpenRig's own status line: its throttled collector, or the plain collector an earlier launch sent (any install's path).
+  const openrigStatus = (command: unknown) => isThrottledStatusLineCommand(command) || (typeof command === "string" && isOwnedCollectorCommand(command));
+  const ownStatus = running.length > 0 && running.every((line) => openrigStatus(line["command"]));
+  const customStatus = running.some((line) => !openrigStatus(line["command"]));
 
   // OpenRig's own entries come out of every value; what OpenRig selects now goes into the last one, as a launch puts it.
   let next = values.map((value) => withoutBridge(value));
