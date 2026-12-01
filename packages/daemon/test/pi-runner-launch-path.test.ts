@@ -2,8 +2,11 @@
 // path_helper puts /etc/paths.d, such as /opt/homebrew/bin, first), so the runner looks the runtime up on the daemon's
 // PATH, carried as OPENRIG_LAUNCH_PATH, before its own. Its child keeps the pane's PATH for its tools.
 
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import { shellQuote } from "../src/adapters/shell-quote.js";
 import os from "node:os";
 import nodePath from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -124,3 +127,47 @@ describe("launch sites carry the daemon's PATH to the runner", () => {
     expect(typed()?.startsWith(`${prefix}'/daemon/pi-runner.js' `)).toBe(true);
   });
 });
+
+// A real login profile models the macOS path_helper ordering without depending
+// on Homebrew or a globally installed Pi. Only this fixture's tmux server runs.
+let hasTmux = false;
+try { execFileSync("tmux", ["-V"], { stdio: "ignore" }); hasTmux = true; } catch { /* optional native dependency */ }
+it.skipIf(!hasTmux || process.platform === "win32")("a login profile's shadow pi cannot replace the binary the daemon checked", async () => {
+  root = fs.realpathSync(fs.mkdtempSync(nodePath.join(process.env.TMUX_TMPDIR ?? (process.platform === "darwin" ? "/private/tmp" : os.tmpdir()), "pi-login-")));
+  const socket = nodePath.join(root, "tmux.sock");
+  const daemonBin = nodePath.join(root, "daemon-bin"), shadowBin = nodePath.join(root, "profile-bin");
+  const ran = nodePath.join(root, "ran.json"), profilePi = nodePath.join(root, "profile-pi");
+  const profilePath = nodePath.join(root, "profile-path");
+  for (const [dir, label] of [[daemonBin, "checked"], [shadowBin, "shadow"]] as const) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(nodePath.join(dir, "pi"), `#!${process.execPath}
+if (process.argv.includes('--version')) { console.log(${JSON.stringify(label)}); process.exit(0); }
+require('node:fs').writeFileSync(${JSON.stringify(ran)}, JSON.stringify({binary:${JSON.stringify(label)}, path:process.env.PATH, launchPath:process.env.OPENRIG_LAUNCH_PATH ?? null}));
+process.exit(3);
+`, { mode: 0o755 });
+  }
+  fs.symlinkSync(process.execPath, nodePath.join(daemonBin, "node"));
+  const daemonPath = `${daemonBin}:/usr/bin:/bin`;
+  const check = spawnSync("pi", ["--version"], { env: { PATH: daemonPath }, encoding: "utf8" });
+  expect(check.status, check.stderr).toBe(0);
+  expect(check.stdout.trim()).toBe("checked");
+  fs.writeFileSync(nodePath.join(root, ".bash_profile"),
+    `export PATH=${shellQuote(shadowBin + ":" + daemonPath)}\ncommand -v pi > ${shellQuote(profilePi)}\nprintf '%s' "$PATH" > ${shellQuote(profilePath)}\n`);
+  const command = buildPiRunnerCommand({ runnerEntryPath: RUNNER, sessionName: "login@fixture", stateRoot: nodePath.join(root, "state"), cwd: root, launchId: "login", trust: "no-approve", launchPath: daemonPath });
+  const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
+  try {
+    const start = spawnSync("tmux", ["-S", socket, "-f", "/dev/null", "new-session", "-d", "-s", "login",
+      "-e", `HOME=${root}`, "-e", `PATH=${daemonPath}`, "-c", root,
+      `/bin/bash --login -c ${shellQuote(`NODE_OPTIONS=${shellQuote(`--import ${loader}`)} ${command}`)}`], { encoding: "utf8" });
+    expect(start.status, start.stderr).toBe(0);
+    await vi.waitFor(() => expect(fs.existsSync(ran)).toBe(true), { timeout: 15_000, interval: 25 });
+    expect(fs.readFileSync(profilePi, "utf8").trim()).toBe(nodePath.join(shadowBin, "pi"));
+    const child = JSON.parse(fs.readFileSync(ran, "utf8")) as { binary: string; path: string; launchPath: string | null };
+    expect(child.binary).toBe(check.stdout.trim());
+    expect(child.path).toBe(fs.readFileSync(profilePath, "utf8"));
+    expect(child.path.startsWith(shadowBin + ":")).toBe(true);
+    expect(child.launchPath).toBeNull();
+  } finally {
+    spawnSync("tmux", ["-S", socket, "kill-server"], { stdio: "ignore" });
+  }
+}, 20_000);
