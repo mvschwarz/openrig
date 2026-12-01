@@ -23,7 +23,7 @@ import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, samePath, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { composeClaudeRestartArguments, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
 import {
-  defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript,
+  defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory,
   type InPlaceRestartTmux, type ProcessFacts,
 } from "./seat-restart-in-place.js";
 
@@ -189,8 +189,6 @@ export type ClaudeRestartVerifyResult =
     }
   | { ok: false; code: "no_restart_recorded" | "restart_not_completed"; message: string };
 
-const RESTART_STARTED = "seat.restart_in_place_started" as const;
-const RESTART_FINISHED = "seat.restart_in_place_finished" as const;
 /** #3766: the step a stop without a published replacement adds; the seat's launch fence stays pending meanwhile. */
 const FENCE_PENDING_STEP = "Until OpenRig next launches Claude in this seat, its hook bridge and identity recorder stay fenced: "
   + "running the recovery command by hand doesn't lift the fence, the session identity of whatever Claude runs in the pane "
@@ -246,9 +244,7 @@ export class ClaudeInPlaceRestart {
 
   /** The newest started-event seq for a node; a request records it before waiting for the lifecycle lease. */
   latestStartedSeq(nodeId: string): number {
-    const row = this.deps.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE node_id = ? AND type = ?")
-      .get(nodeId, RESTART_STARTED) as { seq: number | null } | undefined;
-    return row?.seq ?? 0;
+    return latestRestartStartedSeq(this.deps.db, nodeId);
   }
 
   /** Every check, read-only: the plan a restart would start from, or the refusal it would give. Not a reservation. */
@@ -766,25 +762,7 @@ export class ClaudeInPlaceRestart {
 
   private restartHistory(nodeId: string, seenStartedSeq: number | null):
     | Pick<ClaudeRestartReport, "staleRestart" | "lastRestart"> | ClaudeRestartRefusal {
-    const rows = this.deps.db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 2")
-      .all(nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ seq: number; type: string; payload: string; created_at: string }>;
-    const latest = rows[0];
-    const lastFinished = rows.find((row) => row.type === RESTART_FINISHED);
-    const lastRestart = lastFinished ? (() => {
-      const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string };
-      return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt } };
-    })() : {};
-    if (seenStartedSeq !== null && this.latestStartedSeq(nodeId) > seenStartedSeq) {
-      return { ok: false, code: "restart_in_progress", message: "Another in-place restart of this seat ran while this request waited; not restarting again. Inspect its result first (--plan shows it as lastRestart)." };
-    }
-    if (latest?.type !== RESTART_STARTED) return lastRestart;
-    const startedAt = new Date(`${latest.created_at.replace(" ", "T")}Z`);
-    const started = JSON.parse(latest.payload) as { oldPid?: number; pane?: string };
-    if (!(startedAt.getTime() < this.daemonStartedAt.getTime())) {
-      return { ok: false, code: "restart_in_progress", message: `An in-place restart of this seat started at ${startedAt.toISOString()} under this daemon and has not recorded a result yet; it is still running. --plan shows its result once it finishes.` };
-    }
-    return { ...lastRestart, staleRestart: { startedAt: startedAt.toISOString(), oldPid: started.oldPid ?? null, pane: started.pane ?? null,
-      detail: `Started before this daemon did (${this.daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.` } };
+    return restartHistory(this.deps.db, nodeId, seenStartedSeq, this.daemonStartedAt);
   }
 
   /** #3766, before the old Claude is stopped: the seat's launch fence goes pending for its current occupant and its
@@ -915,12 +893,7 @@ export class ClaudeInPlaceRestart {
   private async afterFailedStop(target: ClaudeRestartTarget, report: ClaudeRestartReport, chain: NativeProcessRow[],
     held: NonNullable<ClaudeRestartReport["paneHeld"]>, recoveryCommand: string, failure: string, progress: Progress,
     subject = "The original Claude"): Promise<ClaudeRestartReport> {
-    let paneState: "present" | "gone" | "unknown";
-    try { paneState = (await this.deps.tmux.listPanes(target.sessionName)).some((candidate) => candidate.id === report.pane) ? "present" : "gone"; }
-    catch (error) { paneState = /can't find|not found|no such/i.test((error as Error).message) ? "gone" : "unknown"; }
-    const rows = await Promise.resolve().then(() => this.listProcesses()).catch(() => [] as NativeProcessRow[]);
-    const processState = rows.length === 0 ? "unknown"
-      : rows.some((row) => chain.some((link) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null))) ? "running" : "exited";
+    const { pane: paneState, process: processState } = await observeAfterStop(this.deps.tmux, this.listProcesses, target.sessionName, report.pane, chain);
     const observedAfterStop = { pane: paneState, process: processState, detail: `pane ${paneState}, original Claude ${processState}` } as const;
     const paneHeld = paneState === "gone" ? undefined : held;
     progress.paneHeld = paneHeld;

@@ -206,8 +206,8 @@ export type InPlaceVerifyResult =
     }
   | { ok: false; code: "no_restart_recorded" | "restart_not_completed" | "seat_restarted_since"; message: string };
 
-const RESTART_STARTED = "seat.restart_in_place_started" as const;
-const RESTART_FINISHED = "seat.restart_in_place_finished" as const;
+export const RESTART_STARTED = "seat.restart_in_place_started" as const;
+export const RESTART_FINISHED = "seat.restart_in_place_finished" as const;
 const BILLING_ROUTE_FOR_OLDER_CLIS = { state: "unknown", detail: "Not reported." } as const;
 const NOT_VERIFIED = [
   "Which account the restarted Codex actually uses: only `--verify` with --expect-account and a completed tool turn can confirm it.",
@@ -243,9 +243,7 @@ export class CodexInPlaceRestart {
 
   /** The newest started-event seq for a node; a request records it before waiting for the lifecycle lease. */
   latestStartedSeq(nodeId: string): number {
-    const row = this.deps.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE node_id = ? AND type = ?")
-      .get(nodeId, RESTART_STARTED) as { seq: number | null } | undefined;
-    return row?.seq ?? 0;
+    return latestRestartStartedSeq(this.deps.db, nodeId);
   }
 
   /** Every gate, read-only. Returns the report a restart would start from, or the refusal it would give. */
@@ -651,27 +649,7 @@ export class CodexInPlaceRestart {
    *  A started restart from before this daemon started can't still be running: it is reported, not refused. */
   private restartHistory(nodeId: string, seenStartedSeq: number | null):
     | Pick<InPlaceRestartReport, "staleRestart" | "lastRestart"> | InPlaceRestartRefusal {
-    const rows = this.deps.db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 2")
-      .all(nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ seq: number; type: string; payload: string; created_at: string }>;
-    const latest = rows[0];
-    const lastFinished = rows.find((row) => row.type === RESTART_FINISHED);
-    const lastRestart = lastFinished ? (() => {
-      const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string };
-      return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt } };
-    })() : {};
-    if (seenStartedSeq !== null && this.latestStartedSeq(nodeId) > seenStartedSeq) {
-      return { ok: false, code: "restart_in_progress", message: "Another in-place restart of this seat ran while this request waited; not restarting again. Inspect its result first (--plan shows it as lastRestart)." };
-    }
-    if (latest?.type !== RESTART_STARTED) return lastRestart;
-    const startedAt = new Date(`${latest.created_at.replace(" ", "T")}Z`);
-    const started = JSON.parse(latest.payload) as { oldPid?: number; pane?: string };
-    if (!(startedAt.getTime() < this.daemonStartedAt.getTime())) {
-      return { ok: false, code: "restart_in_progress", message: `An in-place restart of this seat started at ${startedAt.toISOString()} under this daemon and has not recorded a result yet; it is still running. --plan shows its result once it finishes.` };
-    }
-    return { ...lastRestart, staleRestart: {
-      startedAt: startedAt.toISOString(), oldPid: started.oldPid ?? null, pane: started.pane ?? null,
-      detail: `Started before this daemon did (${this.daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.`,
-    } };
+    return restartHistory(this.deps.db, nodeId, seenStartedSeq, this.daemonStartedAt);
   }
 
   private async observeCodex(pane: string, token: string | null) {
@@ -774,16 +752,7 @@ export class CodexInPlaceRestart {
 
   private async observeAfterStop(sessionName: string, pane: string, pid: number, startedAt: string | null):
     Promise<{ pane: "present" | "gone" | "unknown"; process: "running" | "exited" | "unknown" }> {
-    let paneState: "present" | "gone" | "unknown";
-    try {
-      paneState = (await this.deps.tmux.listPanes(sessionName)).some((candidate) => candidate.id === pane) ? "present" : "gone";
-    } catch (error) {
-      paneState = /can't find|not found|no such/i.test((error as Error).message) ? "gone" : "unknown";
-    }
-    const rows = await (async () => this.listProcesses())().catch(() => [] as NativeProcessRow[]);
-    const processState = rows.length === 0 ? "unknown"
-      : rows.some((row) => row.pid === pid && (row.startedAt ?? null) === startedAt) ? "running" : "exited";
-    return { pane: paneState, process: processState };
+    return observeAfterStop(this.deps.tmux, this.listProcesses, sessionName, pane, [{ pid, startedAt }]);
   }
 
   private incomplete(report: InPlaceRestartReport, launch: Extract<HarnessLaunchResult, { ok: false }>, recoveryCommand: string | undefined,
@@ -1345,4 +1314,59 @@ export function defaultInPlaceRestartIo(): InPlaceRestartIo {
       }
     },
   };
+}
+
+/** #3766, shared by the Codex and Claude in-place restarters: the newest started-event seq for a node. A request records it
+ *  before waiting for the lifecycle lease. */
+export function latestRestartStartedSeq(db: BetterSqlite3.Database, nodeId: string): number {
+  const row = db.prepare("SELECT MAX(seq) AS seq FROM events WHERE node_id = ? AND type = ?")
+    .get(nodeId, RESTART_STARTED) as { seq: number | null } | undefined;
+  return row?.seq ?? 0;
+}
+
+/** #3766, shared by both in-place restarters: refuses while a restart of this seat is in flight under THIS daemon, or ran
+ *  while the request waited. A started restart from before this daemon started can't still be running: it is reported,
+ *  not refused. */
+export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenStartedSeq: number | null, daemonStartedAt: Date):
+  | { staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string }; lastRestart?: { outcome: string; finishedAt: string } }
+  | { ok: false; code: "restart_in_progress"; message: string } {
+  const rows = db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 2")
+    .all(nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ seq: number; type: string; payload: string; created_at: string }>;
+  const latest = rows[0];
+  const lastFinished = rows.find((row) => row.type === RESTART_FINISHED);
+  const lastRestart = lastFinished ? (() => {
+    const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string };
+    return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt } };
+  })() : {};
+  if (seenStartedSeq !== null && latestRestartStartedSeq(db, nodeId) > seenStartedSeq) {
+    return { ok: false, code: "restart_in_progress", message: "Another in-place restart of this seat ran while this request waited; not restarting again. Inspect its result first (--plan shows it as lastRestart)." };
+  }
+  if (latest?.type !== RESTART_STARTED) return lastRestart;
+  const startedAt = new Date(`${latest.created_at.replace(" ", "T")}Z`);
+  const started = JSON.parse(latest.payload) as { oldPid?: number; pane?: string };
+  if (!(startedAt.getTime() < daemonStartedAt.getTime())) {
+    return { ok: false, code: "restart_in_progress", message: `An in-place restart of this seat started at ${startedAt.toISOString()} under this daemon and has not recorded a result yet; it is still running. --plan shows its result once it finishes.` };
+  }
+  return { ...lastRestart, staleRestart: {
+    startedAt: startedAt.toISOString(), oldPid: started.oldPid ?? null, pane: started.pane ?? null,
+    detail: `Started before this daemon did (${daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.`,
+  } };
+}
+
+/** #3766, shared by both in-place restarters: the seat after a stop that didn't complete. The pane by id; the process
+ *  chain by pid and start time, running while any of its links still runs (a launcher can exit and leave the runtime it
+ *  started). An empty or failed process read is unknown. */
+export async function observeAfterStop(tmux: Pick<InPlaceRestartTmux, "listPanes">, listProcesses: () => NativeProcessRow[] | Promise<NativeProcessRow[]>,
+  sessionName: string, pane: string, links: Array<{ pid: number; startedAt?: string | null }>):
+  Promise<{ pane: "present" | "gone" | "unknown"; process: "running" | "exited" | "unknown" }> {
+  let paneState: "present" | "gone" | "unknown";
+  try {
+    paneState = (await tmux.listPanes(sessionName)).some((candidate) => candidate.id === pane) ? "present" : "gone";
+  } catch (error) {
+    paneState = /can't find|not found|no such/i.test((error as Error).message) ? "gone" : "unknown";
+  }
+  const rows = await Promise.resolve().then(() => listProcesses()).catch(() => [] as NativeProcessRow[]);
+  const processState = rows.length === 0 ? "unknown"
+    : rows.some((row) => links.some((link) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null))) ? "running" : "exited";
+  return { pane: paneState, process: processState };
 }
