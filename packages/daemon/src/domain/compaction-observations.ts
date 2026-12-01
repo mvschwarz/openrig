@@ -205,14 +205,14 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         .all(nodeId) as Array<Reading & { event_seq: number }>).map((r) => [r.event_seq, r]));
       // Only a compact SessionStart can match, so the cheap text test runs before the JSON reads; the (node, type, seq) index bounds the scan.
       const events = db.prepare(`SELECT seq, json_extract(payload, '$.activity.generation') AS gen, json_extract(payload, '$.activity.eventAt') AS at,
-          json_extract(payload, '$.activity.sessionOwnership') AS ownership FROM events
+          json_extract(payload, '$.activity.sessionOwnership') AS ownership, json_extract(payload, '$.activity.hookSessionId') AS sid FROM events
         WHERE node_id = ? AND type = 'agent.activity' AND instr(payload, 'compact') > 0
           AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart' AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
-        ORDER BY seq ASC`).all(nodeId) as Array<{ seq: number; gen: string | null; at: string | null; ownership: string | null }>;
+        ORDER BY seq ASC`).all(nodeId) as Array<{ seq: number; gen: string | null; at: string | null; ownership: string | null; sid: string | null }>;
       const seen = new Set<string>();
       for (const e of events) {
         if (!e.at || Number.isNaN(Date.parse(e.at))) continue;
-        const key = `${e.gen ?? ""}|${e.at}`; // a replay of one report is one compaction
+        const key = `${e.gen ?? ""}|${e.at}|${e.sid ?? ""}`; // a replay of one report is one compaction; reports from different sessions at one moment stay apart
         if (seen.has(key)) continue;
         seen.add(key);
         add(e.gen, observation(e.at, reader, e.ownership === "own" ? "own" : e.ownership === "foreign" ? "foreign" : "unresolved", readings.get(e.seq)));

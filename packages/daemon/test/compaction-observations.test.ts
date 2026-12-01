@@ -164,6 +164,19 @@ describe("observed compactions (#4219)", () => {
     expect(stamped).toEqual([{ sid: "helper-session", own: "foreign" }, { sid: "own-session", own: "own" }, { sid: null, own: "unknown" }]);
   });
 
+  it("reports from different sessions at the same generation and time stay apart, in either arrival order; an identical replay counts once", () => {
+    for (const order of [["helper", "own-session"], ["own-session", "helper"]]) {
+      db.prepare("DELETE FROM events WHERE node_id = ?").run(nodeId);
+      db.prepare("DELETE FROM compaction_readings WHERE node_id = ?").run(nodeId);
+      for (const sid of order) hook("SessionStart", "compact", T0, "g1", sid);
+      expect(read().occupants[0]).toMatchObject({ count: 1, foreignCount: 1, unresolvedCount: 0 });
+    }
+    hook("SessionStart", "compact", T0, "g1", "own-session"); // an identical replay
+    expect(read().occupants[0]).toMatchObject({ count: 1, foreignCount: 1 });
+    hook("SessionStart", "compact", T0, "g1", "helper-2");
+    expect(read().occupants[0]).toMatchObject({ count: 1, foreignCount: 2 });
+  });
+
   it("an unresolved event is listed apart and not counted: the seat's own session unknown, or an event recorded before the stamp", () => {
     db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE node_id = ?").run(nodeId);
     hook("SessionStart", "compact", T0, "g1", "some-session");
