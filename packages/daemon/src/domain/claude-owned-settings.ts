@@ -183,7 +183,7 @@ export function stripOwnedRelayHooks(hooks: Record<string, unknown>): boolean {
 /** Take OpenRig's own entries out of parsed Claude settings: its relay hooks, and the `type` and `command` its collector
  *  install wrote into `statusLine`. The person's other `statusLine` fields and every other setting stay. Returns
  *  whether anything changed. */
-export function removeOwnedClaudeSettings(settings: Record<string, unknown>, { keepStatusLine = false } = {}): boolean {
+export function removeOwnedClaudeSettings(settings: Record<string, unknown>): boolean {
   let changed = false;
   const hooks = settings["hooks"];
   if (isPlainObject(hooks) && stripOwnedRelayHooks(hooks)) {
@@ -191,7 +191,7 @@ export function removeOwnedClaudeSettings(settings: Record<string, unknown>, { k
     if (Object.keys(hooks).length === 0) delete settings["hooks"];
   }
   const statusLine = settings["statusLine"];
-  if (!keepStatusLine && isPlainObject(statusLine) && typeof statusLine["command"] === "string" && isOwnedCollectorCommand(statusLine["command"])) {
+  if (isPlainObject(statusLine) && typeof statusLine["command"] === "string" && isOwnedCollectorCommand(statusLine["command"])) {
     const rest = { ...statusLine };
     delete rest["command"];
     if (rest["type"] === "command") delete rest["type"];

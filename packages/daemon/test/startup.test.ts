@@ -5,7 +5,7 @@ import { serve } from "@hono/node-server";
 import { communityHarnessesDir } from "../src/domain/community-harness-presets.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
-import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { collectorCommandScriptPath } from "../src/domain/claude-owned-settings.js";
 import { throttledCollectorCommand } from "../src/domain/claude-statusline-throttle.js";
 import { resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
@@ -582,7 +582,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     ["project", "older session on launching node"],
     ["plain", "saved cwd"], ["throttled", "saved cwd"],
     ["plain", "latest launched cwd"], ["throttled", "latest launched cwd"],
-  ] as const)("keeps a sibling's %s launch collector in the same folder via its %s", async (kind, folderSource) => {
+  ] as const)("keeps a sibling's %s collector and project relay in the same folder via its %s", async (kind, folderSource) => {
     const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
     const { db, deps } = daemon;
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-same-folder-collector-"));
@@ -596,7 +596,13 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       const settingsPath = path.join(cwd, ".claude", "settings.local.json");
       const script = kind === "project" ? contextCollectorPath(OPENRIG_HOME) : legacy;
       const plain = managedClaudeNodeCommand(process.execPath, script, contextDir, providerUsageDirectory(OPENRIG_HOME));
-      const original = { statusLine: { type: "command", command: plain }, env: { KEEP: "yes" } };
+      const relay = claudeActivityRelayPath(OPENRIG_HOME);
+      fs.mkdirSync(path.dirname(relay), { recursive: true });
+      fs.copyFileSync(path.join(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), relay);
+      const relayHook = { type: "command", command: managedClaudeNodeCommand(process.execPath, relay) };
+      const userHook = { type: "command", command: "my-hook" };
+      const original = { statusLine: { type: "command", command: plain }, env: { KEEP: "yes" },
+        hooks: { PreToolUse: [{ hooks: [relayHook, userHook] }] } };
       fs.writeFileSync(settingsPath, JSON.stringify(original));
       const rig = deps.rigRepo.createRig(`same-folder-${kind}-${folderSource.replaceAll(" ", "-")}`);
       const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
@@ -617,6 +623,28 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
       const projectSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
       expect(projectSettings).toEqual(original);
+      if (kind === "project" && folderSource === "saved cwd") {
+        // Deliver an event through B's effective project hook after A's launch.
+        const delivered: unknown[] = [];
+        const server = serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+          if (new URL(request.url).pathname === "/api/activity/hooks") delivered.push(await request.json());
+          return new Response(null, { status: 204 });
+        } });
+        try {
+          await new Promise<void>(resolve => server.once("listening", resolve));
+          const address = server.address();
+          if (!address || typeof address === "string") throw new Error("missing relay receiver port");
+          const child = spawn("/bin/sh", ["-c", projectSettings.hooks.PreToolUse[0].hooks[0].command], { cwd, env: {
+            HOME: root, OPENRIG_HOME, OPENRIG_URL: `http://127.0.0.1:${address.port}`,
+            OPENRIG_ACTIVITY_HOOK_TOKEN: "fixture", OPENRIG_RUNTIME: "claude-code", OPENRIG_SESSION_NAME: otherSession,
+          } });
+          child.stdin.end(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Read" }));
+          expect(await new Promise<number | null>((resolve, reject) => child.once("error", reject).once("close", resolve))).toBe(0);
+          expect(delivered).toEqual([expect.objectContaining({ sessionName: otherSession, hookEvent: "PreToolUse" })]);
+        } finally {
+          server.close();
+        }
+      }
       expect(fs.existsSync(legacy)).toBe(true);
       expect(fs.existsSync(path.dirname(legacy))).toBe(true);
       const oldCommand = launchCommand ?? projectSettings.statusLine.command;
@@ -627,7 +655,9 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       expect(JSON.parse(fs.readFileSync(path.join(contextDir, `${otherSession}.json`), "utf8")).context_window.used_percentage).toBe(67);
       deps.sessionRegistry.updateStatus(sibling.id, "exited");
       await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
-      expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({ env: original.env });
+      expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({
+        env: original.env, hooks: { PreToolUse: [{ hooks: [userHook] }] },
+      });
     } finally {
       daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
       fs.rmSync(root, { recursive: true, force: true });

@@ -767,7 +767,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.provisionContextCollector(binding);
   }
 
-  /** Called after launch settings were composed successfully. Keep the status line while another live session may read it. */
+  /** Called after launch settings were composed successfully. A live sibling may still read the project collector and relay hooks. */
   removeLegacyLaunchSettings(cwd: string, nodeId: string, warnings: string[], paneSession?: string): void {
     const settingsPath = nodePath.join(cwd, ".claude", "settings.local.json");
     if (!this.fs.exists(settingsPath)) return;
@@ -776,11 +776,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const previous = readSettingsFile(settingsPath);
       const parsed: unknown = JSON.parse(previous);
       if (!isPlainObject(parsed)) return;
+      if (this.isSharedLegacyCollector(cwd, settingsPath, nodeId, { paneSession })) return;
       const oldCommand = isPlainObject(parsed.statusLine) ? parsed.statusLine.command : undefined;
-      const keepStatusLine = this.isSharedLegacyCollector(cwd, settingsPath, nodeId, { paneSession });
-      if (removeOwnedClaudeSettings(parsed, { keepStatusLine })) {
+      if (removeOwnedClaudeSettings(parsed)) {
         replaceClaudeFragment(settingsPath, JSON.stringify(parsed, null, 2), previous, cwd);
-        if (!keepStatusLine) removeRepointedLegacyCollector(cwd, oldCommand, path => this.isSharedLegacyCollector(cwd, path, nodeId));
+        removeRepointedLegacyCollector(cwd, oldCommand, path => this.isSharedLegacyCollector(cwd, path, nodeId));
       }
     } catch {
       warnings.push("OpenRig left the prior Claude project settings in place because their ownership or contents could not be verified.");

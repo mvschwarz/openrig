@@ -61,7 +61,7 @@ A status line command of your own, such as the wrapper above, keeps control of t
 
 Earlier releases wrote the collector and relay hooks into `.claude/settings.local.json`. Updating the daemon leaves
 those entries in place until a managed launch or `rig down` cleans them up. A managed launch preserves the project
-collector while an adopted session or an older managed session in the same folder may still rely on it.
+collector and relay hooks while an adopted session or an older managed session in the same folder may still rely on them.
 Cleanup preserves unrelated settings and leaves malformed files
 for the owner. Until cleanup, an ordinary Claude session can read those project-local entries, and the old collector
 can take precedence over a status line configured at the user scope.

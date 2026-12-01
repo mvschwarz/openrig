@@ -705,7 +705,7 @@ describe("instance-owned collector provisioning", () => {
     expect([readFileSync(f.dest), readFileSync(f.settings)]).toEqual(content);
   });
 
-  it.each([false, true])("migrates legacy launch settings and preserves an adopted session's collector (adopted=%s)", (adopted) => {
+  it.each([false, true])("migrates legacy launch settings when no adopted session uses the collector and hooks (adopted=%s)", (adopted) => {
     const f = fixture();
     const legacy = join(f.cwd, ".openrig", "context-collector.cjs");
     mkdirSync(dirname(legacy));
@@ -722,7 +722,7 @@ describe("instance-owned collector provisioning", () => {
     adapter.removeLegacyLaunchSettings(f.cwd, "new-seat", warnings);
     expect(warnings).toEqual([]);
     expect(JSON.parse(readFileSync(f.settings, "utf8"))).toEqual({
-      statusLine: adopted ? line : { padding: 2 }, hooks: { Stop: [{ hooks: [userHook] }] }, env: { KEEP: "yes" },
+      statusLine: adopted ? line : { padding: 2 }, hooks: { Stop: [{ hooks: adopted ? [hook, userHook] : [userHook] }] }, env: { KEEP: "yes" },
     });
     expect(existsSync(legacy)).toBe(adopted);
     const first = statSync(f.settings).ino;
