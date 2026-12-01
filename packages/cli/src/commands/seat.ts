@@ -1876,14 +1876,32 @@ Examples:
     .requiredOption("--keep-conversation", "Resume the seat's own conversation in its own pane; never a fresh launch or fork")
     .option("--reason <text>", "Audit reason (required when executing)")
     .option("--plan", "Run every check and show what a restart would keep; nothing is stopped or restarted")
-    .option("--verify", "With --keep-conversation, after a real tool-using turn: check whether the restarted seat can be reported as moved")
+    .option("--verify", "With --keep-conversation: re-read the last restart's evidence, restarting nothing (Codex: after a real tool-using turn, check whether the restarted seat can be reported as moved)")
     .option("--restart-anyway", "Claude seats: restart even when the plan finds nothing to change")
-    .option("--expect-account <text>", "With --verify: the account Codex's /status Account line must name")
+    .option("--expect-account <text>", "Codex seats, with --verify: the account Codex's /status Account line must name")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--host <id>", "Restart a seat on this registered machine, over its SSH entry, as this seat")
     .option("--json", "JSON output for agents")
-    .description("Restart one Codex seat in place so it reads its Codex home's current account")
+    .description("Restart one Codex or Claude Code seat in place, on its own conversation")
     .addHelpText("after", `
+Claude Code seats: picks up the Claude version the seat's installation selects now,
+and OpenRig's own settings (hook bridge, status-line throttle). Every run shows its
+plan first and sends that plan's fingerprint; a seat that changed since is refused
+with plan_changed and the plan now, nothing stopped. The plan shows the launcher, the
+file it selects, and three versions kept apart: running before (recorded at this
+Claude's launch, else unknown), target (read now) and, after a run, observed after
+(recorded at the replacement's launch). When it finds nothing to change it returns
+nothing_to_change without stopping anything; --restart-anyway overrides that.
+Unknown is never equality: an unknown version or launcher restarts. It keeps the
+running options, config directory, folder and launch wrapper, resumes the exact
+conversation ID once in the same pane, and fences the hook bridge and identity
+recorder to the replacement process. A custom wrapper's choice of Claude is kept.
+It never installs an update, switches an account or model, or retries. Results:
+restarted, nothing_to_change (both exit 0), not_started, incomplete, native_unknown
+(each with a recovery command). --verify re-reads the replacement, the conversation
+and the emitted settings. Linux and macOS.
+
+Codex seats: restarts so the seat reads its Codex home's current account.
 The seat's own conversation resumes in its own pane with the settings the running
 Codex uses now (model, effort, profile, permissions, cwd, Codex home), with one
 exception: an explicit effort choice saved with rig seat set-effort is applied, and
@@ -1926,7 +1944,9 @@ seat as the operator unless --operator does, and the result is that machine's, a
 Examples:
   rig seat restart dev.impl --keep-conversation --plan --json
   rig seat restart dev-impl@my-rig --keep-conversation --reason "take the home's new account"
-  rig seat restart dev.impl --keep-conversation --verify --expect-account me@example.com`)
+  rig seat restart dev.impl --keep-conversation --verify --expect-account me@example.com
+  rig seat restart dev-claude@my-rig --keep-conversation --reason "pick up the new Claude"
+  rig seat restart dev-claude@my-rig --keep-conversation --verify`)
     .action(async (seat: string, opts: { keepConversation: boolean; reason?: string; plan?: boolean; verify?: boolean; restartAnyway?: boolean; expectAccount?: string; operator?: string; host?: string; json?: boolean }) => {
       if (opts.plan && opts.verify) {
         const error = { ok: false, code: "invalid_options", message: "--plan and --verify are separate steps; pass one." };

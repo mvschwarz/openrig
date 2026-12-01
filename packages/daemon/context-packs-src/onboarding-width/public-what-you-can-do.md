@@ -971,6 +971,15 @@ not have to tear one down to change it, and you rarely have to start from nothin
   it names the way back: `rig launch '<rig>' '<node>'` (add `--plan` to preview). Since 0.7.25 it
   no longer refuses because OpenRig's own guidance changed; the restarted seat then runs without
   OpenRig's startup guidance, and the plan says so.
+  On a Claude Code seat, the same command picks up the Claude version the seat's installation
+  selects now (after Claude updated itself, say), on the same conversation in the same pane. Every
+  run shows its plan first. The plan keeps three versions apart: the running one (recorded at this
+  Claude's launch, else unknown), the target, and, after the run, the one the replacement's launch
+  recorded. With nothing to change it stops nothing (`--restart-anyway` overrides that). An
+  unknown version restarts. It keeps the running options, config directory, folder and a custom
+  wrapper's choice of Claude, and doesn't install updates or switch accounts. `--verify` re-reads
+  the replacement and its conversation. See "Restarting a Claude Code seat in place" in the RigSpec
+  reference.
 - **`rig add`** / **`rig expand`** — graft one more member, or a whole new pod, onto a rig that is
   already running. `rig add`, `rig grow` and `rig remove` take the rig's name or ID; a name two active rigs share is refused
   with `rig_ambiguous` and the candidates. `rig grow --new-pod` and `rig expand` are one ingress; choose by input shape.

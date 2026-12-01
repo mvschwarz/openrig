@@ -1058,6 +1058,102 @@ the login a running session uses.
 - It doesn't assign seats added to the rig later: run the assignment again.
 - A Codex seat moves in place only on Linux and macOS.
 
+### Restarting a Claude Code seat in place
+
+`rig seat restart <seat> --keep-conversation` on a Claude Code seat stops Claude in the seat's own tmux pane and starts
+it again on the same conversation. Run it to pick up a Claude update that has been installed since the seat started,
+or to apply a changed hook bridge or status-line throttle. The seat keeps its name, pane, queue rows and occupant; other
+seats keep running. It works on Linux and macOS.
+
+```sh
+rig seat restart dev-a@my-rig --keep-conversation --plan
+rig seat restart dev-a@my-rig --keep-conversation --reason "pick up Claude 2.1.301"
+rig seat restart dev-a@my-rig --keep-conversation --verify
+```
+
+**The plan.** Every restart starts from a plan. `--plan` prints it and changes nothing. A run prints it too, then sends
+its fingerprint. Under the seat's lifecycle lease the daemon reads the seat again and compares it with that plan. If
+the process, pane, conversation, launcher target or kept launch choices differ, it answers `plan_changed` with the
+current plan and stops nothing. Ordinary activity doesn't change the fingerprint. A plan reserves nothing. It shows:
+- the pane, its shape (a shell running Claude, or Claude as the pane's own process) and the running process;
+- the conversation to resume;
+- the installation's launcher, the file it selects now and three versions (below);
+- the launch choices it keeps: folder, `CLAUDE_CONFIG_DIR`, the seat's auth reference by name (never a credential),
+  model, effort, permission mode, options and any launch wrapper;
+- OpenRig's own settings it sets or clears (the hook bridge and the status-line throttle), and saved choices that
+  differ but aren't applied here;
+- activity, child processes, peers and anything it couldn't read.
+
+**Nothing to change, or unknown.** The plan's `change` lists its `reasons` (two known, different versions; an OpenRig
+setting to set or clear) and what is `unknown`.
+- When both lists are empty, a run returns `nothing_to_change` and stops nothing. `--restart-anyway` restarts anyway.
+- Unknown is never equality: a version that couldn't be established, or a launcher that couldn't be, makes the restart
+  go ahead.
+
+**Three versions, kept apart.**
+- **Running before:** recorded when OpenRig launched this Claude process. It is never read from a file an update may
+  have replaced since. A seat launched before this version of OpenRig, or by a handover or a pod-less restore, has no
+  record, so this reads unknown and the restart goes ahead.
+- **Target:** the version the seat's installation selects now, read from the file its launcher resolves to. "The
+  installation's launcher" is the native installer's `~/.local/bin/claude`, the npm or Homebrew `bin/claude` link, or
+  a custom wrapper: the one this Claude's launch recorded, else reconstructed from its command line and its own `PATH`
+  (never the daemon's), and labelled as a reconstruction. A wrapper's own choice of Claude is kept. When only the file
+  Claude runs can be found (no launcher), the relaunch runs that same file, and the plan says an update can't be seen.
+- **Observed after:** what the replacement's own launch recorded. The target's version is credited to it only when the
+  target was unchanged between reading its version and the launch, and the OS names that file for the replacement
+  (or the target is a custom wrapper, which runs another file by design).
+
+**What is kept.** The relaunch resumes the exact conversation ID, never `--continue`, a fork or a fresh start. Claude's
+own rotation of the ID is accepted only when the replacement's own first hook recorded it. The running options are
+kept in order, with the config directory, the folder Claude runs in and a launch wrapper. Only OpenRig's own settings
+entries are replaced. An option that can't be carried is named, never dropped silently. No account, model or permission
+changes, and native prompts are left for the person.
+
+**The stop and the hook fence.**
+- Before stopping Claude, OpenRig clears the seat's hook-bridge arm and fences the seat's bridge and identity
+  recorder.
+- It stops only the verified Claude process: TERM, then KILL after a timeout. Then it types one exact-ID resume into
+  the same pane, and doesn't retry.
+- Once the replacement's process (PID and start time) is recorded, only hooks from that process arm, poll, ack or
+  record the session's identity. A hook from the old process, arriving late, is refused. Sends stay typed until the
+  new process's waiter arms.
+- A later launch through OpenRig, fresh or resume, moves the fence to that launch.
+
+**Outcomes.** `restarted` and `nothing_to_change` exit 0. The others exit 1, give a recovery command, and are never
+retried:
+- `not_started`: the original still runs.
+- `incomplete`: it exited, but the resume wasn't proven; the pane may be held for recovery.
+- `native_unknown`: what happened couldn't be observed.
+
+After an incomplete restart, the seat stays fenced until OpenRig next launches Claude in it: sends are typed and its
+session identity isn't recorded. The result's `remainingStep` says so. Running the recovery command by hand doesn't lift
+the fence; relaunching the seat through OpenRig does.
+
+**Refusals, with nothing stopped.**
+- `launch_unreadable`: the running launch couldn't be read or mapped. It's never replaced with today's ordinary launch.
+- `relaunch_unavailable`: the relaunch would start in another folder than the one Claude runs in, or the shell a
+  launch wrapper's relaunch runs in can't be determined.
+- `resume_binding_unverified`: no single Claude process in the pane can be tied to the stored conversation.
+- `pane_unverified`, `pane_shape_unknown`: the pane can't be verified, or isn't one of the two shapes.
+- `restart_in_progress`: another restart ran while this request waited, or one has started and not finished.
+- The same seat checks as a Codex seat's restart, such as `claimed_session` for a seat OpenRig didn't launch.
+
+**`--verify`** re-reads the last restart's evidence and restarts nothing. It shows:
+- whether its replacement still runs in the pane;
+- whether the conversation is the requested one or a proven rotation;
+- whether the replacement's arguments carry each setting it composed;
+- the replacement's recorded version.
+
+It exits 0 only when the replacement still runs on a proven conversation. Process startup isn't proof that each
+setting took effect.
+
+**What it doesn't do.**
+- It doesn't install an update, switch an installation or rewrite a custom launcher.
+- It doesn't move an account: that's `rig provider switch`.
+- It restarts one seat; there's no `--rig` or `--runtime` sequencing.
+- An npm install of Claude Code 2.1.100 or older runs as `node …/cli.js` and isn't recognised as Claude. Native npm
+  installs (about 2.1.120 and later) are.
+
 ### Choosing the Claude instruction file
 
 OpenRig writes its instructions for Claude Code members into managed blocks in

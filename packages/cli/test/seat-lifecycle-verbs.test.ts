@@ -616,7 +616,11 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
       .commands.find((c) => c.name() === "restart")!;
     expect(restart.options.find((option) => option.long === "--verify")?.description).toContain("--keep-conversation");
     // What `rig seat restart --help` prints, with its line wrapping undone.
-    expect(restart.helpInformation().replace(/\s+/g, " ")).toContain("--verify With --keep-conversation, after a real tool-using turn: check whether the restarted seat can be reported as moved");
+    expect(restart.helpInformation().replace(/\s+/g, " ")).toContain("--verify With --keep-conversation: re-read the last restart's evidence, restarting nothing (Codex: after a real tool-using turn, check whether the restarted seat can be reported as moved)");
+    // #3766: the help covers a Claude Code seat's restart too.
+    const help = restart.helpInformation().replace(/\s+/g, " ");
+    expect(help).toContain("Restart one Codex or Claude Code seat in place");
+    expect(help).toContain("--restart-anyway Claude seats: restart even when the plan finds nothing to change");
   });
 
   it("prints the --no-daemon launch evidence and a named startup gate's kind", async () => {

@@ -1423,6 +1423,42 @@ Use `rig release` for adopted/claimed-session rigs when you want OpenRig to stop
 This is the safe recovery/reset surface for the "sessions still exist, management is broken or stale" case.
 If the rig contains OpenRig-launched nodes, `rig release` refuses loudly instead of pretending the mixed rig is safe to detach.
 
+### Restart a Claude seat in place to pick up a Claude update
+
+After Claude Code updates itself, a running seat keeps the old version until it's relaunched.
+`rig seat restart <seat> --keep-conversation` restarts one Claude seat in its own pane, on the same
+conversation, with the version its installation selects now. Its queue rows and occupant stay, and
+other seats keep running.
+
+1. **Plan first:** `rig seat restart <seat> --keep-conversation --plan` changes nothing. Read it:
+   - the launcher and the file it selects now;
+   - `versions`: `runningBefore`, recorded at this Claude's launch, else unknown, and `target`;
+   - `change`: its `reasons`, and what's `unknown`;
+   - the launch choices it keeps, the settings it changes, and what the seat is doing.
+2. **Run it when the person wants it:** `rig seat restart <seat> --keep-conversation --reason "<why>"`. It
+   prints the plan again and acts only if the seat still matches it. Otherwise it answers `plan_changed`
+   with the plan now and stops nothing.
+   - With nothing to change, it returns `nothing_to_change` and leaves the seat alone; add
+     `--restart-anyway` only if the person still wants the restart.
+   - Unknown is never "already current": an unknown version restarts.
+   - It interrupts work in flight, so check the plan's activity first.
+3. **Read the result:**
+   - `restarted` gives the new process and `versions.observedAfter`, the version the replacement's launch
+     recorded. The target's version is a prediction, never proof of what runs.
+   - `not_started`, `incomplete` and `native_unknown` each name a recovery command. Never restart a
+     second time because a result is uncertain: read `--plan`'s `lastRestart` and the pane
+     (`rig capture <seat>`) first.
+   - After `incomplete`, sends to the seat are typed until OpenRig next launches it; `remainingStep` says so.
+4. **Check it:** `rig seat restart <seat> --keep-conversation --verify`. It restarts nothing, and shows:
+   - whether the replacement still runs;
+   - whether the conversation is the requested one or a proven rotation;
+   - which composed settings its arguments carry.
+
+It doesn't install an update, switch an installation, rewrite a custom wrapper (whose own choice of Claude
+is kept), or change the account or model. For an account, use `rig provider switch`. Seats launched before
+this OpenRig version have no recorded running version, so their first restart always goes ahead. An npm
+install of Claude Code 2.1.100 or older (run as `node …/cli.js`) isn't recognised as Claude.
+
 ### Snapshots and restore
 
 ```bash
