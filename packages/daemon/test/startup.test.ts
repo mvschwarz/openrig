@@ -1,3 +1,5 @@
+import { ulid } from "ulid";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { execFileSync, spawn } from "node:child_process";
 import { serve } from "@hono/node-server";
 import { communityHarnessesDir } from "../src/domain/community-harness-presets.js";
@@ -10,14 +12,6 @@ import path from "node:path";
 import { collectAllowlistedProviderAuthEnv, createDaemon } from "../src/startup.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
-import { eventsSchema } from "../src/db/migrations/003_events.js";
-import { nodeSpecFieldsSchema } from "../src/db/migrations/007_node_spec_fields.js";
-import { checkpointsSchema } from "../src/db/migrations/005_checkpoints.js";
-import { agentspecRebootSchema } from "../src/db/migrations/014_agentspec_reboot.js";
-import { RigRepository } from "../src/domain/rig-repository.js";
-import { SessionRegistry } from "../src/domain/session-registry.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import type { CmuxTransportFactory } from "../src/adapters/cmux.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
@@ -88,20 +82,19 @@ function captureLaunchConfig() {
   };
 }
 
-function seedDbWithStaleSessions(dbPath: string, rigs: { rigName: string; logicalId: string; sessionName: string }[]) {
+function seedDbWithStaleSessions(dbPath: string, rigs: { rigName: string; logicalId: string; sessionName: string }[]): void {
   const db = createDb(dbPath);
-  migrate(db, [coreSchema, bindingsSessionsSchema, eventsSchema, nodeSpecFieldsSchema, checkpointsSchema, agentspecRebootSchema]);
-  const rigRepo = new RigRepository(db);
-  const sessionRegistry = new SessionRegistry(db);
-
+  const beforeResume = ALL_MIGRATIONS.findIndex(migration => migration.name === "006_resume_metadata.sql");
+  if (beforeResume < 0) throw new Error("old-schema fixture lost its migration boundary");
+  migrate(db, ALL_MIGRATIONS.slice(0, beforeResume));
+  expect(db.prepare("PRAGMA table_info(sessions)").all().some((column: any) => column.name === "restore_policy")).toBe(false);
+  // Current repositories require migrated schemas. These rows belong to the old installation; createDaemon upgrades them.
   for (const r of rigs) {
-    const rig = rigRepo.createRig(r.rigName);
-    const node = rigRepo.addNode(rig.id, r.logicalId);
-    const session = sessionRegistry.registerSession(node.id, r.sessionName);
-    // Seed the old schema directly; createDaemon must apply newer migrations.
-    db.prepare("UPDATE sessions SET status = 'running', last_seen_at = datetime('now') WHERE id = ?").run(session.id);
+    const rigId = ulid(), nodeId = ulid();
+    db.prepare("INSERT INTO rigs (id,name) VALUES (?,?)").run(rigId, r.rigName);
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id) VALUES (?,?,?)").run(nodeId, rigId, r.logicalId);
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status,last_seen_at) VALUES (?,?,?,'running',datetime('now'))").run(ulid(), nodeId, r.sessionName);
   }
-
   db.close();
 }
 

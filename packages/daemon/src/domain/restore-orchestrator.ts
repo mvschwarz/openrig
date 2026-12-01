@@ -292,6 +292,8 @@ export interface RestoreOrchestratorDeps {
   freshLaunch?: (rigId: string, nodeId: string, opts?: {
     processLimitsMode?: import("../adapters/tmux.js").ProcessLimitsMode;
     cwdOverride?: string;
+    /** Keep the restore's bound terminal and scrollback for an in-place fresh launch. */
+    keepPane?: string;
     /** #2940: asked just before the native dispatch into the new shell; false dispatches nothing. Absent asks nothing. */
     beforeNativeDispatch?: () => boolean;
     /** Told the new session's id as soon as its row is committed (NodeLauncher's onSessionRegistered). */
@@ -2728,10 +2730,12 @@ export class RestoreOrchestrator {
     // and the guidance record read the saved context only, so no guidance is put back and no startup context is written
     // for this seat; the adapter's ordinary bootstrap and the seat's existing skill restoration still run, as on any resume.
     const resumeWithoutContext = isPodAware && !startupCtx && replayContained && startupRuntime !== null && startupRuntime !== "terminal";
-    // A fresh seat launch reads the saved startup context and refuses without one, so a rollback names none for this seat.
+    // A failed context-free pod resume names the missing saved plan; legacy fresh starts have no saved plan to replay.
     const noContextFresh = "This seat has no saved startup context, and no command records one for it yet, so no fresh start is offered here.";
+    const legacyFreshWithoutContext = !isPodAware && !startupCtx && !resumeRequested
+      && startupRuntime !== null && startupRuntime !== "terminal";
     const replayCtx: NodeStartupSnapshot | null = startupCtx
-      ?? (resumeWithoutContext ? { runtime: startupRuntime!, projectionEntries: [], resolvedStartupFiles: [], startupActions: [] } : null);
+      ?? ((resumeWithoutContext || legacyFreshWithoutContext) ? { runtime: startupRuntime!, projectionEntries: [], resolvedStartupFiles: [], startupActions: [] } : null);
     if (resumeWithoutContext && startupAdapter && launchResult) {
       warnings?.push(`Restore: ${node.logicalId}: no saved startup context, so restore tries its saved conversation without replaying a saved startup plan.`);
       activityHookGaps?.push("startup_context: no saved startup context; restore tried the saved conversation without replaying a saved startup plan.");
@@ -2739,23 +2743,18 @@ export class RestoreOrchestrator {
     // New compute has no retained context filesystem. Restore the saved file selection, never conversation actions.
     const restoreEnvironmentContext = replayContained && !!startupAdapter?.environment && !!data.environmentBindingsByNode?.[node.id];
 
-    // A new pod-aware agent needs a startup context to run StartupOrchestrator.
-    // Do not report a healthy fresh-primed result when that context or adapter
-    // is missing; the pane would contain only a shell with no runtime process.
+    // A fresh agent needs an adapter; pod-aware agents also need their captured plan or persisted recipe.
+    // A shell alone is never a healthy fresh-primed result.
     if (
-      isPodAware
+      (isPodAware || !resumeRequested)
       && launchResult
       && baseStatus !== "resumed"
       && startupRuntime !== null
       && startupRuntime !== "terminal"
       && (!replayCtx || !startupAdapter)
     ) {
-      // A deliberate fresh launch with no captured startup context is the
-      // never-occupied-seat case from #49. The restore launcher has already
-      // created a shell, so remove that provisional session before handing the
-      // seat to the normal recipe-backed launch path. A resume with a token
-      // goes on with an empty plan (replayCtx above); a resume without one stays
-      // on the fail-closed path below: no durable context means no safe resume.
+      // With no captured plan, a pod-aware fresh start uses its persisted recipe. An ordinary provisional shell is
+      // retired; a kept terminal is handed to the same launch in place. A resume keeps its empty replay plan above.
       if (!startupCtx && !resumeRequested && this.freshLaunch) {
         // Keep the usable provisional shell when the callback exists but its
         // recipe/member inputs are unavailable. A callback being present alone
@@ -2769,7 +2768,9 @@ export class RestoreOrchestrator {
         if (nativeAllowed && !nativeAllowed()) {
           return { nodeId: node.id, logicalId: node.logicalId, status: "failed", error: "The daemon is shutting down; the seat wasn't relaunched." };
         }
-        const retired = await this.retireProvisionalSession(launchResult.session.nodeId, sessionName, launchResult.session.id);
+        // The recipe launcher takes over a kept pane through NodeLauncher; it retires the provisional row itself.
+        const retired = opts?.keepPane ? { ok: true as const }
+          : await this.retireProvisionalSession(launchResult.session.nodeId, sessionName, launchResult.session.id);
         if (!retired.ok) {
           warnings?.push(`Restore: ${retired.error}`);
           return { nodeId: node.id, logicalId: node.logicalId, status: "attention_required", error: retired.error };
@@ -2826,6 +2827,7 @@ export class RestoreOrchestrator {
           // shell did: this run's `--cwd`, else the saved folder.
           const fresh = await this.freshLaunch(rigId, launchResult.session.nodeId,
             { processLimitsMode: "recovery", ...(opts?.cwdOverride ? { cwdOverride: opts.cwdOverride } : {}),
+              ...(opts?.keepPane && launchResult.binding.tmuxPane ? { keepPane: launchResult.binding.tmuxPane } : {}),
               ...(replacementNativeAllowed ? { beforeNativeDispatch: replacementNativeAllowed } : {}),
               ...(onSessionLaunched ? { onSessionRegistered: (sessionId: string) => onSessionLaunched(launchResult.session.nodeId, sessionId) } : {}) });
           if (fresh.warnings?.length) warnings?.push(...fresh.warnings);
@@ -2962,13 +2964,13 @@ export class RestoreOrchestrator {
             advisor: node.advisor ?? undefined,
           };
 
+          const shouldLaunchHarness = isPodAware || (!resumeRequested && startupRuntime !== "terminal");
           try {
             const { StartupOrchestrator } = await import("./startup-orchestrator.js");
             const startupOrch = new StartupOrchestrator({ db: this.db, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus, tmuxAdapter: this.tmuxAdapter,
               ...(this.resolveClaudeFragments ? { resolveClaudeFragments: this.resolveClaudeFragments } : {}),
               ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
             const replayAsRestore = baseStatus !== "fresh-primed";
-            const shouldLaunchHarness = isPodAware;
             const startupResult = await startupOrch.startNode({
               rigId,
               // The live node, where the launch registered this session; the replay inputs stay the snapshot's.
@@ -3040,7 +3042,7 @@ export class RestoreOrchestrator {
             // line 859 / 867 failed branches; otherwise the production
             // pod-aware-resume path (most common) returns `status: "failed"`
             // and the slice's "attention_required end-to-end" claim breaks.
-            if (isPodAware && startupResult.startupStatus === "attention_required") {
+            if (shouldLaunchHarness && startupResult.startupStatus === "attention_required") {
               return {
                 nodeId: node.id,
                 logicalId: node.logicalId,
@@ -3079,7 +3081,7 @@ export class RestoreOrchestrator {
                 error: startupResult.errors.join("; "),
               };
             }
-            if (isPodAware) {
+            if (shouldLaunchHarness) {
               const prefix = startupResult.startupStatus === "attention_required"
                 ? "Restore startup requires attention"
                 : "Restore startup failed";
@@ -3101,7 +3103,7 @@ export class RestoreOrchestrator {
                 error: `Restore startup error: ${(err as Error).message}`,
               };
             }
-            if (isPodAware) {
+            if (shouldLaunchHarness) {
               return {
                 nodeId: node.id,
                 logicalId: node.logicalId,

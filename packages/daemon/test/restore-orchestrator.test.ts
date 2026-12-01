@@ -140,6 +140,13 @@ describe("RestoreOrchestrator", () => {
     db.close();
   });
 
+  function mockFreshAdapters() {
+    return { "claude-code": { runtime: "claude-code", listInstalled: vi.fn(async () => []),
+      project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })),
+      launchHarness: vi.fn(async () => ({ ok: true as const })) } };
+  }
+
   function createOrchestrator(opts?: {
     seatSkillSelection?: RestoreOrchestratorDeps["seatSkillSelection"];
     resolveClaudeFragments?: RestoreOrchestratorDeps["resolveClaudeFragments"];
@@ -962,6 +969,7 @@ describe("RestoreOrchestrator", () => {
     ["automatic", "claude-code"], ["explicit", "claude-code"], ["whole rig", "claude-code"],
     ["explicit", "terminal"], ["whole rig", "terminal"],
   ])("#1822 missing token keeps the existing fresh path for %s (%s)", async (mode, runtime) => {
+    const freshAdapters = mockFreshAdapters();
     const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime }],
       edges: [], resumeType: "claude_id" });
     snapshotCapture.captureSnapshot(original.rigId, "auto-pre-down");
@@ -972,15 +980,16 @@ describe("RestoreOrchestrator", () => {
     const claude = mockClaudeResume();
     const orch = createOrchestrator({ tmux, claude });
     if (mode === "whole rig") {
-      const result = await orch.restore(periodic.id);
+      const result = await orch.restore(periodic.id, { adapters: freshAdapters });
       expect(result.ok).toBe(true);
       if (result.ok) expect(result.result.nodes[0]?.status).toBe("fresh-primed");
     } else {
-      const result = await orch.launchSingleNode(original.rigId, "worker", mode === "explicit" ? { snapshotId: periodic.id } : undefined);
+      const result = await orch.launchSingleNode(original.rigId, "worker", { adapters: freshAdapters, ...(mode === "explicit" ? { snapshotId: periodic.id } : {}) });
       expect(result.launched?.[0]?.status).toBe("fresh-primed");
     }
     expect(tmux.createSession).toHaveBeenCalled();
     expect(claude.resume).not.toHaveBeenCalled();
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(runtime === "terminal" ? 0 : 1);
   });
 
   it("restores only the snapshot's intended roster and reports historical exclusions", async () => {
@@ -1142,6 +1151,7 @@ describe("RestoreOrchestrator", () => {
       ["relaunch_fresh", "restore"], ["resume_if_possible", "restore"],
       ["relaunch_fresh", "launch"], ["resume_if_possible", "launch"],
     ])("declared policy governs legacy absent history: %s via %s", async (policy, route) => {
+      const freshAdapters = mockFreshAdapters();
       const initial = absentSeat(); const node = initial.data.nodes[0]!;
       for (const row of sessionRegistry.getSessionsForRig(initial.rigId)) sessionRegistry.updateStatus(row.id, "exited");
       const newest = sessionRegistry.registerSession(node.id, "r99-new-worker");
@@ -1151,22 +1161,25 @@ describe("RestoreOrchestrator", () => {
       db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, node.id);
       const preview = buildRestorePlanPreview(rigRepo.getRig(initial.rigId)!, snap, snap.data.sessions);
       const orch = createOrchestrator();
-      const result = route === "restore" ? await orch.restore(snap.id) : await orch.launchSingleNode(initial.rigId, "worker", { snapshotId: snap.id });
+      const result = route === "restore" ? await orch.restore(snap.id, { adapters: freshAdapters }) : await orch.launchSingleNode(initial.rigId, "worker", { snapshotId: snap.id, adapters: freshAdapters });
       const status = "result" in result ? result.result.nodes[0]?.status : "launched" in result ? result.launched?.[0]?.status : "failed";
       const expected = policy === "relaunch_fresh" ? "fresh-primed" : "awaiting-decision";
       expect({ preview: preview.nodes[0]?.intendedAction, status }).toEqual({ preview: expected, status: expected });
+      expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(policy === "relaunch_fresh" ? 1 : 0);
     });
 
     it.each(["relaunch_fresh", "resume_if_possible"])("legacy periodic carry honors current declaration %s", async policy => {
+      const freshAdapters = mockFreshAdapters();
       const original = absentSeat(); const node = original.data.nodes[0]!;
       const snap = updateSnapshotData(original, data => { data.periodicResumeSourcesByNode = { [node.id]: data.sessions[0]! }; });
       db.prepare("UPDATE snapshots SET kind = 'auto-periodic' WHERE id = ?").run(snap.id);
       db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, node.id);
       for (const row of sessionRegistry.getSessionsForRig(snap.rigId)) sessionRegistry.updateStatus(row.id, "exited");
       const claude = mockClaudeResume();
-      const result = await createOrchestrator({ claude, listProcesses: nativeLineage("claude-code", "earlier-thread") }).launchSingleNode(snap.rigId, "worker");
+      const result = await createOrchestrator({ claude, listProcesses: nativeLineage("claude-code", "earlier-thread") }).launchSingleNode(snap.rigId, "worker", { adapters: freshAdapters });
       expect(result.launched?.[0]?.status, JSON.stringify(result)).toBe(policy === "relaunch_fresh" ? "fresh-primed" : "resumed");
       expect(claude.resume).toHaveBeenCalledTimes(policy === "resume_if_possible" ? 1 : 0);
+      expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(policy === "relaunch_fresh" ? 1 : 0);
     });
 
     it.each(["relaunch_fresh", "checkpoint_only"])("preview uses newest legacy policy over an older token row with %s", async olderPolicy => {
@@ -1672,6 +1685,7 @@ describe("RestoreOrchestrator", () => {
   });
 
   it("a full restore leaves a seat joined with rig attach as an external CLI attached, and still launches the tmux seat beside it", async () => {
+    const freshAdapters = mockFreshAdapters();
     const rig = rigRepo.createRig("r99");
     const worker = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
     const desk = rigRepo.addNode(rig.id, "desk", { role: "worker", runtime: "claude-code" });
@@ -1683,7 +1697,7 @@ describe("RestoreOrchestrator", () => {
     const hasSession = vi.fn(async () => false);
     const tmux = { ...mockTmux(), hasSession } as unknown as TmuxAdapter;
 
-    const result = await createOrchestrator({ tmux }).restore(snap.id, { freshLogicalIds: ["worker"] });
+    const result = await createOrchestrator({ tmux }).restore(snap.id, { adapters: freshAdapters, freshLogicalIds: ["worker"] });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -1701,9 +1715,11 @@ describe("RestoreOrchestrator", () => {
       { nodeId: "a", logicalId: "a", status: "resumed" },
       { nodeId: "b", logicalId: "b", status: "left_attached" },
     ])).toBe("partially_restored");
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
   it("a full restore launches a seat whose stored kind is neither tmux nor external CLI on OpenRig's own path, as it does today", async () => {
+    const freshAdapters = mockFreshAdapters();
     const rig = rigRepo.createRig("r99");
     const worker = rigRepo.addNode(rig.id, "worker", { role: "worker", runtime: "claude-code" });
     const old = sessionRegistry.registerSession(worker.id, "r99-worker");
@@ -1713,11 +1729,12 @@ describe("RestoreOrchestrator", () => {
     const snap = snapshotCapture.captureSnapshot(rig.id, "manual");
     const tmux = { ...mockTmux(), hasSession: vi.fn(async () => false) } as unknown as TmuxAdapter;
 
-    const result = await createOrchestrator({ tmux }).restore(snap.id, { freshLogicalIds: ["worker"] });
+    const result = await createOrchestrator({ tmux }).restore(snap.id, { adapters: freshAdapters, freshLogicalIds: ["worker"] });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.result.nodes).toEqual([expect.objectContaining({ logicalId: "worker", status: "fresh-primed" })]);
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
   it("a missing startup file doesn't hold a seat joined with rig attach as an external CLI, or the restore, since nothing launches it", async () => {
@@ -2898,6 +2915,7 @@ describe("RestoreOrchestrator", () => {
   });
 
   it.each(["relaunch_fresh", "resume_if_possible"])("provider nextLaunch and actual launch agree on live declaration %s over an older snapshot", async policy => {
+    const freshAdapters = mockFreshAdapters();
     const snap = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }], edges: [], resumeType: "claude_id", resumeToken: "old-conversation" });
     const node = snap.data.nodes[0]!;
     db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, node.id);
@@ -2913,9 +2931,10 @@ describe("RestoreOrchestrator", () => {
     await app.request("/api/provider/precheck?seat=r99-worker&toAccount=work&tokenFile=%2Ftokens%2Fwork");
     const forecast = lent.nextLaunch(snap.rigId, node.id);
     const result = await createOrchestrator({ claude: mockClaudeResume(), listProcesses: nativeLineage("claude-code", "old-conversation") })
-      .launchSingleNode(snap.rigId, "worker", { snapshotId: snap.id });
+      .launchSingleNode(snap.rigId, "worker", { snapshotId: snap.id, adapters: freshAdapters });
     expect({ forecast: forecast.resumes, actual: result.launched?.[0]?.status }).toEqual({
       forecast: policy === "resume_if_possible", actual: policy === "resume_if_possible" ? "resumed" : "fresh-primed" });
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(policy === "relaunch_fresh" ? 1 : 0);
   });
 
   it("restore_policy=relaunch_fresh -> resume NOT attempted", async () => {
@@ -2934,6 +2953,7 @@ describe("RestoreOrchestrator", () => {
   });
 
   it("restore_policy=checkpoint_only -> resume NOT attempted, checkpoint written", async () => {
+    const freshAdapters = mockFreshAdapters();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rigged-test-"));
     const snap = seedRigAndSnapshot({
       nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code", cwd: tmpDir }],
@@ -2945,12 +2965,13 @@ describe("RestoreOrchestrator", () => {
     });
     const claude = mockClaudeResume();
     const orch = createOrchestrator({ claude });
-    const result = await orch.restore(snap.id);
+    const result = await orch.restore(snap.id, { adapters: freshAdapters });
 
     expect(claude.resume).not.toHaveBeenCalled();
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.result.nodes[0]!.status).toBe("rebuilt");
     fs.rmSync(tmpDir, { recursive: true });
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
   it("resume_type=none -> resume NOT attempted", async () => {
@@ -2970,6 +2991,7 @@ describe("RestoreOrchestrator", () => {
   });
 
   it("checkpoint written to exactly {cwd}/.rigged-checkpoint-<session>-<digest>.md with summary", async () => {
+    const freshAdapters = mockFreshAdapters();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rigged-test-"));
     const snap = seedRigAndSnapshot({
       nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code", cwd: tmpDir }],
@@ -2979,7 +3001,7 @@ describe("RestoreOrchestrator", () => {
     });
     const orch = createOrchestrator();
     // A1 premise: the captured running occupant is deliberately replaced by fresh-listed operation B.
-    const result = await orch.restore(snap.id, { freshLogicalIds: ["worker"] });
+    const result = await orch.restore(snap.id, { adapters: freshAdapters, freshLogicalIds: ["worker"] });
 
     expect(result.ok).toBe(true);
     if (result.ok) {
@@ -2992,6 +3014,7 @@ describe("RestoreOrchestrator", () => {
       expect(content).toContain("src/feature.ts");
     }
     fs.rmSync(tmpDir, { recursive: true });
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
   it("checkpoint + null cwd -> status 'failed'", async () => {
@@ -3017,6 +3040,7 @@ describe("RestoreOrchestrator", () => {
   // `rig up <rig> --existing --cwd <dir>`: the seat launches there, so its checkpoint has a folder to land in. The saved
   // node keeps having no cwd: the override is for this run only.
   it("checkpoint + null cwd + this run's --cwd -> checkpoint written there, nothing saved", async () => {
+    const freshAdapters = mockFreshAdapters();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rigged-test-"));
     try {
       const snap = seedRigAndSnapshot({
@@ -3025,7 +3049,7 @@ describe("RestoreOrchestrator", () => {
         edges: [],
         withCheckpoint: "worker",
       });
-      const result = await createOrchestrator().restore(snap.id, { freshLogicalIds: ["worker"], cwdOverride: tmpDir });
+      const result = await createOrchestrator().restore(snap.id, { adapters: freshAdapters, freshLogicalIds: ["worker"], cwdOverride: tmpDir });
 
       expect(result.ok, JSON.stringify(result)).toBe(true);
       if (result.ok) {
@@ -3036,11 +3060,13 @@ describe("RestoreOrchestrator", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
   // #3347 r2: seats restored into one folder each keep their own checkpoint, so each "rebuilt" is true. A run's --cwd puts
   // every seat in one folder; on main, seats whose saved folder is the same already shared it.
   it.each(["--cwd", "shared saved folder"] as const)("two seats in one folder (%s) each get their own checkpoint", async (mode) => {
+    const freshAdapters = mockFreshAdapters();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rigged-test-"));
     try {
       const seeded = seedRigAndSnapshot({
@@ -3058,6 +3084,7 @@ describe("RestoreOrchestrator", () => {
         data.checkpoints[nodeB] = { ...own, nodeId: nodeB, summary: "Worker B's own work" };
       });
       const result = await createOrchestrator().restore(snap.id, {
+      adapters: freshAdapters,
         freshLogicalIds: ["worker-a", "worker-b"], ...(mode === "--cwd" ? { cwdOverride: tmpDir } : {}),
       });
 
@@ -3069,11 +3096,13 @@ describe("RestoreOrchestrator", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(2);
   });
 
   // #3347 r3: names that become the same safe text in a file name ("alpha beta" and "alpha-beta", both accepted bound
   // names) still get different files: the name carries a digest of the exact session name.
   it("two seats bound as 'alpha beta' and 'alpha-beta' in one folder each keep their own checkpoint", async () => {
+    const freshAdapters = mockFreshAdapters();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rigged-test-"));
     try {
       const seeded = seedRigAndSnapshot({
@@ -3094,7 +3123,7 @@ describe("RestoreOrchestrator", () => {
         const own = Object.values(data.checkpoints)[0] as Record<string, unknown>;
         data.checkpoints[nodeB] = { ...own, nodeId: nodeB, summary: "Worker B's own work" };
       });
-      const result = await createOrchestrator().restore(snap.id, { freshLogicalIds: ["worker-a", "worker-b"] });
+      const result = await createOrchestrator().restore(snap.id, { adapters: freshAdapters, freshLogicalIds: ["worker-a", "worker-b"] });
 
       expect(result.ok, JSON.stringify(result)).toBe(true);
       if (result.ok) expect(result.result.nodes.map((n) => n.status)).toEqual(["rebuilt", "rebuilt"]);
@@ -3103,9 +3132,11 @@ describe("RestoreOrchestrator", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(2);
   });
 
   it("no checkpoint -> status 'fresh'", async () => {
+    const freshAdapters = mockFreshAdapters();
     const snap = seedRigAndSnapshot({
       nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
       resumeType: "none",
@@ -3113,10 +3144,11 @@ describe("RestoreOrchestrator", () => {
     });
     const orch = createOrchestrator();
     // A1 premise: the captured running occupant is deliberately replaced by fresh-listed operation B.
-    const result = await orch.restore(snap.id, { freshLogicalIds: ["worker"] });
+    const result = await orch.restore(snap.id, { adapters: freshAdapters, freshLogicalIds: ["worker"] });
 
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.result.nodes[0]!.status).toBe("fresh-primed");
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
   it("node launch fails -> status 'failed', remaining nodes processed", async () => {
@@ -5317,6 +5349,36 @@ describe("RestoreOrchestrator", () => {
     }
   });
 
+  it.each(["with context", "without context", "without adapter", "harness refused"])("legacy declared fresh starts a harness or reports the missing harness (%s)", async mode => {
+    const rig = rigRepo.createRig("legacy-fresh-harness");
+    const node = rigRepo.addNode(rig.id, "worker", { runtime: "claude-code" });
+    const session = sessionRegistry.registerSession(node.id, "worker@legacy-fresh-harness");
+    sessionRegistry.updateStatus(session.id, "running");
+    sessionRegistry.updateResumeToken(session.id, "claude_id", "old-conversation");
+    rigRepo.db.prepare("UPDATE nodes SET restore_policy='relaunch_fresh' WHERE id=?").run(node.id);
+    if (mode === "with context") db.prepare("INSERT INTO node_startup_context (node_id,projection_entries_json,resolved_files_json,startup_actions_json,runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')").run(node.id);
+    const snap = snapshotCapture.captureSnapshot(rig.id, "test");
+    sessionRegistry.updateStatus(session.id, "exited"); sessionRegistry.clearBinding(node.id);
+    const adapter = { runtime: "claude-code", listInstalled: vi.fn(async () => []),
+      project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })),
+      launchHarness: vi.fn(async (_binding: unknown, _opts: { resumeToken?: string }) => mode === "harness refused"
+        ? { ok: false as const, error: "fixture harness refused" } : { ok: true as const }) };
+    const claude = mockClaudeResume();
+    const result = await createOrchestrator({ claude }).restore(snap.id, mode === "without adapter" ? {} : { adapters: { "claude-code": adapter } });
+    expect(result.ok).toBe(true); if (!result.ok) return;
+    expect(claude.resume).not.toHaveBeenCalled();
+    if (mode === "without adapter") expect(result.result.nodes[0]).toMatchObject({ status: "attention_required", stage: "harness_not_started" });
+    else if (mode === "harness refused") {
+      expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
+      expect(result.result.nodes[0]).toMatchObject({ status: "failed", error: expect.stringContaining("fixture harness refused") });
+    } else {
+      expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(adapter.launchHarness).mock.calls[0]?.[1]?.resumeToken).toBeFalsy();
+      expect(result.result.nodes[0]).toMatchObject({ status: "fresh-primed" });
+    }
+  });
+
   it("rebuilds a fresh launch from a persisted recipe when startup context is absent", async () => {
     const rig = rigRepo.createRig("test-rig");
     db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("pod-recipe", rig.id, "Dev");
@@ -6023,6 +6085,7 @@ describe("RestoreOrchestrator", () => {
   });
 
   it("D3: any fresh node prevents fully_restored", async () => {
+    const freshAdapters = mockFreshAdapters();
     // A rig where one node launches fresh (no resume data) and others succeed
     const snapshot = seedRigAndSnapshot({
       nodes: [
@@ -6035,7 +6098,7 @@ describe("RestoreOrchestrator", () => {
 
     const orchestrator = createOrchestrator();
     // A1 premise: the fresh node is DELIBERATE (fresh-listed) — the D3 aggregation claim is unchanged.
-    const result = await orchestrator.restore(snapshot.id, { freshLogicalIds: ["agent-a"] });
+    const result = await orchestrator.restore(snapshot.id, { adapters: freshAdapters, freshLogicalIds: ["agent-a"] });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -6044,6 +6107,7 @@ describe("RestoreOrchestrator", () => {
     // D3 invariant per PM: fresh nodes prevent fully_restored
     expect(result.result.rigResult).not.toBe("fully_restored");
     expect(result.result.rigResult).toBe("partially_restored");
+    expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
   });
 
   it("D1/D4: missing required startup file blocks restore before mutation", async () => {
@@ -7393,6 +7457,7 @@ describe("RestoreOrchestrator", () => {
     });
 
     it("--fresh opt-in (operation B): listed seat launches deliberately and reports fresh-primed", async () => {
+      const freshAdapters = mockFreshAdapters();
       const snap = seedRigAndSnapshot({
         nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
         edges: [],
@@ -7402,15 +7467,17 @@ describe("RestoreOrchestrator", () => {
       const tmux = mockTmux();
       const orch = createOrchestrator2(tmux, mockClaudeResume());
 
-      const result = await orch.restore(snap.id, { freshLogicalIds: ["worker"] });
+      const result = await orch.restore(snap.id, { adapters: freshAdapters, freshLogicalIds: ["worker"] });
 
       expect(result.ok).toBe(true);
       if (!result.ok) return;
       expect(result.result.nodes[0]!.status).toBe("fresh-primed");
       expect((tmux.createSession as ReturnType<typeof vi.fn>)).toHaveBeenCalled();
+      expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
     });
 
     it("--fresh on a resumable seat also fresh-primes (deliberate operator override)", async () => {
+      const freshAdapters = mockFreshAdapters();
       const snap = seedRigAndSnapshot({
         nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
         edges: [],
@@ -7421,12 +7488,13 @@ describe("RestoreOrchestrator", () => {
       const claude = mockClaudeResume({ ok: true as const });
       const orch = createOrchestrator2(tmux, claude);
 
-      const result = await orch.restore(snap.id, { freshLogicalIds: ["worker"] });
+      const result = await orch.restore(snap.id, { adapters: freshAdapters, freshLogicalIds: ["worker"] });
       expect(result.ok).toBe(true);
       if (!result.ok) return;
       expect(result.result.nodes[0]!.status).toBe("fresh-primed");
       // The resume path was deliberately skipped.
       expect((claude.resume as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+      expect(freshAdapters["claude-code"].launchHarness).toHaveBeenCalledTimes(1);
     });
 
     it("five-term vocabulary: all five terms are distinct strings", () => {

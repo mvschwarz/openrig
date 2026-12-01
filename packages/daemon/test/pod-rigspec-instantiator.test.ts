@@ -1033,6 +1033,23 @@ profiles:
     } finally { db.close(); }
   });
 
+  it("persisted fresh launch forwards the retained pane to the existing node launcher", async () => {
+    const { db, rigRepo, sessionRegistry, inst, adapter } = setup();
+    try {
+      const created = await inst.instantiate(RigSpecCodec.serialize(makeRigSpec()), RIG_ROOT);
+      expect(created.ok).toBe(true); if (!created.ok) return;
+      const rigId = created.result.rigId, node = rigRepo.getRig(rigId)!.nodes.find(n => n.logicalId === "dev.impl")!;
+      const session = sessionRegistry.getSessionsForRig(rigId).find(s => s.nodeId === node.id)!;
+      const binding = sessionRegistry.getBindingForNode(node.id)!;
+      const native = vi.spyOn((inst as any).deps.nodeLauncher, "launchNode").mockResolvedValue({ ok: true, session, binding });
+      vi.mocked(adapter.launchHarness!).mockClear();
+      const launched = await inst.launchPersistedFresh(rigId, node.id, { keepPane: "%1" });
+      expect(launched.status, JSON.stringify(launched)).toBe("launched");
+      expect(native).toHaveBeenCalledWith(rigId, node.logicalId, expect.objectContaining({ keepPane: "%1" }));
+      expect(adapter.launchHarness).toHaveBeenCalledTimes(1);
+    } finally { db.close(); }
+  });
+
   it("launches an edited rig-layer action from the seat's recipe", async () => {
     const { editSavedStartupText } = await import("../src/domain/seat-startup-text.js");
     const { db, rigRepo, sessionRegistry, inst, tmux } = setup({ [nodePath.resolve(RIG_ROOT, "agents/impl/agent.yaml")]: agentYaml("impl") });

@@ -456,7 +456,7 @@ describe("Effort clear: removing effort from resolved config clears stored node 
 
     // Invoke updateNodeResolvedConfig with effort absent (cleared)
     (instantiator as any).updateNodeResolvedConfig(node.id, {
-      restorePolicy: "checkpoint_only",
+      restorePolicy: "resume_if_possible",
       resolvedSpecName: "worker-agent",
       resolvedSpecVersion: "1.0.0",
       resolvedSpecHash: "sha256:newhash",
@@ -466,6 +466,7 @@ describe("Effort clear: removing effort from resolved config clears stored node 
     // Verify stored effort is now null in DB
     const refreshedNode = ctx.rigRepo.getRig(rig.id)!.nodes.find((n) => n.id === node.id)!;
     expect(refreshedNode.effort).toBeNull();
+    expect(refreshedNode.restorePolicy).toBe("resume_if_possible");
 
     // 3. Relaunch: launch harness again using refreshed node state
     vi.mocked(tmux.sendText).mockClear();
