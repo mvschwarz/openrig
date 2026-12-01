@@ -8,6 +8,7 @@ import type { Session, Binding } from "./types.js";
 import { boundSessionNameProblem, validateSessionName } from "./session-name.js";
 import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js";
 import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-process-lineage.js";
+import { parseClaudeLaunchRecord, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { reusedStatement } from "../db/reused-statement.js";
 
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
@@ -811,6 +812,28 @@ export class SessionRegistry {
           WHERE node_id = (SELECT node_id FROM sessions WHERE id = ?) AND launch_fence IS NOT NULL`).run(sessionId);
       }
     })();
+  }
+
+  /** #3766: what a Claude launch of this row started (`ClaudeLaunchRecord`), recorded at the launch. Replaces any earlier
+   *  record: it names its own process, so a record is never read for another one. A schema without the column records
+   *  nothing. */
+  recordClaudeLaunch(sessionId: string, record: ClaudeLaunchRecord): void {
+    if (!this.hasClaudeLaunchColumn()) return;
+    this.db.prepare("UPDATE sessions SET claude_launch = ? WHERE id = ?").run(JSON.stringify(record), sessionId);
+  }
+
+  /** The Claude launch recorded for this row, or null. */
+  claudeLaunch(sessionId: string): ClaudeLaunchRecord | null {
+    if (!this.hasClaudeLaunchColumn()) return null;
+    const row = this.db.prepare("SELECT claude_launch FROM sessions WHERE id = ?").get(sessionId) as { claude_launch: string | null } | undefined;
+    return parseClaudeLaunchRecord(row?.claude_launch);
+  }
+
+  private claudeLaunchColumn: boolean | undefined;
+  private hasClaudeLaunchColumn(): boolean {
+    this.claudeLaunchColumn ??= (this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>)
+      .some((column) => column.name === "claude_launch");
+    return this.claudeLaunchColumn;
   }
 
   private launchFenceColumns: boolean | undefined;

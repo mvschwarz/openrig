@@ -487,7 +487,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const recordedExecutable = managed?.executable ?? binding.claudeExecutable ?? undefined;
     const recordedIsScript = managed ? managed.executableIsScript === true : !!recordedExecutable && fileStartsWithShebang(recordedExecutable);
     const launchedExecutable = recordedExecutable
-      ? { launchedExecutable: { path: recordedExecutable, isScript: recordedIsScript } } : {};
+      ? { launchedExecutable: { path: recordedExecutable, isScript: recordedIsScript, ...(managed?.launcher ? { launcher: managed.launcher } : {}) } } : {};
     let wrapperPrefix = "";
     if (!managed && binding.claudeExecutable && binding.launchWrapper?.length) {
       if (!this.seatLaunchEnvironment) return { ok: false, error: "launch_wrapper support unavailable; no agent started." };

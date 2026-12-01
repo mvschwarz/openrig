@@ -375,9 +375,15 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     expect(bare.body).toMatchObject({ ok: false, code: "plan_required" });
     expect(stubPids()).toEqual([replacement]);
 
-    // A second restart from a fresh plan, in the same pane again.
+    // A second restart from a fresh plan: the first recorded its replacement's launch and version (#3766 slice 03) and
+    // nothing changed since, so it is a conclusive no-op; --restart-anyway runs it, in the same pane again.
     const plan2 = await post("restart-plan");
-    const second = await post("restart", { reason: `native ${shape} round 2`, fingerprint: plan2.body.fingerprint });
+    expect(plan2.body, JSON.stringify(plan2.body)).toMatchObject({ change: { applies: false, reasons: [], unknown: [] },
+      launcher: { retained: true }, versions: { runningBefore: { value: "2.1.999" }, target: { value: "2.1.999" } } });
+    const noop = await post("restart", { reason: `native ${shape} round 2`, fingerprint: plan2.body.fingerprint });
+    expect(noop.body, JSON.stringify(noop.body)).toMatchObject({ ok: true, outcome: "nothing_to_change" });
+    expect(stubPids(), "the no-op stopped nothing").toEqual([replacement]);
+    const second = await post("restart", { reason: `native ${shape} round 2`, fingerprint: plan2.body.fingerprint, restartAnyway: true });
     expect(second.body, JSON.stringify(second.body)).toMatchObject({ ok: true, outcome: "restarted", pane, paneShape: shape });
     expect(stubPids()).toEqual([second.body.newProcess.pid]);
     expectResumeArgs(argsOf(second.body.newProcess.pid));

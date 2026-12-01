@@ -20,6 +20,7 @@ import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./clau
 import { readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
+import { isCustomLauncherScript, launcherTarget, resolveClaudeLauncher, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { composeClaudeRestartArguments, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
 import {
   defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript,
@@ -50,11 +51,14 @@ export interface InPlaceClaudeLauncher {
 }
 
 /** Where the seat's Claude installation's launcher is, and the file it selects now. `retained` only when the launcher
- *  is the one this seat's installation launched, recorded at its launch; a launcher reconstructed afterwards isn't. */
+ *  is the one this Claude's launch recorded; one reconstructed afterwards (from the running process's own command line
+ *  and PATH) isn't. `customScript`: the launcher selects a script, not Claude itself (a custom wrapper, whose own choice
+ *  of Claude is kept). */
 export interface ClaudeLauncherEvidence {
   launcher: string | null;
   retained: boolean;
   target: string | null;
+  customScript?: boolean;
   detail: string;
 }
 
@@ -62,8 +66,10 @@ export interface ClaudeRestartIo {
   readProcess(pid: number): Promise<ProcessFacts | null>;
   /** The running launch's options, mapped by the target's own help, and its config selector. */
   captureLaunch(pid: number, executable: string, sessionName: string): Promise<ClaudeContinuationLaunch>;
-  /** The launcher and its current target, from the running process's evidence. */
-  resolveLauncher(input: { argv0: string | null; executablePath: string | null }): ClaudeLauncherEvidence;
+  /** The launcher reconstructed from the running process's own command line and PATH, and its current target. */
+  resolveLauncher(input: { pid: number; argv: readonly string[]; executablePath: string | null }): Promise<ClaudeLauncherEvidence>;
+  /** The file a launcher selects now, and whether it is a custom script; null when it isn't an executable file now. */
+  launcherTarget(launcher: string): { target: string; customScript: boolean } | null;
   /** `<executable> --version`, bounded; null when it can't be read. */
   readVersion(executable: string): Promise<string | null>;
   /** A file's change time (ms) and identity, never its contents; null when it can't be read. */
@@ -179,7 +185,7 @@ export type ClaudeRestartVerifyResult =
       cutover: { state: "verified" | "seat_restarted_since"; detail: string };
       conversation: { requested: string; stored: string | null; state: "same" | "rotated_with_proof" | "unproven"; detail: string };
       settings: Array<{ name: string; result: string; live: "emitted" | "not_emitted" | "unknown"; detail: string }>;
-      versions: { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null } };
+      versions: { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null; value: string | null; detail: string } };
     }
   | { ok: false; code: "no_restart_recorded" | "restart_not_completed"; message: string };
 
@@ -210,6 +216,10 @@ interface Observed {
   executable: string;
   priorRemainOnExit: string | null;
   launchShell?: string;
+  /** What the relaunch's own launch record will say (#3766): the launcher, the file it selects and that file's version,
+   *  with the file's identity when the version was read, so a file replaced before the launch isn't credited with it. */
+  launchRecord: { launcher: string | null; launcherHow: string; executable: string; version: string | null;
+    stamp: { ctimeMs: number; ino: number; size: number } | null };
 }
 
 /** `fence`: what the seat's launch fence replaced when this restart entered it (#3766); absent until then. */
@@ -409,7 +419,7 @@ export class ClaudeInPlaceRestart {
       };
     }
     progress.stage = "identity check";
-    const verified = await this.verifyReplacement(target, report, launched.launchedProcess ?? null);
+    const verified = await this.verifyReplacement(target, report, launched.launchedProcess ?? null, observed.launchRecord);
     if (verified.outcome !== "restarted" || !held) return held ? { ...verified, paneHeld: held } : verified;
     progress.stage = "restoring remain-on-exit";
     const restored = await this.deps.tmux.restorePaneOption(pane, "remain-on-exit", observed.priorRemainOnExit);
@@ -446,9 +456,16 @@ export class ClaudeInPlaceRestart {
           : "The replacement's arguments don't carry what the restart composed." };
     });
     const exe = row ? (row.executablePath ?? (await readNativeExecutablePaths([row.pid]).catch(() => new Map<number, string>())).get(row.pid) ?? null) : null;
+    const underRuntime = !!exe && /^(?:node|nodejs|bun)$/.test(nodePath.basename(exe));
+    let record: ClaudeLaunchRecord | null = null;
+    try { record = this.deps.sessionRegistry.claudeLaunch(target.sessionId); } catch { /* unread */ }
+    const ownRecord = record && record.by === "restart_in_place" && record.pid === finished.newPid && record.startedAt === finished.newStartedAt ? record : null;
     return {
       ok: true, runtime: "claude-code", seat: target.seat, cutover, conversation, settings,
-      versions: { target: finished.targetVersion, observedAfter: { executable: exe, sameAsTarget: exe ? samePath(exe, finished.executable) : null } },
+      versions: { target: finished.targetVersion, observedAfter: { executable: exe, sameAsTarget: exe && !underRuntime ? samePath(exe, finished.executable) : null,
+        value: ownRecord?.version ?? null,
+        detail: ownRecord?.version ? `Recorded at the replacement's launch: it was started from ${ownRecord.executable}, whose --version read ${ownRecord.version} just before, unchanged since.`
+          : "No version was recorded for the replacement at its launch; the target's version is a prediction, not its version." } },
       message: cutover.state === "verified" && conversation.state !== "unproven"
         ? "The restart's replacement still runs in the pane on the requested conversation (or its proven rotation)."
         : "The restart's evidence doesn't hold now; see each part.",
@@ -518,8 +535,12 @@ export class ClaudeInPlaceRestart {
     const couldNotSee: string[] = [];
     const warnings: string[] = [];
     const executablePath = process.executablePath ?? (await readNativeExecutablePaths([process.pid]).catch(() => new Map<number, string>())).get(process.pid) ?? null;
-    const argv0 = argv[0] && nodePath.isAbsolute(argv[0]) ? argv[0] : null;
-    const launcher = this.io.resolveLauncher({ argv0, executablePath });
+    // The installation's launcher: the one this Claude's launch recorded, when the record is this process's; otherwise it
+    // is reconstructed from the process's own command line and PATH, and the plan says so.
+    let recorded: ClaudeLaunchRecord | null = null;
+    try { recorded = this.deps.sessionRegistry.claudeLaunch(target.sessionId); } catch { /* unread: reconstructed */ }
+    if (recorded && (recorded.pid !== process.pid || recorded.startedAt !== process.startedAt)) recorded = null;
+    const launcher = recorded?.launcher ? this.recordedLauncher(recorded) : await this.io.resolveLauncher({ pid: process.pid, argv, executablePath });
     if (!launcher.target) {
       return { ok: false, code: "launch_unreadable", message: `The executable to relaunch couldn't be established (${launcher.detail}). Nothing was stopped.`,
         guidance: "Nothing substitutes a fresh start or today's ordinary launch for an unreadable running one." };
@@ -577,14 +598,19 @@ export class ClaudeInPlaceRestart {
       priorRemainOnExit = prior;
     }
 
-    // Version and settings comparison. A version is established equal only when the launcher is this installation's
-    // own, recorded at launch, and resolves to the very file the running Claude runs, unchanged since it started.
-    const sameFile = this.sameUnchangedFile(launcher, executablePath, process.startedAt ?? null);
+    // Version and settings comparison. The running Claude's version is the one recorded at its launch (a file replaced
+    // since would report the new one); the target's is read now. Only both known and equal is "no version change":
+    // unknown is never equality, and never an update either.
+    const runningBefore = recorded?.version ?? null;
     const unknown: string[] = [];
     const reasons: string[] = [];
-    if (!launcher.retained) unknown.push(`the installation's launcher (${launcher.detail})`);
-    else if (sameFile === null) unknown.push("whether the target is the file the running Claude runs, unchanged since it started");
-    else if (!sameFile) reasons.push("the installation now selects another Claude file than the running one");
+    if (runningBefore && targetVersion) {
+      if (runningBefore !== targetVersion) reasons.push(`Claude ${runningBefore} → ${targetVersion}: the installation's launcher selects another version now`);
+    } else {
+      unknown.push(!runningBefore
+        ? `the running Claude's version (${recorded ? "it couldn't be read at its launch" : "no version was recorded at its launch"})`
+        : "the target's version (it couldn't be read now)");
+    }
     for (const setting of composed.settings) {
       if (setting.result === "set" || setting.result === "cleared") reasons.push(`${setting.name}: ${setting.detail}`);
     }
@@ -634,7 +660,10 @@ export class ClaudeInPlaceRestart {
       process: { pid: process.pid, startedAt: process.startedAt ?? null, executable: executablePath },
       launcher,
       versions: {
-        runningBefore: { value: null, detail: "OpenRig doesn't record the version a Claude was launched on, and running --version on a file now doesn't recover it." },
+        runningBefore: recorded
+          ? { value: recorded.version, detail: recorded.version ? `${recorded.executable ?? "Its file"} --version, read at this Claude's launch.`
+            : "It couldn't be read at this Claude's launch; it stays unknown." }
+          : { value: null, detail: "No version was recorded at this Claude's launch (it started before OpenRig recorded launches, or outside OpenRig); --version on a file that may have been replaced since wouldn't recover it." },
         target: { executable: launcher.target, value: targetVersion, detail: targetVersion ? `${launcher.target} --version, read now.` : "The target's version couldn't be read; it stays unknown." },
       },
       launch: {
@@ -657,18 +686,22 @@ export class ClaudeInPlaceRestart {
       warnings,
     };
     return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit,
-      ...(launchShell ? { launchShell } : {}) };
+      ...(launchShell ? { launchShell } : {}),
+      launchRecord: { launcher: launcher.launcher,
+        launcherHow: recorded?.launcher ? recorded.launcherHow : "reconstructed by the in-place restart from the previous Claude's command line and PATH",
+        executable: launcher.target, version: targetVersion, stamp: targetStamp } };
   }
 
-  private sameUnchangedFile(launcher: ClaudeLauncherEvidence, running: string | null, startedAt: string | null): boolean | null {
-    if (!launcher.target || !running || !startedAt) return null;
-    if (!samePath(launcher.target, running)) return false;
-    const started = Date.parse(startedAt);
-    const stat = this.io.statFile(launcher.target);
-    if (!stat || Number.isNaN(started)) return null;
-    // ps start times have whole seconds: a change in the same second as the start can't be ordered.
-    return Math.floor(stat.ctimeMs / 1000) < Math.floor(started / 1000) ? true : null;
+  /** A launcher this Claude's launch recorded, and what it selects now: after a native update its symlink names a new
+   *  version directory, so the relaunch runs that, not the file the running Claude runs. */
+  private recordedLauncher(record: ClaudeLaunchRecord): ClaudeLauncherEvidence {
+    const launcher = record.launcher!;
+    const now = this.io.launcherTarget(launcher);
+    if (!now) return { launcher, retained: true, target: null, detail: `recorded at this Claude's launch (${record.launcherHow}), but ${launcher} isn't an executable file now` };
+    return { launcher, retained: true, target: now.target, customScript: now.customScript,
+      detail: `recorded at this Claude's launch (${record.launcherHow}); it selects ${now.target} now${now.customScript ? CUSTOM_SCRIPT_NOTE : ""}` };
   }
+
 
   private sessionRow(sessionId: string) {
     return this.deps.db.prepare("SELECT resume_type, resume_token, resume_provenance, resume_rotated_from, resume_rotated_process, resume_launch_process FROM sessions WHERE id = ?")
@@ -779,12 +812,26 @@ export class ClaudeInPlaceRestart {
     return (await wait()) ?? "unknown";
   }
 
-  private async verifyReplacement(target: ClaudeRestartTarget, report: ClaudeRestartReport, pinned: ClaudeLaunchedProcess | null): Promise<ClaudeRestartReport> {
+  private async verifyReplacement(target: ClaudeRestartTarget, report: ClaudeRestartReport, pinned: ClaudeLaunchedProcess | null,
+    launchRecord: Observed["launchRecord"]): Promise<ClaudeRestartReport> {
     const requested = report.conversation.requested;
+    // The replacement's own launch record: the target's version counts as the replacement's only when the file it was
+    // started from is the one whose version was read, unchanged since.
+    let recordedVersion: string | null = null;
+    const recordLaunch = (launched: ClaudeLaunchedProcess) => {
+      const now = this.io.statFile(launchRecord.executable);
+      const unchanged = !!launchRecord.stamp && !!now && now.ino === launchRecord.stamp.ino && now.size === launchRecord.stamp.size
+        && now.ctimeMs === launchRecord.stamp.ctimeMs;
+      recordedVersion = unchanged ? launchRecord.version : null;
+      try {
+        this.deps.sessionRegistry.recordClaudeLaunch(target.sessionId, { pid: launched.pid, startedAt: launched.startedAt, launcher: launchRecord.launcher,
+          launcherHow: launchRecord.launcherHow, executable: launchRecord.executable, version: recordedVersion, by: "restart_in_place", recordedAt: this.now().toISOString() });
+      } catch { /* unrecorded: a later restart reports this one's version as unknown */ }
+    };
     const polls = Math.max(1, Math.ceil(this.timing.timeoutMs / this.timing.pollMs));
     for (let attempt = 0; ; attempt++) {
       const launched = pinned ?? await observeClaudeResumeLaunch({ target: report.pane, tmux: this.deps.tmux, listProcesses: this.listProcesses, token: requested });
-      if (launched) this.deps.sessionRegistry.recordResumeLaunchProcess(target.sessionId, requested, launched);
+      if (launched) { this.deps.sessionRegistry.recordResumeLaunchProcess(target.sessionId, requested, launched); recordLaunch(launched); }
       const row = this.sessionRow(target.sessionId);
       const stored = row?.resume_type === "claude_id" ? row.resume_token?.trim() || null : null;
       const identity = await rebindAndVerifyPaneIdentity({
@@ -802,15 +849,15 @@ export class ClaudeInPlaceRestart {
       const rows = await this.listProcesses();
       const after = rows.find((r) => r.pid === launched.pid);
       const exe = after?.executablePath ?? (await readNativeExecutablePaths([launched.pid]).catch(() => new Map<number, string>())).get(launched.pid) ?? null;
-      const sameAsTarget = exe && report.versions.target.executable ? samePath(exe, report.versions.target.executable) : null;
+      const underRuntime = !!exe && /^(?:node|nodejs|bun)$/.test(nodePath.basename(exe));
+      const sameAsTarget = exe && !underRuntime && report.versions.target.executable ? samePath(exe, report.versions.target.executable) : null;
       return {
         ...report, outcome: "restarted", newProcess: { pid: launched.pid, startedAt: launched.startedAt },
         conversation: { ...report.conversation, observed: conversation.stored,
           rotation: conversation.state === "rotated_with_proof" ? { from: requested, to: conversation.stored!, proof: "process_bound" } : null,
           detail: conversation.detail },
-        versions: { ...report.versions, observedAfter: { executable: exe, sameAsTarget, value: null,
-          detail: sameAsTarget ? "The replacement runs the target file; its own version isn't read from the process, so the target's version is a prediction, not an observation."
-            : sameAsTarget === false ? "The replacement runs a different file than the target." : "The replacement's executable couldn't be compared with the target." } },
+        versions: { ...report.versions, observedAfter: { executable: exe, sameAsTarget, value: recordedVersion,
+          detail: observedAfterDetail(recordedVersion, launchRecord, sameAsTarget, underRuntime) } },
         message: conversation.state === "unproven"
           ? "Restarted in place in the same pane; the replacement's conversation isn't proven yet (its first hook may still be on the way). Run --verify to read it again."
           : "Restarted in place on the same conversation and pane. --verify re-reads this evidence later.",
@@ -897,6 +944,18 @@ function samePath(a: string, b: string): boolean {
   try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return a === b; }
 }
 
+const CUSTOM_SCRIPT_NOTE = ": a custom launcher script, whose own choice of Claude is kept; its version is what it reports, and the relaunch runs it rather than bypassing it";
+
+/** What the replacement's version is, kept apart from the target's prediction: recorded at its launch only when it was
+ *  started from the target file whose version was read, unchanged since. */
+function observedAfterDetail(version: string | null, launch: Observed["launchRecord"], sameAsTarget: boolean | null, underRuntime: boolean): string {
+  const file = underRuntime ? "The replacement runs under its script runtime (node), so its own file isn't compared with the target." 
+    : sameAsTarget === false ? "The OS names another file for the replacement than the target." : "";
+  if (version) return `Recorded at its launch: it was started from ${launch.executable}, whose --version read ${version} just before, unchanged since.${file ? ` ${file}` : ""}`;
+  if (!launch.version) return `The target's version couldn't be read, so the replacement's stays unknown.${file ? ` ${file}` : ""}`;
+  return `The target file changed between reading its version and the launch, so ${launch.version} isn't credited to the replacement.${file ? ` ${file}` : ""}`;
+}
+
 /** A Claude a launcher shim started under the verified one, by its executable only: a Claude executable, or node
  *  running Claude Code's own entry script. A hook (the bridge's waiter), an MCP or plugin server under ~/.claude, or any
  *  other child whose arguments merely mention claude is Claude's child, not another Claude, and isn't waited on. */
@@ -921,29 +980,19 @@ function emittedSetting(argv: string[], name: string): boolean | null {
   return name === "hook_bridge" ? text.includes("claude-hook-bridge.cjs") : text.includes("context-collector.cjs") && text.includes("\"statusLine\"");
 }
 
-/** Slice 01's launcher evidence: the running Claude's absolute argv[0] (or, without one, its OS executable), resolved
- *  now. Neither is the installation's launcher as recorded at launch, so it's never `retained`. */
-export function launcherFromProcess(input: { argv0: string | null; executablePath: string | null }): ClaudeLauncherEvidence {
-  const candidate = input.argv0 ?? input.executablePath;
-  if (!candidate) return { launcher: null, retained: false, target: null, detail: "neither the running Claude's command line nor the OS names its executable" };
-  try {
-    fs.accessSync(candidate, fs.constants.X_OK);
-    if (!fs.statSync(candidate).isFile()) throw new Error("not a file");
-    const target = fs.realpathSync(candidate);
-    return { launcher: input.argv0, retained: false, target,
-      detail: input.argv0 ? `the running Claude's command line names ${input.argv0}; OpenRig didn't record the launcher it was started through`
-        : "it was started by a bare name its pane's shell resolved; OpenRig didn't record which launcher, so this is its OS executable" };
-  } catch {
-    return { launcher: input.argv0, retained: false, target: null, detail: `${candidate} isn't an executable file now` };
-  }
-}
-
 export function defaultClaudeRestartIo(db: BetterSqlite3.Database): ClaudeRestartIo {
   const base = defaultInPlaceRestartIo();
   return {
     readProcess: (pid) => base.readProcess(pid),
     captureLaunch: (pid, executable) => captureClaudeContinuation(pid, executable),
-    resolveLauncher: launcherFromProcess,
+    resolveLauncher: async ({ pid, argv, executablePath }) => {
+      const launch = await readNativeProcessLaunch(pid).catch(() => null);
+      const cwd = (await base.readProcess(pid).catch(() => null))?.cwd ?? null;
+      const found = resolveClaudeLauncher({ argv: launch?.argv ?? argv, env: launch?.env ?? null, cwd, executablePath });
+      const now = found.launcher ? claudeLauncherTarget(found.launcher) : null;
+      return reconstructedLauncher(found, now);
+    },
+    launcherTarget: claudeLauncherTarget,
     readVersion: claudeVersion,
     readConfigDir: async (pid) => {
       const launch = await readNativeProcessLaunch(pid).catch(() => null);
@@ -957,4 +1006,18 @@ export function defaultClaudeRestartIo(db: BetterSqlite3.Database): ClaudeRestar
       } catch { return null; }
     },
   };
+}
+
+/** The file a launcher selects now, and whether it is a custom script (#3766). */
+function claudeLauncherTarget(launcher: string): { target: string; customScript: boolean } | null {
+  const target = launcherTarget(launcher);
+  return target ? { target, customScript: isCustomLauncherScript(target) } : null;
+}
+
+/** A launcher reconstructed from a running Claude's own command line and PATH: never `retained`, and the plan says so. */
+export function reconstructedLauncher(found: { launcher: string | null; how: string }, now: { target: string; customScript: boolean } | null): ClaudeLauncherEvidence {
+  if (!found.launcher) return { launcher: null, retained: false, target: null, detail: `the launcher couldn't be reconstructed: ${found.how}` };
+  if (!now) return { launcher: found.launcher, retained: false, target: null, detail: `reconstructed as ${found.launcher} (${found.how}), but it isn't an executable file now` };
+  return { launcher: found.launcher, retained: false, target: now.target, customScript: now.customScript,
+    detail: `reconstructed now from the running Claude (${found.how}); OpenRig didn't record its launch, so this is a reconstruction. It selects ${now.target} now${now.customScript ? CUSTOM_SCRIPT_NOTE : ""}` };
 }

@@ -165,7 +165,9 @@ export type HarnessLaunchResult = {
     /** Claude: the executable the launch ran (a managed launch's frozen one, or a classic continuation's verified launch
      *  path) and whether it is a #! script (#2341), which a later proof of that launch needs as readiness has it (the
      *  handover recovery, #2985). */
-    launchedExecutable?: { path: string; isScript: boolean };
+    /** `launcher`: the installation's launcher the launch went through (#3766), when it differs from `path`, the file it
+     *  selected (a managed launch runs the file its PATH's `claude` resolved to). */
+    launchedExecutable?: { path: string; isScript: boolean; launcher?: string };
     /** Codex (#1524): the native process a managed resume was proven on from Codex's own records. Restore's join
      *  compares the process it verifies later against this one before it reports the seat resumed. */
     resumedProcess?: { pid: number; startedAt: string } }

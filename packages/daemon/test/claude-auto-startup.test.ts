@@ -30,12 +30,13 @@ describe("auto-mode startup content requires the launched Claude identity", () =
     sessionRegistry.updateStatus(session.id, "running");
     sessionRegistry.updateBinding(node.id, { tmuxSession: name, tmuxPane: "%1" });
     const calls: { kind: string; text?: string; keys?: string[] }[] = [];
+    // "replaced-process" replaces the Claude after the launch's own record (#3766, two reads) and readiness's first read.
     let processReads = 0;
     const listProcesses = vi.fn(async () => {
       processReads++;
       if (mode === "unavailable") throw new Error("fixture observation unavailable");
       const native = { pid: 102, ppid: 101, pgid: mode === "background" ? 999 : 101, tpgid: 101,
-        executableName: ["selected-title", "selected-wrong-named", "selected-wrong-conventional"].includes(mode) ? "claude" : isNative ? "2.1.285" : "claude", startedAt: mode === "replaced-process" && processReads > 1 ? "changed" : startedAt,
+        executableName: ["selected-title", "selected-wrong-named", "selected-wrong-conventional"].includes(mode) ? "claude" : isNative ? "2.1.285" : "claude", startedAt: mode === "replaced-process" && processReads > 3 ? "changed" : startedAt,
         command: `${isNative ? executable : "/opt/claude.exe"} --permission-mode auto ${resumes ? "--resume" : "--session-id"} ${mode === "wrong-token" ? "other-token" : token} --name ${name}` };
       return [
         { pid: 100, ppid: 1, pgid: 100, tpgid: 101, executableName: "bash", command: "-bash", startedAt },
@@ -74,8 +75,9 @@ describe("auto-mode startup content requires the launched Claude identity", () =
     expect({ ok: result.ok, content: calls.filter(c => c.kind === "content"), submit: calls.filter(c => c.kind === "submit") }, JSON.stringify(result)).toEqual({
       ok: good, content: good ? [{ kind: "content", text: payload }] : [], submit: good ? [{ kind: "submit", keys: ["Enter"] }] : [],
     });
-    // Readiness brackets content; the completion identity observation takes a fresh pair too.
-    if (good && !resumes) expect(listProcesses).toHaveBeenCalledTimes(6);
+    // Readiness brackets content; the completion identity observation takes a fresh pair too, and so does the launch's
+    // own record of what it started (#3766).
+    if (good && !resumes) expect(listProcesses).toHaveBeenCalledTimes(8);
     // The process table is read only to decide whether the shell is idle; the launch script holds the foreground here.
     if (mode === "plain-shell") expect(result.ok ? [] : result.errors.join(" ")).toContain("not a proven idle shell");
     if (good) {

@@ -15,6 +15,7 @@ import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { HarnessLaunchResult, NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { ClaudeLauncherEvidence, ClaudeRestartIo } from "../src/domain/claude-restart-in-place.js";
+import type { ClaudeLaunchRecord } from "../src/domain/claude-launch-record.js";
 import type { OwnedSettingSelection } from "../src/domain/claude-restart-compose.js";
 
 const LSTART = "Mon Oct 12 21:00:00 2026";
@@ -72,6 +73,14 @@ interface WorldOptions {
   cwd?: { claude?: string; shell?: string };
   /** The target's version can't be read. */
   versionUnreadable?: boolean;
+  /** #3766 slice 03: what the running Claude's launch recorded (for the verified process unless `pid` says otherwise). */
+  launchRecord?: Partial<ClaudeLaunchRecord>;
+  /** What each launcher selects now (default: itself, not a script). */
+  launcherNow?: Record<string, { target: string; customScript: boolean } | null>;
+  /** Each file's `--version` now (default 2.1.300). */
+  versions?: Record<string, string | null>;
+  /** The target file is replaced between the plan's version read and the relaunch. */
+  targetReplacedAtLaunch?: boolean;
 }
 
 const dbs: Database.Database[] = [];
@@ -101,6 +110,11 @@ function world(options: WorldOptions = {}) {
     sessionRegistry.updateBinding(other.id, { attachmentType: "tmux", tmuxSession: "dev-other@r", tmuxPane: "%2" });
   }
   const session = sessionRegistry.registerSession(node.id, SEAT);
+  if (options.launchRecord) {
+    const verified = (options.shape ?? "shell_backed") === "shell_backed" ? (options.shim ? 201 : 200) : (options.shim ? 101 : 100);
+    sessionRegistry.recordClaudeLaunch(session.id, { pid: verified, startedAt: LSTART, launcher: CLAUDE, launcherHow: "`claude` looked up on its own PATH",
+      executable: CLAUDE, version: "2.1.300", by: "startup", recordedAt: "2026-10-12T19:00:00.000Z", ...options.launchRecord });
+  }
   sessionRegistry.updateStatus(session.id, "running");
   sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: SEAT, tmuxPane: "%1" });
   if (options.storedByRotation) {
@@ -225,10 +239,11 @@ function world(options: WorldOptions = {}) {
     readProcess: async (pid) => ({ cwd: pid === 100 && shape === "shell_backed" ? options.cwd?.shell ?? "/work" : options.cwd?.claude ?? "/work", exe: CLAUDE, env: {} }),
     readConfigDir: async (pid) => (pid === 600 ? "/home/u/.claude-seat" : undefined),
     captureLaunch: async () => ({ args: [...runningOptions], configDir: "/home/u/.claude-seat", warnings: [], dropped: [] }),
-    resolveLauncher: () => ({ launcher: CLAUDE, retained: false, target: CLAUDE, detail: "reconstructed from the running Claude", ...options.launcher }),
-    readVersion: async () => (options.versionUnreadable ? null : "2.1.300"),
+    resolveLauncher: async () => ({ launcher: CLAUDE, retained: false, target: CLAUDE, detail: "reconstructed from the running Claude", ...options.launcher }),
+    launcherTarget: (launcher) => (options.launcherNow && launcher in options.launcherNow ? options.launcherNow[launcher]! : { target: launcher, customScript: false }),
+    readVersion: async (executable) => (options.versionUnreadable ? null : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
     statFile: () => options.targetCtimeMs === null ? null
-      : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: 7, size: 100 },
+      : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: options.targetReplacedAtLaunch && relaunched ? 8 : 7, size: 100 },
     authReference: () => ({ label: authLabel, kind: "subscription_token" }),
   };
 
@@ -248,7 +263,8 @@ function world(options: WorldOptions = {}) {
     .get(session.id) as Record<string, string | null>;
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
-  return { db, eventBus, service, node, session, calls, builds, events, sessionRows, stored, top, resumeRow, runningAtDispatch,
+  const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
+  return { db, eventBus, service, node, session, calls, builds, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord,
     setAuth: (label: string) => { authLabel = label; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; } };
 }
@@ -273,7 +289,7 @@ describe("rig seat restart --keep-conversation, Claude: the plan", () => {
       versions: { runningBefore: { value: null }, target: { executable: CLAUDE, value: "2.1.300" } },
       launch: { cwd: "/work", model: "opus", permissionMode: "auto", options: ["--model", "--permission-mode"],
         configDir: { value: "/home/u/.claude-seat" }, auth: { reference: "team-sub", kind: "subscription_token" } },
-      change: { applies: true, unknown: [expect.stringContaining("launcher")] },
+      change: { applies: true, unknown: [expect.stringContaining("no version was recorded at its launch")] },
     });
     expect(plan.fingerprint).toMatch(/^[0-9a-f]{32}$/);
     expect(effects(w.calls)).toEqual([]);
@@ -357,46 +373,113 @@ describe("rig seat restart --keep-conversation, Claude: plan and fingerprint", (
 });
 
 describe("rig seat restart --keep-conversation, Claude: nothing to change", () => {
-  const retained = { launcher: CLAUDE, retained: true, target: CLAUDE, detail: "recorded at launch" };
-
-  it("conclusive: the retained launcher selects the very file running, unchanged since it started; no restart", async () => {
-    const w = world({ launcher: retained });
+  it("conclusive: the version recorded at the running Claude's launch is the target's; no restart", async () => {
+    const w = world({ launchRecord: {} });
     const result = await planThenRun(w);
-    expect(result).toMatchObject({ ok: true, outcome: "nothing_to_change", change: { applies: false, reasons: [], unknown: [] } });
+    expect(result).toMatchObject({ ok: true, outcome: "nothing_to_change", change: { applies: false, reasons: [], unknown: [] },
+      launcher: { launcher: CLAUDE, retained: true, detail: expect.stringContaining("recorded at this Claude's launch") },
+      versions: { runningBefore: { value: "2.1.300", detail: expect.stringContaining("read at this Claude's launch") }, target: { value: "2.1.300" } } });
     expect(effects(w.calls)).toEqual([]);
     expect(w.events()).toEqual([]);
   });
 
   it("--restart-anyway restarts a conclusive no-op", async () => {
-    const w = world({ launcher: retained });
+    const w = world({ launchRecord: {} });
     const result = await planThenRun(w, { restartAnyway: true });
     expect(result).toMatchObject({ ok: true, outcome: "restarted" });
     expect(w.events()[0]).toMatchObject({ type: "seat.restart_in_place_started", runtime: "claude-code", restartAnyway: true });
   });
 
   it.each([
-    ["the launcher isn't retained (slice 01's every seat)", { launcher: {} }],
-    ["the target file changed after the process started", { launcher: retained, targetCtimeMs: Date.parse(LATER) }],
-    ["the target file can't be read", { launcher: retained, targetCtimeMs: null }],
-  ] as const)("unknown is not equality: %s", async (_name, over) => {
+    ["no launch was recorded (a seat running before slice 03, or started outside OpenRig)", {}, "no version was recorded at its launch"],
+    ["the launch couldn't read its version", { launchRecord: { version: null } }, "it couldn't be read at its launch"],
+    ["the target's version can't be read now", { launchRecord: {}, versionUnreadable: true }, "the target's version"],
+    ["the record is another process's", { launchRecord: { pid: 4242 } }, "no version was recorded at its launch"],
+  ] as const)("unknown is not equality, and not an update: %s", async (_name, over, unknownText) => {
     const w = world(over as WorldOptions);
-    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
-    expect(plan).toMatchObject({ change: { applies: true, unknown: [expect.any(String)] } });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ change: { applies: true, reasons: [], unknown: [expect.stringContaining(unknownText)] } });
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
   });
 
-  it("another file selected is a reason, not an unknown", async () => {
-    const w = world({ launcher: { ...retained, target: "/opt/claude/2.1.301/claude" } });
-    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true }))
-      .toMatchObject({ change: { applies: true, reasons: [expect.stringContaining("another Claude file")], unknown: [] } });
-  });
-
   it("an owned setting to set is a reason to restart even when the version is conclusive", async () => {
-    const w = world({ launcher: retained, selection: { hookBridge: { on: false }, statusLine: { value: { type: "command", command: "x" } } } });
+    const w = world({ launchRecord: {}, selection: { hookBridge: { on: false }, statusLine: { value: { type: "command", command: "x" } } } });
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true }))
       .toMatchObject({ change: { applies: true, reasons: [expect.stringContaining("status_line")] } });
   });
 });
+
+describe("rig seat restart --keep-conversation, Claude: the installed version (#3766 slice 03)", () => {
+  const CLI = "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js";
+  const STABLE = "/home/u/.local/bin/claude";
+  const V300 = "/home/u/.local/share/claude/versions/2.1.300";
+  const V301 = "/home/u/.local/share/claude/versions/2.1.301";
+
+  it("npm replaced Claude in place (same file, new version): a version change; the replacement's version is recorded at its launch", async () => {
+    const w = world({ launchRecord: { executable: CLI }, launcherNow: { [CLAUDE]: { target: CLI, customScript: false } }, versions: { [CLI]: "2.1.301" } });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ change: { applies: true, reasons: [expect.stringContaining("Claude 2.1.300 → 2.1.301")], unknown: [] },
+      versions: { runningBefore: { value: "2.1.300" }, target: { executable: CLI, value: "2.1.301" } } });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "restarted", newProcess: { pid: 300 },
+      versions: { runningBefore: { value: "2.1.300" }, target: { value: "2.1.301" },
+        observedAfter: { value: "2.1.301", detail: expect.stringContaining("Recorded at its launch") } } });
+    expect(w.builds[0]!.executable).toBe(CLI);
+    expect(w.launchRecord()).toMatchObject({ pid: 300, startedAt: LATER, launcher: CLAUDE, executable: CLI, version: "2.1.301", by: "restart_in_place" });
+    const verify = await w.service.verifyRestartInPlace({ seatRef: SEAT }) as Record<string, any>;
+    expect(verify).toMatchObject({ versions: { target: "2.1.301", observedAfter: { value: "2.1.301" } } });
+  });
+
+  it("the native installer repointed its launcher while the old version still exists: the relaunch runs the new version, not the old file", async () => {
+    const w = world({ launchRecord: { launcher: STABLE, executable: V300 }, launcherNow: { [STABLE]: { target: V301, customScript: false } },
+      versions: { [V300]: "2.1.300", [V301]: "2.1.301" } });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ launcher: { launcher: STABLE, retained: true, target: V301 },
+      versions: { runningBefore: { value: "2.1.300" }, target: { executable: V301, value: "2.1.301" } },
+      change: { reasons: [expect.stringContaining("2.1.300 → 2.1.301")] } });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { value: "2.1.301" } } });
+    expect(w.builds[0]!.executable).toBe(V301);
+  });
+
+  it("a launcher reconstructed from the running Claude is named a reconstruction, and its version stays unknown", async () => {
+    const w = world({ launcher: { launcher: "/opt/b/claude", target: "/opt/b/claude", detail: "reconstructed now from the running Claude (`claude` looked up on its own PATH); OpenRig didn't record its launch, so this is a reconstruction" } });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ launcher: { launcher: "/opt/b/claude", retained: false, detail: expect.stringContaining("reconstruction") },
+      versions: { runningBefore: { value: null } }, change: { applies: true, reasons: [] } });
+    expect(w.builds).toEqual([]);
+  });
+
+  it("a custom wrapper that keeps its version: its choice is kept, nothing to change, and no update is claimed", async () => {
+    const WRAPPER = "/home/u/bin/claude";
+    const w = world({ launchRecord: { launcher: WRAPPER, executable: WRAPPER }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      versions: { [WRAPPER]: "2.1.300", [CLAUDE]: "2.1.301" } });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ launcher: { launcher: WRAPPER, target: WRAPPER, customScript: true, detail: expect.stringContaining("custom launcher script") },
+      versions: { runningBefore: { value: "2.1.300" }, target: { executable: WRAPPER, value: "2.1.300" } }, change: { applies: false, reasons: [] } });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "nothing_to_change" });
+    // Restarted anyway, it runs the wrapper, not a Claude behind it.
+    const anyway = await planThenRun(w, { restartAnyway: true });
+    expect(anyway).toMatchObject({ outcome: "restarted", versions: { observedAfter: { value: "2.1.300" } } });
+    expect(w.builds[0]!.executable).toBe(WRAPPER);
+  });
+
+  it("unreadable versions: no update is claimed before or after", async () => {
+    const w = world({ launchRecord: { version: null }, versionUnreadable: true });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "restarted", change: { reasons: [] },
+      versions: { runningBefore: { value: null }, target: { value: null }, observedAfter: { value: null, detail: expect.stringContaining("couldn't be read") } } });
+    expect(w.launchRecord()).toMatchObject({ pid: 300, version: null, by: "restart_in_place" });
+  });
+
+  it("a target replaced between its version read and the relaunch: its version isn't credited to the replacement", async () => {
+    const w = world({ launchRecord: {}, versions: { [CLAUDE]: "2.1.301" }, targetReplacedAtLaunch: true });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "restarted", versions: { target: { value: "2.1.301" },
+      observedAfter: { value: null, detail: expect.stringContaining("changed between reading its version and the launch") } } });
+    expect(w.launchRecord()).toMatchObject({ pid: 300, version: null });
+  });
+});
+
 
 describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --keep-conversation, Claude (%s)", (shape) => {
   it("stops Claude once and resumes the same conversation in the same pane, with the same occupant", async () => {

@@ -1,0 +1,100 @@
+// #3766 slice 03 — which launcher a Claude process went through, read from its own command line and PATH, against real
+// files: the daemon's own PATH never decides it.
+import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { isCustomLauncherScript, launcherTarget, parseClaudeLaunchRecord, resolveClaudeLauncher } from "../src/domain/claude-launch-record.js";
+import { reconstructedLauncher } from "../src/domain/claude-restart-in-place.js";
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+
+function tree() {
+  const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-claude-launcher-")));
+  roots.push(root);
+  const file = (path: string, body: string, mode = 0o755) => {
+    const at = nodePath.join(root, path);
+    fs.mkdirSync(nodePath.dirname(at), { recursive: true });
+    fs.writeFileSync(at, body, { mode });
+    return at;
+  };
+  const link = (path: string, to: string) => {
+    const at = nodePath.join(root, path);
+    fs.mkdirSync(nodePath.dirname(at), { recursive: true });
+    fs.symlinkSync(to, at);
+    return at;
+  };
+  return { root, file, link, at: (path: string) => nodePath.join(root, path) };
+}
+
+describe("resolveClaudeLauncher", () => {
+  it("several installations: the process's own PATH decides, not the daemon's", () => {
+    const t = tree();
+    const a = t.file("a/claude", "\x7fELF a");
+    const b = t.file("b/claude", "\x7fELF b");
+    const daemonPath = process.env.PATH;
+    process.env.PATH = `${nodePath.dirname(a)}:${daemonPath ?? ""}`;
+    try {
+      expect(resolveClaudeLauncher({ argv: ["claude", "--resume", "x"], env: { PATH: `${nodePath.dirname(b)}:${nodePath.dirname(a)}` }, cwd: t.root, executablePath: null }))
+        .toEqual({ launcher: b, how: "`claude` looked up on its own PATH" });
+    } finally { process.env.PATH = daemonPath; }
+  });
+
+  it("skips PATH entries without an executable claude, and resolves relative entries against the process's folder", () => {
+    const t = tree();
+    t.file("plain/claude", "not executable", 0o644);
+    t.file("dir/claude/.keep", "");
+    const rel = t.file("rel/claude", "\x7fELF rel");
+    expect(resolveClaudeLauncher({ argv: ["claude"], env: { PATH: `${t.at("plain")}:${t.at("dir")}:rel` }, cwd: t.root, executablePath: null }).launcher).toBe(rel);
+  });
+
+  it("npm: a script its runtime runs is the launcher", () => {
+    expect(resolveClaudeLauncher({ argv: ["node", "/opt/homebrew/bin/claude", "--resume", "x"], env: null, cwd: null, executablePath: "/opt/homebrew/bin/node" }))
+      .toMatchObject({ launcher: "/opt/homebrew/bin/claude" });
+  });
+
+  it("an absolute argv[0] is the launcher; without any, only the OS executable (named as such) or nothing", () => {
+    expect(resolveClaudeLauncher({ argv: ["/home/u/.local/bin/claude"], env: null, cwd: null, executablePath: "/x" }).launcher).toBe("/home/u/.local/bin/claude");
+    expect(resolveClaudeLauncher({ argv: ["claude"], env: { PATH: "/nonexistent" }, cwd: null, executablePath: "/v/2.1.300" }))
+      .toMatchObject({ launcher: "/v/2.1.300", how: expect.stringContaining("not a launcher") });
+    expect(resolveClaudeLauncher({ argv: ["claude"], env: null, cwd: null, executablePath: null }).launcher).toBeNull();
+  });
+});
+
+describe("a launcher's target and a custom script", () => {
+  it("a native launcher repointed at a new version, the old one still there: its target is the new version", () => {
+    const t = tree();
+    const v300 = t.file("versions/2.1.300", "\x7fELF 300");
+    const v301 = t.file("versions/2.1.301", "\x7fELF 301");
+    const stable = t.link("bin/claude", v300);
+    expect(launcherTarget(stable)).toBe(v300);
+    fs.unlinkSync(stable);
+    fs.symlinkSync(v301, stable);
+    expect(launcherTarget(stable)).toBe(v301);
+    expect(launcherTarget(t.at("bin/missing"))).toBeNull();
+  });
+
+  it("a custom wrapper script is custom; Claude itself and npm's cli.js aren't", () => {
+    const t = tree();
+    expect(isCustomLauncherScript(t.file("bin/claude", "#!/bin/sh\nexec /opt/claude/2.1.300 \"$@\"\n"))).toBe(true);
+    expect(isCustomLauncherScript(t.file("lib/@anthropic-ai/claude-code/cli.js", "#!/usr/bin/env node\n"))).toBe(false);
+    expect(isCustomLauncherScript(t.file("versions/2.1.301", "\x7fELF"))).toBe(false);
+  });
+
+  it("a reconstructed launcher says it is one, and is never retained", () => {
+    expect(reconstructedLauncher({ launcher: "/b/claude", how: "`claude` looked up on its own PATH" }, { target: "/b/claude", customScript: false }))
+      .toMatchObject({ launcher: "/b/claude", retained: false, target: "/b/claude", detail: expect.stringContaining("so this is a reconstruction") });
+    expect(reconstructedLauncher({ launcher: null, how: "nothing" }, null)).toMatchObject({ launcher: null, retained: false, target: null });
+  });
+});
+
+describe("parseClaudeLaunchRecord", () => {
+  it("reads a record, and refuses one that names no process", () => {
+    expect(parseClaudeLaunchRecord(JSON.stringify({ pid: 3, startedAt: "x", launcher: "/l", launcherHow: "h", executable: "/e", version: "2.1.300", by: "startup", recordedAt: "t" })))
+      .toEqual({ pid: 3, startedAt: "x", launcher: "/l", launcherHow: "h", executable: "/e", version: "2.1.300", by: "startup", recordedAt: "t" });
+    expect(parseClaudeLaunchRecord(JSON.stringify({ launcher: "/l" }))).toBeNull();
+    expect(parseClaudeLaunchRecord("not json")).toBeNull();
+    expect(parseClaudeLaunchRecord(null)).toBeNull();
+  });
+});
