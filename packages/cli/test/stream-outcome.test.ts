@@ -185,12 +185,19 @@ describe("what became of a stream observation", () => {
     expect(await streamOutcome(old, "S1")).toMatchObject({ stage: "unavailable" });
   });
 
-  it("rig stream show adds the outcome beside the item", async () => {
+  it.each([false, true])("rig stream show keeps the linked work outcome (reader request rejects: %s)", async (readerFailure) => {
     const logs: string[] = []; vi.spyOn(console, "log").mockImplementation(x => { logs.push(String(x)); });
     const fake = client({ "/api/stream/S1": { status: 200, data: { streamItemId: "S1", body: "obs" } }, [DISP]: disposition({}), "/api/queue/qitem-stream-S1": row("in-progress") });
+    if (readerFailure) {
+      const get = fake.get.getMockImplementation()!;
+      fake.get.mockImplementation(async url => {
+        if (url.endsWith("/actions")) throw new Error("reader actions timed out");
+        return get(url);
+      });
+    }
     const deps = { lifecycleDeps: {} as StreamDeps["lifecycleDeps"], clientFactory: () => fake } as unknown as StreamDeps;
     const program = createProgram({ streamDeps: deps }); program.exitOverride();
     await program.parseAsync(["node", "rig", "stream", "show", "S1", "--json"]);
-    expect(JSON.parse(logs.at(-1)!)).toMatchObject({ streamItemId: "S1", body: "obs", outcome: { stage: "work_open" } });
+    expect(JSON.parse(logs.at(-1)!)).toMatchObject({ streamItemId: "S1", body: "obs", outcome: { stage: "work_open", readers: "unavailable" } });
   });
 });

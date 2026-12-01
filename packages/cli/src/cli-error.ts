@@ -12,7 +12,7 @@
 // One class-fix at the entry, not per-command patches.
 import type { Command } from "commander";
 import { InvalidArgumentError } from "commander";
-import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "./client.js";
+import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError, requestMayHaveArrived } from "./client.js";
 import { blockedConnectionGuidance, isBlockedConnectionCode } from "./daemon-reachability.js";
 import { resetSenderSession } from "./sender-identity.js";
 
@@ -96,15 +96,19 @@ export interface RunProgramIo {
  * error thrown inside an action, so a human run would otherwise be SILENT).
  * Returns true when it handled `e`. A bad/slow response is NEVER rendered with
  * daemon-not-running language — the request was delivered; the outcome is unknown.
+ * JSON also carries a stable `code` and the `outcome` (#4101), so a script can tell a daemon that didn't answer in
+ * time from one it couldn't reach, and neither from an empty result; the prose and the exit status are unchanged.
  */
 export function renderDaemonTransportError(
   e: unknown,
   io: { out: (l: string) => void; err: (l: string) => void; json: boolean },
 ): boolean {
-  let parts: { fact: string; consequence: string; action: string; causeCode?: string } | undefined;
+  let parts: { code: string; outcome: "unknown" | "not_delivered"; fact: string; consequence: string; action: string; causeCode?: string } | undefined;
   // DaemonTimeoutError is a subclass of DaemonConnectionError — check it FIRST.
   if (e instanceof DaemonResponseError) {
     parts = {
+      code: "daemon_bad_response",
+      outcome: "unknown",
       fact: e.message,
       consequence: "The command's outcome is UNKNOWN — it may or may not have been applied.",
       action:
@@ -112,25 +116,36 @@ export function renderDaemonTransportError(
     };
   } else if (e instanceof DaemonTimeoutError) {
     parts = {
+      code: "daemon_timeout",
+      outcome: "unknown",
       fact: e.message,
       consequence: "The command's outcome is UNKNOWN — the daemon did not answer in time.",
       action:
         "Check the command's effect before any retry, then inspect daemon load with 'rig status' and the daemon logs if it remains slow. This is a slow response, not a stopped daemon.",
     };
   } else if (e instanceof DaemonConnectionError) {
-    const unknownWrite = e.writeOutcome === "unknown";
-    const reconcile = "Reconcile using the recovery ID before any retry. A lost connection does not prove the write failed.";
-    const delivery = unknownWrite
+    // A lost response does not prove nondelivery, even when a command did not annotate its write.
+    const write = e.writeOutcome === "unknown";
+    const unknownOutcome = write || requestMayHaveArrived(e);
+    // Only a write that annotated its outcome has a recovery ID to reconcile; any other request is checked by its effect.
+    const reconcile = write
+      ? "Reconcile using the recovery ID before any retry. A lost connection does not prove the write failed."
+      : "Then check the command's effect before repeating it; a read is safe to repeat.";
+    const delivery = write
       ? "The command's outcome is UNKNOWN — no usable response confirmed whether the write was applied."
-      : "The command was not delivered.";
+      : unknownOutcome
+        ? "The command's outcome is UNKNOWN — the connection was lost before a usable response, so the request may have reached the daemon."
+        : "The command was not delivered.";
     // #275: a connection this machine blocked (EPERM/EACCES) is not a stopped daemon.
     const blocked = isBlockedConnectionCode(e.causeCode) ? blockedConnectionGuidance(e.causeCode) : undefined;
     parts = {
+      code: blocked ? "daemon_connection_blocked" : unknownOutcome ? "daemon_connection_lost" : "daemon_unreachable",
+      outcome: unknownOutcome ? "unknown" : "not_delivered",
       fact: e.message,
       consequence: blocked ? `${delivery} ${blocked.consequence}` : delivery,
       action: blocked
-        ? (unknownWrite ? `${blocked.action} ${reconcile}` : blocked.action)
-        : unknownWrite
+        ? (unknownOutcome ? `${blocked.action} ${reconcile}` : blocked.action)
+        : unknownOutcome
           ? `Check 'rig daemon status' on the affected host; if it is down, start it with 'rig daemon start'. ${reconcile}`
           : "Confirm the daemon is reachable with 'rig daemon status'; if it is down, start it with 'rig up' or 'rig daemon start'.",
       ...(e.causeCode ? { causeCode: e.causeCode } : {}),
@@ -138,7 +153,9 @@ export function renderDaemonTransportError(
   }
   if (!parts) return false;
   if (io.json) {
-    io.out(JSON.stringify({ error: parts }));
+    // `message`, as in every other CLI error ({ ok, error: { code, message } }), so one reader covers them all.
+    const { code, outcome, ...rest } = parts;
+    io.out(JSON.stringify({ ok: false, error: { code, outcome, message: parts.fact, ...rest } }));
   } else {
     io.err(parts.fact);
     io.err(`  ${parts.consequence}`);
