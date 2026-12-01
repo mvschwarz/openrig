@@ -37,8 +37,8 @@ export const QUEUE_TRANSFER_COLUMNS = {
   // 037:59–71, 065:18
   mission_control_actions: ["action_id", "action_verb", "qitem_id", "actor_session", "acted_at", "before_state_json",
     "after_state_json", "reason", "annotation", "notify_attempted", "notify_result", "audit_notes_json", "identity_provenance"],
-  // 155:17–19,22–26
-  queue_erased_ids: ["qitem_id", "erased_at", "reason"],
+  // 155:17–19,22–26; 207 (#3269): an archive from before it reads as a NULL origin
+  queue_erased_ids: ["qitem_id", "erased_at", "reason", "origin_host_id"],
   queue_erased_rigs: ["rig_id", "rig_name", "members_digest", "verified_at", "completed_at"],
 } as const;
 

@@ -18,7 +18,7 @@ import { RETURN_ROUTE_NOT_CARRIED_TAG } from "../src/domain/return-route.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import {
-  ackStagedPulls, listStagedPulls, pullPayloadDigest, resolvePulledReference, stagePull, stagedPullGroups, type StagedPullPayload,
+  ackStagedPulls, listStagedPulls, pullPayloadDigest, recordItemOrigin, resolvePulledReference, stagePull, stagedPullGroups, type StagedPullPayload,
 } from "../src/domain/queue-pull.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -167,6 +167,35 @@ describe("a pulled replyTo maps through this entry's receipts", () => {
     const row = laptop.repo.getById(json.localQitemId)!;
     expect(row.replyTo ?? null).toBeNull();
     expect(row.tags).toContain("pull-reply-to-unresolved:qitem-same-id");
+  });
+
+  it("route: a reply to a parent erased here is delivered without the link; the parent's receipt still matches a retry", async () => {
+    const parent = await (await accept("dell", "qitem-parent-gone", { ...BASE, qitemId: "qitem-parent-gone" })).json() as { localQitemId: string };
+    await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: parent.localQitemId, action: "delete" }] } });
+    expect(laptop.repo.getById(parent.localQitemId)).toBeNull();
+    expect(resolvePulledReference(laptop.db, "qitem-parent-gone", "host-sender")).toBeNull();
+    expect(resolvePulledReference(laptop.db, parent.localQitemId, "host-sender")).toBeNull();
+    const res = await accept("dell", "qitem-reply-gone", { ...BASE, qitemId: "qitem-reply-gone", replyTo: "qitem-parent-gone" });
+    expect(res.status).toBe(200);
+    const reply = await res.json() as { outcome: string; localQitemId: string };
+    expect(reply.outcome).toBe("accepted");
+    const row = laptop.repo.getById(reply.localQitemId)!;
+    expect(row.replyTo ?? null).toBeNull();
+    expect(row.tags).toContain("pull-reply-to-unresolved:qitem-parent-gone");
+    const retry = await (await accept("dell", "qitem-parent-gone", { ...BASE, qitemId: "qitem-parent-gone" })).json() as { outcome: string; localQitemId: string };
+    expect(retry).toMatchObject({ outcome: "already-accepted", localQitemId: parent.localQitemId });
+  });
+});
+
+// #3269 (CodeRabbit 4752473407): a JSON root that isn't an object is invalid input on both pull write routes.
+describe("pull routes refuse a request body that isn't a JSON object", () => {
+  it.each([["null", "null"], ["a list", "[]"], ["a number", "7"]])("%s: 400 pull_body_invalid on accept and ack", async (_label, text) => {
+    for (const [path, side, host] of [["/api/queue/pull/accept", "laptop", "host-laptop"], ["/api/queue/pull/v2/ack", "sender", "host-sender"]] as const) {
+      const app = side === "laptop" ? laptop.app : sender.app;
+      const res = await as(host, () => app.request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: text }, LOCAL));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: "pull_body_invalid" });
+    }
   });
 });
 
@@ -508,10 +537,20 @@ describe("one item across push and pull: identity is the sending daemon and its 
       ["a qualified source", "orch@rig-a@host-sender"],
       ["a bare source", "orch"],
       ["a source naming a third host", "orch@rig-a@host-third"],
-    ])("pulled, then pushed by the same sender with %s: refused before anything is written, one row", async (_label, source) => {
-      const pulled = await outcome(await acceptFrom("dell", "qitem-same-3", { ...BASE, sourceSession: source, qitemId: "qitem-same-3" }, "host-sender"));
+    ])("pulled, then pushed by the same sender with %s: the push resolves to the pulled item, one row", async (_label, source) => {
+      // The sender's staged copy and its later push are the same create: the same body and provenance.
+      const pulled = await outcome(await acceptFrom("dell", "qitem-same-3", { ...PUSHED, sourceSession: source, qitemId: "qitem-same-3" }, "host-sender"));
       expect(pulled.outcome).toBe("accepted");
       const late = await push("qitem-same-3", { sourceSession: source }, "host-sender");
+      expect(late.status).toBe(201);
+      expect(late.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      expect(await late.json()).toMatchObject({ qitemId: pulled.localQitemId, senderQitemId: "qitem-same-3" });
+      expect(rows()).toBe(1);
+    });
+
+    it("pulled, then pushed by the same sender with another payload: a conflict, refused before anything is written, one row", async () => {
+      const pulled = await outcome(await acceptFrom("dell", "qitem-same-7", { ...PUSHED, qitemId: "qitem-same-7" }, "host-sender"));
+      const late = await push("qitem-same-7", { body: "other work" }, "host-sender");
       expect(late.status).toBe(409);
       expect(await late.json()).toMatchObject({ error: "pull_receipt_conflict", localQitemId: pulled.localQitemId });
       expect(rows()).toBe(1);
@@ -545,7 +584,7 @@ describe("one item across push and pull: identity is the sending daemon and its 
     it("pushed by one daemon, then pulled from another: the pulled item is its own row, nothing reported", async () => {
       // Equal id, payload and displayed source: only the sending daemon differs.
       expect((await push("qitem-ind-1", {}, "host-elsewhere")).status).toBe(201);
-      const pulled = await outcome(await acceptFrom("dell", "qitem-ind-1", { ...BASE, qitemId: "qitem-ind-1" }, "host-sender"));
+      const pulled = await outcome(await acceptFrom("dell", "qitem-ind-1", { ...PUSHED, qitemId: "qitem-ind-1" }, "host-sender"));
       expect(pulled.outcome).toBe("accepted");
       expect(pulled.localQitemId).not.toBe("qitem-ind-1");
       expect(pulled.possibleDuplicateOf).toBeUndefined();
@@ -553,7 +592,8 @@ describe("one item across push and pull: identity is the sending daemon and its 
     });
 
     it("pulled from one daemon, then pushed by another: the push keeps its id, nothing reported", async () => {
-      expect((await outcome(await acceptFrom("dell", "qitem-ind-2", { ...BASE, qitemId: "qitem-ind-2" }, "host-sender"))).outcome).toBe("accepted");
+      // Equal id, payload and displayed source: only the sending daemon differs.
+      expect((await outcome(await acceptFrom("dell", "qitem-ind-2", { ...PUSHED, qitemId: "qitem-ind-2" }, "host-sender"))).outcome).toBe("accepted");
       const res = await push("qitem-ind-2", {}, "host-elsewhere");
       expect(res.status).toBe(201);
       expect(await advisoryCodes(res)).not.toContain("possible_duplicate");
@@ -572,48 +612,281 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(rows()).toBe(4);
     });
 
-    // A pushed row keeps its sender's id as its own, so a second sender's push under that id can't be another row: it is
-    // refused, never absorbed into the first sender's row.
+    // #3269, maintainer item 1: independent senders' work both arrives. A pushed row keeps its sender's id; a second
+    // sender's push under that id moves to a new local id here, recorded with a receipt, and the answer says so.
+    const arrivedBeside = async (res: Response, senderId: string, code: "qitem_id_reassigned" | "possible_duplicate") => {
+      expect(res.status).toBe(201);
+      expect(res.headers.get("X-OpenRig-Queue-Created")).toBe("1");
+      const json = await res.json() as { qitemId: string; senderQitemId?: string; advisories?: Array<{ code: string; message: string }> };
+      expect(json.qitemId).not.toBe(senderId);
+      expect(json.senderQitemId).toBe(senderId);
+      expect(json.advisories?.map((a) => a.code)).toContain(code);
+      return json.qitemId;
+    };
     it.each([
       ["with equal content", {}],
       ["with other endpoints", { destinationSession: "qa@rig-b" }],
-    ])("two senders push one id %s: the second is refused (qitem_id_held), the first row unchanged", async (_label, change) => {
+    ])("two senders push one id %s: both arrive, the second under its own id here, the first row unchanged", async (_label, change) => {
       expect((await push("qitem-held-1")).status).toBe(201);
       const before = laptop.repo.getById("qitem-held-1");
-      const second = await push("qitem-held-1", change, "host-elsewhere");
-      expect(second.status).toBe(409);
-      expect(await second.json()).toMatchObject({ error: "qitem_id_held" });
+      const second = await arrivedBeside(await push("qitem-held-1", change, "host-elsewhere"), "qitem-held-1", "qitem_id_reassigned");
       expect(laptop.repo.getById("qitem-held-1")).toEqual(before);
       expect(laptop.db.prepare("SELECT sender_host_id FROM queue_item_origins WHERE qitem_id = 'qitem-held-1'").get()).toEqual({ sender_host_id: "host-sender" });
-      expect(rows()).toBe(1);
+      expect(laptop.db.prepare("SELECT local_qitem_id, sender_entry, sender_host_id FROM queue_pull_receipts WHERE remote_qitem_id = 'qitem-held-1'").all())
+        .toEqual([{ local_qitem_id: second, sender_entry: "", sender_host_id: "host-elsewhere" }]);
+      expect(rows()).toBe(2);
+      // Each sender's retry finds its own item: one item each.
+      const retry = await push("qitem-held-1", change, "host-elsewhere");
+      expect(retry.status).toBe(201);
+      expect(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      expect(await retry.json()).toMatchObject({ qitemId: second, senderQitemId: "qitem-held-1" });
+      const firstRetry = await push("qitem-held-1");
+      expect(await firstRetry.json()).toMatchObject({ qitemId: "qitem-held-1" });
+      expect(rows()).toBe(2);
     });
 
     it.each([
-      ["a push with no relay after a known sender's push", async () => { expect((await push("qitem-held-2")).status).toBe(201); return push("qitem-held-2", {}, null); }],
-      ["a proven local create after a push", async () => { expect((await push("qitem-held-2")).status).toBe(201); return localCreate("qitem-held-2", { "X-OpenRig-Session": "orch@rig-a" }); }],
-      ["a push relayed under this host's own id after a proven local create", async () => {
+      ["a push with no relay after a known sender's push", "possible_duplicate" as const,
+        async () => { expect((await push("qitem-held-2")).status).toBe(201); return push("qitem-held-2", {}, null); }],
+      ["a proven local create after a push", "qitem_id_reassigned" as const,
+        async () => { expect((await push("qitem-held-2")).status).toBe(201); return localCreate("qitem-held-2", { "X-OpenRig-Session": "orch@rig-a" }); }],
+      ["a push relayed under this host's own id after a proven local create", "qitem_id_reassigned" as const, async () => {
         expect((await localCreate("qitem-held-2", { "X-OpenRig-Session": "orch@rig-a" })).status).toBe(201);
         return push("qitem-held-2", { sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "other work" }, "host-laptop");
       }],
-    ])("%s under the same id: refused, one row", async (_label, run) => {
-      const res = await run();
+    ])("%s under the same id: both arrive, two rows", async (_label, code, run) => {
+      await arrivedBeside(await run(), "qitem-held-2", code);
+      expect(rows()).toBe(2);
+    });
+
+    it("a caller on this machine whose sender isn't proven keeps today's rule: refused against a row with a recorded sender", async () => {
+      expect((await push("qitem-held-3")).status).toBe(201);
+      // No session header and no relay, from a loopback peer: this host's own caller (the MCP HTTP adapter, say).
+      const res = await localCreate("qitem-held-3", {});
       expect(res.status).toBe(409);
       expect(await res.json()).toMatchObject({ error: "qitem_id_held" });
       expect(rows()).toBe(1);
+    });
+
+    describe("a sender's item moved to its own id here: read-back, by-id paths and links", () => {
+      const reassigned = async (id: string) => {
+        expect((await push(id)).status).toBe(201);
+        const res = await push(id, {}, "host-elsewhere");
+        return ((await res.json()) as { qitemId: string }).qitemId;
+      };
+      const get = (path: string) => as("host-laptop", () => laptop.app.request(path, {}, LOCAL));
+
+      it("by-sender read-back answers each sender's own item; another sender or none is a 404", async () => {
+        const second = await reassigned("qitem-rb-1");
+        expect(await (await get("/api/queue/by-sender/qitem-rb-1?sender=host-elsewhere")).json()).toMatchObject({ qitemId: second, senderQitemId: "qitem-rb-1" });
+        expect(await (await get("/api/queue/by-sender/qitem-rb-1?sender=host-sender")).json()).toMatchObject({ qitemId: "qitem-rb-1", senderQitemId: "qitem-rb-1" });
+        expect((await get("/api/queue/by-sender/qitem-rb-1?sender=host-third")).status).toBe(404);
+        expect((await get("/api/queue/by-sender/qitem-rb-1")).status).toBe(400);
+      });
+
+      it("show with the sender names its own item; update with the sender is refused and names it, nothing changed", async () => {
+        const second = await reassigned("qitem-rb-2");
+        const shown = await (await get("/api/queue/qitem-rb-2?sender=host-elsewhere")).json() as { qitemId: string; senderLocalQitemId?: string; advisories?: Array<{ code: string }> };
+        expect(shown).toMatchObject({ qitemId: "qitem-rb-2", senderLocalQitemId: second });
+        expect(shown.advisories?.map((a) => a.code)).toContain("qitem_id_reassigned");
+        const before = laptop.repo.getById("qitem-rb-2");
+        const update = await as("host-laptop", () => laptop.app.request("/api/queue/qitem-rb-2/update?sender=host-elsewhere", {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
+          body: JSON.stringify({ actorSession: "dev@rig-b", state: "done", closureReason: "no-follow-on" }),
+        }, LOCAL));
+        expect(update.status).toBe(409);
+        expect(await update.json()).toMatchObject({ error: "qitem_id_reassigned", localQitemId: second });
+        expect(laptop.repo.getById("qitem-rb-2")).toEqual(before);
+        // The first sender's own row takes its update.
+        const own = await as("host-laptop", () => laptop.app.request("/api/queue/qitem-rb-2/update?sender=host-sender", {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
+          body: JSON.stringify({ actorSession: "dev@rig-b", transitionNote: "seen" }),
+        }, LOCAL));
+        expect(own.status).toBe(200);
+      });
+
+      it("a lineage id from that sender maps to its own item; a reply to its item erased here is delivered without the link, named", async () => {
+        const second = await reassigned("qitem-rb-3");
+        const child = await push("qitem-rb-child", { chainOfRecord: ["qitem-rb-3", "qitem-other"] }, "host-elsewhere");
+        expect(child.status).toBe(201);
+        expect(await child.json()).toMatchObject({ chainOfRecord: [second, "qitem-other"] });
+        // The first sender's lineage id is its own row under that id.
+        expect(await (await push("qitem-rb-child-2", { chainOfRecord: ["qitem-rb-3"] })).json()).toMatchObject({ chainOfRecord: ["qitem-rb-3"] });
+        await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: second, action: "delete" }] } });
+        // Never read as the other sender's row that holds the id here.
+        const orphan = await push("qitem-rb-reply", { replyTo: "qitem-rb-3" }, "host-elsewhere");
+        expect(orphan.status).toBe(201);
+        const json = await orphan.json() as { replyTo?: string | null; tags: string[] };
+        expect(json.replyTo ?? null).toBeNull();
+        expect(json.tags).toContain("reply-to-unresolved:qitem-rb-3");
+      });
+
+      it("a lineage id whose moved item is gone here keeps naming that item, never the other row under the sender's id", async () => {
+        const second = await reassigned("qitem-ch-1");
+        await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: second, action: "delete" }] } });
+        const child = await push("qitem-ch-child", { chainOfRecord: ["qitem-ch-1"] }, "host-elsewhere");
+        expect(await child.json()).toMatchObject({ chainOfRecord: [second] });
+      });
+
+      it("a retry of a moved item whose work was erased here is refused (qitem_erased); nothing is made again", async () => {
+        const second = await reassigned("qitem-rb-4");
+        await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: second, action: "delete" }] } });
+        const retry = await push("qitem-rb-4", {}, "host-elsewhere");
+        expect(retry.status).toBe(409);
+        expect(await retry.json()).toMatchObject({ error: "qitem_erased", localQitemId: second });
+        expect(rows()).toBe(1);
+      });
+
+      it("an id erased here from another known sender: this sender's push arrives under its own id; the origin's own is refused", async () => {
+        laptop.db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id) VALUES ('qitem-rb-5', '2026-12-01T00:00:00Z', 'test', 'host-sender')").run();
+        expect((await push("qitem-rb-5")).status).toBe(409);
+        await arrivedBeside(await push("qitem-rb-5", {}, "host-elsewhere"), "qitem-rb-5", "qitem_id_reassigned");
+        const unknown = await push("qitem-rb-5", {}, null);
+        expect(unknown.status).toBe(409);
+        expect(await unknown.json()).toMatchObject({ error: "qitem_erased", message: expect.stringContaining("erased id, unknown origin") });
+        expect(rows()).toBe(1);
+      });
+    });
+
+    // #3269 round 1 fixes.
+    it("a scrubbed row under the id that may be the same work isn't stored again under a new id (unknown or unrecorded sender)", async () => {
+      await laptop.repo.create({ qitemId: "qitem-scr-1", ...PUSHED });
+      await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: "qitem-scr-1", action: "scrub" }] } });
+      for (const relay of [null, "host-sender"] as const) {
+        const res = await push("qitem-scr-1", {}, relay);
+        expect(res.status).toBe(409);
+        expect(await res.json()).toMatchObject({ error: "qitem_erased", localQitemId: "qitem-scr-1" });
+      }
+      expect(rows()).toBe(1);
+    });
+
+    it("a proven local create's retry finds its own row, not a relayed item under the same id that moved to a receipt", async () => {
+      expect((await localCreate("qitem-sh-1", { "X-OpenRig-Session": "orch@rig-a" })).status).toBe(201);
+      const relayed = await push("qitem-sh-1", { sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "other work" }, "host-laptop");
+      const moved = ((await relayed.json()) as { qitemId: string }).qitemId;
+      expect(moved).not.toBe("qitem-sh-1");
+      const local = await localCreate("qitem-sh-1", { "X-OpenRig-Session": "orch@rig-a" });
+      expect(local.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      expect(await local.json()).toMatchObject({ qitemId: "qitem-sh-1" });
+      const relayRetry = await push("qitem-sh-1", { sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "other work" }, "host-laptop");
+      expect(await relayRetry.json()).toMatchObject({ qitemId: moved });
+      expect(rows()).toBe(2);
+    });
+
+    it("a create marked origin-unknown never takes the local retry rule, even against a local row with no recorded sender", async () => {
+      await laptop.repo.create({ qitemId: "qitem-ou-2", sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "local work", nudge: false });
+      const res = await localCreate("qitem-ou-2", { "X-OpenRig-Session": "orch@rig-a", "X-OpenRig-Origin-Unknown": "true" });
+      await arrivedBeside(res, "qitem-ou-2", "possible_duplicate");
+      expect(rows()).toBe(2);
+    });
+
+    it("by sender, this host's two items under one id (a local create and a relayed one) are never taken for each other", async () => {
+      expect((await localCreate("qitem-amb-1", { "X-OpenRig-Session": "orch@rig-a" })).status).toBe(201);
+      const relayed = await push("qitem-amb-1", { sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "other work" }, "host-laptop");
+      const moved = ((await relayed.json()) as { qitemId: string }).qitemId;
+      const read = await as("host-laptop", () => laptop.app.request("/api/queue/by-sender/qitem-amb-1?sender=host-laptop", {}, LOCAL));
+      expect(read.status).toBe(409);
+      expect(await read.json()).toMatchObject({ error: "sender_item_ambiguous", localQitemIds: ["qitem-amb-1", moved] });
+      const before = laptop.repo.getById("qitem-amb-1");
+      const update = await as("host-laptop", () => laptop.app.request("/api/queue/qitem-amb-1/update?sender=host-laptop", {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
+        body: JSON.stringify({ actorSession: "dev@rig-b", state: "done", closureReason: "no-follow-on" }),
+      }, LOCAL));
+      expect(update.status).toBe(409);
+      expect(await update.json()).toMatchObject({ error: "sender_item_ambiguous" });
+      expect(laptop.repo.getById("qitem-amb-1")).toEqual(before);
+    });
+
+    it("an update from a caller whose sender reports no host id is refused when items arrived under that id elsewhere", async () => {
+      expect((await push("qitem-su-1")).status).toBe(201);
+      const moved = ((await (await push("qitem-su-1", {}, null)).json()) as { qitemId: string }).qitemId;
+      const update = (id: string) => as("host-laptop", () => laptop.app.request(`/api/queue/${id}/update?senderUnknown=1`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
+        body: JSON.stringify({ actorSession: "dev@rig-b", transitionNote: "seen" }),
+      }, LOCAL));
+      const refused = await update("qitem-su-1");
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ error: "qitem_id_ambiguous", localQitemIds: ["qitem-su-1", moved] });
+      // An id no item arrived under elsewhere is unambiguous.
+      expect((await update(moved)).status).toBe(200);
+    });
+
+    it("a create over a loopback tunnel whose session names another host is never this host's own create", async () => {
+      expect((await localCreate("qitem-tun-1", { "X-OpenRig-Session": "orch@rig-a" })).status).toBe(201);
+      const res = await localCreate("qitem-tun-1", { "X-OpenRig-Session": "orch@rig-a@host-other" });
+      const moved = await arrivedBeside(res, "qitem-tun-1", "possible_duplicate");
+      // Its sender is unknown here: no origin is recorded for it, never this host.
+      expect(laptop.db.prepare("SELECT sender_host_id FROM queue_item_origins WHERE qitem_id = ?").get(moved)).toBeUndefined();
+      expect(rows()).toBe(2);
+    });
+
+    // #3269 (advisor-lead, round 4): a by-id write goes to an item only on proof that it is the caller's own, with no
+    // other candidate: an item of unknown origin under the id may be the caller's own create, sent without a sender.
+    it("a by-id write is refused, naming every candidate, while an item of unknown origin arrived under the id; even its holder's", async () => {
+      expect((await push("qitem-wb-1")).status).toBe(201);
+      // The same host's later create under the id, marked origin-unknown: moved, with no sender recorded.
+      const moved = ((await (await push("qitem-wb-1", { body: "later work" }, null)).json()) as { qitemId: string }).qitemId;
+      const update = (query: string) => as("host-laptop", () => laptop.app.request(`/api/queue/qitem-wb-1/update?${query}`, {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
+        body: JSON.stringify({ actorSession: "dev@rig-b", state: "done", closureReason: "no-follow-on" }),
+      }, LOCAL));
+      const before = laptop.repo.getById("qitem-wb-1");
+      for (const query of ["sender=host-elsewhere", "sender=host-sender", "senderUnknown=1"]) {
+        const refused = await update(query);
+        expect(refused.status).toBe(409);
+        expect(((await refused.json()) as { localQitemIds: string[] }).localQitemIds.sort()).toEqual(["qitem-wb-1", moved].sort());
+      }
+      expect(laptop.repo.getById("qitem-wb-1")).toEqual(before);
+    });
+
+    it("a by-id write from a sender with no item under the id goes ahead when nothing arrived under it, as on main", async () => {
+      expect((await push("qitem-wb-3")).status).toBe(201);
+      for (const query of ["sender=host-elsewhere", "senderUnknown=1"]) {
+        const update = await as("host-laptop", () => laptop.app.request(`/api/queue/qitem-wb-3/update?${query}`, {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
+          body: JSON.stringify({ actorSession: "dev@rig-b", transitionNote: `seen by ${query}` }),
+        }, LOCAL));
+        expect(update.status).toBe(200);
+      }
+    });
+
+    it("a by-id write from the item's own sender goes ahead when no other item arrived under the id", async () => {
+      expect((await push("qitem-wb-2")).status).toBe(201);
+      const update = await as("host-laptop", () => laptop.app.request("/api/queue/qitem-wb-2/update?sender=host-sender", {
+        method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
+        body: JSON.stringify({ actorSession: "dev@rig-b", transitionNote: "seen" }),
+      }, LOCAL));
+      expect(update.status).toBe(200);
+    });
+
+    it("show by sender names both of this host's items under one id, never one as the other's", async () => {
+      expect((await localCreate("qitem-amb-2", { "X-OpenRig-Session": "orch@rig-a" })).status).toBe(201);
+      const moved = ((await (await push("qitem-amb-2", { sourceSession: "orch@rig-a", destinationSession: "dev@rig-b", body: "other work" }, "host-laptop")).json()) as { qitemId: string }).qitemId;
+      const shown = await (await as("host-laptop", () => laptop.app.request("/api/queue/qitem-amb-2?sender=host-laptop", {}, LOCAL))).json() as Record<string, unknown>;
+      expect(shown).toMatchObject({ qitemId: "qitem-amb-2", senderLocalQitemIds: ["qitem-amb-2", moved] });
+      expect(shown.senderLocalQitemId).toBeUndefined();
+      expect((shown.advisories as Array<{ code: string }>).map((a) => a.code)).toContain("sender_item_ambiguous");
+    });
+
+    it("a create marked origin-unknown is never this host's own caller, even from loopback: both arrive", async () => {
+      expect((await push("qitem-ou-1")).status).toBe(201);
+      const res = await localCreate("qitem-ou-1", { "X-OpenRig-Session": "orch@rig-a", "X-OpenRig-Origin-Unknown": "true" });
+      await arrivedBeside(res, "qitem-ou-1", "possible_duplicate");
+      expect(rows()).toBe(2);
     });
 
     // A row with no recorded sender may be this daemon's own (made through its own paths, or a local create from before
     // senders were recorded) or a legacy pushed row: nothing recorded tells them apart. Each path into such a row:
     describe("a row with no recorded sender (a local row or a legacy pushed row, which can't be told apart)", () => {
       const legacy = (qitemId: string) => laptop.repo.create({ qitemId, ...PUSHED });
-      it("a known sender's push into it: refused (qitem_id_held), the row unchanged", async () => {
+      it("a known sender's push into it: both arrive, the push reported as a possible duplicate of it", async () => {
         await legacy("qitem-nosender-1");
         const before = laptop.repo.getById("qitem-nosender-1");
         const res = await push("qitem-nosender-1");
-        expect(res.status).toBe(409);
-        expect(await res.json()).toMatchObject({ error: "qitem_id_held" });
+        const json = await (async () => { const id = await arrivedBeside(res.clone(), "qitem-nosender-1", "possible_duplicate"); return { id, body: await res.json() as { advisories: Array<{ code: string; message: string }> } }; })();
+        expect(json.body.advisories.find((a) => a.code === "possible_duplicate")!.message).toContain("qitem-nosender-1");
         expect(laptop.repo.getById("qitem-nosender-1")).toEqual(before);
-        expect(rows()).toBe(1);
+        expect(rows()).toBe(2);
       });
       // Only a proven local create is this host's own: a relay that names this host's id is still a relay.
       it.each([
@@ -622,24 +895,27 @@ describe("one item across push and pull: identity is the sending daemon and its 
           method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "orch@rig-a@host-sender", "X-OpenRig-Relay": "host-laptop", "X-OpenRig-Provenance": "transport:v1" },
           body: JSON.stringify({ ...BASE, qitemId: "qitem-nosender-5" }),
         }, LOCAL))],
-      ])("%s into it: refused (qitem_id_held), the row unchanged", async (_label, run) => {
+      ])("%s into it: both arrive, reported as a possible duplicate, the row unchanged", async (_label, run) => {
         await legacy("qitem-nosender-5");
         const before = laptop.repo.getById("qitem-nosender-5");
-        const res = await run();
-        expect(res.status).toBe(409);
-        expect(await res.json()).toMatchObject({ error: "qitem_id_held" });
+        await arrivedBeside(await run(), "qitem-nosender-5", "possible_duplicate");
         expect(laptop.repo.getById("qitem-nosender-5")).toEqual(before);
-        expect(rows()).toBe(1);
+        expect(rows()).toBe(2);
       });
 
-      it("a push with no relay (unknown sender) into it: the ordinary retry answer, the existing row returned, one row", async () => {
+      it("a push with no relay (unknown sender) into it: both arrive, reported as a possible duplicate, never absorbed", async () => {
         await legacy("qitem-nosender-2");
         const before = laptop.repo.getById("qitem-nosender-2");
-        const res = await push("qitem-nosender-2", {}, null);
-        expect(res.status).toBe(201);
-        expect(await res.json()).toMatchObject({ qitemId: "qitem-nosender-2" });
+        const second = await arrivedBeside(await push("qitem-nosender-2", {}, null), "qitem-nosender-2", "possible_duplicate");
         expect(laptop.repo.getById("qitem-nosender-2")).toEqual(before);
-        expect(rows()).toBe(1);
+        // An unknown sender's receipt has no sender: a later item with this id finds it as a possible duplicate.
+        expect(laptop.db.prepare("SELECT local_qitem_id, sender_host_id FROM queue_pull_receipts WHERE remote_qitem_id = 'qitem-nosender-2'").all())
+          .toEqual([{ local_qitem_id: second, sender_host_id: null }]);
+        const third = await push("qitem-nosender-2", {}, null);
+        const json = await third.json() as { qitemId: string; advisories: Array<{ code: string; message: string }> };
+        expect(json.qitemId).not.toBe(second);
+        expect(json.advisories.find((a) => a.code === "possible_duplicate")!.message).toContain(second);
+        expect(rows()).toBe(3);
       });
       it("a pull of the same id from a known sender: delivered as its own row and reported as a possible duplicate", async () => {
         await legacy("qitem-nosender-3");
@@ -851,19 +1127,22 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(rows()).toBe(1);
     });
 
-    it("a pushed row erased here: its recorded sender goes with it, and a pull of the id from any sender is a conflict (the marker keeps no origin)", async () => {
+    it("a pushed row erased here: its marker keeps its sender, whose pull of the id is a conflict; another sender's arrives", async () => {
       expect((await push("qitem-e2")).status).toBe(201);
       expect(laptop.db.prepare("SELECT sender_host_id FROM queue_item_origins WHERE qitem_id = 'qitem-e2'").get()).toEqual({ sender_host_id: "host-sender" });
       const report = await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: "qitem-e2", action: "delete" }] } });
       expect(report.error).toBeUndefined();
       expect(laptop.db.prepare("SELECT 1 FROM queue_item_origins WHERE qitem_id = 'qitem-e2'").get()).toBeUndefined();
-      for (const sender of ["host-sender", "host-new"]) {
-        const res = await acceptFrom("dell", "qitem-e2", { ...BASE, qitemId: "qitem-e2" }, sender);
-        expect(res.status).toBe(409);
-        expect(await outcome(res)).toMatchObject({ outcome: "conflict", message: expect.stringMatching(/erased/) });
-      }
+      expect(laptop.db.prepare("SELECT origin_host_id FROM queue_erased_ids WHERE qitem_id = 'qitem-e2'").get()).toEqual({ origin_host_id: "host-sender" });
+      const same = await acceptFrom("dell", "qitem-e2", { ...BASE, qitemId: "qitem-e2" }, "host-sender");
+      expect(same.status).toBe(409);
+      expect(await outcome(same)).toMatchObject({ outcome: "conflict", message: expect.stringMatching(/from this sender was erased/) });
       expect(rows()).toBe(0);
       expect(receipts()).toBe(0);
+      const other = await outcome(await acceptFrom("dell", "qitem-e2", { ...BASE, qitemId: "qitem-e2" }, "host-new"));
+      expect(other.outcome).toBe("accepted");
+      expect(other.localQitemId).not.toBe("qitem-e2");
+      expect(rows()).toBe(1);
     });
 
     it("by push, for comparison: the same erased id is refused (qitem_erased)", async () => {
@@ -899,6 +1178,39 @@ describe("erasure of a staged pull item", () => {
     // A retried create with the same id isn't staged again.
     expect(() => staged("qitem-x1")).toThrow(/erased/);
     expect(stagedCount("qitem-x1")).toBe(0);
+  });
+
+  it("an id named both plainly and as a staged-pull record is planned once, in a dry run and an apply", async () => {
+    staged("qitem-x7");
+    const both = (apply: boolean) => eraseQueue(sender.db, { apply, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [
+      { qitemId: "qitem-x7", action: "delete" }, { qitemId: "qitem-x7", action: "delete", record: "staged-pull" }] } });
+    const once = [{ qitemId: "qitem-x7", action: "delete", state: "staged-pull", record: "staged-pull" }];
+    const dry = await both(false);
+    expect(dry.qitems).toEqual(once);
+    expect(dry.alreadyAbsent).toEqual([]);
+    expect(stagedCount("qitem-x7")).toBe(1);
+    const applied = await both(true);
+    expect(applied.error).toBeUndefined();
+    expect(applied.qitems).toEqual(once);
+    expect(applied.alreadyAbsent).toEqual([]);
+    expect(stagedCount("qitem-x7")).toBe(0);
+    expect(sender.db.prepare("SELECT 1 FROM queue_erased_ids WHERE qitem_id = 'qitem-x7'").get()).toBeTruthy();
+    // A retry finds nothing left: the id is already absent, once.
+    expect((await both(true)).alreadyAbsent).toEqual(["qitem-x7"]);
+  });
+
+  it("a row gone before its batch whose staged item this run removed is reported removed, not also already absent", async () => {
+    staged("qitem-x8");
+    // An internal create doesn't check staging, so the id is both a row and a staged item here.
+    await sender.repo.create({ qitemId: "qitem-x8", sourceSession: "x@y", destinationSession: "dev@rig-b", body: "row words", nudge: false });
+    const run = erase("qitem-x8", "delete");
+    // Selection has run; the row goes before its batch.
+    sender.db.prepare("DELETE FROM queue_items WHERE qitem_id = 'qitem-x8'").run();
+    const report = await run;
+    expect(report.error).toBeUndefined();
+    expect(report.qitems).toEqual([{ qitemId: "qitem-x8", action: "delete", state: "staged-pull", record: "staged-pull" }]);
+    expect(report.alreadyAbsent).toEqual([]);
+    expect(stagedCount("qitem-x8")).toBe(0);
   });
 
   it("a dry run reports the staged item it would erase and removes nothing", async () => {
@@ -1176,5 +1488,186 @@ describe("erasure of a staged pull item", () => {
     }, LOCAL));
     expect(ok.status).toBe(202);
     expect(stagedCount("qitem-park")).toBe(1);
+  });
+});
+
+// #3269, maintainer item 7 (2(a)): an erased-id marker keeps the host id of the daemon that sent the erased work.
+describe("an erased-id marker's origin", () => {
+  const origin = (db: Database.Database, id: string) =>
+    (db.prepare("SELECT origin_host_id AS o FROM queue_erased_ids WHERE qitem_id = ?").get(id) as { o: string | null } | undefined)?.o;
+  const eraseIds = (db: Database.Database, ids: string[], ledgerPath?: string) =>
+    eraseQueue(db, { apply: true, nowIso: new Date().toISOString(), ...(ledgerPath ? { ledgerPath } : {}), scope: { kind: "ids", entries: ids.map((qitemId) => ({ qitemId, action: "delete" as const })) } });
+  const row = (id: string) => laptop.repo.create({ qitemId: id, sourceSession: "x@y", destinationSession: "dev@rig-b", body: "b", nudge: false });
+
+  it("is the row's recorded sender, this host for an erased staged item, and NULL when unknown or when two origins meet", async () => {
+    await as("host-laptop", async () => {
+      await row("qitem-o1");
+      recordItemOrigin(laptop.db, "qitem-o1", "host-sender", null);
+      await row("qitem-o2");
+      // A row and a staged item under one id (an internal create doesn't check staging): two origins.
+      stagePull(laptop.db, { qitemId: "qitem-o4", receiver: "desk", payload: payloadFor({ ...BASE, qitemId: "qitem-o4" }) });
+      await row("qitem-o4");
+      recordItemOrigin(laptop.db, "qitem-o4", "host-a", null);
+      stagePull(laptop.db, { qitemId: "qitem-o5", receiver: "desk", payload: payloadFor({ ...BASE, qitemId: "qitem-o5" }) });
+      expect((await eraseIds(laptop.db, ["qitem-o1", "qitem-o2", "qitem-o3", "qitem-o4", "qitem-o5"])).error).toBeUndefined();
+    });
+    expect(origin(laptop.db, "qitem-o1")).toBe("host-sender");
+    expect(origin(laptop.db, "qitem-o2")).toBeNull();
+    expect(origin(laptop.db, "qitem-o3")).toBeNull();
+    expect(origin(laptop.db, "qitem-o4")).toBeNull();
+    expect(origin(laptop.db, "qitem-o5")).toBe("host-laptop");
+    // A retry finds the ids absent and leaves their markers as they are.
+    await as("host-laptop", () => eraseIds(laptop.db, ["qitem-o1", "qitem-o5"]));
+    expect(origin(laptop.db, "qitem-o1")).toBe("host-sender");
+    expect(origin(laptop.db, "qitem-o5")).toBe("host-laptop");
+  });
+
+  it("a plain repeat erase of an absent id records the origin of the marker it kept, so its replay keeps it too", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "origin-keep-"));
+    try {
+      const ledgerPath = join(dir, "ledger.jsonl");
+      laptop.db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id) VALUES ('qitem-k1', '2026-12-01T00:00:00Z', 'test', 'host-a')").run();
+      const backup = laptop.db.serialize();
+      await as("host-laptop", () => eraseIds(laptop.db, ["qitem-k1"], ledgerPath));
+      expect(origin(laptop.db, "qitem-k1")).toBe("host-a");
+      const lines = readFileSync(ledgerPath, "utf-8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(lines.filter((l) => typeof l.qitemId === "string").map((l) => l.originHostId)).toEqual(["host-a"]);
+      const restored = new Database(backup);
+      try {
+        const entries = lines.filter((l) => typeof l.qitemId === "string").map((l) => ({ qitemId: l.qitemId as string, action: "delete" as const,
+          batch: l.batch as string, record: "queue-row" as const, originHostId: l.originHostId as string }));
+        const commits = lines.filter((l) => l.qitemId === undefined).map((l) => ({ batch: l.batch as string, committed: l.committed as boolean }));
+        await as("host-laptop", () => eraseQueue(restored, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries, commits } }));
+        expect(origin(restored, "qitem-k1")).toBe("host-a");
+      } finally {
+        restored.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("goes in the ledger line, so a replay after a restore writes the same marker; a line from before origins reads as NULL", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "origin-ledger-"));
+    try {
+      const ledgerPath = join(dir, "ledger.jsonl");
+      await row("qitem-r1");
+      recordItemOrigin(laptop.db, "qitem-r1", "host-sender", null);
+      await row("qitem-r2");
+      recordItemOrigin(laptop.db, "qitem-r2", "host-sender", null);
+      const backup = laptop.db.serialize();
+      await as("host-laptop", () => eraseIds(laptop.db, ["qitem-r1", "qitem-r2"], ledgerPath));
+      const lines = readFileSync(ledgerPath, "utf-8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(lines.filter((l) => typeof l.qitemId === "string").map((l) => [l.qitemId, l.originHostId])).toEqual([["qitem-r1", "host-sender"], ["qitem-r2", "host-sender"]]);
+      const restored = new Database(backup);
+      try {
+        // qitem-r2's line is as an older build wrote it, without an origin.
+        const entries = lines.filter((l) => typeof l.qitemId === "string").map((l) => ({ qitemId: l.qitemId as string, action: "delete" as const,
+          batch: l.batch as string, record: "queue-row" as const, ...(l.qitemId === "qitem-r1" ? { originHostId: l.originHostId as string } : {}) }));
+        const commits = lines.filter((l) => l.qitemId === undefined).map((l) => ({ batch: l.batch as string, committed: l.committed as boolean }));
+        const report = await as("host-laptop", () => eraseQueue(restored, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries, commits } }));
+        expect(report.error).toBeUndefined();
+        expect(origin(restored, "qitem-r1")).toBe("host-sender");
+        expect(origin(restored, "qitem-r2")).toBeNull();
+      } finally {
+        restored.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the erase route takes a ledger line's origin and refuses one that isn't a host id or null", async () => {
+    const erase = (ids: unknown[]) => as("host-laptop", () => laptop.app.request("/api/queue/erase", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "ops@rig-b" },
+      body: JSON.stringify({ apply: true, ids }),
+    }, LOCAL));
+    const bad = await erase([{ qitemId: "qitem-l1", action: "delete", batch: "b1", originHostId: 7 }, { batch: "b1", committed: true }]);
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toMatchObject({ error: "erase_entry_invalid" });
+    const ok = await erase([{ qitemId: "qitem-l1", action: "delete", batch: "b1", originHostId: "host-a" }, { batch: "b1", committed: true }]);
+    expect(ok.status).toBeLessThan(300);
+    expect(origin(laptop.db, "qitem-l1")).toBe("host-a");
+  });
+
+  describe("a pull of an erased id", () => {
+    const pull = (remoteId: string, senderHostId: string | null) => {
+      const payload = payloadFor({ ...BASE, qitemId: remoteId });
+      return as("host-laptop", () => laptop.app.request("/api/queue/pull/accept", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entry: "dell", senderHostId, item: { qitemId: remoteId, digest: pullPayloadDigest(payload), payload } }),
+      }, LOCAL));
+    };
+    const mark = (id: string, originHostId: string | null) =>
+      laptop.db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id) VALUES (?, '2026-12-01T00:00:00Z', 'test', ?)").run(id, originHostId);
+
+    it("with no origin is held for every sender and reported as an erased id of unknown origin", async () => {
+      mark("qitem-p1", null);
+      for (const senderHostId of ["host-sender", "host-new", null]) {
+        const res = await pull("qitem-p1", senderHostId);
+        expect(res.status).toBe(409);
+        expect(await res.json()).toMatchObject({ outcome: "conflict", message: expect.stringContaining("erased id, unknown origin") });
+      }
+      expect(laptop.db.prepare("SELECT COUNT(*) c FROM queue_items").get()).toEqual({ c: 0 });
+    });
+
+    it("with a known origin is held for that sender and for an unknown one; another sender's item arrives", async () => {
+      mark("qitem-p2", "host-a");
+      expect((await pull("qitem-p2", "host-a")).status).toBe(409);
+      const unknown = await pull("qitem-p2", null);
+      expect(unknown.status).toBe(409);
+      expect(await unknown.json()).toMatchObject({ message: expect.stringContaining("erased id, unknown origin") });
+      const other = await pull("qitem-p2", "host-b");
+      expect(other.status).toBe(200);
+      expect(await other.json()).toMatchObject({ outcome: "accepted" });
+    });
+  });
+
+  it("on a sender, staging is refused only for a marker with this host's origin or none", async () => {
+    await as("host-sender", async () => {
+      const mark = (id: string, originHostId: string | null) =>
+        sender.db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id) VALUES (?, '2026-12-01T00:00:00Z', 'test', ?)").run(id, originHostId);
+      const stageOne = (id: string) => stagePull(sender.db, { qitemId: id, receiver: "laptop", payload: payloadFor({ ...BASE, qitemId: id }) });
+      mark("qitem-st-1", "host-other");
+      mark("qitem-st-2", "host-sender");
+      mark("qitem-st-3", null);
+      expect(stageOne("qitem-st-1").item.qitemId).toBe("qitem-st-1");
+      expect(() => stageOne("qitem-st-2")).toThrow(/erased/);
+      expect(() => stageOne("qitem-st-3")).toThrow(/erased/);
+    });
+  });
+
+  it("a replayed ledger line merges its origin into a marker already there, with nothing behind the id; an old line widens it to NULL", async () => {
+    const replayOne = (id: string, origin: string | null | undefined) => eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids",
+      entries: [{ qitemId: id, action: "delete", batch: `b-${id}`, record: "queue-row", ...(origin !== undefined ? { originHostId: origin } : {}) }],
+      commits: [{ batch: `b-${id}`, committed: true }] } });
+    const mark = (id: string, originHostId: string) =>
+      laptop.db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id) VALUES (?, '2026-12-01T00:00:00Z', 'test', ?)").run(id, originHostId);
+    mark("qitem-rp-1", "host-a");
+    mark("qitem-rp-2", "host-a");
+    mark("qitem-rp-3", "host-a");
+    await as("host-laptop", async () => {
+      await replayOne("qitem-rp-1", "host-b");
+      await replayOne("qitem-rp-2", "host-a");
+      await replayOne("qitem-rp-3", undefined);
+    });
+    expect(origin(laptop.db, "qitem-rp-1")).toBeNull();
+    expect(origin(laptop.db, "qitem-rp-2")).toBe("host-a");
+    expect(origin(laptop.db, "qitem-rp-3")).toBeNull();
+  });
+
+  it("on a sender, hides a waiting staged item only for a marker with this host's origin or none", async () => {
+    await as("host-sender", async () => {
+      const mark = (id: string, originHostId: string | null) =>
+        sender.db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id) VALUES (?, '2026-12-01T00:00:00Z', 'test', ?)").run(id, originHostId);
+      const items = ["qitem-h1", "qitem-h2", "qitem-h3"].map((id) => stagePull(sender.db, { qitemId: id, receiver: "laptop", payload: payloadFor({ ...BASE, qitemId: id }) }).item);
+      mark("qitem-h1", "host-other");
+      mark("qitem-h2", "host-sender");
+      mark("qitem-h3", null);
+      expect(listStagedPulls(sender.db, { receiver: "laptop" }).items.map((i) => i.qitemId)).toEqual(["qitem-h1"]);
+      expect(stagedPullGroups(sender.db).map((g) => g.count)).toEqual([1]);
+      expect(ackStagedPulls(sender.db, "laptop", items.map((i) => ({ qitemId: i.qitemId, digest: i.digest }))).map((r) => r.outcome))
+        .toEqual(["accepted", "not-staged-for-receiver", "not-staged-for-receiver"]);
+    });
   });
 });

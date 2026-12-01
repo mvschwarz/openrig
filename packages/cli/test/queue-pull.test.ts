@@ -135,6 +135,14 @@ class FakeLocal {
     const override = this.overrides.get(item.qitemId);
     if (override) return override();
     const key = `${String(body.senderHostId)}\u0000${item.qitemId}`;
+    // As the daemon does: a sender that reported no id has no receipt identity, so its item is always its own row, beside
+    // any earlier row with that remote id (a possible duplicate).
+    if (body.senderHostId === null) {
+      const earlier = this.rows.filter((r) => r.remoteQitemId === item.qitemId).map((r) => r.localQitemId);
+      const localQitemId = `qitem-local-${this.rows.length + 1}`;
+      this.rows.push({ localQitemId, entry, remoteQitemId: item.qitemId, senderHostId: null });
+      return { status: 200, data: { outcome: "accepted", localQitemId, ...(earlier.length > 0 ? { possibleDuplicateOf: earlier } : {}) } };
+    }
     const receipt = this.receipts.get(key);
     if (receipt) {
       return receipt.digest === item.digest
@@ -530,11 +538,38 @@ describe("rig queue pull: items this host does not accept are never acknowledged
       { remoteQitemId: "qitem-ok", outcome: "accepted", localQitemId: "qitem-local-1", acked: true },
       { remoteQitemId: "qitem-refused", outcome: "refused", reason: "pull_digest_mismatch: item qitem-refused does not match its digest; it was not accepted.", acked: false },
       { remoteQitemId: "qitem-conflict", outcome: "conflict", localQitemId: "qitem-local-old", reason: "accepted before with different content", acked: false },
-      { remoteQitemId: "qitem-throws", outcome: "refused", reason: "local daemon: connect ECONNREFUSED 127.0.0.1:7433", acked: false },
+      { remoteQitemId: "qitem-throws", outcome: "unknown", reason: "the local daemon gave no answer (connect ECONNREFUSED 127.0.0.1:7433), so the accept may have committed; not acknowledged, and the next pull settles it", acked: false },
       { remoteQitemId: "qitem-bare-500", outcome: "refused", reason: "HTTP 500", acked: false },
     ]);
     expect(vmA.ackedIds()).toEqual(["qitem-ok"]);
     expect(vmA.awaiting().sort()).toEqual(["qitem-bare-500", "qitem-conflict", "qitem-refused", "qitem-throws"]);
+  });
+
+  it("a local accept whose answer is lost is unknown, not refused; the next pull settles it under the same receipt", async () => {
+    const vmA = new FakeSender("host-a");
+    vmA.stage("qitem-lost", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    // The first accept commits (the fake daemon writes its row and receipt), then its answer is lost.
+    w.local.overrides.set("qitem-lost", async () => {
+      w.local.overrides.delete("qitem-lost");
+      await w.local.accept(w.local.bodies.pop()!);
+      throw new Error("socket hang up");
+    });
+
+    const first = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(first.items).toEqual([{ remoteQitemId: "qitem-lost", outcome: "unknown",
+      reason: "the local daemon gave no answer (socket hang up), so the accept may have committed; not acknowledged, and the next pull settles it", acked: false }]);
+    expect(first.error).toBe("some items were not accepted or not acknowledged; they stay staged on the sender");
+    expect(vmA.awaiting()).toEqual(["qitem-lost"]);
+
+    const second = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(second.items).toEqual([{ remoteQitemId: "qitem-lost", outcome: "already-accepted", localQitemId: "qitem-local-1", acked: true }]);
+    expect(vmA.ackedIds()).toEqual(["qitem-lost"]);
+    expect(w.local.rows).toHaveLength(1);
+    // Both attempts sent the same item (sender, remote id and digest), so the daemon's receipt matched it.
+    const sent = w.local.bodies.filter((b) => (b.item as { qitemId: string }).qitemId === "qitem-lost");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
   });
 
   it("a payload this host's daemon calls malformed (400 pull_payload_invalid) is refused with its message and stays staged", async () => {
@@ -614,22 +649,44 @@ describe("rig queue pull: the sender's reported id", () => {
     expect(vmA.ackCalls).toEqual([]);
   });
 
-  it("a sender that reports no id: nothing is accepted or cleared, the entry fails and says why", async () => {
+  it("a sender that reports no id: each item arrives as its own row, nothing is acknowledged, and each later pull delivers it again", async () => {
     const vmA = new FakeSender(null);
     vmA.stage("qitem-a1", "laptop-host");
     const w = world([sshEntry("vm-a", { hostId: "host-a" })], { "vm-a": vmA });
 
     const report = asReport(await runQueuePull(w.deps));
-
     const e = entryOf(report, "vm-a");
-    expect(e).toMatchObject({ outcome: "failed", listed: 0, accepted: 0, acked: 0 });
-    expect(e.error).toMatch(/^the sender reports no host id, so its items can't be told apart from another sender's and no acknowledgement can be bound to it; nothing was accepted or cleared/);
-    expect(w.local.bodies).toEqual([]);
+    expect(e).toMatchObject({ outcome: "pulled", senderHostId: null, listed: 1, accepted: 1, acked: 0 });
+    expect(e.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "accepted", localQitemId: "qitem-local-1", acked: false }]);
+    expect(e.error).toContain("the sender reports no host id, so its identity is unknown: each item listed was delivered here as its own row and not acknowledged");
+    expect(w.local.bodies.map((b) => b.senderHostId)).toEqual([null]);
     expect(vmA.ackCalls).toEqual([]);
     expect(vmA.awaiting()).toEqual(["qitem-a1"]);
     expect(report.ok).toBe(false);
+    expect(formatQueuePullReport(report)).toContain("qitem-a1 -> qitem-local-1, not acknowledged (the sender's identity is unknown)");
+
+    const again = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(again.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "accepted", localQitemId: "qitem-local-2", possibleDuplicateOf: ["qitem-local-1"], acked: false }]);
+    expect(vmA.ackCalls).toEqual([]);
+    expect(w.local.rows).toHaveLength(2);
   });
 
+  it("a lost local accept from a sender that reports no id never promises the next pull settles it", async () => {
+    const vmA = new FakeSender(null);
+    vmA.stage("qitem-a1", "laptop-host");
+    const w = world([sshEntry("vm-a")], { "vm-a": vmA });
+    w.local.overrides.set("qitem-a1", async () => { throw new Error("socket hang up"); });
+    const e = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(e.items).toEqual([{ remoteQitemId: "qitem-a1", outcome: "unknown", acked: false,
+      reason: "the local daemon gave no answer (socket hang up), so the accept may have committed; not acknowledged, and a later pull can't tell it from that earlier delivery (the sender reports no host id), so it may arrive again" }]);
+  });
+
+  it("a sender that reports no id with nothing staged still says its identity is unknown", async () => {
+    const w = world([sshEntry("vm-a")], { "vm-a": new FakeSender(null) });
+    const e = entryOf(asReport(await runQueuePull(w.deps)), "vm-a");
+    expect(e).toMatchObject({ outcome: "pulled", listed: 0, acked: 0 });
+    expect(e.error).toMatch(/^the sender reports no host id, so its identity is unknown/);
+  });
 
   it.each([
     ["reports a different id", "host-x", "entry 'vm-a' declares hostId 'host-a', but the sender reported 'host-x'; this alone doesn't stop delivery, and items accepted here are attributed to 'vm-a'"],
@@ -1260,5 +1317,19 @@ describe("rig queue pull: two entries that reach the same sender", () => {
     expect(entryOf(report, "team-lan").configFinding).toBe("entries team-lan, team-vpn reached a sender reporting the same id 'host-team'; each lists that sender's items, which arrive once. Keep queue_pull on one of them");
     expect(entryOf(report, "team-vpn").configFinding).toMatch(/team-vpn, team-lan reached a sender reporting the same id 'host-team'/);
     expect(entryOf(report, "elsewhere").configFinding).toBeUndefined();
+  });
+
+  it("entries that collect for different receivers from one sender get no finding; the resolved receiver name counts", async () => {
+    const lan = new FakeSender("host-team");
+    const vpn = new FakeSender("host-team");
+    const third = new FakeSender("host-team");
+    // team-lan names this host's own id, team-third resolves to it, team-vpn collects for another receiver name.
+    const w = world([
+      sshEntry("team-lan", { queue_pull_as: "laptop-host" }), sshEntry("team-vpn", { queue_pull_as: "desk" }), sshEntry("team-third"),
+    ], { "team-lan": lan, "team-vpn": vpn, "team-third": third });
+    const report = asReport(await runQueuePull(w.deps));
+    expect(entryOf(report, "team-lan").configFinding).toBe("entries team-lan, team-third reached a sender reporting the same id 'host-team'; each lists that sender's items, which arrive once. Keep queue_pull on one of them");
+    expect(entryOf(report, "team-third").configFinding).toMatch(/^entries team-third, team-lan reached/);
+    expect(entryOf(report, "team-vpn").configFinding).toBeUndefined();
   });
 });

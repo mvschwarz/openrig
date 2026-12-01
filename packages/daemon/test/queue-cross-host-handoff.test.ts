@@ -108,7 +108,7 @@ const HANDOFF = { fromSession: "worker@rig-a", toSession: "dev@rig-b" };
 
 describe("MH-3 C2 — cross-host handoff (route choreography)", () => {
   let h: ReturnType<typeof makeHarness>;
-  afterEach(() => h?.db.close());
+  afterEach(() => { setSelfHostId(null); h?.db.close(); });
 
   it.each(["handoff", "handoff-and-complete"])("cross-host %s closes the source when the receiving advisory throws", async (verb) => {
     const remote = makeHarness({ destinationAdvisory: () => { throw new Error("unexpected stored snapshot shape"); } });
@@ -211,6 +211,8 @@ describe("MH-3 C2 — cross-host handoff (route choreography)", () => {
   });
 
   it("handoff-and-complete cross-host: same choreography, source closes `done`", async () => {
+    // #3269: a re-drive relays this host's proven sender, so the target can match it to the successor already there.
+    setSelfHostId("host-origin");
     h = makeHarness({
       fetchImpl: (async (_u: unknown, init?: RequestInit) => {
         const b = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -259,6 +261,8 @@ describe("MH-3 C2 — cross-host handoff (route choreography)", () => {
   });
 
   it("re-drive absorb (FR-5, the interrupted-close case): second run re-forwards the SAME derived id and absorbs the already-closed source — one close, 201 converged", async () => {
+    // #3269: a re-drive relays this host's proven sender, so the target can match it to the successor already there.
+    setSelfHostId("host-origin");
     const forwardedIds: unknown[] = [];
     h = makeHarness({
       fetchImpl: (async (_u: unknown, init?: RequestInit) => {
@@ -288,6 +292,8 @@ describe("MH-3 C2 — cross-host handoff (route choreography)", () => {
   });
 
   it("prospective key grandfather: a pre-convention terminal source re-drives against its stored member@rig@host target without rewriting history", async () => {
+    // #3269: a re-drive relays this host's proven sender, so the target can match it to the successor already there.
+    setSelfHostId("host-origin");
     h = makeHarness({
       fetchImpl: (async (_u: unknown, init?: RequestInit) => {
         const b = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -309,6 +315,8 @@ describe("MH-3 C2 — cross-host handoff (route choreography)", () => {
   });
 
   it("re-drive naming a DIFFERENT destination: 409 cross_host_close_conflict BEFORE any forward (no target-side orphan minted)", async () => {
+    // #3269: a re-drive relays this host's proven sender, so the target can match it to the successor already there.
+    setSelfHostId("host-origin");
     let forwardCount = 0;
     h = makeHarness({
       fetchImpl: (async (_u: unknown, init?: RequestInit) => {
@@ -410,6 +418,7 @@ describe("MH-3 C2 — closeCrossHostHandoffSource (repo, re-drive semantics)", (
 
 
 it("reconciles a verified foreign successor after interrupted transport without duplicate work", async () => {
+  setSelfHostId("host-origin");
   const foreign = makeHarness();
   let interrupt = true;
   const server = createServer(async (req, res) => {
@@ -420,10 +429,12 @@ it("reconciles a verified foreign successor after interrupted transport without 
       for (const [key, value] of Object.entries(req.headers)) {
         if (value !== undefined) headers.set(key, Array.isArray(value) ? value.join(", ") : value);
       }
+      // #3269: the foreign daemon is another host, with its own id while it answers.
+      setSelfHostId("host-foreign");
       const response = await foreign.app.fetch(new Request(`http://localhost${req.url}`, {
         method: req.method, headers,
         ...(req.method === "GET" ? {} : { body: Buffer.concat(chunks).toString("utf8") }),
-      }));
+      })).finally(() => setSelfHostId("host-origin"));
       // Commit the actual foreign queue create, then lose only its response.
       if (interrupt) { interrupt = false; req.socket.destroy(); return; }
       res.writeHead(response.status, Object.fromEntries(response.headers));
@@ -469,6 +480,7 @@ it("reconciles a verified foreign successor after interrupted transport without 
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     local?.db.close(); foreign.db.close();
+    setSelfHostId(null);
   }
 });
 
@@ -739,7 +751,7 @@ describe("self-addressed handoff retried after a pre-upgrade self-forward", () =
 // daemon wrote in process (the fallback reroute, the Slack reply-to choice) then can't be fed one.
 describe("cross-host source close records the sender's provenance", () => {
   const dbs: Database.Database[] = [];
-  afterEach(() => dbs.splice(0).forEach((db) => db.close()));
+  afterEach(() => { setSelfHostId(null); dbs.splice(0).forEach((db) => db.close()); });
 
   function fullSchemaHarness(fetchImpl?: typeof fetch) {
     const db = createDb();
@@ -759,9 +771,19 @@ describe("cross-host source close records the sender's provenance", () => {
     app.route("/api/queue", queueRoutes());
     return { db, repo, app };
   }
+  // #3269: the origin and the remote are two hosts, each with its own id while it runs, so a re-drive relays a proven
+  // sender the remote can match.
   function origin() {
+    setSelfHostId("host-origin");
     const remote = fullSchemaHarness();
-    return fullSchemaHarness((async (url, init) => remote.app.request(new URL(String(url)).pathname, init)) as typeof fetch);
+    return fullSchemaHarness((async (url, init) => {
+      setSelfHostId("host-remote");
+      try {
+        return await remote.app.request(new URL(String(url)).pathname, init);
+      } finally {
+        setSelfHostId("host-origin");
+      }
+    }) as typeof fetch);
   }
   // `header` sends the identity as the transport header; without it the body's fromSession is the claim.
   const send = (app: Hono, path: string, body: Record<string, unknown>, header?: string) => app.request(path, {
@@ -806,8 +828,12 @@ describe("cross-host source close records the sender's provenance", () => {
     await seedSource(h.repo);
     expect((await send(h.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false }, HANDOFF.fromSession)).status).toBe(201);
     const count = transitionCount(h.db, "qitem-source-1");
-    // The re-drive arrives as a body claim; the converged close stays the first one.
-    expect((await send(h.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false })).status).toBe(201);
+    // #3269: a re-drive that arrives as a body claim has no proven sender to relay, so the target couldn't match it to the
+    // successor already there: it is refused before anything is sent, and the first close stays.
+    const unproven = await send(h.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false });
+    expect(unproven.status).toBe(409);
+    expect(await unproven.json()).toMatchObject({ error: "cross_host_redrive_unproven" });
+    expect((await send(h.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false }, HANDOFF.fromSession)).status).toBe(201);
     expect(transitionCount(h.db, "qitem-source-1")).toBe(count);
     expect(closes(h.db, "qitem-source-1")).toEqual([{ actor: HANDOFF.fromSession, provenance: "transport:v1", note: `cross-host handoff to ${HANDOFF.toSession}` }]);
   });
@@ -845,6 +871,178 @@ describe("cross-host source close records the sender's provenance", () => {
     h.repo.update({ qitemId: other.qitemId, actorSession: REPLY_TO_CHOICE_ACTOR, transitionNote: formatReplyToChoice({ kind: "thread", threadTs: "1700000000.000200" }) });
     expect(h.repo.replyToChoiceFor(other.qitemId)).toEqual({ kind: "thread", threadTs: "1700000000.000200" });
     expect(h.repo.isReplyToThread("1700000000.000200")).toBe(true);
+  });
+
+  // #3269 (maintainer item 1): a successor id the target already holds for other work moves to the target's own id.
+  describe("a successor whose id the target already holds for other work", () => {
+    function hosts(loseAnswer = false) {
+      setSelfHostId("host-origin");
+      const remote = fullSchemaHarness();
+      let forwards = 0;
+      const origin = fullSchemaHarness((async (url, init) => {
+        forwards += 1;
+        setSelfHostId("host-remote");
+        let response: Response;
+        try {
+          response = await remote.app.request(new URL(String(url)).pathname, init);
+        } finally {
+          setSelfHostId("host-origin");
+        }
+        // The target committed; only its answer is lost.
+        if (loseAnswer) throw new Error("connection lost after commit");
+        return response;
+      }) as typeof fetch);
+      return { remote, origin, forwards: () => forwards };
+    }
+    const successorId = () => deriveCrossHostSuccessorId("qitem-source-1", HANDOFF.toSession, "vps-b");
+
+    it("the source closes toward the successor's own id there, the close is custody-verified, and a re-drive finds it again", async () => {
+      const { remote, origin } = hosts();
+      await seedSource(origin.repo);
+      // Other work under the deterministic successor id, from another sender.
+      await remote.repo.create({ qitemId: successorId(), sourceSession: "x@y@host-other", destinationSession: "dev@rig-b", body: "other work", nudge: false });
+      remote.db.prepare("INSERT INTO queue_item_origins (qitem_id, sender_host_id, digest, recorded_at) VALUES (?, 'host-other', NULL, '2026-12-01T00:00:00Z')").run(successorId());
+      const first = await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false }, HANDOFF.fromSession);
+      expect(first.status).toBe(201);
+      const out = await first.json() as { created: { qitemId: string; senderQitemId?: string }; closed: { closureTarget: string } };
+      expect(out.created.qitemId).not.toBe(successorId());
+      expect(out.created.senderQitemId).toBe(successorId());
+      expect(out.closed.closureTarget).toBe(`${out.created.qitemId}@vps-b`);
+      expect(origin.repo.listTransitions("qitem-source-1").map((t) => t.transitionNote))
+        .toContain(`custody-verified: ${out.created.qitemId}@vps-b (the successor vps-b answered with, under its own id there)`);
+      expect(remote.repo.getById(successorId())!.body).toBe("other work");
+      const again = await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false }, HANDOFF.fromSession);
+      expect(again.status).toBe(201);
+      expect(await again.json()).toMatchObject({ created: { qitemId: out.created.qitemId } });
+      expect((remote.db.prepare("SELECT COUNT(*) c FROM queue_items").get() as { c: number }).c).toBe(2);
+    });
+
+    it("a moved successor's close carries no unverified-custody advisory", async () => {
+      const { remote, origin } = hosts();
+      await seedSource(origin.repo);
+      await remote.repo.create({ qitemId: successorId(), sourceSession: "x@y@host-other", destinationSession: "dev@rig-b", body: "other work", nudge: false });
+      remote.db.prepare("INSERT INTO queue_item_origins (qitem_id, sender_host_id, digest, recorded_at) VALUES (?, 'host-other', NULL, '2026-12-01T00:00:00Z')").run(successorId());
+      const out = await (await send(origin.app, "/api/queue/qitem-source-1/handoff-and-complete", { ...HANDOFF, hostId: "vps-b", nudge: false }, HANDOFF.fromSession)).json() as { closed: Record<string, unknown> };
+      expect(out.closed.handoffAdvisory).toBeUndefined();
+    });
+
+    it("an unproven forward whose answer is lost blocks a later proven retry too: the target couldn't match it", async () => {
+      const lossy = hosts(true);
+      await seedSource(lossy.origin.repo);
+      expect((await send(lossy.origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false })).status).toBe(502);
+      const proven = await send(lossy.origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false }, HANDOFF.fromSession);
+      expect(proven.status).toBe(409);
+      expect(await proven.json()).toMatchObject({ error: "cross_host_redrive_unproven" });
+      expect(lossy.forwards()).toBe(1);
+    });
+
+    it("a forward refused before it was sent leaves nothing recorded: the same unproven handoff can be tried again", async () => {
+      vi.stubEnv("MH3B", "");
+      const { origin, forwards } = hosts();
+      await seedSource(origin.repo);
+      expect((await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false })).status).toBe(502);
+      expect(forwards()).toBe(0);
+      vi.stubEnv("MH3B", "remote-token");
+      expect((await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false })).status).toBe(201);
+    });
+
+    it("an answer that doesn't name the successor never closes the source: it stays open, and a retry is refused", async () => {
+      setSelfHostId("host-origin");
+      const origin = fullSchemaHarness((async () => new Response("{}", { status: 201, headers: { "Content-Type": "application/json" } })) as typeof fetch);
+      await seedSource(origin.repo);
+      const res = await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false });
+      expect(res.status).toBe(502);
+      expect(await res.json()).toMatchObject({ error: "cross_host_successor_unconfirmed", outcome: "indeterminate" });
+      expect(origin.repo.getById("qitem-source-1")!.state).toBe("pending");
+      expect((await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false })).status).toBe(409);
+    });
+
+    it("the custody confirmation still counts after its transition is archived", async () => {
+      const { remote, origin } = hosts();
+      await seedSource(origin.repo);
+      await remote.repo.create({ qitemId: successorId(), sourceSession: "x@y@host-other", destinationSession: "dev@rig-b", body: "other work", nudge: false });
+      remote.db.prepare("INSERT INTO queue_item_origins (qitem_id, sender_host_id, digest, recorded_at) VALUES (?, 'host-other', NULL, '2026-12-01T00:00:00Z')").run(successorId());
+      expect((await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false }, HANDOFF.fromSession)).status).toBe(201);
+      origin.db.exec(`INSERT INTO queue_transitions_archive (transition_id, qitem_id, ts, state, transition_note, actor_session, archived_at)
+          SELECT transition_id, qitem_id, ts, state, transition_note, actor_session, '2026-12-02T00:00:00Z' FROM queue_transitions WHERE transition_note LIKE 'custody-verified:%';
+        DELETE FROM queue_transitions WHERE transition_note LIKE 'custody-verified:%';`);
+      const shown = await (await origin.app.request("/api/queue/qitem-source-1")).json() as Record<string, unknown>;
+      expect(shown.handoffAdvisory).toBeUndefined();
+    });
+
+    // #3269 (advisor-lead, round 3): a second successor from forwards with no proven sender is never silent. Every attempt
+    // sends the same successor id, so the target moves a second one to its own id and reports it.
+    describe("a second successor from forwards with no proven sender is reported, never silent", () => {
+      function planned(plan: Array<"ok" | "lose" | "504">) {
+        setSelfHostId("host-origin");
+        const remote = fullSchemaHarness();
+        let n = 0;
+        const origin = fullSchemaHarness((async (url, init) => {
+          const mode = plan[n++] ?? "ok";
+          setSelfHostId("host-remote");
+          let response: Response;
+          try {
+            response = await remote.app.request(new URL(String(url)).pathname, init);
+          } finally {
+            setSelfHostId("host-origin");
+          }
+          if (mode === "lose") throw new Error("connection lost after commit");
+          if (mode === "504") return new Response("gateway timeout", { status: 504 });
+          return response;
+        }) as typeof fetch);
+        return { remote, origin };
+      }
+      const remoteRows = (remote: { db: Database.Database }) => (remote.db.prepare("SELECT COUNT(*) c FROM queue_items").get() as { c: number }).c;
+      const unproven = (app: Hono) => send(app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false });
+      const reported = async (res: Response) => ((await res.json()) as { advisories?: Array<{ code: string }> }).advisories?.map((a) => a.code) ?? [];
+
+      it("after a restart that lost the record of a forward the target committed", async () => {
+        const { remote, origin } = planned(["lose", "ok"]);
+        await seedSource(origin.repo);
+        expect((await unproven(origin.app)).status).toBe(502);
+        // The sender restarted before it kept the record: it is gone.
+        origin.db.prepare("DELETE FROM queue_transitions WHERE transition_note LIKE 'cross-host handoff forwarded without a proven sender%'").run();
+        const again = await unproven(origin.app);
+        expect(again.status).toBe(201);
+        expect(await reported(again)).toContain("successor_possible_duplicate");
+        expect(remoteRows(remote)).toBe(2);
+      });
+
+      it("after a gateway answered 504 for a forward the target committed", async () => {
+        const { remote, origin } = planned(["504", "ok"]);
+        await seedSource(origin.repo);
+        expect((await unproven(origin.app)).status).toBe(502);
+        const again = await unproven(origin.app);
+        expect(again.status).toBe(201);
+        expect(await reported(again)).toContain("successor_possible_duplicate");
+        expect(remoteRows(remote)).toBe(2);
+      });
+
+      it("for two attempts at once: a second successor, if made, is reported by the attempt that made it", async () => {
+        const { remote, origin } = planned(["ok", "ok"]);
+        await seedSource(origin.repo);
+        const answers = await Promise.all([unproven(origin.app), unproven(origin.app)]);
+        const codes = await Promise.all(answers.map(reported));
+        if (remoteRows(remote) === 2) expect(codes.flat()).toContain("successor_possible_duplicate");
+        else expect(remoteRows(remote)).toBe(1);
+        expect(answers.map((a) => a.status).sort()).toEqual(remoteRows(remote) === 2 ? [201, 409] : [201, 201]);
+      });
+    });
+
+    it("a forward with no proven sender whose answer is lost is sent once: the retry is refused before it sends", async () => {
+      const { remote, origin, forwards } = hosts(true);
+      await seedSource(origin.repo);
+      // A body claim: no transport sender to relay.
+      const first = await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false });
+      expect(first.status).toBe(502);
+      expect(origin.repo.getById("qitem-source-1")!.state).not.toBe("handed-off");
+      expect((remote.db.prepare("SELECT COUNT(*) c FROM queue_items").get() as { c: number }).c).toBe(1);
+      const retry = await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false });
+      expect(retry.status).toBe(409);
+      expect(await retry.json()).toMatchObject({ error: "cross_host_redrive_unproven" });
+      expect(forwards()).toBe(1);
+      expect((remote.db.prepare("SELECT COUNT(*) c FROM queue_items").get() as { c: number }).c).toBe(1);
+    });
   });
 
   it("the retention mover keeps the close's stamp in the archive", async () => {

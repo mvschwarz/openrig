@@ -25,7 +25,7 @@ vi.mock("../src/daemon-lifecycle.js", async () => {
   };
 });
 
-interface Seen { method: string; path: string; headers: http.IncomingHttpHeaders; body: unknown }
+interface Seen { method: string; path: string; query?: string; headers: http.IncomingHttpHeaders; body: unknown }
 type Answer = (req: Seen) => { status: number; data: unknown };
 
 async function serve(answer: Answer): Promise<{ url: string; seen: Seen[]; close: () => Promise<void> }> {
@@ -34,7 +34,9 @@ async function serve(answer: Answer): Promise<{ url: string; seen: Seen[]; close
     let raw = "";
     req.on("data", (c) => { raw += c; });
     req.on("end", () => {
-      const entry: Seen = { method: req.method ?? "", path: req.url ?? "", headers: req.headers, body: raw ? JSON.parse(raw) : undefined };
+      // The path without its query; the query (#3269: a by-id request's ?sender=) is kept beside it.
+      const [path, query] = (req.url ?? "").split("?");
+      const entry: Seen = { method: req.method ?? "", path: path ?? "", query: query ? `?${query}` : "", headers: req.headers, body: raw ? JSON.parse(raw) : undefined };
       seen.push(entry);
       const { status, data } = answer(entry);
       res.writeHead(status, { "Content-Type": "application/json" });
@@ -122,6 +124,8 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     await run("show", "qitem-remote-1", "--host", "devbox", "--json");
     const [call] = remoteQueueCalls();
     expect(call).toMatchObject({ method: "GET", path: "/api/queue/qitem-remote-1" });
+    // #3269: the remote names this sender's own item when it keeps it under another id.
+    expect(call!.query).toBe("?sender=vm-a");
     expect(call!.headers.authorization).toBe("Bearer s3cret");
     expect(localQueueCalls()).toEqual([]);
     const shown = JSON.parse(out.join("\n"));
@@ -153,7 +157,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
   it("list --host lists the remote rows, its filters kept and no rig derived from this host's seat", async () => {
     await run("list", "--host", "devbox", "--state", "pending", "--json");
     const [call] = remoteQueueCalls();
-    const query = new URL(call!.path, "http://x").searchParams;
+    const query = new URL(call!.path + (call!.query ?? ""), "http://x").searchParams;
     expect(query.get("state")).toBe("pending");
     expect(query.has("rig")).toBe(false);
     expect(query.has("as")).toBe(false);
@@ -175,6 +179,41 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(call!.headers.authorization).toBe("Bearer s3cret");
     expect(call!.body).toMatchObject({ state: "done", closureReason: "no-follow-on", transitionNote: "settled from vm-a" });
     expect(localQueueCalls()).toEqual([]);
+  });
+
+  it("update --host on an id the remote keeps this sender's item under another id: refused there, naming that id", async () => {
+    const answer = remoteAnswer;
+    remoteAnswer = (req) => req.method === "POST" && req.path.endsWith("/update") && req.query === "?sender=vm-a"
+      ? { status: 409, data: { error: "qitem_id_reassigned", localQitemId: "qitem-moved-1",
+        message: "vm-a's item qitem-remote-1 is qitem-moved-1 on this host; qitem-remote-1 here is other work. Nothing was changed. Use qitem-moved-1." } }
+      : answer(req);
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    expect(process.exitCode).toBe(1);
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ error: "qitem_id_reassigned", localQitemId: "qitem-moved-1" });
+    expect(remoteRow.state).not.toBe("done");
+  });
+
+  it("update --host is not sent when this CLI can't read the selected daemon's host id: the remote couldn't check the sender", async () => {
+    local.close();
+    local = await serve((req) => req.path === "/healthz"
+      ? { status: 503, data: { error: "busy" } }
+      : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
+    localPort = Number(new URL(local.url).port);
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    expect(process.exitCode).toBe(1);
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ error: "sender_unreadable" });
+    expect(remoteQueueCalls().filter((c) => c.method === "POST")).toEqual([]);
+  });
+
+  it("update --host from a daemon that reports no host id says so to the remote, which refuses an ambiguous id", async () => {
+    local.close();
+    local = await serve((req) => req.path === "/healthz"
+      ? { status: 200, data: { healthy: true } }
+      : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
+    localPort = Number(new URL(local.url).port);
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    const call = remoteQueueCalls().find((entry) => entry.method === "POST");
+    expect(call).toMatchObject({ path: "/api/queue/qitem-remote-1/update", query: "?senderUnknown=1" });
   });
 
   it("block --host parks the remote row through the remote update route", async () => {
@@ -210,7 +249,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     await run("list", "--host", "vm-a", "--json");
     await run("list", "--host", "vm-a", "--mine", "--json");
     expect(process.exitCode).toBeUndefined();
-    const [plain, mine] = localQueueCalls().map((c) => new URL(c.path, "http://x").searchParams);
+    const [plain, mine] = localQueueCalls().map((c) => new URL(c.path + (c.query ?? ""), "http://x").searchParams);
     expect(plain!.get("rig")).toBe("fabrica");
     expect(mine!.get("as")).toBe("dev@fabrica");
     expect(remote.seen).toEqual([]);
@@ -368,7 +407,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
       "/api/queue/qitem-remote-1", "/api/queue/list", "/api/queue/qitem-remote-1/update", "/api/queue/qitem-remote-1",
     ]);
     // The local list still derives the rig from the seat, and no sender is stamped with a host id.
-    expect(new URL(localQueueCalls()[1]!.path, "http://x").searchParams.get("rig")).toBe("fabrica");
+    expect(new URL(localQueueCalls()[1]!.path + (localQueueCalls()[1]!.query ?? ""), "http://x").searchParams.get("rig")).toBe("fabrica");
     expect(localQueueCalls()[2]!.headers["x-openrig-session"]).toBe("dev@fabrica");
   });
 });

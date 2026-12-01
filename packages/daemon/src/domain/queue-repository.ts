@@ -8277,6 +8277,17 @@ export class QueueRepository {
       return undefined;
     }
     const foreignTarget = /^qitem-[^@]+@[^@]+$/.test(target);
+    // #3269: a successor the target answered with under its own id is recorded as custody-verified on the source.
+    let verified = false;
+    try {
+      const pattern = `custody-verified: ${target.replace(/[\\%_]/g, (m) => `\\${m}`)} %`;
+      verified = foreignTarget && !!this.db.prepare(`SELECT 1 FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE ? ESCAPE '\\'
+        UNION ALL SELECT 1 FROM queue_transitions_archive WHERE qitem_id = ? AND transition_note LIKE ? ESCAPE '\\' LIMIT 1`)
+        .get(row.qitem_id, pattern, row.qitem_id, pattern);
+    } catch {
+      // An unreadable confirmation proves nothing: the advisory stands.
+    }
+    if (verified) return undefined;
     return {
       status: "unverified",
       target,

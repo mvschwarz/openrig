@@ -104,7 +104,9 @@ export interface QueuePullDeps {
   cursorStore: PullCursorStore;
 }
 
-export type PullItemOutcome = "accepted" | "already-accepted" | "conflict" | "refused";
+/** unknown: the local accept gave no answer, so it may have committed; it is not acknowledged, and the next pull
+ *  accepts it again under the same receipt. */
+export type PullItemOutcome = "accepted" | "already-accepted" | "conflict" | "refused" | "unknown";
 
 export interface PullItemReport {
   remoteQitemId: string;
@@ -112,7 +114,7 @@ export interface PullItemReport {
   localQitemId?: string;
   /** Accepted as its own row, but rows with the same remote id whose sender can't be told apart are already here. */
   possibleDuplicateOf?: string[];
-  /** For conflict and refused: why it wasn't acknowledged. It stays staged on the sender. */
+  /** For conflict, refused and unknown: why it wasn't acknowledged. It stays staged on the sender. */
   reason?: string;
   acked: boolean;
 }
@@ -195,6 +197,9 @@ function classifyRemoteFailure(result: CrossHostResult): { outcome: PullEntryOut
   return { outcome: "failed", error: `${result.failedStep}: ${failureText(result)}` };
 }
 
+const UNKNOWN_SENDER_NOTE = "the sender reports no host id, so its identity is unknown: each item listed was delivered here as its own row and not acknowledged, "
+  + "and the sender keeps it staged, so each later pull delivers it again (reported as a possible duplicate) until the sender reports its id";
+
 async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: string | undefined): Promise<PullEntryReport> {
   const report: PullEntryReport = {
     entry: entry.id, target: entry.target, receiver: entry.queue_pull_as ?? selfId ?? null, outcome: "pulled",
@@ -270,18 +275,17 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
     if (!usable) return fail("unsupported", "the sender's answer is not a queue pull listing; nothing there was cleared");
     if (page === 1) {
       report.senderHostId = typeof parsed!.senderHostId === "string" && parsed!.senderHostId ? parsed!.senderHostId : null;
-      // A sender that reports no host id can't be told from another, and no acknowledgement can be bound to it: nothing is
-      // accepted or cleared until it reports one (its daemon sets it once it has started).
-      if (report.senderHostId === null) {
-        return fail("failed", "the sender reports no host id, so its items can't be told apart from another sender's and no acknowledgement can be bound to it; nothing was accepted or cleared. Pull again once its daemon reports its id");
-      }
+      // A sender that reports no host id can't be told from another, and no acknowledgement can be bound to it (#3269): each
+      // item is delivered as its own row and isn't acknowledged, so the sender keeps it staged and each later pull
+      // delivers it again, until the sender reports its id (its daemon sets it once it has started).
+      if (report.senderHostId === null) notes.push(UNKNOWN_SENDER_NOTE);
       if (entry.hostId !== undefined && report.senderHostId !== entry.hostId) {
         report.configFinding = `entry '${entry.id}' declares hostId '${entry.hostId}', but the sender reported '${report.senderHostId ?? "no id"}'; this alone doesn't stop delivery, and items accepted here are attributed to '${entry.id}'`;
       }
     } else {
       // The first page's sender is this pull's sender. A page from another one is refused whole; the next pull starts
       // at this page and takes the sender's id from its own first page.
-      const pageSender = typeof parsed!.senderHostId === "string" ? parsed!.senderHostId : null;
+      const pageSender = typeof parsed!.senderHostId === "string" && parsed!.senderHostId ? parsed!.senderHostId : null;
       if (pageSender !== report.senderHostId) {
         return fail("failed", `page ${page} came from a sender reporting '${pageSender ?? "no id"}', not '${report.senderHostId ?? "no id"}' as the first page did; nothing on it was accepted or acknowledged`);
       }
@@ -307,7 +311,7 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
     cursor = next;
   }
   remember();
-  const unsettled = report.items.some((i) => i.outcome === "conflict" || i.outcome === "refused" || ((i.outcome === "accepted" || i.outcome === "already-accepted") && !i.acked));
+  const unsettled = report.items.some((i) => i.outcome === "conflict" || i.outcome === "refused" || i.outcome === "unknown" || ((i.outcome === "accepted" || i.outcome === "already-accepted") && !i.acked));
   if (unsettled) notes.unshift("some items were not accepted or not acknowledged; they stay staged on the sender");
   // Delivered, but a person should check them: the pull needs attention.
   if (report.items.some((i) => i.possibleDuplicateOf)) notes.push("some items arrived as their own rows beside a possible duplicate; check them");
@@ -333,7 +337,12 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
     try {
       res = await deps.accept({ entry: entry.id, senderHostId: report.senderHostId, item: { qitemId: item.qitemId, digest: item.digest, payload: item.payload } });
     } catch (err) {
-      pageItems.push({ remoteQitemId: item.qitemId, outcome: "refused", reason: `local daemon: ${(err as Error).message}`, acked: false });
+      // No answer from the local daemon: the accept may have committed. It isn't acknowledged, so it stays staged, and the
+      // next pull's accept matches the same receipt (already here) or makes the row.
+      pageItems.push({ remoteQitemId: item.qitemId, outcome: "unknown",
+        reason: `the local daemon gave no answer (${(err as Error).message}), so the accept may have committed; not acknowledged, and ` +
+          (report.senderHostId !== null ? "the next pull settles it"
+            : "a later pull can't tell it from that earlier delivery (the sender reports no host id), so it may arrive again"), acked: false });
       continue;
     }
     const data = (res.data ?? {}) as { outcome?: unknown; localQitemId?: unknown; message?: unknown; error?: unknown; possibleDuplicateOf?: unknown };
@@ -354,7 +363,8 @@ async function acceptPage(deps: QueuePullDeps, entry: SshHostEntry, report: Pull
     }
   }
   report.items.push(...pageItems);
-  if (acks.length === 0) return undefined;
+  // No acknowledgement can be bound to a sender that reports no host id: its items stay staged there.
+  if (acks.length === 0 || report.senderHostId === null) return undefined;
 
   let ack: CrossHostResult;
   try {
@@ -417,12 +427,13 @@ export async function runQueuePull(deps: QueuePullDeps, opts: { hosts?: readonly
     entry: entry.id, target: entry.target, receiver: entry.queue_pull_as ?? selfId ?? null, outcome: "failed", senderHostId: null,
     listed: 0, accepted: 0, alreadyAccepted: 0, acked: 0, items: [], error: (err as Error).message,
   }))));
-  // Two entries that reached a sender reporting the same id (one team account on a LAN and a VPN target, say) list the same
-  // items. Retry identity is the sender's id, so each item makes one row and either entry acknowledges it; it's still a
-  // configuration finding on both.
+  // Two entries that reached a sender reporting the same id (one team account on a LAN and a VPN target, say) and list
+  // under the same receiver name list the same items. Retry identity is the sender's id, so each item makes one row and
+  // either entry acknowledges it; it's still a configuration finding on both. Entries with different receiver names
+  // (queue_pull_as) collect different items from that sender, so they aren't one too many.
   for (const e of entries) {
     if (!e.senderHostId) continue;
-    const same = entries.filter((o) => o !== e && o.senderHostId === e.senderHostId).map((o) => o.entry);
+    const same = entries.filter((o) => o !== e && o.senderHostId === e.senderHostId && o.receiver === e.receiver).map((o) => o.entry);
     if (same.length === 0) continue;
     const finding = `entries ${[e.entry, ...same].join(", ")} reached a sender reporting the same id '${e.senderHostId}'; each lists that sender's items, which arrive once. Keep queue_pull on one of them`;
     e.configFinding = e.configFinding ? `${e.configFinding}; ${finding}` : finding;
@@ -441,7 +452,8 @@ export function formatQueuePullReport(report: QueuePullReport): string {
     if (e.configFinding) lines.push(`  configuration: ${e.configFinding}`);
     for (const i of e.items) {
       if (i.outcome === "accepted" || i.outcome === "already-accepted") {
-        lines.push(`  ${i.remoteQitemId} -> ${i.localQitemId}${i.outcome === "already-accepted" ? " (already here)" : ""}${i.acked ? "" : ", not acknowledged yet"}`);
+        const unacked = e.senderHostId === null ? ", not acknowledged (the sender's identity is unknown)" : ", not acknowledged yet";
+        lines.push(`  ${i.remoteQitemId} -> ${i.localQitemId}${i.outcome === "already-accepted" ? " (already here)" : ""}${i.acked ? "" : unacked}`);
         if (i.possibleDuplicateOf) {
           lines.push(`    possible duplicate: ${i.possibleDuplicateOf.join(", ")} already here with the same remote id, from a sender that can't be told apart; check whether it is the same work`);
         }

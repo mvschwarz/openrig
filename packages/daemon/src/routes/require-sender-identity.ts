@@ -299,6 +299,20 @@ export function fromLocalClient(c: Context): boolean {
 }
 
 /**
+ * #3269: whether a request comes from a caller on this machine: a local client (above), or the local MCP HTTP adapter (a
+ * loopback peer that names a principal or file roots, with no forwarding or relay header), or a request made inside this
+ * process (no network peer). A create from such a caller
+ * whose sender isn't proven is this host's own; any other unproven sender is another host's, whose identity is unknown.
+ */
+export function fromLocalCaller(c: Context): boolean {
+  if (fromLocalClient(c)) return true;
+  if ([...FORWARDING_HEADERS, RELAY_HEADER].some((name) => c.req.header(name) !== undefined)) return false;
+  // A request with no network peer at all was made inside this process.
+  if (peerAddress(c) === undefined) return true;
+  return fromLoopbackPeer(c) && (c.req.header(IDENTITY_PRINCIPAL_HEADER) !== undefined || c.req.header(FILE_ROOTS_HEADER) !== undefined);
+}
+
+/**
  * What one of those four stores records for a request: `principal:v1` with the principal only when the request is DIRECT
  * and ATTRIBUTED (resolveRecordedProvenance says transport:v1: the header named the seat at this hop, not relayed, not
  * origin-unknown, not claimed), its peer is loopback with no forwarding header, and its principal header is exactly the

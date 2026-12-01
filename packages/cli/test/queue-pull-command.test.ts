@@ -398,10 +398,13 @@ describe("rig queue create answered with a staged row", () => {
   });
 
   it.each([
-    ["names the destination as a pull receiver: the hint points at this host's stage",
+    // #3269: the daemon reached decides by its own registry, so both read paths are named; a long listing is followed.
+    ["names the destination as a pull receiver: the hint points at this host's stage, and at the destination if that daemon pushes",
       () => ({ ok: true as const, registry: { hosts: [], pullReceivers: [{ id: "laptop", queue_delivery: "pull" as const }] } }),
-      "Destination host 'laptop' receives by pull, so this create is staged here, not sent: at the same endpoint and OPENRIG_HOME, " +
-      "run rig queue staged --state all --json and look for 'qitem-req-1'."],
+      "This CLI's host registry says destination host 'laptop' receives by pull. If the daemon this command reached does too, this create " +
+      "is staged there, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json, and while 'qitem-req-1' " +
+      "isn't listed and the answer names a nextAfter, run it again with --after <nextAfter>. If that daemon pushes to 'laptop' instead, " +
+      "replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' rig queue show 'qitem-req-1' --full --json."],
     ["can't be read: the hint keeps the destination daemon's read-back",
       () => ({ ok: false as const, error: "host registry not found at /fixture/hosts.yaml" }),
       "For destination host 'laptop', replace <destination-daemon-url> with its registered daemon URL and run: " +
