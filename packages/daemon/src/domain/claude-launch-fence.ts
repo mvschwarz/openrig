@@ -12,15 +12,21 @@ export type LaunchFenceVerdict = { ok: true }
 
 /**
  * - No fence: the seat's existing paths apply.
+ * - A hook whose nearest Claude was read and there is none (its Claude exited): refused for good, pending or not.
  * - Pending (the restart's stop until its launch's process is published, or a launch whose process was never observed):
  *   nothing is admitted; a waiter may try again.
  * - Required: the hook must name its pid (a hook from before the fence names none: unproven), and its nearest Claude,
  *   read for this request, must be the canonical process. One the walk couldn't read this time is tried again; one that
- *   isn't the canonical process (another Claude, or none: its Claude exited) is refused for good.
+ *   isn't the canonical process (another Claude, or the same pid with another start time) is refused for good.
  */
 export function launchFenceVerdict(fence: ClaudeLaunchFence | null, hookPid: number | null,
   observed: ClaudeLaunchedProcess | null | undefined): LaunchFenceVerdict {
   if (!fence) return { ok: true };
+  // A hook with no Claude above it at all (its Claude exited, the restart's stop included) never will have one: it stops
+  // rather than waiting out a fence that may stay pending until the seat's next launch.
+  if (hookPid !== null && observed === null) {
+    return { ok: false, code: "retired_process", retry: false, message: "This hook's Claude has exited; it can't act for the seat's current Claude launch." };
+  }
   if (fence.state === "pending" || !fence.process) {
     return { ok: false, code: "fence_pending", retry: true,
       message: "This seat's Claude is being relaunched in place; its new process isn't published yet." };

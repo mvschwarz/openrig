@@ -185,6 +185,11 @@ export type ClaudeRestartVerifyResult =
 
 const RESTART_STARTED = "seat.restart_in_place_started" as const;
 const RESTART_FINISHED = "seat.restart_in_place_finished" as const;
+/** #3766: the step a stop without a published replacement adds; the seat's launch fence stays pending meanwhile. */
+const FENCE_PENDING_STEP = "Until OpenRig next launches Claude in this seat, its hook bridge and identity recorder stay fenced: "
+  + "running the recovery command by hand doesn't lift the fence, the session identity of whatever Claude runs in the pane "
+  + "isn't recorded, sends to the seat are typed, and each hook-bridge request from that Claude costs the daemon a "
+  + "process-table read. Relaunching the seat through OpenRig lifts it.";
 const NOT_VERIFIED = [
   "Whether Claude saved the conversation before it exited (TERM, then KILL after the timeout).",
   "Whether each setting took effect in the replacement: its arguments are checked, not its behaviour.",
@@ -287,6 +292,12 @@ export class ClaudeInPlaceRestart {
         couldNotSee: [...report.couldNotSee, `what happened after an error during ${progress.stage}: ${error instanceof Error ? error.message : String(error)}`],
         message: `The restart stopped with an error during ${progress.stage}; the seat's state was not observed afterwards. It was not retried.`,
       };
+    }
+    // A stop with no published replacement leaves the seat's launch fence pending until OpenRig next launches Claude in it.
+    if ((result.outcome === "incomplete" || result.outcome === "native_unknown") && progress.fence !== undefined) {
+      let fence: ReturnType<SessionRegistry["launchFence"]> = null;
+      try { fence = this.deps.sessionRegistry.launchFence(seat.nodeId); } catch { /* unread: no note */ }
+      if (fence?.state === "pending") result = { ...result, remainingStep: [result.remainingStep, FENCE_PENDING_STEP].filter(Boolean).join(" ") };
     }
     this.persist({
       type: RESTART_FINISHED, runtime: "claude-code", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,

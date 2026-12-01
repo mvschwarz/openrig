@@ -63,7 +63,8 @@ hookBridgeRoutes.post("/seat/:seatRef", async (c) => {
 });
 
 /** The waiter's seat: authenticated like an activity hook, and naming the seat's current occupant. `recheck` runs the same
- *  checks again (the grant read afresh, the occupant), for a route that waits before it acts. */
+ *  checks again (the grant read afresh, the occupant, the launch fence), synchronously: every route calls it right before
+ *  its effect, since the route resumes after `await waiter(c)`. */
 async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string; sessionName: string; generation: string | null; body: Record<string, unknown>;
   recheck: () => Response | null } | Response> {
   const bridge = bridgeOf(c);
@@ -126,6 +127,8 @@ hookBridgeRoutes.post("/arm", async (c) => {
   const pref = w.bridge.preference(w.nodeId);
   if (!pref?.desired) return c.json({ ok: true, stop: true, reason: "This seat isn't opted in to the hook bridge." });
   const hookEvent = typeof w.body.hookEvent === "string" ? w.body.hookEvent : "unknown";
+  const stale = w.recheck();
+  if (stale) return stale;
   const { armId } = w.bridge.arm({ nodeId: w.nodeId, sessionName: w.sessionName, generation: w.generation, hookEvent,
     ...(typeof w.body.armId === "string" ? { armId: w.body.armId } : {}) });
   return c.json({ ok: true, armId, expireAfterSeconds: HOOK_BRIDGE_TIMEOUT_SECONDS - HOOK_BRIDGE_EXPIRE_MARGIN_SECONDS });
@@ -146,12 +149,16 @@ hookBridgeRoutes.post("/ack", async (c) => {
   const w = await waiter(c);
   if (w instanceof Response) return w;
   if (typeof w.body.armId !== "string" || typeof w.body.batchId !== "string") return c.json({ ok: false, code: "invalid_hook_bridge", error: "armId and batchId required." }, 400);
+  const stale = w.recheck();
+  if (stale) return stale;
   return c.json({ ok: true, ...w.bridge.ack(w.nodeId, w.sessionName, w.generation, w.body.armId, w.body.batchId) });
 });
 
 hookBridgeRoutes.post("/turn", async (c) => {
   const w = await waiter(c);
   if (w instanceof Response) return w;
+  const stale = w.recheck();
+  if (stale) return stale;
   w.bridge.turnStarted(w.nodeId);
   return c.json({ ok: true });
 });
@@ -160,6 +167,8 @@ hookBridgeRoutes.post("/expired", async (c) => {
   const w = await waiter(c);
   if (w instanceof Response) return w;
   if (typeof w.body.armId !== "string") return c.json({ ok: false, code: "invalid_hook_bridge", error: "armId required." }, 400);
+  const stale = w.recheck();
+  if (stale) return stale;
   w.bridge.expired(w.nodeId, w.sessionName, w.body.armId);
   return c.json({ ok: true });
 });

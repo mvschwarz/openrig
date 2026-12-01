@@ -556,14 +556,17 @@ describe("rig seat restart --keep-conversation, Claude: the hook and identity fe
 
   it("a restart that stopped nothing puts the fence back: the seat is unfenced again, and the running Claude's proof is kept", async () => {
     const w = world({ ignoresSignals: true, storedByRotation: true });
-    expect(await planThenRun(w)).toMatchObject({ outcome: "not_started" });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "not_started" });
+    expect(String(result.remainingStep ?? "")).not.toMatch(/stay fenced/);
     expect(new SessionRegistry(w.db).launchFence(w.node.id)).toBeNull();
     expect(w.db.prepare("SELECT COUNT(*) AS n FROM seat_hook_bridge WHERE node_id = ?").get(w.node.id)).toEqual({ n: 0 });
   });
 
-  it("a restart whose replacement couldn't be proven leaves the fence pending: nothing old is admitted", async () => {
+  it("a restart whose replacement couldn't be proven leaves the fence pending, and its remaining step says what that costs", async () => {
     const w = world({ launch: { ok: false, error: "not proven" } as HarnessLaunchResult });
-    expect(await planThenRun(w)).toMatchObject({ outcome: "incomplete" });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "incomplete",
+      remainingStep: expect.stringMatching(/Until OpenRig next launches Claude in this seat.*recovery command by hand doesn't lift the fence.*isn't recorded.*process-table read/) });
     expect(new SessionRegistry(w.db).launchFence(w.node.id)).toMatchObject({ state: "pending", process: null });
   });
 });

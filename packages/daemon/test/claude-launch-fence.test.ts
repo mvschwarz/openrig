@@ -3,7 +3,7 @@
 // the real bridge routes and the real activity route run against a process table the test controls; the fence moves
 // through the same registry calls the restart and the launch paths make (enter before the stop, the launch's arm, the
 // launch path's published process). Each hook names its own pid; the daemon reads its nearest Claude itself.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -147,6 +147,46 @@ describe("the bridge's waiters on a seat restarted in place (#3766)", () => {
     expect(await f.waiter("poll", 310, { armId })).toMatchObject({ status: 200, body: { ok: true, action: "wait" } });
     expect(f.bridge.status(f.node.id, f.sessions.currentOccupantTenure(f.node.id)!.generationUuid)).toMatchObject({
       arm: { armId }, turn: { state: "idle" }, launchFence: { state: "required" } });
+  });
+
+  it("a Claude with the canonical pid but another start time (a reused pid) is not the canonical process", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    const armId = (await f.waiter("arm", 310)).body.armId;
+    f.setRows([{ pid: 100, ppid: 1, pgid: 100, tpgid: 300, executableName: "bash", command: "-bash", startedAt: OLD_START },
+      claude(300, 100, `--resume ${T}`, FRESH_START, true), ...hook(310, 300), ...hook(320, 300)]);
+    for (const [route, extra] of [["arm", {}], ["poll", { armId }]] as const) {
+      expect(await f.waiter(route, 310, extra), route).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
+    }
+    expect(await f.identity(320, T2, { resumeLaunch: T, resumeLaunchFirst: true })).toMatchObject({ status: 409,
+      body: { code: "identity_retired_process", tokenPersisted: false } });
+    expect(f.row()).toMatchObject({ resume_token: T, resume_launch_token: T });
+  });
+
+  it("while the fence is pending, a waiter with no Claude above it at all stops; one under a live Claude tries again", async () => {
+    const f = fixture();
+    f.restartInPlace(false);
+    expect(await f.waiter("arm", 230)).toMatchObject({ status: 409, body: { code: "hook_bridge_retired_process", stop: true } });
+    expect(await f.waiter("arm", 310)).toMatchObject({ status: 409, body: { code: "hook_bridge_fence_pending", retryAfterMs: 1000 } });
+    expect(await f.identity(230, T2)).toMatchObject({ status: 409, body: { code: "identity_retired_process", tokenPersisted: false } });
+  });
+
+  it("arm, ack, turn and expired check the fence again right before their effect, after the route's await", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    const armId = (await f.waiter("arm", 310)).body.armId as string;
+    const effects = { arm: "arm", ack: "ack", turn: "turnStarted", expired: "expired" } as const;
+    for (const [route, extra] of [["arm", { hookEvent: "rearm", armId }], ["ack", { armId, batchId: "b" }], ["turn", {}], ["expired", { armId }]] as const) {
+      // The fence is required for the waiter's first checks (its seat lookup and authorize) and pending from then on:
+      // a restart's enterFence that ran between them.
+      const real = f.sessions.launchFence.bind(f.sessions);
+      let reads = 0;
+      const fence = vi.spyOn(f.sessions, "launchFence").mockImplementation((id) => (++reads <= 2 ? real(id) : { ...real(id)!, state: "pending", process: null }));
+      const effect = vi.spyOn(f.bridge, effects[route]);
+      expect(await f.waiter(route, 310, extra), route).toMatchObject({ status: 409, body: { code: "hook_bridge_fence_pending" } });
+      expect(effect, route).not.toHaveBeenCalled();
+      fence.mockRestore(); effect.mockRestore();
+    }
   });
 
   it("across a daemon restart the fence holds: the replacement's waiter re-arms, the old one still can't", async () => {
