@@ -760,8 +760,11 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
   it("names the shared seat refusals: reason, runtime, adopted session", async () => {
     const w = world();
     expect(await w.service.restartInPlace({ seatRef: SEAT })).toMatchObject({ ok: false, code: "missing_reason" });
-    w.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(w.node.id);
+    w.db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(w.node.id);
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "not_codex" });
+    // #3766: a Claude seat is the Claude restart's, unless the caller restarts Codex seats only (the provider switch).
+    w.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(w.node.id);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true, codexOnly: true })).toMatchObject({ ok: false, code: "not_codex" });
     w.db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.node.id);
     w.db.prepare("UPDATE sessions SET origin = 'claimed' WHERE id = ?").run(w.session.id);
     const claimed = await w.service.restartInPlace({ seatRef: SEAT, plan: true });

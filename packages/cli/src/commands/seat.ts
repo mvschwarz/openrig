@@ -971,6 +971,9 @@ identity remains unverified; a version number alone cannot clear it.
     body: Record<string, unknown>,
     opts: { json?: boolean },
     printOk: (data: Record<string, unknown>) => void,
+    /** #3766: a Claude seat's restart answers plan_required with the plan it would run; this prints it and returns the
+     *  body to send again with that plan's fingerprint. A Codex seat's restart never asks. */
+    onPlanRequired?: (plan: Record<string, unknown>) => Record<string, unknown>,
   ): Promise<void> => {
     const deps = getDeps();
     const daemon = await getDaemonStatus(deps.lifecycleDeps);
@@ -987,6 +990,10 @@ identity remains unverified; a version number alone cannot clear it.
         : path === "set-permissions"
           ? await client.post<Record<string, unknown>>(route, body, { timeoutMs: (body as Record<string, unknown>)["codexProfile"] !== undefined ? 30_000 : 10_000 })
           : await client.post<Record<string, unknown>>(route, body);
+      const plan = res.data["plan"];
+      if (onPlanRequired && res.status === 400 && res.data["code"] === "plan_required" && plan && typeof plan === "object") {
+        res = await client.post<Record<string, unknown>>(route, onPlanRequired(plan as Record<string, unknown>), { timeoutMs: 120_000 });
+      }
     } catch (err) {
       // A record's answer can be lost in more ways than a timeout: a connection lost after the request was sent, or a
       // response that couldn't be read. Each may follow a recorded home, so each keeps the operation id.
@@ -1025,9 +1032,15 @@ identity remains unverified; a version number alone cannot clear it.
     }
     // A restart that ran answers 200 with its outcome; only a verified replacement exits 0. Likewise
     // --verify answers 200 with its outcome, and only `moved` exits 0.
+    // A Claude seat's restart (#3766) succeeds as restarted, or as nothing_to_change when it didn't need one.
+    const restartOk = res.data["runtime"] === "claude-code"
+      ? res.data["outcome"] === "restarted" || res.data["outcome"] === "nothing_to_change"
+      : res.data["outcome"] === "restarted_account_unverified";
     const restartFailed = res.status < 400 && (
-      (path === "restart" && res.data["outcome"] !== "restarted_account_unverified")
-      || (path === "restart-verify" && res.data["outcome"] !== "moved"));
+      (path === "restart" && !restartOk)
+      || (path === "restart-verify" && (res.data["runtime"] === "claude-code"
+        ? !(res.data["cutover"] as { state?: string } | undefined)?.state?.startsWith("verified") || (res.data["conversation"] as { state?: string } | undefined)?.state === "unproven"
+        : res.data["outcome"] !== "moved")));
     if (opts.json) {
       console.log(JSON.stringify(res.data, null, 2));
       if (res.status >= 400) process.exitCode = res.status >= 500 ? 2 : 1;
@@ -1860,6 +1873,7 @@ Examples:
     .option("--reason <text>", "Audit reason (required when executing)")
     .option("--plan", "Run every check and show what a restart would keep; nothing is stopped or restarted")
     .option("--verify", "With --keep-conversation, after a real tool-using turn: check whether the restarted seat can be reported as moved")
+    .option("--restart-anyway", "Claude seats: restart even when the plan finds nothing to change")
     .option("--expect-account <text>", "With --verify: the account Codex's /status Account line must name")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--host <id>", "Restart a seat on this registered machine, over its SSH entry, as this seat")
@@ -1909,7 +1923,7 @@ Examples:
   rig seat restart dev.impl --keep-conversation --plan --json
   rig seat restart dev-impl@my-rig --keep-conversation --reason "take the home's new account"
   rig seat restart dev.impl --keep-conversation --verify --expect-account me@example.com`)
-    .action(async (seat: string, opts: { keepConversation: boolean; reason?: string; plan?: boolean; verify?: boolean; expectAccount?: string; operator?: string; host?: string; json?: boolean }) => {
+    .action(async (seat: string, opts: { keepConversation: boolean; reason?: string; plan?: boolean; verify?: boolean; restartAnyway?: boolean; expectAccount?: string; operator?: string; host?: string; json?: boolean }) => {
       if (opts.plan && opts.verify) {
         const error = { ok: false, code: "invalid_options", message: "--plan and --verify are separate steps; pass one." };
         if (opts.json) console.log(JSON.stringify(error, null, 2));
@@ -1933,6 +1947,7 @@ Examples:
           "seat", "restart", seat, "--keep-conversation",
           ...(opts.plan ? ["--plan"] : []),
           ...(opts.verify ? ["--verify"] : []),
+          ...(opts.restartAnyway ? ["--restart-anyway"] : []),
           ...(opts.expectAccount !== undefined ? ["--expect-account", opts.expectAccount] : []),
           ...(opts.reason !== undefined ? ["--reason", opts.reason] : []),
           ...(operator ? ["--operator", operator] : []),
@@ -1946,6 +1961,7 @@ Examples:
       }
       if (opts.verify) {
         await runLifecycleVerb("restart-verify", seat, { expectAccount: opts.expectAccount }, opts, (data) => {
+          if (data["runtime"] === "claude-code") { printClaudeRestartVerify(data); return; }
           console.log(`${String(data["outcome"])}: ${String(data["message"])}`);
           const turn = data["toolTurn"] as { completed: number; errors: number; state: string };
           console.log(`Tool turn since the restart: ${turn.state}, ${turn.completed} completed, ${turn.errors} errors.`);
@@ -1953,8 +1969,13 @@ Examples:
         });
         return;
       }
-      await runLifecycleVerb(opts.plan ? "restart-plan" : "restart", seat, opts.plan ? {} : { reason: opts.reason, operator: opts.operator }, opts, (data) => {
+      const body = opts.plan ? {} : { reason: opts.reason, operator: opts.operator };
+      await runLifecycleVerb(opts.plan ? "restart-plan" : "restart", seat, body, opts, (data) => {
         printRestartReport(data);
+      }, opts.plan ? undefined : (plan) => {
+        // The plan is shown before the run, and the run is tied to it: a seat that changed since is returned unrestarted.
+        if (!opts.json) { printRestartReport(plan); console.log(""); }
+        return { ...body, fingerprint: plan["fingerprint"], ...(opts.restartAnyway ? { restartAnyway: true } : {}) };
       });
     });
 
@@ -2344,6 +2365,7 @@ function restartProcessLimitsLine(data: Record<string, unknown>): string | null 
 }
 
 function printRestartReport(data: Record<string, unknown>): void {
+  if (data["runtime"] === "claude-code") { printClaudeRestartReport(data); return; }
   const seat = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
   console.log(`${data["outcome"] ? String(data["outcome"]) : "preview"}: ${seat?.logicalId}@${seat?.rigName} (${String(data["sessionName"])}, pane ${String(data["pane"])}, ${String(data["paneShape"])}).`);
   console.log(String(data["message"]));
@@ -2374,4 +2396,65 @@ function printRestartReport(data: Record<string, unknown>): void {
   if (data["recoveryCommand"]) console.log(`Recovery command: ${String(data["recoveryCommand"])}`);
   for (const item of (data["couldNotSee"] as string[] | undefined) ?? []) console.log(`Could not see: ${item}`);
   for (const peer of data["peers"] as Array<{ logicalId: string; effect: string }>) console.log(`Peer ${peer.logicalId}: ${peer.effect}`);
+}
+
+/** #3766: a Claude seat's restart plan or result. Values that can hold secrets (settings, environment) are never printed:
+ *  options by name, the config selector and auth reference by name. */
+function printClaudeRestartReport(data: Record<string, unknown>): void {
+  const seat = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+  console.log(`${data["outcome"] ? String(data["outcome"]) : "plan"}: ${seat?.logicalId}@${seat?.rigName} (${String(data["sessionName"])}, pane ${String(data["pane"])}, ${String(data["paneShape"])}).`);
+  console.log(String(data["message"]));
+  const process = data["process"] as { pid: number; startedAt: string | null; executable: string | null };
+  console.log(`Running Claude: process ${process.pid}${process.startedAt ? `, started ${process.startedAt}` : ""}${process.executable ? `, ${process.executable}` : ""}.`);
+  const conversation = data["conversation"] as { requested: string; detail: string; observed?: string | null };
+  console.log(`Conversation: ${conversation.requested}. ${conversation.detail}`);
+  const launcher = data["launcher"] as { launcher: string | null; target: string | null; detail: string };
+  console.log(`Launcher: ${launcher.launcher ?? "not recorded"}; target executable: ${launcher.target ?? "unknown"} (${launcher.detail}).`);
+  const versions = data["versions"] as { runningBefore: { value: string | null; detail: string }; target: { value: string | null; detail: string };
+    observedAfter?: { executable: string | null; detail: string } };
+  console.log(`Running version: ${versions.runningBefore.value ?? "unknown"}. ${versions.runningBefore.detail}`);
+  console.log(`Target version: ${versions.target.value ?? "unknown"}. ${versions.target.detail}`);
+  if (versions.observedAfter) console.log(`After: ${versions.observedAfter.executable ?? "executable unknown"}. ${versions.observedAfter.detail}`);
+  const launch = data["launch"] as { cwd: string; configDir: { value: string | null; detail: string }; auth: { reference: string | null; detail: string };
+    model: string | null; effort: string | null; permissionMode: string | null; options: string[]; notCarried: string[]; wrapper: string[] | null };
+  console.log(`Kept: cwd ${launch.cwd}; model ${launch.model ?? "(no flag)"}; effort ${launch.effort ?? "(no flag)"}; permissions ${launch.permissionMode ?? "(no flag)"}.`);
+  console.log(`Config: ${launch.configDir.value ?? "default"} (${launch.configDir.detail}) Auth: ${launch.auth.reference ?? "none of its own"} (${launch.auth.detail})`);
+  if (launch.wrapper) console.log(`Launch wrapper: ${launch.wrapper.join(" ")}.`);
+  console.log(`Options sent: ${launch.options.join(" ") || "(none)"}.`);
+  if (launch.notCarried.length) console.log(`Not carried: ${launch.notCarried.join(", ")}.`);
+  for (const setting of data["settings"] as Array<{ name: string; result: string; detail: string }>) console.log(`Setting ${setting.name}: ${setting.result}. ${setting.detail}`);
+  for (const note of (data["savedNotApplied"] as string[] | undefined) ?? []) console.log(`Saved choice: ${note}`);
+  const change = data["change"] as { applies: boolean; reasons: string[]; unknown: string[] };
+  console.log(change.applies ? "Something to change:" : "Nothing to change.");
+  for (const reason of change.reasons) console.log(`  - ${reason}`);
+  for (const unknown of change.unknown) console.log(`  - unknown: ${unknown}`);
+  const activity = data["activity"] as { state: string; detail: string };
+  console.log(`Activity: ${activity.state}. ${activity.detail}`);
+  const children = data["childProcesses"] as Array<{ pid: number; name: string }>;
+  if (children.length > 0) console.log(`Child processes (stopped with Claude): ${children.map((child) => `${child.name} ${child.pid}`).join(", ")}.`);
+  const stale = data["staleRestart"] as { startedAt: string; detail: string } | undefined;
+  if (stale) console.log(`Stale restart from ${stale.startedAt}: ${stale.detail}`);
+  const last = data["lastRestart"] as { outcome: string; finishedAt: string } | undefined;
+  if (last) console.log(`Last restart: ${last.outcome} at ${last.finishedAt}.`);
+  const held = data["paneHeld"] as { detail: string } | undefined;
+  if (held) console.log(`Pane held (remain-on-exit on): ${held.detail}`);
+  const seen = data["observedAfterStop"] as { detail: string } | undefined;
+  if (seen) console.log(`Observed after the stop: ${seen.detail}.`);
+  if (data["remainingStep"]) console.log(`Remaining step: ${String(data["remainingStep"])}`);
+  if (data["recoveryCommand"]) console.log(`Recovery command: ${String(data["recoveryCommand"])}`);
+  for (const item of (data["couldNotSee"] as string[] | undefined) ?? []) console.log(`Could not see: ${item}`);
+  if (data["outcome"] === "restarted") for (const item of (data["notVerified"] as string[] | undefined) ?? []) console.log(`Not verified: ${item}`);
+}
+
+function printClaudeRestartVerify(data: Record<string, unknown>): void {
+  console.log(String(data["message"]));
+  const cutover = data["cutover"] as { state: string; detail: string };
+  console.log(`Cutover: ${cutover.state}. ${cutover.detail}`);
+  const conversation = data["conversation"] as { state: string; detail: string };
+  console.log(`Conversation: ${conversation.state}. ${conversation.detail}`);
+  for (const setting of data["settings"] as Array<{ name: string; result: string; live: string; detail: string }>) {
+    console.log(`Setting ${setting.name}: ${setting.result}, ${setting.live}. ${setting.detail}`);
+  }
+  const versions = data["versions"] as { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null } };
+  console.log(`Target version: ${versions.target ?? "unknown"}; the replacement runs ${versions.observedAfter.executable ?? "an executable that couldn't be read"}${versions.observedAfter.sameAsTarget === true ? " (the target)" : versions.observedAfter.sameAsTarget === false ? " (not the target)" : ""}.`);
 }

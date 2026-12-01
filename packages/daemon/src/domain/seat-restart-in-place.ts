@@ -951,7 +951,7 @@ function readResumeToken(db: BetterSqlite3.Database, sessionId: string): string 
   return token && (row?.resume_type == null || row.resume_type === "codex_id") ? token : null;
 }
 
-function executableBase(row: NativeProcessRow): string {
+export function executableBase(row: NativeProcessRow): string {
   const name = row.executableName ?? processArgv(row.command)[0] ?? "";
   return (name.split("/").pop() ?? name).replace(/^-/, "");
 }
@@ -961,7 +961,7 @@ function executableBase(row: NativeProcessRow): string {
 const SH_RUNS_AS = new Set(["sh", "bash", "dash", "zsh"]);
 
 /** `/bin/sh <path>` running a launch script that OpenRig's tmux adapter staged, and nothing else. */
-function isStagedLaunchScript(row: NativeProcessRow): boolean {
+export function isStagedLaunchScript(row: NativeProcessRow): boolean {
   const argv = processArgv(row.command);
   return SH_RUNS_AS.has(executableBase(row)) && argv.length === 2 && /^(?:\/bin\/)?sh$/.test(argv[0]!) && isStagedSendScriptPath(argv[1]!);
 }
@@ -1064,7 +1064,7 @@ function startupGateStep(launch: Extract<HarnessLaunchResult, { ok: false }>, se
 }
 
 /** Processes under the Codex process, other than Codex itself. Reported, never refused. */
-function descendants(rows: NativeProcessRow[], codexPid: number, chain: NativeProcessRow[]): NativeProcessRow[] {
+export function descendants(rows: NativeProcessRow[], codexPid: number, chain: NativeProcessRow[]): NativeProcessRow[] {
   const own = new Set(chain.map((row) => row.pid));
   const byParent = new Map<number, NativeProcessRow[]>();
   for (const row of rows) {

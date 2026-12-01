@@ -36,6 +36,7 @@ import { observeClaudePermission } from "../domain/permission-drift.js";
 import { claudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
 import { unresolvedClaudePermissionModes } from "../domain/native-permission-selection.js";
 import { fileStartsWithShebang, type ClaudeManagedLaunch } from "../domain/claude-managed-launch.js";
+import type { OwnedSettingSelection } from "../domain/claude-restart-compose.js";
 import { contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { seatLaunchAdditionArgs, seatLaunchAdditionShellArgs } from "../domain/seat-launch-additions.js";
 import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal } from "../domain/seat-skill-storage.js";
@@ -686,6 +687,88 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     return { ok: true, resumeToken: generatedSessionId!, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedExecutable, ...launchNotes() };
   }
 
+  /** #3766: what OpenRig selects for its own settings entries in a launch of this seat by `executable` now: the hook
+   *  bridge (the seat's opt-in and that Claude's version, read by the bridge's bounded reader) and the throttled status
+   *  line. Read-only, for the in-place restart's plan. */
+  async restartSelections(nodeId: string, executable: string, cwd: string, sessionName: string): Promise<OwnedSettingSelection> {
+    const hookBridge = (await this.hookBridgeLaunch?.(nodeId, executable)) === true;
+    const notes: string[] = [];
+    const statusLine = await this.throttledStatusLine(nodeId, cwd, sessionName, notes) ?? null;
+    return {
+      hookBridge: hookBridge ? { on: true } : { on: false, why: "this seat's hook bridge isn't selected for this Claude (the seat hasn't opted in, or the Claude's version is unsupported or couldn't be read); delivery stays typed" },
+      statusLine: statusLine ? { value: statusLine } : { value: null, ...(notes[0] ? { why: notes[0] } : {}) },
+    };
+  }
+
+  /** #3766: the in-place restart's command, built and not sent. It runs `executable` with `args` exactly (composed from
+   *  the running launch, claude-restart-compose.ts) and `--resume`, through the seat's own launch shape: the managed
+   *  launch's environment for a seat with a permission mode, else the seat launch environment and its token step, as any
+   *  launch of this seat. No saved choice is laid over the arguments. */
+  async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
+    configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }> {
+    if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
+    const warnings: string[] = [];
+    const settingsSeat = { openrigHome: this.stateDir, session: binding.tmuxSession };
+    const composed = [...opts.args, "--resume", opts.resumeToken];
+    const packetEnv = compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken });
+    const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, opts.args);
+    if (binding.permissionMode !== undefined) {
+      if (!this.claudeManagedLaunch) return { ok: false, error: "The managed Claude launch is unavailable in this daemon; nothing was built." };
+      try {
+        const managed = await this.claudeManagedLaunch.prepare({ nodeId: binding.nodeId, cwd: binding.cwd, executable: opts.executable,
+          ...(opts.configDir !== undefined ? { continuationConfigDir: opts.configDir } : {}),
+          ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}),
+          session: binding.tmuxSession, pane: binding.tmuxPane, generation: binding.launchGeneration }, binding.permissionMode);
+        warnings.push(...managed.warnings);
+        const command = managed.command(nativeArgs, { ...claudeResumeLaunchEnv(opts.resumeToken), ...packetEnv });
+        return { ok: true, command, core: command, posix: false, warnings };
+      } catch (error) { return { ok: false, error: (error as Error).message }; }
+    }
+    let wrapperPrefix = "";
+    if (binding.launchWrapper?.length) {
+      if (!this.seatLaunchEnvironment) return { ok: false, error: "launch_wrapper support unavailable; nothing was built." };
+      try { wrapperPrefix = this.seatLaunchEnvironment.resolveLaunchWrapper(binding.launchWrapper).map(shellQuote).join(" ") + " "; }
+      catch { return { ok: false, error: "launch_wrapper unavailable; nothing was built." }; }
+    }
+    const configPrefix = opts.configDir != null && this.seatLaunchEnvironment ? `CLAUDE_CONFIG_DIR=${shellQuote(opts.configDir)} ` : "";
+    if (opts.configDir != null && !configPrefix) warnings.push("This launch cannot privately apply the running Claude's config selector; ordinary pane selection is used.");
+    const core = `${configPrefix}${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}exec ${wrapperPrefix}${shellQuote(opts.executable)} ${nativeArgs.map(shellQuote).join(" ")}`;
+    if (!this.seatLaunchEnvironment) return { ok: true, command: core, core, posix: false, warnings };
+    let seatToken: ReturnType<ClaudeManagedLaunch["seatTokenLaunch"]> = null;
+    try { seatToken = this.claudeManagedLaunch?.seatTokenLaunch?.(binding.nodeId) ?? null; }
+    catch (error) { return { ok: false, error: (error as Error).message }; }
+    if (seatToken) warnings.push(...seatToken.warnings);
+    try {
+      const command = await this.seatLaunchEnvironment.command(binding.tmuxSession, core, { nodeId: binding.nodeId, generation: binding.launchGeneration,
+        runtime: this.runtime, ...(binding.launchWrapper?.length ? { launchWrapper: binding.launchWrapper } : {}), claudeShellLookup: false,
+        ...(seatToken ? { claudeTokenStep: seatToken.step } : {}), ...(opts.launchShell !== undefined ? { launchShell: opts.launchShell } : {}) });
+      if (seatToken && !command.includes(seatToken.step)) {
+        if (seatToken.ref.kind === "api-key") return { ok: false, error: "This pane cannot apply the seat's selected API key; nothing was built." };
+        warnings.push(this.claudeManagedLaunch?.tokenNotApplied?.(binding.nodeId, seatToken.ref, "the seat's pane shell can't run the token step") ?? claudeSeatTokenFallbackNotice(seatToken.ref, "the seat's pane shell can't run the token step"));
+      }
+      return { ok: true, command, core, posix: !!seatToken && command.includes(seatToken.step), warnings };
+    } catch (error) { return { ok: false, error: `The seat's launch environment couldn't be built: ${(error as Error).message}` }; }
+  }
+
+  /** #3766: type a command buildRestartCommand built into the pane's shell, then prove the resume as a launch does.
+   *  Nothing is prepared again, and no native prompt is answered for the seat (the trust prompt's auto-drive included). */
+  async sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult> {
+    const session = binding.tmuxSession!;
+    const sent = await this.tmux.sendShellCommand(session, built.command, undefined, { sourceInPane: true, ...(built.posix ? { posix: true } : {}) });
+    if (!sent.ok) return { ok: false, error: `Failed to send the restart command: ${sent.message}` };
+    return this.verifyRestartInPane(binding, launch, this.tmux.stagedLaunchTypedLine?.(session));
+  }
+
+  /** #3766: prove a restart's resume that the caller started (a respawned pane, or sendRestartCommand). */
+  async verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }, launchLine?: string): Promise<HarnessLaunchResult> {
+    const pinned = { binding, token: launch.resumeToken, inPlace: false, executable: launch.executable,
+      scriptLaunch: fileStartsWithShebang(launch.executable) } as { binding: NodeBinding; token: string; inPlace?: boolean; executable?: string; scriptLaunch?: boolean; process?: ClaudeLaunchedProcess };
+    this.autoLaunches.set(binding.nodeId, pinned);
+    const verification = await this.verifyResumeLaunch(binding, launchLine, { autoDrive: false });
+    const launchedProcess = pinned.process ? { launchedProcess: { ...pinned.process } } : {};
+    return { ...verification, ...launchedProcess };
+  }
+
   async checkReady(binding: NodeBinding, options?: ReadinessOptions): Promise<ReadinessResult> {
     binding = { ...binding };
     if (!binding.tmuxSession) {
@@ -935,7 +1018,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ? "absent" : "unknown";
   }
 
-  private async verifyResumeLaunch(binding: NodeBinding, launchLine?: string): Promise<HarnessLaunchResult> {
+  private async verifyResumeLaunch(binding: NodeBinding, launchLine?: string, opts?: { autoDrive?: boolean }): Promise<HarnessLaunchResult> {
     const tmuxSession = binding.tmuxSession!;
     // A quick window, then a longer one only while the boot is still in progress, as the Codex adapter does it.
     // The longer one is the readiness setting less the quick window, as a number of polls counted from here; it is per
@@ -997,7 +1080,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         };
       }
 
-      if (this.autoDriveProviderPrompts && probe.code === "trust_gate") {
+      if (this.autoDriveProviderPrompts && opts?.autoDrive !== false && probe.code === "trust_gate") {
         // In the longer wait the occupant has not been looked at since the window ended: press Enter only for this launch's
         // own Claude. Anything else keeps main's result, as if the loop had ended.
         if (slowStart && await this.paneOccupant(binding, false) !== "own") {

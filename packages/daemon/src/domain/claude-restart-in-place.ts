@@ -1,0 +1,778 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import nodePath from "node:path";
+import type BetterSqlite3 from "better-sqlite3";
+import { shellQuote } from "../adapters/shell-quote.js";
+import type { ArbitratedSeatState } from "./activity-taxonomy.js";
+import type { EventBus } from "./event-bus.js";
+import { claudeResumeRotation, type SessionRegistry } from "./session-registry.js";
+import type { HarnessLaunchResult, NodeBinding } from "./runtime-adapter.js";
+import type { PersistedEvent, RigEvent } from "./types.js";
+import {
+  listNativeProcesses, observeClaudeResumeLaunch, processArgv, verifyClaudePaneProcess,
+  type ClaudeLaunchedProcess, type NativeProcessLister, type NativeProcessRow,
+} from "./native-process-lineage.js";
+import { readNativeExecutablePaths } from "./native-process-executable.js";
+import { isShellForeground } from "./shell-classifier.js";
+import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
+import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
+import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
+import { readClaudeSeatTokenRef } from "./claude-seat-token.js";
+import { composeClaudeRestartArguments, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
+import {
+  defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript,
+  type InPlaceRestartTmux, type ProcessFacts,
+} from "./seat-restart-in-place.js";
+
+/**
+ * #3766 — restart ONE Claude Code seat in place (revision 3 on the issue): stop Claude in the seat's own pane and start it
+ * again on the same conversation, with the launch choices it runs with now. Only OpenRig's own settings entries change to
+ * what OpenRig selects now (claude-restart-compose.ts), and the executable is the one the seat's installation selects.
+ * The seat keeps its name, pane, queue rows and occupant: no new session row, no generation change, no handover.
+ *
+ * A sibling of the Codex restarter (seat-restart-in-place.ts), not a generalisation of it: both use the same pane
+ * primitives (pane-cutover.ts) and the same restart journal. The caller (SeatLifecycleService) resolves the seat, applies
+ * the shared refusals and holds the seat's lifecycle lease around execute.
+ *
+ * What it does NOT prove: that Claude saved the conversation before it exited, or that each setting took effect once
+ * the replacement started; the result names those as not verified. Process startup alone is not continuity.
+ */
+
+/** The Claude launch surface this restart reuses (ClaudeCodeAdapter). */
+export interface InPlaceClaudeLauncher {
+  restartSelections(nodeId: string, executable: string, cwd: string, sessionName: string): Promise<OwnedSettingSelection>;
+  buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
+    configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }>;
+  sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
+  verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
+}
+
+/** Where the seat's Claude installation's launcher is, and the file it selects now. `retained` only when the launcher
+ *  is the one this seat's installation launched, recorded at its launch; a launcher reconstructed afterwards isn't. */
+export interface ClaudeLauncherEvidence {
+  launcher: string | null;
+  retained: boolean;
+  target: string | null;
+  detail: string;
+}
+
+export interface ClaudeRestartIo {
+  readProcess(pid: number): Promise<ProcessFacts | null>;
+  /** The running launch's options, mapped by the target's own help, and its config selector. */
+  captureLaunch(pid: number, executable: string, sessionName: string): Promise<ClaudeContinuationLaunch>;
+  /** The launcher and its current target, from the running process's evidence. */
+  resolveLauncher(input: { argv0: string | null; executablePath: string | null }): ClaudeLauncherEvidence;
+  /** `<executable> --version`, bounded; null when it can't be read. */
+  readVersion(executable: string): Promise<string | null>;
+  /** A file's change time (ms) and identity, never its contents; null when it can't be read. */
+  statFile(path: string): { ctimeMs: number; ino: number; size: number } | null;
+  /** The seat's auth reference by name only (a subscription token's label, an API key's), never its value. */
+  authReference(nodeId: string): { label: string; kind: "subscription_token" | "api_key" } | null;
+}
+
+export interface ClaudeRestartDeps {
+  db: BetterSqlite3.Database;
+  sessionRegistry: SessionRegistry;
+  eventBus: EventBus;
+  tmux: InPlaceRestartTmux;
+  claude: InPlaceClaudeLauncher;
+  activity?: { getSeatState(nodeId: string): ArbitratedSeatState | null } | null;
+  listProcesses?: NativeProcessLister;
+  io?: Partial<ClaudeRestartIo>;
+  timing?: Partial<PaneCutoverTiming>;
+  now?: () => Date;
+  daemonStartedAt?: Date;
+}
+
+export interface ClaudeRestartTarget {
+  seat: { rigId: string; rigName: string; logicalId: string; nodeId: string };
+  sessionId: string;
+  sessionName: string;
+  /** The seat's saved choices for its next ordinary launch: shown beside the running ones, never applied here. */
+  saved: { model: string | null; effort: string | null; posture: string | null };
+  binding: NodeBinding;
+}
+
+export type ClaudeRestartRefusalCode =
+  | "pane_unverified" | "pane_shape_unknown" | "resume_binding_unverified" | "launch_unreadable"
+  | "restart_in_progress" | "relaunch_unavailable" | "tmux_probe_failed" | "plan_required" | "plan_changed";
+
+export interface ClaudeRestartRefusal { ok: false; code: ClaudeRestartRefusalCode; message: string; guidance?: string; detail?: unknown; plan?: ClaudeRestartReport }
+
+export type ClaudeRestartOutcome = "nothing_to_change" | "restarted" | "not_started" | "incomplete" | "native_unknown";
+
+type PaneShape = "shell_backed" | "direct_native";
+
+export interface ClaudeRestartReport {
+  ok: true;
+  runtime: "claude-code";
+  planOnly: boolean;
+  outcome?: ClaudeRestartOutcome;
+  message: string;
+  /** What --keep-conversation passes back to restart this plan: the selected process, pane, conversation, launcher target
+   *  and retained launch choices. Activity, children and other telemetry aren't in it. */
+  fingerprint: string;
+  seat: ClaudeRestartTarget["seat"];
+  sessionName: string;
+  pane: string;
+  paneShape: PaneShape;
+  conversation: { requested: string; proof: "argv" | "rotation"; detail: string;
+    /** After a restart: the conversation the replacement is on, and how that was established. */
+    observed?: string | null; rotation?: { from: string; to: string; proof: "process_bound" } | null };
+  process: { pid: number; startedAt: string | null; executable: string | null };
+  launcher: ClaudeLauncherEvidence;
+  /** Running-before, target and observed-after, kept apart: a target's version is never reported as a running one. */
+  versions: {
+    runningBefore: { value: string | null; detail: string };
+    target: { executable: string | null; value: string | null; detail: string };
+    observedAfter?: { executable: string | null; sameAsTarget: boolean | null; value: string | null; detail: string };
+  };
+  launch: {
+    cwd: string; configDir: { value: string | null; detail: string };
+    auth: { reference: string | null; kind: string | null; detail: string };
+    model: string | null; effort: string | null; permissionMode: string | null;
+    /** The option names the restart sends, in order (values aren't shown: settings can hold secrets). */
+    options: string[];
+    /** Running options the restart can't carry, by name. */
+    notCarried: string[];
+    wrapper: string[] | null;
+  };
+  settings: OwnedSettingOutcome[];
+  /** Saved choices that differ from the running ones: shown, not applied. */
+  savedNotApplied: string[];
+  change: { applies: boolean; reasons: string[]; unknown: string[] };
+  activity: { state: "working" | "needs_input" | "idle" | "unknown"; needsInput: number | null; detail: string };
+  childProcesses: Array<{ pid: number; name: string }>;
+  oldProcess: { pid: number; startedAt: string | null };
+  newProcess?: { pid: number; startedAt: string | null };
+  paneHeld?: { option: "remain-on-exit"; value: "on"; previous: string | null; detail: string };
+  observedAfterStop?: { pane: "present" | "gone" | "unknown"; process: "running" | "exited" | "unknown"; detail: string };
+  staleRestart?: { startedAt: string; oldPid: number | null; pane: string | null; detail: string };
+  lastRestart?: { outcome: string; finishedAt: string };
+  remainingStep?: string;
+  recoveryCommand?: string;
+  couldNotSee: string[];
+  notVerified: string[];
+  warnings: string[];
+}
+
+export type ClaudeRestartVerifyResult =
+  | {
+      ok: true; runtime: "claude-code"; seat: ClaudeRestartTarget["seat"]; message: string;
+      cutover: { state: "verified" | "seat_restarted_since"; detail: string };
+      conversation: { requested: string; stored: string | null; state: "same" | "rotated_with_proof" | "unproven"; detail: string };
+      settings: Array<{ name: string; result: string; live: "emitted" | "not_emitted" | "unknown"; detail: string }>;
+      versions: { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null } };
+    }
+  | { ok: false; code: "no_restart_recorded" | "restart_not_completed"; message: string };
+
+const RESTART_STARTED = "seat.restart_in_place_started" as const;
+const RESTART_FINISHED = "seat.restart_in_place_finished" as const;
+const NOT_VERIFIED = [
+  "Whether Claude saved the conversation before it exited (TERM, then KILL after the timeout).",
+  "Whether each setting took effect in the replacement: its arguments are checked, not its behaviour.",
+];
+
+interface Observed {
+  report: ClaudeRestartReport;
+  top: NativeProcessRow;
+  panePid: number;
+  relaunchArgs: string[];
+  configDir: string | null | undefined;
+  executable: string;
+  priorRemainOnExit: string | null;
+  launchShell?: string;
+}
+
+interface Progress { stage: string; paneHeld: ClaudeRestartReport["paneHeld"] }
+
+export class ClaudeInPlaceRestart {
+  private readonly io: ClaudeRestartIo;
+  private readonly timing: PaneCutoverTiming;
+  private readonly listProcesses: NativeProcessLister;
+  private readonly now: () => Date;
+  private readonly daemonStartedAt: Date;
+
+  constructor(private readonly deps: ClaudeRestartDeps) {
+    this.io = { ...defaultClaudeRestartIo(deps.db), ...deps.io };
+    this.timing = {
+      pollMs: deps.timing?.pollMs ?? 100,
+      timeoutMs: deps.timing?.timeoutMs ?? 5_000,
+      sleep: deps.timing?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+    };
+    this.listProcesses = deps.listProcesses ?? listNativeProcesses;
+    this.now = deps.now ?? (() => new Date());
+    this.daemonStartedAt = deps.daemonStartedAt ?? new Date(Date.now() - process.uptime() * 1000);
+  }
+
+  /** The newest started-event seq for a node; a request records it before waiting for the lifecycle lease. */
+  latestStartedSeq(nodeId: string): number {
+    const row = this.deps.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE node_id = ? AND type = ?")
+      .get(nodeId, RESTART_STARTED) as { seq: number | null } | undefined;
+    return row?.seq ?? 0;
+  }
+
+  /** Every check, read-only: the plan a restart would start from, or the refusal it would give. Not a reservation. */
+  async plan(target: ClaudeRestartTarget): Promise<ClaudeRestartReport | ClaudeRestartRefusal> {
+    const observed = await this.observe(target, null);
+    if ("code" in observed) return observed;
+    const { report } = observed;
+    return { ...report, message: report.change.applies
+      ? "Preview only: nothing was stopped or restarted."
+      : "Preview only: there is nothing to change, so a restart would return without stopping anything (--restart-anyway overrides that)." };
+  }
+
+  /** Under the caller's lifecycle lease: re-observe, compare with the plan the CLI showed, then restart once. */
+  async execute(target: ClaudeRestartTarget, input: { reason: string; operator: string | null; seenStartedSeq: number;
+    fingerprint: string | null; restartAnyway: boolean }): Promise<ClaudeRestartReport | ClaudeRestartRefusal> {
+    const observed = await this.observe(target, input.seenStartedSeq);
+    if ("code" in observed) return observed;
+    const { report } = observed;
+    // Every run starts from a plan the caller has shown: without its fingerprint, this answers with the plan instead.
+    if (!input.fingerprint) {
+      return { ok: false, code: "plan_required", plan: { ...report, message: "The plan a restart would run." },
+        message: "A Claude seat's restart takes the fingerprint of the plan it was shown; nothing was stopped.",
+        guidance: "rig seat restart <seat> --keep-conversation shows this plan and passes its fingerprint." };
+    }
+    if (report.fingerprint !== input.fingerprint) {
+      return { ok: false, code: "plan_changed", plan: { ...report, message: "The plan now." },
+        message: "The seat changed since its plan was shown (its process, pane, conversation, launcher target or launch choices); nothing was stopped.",
+        guidance: "Review the plan now (in plan) and run the restart again if it's still wanted." };
+    }
+    if (!report.change.applies && !input.restartAnyway) {
+      return { ...report, outcome: "nothing_to_change", message: "Nothing to change; the seat was not restarted." };
+    }
+    const { sessionName, seat } = target;
+    this.persist({
+      type: RESTART_STARTED, runtime: "claude-code", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
+      pane: report.pane, paneShape: report.paneShape, oldPid: observed.top.pid, oldStartedAt: observed.top.startedAt ?? null,
+      conversationId: report.conversation.requested, fingerprint: report.fingerprint, restartAnyway: input.restartAnyway,
+      reason: input.reason.trim(), operator: input.operator,
+    });
+    // From here every exit records a result, a throw included: a started restart with no result refuses later ones.
+    const progress: Progress = { stage: "stop", paneHeld: undefined };
+    let result: ClaudeRestartReport;
+    try {
+      result = await this.restart(target, observed, progress);
+    } catch (error) {
+      result = {
+        ...report, outcome: "native_unknown", recoveryCommand: this.recoveryCommand(observed),
+        ...(progress.paneHeld ? { paneHeld: progress.paneHeld } : {}),
+        couldNotSee: [...report.couldNotSee, `what happened after an error during ${progress.stage}: ${error instanceof Error ? error.message : String(error)}`],
+        message: `The restart stopped with an error during ${progress.stage}; the seat's state was not observed afterwards. It was not retried.`,
+      };
+    }
+    this.persist({
+      type: RESTART_FINISHED, runtime: "claude-code", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId, sessionName,
+      outcome: result.outcome as "restarted" | "not_started" | "incomplete" | "native_unknown",
+      newPid: result.newProcess?.pid ?? null, newStartedAt: result.newProcess?.startedAt ?? null,
+      conversationId: report.conversation.requested, executable: observed.executable, targetVersion: report.versions.target.value,
+      settings: report.settings.map((s) => ({ name: s.name, result: s.result, composed: s.composed })),
+      paneHeld: !!result.paneHeld, finishedAt: this.now().toISOString(),
+    });
+    return result;
+  }
+
+  private recoveryCommand(observed: Observed): string {
+    return `${shellQuote(observed.executable)} --resume ${shellQuote(observed.report.conversation.requested)}`;
+  }
+
+  private async restart(target: ClaudeRestartTarget, observed: Observed, progress: Progress): Promise<ClaudeRestartReport> {
+    const { report, top, panePid } = observed;
+    const pane = report.pane;
+    const recoveryCommand = this.recoveryCommand(observed);
+    const recoveryNote = "The recovery command resumes the conversation by hand; it doesn't carry the seat's launch options, which --plan lists.";
+    const launch = { resumeToken: report.conversation.requested, executable: observed.executable };
+
+    progress.stage = "build";
+    const built = await this.deps.claude.buildRestartCommand(target.binding, { resumeToken: launch.resumeToken, executable: launch.executable,
+      args: observed.relaunchArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
+    if (!built.ok) {
+      return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
+    }
+    report.warnings.push(...built.warnings);
+    // The launch about to resume this conversation, recorded before it starts: the first hook of the replacement may
+    // name the conversation Claude continued it as (#1077). It clears the previous launch's process record.
+    this.deps.sessionRegistry.recordResumeLaunch(target.sessionId, launch.resumeToken);
+
+    let launched: HarnessLaunchResult;
+    let held: ClaudeRestartReport["paneHeld"];
+    if (report.paneShape === "shell_backed") {
+      progress.stage = "stop";
+      const stopped = await this.stopUnderShell(pane, panePid, top);
+      if (stopped === "running") {
+        return { ...report, outcome: "not_started", recoveryCommand, message: "Claude did not exit after TERM and KILL; nothing was restarted and the original process is still running." };
+      }
+      if (stopped === "unknown") {
+        return { ...report, outcome: "native_unknown", recoveryCommand, remainingStep: recoveryNote,
+          couldNotSee: [...report.couldNotSee, "whether the original Claude exited and the pane's shell is back in the foreground"],
+          message: "Signals were sent, but the pane could not be observed afterwards; no resume was attempted." };
+      }
+      progress.stage = "resume";
+      launched = await this.deps.claude.sendRestartCommand(target.binding, built, launch);
+    } else {
+      // Hold the pane before any signal: without remain-on-exit, Claude exiting would destroy the pane.
+      progress.stage = "pane hold";
+      const set = await this.deps.tmux.setRemainOnExit(pane, true);
+      const readBack = await this.deps.tmux.getPaneLocalOption(pane, "remain-on-exit");
+      if (readBack !== "on") {
+        const undo = readBack !== observed.priorRemainOnExit ? await this.deps.tmux.restorePaneOption(pane, "remain-on-exit", observed.priorRemainOnExit) : { ok: true as const };
+        const why = !set.ok ? set.message : readBack === undefined ? "the setting could not be read back" : `it reads back as ${readBack ?? "unset"}`;
+        return { ...report, outcome: "not_started", recoveryCommand,
+          ...(undo.ok ? {} : { warnings: [...report.warnings, `remain-on-exit could not be put back to ${observed.priorRemainOnExit ?? "unset"}: ${undo.message}`] }),
+          message: `Nothing was stopped: the pane could not be held with remain-on-exit (${why}), so Claude was not signalled and is still running.` };
+      }
+      held = { option: "remain-on-exit", value: "on", previous: observed.priorRemainOnExit,
+        detail: "Left on so the pane survives for recovery; restored only after a verified replacement." };
+      progress.paneHeld = held;
+      progress.stage = "stop";
+      const terminated = await terminatePaneInPlace(this.deps.tmux, pane, this.timing, "Claude");
+      if (!terminated.ok) return this.afterFailedStop(target, report, top, held, recoveryCommand, terminated.message, progress);
+      progress.stage = "respawn";
+      const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: report.launch.cwd, groupSeatOf: target.seat.nodeId });
+      if (!respawned.ok) return this.afterFailedStop(target, report, top, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
+      if (respawned.warnings) report.warnings.push(...respawned.warnings);
+      progress.stage = "resume";
+      launched = await this.deps.claude.verifyRestartInPane(target.binding, launch);
+    }
+
+    if (!launched.ok) {
+      const missing = launched.recovery === "retry_fresh";
+      return {
+        ...report, outcome: "incomplete", recoveryCommand, ...(held ? { paneHeld: held } : {}),
+        remainingStep: missing
+          ? `Claude found no saved conversation ${launch.resumeToken} for this seat; no fresh conversation was started. Find where it was saved before resuming. ${recoveryNote}`
+          : launched.recovery === "attention_required"
+            ? `Resolve what Claude shows in the pane (rig capture ${target.sessionName}); OpenRig answered nothing there. Nothing was retried.`
+            : `Check the pane (rig capture ${target.sessionName}); nothing was retried. ${recoveryNote}`,
+        message: `The original Claude exited and the resume started in the same pane, but it wasn't proven: ${launched.error}`,
+      };
+    }
+    progress.stage = "identity check";
+    const verified = await this.verifyReplacement(target, report, launched.launchedProcess ?? null);
+    if (verified.outcome !== "restarted" || !held) return held ? { ...verified, paneHeld: held } : verified;
+    progress.stage = "restoring remain-on-exit";
+    const restored = await this.deps.tmux.restorePaneOption(pane, "remain-on-exit", observed.priorRemainOnExit);
+    progress.paneHeld = restored.ok ? undefined : held;
+    return restored.ok ? verified
+      : { ...verified, paneHeld: { ...held, detail: `The replacement is verified, but remain-on-exit could not be restored: ${restored.message}` } };
+  }
+
+  /** `--verify`: re-read this restart's evidence without restarting anything or asking for a new model turn. */
+  async verify(target: ClaudeRestartTarget): Promise<ClaudeRestartVerifyResult> {
+    const rows = this.deps.db.prepare("SELECT type, payload FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 1")
+      .all(target.seat.nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ type: string; payload: string }>;
+    const latest = rows[0];
+    if (!latest) return { ok: false, code: "no_restart_recorded", message: "This seat has no recorded in-place restart to verify." };
+    if (latest.type === RESTART_STARTED) return { ok: false, code: "restart_not_completed", message: "The latest in-place restart of this seat has not finished." };
+    const finished = JSON.parse(latest.payload) as Extract<RigEvent, { type: "seat.restart_in_place_finished"; runtime: "claude-code" }>;
+    if (finished.runtime !== "claude-code" || finished.outcome !== "restarted") {
+      return { ok: false, code: "restart_not_completed", message: `The latest in-place restart ended ${finished.outcome}; there is nothing to verify.` };
+    }
+    const rows2 = await this.listProcesses();
+    const row = rows2.find((candidate) => candidate.pid === finished.newPid && (candidate.startedAt ?? null) === finished.newStartedAt);
+    const cutover = row
+      ? { state: "verified" as const, detail: `Process ${finished.newPid}, started ${finished.newStartedAt}, the restart's replacement, is still running.` }
+      : { state: "seat_restarted_since" as const, detail: "The restart's replacement process is no longer running; what runs in the pane now wasn't started by this restart." };
+    const conversation = this.conversationAfter(target, finished.conversationId, finished.newPid !== null && finished.newStartedAt !== null
+      ? { pid: finished.newPid, startedAt: finished.newStartedAt } : null);
+    const argv = row ? processArgv(row.command) : null;
+    const settings = finished.settings.map((setting) => {
+      const live: "emitted" | "not_emitted" | "unknown" = !argv || setting.composed === "unknown" ? "unknown"
+        : emittedSetting(argv, setting.name) === (setting.composed === "on") ? "emitted" : "not_emitted";
+      return { name: setting.name, result: setting.result, live,
+        detail: live === "unknown" ? "The replacement's arguments couldn't be compared." : live === "emitted"
+          ? "The replacement's arguments carry what the restart composed. Whether Claude acted on it isn't shown here."
+          : "The replacement's arguments don't carry what the restart composed." };
+    });
+    const exe = row ? (row.executablePath ?? (await readNativeExecutablePaths([row.pid]).catch(() => new Map<number, string>())).get(row.pid) ?? null) : null;
+    return {
+      ok: true, runtime: "claude-code", seat: target.seat, cutover, conversation, settings,
+      versions: { target: finished.targetVersion, observedAfter: { executable: exe, sameAsTarget: exe ? samePath(exe, finished.executable) : null } },
+      message: cutover.state === "verified" && conversation.state !== "unproven"
+        ? "The restart's replacement still runs in the pane on the requested conversation (or its proven rotation)."
+        : "The restart's evidence doesn't hold now; see each part.",
+    };
+  }
+
+  // -- observation --
+
+  private async observe(target: ClaudeRestartTarget, seenStartedSeq: number | null): Promise<Observed | ClaudeRestartRefusal> {
+    const { binding, sessionName, seat } = target;
+    const history = this.restartHistory(seat.nodeId, seenStartedSeq);
+    if ("code" in history) return history;
+
+    const pane = binding.tmuxPane;
+    let panes: Awaited<ReturnType<InPlaceRestartTmux["listPanes"]>>;
+    try { panes = await this.deps.tmux.listPanes(sessionName); } catch (error) {
+      return { ok: false, code: "tmux_probe_failed", message: `tmux pane lookup failed: ${(error as Error).message}; nothing was stopped.` };
+    }
+    if (!pane || panes.length !== 1 || panes[0]?.id !== pane) {
+      return { ok: false, code: "pane_unverified", message: `Session "${sessionName}" must have exactly the seat's bound pane ${pane ?? "(none)"}; observed ${panes.map((p) => p.id).join(", ") || "no panes"}. Nothing was stopped.` };
+    }
+
+    const row = this.sessionRow(target.sessionId);
+    const token = row?.resume_type === "claude_id" ? row.resume_token?.trim() || null : null;
+    if (!token) {
+      return { ok: false, code: "resume_binding_unverified", message: "The seat's session has no stored Claude conversation id, so there is nothing to resume in place.",
+        guidance: "Record the conversation with: rig seat set-resume-token" };
+    }
+    // The process must be on the stored conversation: its argv names it, or names the token a recorded, process-bound
+    // rotation started from (#1077).
+    const rotation = claudeResumeRotation(row);
+    const rows = await this.listProcesses();
+    const panePid = await this.deps.tmux.getPanePid(pane);
+    if (!panePid) return { ok: false, code: "pane_unverified", message: "The pane's process could not be read. Nothing was stopped." };
+    const native = await verifyClaudePaneProcess({ target: pane, tmux: { getPanePid: async () => panePid }, listProcesses: async () => rows,
+      expectedToken: token, rotation });
+    if (!native || native.panePid !== panePid) {
+      return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line names another, or none, and no recorded rotation covers it). Nothing was stopped." };
+    }
+    const process = native.process;
+    const argv = processArgv(process.command);
+    const proof: "argv" | "rotation" = argv.includes(token) ? "argv" : "rotation";
+
+    // Pane shape: Claude is the pane's own process, or runs under its shell (directly or through OpenRig's staged script).
+    const byPid = new Map(rows.map((r) => [r.pid, r]));
+    const chain = [process];
+    let top = process;
+    while (top.pid !== panePid) {
+      const parent = byPid.get(top.ppid);
+      if (!parent || !isClaudeLauncher(parent)) break;
+      chain.push(parent);
+      top = parent;
+    }
+    const root = byPid.get(panePid);
+    const between = byPid.get(top.ppid);
+    const viaLaunchScript = !!between && between.ppid === panePid && isStagedLaunchScript(between);
+    let paneShape: PaneShape;
+    if (top.pid === panePid) paneShape = "direct_native";
+    else if (root && (top.ppid === panePid || viaLaunchScript) && isShellForeground(executableBase(root))) paneShape = "shell_backed";
+    else return { ok: false, code: "pane_shape_unknown", message: "The pane is neither a shell running Claude (directly or through OpenRig's own launch script) nor Claude itself; nothing was stopped.",
+      detail: { panePid, processChain: chain.map((r) => ({ pid: r.pid, ppid: r.ppid, name: r.executableName ?? null })) } };
+
+    // The running launch: its options and config selector, and the installation's launcher and target now.
+    const couldNotSee: string[] = [];
+    const warnings: string[] = [];
+    const executablePath = process.executablePath ?? (await readNativeExecutablePaths([process.pid]).catch(() => new Map<number, string>())).get(process.pid) ?? null;
+    const argv0 = argv[0] && nodePath.isAbsolute(argv[0]) ? argv[0] : null;
+    const launcher = this.io.resolveLauncher({ argv0, executablePath });
+    if (!launcher.target) {
+      return { ok: false, code: "launch_unreadable", message: `The executable to relaunch couldn't be established (${launcher.detail}). Nothing was stopped.`,
+        guidance: "Nothing substitutes a fresh start or today's ordinary launch for an unreadable running one." };
+    }
+    const captured = await this.io.captureLaunch(process.pid, launcher.target, sessionName);
+    if (!captured.args) {
+      return { ok: false, code: "launch_unreadable", detail: { warnings: captured.warnings },
+        message: "The running Claude's launch couldn't be read or mapped, so it can't be kept: nothing replaces it with today's ordinary launch. Nothing was stopped.",
+        guidance: "Its exact arguments are read from the OS (Linux /proc; macOS its launch record) and mapped with the target Claude's --help." };
+    }
+    warnings.push(...captured.warnings);
+    const facts = await this.io.readProcess(paneShape === "shell_backed" ? panePid : process.pid);
+    const cwd = facts?.cwd ?? null;
+    if (!cwd) return { ok: false, code: "launch_unreadable", message: "The working directory the relaunch runs in couldn't be read. Nothing was stopped." };
+
+    const selection = await this.deps.claude.restartSelections(seat.nodeId, launcher.target, cwd, sessionName);
+    const composed = composeClaudeRestartArguments(captured.args, selection, { session: sessionName });
+    const targetVersion = await this.io.readVersion(launcher.target);
+
+    let launchShell: string | undefined;
+    if (binding.launchWrapper?.length) {
+      launchShell = paneShape === "shell_backed" ? executableBase(root!) : ((await this.deps.tmux.getDefaultShell?.()) ?? "");
+      if (!launchShell) return { ok: false, code: "relaunch_unavailable", message: "The shell that will run the wrapped relaunch could not be determined. Nothing was stopped." };
+    }
+    let priorRemainOnExit: string | null = null;
+    if (paneShape === "direct_native") {
+      const prior = await this.deps.tmux.getPaneLocalOption(pane, "remain-on-exit");
+      if (prior === undefined) return { ok: false, code: "tmux_probe_failed", message: "The pane's remain-on-exit setting could not be read, so it could not be put back; nothing was stopped." };
+      priorRemainOnExit = prior;
+    }
+
+    // Version and settings comparison. A version is established equal only when the launcher is this installation's
+    // own, recorded at launch, and resolves to the very file the running Claude runs, unchanged since it started.
+    const sameFile = this.sameUnchangedFile(launcher, executablePath, process.startedAt ?? null);
+    const unknown: string[] = [];
+    const reasons: string[] = [];
+    if (!launcher.retained) unknown.push(`the installation's launcher (${launcher.detail})`);
+    else if (sameFile === null) unknown.push("whether the target is the file the running Claude runs, unchanged since it started");
+    else if (!sameFile) reasons.push("the installation now selects another Claude file than the running one");
+    for (const setting of composed.settings) {
+      if (setting.result === "set" || setting.result === "cleared") reasons.push(`${setting.name}: ${setting.detail}`);
+    }
+    const applies = reasons.length > 0 || unknown.length > 0;
+
+    const options = composed.args.filter((arg) => arg.startsWith("-")).map((arg) => arg.split("=", 1)[0]!);
+    const valueOf = (flag: string) => {
+      const at = composed.args.lastIndexOf(flag);
+      const inline = [...composed.args].reverse().find((arg) => arg.startsWith(`${flag}=`));
+      return inline?.slice(flag.length + 1) ?? (at >= 0 ? composed.args[at + 1] ?? null : null);
+    };
+    const runningModel = valueOf("--model");
+    const runningEffort = valueOf("--effort");
+    const runningMode = composed.args.includes("--dangerously-skip-permissions") ? "bypassPermissions (--dangerously-skip-permissions)" : valueOf("--permission-mode");
+    const savedNotApplied = [
+      ...(target.saved.model && target.saved.model !== runningModel ? [`The saved model ${target.saved.model} isn't applied; the running ${runningModel ?? "(no --model flag)"} is kept.`] : []),
+      ...(target.saved.effort && target.saved.effort !== runningEffort ? [`The saved effort ${target.saved.effort} isn't applied; the running ${runningEffort ?? "(no --effort flag)"} is kept.`] : []),
+    ];
+    const auth = this.io.authReference(seat.nodeId);
+    const configDir = captured.configDir ?? null;
+    const fingerprint = digest({
+      pid: process.pid, startedAt: process.startedAt ?? null, pane, paneShape, conversation: token,
+      launcher: launcher.launcher, target: launcher.target, targetStamp: this.io.statFile(launcher.target), args: composed.args,
+      configDir, cwd, wrapper: binding.launchWrapper ?? null, settings: composed.settings.map((s) => [s.name, s.result, s.composed]),
+    });
+
+    const report: ClaudeRestartReport = {
+      ok: true, runtime: "claude-code", planOnly: seenStartedSeq === null, message: "", fingerprint, seat, sessionName, pane, paneShape,
+      conversation: { requested: token, proof,
+        detail: proof === "argv" ? "The running Claude's command line names the stored conversation."
+          : `The running Claude's command line names ${rotation?.token}, which a recorded, process-bound rotation continued as the stored conversation.` },
+      process: { pid: process.pid, startedAt: process.startedAt ?? null, executable: executablePath },
+      launcher,
+      versions: {
+        runningBefore: { value: null, detail: "OpenRig doesn't record the version a Claude was launched on, and running --version on a file now doesn't recover it." },
+        target: { executable: launcher.target, value: targetVersion, detail: targetVersion ? `${launcher.target} --version, read now.` : "The target's version couldn't be read; it stays unknown." },
+      },
+      launch: {
+        cwd, configDir: { value: configDir, detail: configDir ? "CLAUDE_CONFIG_DIR, from the running Claude's environment." : "The running Claude has no CLAUDE_CONFIG_DIR; Claude's default applies." },
+        auth: auth ? { reference: auth.label, kind: auth.kind, detail: "The seat's auth reference, by name; its value isn't read." }
+          : { reference: null, kind: null, detail: "The seat has no auth reference of its own; the pane's ordinary credential channel applies." },
+        model: runningModel, effort: runningEffort, permissionMode: runningMode, options, notCarried: captured.dropped ?? [],
+        wrapper: binding.launchWrapper?.length ? [...binding.launchWrapper] : null,
+      },
+      settings: composed.settings,
+      savedNotApplied,
+      change: { applies, reasons, unknown },
+      activity: this.activity(seat.nodeId),
+      childProcesses: descendants(rows, process.pid, chain).map((r) => ({ pid: r.pid, name: executableBase(r) })),
+      oldProcess: { pid: top.pid, startedAt: top.startedAt ?? null },
+      ...history,
+      couldNotSee,
+      notVerified: NOT_VERIFIED,
+      warnings,
+    };
+    return { report, top, panePid, relaunchArgs: composed.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit,
+      ...(launchShell ? { launchShell } : {}) };
+  }
+
+  private sameUnchangedFile(launcher: ClaudeLauncherEvidence, running: string | null, startedAt: string | null): boolean | null {
+    if (!launcher.target || !running || !startedAt) return null;
+    if (!samePath(launcher.target, running)) return false;
+    const started = Date.parse(startedAt);
+    const stat = this.io.statFile(launcher.target);
+    if (!stat || Number.isNaN(started)) return null;
+    // ps start times have whole seconds: a change in the same second as the start can't be ordered.
+    return Math.floor(stat.ctimeMs / 1000) < Math.floor(started / 1000) ? true : null;
+  }
+
+  private sessionRow(sessionId: string) {
+    return this.deps.db.prepare("SELECT resume_type, resume_token, resume_provenance, resume_rotated_from, resume_rotated_process, resume_launch_process FROM sessions WHERE id = ?")
+      .get(sessionId) as { resume_type: string | null; resume_token: string | null; resume_provenance: string | null; resume_rotated_from: string | null;
+        resume_rotated_process: string | null; resume_launch_process: string | null } | undefined;
+  }
+
+  /** The conversation the replacement is on: the requested one, or a rotation of it that this launch's own process
+   *  recorded. An unrelated id, another process's rotation or a stale marker stays unproven. */
+  private conversationAfter(target: ClaudeRestartTarget, requested: string, replacement: ClaudeLaunchedProcess | null):
+    { requested: string; stored: string | null; state: "same" | "rotated_with_proof" | "unproven"; detail: string } {
+    const row = this.sessionRow(target.sessionId);
+    const stored = row?.resume_type === "claude_id" ? row.resume_token?.trim() || null : null;
+    if (stored === requested) return { requested, stored, state: "same", detail: "The seat's stored conversation is the one the restart resumed." };
+    const rotation = claudeResumeRotation(row);
+    if (rotation && rotation.token === requested && replacement
+      && rotation.process.pid === replacement.pid && rotation.process.startedAt === replacement.startedAt) {
+      return { requested, stored, state: "rotated_with_proof", detail: `Claude continued ${requested} as ${stored}, recorded by the replacement's own first hook.` };
+    }
+    return { requested, stored, state: "unproven",
+      detail: stored ? `The stored conversation is ${stored}, and no rotation from ${requested} recorded by the replacement process covers it.` : "The seat has no stored conversation now." };
+  }
+
+  private restartHistory(nodeId: string, seenStartedSeq: number | null):
+    | Pick<ClaudeRestartReport, "staleRestart" | "lastRestart"> | ClaudeRestartRefusal {
+    const rows = this.deps.db.prepare("SELECT seq, type, payload, created_at FROM events WHERE node_id = ? AND type IN (?, ?) ORDER BY seq DESC LIMIT 2")
+      .all(nodeId, RESTART_STARTED, RESTART_FINISHED) as Array<{ seq: number; type: string; payload: string; created_at: string }>;
+    const latest = rows[0];
+    const lastFinished = rows.find((row) => row.type === RESTART_FINISHED);
+    const lastRestart = lastFinished ? (() => {
+      const payload = JSON.parse(lastFinished.payload) as { outcome: string; finishedAt: string };
+      return { lastRestart: { outcome: payload.outcome, finishedAt: payload.finishedAt } };
+    })() : {};
+    if (seenStartedSeq !== null && this.latestStartedSeq(nodeId) > seenStartedSeq) {
+      return { ok: false, code: "restart_in_progress", message: "Another in-place restart of this seat ran while this request waited; not restarting again. Inspect its result first (--plan shows it as lastRestart)." };
+    }
+    if (latest?.type !== RESTART_STARTED) return lastRestart;
+    const startedAt = new Date(`${latest.created_at.replace(" ", "T")}Z`);
+    const started = JSON.parse(latest.payload) as { oldPid?: number; pane?: string };
+    if (!(startedAt.getTime() < this.daemonStartedAt.getTime())) {
+      return { ok: false, code: "restart_in_progress", message: `An in-place restart of this seat started at ${startedAt.toISOString()} under this daemon and has not recorded a result yet; it is still running. --plan shows its result once it finishes.` };
+    }
+    return { ...lastRestart, staleRestart: { startedAt: startedAt.toISOString(), oldPid: started.oldPid ?? null, pane: started.pane ?? null,
+      detail: `Started before this daemon did (${this.daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.` } };
+  }
+
+  /** Shell-backed: TERM Claude's top process (never the pane's shell), KILL after the timeout, then require both gone
+   *  and the shell back in the foreground. */
+  private async stopUnderShell(pane: string, panePid: number, top: NativeProcessRow): Promise<"stopped" | "running" | "unknown"> {
+    const startedAt = top.startedAt ?? null;
+    const gone = async (): Promise<boolean | null> => {
+      const rows = await this.listProcesses();
+      if (rows.length === 0) return null;
+      if (rows.some((row) => row.pid === top.pid && (row.startedAt ?? null) === startedAt)) return false;
+      const command = await this.deps.tmux.getPaneCommand(pane);
+      return command !== null && isShellForeground(command) && rows.some((row) => row.pid === panePid);
+    };
+    const wait = async (): Promise<boolean | null> => {
+      const polls = Math.max(1, Math.ceil(this.timing.timeoutMs / this.timing.pollMs));
+      let last: boolean | null = null;
+      for (let i = 0; i <= polls; i++) {
+        last = await gone();
+        if (last) return true;
+        if (i < polls) await this.timing.sleep(this.timing.pollMs);
+      }
+      return last;
+    };
+    await this.deps.tmux.signalPid(top.pid, "TERM");
+    if (await wait()) return "stopped";
+    if ((await this.listProcesses()).some((row) => row.pid === top.pid && (row.startedAt ?? null) === startedAt)) await this.deps.tmux.signalPid(top.pid, "KILL");
+    const last = await wait();
+    return last ? "stopped" : last === null ? "unknown" : "running";
+  }
+
+  private async verifyReplacement(target: ClaudeRestartTarget, report: ClaudeRestartReport, pinned: ClaudeLaunchedProcess | null): Promise<ClaudeRestartReport> {
+    const requested = report.conversation.requested;
+    const polls = Math.max(1, Math.ceil(this.timing.timeoutMs / this.timing.pollMs));
+    for (let attempt = 0; ; attempt++) {
+      const launched = pinned ?? await observeClaudeResumeLaunch({ target: report.pane, tmux: this.deps.tmux, listProcesses: this.listProcesses, token: requested });
+      if (launched) this.deps.sessionRegistry.recordResumeLaunchProcess(target.sessionId, requested, launched);
+      const row = this.sessionRow(target.sessionId);
+      const stored = row?.resume_type === "claude_id" ? row.resume_token?.trim() || null : null;
+      const identity = await rebindAndVerifyPaneIdentity({
+        db: this.deps.db, sessionRegistry: this.deps.sessionRegistry, tmux: this.deps.tmux, nodeId: target.seat.nodeId,
+        sessionName: target.sessionName, runtime: "claude-code", expectedResumeToken: stored ?? requested, requireExactResumeLineage: true,
+        resumeRotation: claudeResumeRotation(row), listProcesses: this.listProcesses, explainFailure: attempt >= polls,
+      });
+      if (!launched || !identity.ok) {
+        if (attempt < polls) { await this.timing.sleep(this.timing.pollMs); continue; }
+        return { ...report, outcome: "native_unknown",
+          couldNotSee: [...report.couldNotSee, `the replacement Claude's identity: ${identity.ok ? "its process wasn't observed" : identity.detail}`],
+          message: "Claude reported a resumed conversation, but the process in the pane could not be proven to be that conversation. Nothing was retried." };
+      }
+      const conversation = this.conversationAfter(target, requested, launched);
+      const rows = await this.listProcesses();
+      const after = rows.find((r) => r.pid === launched.pid);
+      const exe = after?.executablePath ?? (await readNativeExecutablePaths([launched.pid]).catch(() => new Map<number, string>())).get(launched.pid) ?? null;
+      const sameAsTarget = exe && report.versions.target.executable ? samePath(exe, report.versions.target.executable) : null;
+      return {
+        ...report, outcome: "restarted", newProcess: { pid: launched.pid, startedAt: launched.startedAt },
+        conversation: { ...report.conversation, observed: conversation.stored,
+          rotation: conversation.state === "rotated_with_proof" ? { from: requested, to: conversation.stored!, proof: "process_bound" } : null,
+          detail: conversation.detail },
+        versions: { ...report.versions, observedAfter: { executable: exe, sameAsTarget, value: null,
+          detail: sameAsTarget ? "The replacement runs the target file; its own version isn't read from the process, so the target's version is a prediction, not an observation."
+            : sameAsTarget === false ? "The replacement runs a different file than the target." : "The replacement's executable couldn't be compared with the target." } },
+        message: conversation.state === "unproven"
+          ? "Restarted in place in the same pane; the replacement's conversation isn't proven yet (its first hook may still be on the way). Run --verify to read it again."
+          : "Restarted in place on the same conversation and pane. --verify re-reads this evidence later.",
+      };
+    }
+  }
+
+  private async afterFailedStop(target: ClaudeRestartTarget, report: ClaudeRestartReport, top: NativeProcessRow,
+    held: NonNullable<ClaudeRestartReport["paneHeld"]>, recoveryCommand: string, failure: string, progress: Progress): Promise<ClaudeRestartReport> {
+    let paneState: "present" | "gone" | "unknown";
+    try { paneState = (await this.deps.tmux.listPanes(target.sessionName)).some((candidate) => candidate.id === report.pane) ? "present" : "gone"; }
+    catch (error) { paneState = /can't find|not found|no such/i.test((error as Error).message) ? "gone" : "unknown"; }
+    const rows = await Promise.resolve().then(() => this.listProcesses()).catch(() => [] as NativeProcessRow[]);
+    const processState = rows.length === 0 ? "unknown"
+      : rows.some((row) => row.pid === top.pid && (row.startedAt ?? null) === (top.startedAt ?? null)) ? "running" : "exited";
+    const observedAfterStop = { pane: paneState, process: processState, detail: `pane ${paneState}, original Claude ${processState}` } as const;
+    const paneHeld = paneState === "gone" ? undefined : held;
+    progress.paneHeld = paneHeld;
+    const base = { ...report, recoveryCommand, observedAfterStop, ...(paneHeld ? { paneHeld } : {}) };
+    if (processState === "running" && paneState === "present") return { ...base, outcome: "not_started", message: `The original Claude is still running (observed): ${failure}` };
+    if (processState === "exited") {
+      return { ...base, outcome: "incomplete",
+        remainingStep: paneState === "gone" ? "The seat's pane is gone and nothing replaced it. Resume the conversation in a new pane for this seat with the recovery command." : "Resolve the pane, then resume with the recovery command. Nothing was retried.",
+        message: `The original Claude exited (observed), but the resume was not started: ${failure}` };
+    }
+    return { ...base, outcome: "native_unknown", couldNotSee: [...report.couldNotSee, `the seat's state after the stop (${observedAfterStop.detail})`],
+      message: `The stop did not complete as expected and the seat's state is not fully known: ${failure}` };
+  }
+
+  private activity(nodeId: string): ClaudeRestartReport["activity"] {
+    const state = this.deps.activity?.getSeatState(nodeId) ?? null;
+    if (!state) return { state: "unknown", needsInput: null, detail: "No activity evidence for this seat." };
+    const decided = state.decidedBy ? ` (decided by ${state.decidedBy})` : "";
+    if (state.needsInput.count > 0) return { state: "needs_input", needsInput: state.needsInput.count, detail: `${state.needsInput.reason ?? "Waiting for input"}${decided}: restarting ends that prompt unanswered.` };
+    if (state.activity === "working") return { state: "working", needsInput: state.needsInput.count, detail: `Mid-turn${decided}: restarting interrupts the turn.` };
+    if (state.activity === "idle-at-prompt") return { state: "idle", needsInput: state.needsInput.count, detail: `Idle at the prompt${decided}.` };
+    return { state: "unknown", needsInput: state.needsInput.count, detail: `Activity is "${state.activity}"${decided}.` };
+  }
+
+  private persist(event: RigEvent): void {
+    let persisted: PersistedEvent | null = null;
+    this.deps.db.transaction(() => { persisted = this.deps.eventBus.persistWithinTransaction(event); })();
+    if (persisted) this.deps.eventBus.notifySubscribers(persisted);
+  }
+}
+
+// -- helpers --
+
+function digest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
+}
+
+function samePath(a: string, b: string): boolean {
+  try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return a === b; }
+}
+
+/** A Claude launcher above the native process: claude itself, or node running Claude's entry script. */
+function isClaudeLauncher(row: NativeProcessRow): boolean {
+  const name = executableBase(row);
+  return /^claude/i.test(name) || (name === "node" && processArgv(row.command).some((arg) => /claude/i.test(arg)));
+}
+
+/** Whether the replacement's arguments carry an OpenRig setting: its hook bridge hooks, its throttled status line. */
+function emittedSetting(argv: string[], name: string): boolean {
+  const text = argv.join("\n");
+  return name === "hook_bridge" ? text.includes("claude-hook-bridge.cjs") : text.includes("context-collector.cjs") && text.includes("\"statusLine\"");
+}
+
+/** Slice 01's launcher evidence: the running Claude's absolute argv[0] (or, without one, its OS executable), resolved
+ *  now. Neither is the installation's launcher as recorded at launch, so it's never `retained`. */
+export function launcherFromProcess(input: { argv0: string | null; executablePath: string | null }): ClaudeLauncherEvidence {
+  const candidate = input.argv0 ?? input.executablePath;
+  if (!candidate) return { launcher: null, retained: false, target: null, detail: "neither the running Claude's command line nor the OS names its executable" };
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    if (!fs.statSync(candidate).isFile()) throw new Error("not a file");
+    const target = fs.realpathSync(candidate);
+    return { launcher: input.argv0, retained: false, target,
+      detail: input.argv0 ? `the running Claude's command line names ${input.argv0}; OpenRig didn't record the launcher it was started through`
+        : "it was started by a bare name its pane's shell resolved; OpenRig didn't record which launcher, so this is its OS executable" };
+  } catch {
+    return { launcher: input.argv0, retained: false, target: null, detail: `${candidate} isn't an executable file now` };
+  }
+}
+
+export function defaultClaudeRestartIo(db: BetterSqlite3.Database): ClaudeRestartIo {
+  const base = defaultInPlaceRestartIo();
+  return {
+    readProcess: (pid) => base.readProcess(pid),
+    captureLaunch: (pid, executable) => captureClaudeContinuation(pid, executable),
+    resolveLauncher: launcherFromProcess,
+    readVersion: (executable) => new Promise((resolve) => {
+      import("node:child_process").then(({ execFile }) => {
+        try { execFile(executable, ["--version"], { encoding: "utf8", timeout: 5000 }, (_e, stdout) => resolve(/(\d+\.\d+\.\d+)/.exec(`${stdout ?? ""}`)?.[1] ?? null)); }
+        catch { resolve(null); }
+      }, () => resolve(null));
+    }),
+    statFile: (path) => { try { const st = fs.statSync(path); return { ctimeMs: st.ctimeMs, ino: st.ino, size: st.size }; } catch { return null; } },
+    authReference: (nodeId) => {
+      try {
+        const ref = readClaudeSeatTokenRef(db, nodeId);
+        return ref ? { label: ref.label, kind: ref.kind === "api-key" ? "api_key" : "subscription_token" } : null;
+      } catch { return null; }
+    },
+  };
+}
