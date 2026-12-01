@@ -471,6 +471,15 @@ describe("SuccessorSessionLauncher", () => {
     expect(res).toMatchObject({ ok: false, step: "start_agent", successorLaunched: true, processLimits: notice });
   });
 
+  it("#3915: a readiness failure after an unreadable environment marker keeps the warnings already raised", async () => {
+    getSessionEnv.mockRejectedValue(new Error("tmux read failed"));
+    respawnPane.mockResolvedValue({ ok: true, warnings: ["Could not reconcile EXTRA for %7 before respawn."] });
+    checkReady.mockResolvedValue({ ready: false, reason: "harness not interactive" });
+    const res = await launcher().createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+    expect(res).toMatchObject({ ok: false, step: "start_agent", successorLaunched: true, warnings: [
+      expect.stringMatching(/a@r.*dropped environment keys may remain/), "Could not reconcile EXTRA for %7 before respawn."] });
+  });
+
   it("#3253: the staged successor (provider switch) is created in recovery mode and carries the notice, also when it fails", async () => {
     const notice = { state: "not_applied", kind: "unverified", reason: "the user manager timed out", retryable: true, requested: { tasksMax: 256 } };
     const line = "process_limits requested, not applied: the user manager timed out";

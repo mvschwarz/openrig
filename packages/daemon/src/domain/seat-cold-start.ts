@@ -345,6 +345,10 @@ export class SeatColdStarter {
   }
 
   private async launchAttempt(seat: SeatRow, standby?: StandbyStop): Promise<boolean> {
+    // Read under the lifecycle lease, before launch can replace the recorded session.
+    const policy = standby ? this.deps.db.prepare(`SELECT COALESCE(n.restore_policy, s.restore_policy, 'resume_if_possible') AS policy
+      FROM nodes n LEFT JOIN sessions s ON s.node_id=n.id AND s.id=? WHERE n.id=?`).get(standby.sessionId, seat.nodeId) as { policy: string } | undefined : undefined;
+    const expectsFresh = !!standby && !!policy && policy.policy !== "resume_if_possible";
     this.record(seat.nodeId, "launching", "in_flight", this.currentTime().toISOString(), standby?.stopSeq);
     let outcome: ColdStartLaunchOutcome;
     try {
@@ -353,7 +357,8 @@ export class SeatColdStarter {
       if (!standby || !(error instanceof Error)) throw error;
       outcome = { kind: "failed", error: error.message };
     }
-    const success = outcome.kind === "resumed" || (!standby && (outcome.kind === "fresh_primed" || outcome.kind === "already_running"));
+    const success = outcome.kind === "resumed" || (outcome.kind === "fresh_primed" && (!standby || expectsFresh))
+      || (!standby && outcome.kind === "already_running");
     const label = "error" in outcome ? `${outcome.kind}:${outcome.error}` : outcome.kind;
     this.record(seat.nodeId, label, success ? "succeeded" : "failed", this.currentTime().toISOString());
     this.log(`${seat.logicalId}: ${standby ? "standby " : ""}${label}`);

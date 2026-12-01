@@ -183,7 +183,7 @@ stays the endpoint; a proxy in front forwards the metadata path unchanged.`)
     .option("--owner", "An owner grant: every tool and object, like the local owner")
     .option("--allow <object:actions>", "Offer only these object actions, for example queue:list,show (repeatable)",
       (value: string, previous: string[] = []) => [...previous, value])
-    .option("--person <entity_id>", "The registered person (rig gateway human list) this connection may answer the team's questions for, with rig_question_list and rig_question_answer: only what they explicitly say. Never inferred from the seat or --owner")
+    .option("--person <entity_id>", "The registered person (rig gateway human list) this connection may answer for with rig_question_list and rig_question_answer, and request late answers for. Use only what the person explicitly says or requests. Never inferred from the seat or --owner")
     .action(async (name: string, opts: { seat: string; rig?: string[]; root?: string[]; workspace?: boolean; owner?: boolean; person?: string; allow?: string[] }) => {
       const file = mcpTokenFilePath();
       try {

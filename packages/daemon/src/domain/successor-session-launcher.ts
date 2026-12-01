@@ -112,7 +112,8 @@ export type SuccessorLaunchResult =
       /** The community harness this successor was launched for, with its preset's runner and hook declarations at launch. */
       communityHarness?: LaunchedCommunityHarness;
       appliedLaunch?: AppliedLaunchObservation;
-      /** The launch's frozen executable and whether it is a #! script (Claude managed launches, #2341). */
+      /** The executable the launch ran and whether it is a #! script (Claude: a managed launch's frozen one, or a classic
+       *  continuation's verified launch path; #2341). */
       launchedExecutable?: { path: string; isScript: boolean };
       /** How the departing occupant ended at the cutover: through its own shutdown (or nothing was left running), or by a
        *  signal: one it doesn't handle, KILL after the window, or the pane-level stop when its own exit couldn't be
@@ -153,6 +154,9 @@ export type SuccessorLaunchResult =
       appliedLaunch?: AppliedLaunchObservation;
       /** #3253: the respawned pane went on without the seat's requested process limit before this failure. */
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
+      /** #3915: warnings this handover raised before a failure after its respawn (launch preflight, an unreadable
+       *  environment marker, the respawn's own), as a successful one reports them. */
+      warnings?: string[];
     };
 
 export class SuccessorSessionLauncher {
@@ -381,6 +385,9 @@ export class SuccessorSessionLauncher {
     // preserved (unwind invariant: never killSession) and no discovery candidate exists yet.
     // #3253: a failure from here on is after a respawn that may have gone on without the limit, so it carries the notice.
     const limitsNotice = respawned.processLimits ? { processLimits: respawned.processLimits } : {};
+    // #3915: so do the warnings already raised. A failed handover is where an operator looks for them.
+    const warnings = [...preflightWarnings, ...(environmentWarning ? [environmentWarning] : []), ...(respawned.warnings ?? [])];
+    const warningsNotice = warnings.length ? { warnings } : {};
     const blank = await this.verifyPaneIsBlankShell(pane.id, blankShell);
     if (!blank.ok) {
       return {
@@ -388,7 +395,7 @@ export class SuccessorSessionLauncher {
         code: "successor_pane_not_blank",
         step: "create_successor",
         replacementStarted: true,
-        ...limitsNotice,
+        ...limitsNotice, ...warningsNotice,
         message: `Fresh successor pane "${pane.id}" of "${departingSession}" is running "${blank.observed ?? "unknown"}" instead of a blank shell — refusing to launch into a non-blank pane. The pane's start command likely bakes in a harness invocation; recreate the pane (or hand over with --source discovered:<id>) and retry.`,
       };
     }
@@ -411,7 +418,7 @@ export class SuccessorSessionLauncher {
     if (!started.ok) {
       return { ok: false, code: started.code, step: "start_agent", message: started.message, replacementStarted: true,
         ...(started.firstInput ? { firstInput: started.firstInput } : {}),
-        tmuxPane: pane.id, ...limitsNotice, ...(started.launched ? { successorLaunched: true, retireeExit: terminated.path, retireeExitDetail: terminated.detail,
+        tmuxPane: pane.id, ...limitsNotice, ...warningsNotice, ...(started.launched ? { successorLaunched: true, retireeExit: terminated.path, retireeExitDetail: terminated.detail,
           ...(started.resumeToken ? { resumeToken: started.resumeToken, resumeType: started.resumeType } : {}),
           ...(started.launchedExecutable ? { launchedExecutable: started.launchedExecutable } : {}),
           ...(started.appliedLaunch ? { appliedLaunch: started.appliedLaunch } : {}) } : {}) };
@@ -427,7 +434,6 @@ export class SuccessorSessionLauncher {
       cwd: input.node.cwd ?? undefined,
     });
 
-    const warnings = [...preflightWarnings, ...(environmentWarning ? [environmentWarning] : []), ...(respawned.warnings ?? [])];
     return {
       ok: true,
       discoveredId: discovered.id,

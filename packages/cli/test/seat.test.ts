@@ -988,6 +988,57 @@ describe("rig seat status", () => {
     expect(out).toContain("Process limits: tasks_max 256: requested, not applied");
   });
 
+  it("#3915: a plain handover successor_create_failed prints the warnings the launch raised", async () => {
+    const warning = "Could not read the previous launch environment for impl@seat-rig; dropped environment keys may remain.";
+    const deps = makeDeps({
+      status: 500,
+      data: {
+        ok: false,
+        code: "successor_create_failed",
+        message: "Handover failed at step \"start_agent\": harness not interactive",
+        guidance: "The seat's registry binding is unchanged.",
+        warnings: [warning],
+      },
+    }, []);
+    const { errors } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "impl@seat-rig", "--reason", "context-wall"]);
+    });
+    expect(errors).toContain(`Warning: ${warning}`);
+  });
+
+  it.each([false, true])("#3915: a handover's later failure prints its warnings plainly, and --json carries them alone (json: %s)", async (json) => {
+    const warning = "Could not reconcile EXTRA for %7 before respawn.";
+    const data = { ok: false, code: "context_delivery_failed", message: "Handover failed at step \"deliver-restore-packet\": can't find session",
+      guidance: "The successor candidate was unwound and the seat's binding is unchanged.", warnings: [warning] };
+    const deps = makeDeps({ status: 500, data }, []);
+    const { logs, errors } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "handover", "impl@seat-rig", "--reason", "context-wall", ...(json ? ["--json"] : [])]);
+    });
+    if (json) {
+      expect(JSON.parse(logs.join("\n"))).toEqual(data);
+      expect(errors.join("\n")).not.toContain("Warning:");
+    } else {
+      expect(errors).toContain(`Warning: ${warning}`);
+    }
+  });
+
+  it.each([false, true])("#3915: a failed --recover prints its warning once, and --json carries it alone (json: %s)", async (json) => {
+    const warning = "The conversation the successor's process holds now couldn't be read, so the one its launch named is recorded as the seat's resume target.";
+    const data = { ok: false, code: "handover_commit_failed", message: "Handover commit failed: the generation is already registered",
+      guidance: "Inspect the seat with: rig seat status dev-impl@seat-rig", warnings: [warning] };
+    const { logs, errors, exitCode } = await captureLogs(async () => {
+      await makeCommand(makeDeps({ status: 500, data }, [])).parseAsync([
+        "node", "rig", "seat", "handover", "dev-impl@seat-rig", "--recover", "--reason", "adopt", ...(json ? ["--json"] : [])]);
+    });
+    expect(exitCode).toBe(2);
+    if (json) {
+      expect(JSON.parse(logs.join("\n"))).toEqual(data);
+      expect(errors.join("\n")).not.toContain("Warning:");
+    } else {
+      expect(errors.filter(line => line === `Warning: ${warning}`)).toHaveLength(1);
+    }
+  });
+
   it("#3253: a plain handover failure after a recovery launch without the limit names the process-limit notice", async () => {
     const deps = makeDeps({
       status: 500,
