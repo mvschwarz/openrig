@@ -1368,6 +1368,12 @@ members:
   `process_limits.memory_max` gets a limit, and only the keys it sets. Without the map, a seat launches exactly as
   before. `tasks_max` and `memory_max` are the only supported keys; any other key, such as a CPU limit, is refused by
   name rather than accepted and ignored.
+- **Host rules on tmux's own scopes:** from 0.7.22, on Linux, a tmux server OpenRig starts has no session bus, so tmux
+  doesn't move its panes into `tmux-spawn-*.scope` units. A systemd drop-in or a monitoring rule that matches
+  `tmux-spawn-*.scope` (a `MemoryMax=` or `CPUQuota=` there, say) therefore matches none of these seats. Without
+  `process_limits` or `seat_slice`, their processes stay with the terminal server: in `openrig-tmux-<id>.scope` when
+  the daemon runs as a systemd user service, and in the daemon's own cgroup otherwise. To cap a seat, use
+  `process_limits` here; to share the machine between rigs, use `seat_slice: rig`. OpenRig offers no per-seat CPU limit.
 - **The boundary:** The seat's pane command starts in a transient `systemd-run --user --scope` of its own, in
   `openrigseats.slice` (beneath its rig's slice there when the rig sets `seat_slice: rig`), with `TasksMax=N` and/or `MemoryMax=<bytes>` as its only limits (one scope for both). The
   seat's processes leave the terminal server's scope:
