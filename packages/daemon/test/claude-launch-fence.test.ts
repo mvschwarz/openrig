@@ -160,6 +160,19 @@ describe("the bridge's waiters on a seat restarted in place (#3766)", () => {
       arm: { armId }, turn: { state: "idle" }, launchFence: { state: "required" } });
   });
 
+  it("the canonical process is recognised by pid and start time whatever it's named (a native install under $XDG_DATA_HOME)", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    // The replacement runs as its version file, as a managed launch execs it: neither named claude nor under ~/.local/share.
+    const xdg = "/home/u/.xdg-data/claude/versions/2.1.285";
+    f.setRows(f.rows().map((r) => r.pid === 300 ? { ...r, executableName: "2.1.285", command: `${xdg} --resume ${T}` } : r));
+    expect(await f.waiter("arm", 310)).toMatchObject({ status: 200, body: { ok: true } });
+    expect(await f.identity(320, T)).toMatchObject({ status: 200, body: { ok: true, tokenPersisted: true } });
+    // Its old process, named the same way and still running outside the pane, isn't the canonical one.
+    f.setRows(f.rows().map((r) => r.pid === 200 ? { ...r, executableName: "2.1.284", command: `${xdg.replace("2.1.285", "2.1.284")} --resume ${T}` } : r));
+    expect(await f.waiter("arm", 210)).toMatchObject({ status: 409, body: { stop: true } });
+  });
+
   it("a Claude with the canonical pid but another start time (a reused pid) is not the canonical process", async () => {
     const f = fixture();
     f.restartInPlace();
@@ -298,6 +311,26 @@ describe("the identity recorder on a seat restarted in place (#3766)", () => {
     await restart;
     expect(await early).toMatchObject({ status: 200, body: { tokenPersisted: true } });
     expect(f.row()).toMatchObject({ resume_token: T2, resume_rotated_from: T });
+  });
+
+  it("a report that entered the fenced path is still refused if a new occupant retires the fence while it waits for the lease", async () => {
+    const f = fixture();
+    f.restartInPlace();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let inLease!: () => void;
+    const entered = new Promise<void>((resolve) => { inLease = resolve; });
+    const handover = f.guard.exclusive(f.node.id, async () => { inLease(); await held;
+      f.sessions.updateStatus(f.sessions.registerSession(f.node.id, SEAT, "handover").id, "running"); });
+    await entered;
+    // An older relay's report: no pid and no generation. While the fence holds it can't be tied to any process.
+    const late = f.identity(null, T3, { generation: null });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await handover;
+    expect(f.sessions.launchFence(f.node.id)).toBeNull();
+    expect(await late).toMatchObject({ status: 409, body: { tokenPersisted: false } });
+    expect(f.row()).toMatchObject({ resume_token: T });
   });
 
   it("a hook proved against the old canonical process before a cutover is checked again after it, at the write", async () => {

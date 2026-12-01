@@ -182,7 +182,7 @@ export interface ClaudeSiblingReport {
 export type ClaudeRestartVerifyResult =
   | {
       ok: true; runtime: "claude-code"; seat: ClaudeRestartTarget["seat"]; message: string;
-      cutover: { state: "verified" | "seat_restarted_since"; detail: string };
+      cutover: { state: "verified" | "not_in_pane" | "seat_restarted_since"; detail: string };
       conversation: { requested: string; stored: string | null; state: "same" | "rotated_with_proof" | "unproven"; detail: string };
       settings: Array<{ name: string; result: string; live: "emitted" | "not_emitted" | "unknown"; detail: string }>;
       versions: { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null; value: string | null; detail: string } };
@@ -320,8 +320,11 @@ export class ClaudeInPlaceRestart {
     return result;
   }
 
+  /** The resume to run by hand in the seat's pane. The config directory the running Claude had goes with it, as the
+   *  relaunch passes it: a launch can set it for Claude alone, and the pane's shell then doesn't have it. */
   private recoveryCommand(observed: Observed): string {
-    return `${shellQuote(observed.executable)} --resume ${shellQuote(observed.report.conversation.requested)}`;
+    const configDir = observed.report.launch.configDir.value;
+    return `${configDir ? `env CLAUDE_CONFIG_DIR=${shellQuote(configDir)} ` : ""}${shellQuote(observed.executable)} --resume ${shellQuote(observed.report.conversation.requested)}`;
   }
 
   private async restart(target: ClaudeRestartTarget, observed: Observed, progress: Progress): Promise<ClaudeRestartReport> {
@@ -391,13 +394,12 @@ export class ClaudeInPlaceRestart {
       progress.stage = "stop";
       this.enterFence(target, progress, generation);
       const terminated = await terminatePaneInPlace(this.deps.tmux, pane, this.timing, "Claude");
-      if (!terminated.ok) return this.afterFailedStop(target, report, top, held, recoveryCommand, terminated.message, progress);
+      if (!terminated.ok) return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, terminated.message, progress);
       // The pane's own process is gone. A Claude it started (a launcher shim's child) may outlive it: the whole chain must
       // be gone, each by pid and start time, before anything is respawned on this conversation.
       const chainLeft = await this.stopChain(observed.chain);
       if (chainLeft !== "gone") {
-        const survivor = chainLeft === "unknown" ? top : chainLeft;
-        return this.afterFailedStop(target, report, survivor, held, recoveryCommand, chainLeft === "unknown"
+        return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, chainLeft === "unknown"
           ? "the pane's process exited, but whether every Claude it started did couldn't be read; nothing was respawned"
           : `the pane's process exited, but the Claude it started (pid ${chainLeft.pid}) survived TERM and KILL; nothing was respawned`, progress,
           "The Claude the pane started");
@@ -405,7 +407,7 @@ export class ClaudeInPlaceRestart {
       progress.stage = "respawn";
       recordLaunch();
       const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: observed.relaunchCwd, groupSeatOf: target.seat.nodeId });
-      if (!respawned.ok) return this.afterFailedStop(target, report, top, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
+      if (!respawned.ok) return this.afterFailedStop(target, report, observed.chain, held, recoveryCommand, `the pane could not be respawned: ${respawned.message}`, progress);
       if (respawned.warnings) report.warnings.push(...respawned.warnings);
       progress.stage = "resume";
       launched = await this.deps.claude.verifyRestartInPane(binding, launch);
@@ -446,9 +448,15 @@ export class ClaudeInPlaceRestart {
     }
     const rows2 = await this.listProcesses();
     const row = rows2.find((candidate) => candidate.pid === finished.newPid && (candidate.startedAt ?? null) === finished.newStartedAt);
-    const cutover = row
-      ? { state: "verified" as const, detail: `Process ${finished.newPid}, started ${finished.newStartedAt}, the restart's replacement, is still running.` }
-      : { state: "seat_restarted_since" as const, detail: "The restart's replacement process is no longer running; what runs in the pane now wasn't started by this restart." };
+    // Running somewhere isn't enough: it must still be the pane's own Claude on the requested conversation (as the
+    // Codex verify requires), not, say, a background job after the pane's shell took the foreground back.
+    const inPane = row && target.binding.tmuxPane ? await observeClaudeResumeLaunch({ target: target.binding.tmuxPane, tmux: this.deps.tmux,
+      listProcesses: this.listProcesses, token: finished.conversationId }) : null;
+    const cutover = !row
+      ? { state: "seat_restarted_since" as const, detail: "The restart's replacement process is no longer running; what runs in the pane now wasn't started by this restart." }
+      : inPane?.pid === finished.newPid && inPane.startedAt === finished.newStartedAt
+        ? { state: "verified" as const, detail: `Process ${finished.newPid}, started ${finished.newStartedAt}, the restart's replacement, is still the pane's Claude.` }
+        : { state: "not_in_pane" as const, detail: `Process ${finished.newPid}, the restart's replacement, still runs, but it isn't the pane's Claude on the requested conversation now.` };
     const conversation = this.conversationAfter(target, finished.conversationId, finished.newPid !== null && finished.newStartedAt !== null
       ? { pid: finished.newPid, startedAt: finished.newStartedAt } : null);
     const argv = row ? processArgv(row.command) : null;
@@ -654,7 +662,8 @@ export class ClaudeInPlaceRestart {
     const configDir = captured.configDir ?? null;
     const fingerprint = digest({
       pid: process.pid, startedAt: process.startedAt ?? null, pane, paneShape, conversation: token,
-      launcher: launcher.launcher, target: launcher.target, targetStamp, args: composed.args,
+      // The target's version as read now, besides its file: a wrapper's own choice can change it with the file unchanged.
+      launcher: launcher.launcher, target: launcher.target, targetStamp, targetVersion, args: composed.args,
       configDir, cwd, wrapper: binding.launchWrapper ?? null, settings: composed.settings.map((s) => [s.name, s.result, s.composed]),
       // What the run applies besides the arguments: the seat's token reference, the permission selection that picks the
       // managed or classic launch, and the shell a wrapped relaunch runs in.
@@ -892,7 +901,9 @@ export class ClaudeInPlaceRestart {
     }
   }
 
-  private async afterFailedStop(target: ClaudeRestartTarget, report: ClaudeRestartReport, top: NativeProcessRow,
+  /** `chain`: every process of the pane's Claude chain, from the pane's own process to Claude. It counts as exited only when
+   *  each one is gone (by pid and start time): a launcher shim can exit and leave the Claude it started running. */
+  private async afterFailedStop(target: ClaudeRestartTarget, report: ClaudeRestartReport, chain: NativeProcessRow[],
     held: NonNullable<ClaudeRestartReport["paneHeld"]>, recoveryCommand: string, failure: string, progress: Progress,
     subject = "The original Claude"): Promise<ClaudeRestartReport> {
     let paneState: "present" | "gone" | "unknown";
@@ -900,7 +911,7 @@ export class ClaudeInPlaceRestart {
     catch (error) { paneState = /can't find|not found|no such/i.test((error as Error).message) ? "gone" : "unknown"; }
     const rows = await Promise.resolve().then(() => this.listProcesses()).catch(() => [] as NativeProcessRow[]);
     const processState = rows.length === 0 ? "unknown"
-      : rows.some((row) => row.pid === top.pid && (row.startedAt ?? null) === (top.startedAt ?? null)) ? "running" : "exited";
+      : rows.some((row) => chain.some((link) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null))) ? "running" : "exited";
     const observedAfterStop = { pane: paneState, process: processState, detail: `pane ${paneState}, original Claude ${processState}` } as const;
     const paneHeld = paneState === "gone" ? undefined : held;
     progress.paneHeld = paneHeld;

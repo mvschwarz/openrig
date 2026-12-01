@@ -67,8 +67,8 @@ export async function observeHookClaude(input: { hookPid: number; fence: ClaudeL
   tmux: { getPanePid(target: string): Promise<number | null> } | undefined; listProcesses?: NativeProcessLister }): Promise<HookClaude> {
   let rows;
   try { rows = await (input.listProcesses ?? listNativeProcesses)(); } catch { return { nearest: undefined }; }
-  const nearest = nearestClaudeIn(rows, input.hookPid);
   const canonical = input.fence.state === "required" ? input.fence.process : null;
+  const nearest = nearestClaudeIn(rows, input.hookPid, canonical);
   if (!nearest || !canonical || sameProcess(nearest, canonical) || !input.paneTarget || !input.tmux) return { nearest };
   // A canonical process that still runs (in the pane or outside it) keeps the seat bound to it.
   if (rows.some((row) => row.pid === canonical.pid && row.startedAt === canonical.startedAt)) return { nearest };

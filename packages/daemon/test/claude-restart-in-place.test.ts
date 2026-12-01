@@ -28,7 +28,8 @@ const ROTATED = "22222222-2222-4222-8222-222222222222";
 const OLD = "33333333-3333-4333-8333-333333333333";
 const SEAT = "dev-claude@r";
 const CLAUDE = "/usr/local/bin/claude";
-const RECOVERY = `'${CLAUDE}' --resume '${TOKEN}'`;
+/** The running Claude's config directory goes with the resume, as the relaunch passes it (the pane's shell may not have it). */
+const RECOVERY = `env CLAUDE_CONFIG_DIR='/home/u/.claude-seat' '${CLAUDE}' --resume '${TOKEN}'`;
 
 type Shape = "shell_backed" | "direct_native";
 
@@ -51,6 +52,10 @@ interface WorldOptions {
   hook?: { token: string; source?: string; process?: { pid: number; startedAt: string } };
   /** The process table can't be read after the stop. */
   unreadableAfterStop?: boolean;
+  /** The running Claude has no CLAUDE_CONFIG_DIR of its own (the default config). */
+  noConfigDir?: boolean;
+  /** Direct: the process table can't be read after the stop until the restart looks at the pane again. */
+  unreadableUntilPaneCheck?: boolean;
   /** Another seat on the same tmux server, whose panes and processes the restart must leave alone. */
   sibling?: boolean;
   savedModel?: string;
@@ -170,6 +175,7 @@ function world(options: WorldOptions = {}) {
   let dead = false;
   let relaunched = false;
   let stopped = false;
+  let paneChecked = false;
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
   const builds: Array<{ args: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
@@ -196,7 +202,10 @@ function world(options: WorldOptions = {}) {
 
   const tmux = {
     probeSession: async () => ({ state: "present" as const }),
-    listPanes: async (session: string) => (session === SEAT ? [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }] : []),
+    listPanes: async (session: string) => {
+      if (stopped) paneChecked = true;
+      return session === SEAT ? [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }] : [];
+    },
     getPanePid: async (target: string) => target === "%2" ? (options.sibling ? 500 : null) : (shape === "shell_backed" ? 100 : rows.find((row) => row.ppid === 1 && row.executableName === "claude" && row.pid !== 600)?.pid ?? null),
     getPaneCommand: async () => paneCommand,
     getDefaultShell: async () => "/bin/bash",
@@ -264,7 +273,7 @@ function world(options: WorldOptions = {}) {
   const io: Partial<ClaudeRestartIo> = {
     readProcess: async (pid) => ({ cwd: pid === 100 && shape === "shell_backed" ? options.cwd?.shell ?? "/work" : options.cwd?.claude ?? "/work", exe: options.runningFile ?? CLAUDE, env: {} }),
     readConfigDir: async (pid) => (pid === 600 ? "/home/u/.claude-seat" : undefined),
-    captureLaunch: async () => ({ args: [...runningOptions], configDir: "/home/u/.claude-seat", warnings: [], dropped: [] }),
+    captureLaunch: async () => ({ args: [...runningOptions], configDir: options.noConfigDir ? null : "/home/u/.claude-seat", warnings: [], dropped: [] }),
     resolveLauncher: async (input) => {
       launcherInputs.push(input);
       if (options.realLauncher) {
@@ -284,7 +293,7 @@ function world(options: WorldOptions = {}) {
   const service = new SeatLifecycleService({
     db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux,
     runtimeAdapters: { "claude-code": claude as never },
-    listProcesses: () => (options.unreadableAfterStop && stopped && !relaunched ? [] : rows),
+    listProcesses: () => ((options.unreadableAfterStop || (options.unreadableUntilPaneCheck && !paneChecked)) && stopped && !relaunched ? [] : rows),
     activityOracle: { declareOccupantSwap: () => {}, getSeatState: () => null },
     claudeRestartIo: io,
     inPlaceRestartTiming: { pollMs: 1, timeoutMs: 2, sleep: async () => {} },
@@ -386,6 +395,17 @@ describe("rig seat restart --keep-conversation, Claude: plan and fingerprint", (
     expect(result).toMatchObject({ ok: false, code: "plan_changed", plan: { launcher: { target: "/opt/claude/2.1.301/claude" } } });
     expect(effects(changed.calls)).toEqual([]);
     expect(changed.events()).toEqual([]);
+  });
+
+  it("a target whose version reads differently since the plan, its file unchanged (a wrapper's own choice), is refused with the plan now", async () => {
+    const w = world();
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    expect(plan).toMatchObject({ versions: { target: { value: "2.1.300" } } });
+    // The same seat, process, target file and stamp: only what its --version answers changed.
+    const changed = world({ versions: { [CLAUDE]: "2.1.301" } });
+    const result = await changed.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint });
+    expect(result).toMatchObject({ ok: false, code: "plan_changed", plan: { versions: { target: { value: "2.1.301" } } } });
+    expect(effects(changed.calls)).toEqual([]);
   });
 
   it("an auth reference changed since the plan (a provider switch) is refused with the plan now", async () => {
@@ -852,10 +872,25 @@ describe("rig seat restart --keep-conversation, Claude: requests and the journal
     expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint })).toMatchObject({ ok: false, code: "restart_in_progress" });
   });
 
+  it("a Claude on the default config gets a recovery command with no config directory", async () => {
+    const w = world({ shape: "direct_native", respawnFails: true, noConfigDir: true });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "incomplete", recoveryCommand: `'${CLAUDE}' --resume '${TOKEN}'` });
+  });
+
   it("a respawn that fails after the stop is incomplete, with the pane held for recovery", async () => {
     const w = world({ shape: "direct_native", respawnFails: true });
     const result = await planThenRun(w);
     expect(result).toMatchObject({ outcome: "incomplete", paneHeld: { option: "remain-on-exit", value: "on" }, recoveryCommand: RECOVERY });
+  });
+
+  it("direct, under a shim: a chain that couldn't be read is checked whole again, so a surviving Claude is never resumed beside", async () => {
+    // The shim exits; its Claude (101) keeps running. The chain's wait can't read the process table; the next read can.
+    const w = world({ shape: "direct_native", shim: true, unreadableUntilPaneCheck: true });
+    const result = await planThenRun(w);
+    expect(result, JSON.stringify(result)).toMatchObject({ outcome: "not_started", observedAfterStop: { pane: "present", process: "running" },
+      message: expect.stringMatching(/^The Claude the pane started is still running/) });
+    expect(result).not.toHaveProperty("remainingStep");
+    expect(w.calls.some((call) => call.startsWith("respawn "))).toBe(false);
   });
 
   it("a process table that can't be read after the stop is native_unknown, and nothing is resumed", async () => {
@@ -913,6 +948,16 @@ describe("rig seat restart --keep-conversation, Claude: conversation continuity"
     w.db.prepare("UPDATE sessions SET resume_launch_process = ?, resume_rotated_process = ? WHERE id = ?")
       .run(JSON.stringify({ token: TOKEN, pid: 400, startedAt: "Mon Oct 12 22:00:00 2026" }), later, w.session.id);
     expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true, conversation: { state: "unproven" } });
+  });
+
+  it("--verify: a replacement still running but no longer the pane's Claude (a background job, the shell in front) isn't verified", async () => {
+    const w = world();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    expect(await w.service.verifyRestartInPlace({ seatRef: SEAT })).toMatchObject({ ok: true, cutover: { state: "verified" } });
+    // The same process (pid 300, its start time), now outside the pane's foreground: the shell holds the terminal.
+    w.setRows([shellRow(100, 100), claudeRow(300, 100, ["--resume", TOKEN], LATER)]);
+    const verified = await w.service.verifyRestartInPlace({ seatRef: SEAT });
+    expect(verified).toMatchObject({ ok: true, cutover: { state: "not_in_pane" }, message: "The restart's evidence doesn't hold now; see each part." });
   });
 
   it("--verify: a reused pid (same number, another start time) is not the replacement", async () => {

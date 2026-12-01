@@ -983,13 +983,16 @@ export async function claudeHookFromLaunchedProcess(input: {
  *  the first ancestor the #1077 rule above reads as Claude. The daemon reads the table itself; the hook only names its
  *  own pid. Null when the walk finds no Claude (a hook whose Claude has exited is orphaned) or the Claude's start time
  *  can't be read. */
-export function nearestClaudeIn(rows: NativeProcessRow[], pid: number): ClaudeLaunchedProcess | null {
+export function nearestClaudeIn(rows: NativeProcessRow[], pid: number, canonical?: ClaudeLaunchedProcess | null): ClaudeLaunchedProcess | null {
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   let current = byPid.get(pid);
   for (let hop = 0; current && hop < 16; hop++) {
     current = current.ppid > 1 ? byPid.get(current.ppid) : undefined;
     if (!current) return null;
-    if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) {
+    // `canonical`: the seat's own Claude, known by pid and start time, counts whatever its file is named (a version file a
+    // managed launch execs from a layout the spellings below don't know, such as $XDG_DATA_HOME's).
+    const isCanonical = !!canonical && current.pid === canonical.pid && current.startedAt === canonical.startedAt;
+    if (isCanonical || claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) {
       return current.startedAt ? { pid: current.pid, startedAt: current.startedAt } : null;
     }
   }

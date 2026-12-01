@@ -1073,9 +1073,9 @@ rig seat restart dev-a@my-rig --keep-conversation --verify
 
 **The plan.** Every restart starts from a plan. `--plan` prints it and changes nothing. A run prints it too, then sends
 its fingerprint. Under the seat's lifecycle lease the daemon reads the seat again and compares it with that plan. If
-the process, pane, conversation, the launcher's target file (or an update to it), the auth reference, the permission
-selection, OpenRig's settings or the kept launch choices differ, it answers `plan_changed` with the current plan and
-stops nothing. Ordinary activity doesn't change the fingerprint. A plan reserves nothing. It shows:
+the process, pane, conversation, the launcher's target file (or an update to it) and the version it reads, the auth
+reference, the permission selection, OpenRig's settings or the kept launch choices differ, it answers `plan_changed`
+with the current plan and stops nothing. Ordinary activity doesn't change the fingerprint. A plan reserves nothing. It shows:
 - the pane, its shape (a shell running Claude, or Claude as the pane's own process) and the running process;
 - the conversation to resume;
 - the installation's launcher, the file it selects now and three versions (below);

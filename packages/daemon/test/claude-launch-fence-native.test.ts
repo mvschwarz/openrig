@@ -48,8 +48,18 @@ const TOKEN = randomUUID();
 const HOOK_TOKEN = randomBytes(24).toString("hex");
 
 const daemonDir = nodePath.resolve(import.meta.dirname, "..");
-const BRIDGE = nodePath.join(daemonDir, "assets", "claude-hook-bridge.cjs");
-const RELAY = nodePath.join(daemonDir, "assets", "plugins", "openrig-core", "hooks", "scripts", "activity-relay.cjs");
+const SOURCE_BRIDGE = nodePath.join(daemonDir, "assets", "claude-hook-bridge.cjs");
+const SOURCE_RELAY_DIR = nodePath.join(daemonDir, "assets", "plugins", "openrig-core", "hooks", "scripts");
+// The stub runs this run's own copies of the real scripts, so their paths mark this run's hook processes: teardown finds
+// them by path, also once orphaned, and never another run's, or a daemon's from this checkout, running the originals.
+const BRIDGE = nodePath.join(root, "hooks", "claude-hook-bridge.cjs");
+const RELAY = nodePath.join(root, "hooks", "relay", "activity-relay.cjs");
+if (fs.existsSync(SOURCE_BRIDGE) && fs.existsSync(nodePath.join(SOURCE_RELAY_DIR, "activity-relay.cjs"))) {
+  fs.mkdirSync(nodePath.dirname(RELAY), { recursive: true });
+  fs.copyFileSync(SOURCE_BRIDGE, BRIDGE);
+  // The relay loads helpers from beside itself: its whole folder comes along.
+  fs.cpSync(SOURCE_RELAY_DIR, nodePath.dirname(RELAY), { recursive: true });
+}
 
 function available(): boolean {
   try {
