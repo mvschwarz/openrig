@@ -515,6 +515,17 @@ profiles:
     expect(openSwitch()!.outcome).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
   });
 
+  it("#3870: when the finish also has another problem, the failed session update is named in the attention too", async () => {
+    fakeTmux.setSessionEnv.mockRejectedValue(new Error("fixture write failed"));
+    fakeTmux.setRuntimeSwitchEnvironment.mockResolvedValue({ ok: false, message: "fixture env failed" });
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
+    const row = openSwitch()!;
+    expect(row.phase).not.toBe("finished");
+    expect(row.attention).toMatch(/couldn't be updated \(fixture env failed\)/);
+    expect(row.attention).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
+  });
+
   it("an ordinary runtime switch without an account override retains legacy launch semantics", async () => {
     const target = adapter("claude-code");
     vi.mocked(target.launchHarness).mockImplementation(async binding => {

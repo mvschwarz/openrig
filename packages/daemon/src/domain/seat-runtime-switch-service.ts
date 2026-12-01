@@ -758,7 +758,9 @@ export class SeatRuntimeSwitchService {
       return { ok: true };
     }
     const message = `${problems.join("; ")}.`;
-    db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, at, row.id);
+    // The folder note rides along without being a problem: a recovery may skip that step once the staging session is gone.
+    db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?")
+      .run(folderWarning ? `${message} ${folderWarning}` : message, at, row.id);
     return { ok: false, message };
   }
 
@@ -766,7 +768,9 @@ export class SeatRuntimeSwitchService {
    *  or a new pane there doesn't start from the predecessor's folder. The values are the ones the staging launch used,
    *  read from the staging session, whose environment its launch set (it holds the predecessor's pane only after the
    *  exchange). A name the successor didn't get is unset. Runs before the staging session is retired, so when it's gone
-   *  an earlier finish already did this. A failure is a note on the outcome, never a failed finish. */
+   *  an earlier finish has normally done this; the exception is a predecessor that exited, taking the staging session with
+   *  it, before any finish ran (the daemon was down), and then the seat's session keeps its earlier values. Rare enough
+   *  not to record state for. A failure is a note on the outcome (or the attention), never a failed finish. */
   private async recordSuccessorFolderEnv(row: Pick<SwitchRow, "canonical_session" | "staging_session">): Promise<string | undefined> {
     const tmux = this.deps.tmuxAdapter;
     const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
