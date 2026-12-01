@@ -92,6 +92,50 @@ function captureLaunchConfig() {
   };
 }
 
+async function expectManagedCollectorLaunch(
+  deps: Awaited<ReturnType<typeof createDaemon>>["deps"],
+  cwd: string,
+  nodeId: string,
+  session: string,
+) {
+  const adapter = deps.runtimeAdapters?.["claude-code"];
+  if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+  const binding = {
+    id: "collector-binding", nodeId, cwd, tmuxSession: session, updatedAt: "",
+    tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null,
+  };
+  const projectSettings = path.join(cwd, ".claude", "settings.local.json");
+  const original = fs.readFileSync(projectSettings, "utf8");
+  expect((await adapter.deliverStartup([], binding)).failed).toEqual([]);
+  expect(fs.readFileSync(projectSettings, "utf8")).toBe(original);
+  expect(fs.existsSync(path.join(cwd, ".openrig", "context-collector.cjs"))).toBe(true);
+
+  const paneEnv: Record<string, string> = {
+    OPENRIG_NODE_ID: nodeId,
+    OPENRIG_SESSION_NAME: session,
+    CLAUDE_CONFIG_DIR: path.join(path.dirname(cwd), "account"),
+  };
+  vi.spyOn(deps.tmuxAdapter, "getPaneCommand").mockResolvedValue("sh");
+  vi.spyOn(deps.tmuxAdapter, "getSessionEnv").mockImplementation(async (_session, key) => paneEnv[key]);
+  let argv: string[] = [];
+  vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockImplementation(async (_session, command) => {
+    // The stand-in Claude prints exactly the arguments it receives from the pane shell.
+    argv = execFileSync("/bin/sh", ["-c", `claude() { printf '%s\\0' "$@"; }\n${command}`],
+      { cwd, env: { HOME: cwd, PATH: "/usr/bin:/bin" }, encoding: "utf8" }).split("\0");
+    return { ok: true };
+  });
+  expect(await adapter.launchHarness(binding, { name: session })).toMatchObject({ ok: true });
+  const flagIndex = argv.lastIndexOf("--settings");
+  expect(flagIndex).toBeGreaterThanOrEqual(0);
+  const settingsArg = argv[flagIndex + 1];
+  if (!settingsArg) throw new Error("Claude received --settings without a value");
+  const settings = JSON.parse(settingsArg.trimStart().startsWith("{")
+    ? settingsArg
+    : fs.readFileSync(path.resolve(cwd, settingsArg), "utf8"));
+  expect(collectorCommandScriptPath(settings.statusLine.command)).toBe(contextCollectorPath(OPENRIG_HOME));
+  expect(JSON.parse(fs.readFileSync(projectSettings, "utf8"))).toEqual({ env: { KEEP: "yes" } });
+}
+
 function seedDbWithStaleSessions(dbPath: string, rigs: { rigName: string; logicalId: string; sessionName: string }[]) {
   const db = createDb(dbPath);
   migrate(db, [coreSchema, bindingsSessionsSchema, eventsSchema, nodeSpecFieldsSchema, checkpointsSchema, agentspecRebootSchema]);
@@ -557,7 +601,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       fs.copyFileSync(path.join(import.meta.dirname, "../assets/claude-statusline-context.cjs"), legacy);
       const settingsPath = path.join(cwd, ".claude", "settings.local.json");
       const plain = managedClaudeNodeCommand(process.execPath, legacy, contextDir);
-      fs.writeFileSync(settingsPath, JSON.stringify({ statusLine: { type: "command", command: plain } }));
+      fs.writeFileSync(settingsPath, JSON.stringify({ statusLine: { type: "command", command: plain }, env: { KEEP: "yes" } }));
       const rig = deps.rigRepo.createRig(`same-folder-${kind}-${folderSource.replaceAll(" ", "-")}`);
       const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
       const other = deps.rigRepo.addNode(rig.id, "second", { runtime: "claude-code",
@@ -568,13 +612,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       // B's already-running process retains this --settings value when A rewrites the folder's settings.
       const otherLaunchSettings = JSON.stringify({ statusLine: { type: "command", command: kind === "plain" ? plain
         : throttledCollectorCommand({ collectorCommand: plain, contextDir, sessionName: otherSession, seconds: 30 }) } });
-      const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
-      const binding = { id: "collector-binding", nodeId: migrating.id, cwd, tmuxSession: `first@${rig.name}`,
-        updatedAt: "", tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null };
-
-      expect((await adapter.deliverStartup([], binding)).failed).toEqual([]);
-
-      expect(collectorCommandScriptPath(JSON.parse(fs.readFileSync(settingsPath, "utf8")).statusLine.command)).toBe(contextCollectorPath(OPENRIG_HOME));
+      await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
       expect(fs.existsSync(legacy)).toBe(true);
       expect(fs.existsSync(path.dirname(legacy))).toBe(true);
       const oldCommand = JSON.parse(otherLaunchSettings).statusLine.command;
@@ -611,7 +649,7 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
       const settingsPath = path.join(cwd, ".claude", "settings.local.json");
       fs.writeFileSync(settingsPath, JSON.stringify({ statusLine: {
         type: "command", command: managedClaudeNodeCommand("node", legacy, "/context"),
-      } }));
+      }, env: { KEEP: "yes" } }));
       const rig = deps.rigRepo.createRig(`collector-race-${kind.replaceAll(" ", "-")}`);
       const migrating = deps.rigRepo.addNode(rig.id, "first", { runtime: "claude-code", cwd });
       deps.rigRepo.addNode(rig.id, "second", { runtime: "claude-code", cwd: otherCwd });
@@ -629,20 +667,10 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
         return statSync(target, options);
       });
 
-      const adapter = deps.runtimeAdapters!["claude-code"] as ClaudeCodeAdapter;
-      const binding = { id: "collector-binding", nodeId: migrating.id, cwd, tmuxSession: `first@${rig.name}`,
-        updatedAt: "", tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null };
-      expect((await adapter.deliverStartup([], binding)).failed).toEqual([]);
-      expect(collectorCommandScriptPath(JSON.parse(fs.readFileSync(settingsPath, "utf8")).statusLine.command)).toBe(contextCollectorPath(OPENRIG_HOME));
+      await expectManagedCollectorLaunch(deps, cwd, migrating.id, `first@${rig.name}`);
       expect(fs.existsSync(legacy)).toBe(keep);
       expect(fs.existsSync(path.dirname(legacy))).toBe(true);
       expect(fs.existsSync(path.join(otherCwd, ".openrig"))).toBe(true); // The shared directory is protected too.
-      vi.spyOn(deps.tmuxAdapter, "getPaneCommand").mockResolvedValue("sh");
-      const identity: Record<string, string> = { OPENRIG_NODE_ID: migrating.id, OPENRIG_SESSION_NAME: binding.tmuxSession };
-      vi.spyOn(deps.tmuxAdapter, "getSessionEnv").mockImplementation(async (_session, key) => identity[key]);
-      const send = vi.spyOn(deps.tmuxAdapter, "sendShellCommand").mockResolvedValue({ ok: true });
-      expect(await adapter.launchHarness(binding, { name: binding.tmuxSession })).toMatchObject({ ok: true });
-      expect(send).toHaveBeenCalled();
     } finally {
       stat?.mockRestore();
       daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
