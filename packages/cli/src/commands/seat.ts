@@ -124,6 +124,8 @@ interface SeatStatusError {
   clients?: Array<{ name: string; session: string }>;
   /** #3253: the process-limit notice of a failure after a launch that went on without the limit (or the refusal's problem). */
   processLimits?: Record<string, unknown>;
+  /** #3915: a failed handover's warnings, raised before it failed. */
+  warnings?: string[];
 }
 
 interface SeatHandoverPlan {
@@ -1760,9 +1762,9 @@ The saved directory doesn't move the running process. Adopt it with
   rig seat launch <seat> --fresh --stop --reason <text>   (a blank conversation) or
   rig seat handover <seat> --source rebuild --reason <text>   (carries durable context)
 Until then, background work can already use the saved directory. For a running
-Claude seat, for example, collector provisioning writes .openrig/context-collector.cjs
-and merges .claude/settings.local.json there (under its existing preservation
-rules), and managed compaction, manual or automatic, asks the seat to write its
+Claude seat, for example, collector provisioning merges .claude/settings.local.json
+there (under its existing preservation rules; the collector script itself lives in
+instance state, not the seat's folder), and managed compaction, manual or automatic, asks the seat to write its
 restore map there, which may be outside its current workspace, where a seat
 without bypass permissions may meet a write prompt. Adopting promptly is guidance; it doesn't protect against a poll or
 a compaction that runs before your next command.
@@ -2174,6 +2176,7 @@ export async function runSeatHandover(seat: string, opts: HandoverActionOpts, de
 
   if (res.status >= 400) {
     printSeatError(res.data as SeatStatusError, `Seat handover failed (HTTP ${res.status})`);
+    for (const warning of (res.data as SeatStatusError).warnings ?? []) console.error(`Warning: ${warning}`);
     process.exitCode = res.status >= 500 ? 2 : 1;
     return;
   }
@@ -2217,6 +2220,8 @@ async function runSeatHandoverRecover(seat: string, opts: HandoverActionOpts, cl
   }
   if (res.status >= 400) {
     printSeatError(res.data as SeatStatusError, `Seat handover recovery failed (HTTP ${res.status})`);
+    // #3915: the recovery's own warnings (an unread current conversation, a held note), as a failed handover prints its.
+    for (const warning of (res.data as SeatStatusError).warnings ?? []) console.error(`Warning: ${warning}`);
     process.exitCode = res.status >= 500 ? 2 : 1;
     return;
   }

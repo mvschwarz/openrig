@@ -460,6 +460,13 @@ export class QueueTransitionLog {
     return this.rowToTransition(row);
   }
 
+  /** Ordered state and note rows for a display projection, without loading transfer or wake details. */
+  noteHistory(qitemId: string): Iterable<Pick<QueueTransition, "state" | "actorSession" | "transitionNote" | "closureReason" | "ts">> {
+    return this.db.prepare(`SELECT state, actor_session AS actorSession, transition_note AS transitionNote,
+      closure_reason AS closureReason, ts FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id ASC`)
+      .iterate(qitemId) as Iterable<Pick<QueueTransition, "state" | "actorSession" | "transitionNote" | "closureReason" | "ts">>;
+  }
+
   listForQitem(qitemId: string): QueueTransition[] {
     const rows = this.db
       .prepare(

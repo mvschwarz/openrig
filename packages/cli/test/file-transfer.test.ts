@@ -467,6 +467,12 @@ catch (error) {
 }
 
 describe("local directory copy semantics", () => {
+  it("passes the current directory's contents to rsync for a bare dot", () => {
+    const planned = planFileCopy(".", "./destination");
+    expect(planned.ok).toBe(true);
+    if (planned.ok) expect(buildRsyncArgv(planned.plan).at(-2)).toBe(path.join(process.cwd(), path.sep));
+  });
+
   it("preserves the trailing slash in the normalized local source and rsync argv", () => {
     const source = "." + path.sep + "copy-source" + path.sep;
     const planned = planFileCopy(source, "." + path.sep + "copy-destination");

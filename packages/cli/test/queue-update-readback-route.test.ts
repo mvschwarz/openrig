@@ -115,3 +115,44 @@ describe("a verified queue update keeps the write's park advisory", () => {
     expect((JSON.parse(out) as { advisories?: unknown }).advisories).toBeUndefined();
   });
 });
+
+describe("a verified note on another seat's open row keeps the write's note advisory", () => {
+  const OWNER = "dev-y@rig";
+  async function ownedRow(): Promise<string> {
+    // dev-y is a seat in an active rig: the note's owner is another agent seat, as the advisory requires.
+    db.prepare("INSERT OR IGNORE INTO rigs (id, name) VALUES ('rig-rig', 'rig')").run();
+    db.prepare("INSERT OR IGNORE INTO nodes (id, rig_id, logical_id, runtime, cwd) VALUES ('node-dev-y', 'rig-rig', 'dev.y', 'claude-code', '/tmp')").run();
+    return (await repo.create({ sourceSession: "orch@rig", destinationSession: OWNER, body: "work", nudge: false })).qitemId;
+  }
+  const answer = (id: string) => ["update", id, "--note", "Answer to your question: the fixture path is stale."];
+
+  it("in the compact JSON receipt", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    const id = await ownedRow();
+    const { out, err, exit } = await runCli([...answer(id), "--json"]);
+
+    expect(exit, err).toBeFalsy();
+    const printed = JSON.parse(out) as { advisories?: Array<{ code?: string; owner?: string }> };
+    expect(printed.advisories).toEqual([expect.objectContaining({ code: "note_without_wake", owner: OWNER })]);
+    expect(repo.listTransitions(id).at(-1)).toMatchObject({ actorSession: "dev-x@rig", transitionNote: "Answer to your question: the fixture path is stale." });
+  });
+
+  it("in the compact text receipt", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    const id = await ownedRow();
+    const { out, err, exit } = await runCli(answer(id));
+
+    expect(exit, err).toBeFalsy();
+    expect(out).toMatch(new RegExp(`advisory: Recorded on ${id}'s history\\. This note does not wake ${OWNER}\\.`));
+  });
+
+  it("and the owner's own note carries none", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    vi.stubEnv("OPENRIG_SESSION_NAME", OWNER);
+    const id = await ownedRow();
+    const { out, err, exit } = await runCli([...answer(id), "--json"]);
+
+    expect(exit, err).toBeFalsy();
+    expect((JSON.parse(out) as { advisories?: unknown }).advisories).toBeUndefined();
+  });
+});

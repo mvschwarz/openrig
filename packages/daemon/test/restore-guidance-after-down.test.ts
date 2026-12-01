@@ -70,6 +70,7 @@ function mockTmux(opts: { noPane?: boolean; paneCwd?: string | (() => string); p
 }
 
 const nodeFs = {
+  regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
   exists: (p: string) => fs.existsSync(p),
   readFile: (p: string) => fs.readFileSync(p, "utf-8"),
   writeFile: (p: string, c: string) => fs.writeFileSync(p, c),

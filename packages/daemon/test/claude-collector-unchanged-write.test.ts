@@ -7,6 +7,7 @@ import * as nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { replaceFile } from "../src/adapters/replace-file.js";
+import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
@@ -23,23 +24,24 @@ function seat() {
   const writes: string[] = [];
   const copies: string[] = [];
   const reads: string[] = [];
+  const readsWhenCopied: string[][] = [];
   const fsOps = {
     readFile: (p: string) => { reads.push(p); return fs.readFileSync(p, "utf-8"); },
     writeFile: (p: string, c: string) => { writes.push(p); fs.writeFileSync(p, c, "utf-8"); },
     exists: (p: string) => fs.existsSync(p),
     mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
-    copyFile: (src: string, dest: string) => { copies.push(dest); replaceFile(src, dest); },
+    copyFile: (src: string, dest: string, options?: { atomicOnly?: boolean }) => { readsWhenCopied.push([...reads]); copies.push(dest); replaceFile(src, dest, options); },
     // As the daemon wires it.
     regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
     homedir: os.homedir(),
   };
   const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, fsOps, stateDir: state, collectorAssetPath: asset });
   const settings = nodePath.join(cwd, ".claude", "settings.local.json");
-  const command = `exec ${shellQuote(process.execPath)} ${shellQuote(nodePath.join(cwd, ".openrig", "context-collector.cjs"))} `
+  const command = `exec ${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(state))} `
     + `${shellQuote(nodePath.join(state, "state", "context-usage"))} ${shellQuote(nodePath.join(state, "state", "provider-usage"))}`;
   const poll = () => adapter.ensureContextCollector({ cwd, tmuxSession: "seat@rig" });
-  const collector = nodePath.join(cwd, ".openrig", "context-collector.cjs");
-  return { cwd, settings, command, writes, copies, reads, poll, asset, collector };
+  const collector = contextCollectorPath(state);
+  return { cwd, settings, command, writes, copies, reads, readsWhenCopied, poll, asset, collector };
 }
 
 const PAST = new Date("2026-01-01T00:00:00.000Z");
@@ -103,10 +105,9 @@ describe("the context collector writes the seat's settings only when its status 
   });
 });
 
-// The collector script itself is copied on the same polls. On a repo that tracks it, replacing it with the same bytes left
-// `git status` dirty (67 of 100 polls) and could reset an opted-in seat's idle clock. As with the activity relay, a copy
-// that already holds the asset's bytes is left alone; a changed asset is still copied.
-describe("the context collector copies its script only when the seat's copy differs", () => {
+// The instance collector is checked on the same polls. A copy that already holds the asset's bytes is left alone;
+// a changed asset is still copied.
+describe("the context collector copies its script only when the instance copy differs", () => {
   it("leaves a copy with the asset's bytes alone: no copy, the same inode and mtime", () => {
     const s = seat();
     s.poll();
@@ -121,7 +122,7 @@ describe("the context collector copies its script only when the seat's copy diff
     expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector\n");
   });
 
-  it("copies a changed asset, and a seat copy that was edited or removed", () => {
+  it("copies a changed asset, and an instance copy that was edited or removed", () => {
     const s = seat();
     s.poll();
     fs.writeFileSync(s.asset, "// collector, upgraded\n");
@@ -150,7 +151,7 @@ describe("the context collector copies its script only when the seat's copy diff
     expect(fs.readFileSync(s.collector, "utf-8")).toBe("// COLLECTOR\n");
   });
 
-  // The copy sits in the seat's folder, which a repository controls. A link there is replaced unread with a regular file.
+  // A link at the instance path is replaced unread with a regular file.
   // It points at /dev/null so that reading through it is safe even without the fix; a FIFO would block the daemon.
   it("replaces a link at the copy's path without reading through it", () => {
     const s = seat();
@@ -159,7 +160,8 @@ describe("the context collector copies its script only when the seat's copy diff
     fs.symlinkSync("/dev/null", s.collector);
     s.reads.length = 0;
     s.poll();
-    expect(s.reads).not.toContain(s.collector);
+    expect(s.readsWhenCopied.at(-1)).not.toContain(s.collector);
+    expect(s.reads).toContain(s.collector); // Read only after replacement, to verify the staged regular file.
     expect(s.copies).toEqual([s.collector, s.collector]);
     expect(fs.lstatSync(s.collector).isFile()).toBe(true);
     expect(fs.readFileSync(s.collector, "utf-8")).toBe("// collector\n");

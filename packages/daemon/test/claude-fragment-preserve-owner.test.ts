@@ -53,6 +53,7 @@ function seat(target: (typeof TARGETS)[number], existing: string | null, fragmen
   const fsOps = {
     readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"),
     exists: (p: string) => fs.existsSync(p), mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile,
+    regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
     replaceFragment: replaceClaudeFragment,
     homedir: nodePath.join(root, "home"),
   };
