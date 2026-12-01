@@ -7,6 +7,13 @@ import {
   readOpenRigEnv,
 } from "./openrig-compat.js";
 
+function seatScaleRigListConstraint(raw: string): void {
+  const value: unknown = JSON.parse(raw);
+  if (!Array.isArray(value) || !value.every((item: unknown) => typeof item === "string" && item.trim().length > 0)) {
+    throw new TypeError("Expected a JSON array of nonempty rig names");
+  }
+}
+
 // User Settings v0 — extends the existing ConfigStore with new namespaces
 // (workspace.*, files.*, progress.*) without changing the existing 5
 // daemon/db/transcripts keys' behavior. Storage stays single-source-of-
@@ -139,6 +146,7 @@ export interface RiggedConfig {
   // defaults to loading the canonical restore skill plus a user-owned
   // extra instruction file path for mission-specific reading lists.
   policies: {
+    seatScale: { enabled: boolean; observe: boolean; idleThresholdMinutes: number; maxReapsPer24h: number; protectedRigs: string; optInRigs: string };
     claudeCompaction: {
       preparationRoot: string;
       enabled: boolean;
@@ -205,6 +213,10 @@ export interface RiggedConfig {
   transport: {
     verifyInputBox: boolean;
     localUserGuard: boolean;
+    retryEnabled: boolean;
+    retryBaseMs: number;
+    retryCapMs: number;
+    retryAttempts: number;
     // Whether an ordinary send or work notice reaches a seat whose prompt holds a person's draft (default deliver; refuse opts out).
     draftDelivery: "refuse" | "deliver";
   };
@@ -356,6 +368,7 @@ const DEFAULTS = {
   },
   // Slice 27 — opt-in default-off. Threshold default 80% per spec.
   policies: {
+    seatScale: { enabled: false, observe: true, idleThresholdMinutes: 240, maxReapsPer24h: 12, protectedRigs: '["coordination"]', optInRigs: "[]" },
     claudeCompaction: {
       preparationRoot: "",
       enabled: false,
@@ -409,6 +422,10 @@ const DEFAULTS = {
   transport: {
     verifyInputBox: false,
     localUserGuard: false,
+    retryEnabled: true,
+    retryBaseMs: 1_000,
+    retryCapMs: 30_000,
+    retryAttempts: 6,
     draftDelivery: "deliver",
   },
   // Slice 22 — typed decisions OFF, no consumers, shipped templates only.
@@ -554,6 +571,12 @@ export const VALID_KEYS = [
   // the daemon settings-store keys (see there for semantics).
   "policies.idle_gate_qitem.auto_register",
   "policies.idle_gate_qitem.opt_in_sessions",
+  "policies.seat_scale.enabled",
+  "policies.seat_scale.observe",
+  "policies.seat_scale.idle_threshold_minutes",
+  "policies.seat_scale.max_reaps_per_24h",
+  "policies.seat_scale.protected_rigs",
+  "policies.seat_scale.opt_in_rigs",
   "snapshots.periodic.enabled",
   "snapshots.periodic.interval_seconds",
   "snapshots.periodic.retention_keep",
@@ -580,6 +603,10 @@ export const VALID_KEYS = [
   "usage.pi_openrouter_charge",
   "transport.verify_input_box",
   "transport.local_user_guard",
+  "transport.retry_enabled",
+  "transport.retry_base_ms",
+  "transport.retry_cap_ms",
+  "transport.retry_attempts",
   "transport.draft_delivery",
   // Slice 22 — typed decisions (OpenRouter + Jev), off by default; lockstep with the daemon twin.
   "decisions.enabled",
@@ -702,6 +729,12 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.auto_register": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_AUTO_REGISTER" },
   "policies.idle_gate_qitem.opt_in_sessions": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_OPT_IN_SESSIONS" },
+  "policies.seat_scale.enabled": { primary: "OPENRIG_POLICIES_SEAT_SCALE_ENABLED" },
+  "policies.seat_scale.observe": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OBSERVE" },
+  "policies.seat_scale.idle_threshold_minutes": { primary: "OPENRIG_POLICIES_SEAT_SCALE_IDLE_THRESHOLD_MINUTES" },
+  "policies.seat_scale.max_reaps_per_24h": { primary: "OPENRIG_POLICIES_SEAT_SCALE_MAX_REAPS_PER_24H" },
+  "policies.seat_scale.protected_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_PROTECTED_RIGS" },
+  "policies.seat_scale.opt_in_rigs": { primary: "OPENRIG_POLICIES_SEAT_SCALE_OPT_IN_RIGS" },
   "snapshots.periodic.enabled": { primary: "OPENRIG_SNAPSHOTS_PERIODIC_ENABLED" },
   "snapshots.periodic.interval_seconds": { primary: "OPENRIG_SNAPSHOTS_PERIODIC_INTERVAL_SECONDS" },
   "snapshots.periodic.retention_keep": { primary: "OPENRIG_SNAPSHOTS_PERIODIC_RETENTION_KEEP" },
@@ -720,6 +753,10 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "usage.pi_cost_facts": { primary: "OPENRIG_USAGE_PI_COST_FACTS" },
   "usage.pi_openrouter_charge": { primary: "OPENRIG_USAGE_PI_OPENROUTER_CHARGE" },
   "transport.local_user_guard": { primary: "OPENRIG_TRANSPORT_LOCAL_USER_GUARD" },
+  "transport.retry_enabled": { primary: "OPENRIG_TRANSPORT_RETRY_ENABLED" },
+  "transport.retry_base_ms": { primary: "OPENRIG_TRANSPORT_RETRY_BASE_MS" },
+  "transport.retry_cap_ms": { primary: "OPENRIG_TRANSPORT_RETRY_CAP_MS" },
+  "transport.retry_attempts": { primary: "OPENRIG_TRANSPORT_RETRY_ATTEMPTS" },
   "transport.verify_input_box": { primary: "OPENRIG_TRANSPORT_VERIFY_INPUT_BOX" },
   "transport.draft_delivery": { primary: "OPENRIG_TRANSPORT_DRAFT_DELIVERY" },
   "decisions.enabled": { primary: "OPENRIG_DECISIONS_ENABLED" },
@@ -819,6 +856,12 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
   "policies.idle_gate_qitem.auto_register": ["policies", "idleGateQitem", "autoRegister"],
   "policies.idle_gate_qitem.opt_in_sessions": ["policies", "idleGateQitem", "optInSessions"],
+  "policies.seat_scale.enabled": ["policies", "seatScale", "enabled"],
+  "policies.seat_scale.observe": ["policies", "seatScale", "observe"],
+  "policies.seat_scale.idle_threshold_minutes": ["policies", "seatScale", "idleThresholdMinutes"],
+  "policies.seat_scale.max_reaps_per_24h": ["policies", "seatScale", "maxReapsPer24h"],
+  "policies.seat_scale.protected_rigs": ["policies", "seatScale", "protectedRigs"],
+  "policies.seat_scale.opt_in_rigs": ["policies", "seatScale", "optInRigs"],
   "snapshots.periodic.enabled": ["snapshots", "periodic", "enabled"],
   "snapshots.periodic.interval_seconds": ["snapshots", "periodic", "intervalSeconds"],
   "snapshots.periodic.retention_keep": ["snapshots", "periodic", "retentionKeep"],
@@ -836,6 +879,10 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "usage.pi_cost_facts": ["usage", "piCostFacts"],
   "usage.pi_openrouter_charge": ["usage", "piOpenRouterCharge"],
   "transport.local_user_guard": ["transport", "localUserGuard"],
+  "transport.retry_enabled": ["transport", "retryEnabled"],
+  "transport.retry_base_ms": ["transport", "retryBaseMs"],
+  "transport.retry_cap_ms": ["transport", "retryCapMs"],
+  "transport.retry_attempts": ["transport", "retryAttempts"],
   "transport.verify_input_box": ["transport", "verifyInputBox"],
   "transport.draft_delivery": ["transport", "draftDelivery"],
   "decisions.enabled": ["decisions", "enabled"],
@@ -1059,7 +1106,18 @@ function percentageConstraint(key: string) {
   };
 }
 
+function retryInteger(max: number) {
+  return (raw: string, value: string | number | boolean) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > max) {
+      throw new Error(`Expected an integer between 1 and ${max}.`);
+    }
+  };
+}
+
 const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | number | boolean) => void>> = {
+  "transport.retry_base_ms": retryInteger(120_000),
+  "transport.retry_cap_ms": retryInteger(120_000),
+  "transport.retry_attempts": retryInteger(20),
   "terminal.tmux_server": (raw) => {
     if (raw !== "inherit" && raw !== "isolated") {
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
@@ -1145,6 +1203,17 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "health.context_pressure.warning_percent": percentageConstraint("health.context_pressure.warning_percent"),
   "health.context_pressure.critical_percent": percentageConstraint("health.context_pressure.critical_percent"),
   "policies.idle_gate_qitem.scan_interval_seconds": positiveIntegerConstraint("policies.idle_gate_qitem.scan_interval_seconds"),
+  "policies.seat_scale.idle_threshold_minutes": (raw, value) => {
+    positiveIntegerConstraint("policies.seat_scale.idle_threshold_minutes")(raw, value);
+    if (typeof value !== "number" || value < 60 || value > 525600) throw new RangeError("Seat idle threshold must be 60..525600 whole minutes");
+  },
+  "policies.seat_scale.max_reaps_per_24h": (raw, value) => {
+    // #3836 review: match the daemon reader's supported range (1..10000).
+    positiveIntegerConstraint("policies.seat_scale.max_reaps_per_24h")(raw, value);
+    if (typeof value !== "number" || value > 10000) throw new RangeError("Seat reap cap must be 1..10000 reaps per 24h");
+  },
+  "policies.seat_scale.protected_rigs": seatScaleRigListConstraint,
+  "policies.seat_scale.opt_in_rigs": seatScaleRigListConstraint,
   "policies.idle_gate_qitem.active_wake_interval_seconds": positiveIntegerConstraint("policies.idle_gate_qitem.active_wake_interval_seconds"),
   "policies.idle_gate_qitem.auto_register": (raw) => {
     const v = (raw ?? "").trim();
@@ -1513,6 +1582,14 @@ export class ConfigStore {
           messageFilePath: v("policies.claude_compaction.message_file_path") as string,
           postRestoreAuditInstruction: v("policies.claude_compaction.post_restore_audit_instruction") as string,
         },
+        seatScale: {
+          enabled: v("policies.seat_scale.enabled") === true,
+          observe: v("policies.seat_scale.observe") === true,
+          idleThresholdMinutes: Number(v("policies.seat_scale.idle_threshold_minutes")),
+          maxReapsPer24h: Number(v("policies.seat_scale.max_reaps_per_24h")),
+          protectedRigs: String(v("policies.seat_scale.protected_rigs")),
+          optInRigs: String(v("policies.seat_scale.opt_in_rigs")),
+        },
         idleGateQitem: {
           scanIntervalSeconds: v("policies.idle_gate_qitem.scan_interval_seconds") as number,
           activeWakeIntervalSeconds: v("policies.idle_gate_qitem.active_wake_interval_seconds") as number,
@@ -1548,11 +1625,7 @@ export class ConfigStore {
         piCostFacts: v("usage.pi_cost_facts") as boolean,
         piOpenRouterCharge: v("usage.pi_openrouter_charge") as boolean,
       },
-      transport: {
-        localUserGuard: v("transport.local_user_guard") as boolean,
-        verifyInputBox: v("transport.verify_input_box") as boolean,
-        draftDelivery: v("transport.draft_delivery") as "refuse" | "deliver",
-      },
+      transport: this.resolveTransport(fileConfig),
       decisions: {
         enabled: v("decisions.enabled") as boolean,
         consumers: v("decisions.consumers") as string,
@@ -1586,6 +1659,21 @@ export class ConfigStore {
       stream: {
         intake: v("stream.intake") as string,
       },
+    };
+  }
+
+  resolveTransport(fileConfig = this.readConfigFile()): RiggedConfig["transport"] {
+    const v = (key: ValidKey) => this.resolveOne(key, fileConfig, DEFAULT_WORKSPACE_ROOT).value;
+    return {
+      localUserGuard: v("transport.local_user_guard") === true,
+      verifyInputBox: v("transport.verify_input_box") === true,
+      draftDelivery: v("transport.draft_delivery") === "deliver" ? "deliver" : "refuse",
+      // #4169 review: the daemon accepts boolean or "true"/"false" strings for this key;
+      // normalize here so a file-written string doesn't read as truthy-enabled.
+      retryEnabled: v("transport.retry_enabled") === true || v("transport.retry_enabled") === "true",
+      retryBaseMs: Number(v("transport.retry_base_ms")),
+      retryCapMs: Number(v("transport.retry_cap_ms")),
+      retryAttempts: Number(v("transport.retry_attempts")),
     };
   }
 

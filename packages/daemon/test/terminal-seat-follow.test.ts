@@ -190,7 +190,7 @@ it.skipIf(process.platform === "win32")("waits through missing-target observatio
     const wrapper = `${socket}-probe`, missing = `${socket}-missing`;
     // Observe actual tmux absence; don't create the replacement until two retry probes saw it.
     writeFileSync(wrapper, `#!/bin/sh
-if [ "$3" = display-message ] && ! tmux -S ${shellQuote(socket)} has-session -t =seat 2>/dev/null; then
+if [ "$3" = -u ] && [ "$4" = display-message ] && ! tmux -S ${shellQuote(socket)} has-session -t =seat 2>/dev/null; then
   printf '%s\\n' missing >> ${shellQuote(missing)}
 fi
 exec tmux "$@"

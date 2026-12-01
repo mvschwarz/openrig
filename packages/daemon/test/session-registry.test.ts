@@ -37,6 +37,12 @@ describe("SessionRegistry", () => {
     seedRig(db);
   });
 
+  it.each(["relaunch_fresh", "checkpoint_only", "resume_if_possible", null])("new registrations retain declared restore policy %s", policy => {
+    db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = 'node-1'").run(policy);
+    expect(registry.registerSession("node-1", "r99-worker").restorePolicy).toBe(policy ?? "resume_if_possible");
+    expect(registry.registerClaimedSession("node-1", "adopted-worker").restorePolicy).toBe(policy ?? "resume_if_possible");
+  });
+
   afterEach(() => {
     db.close();
   });

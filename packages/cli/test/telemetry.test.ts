@@ -13,7 +13,7 @@ afterEach(() => { vi.restoreAllMocks(); for (const db of databases.splice(0))
 async function run(args: string[], respond: (path: string) => Promise<{
     status: number;
     data: unknown;
-}>) {
+}>, running = true) {
     const paths: string[] = [];
     const logs: string[] = [];
     const errors: string[] = [];
@@ -22,8 +22,12 @@ async function run(args: string[], respond: (path: string) => Promise<{
     vi.spyOn(console, "error").mockImplementation((...a) => { errors.push(a.join(" ")); });
     const deps = {
         lifecycleDeps: {
-            readFile: (path: string) => path === STATE_FILE ? JSON.stringify({ pid: 123, port: 17433, db: "fixture.sqlite", startedAt: "2026-10-04T09:00:00Z" }) : null,
-            exists: (path: string) => path === STATE_FILE, isProcessAlive: () => true, fetch: async () => ({ ok: true }),
+            readFile: (path: string) => running && path === STATE_FILE ? JSON.stringify({ pid: 123, port: 17433, db: "fixture.sqlite", startedAt: "2026-10-04T09:00:00Z" }) : null,
+            exists: (path: string) => running && path === STATE_FILE, isProcessAlive: () => running,
+            fetch: async () => {
+                if (!running) throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" });
+                return { ok: true };
+            },
         },
         clientFactory: () => ({ get: async (path: string) => { paths.push(path); return respond(path); } }),
     } as unknown as StatusDeps;
@@ -43,6 +47,12 @@ const envelope = {
     coverage: { status: "partial", historyCompleteness: "unknown", gaps: [{ code: "retained_sequence_gap" }], gapCount: 1 },
 };
 describe("rig telemetry", () => {
+    it("reports a stopped daemon to JSON callers before requesting a page", async () => {
+        const result = await run(["events", "--json"], async () => { throw new Error("unexpected request"); }, false);
+        expect(result.paths).toEqual([]);
+        expect(result.exit).toBe(1);
+        expect(JSON.parse(result.logs.join(""))).toMatchObject({ ok: false, error: { code: "daemon_not_running", outcome: "not_delivered" } });
+    });
     it("passes filters and cursor to one read and preserves the complete JSON envelope", async () => {
         const result = await run(["events", "--cursor", "cursor-token", "--limit", "17", "--node", "node-a", "--rig", "rig-a", "--json"], async () => ({ status: 200, data: envelope }));
         expect(result.paths).toHaveLength(1);
