@@ -32,7 +32,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
-import { isVersionFile, launcherTarget, resolveClaudeLauncher, runsUnchangedFile } from "./claude-launch-record.js";
+import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runsUnchangedFile } from "./claude-launch-record.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../adapters/community-harness-runtime-adapter.js";
@@ -410,13 +410,16 @@ export class StartupOrchestrator {
         executable = launched.path;
       } else {
         const launch = await this.claudeLaunchIo.readLaunch(process.pid).catch(() => null);
+        // No executable named: the classic launch typed a bare `claude` into the pane's shell.
         const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(observed.process.command), env: launch?.env ?? null,
-          cwd: cwd ?? null, executablePath: process.executablePath });
+          cwd: cwd ?? null, executablePath: process.executablePath, typed: "claude" });
         ({ launcher, how } = found);
         executable = launcher ? launcherTarget(launcher) : found.file;
       }
-      const runs = executable ? runsUnchangedFile(executable, process) : "the launch's file couldn't be established";
-      const version = runs === true ? await this.claudeLaunchIo.readVersion(executable!).catch(() => null) : null;
+      // A custom wrapper isn't the file the process runs (it exec'd its Claude): the running version is that file's.
+      const read = executable && isCustomLauncherScript(executable) ? process.executablePath : executable;
+      const runs = read ? runsUnchangedFile(read, process) : "the launch's file couldn't be established";
+      const version = runs === true ? await this.claudeLaunchIo.readVersion(read!).catch(() => null) : null;
       this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,
         launcherHow: how, executable, version, ...(runs === true ? {} : { versionNote: runs }), by: "startup", recordedAt: new Date().toISOString() });
     } catch { /* unrecorded: a later restart reports the running version as unknown */ }

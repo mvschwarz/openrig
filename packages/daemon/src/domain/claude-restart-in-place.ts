@@ -67,7 +67,7 @@ export interface ClaudeRestartIo {
   /** The running launch's options, mapped by the target's own help, and its config selector. */
   captureLaunch(pid: number, executable: string, sessionName: string): Promise<ClaudeContinuationLaunch>;
   /** The launcher reconstructed from the running process's own command line and PATH, and its current target. */
-  resolveLauncher(input: { pid: number; argv: readonly string[]; executablePath: string | null }): Promise<ClaudeLauncherEvidence>;
+  resolveLauncher(input: { pid: number; argv: readonly string[]; executablePath: string | null; typed?: string | null }): Promise<ClaudeLauncherEvidence>;
   /** The file a launcher selects now, and whether it is a custom script; null when it isn't an executable file now. */
   launcherTarget(launcher: string): { target: string; customScript: boolean } | null;
   /** `<executable> --version`, bounded; null when it can't be read. */
@@ -542,7 +542,9 @@ export class ClaudeInPlaceRestart {
     if (recorded && (recorded.pid !== process.pid || recorded.startedAt !== process.startedAt)) recorded = null;
     // A record that names only a version-specific file has no launcher to keep (a record written before that rule).
     const launcher = recorded?.launcher && !isVersionFile(recorded.launcher) ? this.recordedLauncher(recorded)
-      : await this.io.resolveLauncher({ pid: process.pid, argv, executablePath });
+      // A classic seat with no configured executable launched by typing a bare `claude`, so its shell's PATH lookup comes first.
+      : await this.io.resolveLauncher({ pid: process.pid, argv, executablePath,
+        typed: binding.permissionMode === undefined && !binding.claudeExecutable ? "claude" : null });
     if (!launcher.target) {
       return { ok: false, code: "launch_unreadable", message: `The executable to relaunch couldn't be established (${launcher.detail}). Nothing was stopped.`,
         guidance: "Nothing substitutes a fresh start or today's ordinary launch for an unreadable running one." };
@@ -994,10 +996,10 @@ export function defaultClaudeRestartIo(db: BetterSqlite3.Database): ClaudeRestar
   return {
     readProcess: (pid) => base.readProcess(pid),
     captureLaunch: (pid, executable) => captureClaudeContinuation(pid, executable),
-    resolveLauncher: async ({ pid, argv, executablePath }) => {
+    resolveLauncher: async ({ pid, argv, executablePath, typed }) => {
       const launch = await readNativeProcessLaunch(pid).catch(() => null);
       const cwd = (await base.readProcess(pid).catch(() => null))?.cwd ?? null;
-      const found = resolveClaudeLauncher({ argv: launch?.argv ?? argv, env: launch?.env ?? null, cwd, executablePath });
+      const found = resolveClaudeLauncher({ argv: launch?.argv ?? argv, env: launch?.env ?? null, cwd, executablePath, typed });
       const at = found.launcher ?? found.file;
       const now = at ? claudeLauncherTarget(at) : null;
       return reconstructedLauncher(found, now);

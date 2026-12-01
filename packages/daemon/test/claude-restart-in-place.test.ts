@@ -238,11 +238,12 @@ function world(options: WorldOptions = {}) {
   };
 
   let versionReads = 0;
+  const launcherInputs: Array<{ typed?: string | null }> = [];
   const io: Partial<ClaudeRestartIo> = {
     readProcess: async (pid) => ({ cwd: pid === 100 && shape === "shell_backed" ? options.cwd?.shell ?? "/work" : options.cwd?.claude ?? "/work", exe: CLAUDE, env: {} }),
     readConfigDir: async (pid) => (pid === 600 ? "/home/u/.claude-seat" : undefined),
     captureLaunch: async () => ({ args: [...runningOptions], configDir: "/home/u/.claude-seat", warnings: [], dropped: [] }),
-    resolveLauncher: async () => ({ launcher: CLAUDE, retained: false, target: CLAUDE, detail: "reconstructed from the running Claude", ...options.launcher }),
+    resolveLauncher: async (input) => (launcherInputs.push(input), { launcher: CLAUDE, retained: false, target: CLAUDE, detail: "reconstructed from the running Claude", ...options.launcher }),
     launcherTarget: (launcher) => (options.launcherNow && launcher in options.launcherNow ? options.launcherNow[launcher]! : { target: launcher, customScript: false }),
     readVersion: async (executable) => (versionReads++, options.versionUnreadable ? null : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
     statFile: () => options.targetCtimeMs === null ? null
@@ -267,7 +268,7 @@ function world(options: WorldOptions = {}) {
   const sessionRows = () => (db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(node.id) as Array<{ id: string }>).map((row) => row.id);
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
   const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
-  return { db, eventBus, service, node, session, calls, builds, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord,
+  return { db, eventBus, service, node, session, calls, builds, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
     setAuth: (label: string) => { authLabel = label; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; } };
 }
@@ -506,6 +507,15 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(result).toMatchObject({ outcome: "restarted" });
     expect(w.builds[0]!.executable).toBe(V300);
     expect(w.launchRecord()).toMatchObject({ pid: 300, launcher: null, launcherHow: expect.stringContaining("no launcher") });
+  });
+
+  it("a reconstruction looks up the `claude` a classic seat's launch typed on its PATH first; a managed seat's names its file", async () => {
+    const classic = world();
+    await classic.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(classic.launcherInputs.map((input) => input.typed)).toEqual(["claude"]);
+    const managed = world({ managedCwd: "/work" });
+    await managed.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(managed.launcherInputs.map((input) => input.typed)).toEqual([null]);
   });
 
   it("--verify credits only the replacement's own record, not one for another process or another launch", async () => {

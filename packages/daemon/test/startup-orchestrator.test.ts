@@ -3406,9 +3406,22 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
   it("classic (a bare `claude` its pane's shell ran): the launcher on the process's own PATH, the file it selects, its version", async () => {
     const n = native("2.1.301");
     const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V301), argv: ["claude"], env: { PATH: n.PATH } });
-    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, launcherHow: "`claude` looked up on its own PATH",
+    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, launcherHow: "the launch typed `claude`, looked up on its own PATH",
       executable: n.V301, version: "2.1.301", by: "startup" });
     expect(versionsRead).toEqual([n.V301]);
+  });
+
+  it("classic, through a wrapper on its PATH that execs a pinned Claude: the wrapper is the launcher; the version is the running file's", async () => {
+    const n = native("2.1.301");
+    const pinned = nodePath.join(root, "pinned-2.1.300", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(pinned));
+    nodeFs.writeFileSync(pinned, "\x7fELF", { mode: 0o755 });
+    const wrapper = nodePath.join(root, "wrap", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(wrapper));
+    nodeFs.writeFileSync(wrapper, `#!/bin/sh\nexec ${pinned} "$@"\n`, { mode: 0o755 });
+    const { record, versionsRead } = await launch({ rows: paneClaude(pinned, pinned), argv: [pinned], env: { PATH: `${nodePath.dirname(wrapper)}:${n.PATH}` }, version: "2.1.300" });
+    expect(record).toMatchObject({ launcher: wrapper, executable: wrapper, version: "2.1.300", launcherHow: "the launch typed `claude`, looked up on its own PATH" });
+    expect(versionsRead).toEqual([pinned]);
   });
 
   it("managed (and a resume): the launch's own launcher and the file it ran", async () => {

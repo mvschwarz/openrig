@@ -97,7 +97,13 @@ export function runsUnchangedFile(file: string, process: { executablePath?: stri
  * - otherwise no launcher: only the file it runs (a version-specific argv[0], or the OS's name for its executable).
  */
 export function resolveClaudeLauncher(input: { argv: readonly string[]; env: Readonly<Record<string, string>> | null; cwd: string | null;
-  executablePath: string | null }): { launcher: string | null; file: string | null; how: string } {
+  executablePath: string | null; typed?: string | null }): { launcher: string | null; file: string | null; how: string } {
+  // A launch that typed a bare name (a classic launch's `claude`) is looked up first, as its shell did: a wrapper found
+  // there that execs a pinned Claude leaves that Claude's path as argv[0], and the wrapper is still the launcher.
+  if (input.typed && !input.typed.includes("/")) {
+    const found = onPath(input.typed, input.env, input.cwd);
+    if (found) return { launcher: found, file: null, how: `the launch typed \`${input.typed}\`, looked up on its own PATH` };
+  }
   const [argv0, argv1] = input.argv;
   if (argv0 && SCRIPT_RUNTIMES.test(nodePath.basename(argv0)) && argv1 && nodePath.isAbsolute(argv1)) {
     return { launcher: argv1, file: null, how: `the script its runtime runs (${nodePath.basename(argv0)} ${argv1})` };
@@ -107,18 +113,26 @@ export function resolveClaudeLauncher(input: { argv: readonly string[]; env: Rea
       ? { launcher: null, file: argv0, how: `its command line names only a version-specific file (${argv0}), not the installation's launcher` }
       : { launcher: argv0, file: null, how: "its command line names it" };
   }
-  if (argv0 && !argv0.includes("/") && input.env?.PATH !== undefined) {
-    for (const dir of input.env.PATH.split(nodePath.delimiter)) {
-      const absolute = dir && nodePath.isAbsolute(dir) ? dir : dir && input.cwd ? nodePath.resolve(input.cwd, dir) : null;
-      if (!absolute) continue;
-      const candidate = nodePath.join(absolute, argv0);
-      if (launcherTarget(candidate)) return { launcher: candidate, file: null, how: `\`${argv0}\` looked up on its own PATH` };
-    }
+  if (argv0 && !argv0.includes("/")) {
+    const found = onPath(argv0, input.env, input.cwd);
+    if (found) return { launcher: found, file: null, how: `\`${argv0}\` looked up on its own PATH` };
   }
   if (input.executablePath) {
     return { launcher: null, file: input.executablePath, how: "only the OS's name for its executable (the resolved file, not a launcher) was found" };
   }
   return { launcher: null, file: null, how: "neither its command line, its PATH nor the OS names it" };
+}
+
+/** `name` looked up on a process's own PATH (relative entries against its folder), as its shell would. */
+function onPath(name: string, env: Readonly<Record<string, string>> | null, cwd: string | null): string | null {
+  if (env?.PATH === undefined) return null;
+  for (const dir of env.PATH.split(nodePath.delimiter)) {
+    const absolute = dir && nodePath.isAbsolute(dir) ? dir : dir && cwd ? nodePath.resolve(cwd, dir) : null;
+    if (!absolute) continue;
+    const candidate = nodePath.join(absolute, name);
+    if (launcherTarget(candidate)) return candidate;
+  }
+  return null;
 }
 
 /** Whether a launcher's target is a script rather than Claude itself: a custom wrapper, whose own choice of Claude (and

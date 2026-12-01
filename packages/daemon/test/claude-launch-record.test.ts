@@ -41,6 +41,17 @@ describe("resolveClaudeLauncher", () => {
     } finally { process.env.PATH = daemonPath; }
   });
 
+  it("a launch that typed a bare `claude`: its PATH decides before an absolute argv[0] (a wrapper that exec'd a pinned Claude)", () => {
+    const t = tree();
+    const pinned = t.file("pinned/2.1.300", "\x7fELF");
+    const wrapper = t.file("wrap/claude", `#!/bin/sh\nexec ${pinned} "$@"\n`);
+    const input = { argv: [pinned, "--resume", "x"], env: { PATH: nodePath.dirname(wrapper) }, cwd: t.root, executablePath: pinned };
+    expect(resolveClaudeLauncher({ ...input, typed: "claude" })).toEqual({ launcher: wrapper, file: null, how: "the launch typed `claude`, looked up on its own PATH" });
+    expect(resolveClaudeLauncher(input)).toMatchObject({ launcher: null, file: pinned });
+    // Nothing on PATH: the argv rules apply as before.
+    expect(resolveClaudeLauncher({ ...input, env: { PATH: "/nonexistent" }, typed: "claude" })).toMatchObject({ launcher: null, file: pinned });
+  });
+
   it("skips PATH entries without an executable claude, and resolves relative entries against the process's folder", () => {
     const t = tree();
     t.file("plain/claude", "not executable", 0o644);
