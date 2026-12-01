@@ -141,15 +141,18 @@ export function recordPiCompactions(db: Database, input: { nodeId: string | null
     for (const c of input.compactions) {
       insert.run(input.nodeId, input.piSessionId, c.entryId, c.entryTimestamp, safeCount(c.tokensBefore), c.completed === null ? null : c.completed ? 1 : 0, recordedAt);
     }
-    const waiting = db.prepare("SELECT id, observed_at FROM compaction_readings WHERE node_id = ? AND pi_session_id = ? AND tokens_after IS NULL")
-      .all(input.nodeId, input.piSessionId) as Array<{ id: number; observed_at: string }>;
+    // The turn must name the compaction's own occupant: an unknown generation on either side never pairs with a known one.
+    const waiting = db.prepare(`SELECT r.id, r.observed_at, e.occupant_generation AS gen FROM compaction_readings r
+      JOIN pi_usage_entries e ON e.pi_session_id = r.pi_session_id AND e.entry_id = r.pi_entry_id AND e.kind = 'compaction'
+      WHERE r.node_id = ? AND r.pi_session_id = ? AND r.tokens_after IS NULL AND e.occupant_generation IS NOT NULL`)
+      .all(input.nodeId, input.piSessionId) as Array<{ id: number; observed_at: string; gen: string }>;
     const turn = db.prepare(`SELECT entry_timestamp, input_tokens + cache_read_tokens + cache_write_tokens AS prompt FROM pi_usage_entries
-      WHERE pi_session_id = ? AND kind = 'assistant' AND origin <> 'inherited' AND entry_timestamp > ?
+      WHERE pi_session_id = ? AND kind = 'assistant' AND origin <> 'inherited' AND occupant_generation = ? AND entry_timestamp > ?
         AND entry_timestamp < COALESCE((SELECT MIN(entry_timestamp) FROM pi_usage_entries WHERE pi_session_id = ? AND kind = 'compaction' AND entry_timestamp > ?), '9999')
       ORDER BY entry_timestamp ASC LIMIT 1`);
     const set = db.prepare("UPDATE compaction_readings SET tokens_after = ?, after_at = ?, after_basis = ? WHERE id = ? AND tokens_after IS NULL");
     for (const w of waiting) {
-      const t = turn.get(input.piSessionId, w.observed_at, input.piSessionId, w.observed_at) as { entry_timestamp: string; prompt: number } | undefined;
+      const t = turn.get(input.piSessionId, w.gen, w.observed_at, input.piSessionId, w.observed_at) as { entry_timestamp: string; prompt: number } | undefined;
       if (t && t.prompt > 0) set.run(t.prompt, t.entry_timestamp, AFTER_BASIS_PI, w.id);
     }
   } catch { /* the record is secondary */ }

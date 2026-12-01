@@ -387,9 +387,10 @@ function printHuman(status: SeatStatusResponse): void {
   const observed = status.observed_compactions;
   if (observed?.status === "known") {
     const part = (o: { count: number }) => (o.count === 0 ? "none" : String(o.count));
-    const current = observed.occupants.find((o) => o.current), earlier = observed.occupants.filter((o) => !o.current);
+    const current = observed.occupants.find((o) => o.current), earlier = observed.occupants.filter((o) => !o.current && o.occupantGeneration !== null), unassigned = observed.occupants.find((o) => !o.current && o.occupantGeneration === null);
     console.log(`Observed compactions: current occupant ${current ? part(current) : "unknown"}`
-      + `${earlier.length ? `; earlier: ${earlier.map((o) => `${part(o)} (occupant ${o.occupantGeneration ?? "unknown"})`).join(", ")}` : ""}`
+      + `${earlier.length ? `; earlier: ${earlier.map((o) => `${part(o)} (occupant ${o.occupantGeneration})`).join(", ")}` : ""}`
+      + `${unassigned ? `; unassigned: ${part(unassigned)}` : ""}`
       + `${observed.lowerBound ? ` (lower bound: ${observed.lowerBound})` : ""}; details in --json`);
   } else if (observed) console.log(`Observed compactions: unknown (${observed.reason})`);
   if (observed?.managedAttemptContext) console.log(`  Managed attempt (${observed.managedAttemptContext.stage}, not counted above): ${observed.managedAttemptContext.detail}`);

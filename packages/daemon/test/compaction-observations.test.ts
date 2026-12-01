@@ -222,9 +222,9 @@ describe("observed compactions (#4219)", () => {
       { type: "message", id: "a2", timestamp: "2026-04-24T12:01:00.000Z", message: { role: "assistant", usage: { input: 20000, output: 10, cacheRead: 3000, cacheWrite: 100 } } },
     ];
     beforeEach(() => { migrate(db, ALL_MIGRATIONS.filter((m) => m.name.startsWith("107_") || m.name.startsWith("108_"))); });
-    const post = (list: unknown[], sid = "ps") => {
+    const post = (list: unknown[], sid = "ps", generation: string | null = "g1") => {
       const facts = extractPiUsageFacts(list, null).facts.map((f) => validPiUsageFact(f)!).map((f) => ({ ...f, origin: "own" as const }));
-      new PiUsageEntriesStore(db).record({ seatSession: "p@r", nodeId, generation: "g1", piSessionId: sid, facts }, T0);
+      new PiUsageEntriesStore(db).record({ seatSession: "p@r", nodeId, generation, piSessionId: sid, facts }, T0);
       recordPiCompactions(db, { nodeId, piSessionId: sid,
         compactions: facts.filter((f) => f.kind === "compaction").map((f) => ({ entryId: f.entryId, entryTimestamp: f.entryTimestamp, tokensBefore: f.tokensBefore ?? null, completed: f.completed ?? null })) }, T0);
     };
@@ -235,6 +235,15 @@ describe("observed compactions (#4219)", () => {
       const a3 = { ...(entries[2] as any), id: "a3", timestamp: "2026-04-24T12:31:00.000Z" };
       post([entries[1]!, c2, a3]);
       expect(pi().occupants[0].observations.map((o: any) => o.tokensAfter)).toEqual([null, 23100]);
+    });
+
+    it("an unknown generation never pairs with a known one: a compaction with none keeps its after unknown when a g1 turn follows", () => {
+      post(entries.slice(0, 2), "ps", null);
+      post([entries[2]!], "ps", "g1");
+      expect(pi().occupants.flatMap((o: any) => o.observations).map((o: any) => o.tokensAfter)).toEqual([null]);
+      post(entries.slice(0, 2), "p2", "g2");
+      post([entries[2]!], "p2", "g1"); // another occupant's turn
+      expect(db.prepare("SELECT tokens_after AS a FROM compaction_readings WHERE pi_session_id = 'p2'").get()).toEqual({ a: null });
     });
 
     it("tokensBefore must be a safe non-negative integer: anything else reads unknown and the entry is still counted", () => {
