@@ -454,7 +454,7 @@ export class ClaudeInPlaceRestart {
     const native = await verifyClaudePaneProcess({ target: pane, tmux: { getPanePid: async () => panePid }, listProcesses: async () => rows,
       expectedToken: token, rotation });
     if (!native || native.panePid !== panePid) {
-      return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line names another, or none, and no recorded rotation covers it). Nothing was stopped." };
+      return { ok: false, code: "resume_binding_unverified", message: "No single Claude process in the seat's pane could be tied to the stored conversation (its command line couldn't be read as a Claude resume of that conversation: an option OpenRig doesn't recognise, another id, or none, with no recorded rotation covering it). Nothing was stopped." };
     }
     const process = native.process;
     const argv = processArgv(process.command);
