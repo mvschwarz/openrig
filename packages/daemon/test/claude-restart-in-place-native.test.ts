@@ -28,8 +28,9 @@ import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 const pexec = promisify(execFile);
 const SOCK = `openrig-claude-restart-${process.pid}`;
 const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-claude-restart-native-")));
-const tmuxDir = nodePath.join(root, "tmux");
-fs.mkdirSync(tmuxDir, { recursive: true, mode: 0o700 });
+// Not under root: a socket path is limited to 104 bytes on macOS and 108 on Linux, and CI's TMPDIR is deep enough to pass
+// it (#4258). mkdtemp makes the directory 0700.
+const tmuxDir = fs.mkdtempSync("/tmp/openrig-tmux-");
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxDir };
 delete cleanEnv.TMUX;
 delete cleanEnv.TMUX_PANE;
@@ -155,8 +156,9 @@ function killOwn(): void {
 afterAll(async () => {
   for (const name of sessions) await tmux(`kill-session -t ${q(name)}`).catch(() => {});
   killOwn();
-  // The private server exits with its last session; its socket lives in the private TMUX_TMPDIR under root.
+  // The private server exits with its last session; its socket lives in the private TMUX_TMPDIR.
   fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(tmuxDir, { recursive: true, force: true });
 });
 
 async function panePid(pane: string): Promise<number> {
