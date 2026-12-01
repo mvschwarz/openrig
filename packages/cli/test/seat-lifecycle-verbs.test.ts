@@ -312,6 +312,70 @@ describe("rig seat set-cwd", () => {
     expect(errors.join("\n")).toContain("inspect and move/merge");
     expect(exitCode).toBe(1);
   });
+
+  it("forwards --expected-node-id and --expected-cwd in the request body when given", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "planner", rigName: "project" },
+      from: "/srv/shared", to: "/srv/remote/planner", changed: true, effect: "next_launch", warnings: [] } }, calls);
+    const { exitCode } = await captureLogs(() => makeCommand(deps).parseAsync([
+      ...args, "--expected-node-id", "01JNODE123", "--expected-cwd", "/srv/shared", "--json",
+    ]).then(() => {}));
+    expect(calls).toEqual([{ path: "/api/seat/set-cwd/planner%40project", body: {
+      cwd: "/srv/remote/space dir/../planner",
+      reason: "isolate planning",
+      operator: undefined,
+      expectedNodeId: "01JNODE123",
+      expectedCwd: "/srv/shared",
+    } }]);
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("omits the other expectation field when only one of --expected-node-id or --expected-cwd is passed", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const okData = { ok: true, seat: { logicalId: "planner", rigName: "project" },
+      from: "/srv/shared", to: "/srv/remote/planner", changed: true, effect: "next_launch", warnings: [] };
+    await captureLogs(() => makeCommand(makeDeps({ status: 200, data: okData }, calls)).parseAsync([
+      ...args, "--expected-node-id", "01JNODE123", "--json",
+    ]).then(() => {}));
+    await captureLogs(() => makeCommand(makeDeps({ status: 200, data: okData }, calls)).parseAsync([
+      ...args, "--expected-cwd", "/srv/shared", "--json",
+    ]).then(() => {}));
+    expect(calls[0]!.body).toEqual({
+      cwd: "/srv/remote/space dir/../planner",
+      reason: "isolate planning",
+      operator: undefined,
+      expectedNodeId: "01JNODE123",
+    });
+    expect(calls[1]!.body).toEqual({
+      cwd: "/srv/remote/space dir/../planner",
+      reason: "isolate planning",
+      operator: undefined,
+      expectedCwd: "/srv/shared",
+    });
+  });
+
+  it("surfaces a cwd_baseline_changed conflict in JSON and plain output with exit code 1", async () => {
+    const data = {
+      ok: false,
+      code: "cwd_baseline_changed",
+      message: "The seat's node id changed since you inspected it (expected 01JOLD, currently 01JNEW); no directory was created and the cwd was not changed.",
+      guidance: "Re-inspect the seat with: rig ps --nodes --full --json or rig seat status planner@project",
+      expected: { nodeId: "01JOLD" },
+      current: { nodeId: "01JNEW", cwd: "/srv/shared" },
+    };
+    const jsonOut = await captureLogs(() => makeCommand(makeDeps({ status: 409, data }, [])).parseAsync([
+      ...args, "--expected-node-id", "01JOLD", "--json",
+    ]).then(() => {}));
+    expect(JSON.parse(jsonOut.logs[0]!)).toEqual(data);
+    expect(jsonOut.exitCode).toBe(1);
+
+    const plainOut = await captureLogs(() => makeCommand(makeDeps({ status: 409, data }, [])).parseAsync([
+      ...args, "--expected-node-id", "01JOLD",
+    ]).then(() => {}));
+    expect(plainOut.errors.join("\n")).toContain("no directory was created");
+    expect(plainOut.errors.join("\n")).toContain("rig ps --nodes --full --json");
+    expect(plainOut.exitCode).toBe(1);
+  });
 });
 
 describe("rig seat set-model", () => {
@@ -609,6 +673,14 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
     childProcesses: [{ pid: 9, name: "node" }], codexHome: "/h/.codex",
     account: { credentialStore: { detail: "File-backed." }, authFile: { detail: "Stat only." }, startupGate: null },
     peers: [{ logicalId: "dev.peer", effect: "Not restarted; account unverified." }], warnings: [],
+  });
+
+  it("--verify's own help line says it goes with --keep-conversation", () => {
+    const restart = makeCommand(makeDeps({ status: 200, data: {} }, [])).commands.find((c) => c.name() === "seat")!
+      .commands.find((c) => c.name() === "restart")!;
+    expect(restart.options.find((option) => option.long === "--verify")?.description).toContain("--keep-conversation");
+    // What `rig seat restart --help` prints, with its line wrapping undone.
+    expect(restart.helpInformation().replace(/\s+/g, " ")).toContain("--verify With --keep-conversation, after a real tool-using turn: check whether the restarted seat can be reported as moved");
   });
 
   it("prints the --no-daemon launch evidence and a named startup gate's kind", async () => {

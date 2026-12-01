@@ -264,6 +264,54 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(posts(calls)).toHaveLength(1);
     expect(stderr.join("\n")).toContain(`committed after all: row ${ID}`);
     expect(JSON.parse(stdout.join("\n"))).toMatchObject({ qitemId: ID, persisted: true, delivery: expect.any(Object) });
+    // Only a blocked create's read-back is flagged recovered; this create's --verify output stays as on main.
+    expect(JSON.parse(stdout.join("\n")).delivery).not.toHaveProperty("recovered");
+  });
+
+  // A same-body retry of a blocked create whose reply was lost: the row read back may be an earlier attempt's, with that
+  // attempt's Slack receipt. --verify keeps the gateway fields as recorded and says the row was recovered, not created now.
+  const SLACK_ROW = { ...ROW, state: "blocked", blockedOn: "external:deploy", destinationClass: "gateway-routable",
+    deliveryOutcome: "posted", lastNudgeResult: "gateway-owned:posted" };
+
+  it("create --verify reports a blocked create recovered by read-back as recovered, possibly from an earlier attempt", async () => {
+    const { calls, error } = await run("dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)],
+      { [`${LOCAL}/api/queue/${ID}`]: { status: 200, data: SLACK_ROW } }, ["--blocked-on", "external:deploy", "--verify"]);
+    expect(error).toBeNull();
+    expect(posts(calls)).toHaveLength(1);
+    expect(stderr.join("\n")).toContain(`committed after all: row ${ID}`);
+    const { delivery } = JSON.parse(stdout.join("\n")) as { delivery: Record<string, unknown> };
+    expect(delivery).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true, recovered: true });
+    expect(delivery.detail).toContain("read back by its ID after the create's reply was lost");
+    expect(delivery.detail).toContain("may come from an earlier attempt with this ID");
+    expect(delivery.detail).not.toMatch(/retry/i);
+    expect(delivery.nextAction).toBe(`rig queue show ${ID} --json`);
+  });
+
+  it.each(["dev@rig-b", "reader@external"])("create --verify keeps a recovered blocked create's recorded receipt for %s when the next receipt read fails", async (destination) => {
+    // The read-back answers with the row; the receipt read after it fails.
+    let reads = 0;
+    const gets: Record<string, Reply> = {};
+    Object.defineProperty(gets, `${LOCAL}/api/queue/${ID}`, { get: () => (++reads === 1
+      ? { status: 200, data: { ...SLACK_ROW, destinationSession: destination } }
+      : { status: 503, data: { error: "unavailable" } }) });
+    const { calls, error } = await run(destination, [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)],
+      gets, ["--blocked-on", "external:deploy", "--verify"]);
+    expect(error).toBeNull();
+    expect(posts(calls)).toHaveLength(1);
+    expect(reads).toBe(2);
+    const { delivery } = JSON.parse(stdout.join("\n")) as { delivery: Record<string, unknown> };
+    expect(delivery).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true, recovered: true, refreshFailed: true,
+      nextAction: `rig queue show ${ID} --json` });
+    expect(delivery.detail).toContain("may come from an earlier attempt with this ID");
+    expect(delivery.detail).toContain("couldn't be read again (delivery receipt could not be read: receipt lookup returned HTTP 503)");
+  });
+
+  it("create --verify reports the same blocked create answered directly without the recovered note", async () => {
+    await run("dev@rig-b", [{ status: 201, data: { ...SLACK_ROW, parkWarning: null } }],
+      { [`${LOCAL}/api/queue/${ID}`]: { status: 200, data: SLACK_ROW } }, ["--blocked-on", "external:deploy", "--verify"]);
+    const { delivery } = JSON.parse(stdout.join("\n")) as { delivery: Record<string, unknown> };
+    expect(delivery).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true, nextAction: null });
+    expect(delivery).not.toHaveProperty("recovered");
   });
 
   it("a create whose response body was lost after its headers is read back too", async () => {

@@ -2,6 +2,8 @@ import { freshSeatLaunchCommand } from "./active-occupant.js";
 import { communityHarnessResumes } from "./community-harness-presets.js";
 /** What restore knows about one saved seat when it reads the seat's restore policy. */
 export interface RestoreSeatFacts {
+  /** The seat declaration takes precedence over old session rows; absent in older snapshots. */
+  declaredRestorePolicy?: string | null;
   /** The runtime the snapshot saved the seat with. */
   savedRuntime: string | null | undefined;
   /** The runtime the seat has now (the live node's, else the saved one). */
@@ -30,15 +32,9 @@ export function communityLaunchOnlyRestoreReason(runtime: string | null | undefi
   return `Resume is unsupported for community harness "${runtime}": ${why}. No session was started, and the earlier conversation is left as it is. Only if you want a new conversation, run: ${freshSeatLaunchCommand(logicalId, rigName)}.`;
 }
 
-/** The restore policy restore acts on for one saved seat.
- *
- *  A terminal has no conversation to resume. Its session rows still read `resume_if_possible`, the
- *  column default every session a relaunch creates takes (migration 006), and restore stops a
- *  `resume_if_possible` seat that has no token and asks for `--fresh`. Left alone, a terminal seat
- *  would wait for a decision on every restore after its first. So `resume_if_possible` means
- *  `relaunch_fresh` for an ordinary terminal seat (see isOrdinaryTerminalSeat); any other policy, and
- *  any other seat, is read as saved. */
+/** The seat declaration governs restore. Legacy snapshots without one retain their session policy.
+ *  An ordinary terminal has no conversation to resume, so its default resume policy means relaunch. */
 export function effectiveRestorePolicy(seat: RestoreSeatFacts, policy: string | null | undefined): string {
-  const saved = policy ?? "resume_if_possible";
+  const saved = seat.declaredRestorePolicy ?? policy ?? "resume_if_possible";
   return saved === "resume_if_possible" && isOrdinaryTerminalSeat(seat) ? "relaunch_fresh" : saved;
 }

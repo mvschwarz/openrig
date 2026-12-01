@@ -42,6 +42,22 @@ export interface NativeResumeProbeResult {
 export const CLAUDE_PROCESS_ONLY_RESUME = "Claude was running when the resume's wait ended, but nothing on its screen was recognized "
   + "yet (no prompt, reply or dialog), so this resume rests on the process alone.";
 
+/** A resume whose conversation came back to Claude's login refusal as its latest reply (`login_required`): Claude is
+ *  running and waits for its person to sign in, which won't happen by itself, so the launch is kept for them. A seat that
+ *  got a working credential since, with no newer turn, shows the same refusal, and nothing on screen tells them apart (the
+ *  "Not logged in" footer doesn't: a gateway seat always shows it), so the step is worded for either. It names the refusal
+ *  Claude drew and never the screen's other text (the refused turn may be the seat's own startup text). */
+export function claudeResumeSignInMessage(probe: Pick<NativeResumeProbeResult, "loginRefusal">): string {
+  const refusal = probe.loginRefusal ? `Claude's login refusal ("${probe.loginRefusal.message}")` : "Claude's login refusal";
+  return `The resumed Claude conversation's latest reply is ${refusal}. If this seat isn't signed in, open its terminal and run `
+    + "/login there. The conversation was kept, and nothing was typed into it.";
+}
+
+/** The evidence a sign-in wait reports: the refusal row Claude drew, never the rest of the screen. */
+export function claudeResumeSignInEvidence(probe: Pick<NativeResumeProbeResult, "loginRefusal">): string | undefined {
+  return probe.loginRefusal ? `${probe.loginRefusal.row === "result" ? "  ⎿  " : "● "}${probe.loginRefusal.message}` : undefined;
+}
+
 // Claude's auto-mode footer row, which Claude draws under its composer.
 const CLAUDE_AUTO_MODE_FOOTER = /^[ \t]*⏵⏵ auto mode on \(shift\+tab to cycle\)(?:[ \t]+·[^\r\n]*)?[ \t]*$/m;
 
@@ -362,6 +378,33 @@ export function buildCodexResumeCore(
   const tokenArg = useLast ? "--last" : shellQuote(resumeToken);
   const daemonArg = daemonOptOut ? " --no-daemon" : "";
   return `codex${daemonArg}${profileOrPosture}${modelArg}${effortArg} resume ${tokenArg}${suffix}`;
+}
+
+/** Whose "No conversation found" a resume's pane shows. A launch sent as a staged script (TmuxAdapter.sendShellCommand)
+ *  is run by one typed line naming its script (TmuxAdapter.stagedLaunchTypedLine), and that script is unique to the launch:
+ *  - while the pane's shell hasn't read the launch, Claude hasn't run, so no report is this launch's: "earlier";
+ *  - once it has, only a report below the last place that whole typed line shows is this launch's: "this". One above it
+ *    is an earlier launch's: "earlier", with `since`, the pane text below that line, which is what this launch has drawn.
+ *    The script's name alone (in a later message, say) is output, not the typed line, and places nothing;
+ *  - a typed line that doesn't show (scrolled out of the capture) can't place the report: "unknown".
+ *  A launch typed inline (no typed line recorded) keeps any report as this launch's. A long typed line wraps in a narrow
+ *  pane and the capture splits it into rows, which a joined capture (-J) doesn't rejoin when the shell's line editor did
+ *  the wrapping, and a row that ends at a space loses it. So the line is matched with row breaks ignored and its spaces
+ *  optional; every other character must match in order. */
+export function noConversationFoundOwner(paneContent: string, launch: { typedLine?: string; unread: boolean }):
+  { owner: "this" } | { owner: "earlier"; since?: string } | { owner: "unknown" } {
+  if (launch.unread) return { owner: "earlier" };
+  if (!launch.typedLine?.trim()) return { owner: "this" };
+  const rows = paneContent.split("\n");
+  const rowEnds: number[] = [];
+  let joined = "";
+  for (const row of rows) rowEnds.push((joined += row).length);
+  const line = new RegExp(launch.typedLine.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*"), "g");
+  let lineEnd = -1;
+  for (const match of joined.matchAll(line)) lineEnd = match.index + match[0].length;
+  if (lineEnd < 0) return { owner: "unknown" };
+  const since = rows.slice(rowEnds.findIndex((end) => end >= lineEnd) + 1).join("\n");
+  return since.includes("No conversation found") ? { owner: "this" } : { owner: "earlier", since };
 }
 
 export function assessNativeResumeProbe(
@@ -1179,7 +1222,7 @@ function looksLikeCurrentCodexTrustPrompt(paneContent: string): boolean {
   return false;
 }
 
-function looksLikeCodexHookReviewPrompt(paneContent: string): boolean {
+export function looksLikeCodexHookReviewPrompt(paneContent: string): boolean {
   // A newer header supersedes a dismissed prompt retained in scrollback.
   const current = paneContent.slice(Math.max(0, paneContent.lastIndexOf("OpenAI Codex (v")));
   // Closing a review panel may redraw only the input prompt, without a new

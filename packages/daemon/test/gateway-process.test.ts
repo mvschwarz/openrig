@@ -17,6 +17,8 @@ const CAP: CapabilityDescriptor = {
 };
 
 interface Stub { server: Server; received: OutboundDecision[]; sockets: Socket[]; }
+// Every stub this file created and has not yet closed: teardown closes them, whether the test passed or not.
+const stubs: Stub[] = [];
 function startStub(path: string, ackAll: boolean): Promise<Stub> {
   const received: OutboundDecision[] = []; const sockets: Socket[] = [];
   try { if (existsSync(path)) unlinkSync(path); } catch { /* fresh */ }
@@ -36,20 +38,33 @@ function startStub(path: string, ackAll: boolean): Promise<Stub> {
       }
     });
   });
-  return new Promise((resolve, reject) => { server.on("error", reject); server.listen(path, () => resolve({ server, received, sockets })); });
+  const stub: Stub = { server, received, sockets };
+  stubs.push(stub);
+  return new Promise((resolve, reject) => { server.on("error", reject); server.listen(path, () => resolve(stub)); });
 }
 const closeStub = (s: Stub): Promise<void> => new Promise((res) => { for (const sk of s.sockets) { try { sk.destroy(); } catch {} } s.server.close(() => res()); });
 function waitFor(pred: () => boolean, ms = 4000): Promise<void> {
   return new Promise((resolve, reject) => {
     const start = Date.now();
-    const iv = setInterval(() => { if (pred()) { clearInterval(iv); resolve(); } else if (Date.now() - start > ms) { clearInterval(iv); reject(new Error("waitFor timeout")); } }, 15);
+    const iv = setInterval(() => {
+      try {
+        if (pred()) resolve();
+        else if (Date.now() - start > ms) reject(new Error("waitFor timeout"));
+        else return;
+      } catch (error) { reject(error); }
+      clearInterval(iv);
+    }, 15);
   });
 }
 
 describe("A4a runGatewayProcess (in-process brain)", () => {
   let home: string;
   let handle: GatewayProcessHandle | undefined;
-  afterEach(() => { handle?.stop(); handle = undefined; if (home) rmSync(home, { recursive: true, force: true }); });
+  afterEach(async () => {
+    handle?.stop(); handle = undefined; // first, so it does not re-dial a closing stub
+    await Promise.all(stubs.splice(0).map(closeStub));
+    if (home) rmSync(home, { recursive: true, force: true });
+  });
 
   it("connects, exposes a live dispatcher, and stop() tears down", async () => {
     home = mkdtempSync(join(tmpdir(), "a4a-proc-"));
