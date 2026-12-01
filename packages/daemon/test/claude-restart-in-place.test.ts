@@ -102,6 +102,8 @@ interface WorldOptions {
   runningFile?: string;
   /** The launcher is read from real files: the real reconstruction and launcher targets. */
   realLauncher?: boolean;
+  /** The running Claude's own PATH (its environment as the OS reads it), for the real launcher resolver. */
+  processPath?: string;
 }
 
 const dbs: Database.Database[] = [];
@@ -283,7 +285,7 @@ function world(options: WorldOptions = {}) {
 
   let versionReads = 0;
   const realTarget = (path: string | null) => { const target = path ? launcherTarget(path) : null; return target ? { target, customScript: isCustomLauncherScript(target) } : null; };
-  const launcherInputs: Array<{ typed?: string | null }> = [];
+  const launcherInputs: Array<{ typed?: string | null; lookedUpBy?: string }> = [];
   const io: Partial<ClaudeRestartIo> = {
     readProcess: async (pid) => ({ cwd: pid === 100 && shape === "shell_backed" ? options.cwd?.shell ?? "/work" : options.cwd?.claude ?? "/work", exe: options.runningFile ?? CLAUDE, env: {} }),
     readConfigDir: async (pid) => (pid === 600 ? "/home/u/.claude-seat" : undefined),
@@ -291,7 +293,8 @@ function world(options: WorldOptions = {}) {
     resolveLauncher: async (input) => {
       launcherInputs.push(input);
       if (options.realLauncher) {
-        const found = resolveClaudeLauncher({ argv: input.argv, env: null, cwd: null, executablePath: input.executablePath, typed: input.typed });
+        const found = resolveClaudeLauncher({ argv: input.argv, env: options.processPath ? { PATH: options.processPath } : null, cwd: null,
+          executablePath: input.executablePath, typed: input.typed, lookedUpBy: input.lookedUpBy });
         return reconstructedLauncher(found, realTarget(found.launcher ?? found.file));
       }
       return { launcher: CLAUDE, retained: false, target: CLAUDE, detail: "reconstructed from the running Claude", ...options.launcher };
@@ -602,7 +605,38 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     }
     const notFalseNoOp = (plan: Record<string, any>) => expect(plan.change.applies === false && plan.change.unknown.length === 0).toBe(false);
 
-    it("a managed seat with no record, restarted twice, then bin/claude repointed: the launcher is unknown, never a no-op", async () => {
+    // The maintainer's item 3: the seats already running when this ships have no launch record. A managed launch found
+    // `claude` on the PATH it gave Claude, then ran the file that resolved to, so argv[0] names only that file.
+    it("a managed seat with no record finds its launcher on the PATH its launch gave Claude: repointed with the old file kept, then removed, the relaunch runs the new version", async () => {
+      const c = cask();
+      const processPath = `/nowhere/bin:${nodePath.dirname(c.bin)}`;
+      const seat = () => world({ managedCwd: "/work", runningFile: c.C300, realLauncher: true, processPath, versions: c.versions });
+      c.repoint();
+      for (const oldFile of ["kept", "removed"]) {
+        if (oldFile === "removed") fs.rmSync(c.C300);
+        const w = seat();
+        const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+        expect(plan, `old file ${oldFile}`).toMatchObject({ launcher: { launcher: c.bin, retained: false, target: c.C301,
+          detail: expect.stringContaining("the managed launch looked up `claude` on the PATH it gave Claude") },
+          versions: { target: { executable: c.C301, value: "2.1.301" } }, change: { applies: true } });
+        notFalseNoOp(plan);
+        expect(await planThenRun(w), `old file ${oldFile}`).toMatchObject({ outcome: "restarted" });
+        expect(w.builds[0]!.executable, `old file ${oldFile}`).toBe(c.C301);
+        expect(w.launchRecord(), `old file ${oldFile}`).toMatchObject({ pid: 300, launcher: c.bin, launcherReconstructed: true, executable: c.C301 });
+      }
+    });
+
+    it("an explicit executable (a kept pane's carried file) isn't looked up on PATH: it stays its own command line's", async () => {
+      const c = cask();
+      c.repoint();
+      const w = world({ managedCwd: "/work", runningFile: c.C300, realLauncher: true, processPath: nodePath.dirname(c.bin), versions: c.versions });
+      const bindingFor = w.sessionRegistry.getBindingForNode.bind(w.sessionRegistry);
+      w.sessionRegistry.getBindingForNode = (nodeId: string) => { const found = bindingFor(nodeId); return found ? { ...found, claudeExecutable: c.C300 } : found; };
+      expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ launcher: { launcher: null, target: c.C300 } });
+      expect(w.launcherInputs.map((input) => input.typed)).toEqual([null]);
+    });
+
+    it("a managed seat with no record and no PATH to read, restarted twice, then bin/claude repointed: the launcher is unknown, never a no-op; with the old file removed, nothing runs", async () => {
       const c = cask();
       const w = world({ managedCwd: "/work", runningFile: c.C300, realLauncher: true, versions: c.versions });
       for (let restart = 0; restart < 2; restart++) {
@@ -616,6 +650,9 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
       const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
       notFalseNoOp(plan);
       expect(plan).toMatchObject({ launcher: { launcher: null, target: c.C300 }, change: { applies: true, unknown: [expect.stringContaining("the installation's launcher")] } });
+      fs.rmSync(c.C300);
+      const gone = world({ managedCwd: "/work", runningFile: c.C300, realLauncher: true, versions: c.versions });
+      expect(await gone.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "launch_unreadable" });
     });
 
     it("a record naming its bin link: the relaunch follows the link to the new version", async () => {
@@ -638,13 +675,13 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
       detail: expect.stringContaining("a reconstruction, carried forward") } });
   });
 
-  it("a reconstruction looks up the `claude` a classic seat's launch typed on its PATH first; a managed seat's names its file", async () => {
+  it("a reconstruction looks up `claude` on the running Claude's PATH first: typed by a classic seat's launch, looked up by a managed one's", async () => {
     const classic = world();
     await classic.service.restartInPlace({ seatRef: SEAT, plan: true });
-    expect(classic.launcherInputs.map((input) => input.typed)).toEqual(["claude"]);
+    expect(classic.launcherInputs.map((input) => [input.typed, input.lookedUpBy])).toEqual([["claude", "classic"]]);
     const managed = world({ managedCwd: "/work" });
     await managed.service.restartInPlace({ seatRef: SEAT, plan: true });
-    expect(managed.launcherInputs.map((input) => input.typed)).toEqual([null]);
+    expect(managed.launcherInputs.map((input) => [input.typed, input.lookedUpBy])).toEqual([["claude", "managed"]]);
   });
 
   it("--verify credits only the replacement's own record, not one for another process or another launch", async () => {

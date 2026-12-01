@@ -117,14 +117,19 @@ export function runsUnchangedFile(file: string, process: { executablePath?: stri
  * - a bare name (`claude`, as a pane's shell runs it): looked up on the process's own PATH, as its shell did, never the
  *   daemon's;
  * - otherwise no launcher: only the file it runs (a version-specific argv[0], or the OS's name for its executable).
+ * `typed`: the bare name the launch itself looked up, which comes first: a classic launch types `claude` into its shell;
+ * a managed launch (`lookedUpBy: "managed"`) finds `claude` on the PATH it gives Claude, then runs the file that resolves
+ * to, so argv[0] names only that file.
  */
 export function resolveClaudeLauncher(input: { argv: readonly string[]; env: Readonly<Record<string, string>> | null; cwd: string | null;
-  executablePath: string | null; typed?: string | null }): { launcher: string | null; file: string | null; how: string } {
-  // A launch that typed a bare name (a classic launch's `claude`) is looked up first, as its shell did: a wrapper found
-  // there that execs a pinned Claude leaves that Claude's path as argv[0], and the wrapper is still the launcher.
+  executablePath: string | null; typed?: string | null; lookedUpBy?: "classic" | "managed" }): { launcher: string | null; file: string | null; how: string } {
+  // A launch that looked up a bare name is looked up first, as it did: a wrapper found there that execs a pinned Claude
+  // leaves that Claude's path as argv[0], and the wrapper is still the launcher.
   if (input.typed && !input.typed.includes("/")) {
     const found = onPath(input.typed, input.env, input.cwd);
-    if (found) return { launcher: found, file: null, how: `the launch typed \`${input.typed}\`, looked up on its own PATH` };
+    if (found) return { launcher: found, file: null, how: input.lookedUpBy === "managed"
+      ? `the managed launch looked up \`${input.typed}\` on the PATH it gave Claude; looked up there again`
+      : `the launch typed \`${input.typed}\`, looked up on its own PATH` };
   }
   const [argv0, argv1] = input.argv;
   if (argv0 && SCRIPT_RUNTIMES.test(nodePath.basename(argv0)) && argv1 && nodePath.isAbsolute(argv1)) {

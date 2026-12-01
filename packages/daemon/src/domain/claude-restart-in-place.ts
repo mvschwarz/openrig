@@ -69,7 +69,8 @@ export interface ClaudeRestartIo {
   /** The running launch's options, mapped by the target's own help, and its config selector. */
   captureLaunch(pid: number, executable: string, sessionName: string): Promise<ClaudeContinuationLaunch>;
   /** The launcher reconstructed from the running process's own command line and PATH, and its current target. */
-  resolveLauncher(input: { pid: number; argv: readonly string[]; executablePath: string | null; typed?: string | null }): Promise<ClaudeLauncherEvidence>;
+  resolveLauncher(input: { pid: number; argv: readonly string[]; executablePath: string | null; typed?: string | null;
+    lookedUpBy?: "classic" | "managed" }): Promise<ClaudeLauncherEvidence>;
   /** The file a launcher selects now, and whether it is a custom script; null when it isn't an executable file now. */
   launcherTarget(launcher: string): { target: string; customScript: boolean } | null;
   /** `<executable> --version`, bounded; null when it can't be read. */
@@ -580,9 +581,11 @@ export class ClaudeInPlaceRestart {
     // A record that names only a version-specific file has no launcher to keep (a backstop: every writer now records no
     // launcher when only the running file is named).
     const launcher = recorded?.launcher && !isVersionFile(recorded.launcher) ? this.recordedLauncher(recorded)
-      // A classic seat with no configured executable launched by typing a bare `claude`, so its shell's PATH lookup comes first.
-      : await this.io.resolveLauncher({ pid: process.pid, argv, executablePath,
-        typed: binding.permissionMode === undefined && !binding.claudeExecutable ? "claude" : null });
+      // A seat with no explicit executable found `claude` on a PATH: a classic one typed it into its shell, and a managed
+      // one looked it up on the PATH it gave Claude. That lookup, on the running Claude's own PATH, comes first. An
+      // explicit executable (a kept pane's carried file) had no lookup, so it stays its own command line's.
+      : await this.io.resolveLauncher({ pid: process.pid, argv, executablePath, typed: binding.claudeExecutable ? null : "claude",
+        lookedUpBy: binding.permissionMode === undefined ? "classic" : "managed" });
     if (!launcher.target) {
       return { ok: false, code: "launch_unreadable", message: `The executable to relaunch couldn't be established (${launcher.detail}). Nothing was stopped.`,
         guidance: "Nothing substitutes a fresh start or today's ordinary launch for an unreadable running one." };
@@ -1051,10 +1054,10 @@ export function defaultClaudeRestartIo(db: BetterSqlite3.Database): ClaudeRestar
   return {
     readProcess: (pid) => base.readProcess(pid),
     captureLaunch: (pid, executable) => captureClaudeContinuation(pid, executable),
-    resolveLauncher: async ({ pid, argv, executablePath, typed }) => {
+    resolveLauncher: async ({ pid, argv, executablePath, typed, lookedUpBy }) => {
       const launch = await readNativeProcessLaunch(pid).catch(() => null);
       const cwd = (await base.readProcess(pid).catch(() => null))?.cwd ?? null;
-      const found = resolveClaudeLauncher({ argv: launch?.argv ?? argv, env: launch?.env ?? null, cwd, executablePath, typed });
+      const found = resolveClaudeLauncher({ argv: launch?.argv ?? argv, env: launch?.env ?? null, cwd, executablePath, typed, lookedUpBy });
       const at = found.launcher ?? found.file;
       const now = at ? claudeLauncherTarget(at) : null;
       return reconstructedLauncher(found, now);

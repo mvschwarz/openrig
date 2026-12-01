@@ -1098,8 +1098,11 @@ setting to set or clear) and what is `unknown`.
 - **Target:** the version the seat's installation selects now, read from the file its launcher resolves to. "The
   installation's launcher" is the native installer's `~/.local/bin/claude`, the npm or Homebrew `bin/claude` link, or
   a custom wrapper: the one this Claude's launch recorded, else reconstructed from its command line and its own `PATH`
-  (never the daemon's), and labelled as a reconstruction. A wrapper's own choice of Claude is kept. When only the file
-  Claude runs can be found (no launcher), the relaunch runs that same file, and the plan says an update can't be seen.
+  (never the daemon's), and labelled as a reconstruction. A seat that found `claude` on a `PATH` has it looked up there
+  first: a classic launch typed it, and a managed launch looked it up on the `PATH` it gave Claude, so a managed seat
+  running since before OpenRig recorded launches still finds its installation's launcher after an update. An explicit
+  executable isn't looked up. A wrapper's own choice of Claude is kept. When only the file Claude runs can be found (no
+  launcher), the relaunch runs that same file, and the plan says an update can't be seen.
 - **Observed after:** what the replacement's own launch recorded. The target's version is credited to it only when the
   target was unchanged between reading its version and the launch, and the OS names that file for the replacement
   (or the target is a custom wrapper, which runs another file by design).
