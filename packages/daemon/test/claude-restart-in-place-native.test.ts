@@ -7,7 +7,11 @@
 // The stub draws what Claude's resume probe reads (the "Claude Code v" header and the ❯ composer), answers --help with
 // the options the continuation maps, and --version. Every launch names the stub by its absolute path; the pane's PATH
 // has no other `claude`, and an in-pane preflight refuses to start anything unless `claude` resolves to the stub.
-// Processes are found by their command line's first word (the stub's absolute path), never by matching text.
+// Processes are found by their command line's first word (a stub's absolute path), never by matching text.
+//
+// Two harder stubs: a launcher shim (`claude` spawns a node-like Claude running …/claude-code/cli.js, and exits on TERM
+// without passing it on, while that Claude ignores TERM and HUP), and a Claude that ignores TERM while the harness
+// withholds the restart's KILL at the tmux adapter (no process can ignore KILL; that stands in for one that survives it).
 import { describe, it, expect, afterAll } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -17,6 +21,7 @@ import nodePath from "node:path";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { listNativeProcesses } from "../src/domain/native-process-lineage.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 
 const pexec = promisify(execFile);
@@ -36,6 +41,8 @@ const exec = async (cmd: string): Promise<string> => {
 const tmux = (args: string) => exec(`tmux ${args}`);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const TOKEN = "3766c0de-0000-4000-8000-00000000c1a0";
+/** The conversation a recorded rotation started from: the running Claude names it, the seat stores TOKEN. */
+const OLD = "3766c0de-0000-4000-8000-0000000001d0";
 /** A person's own settings on the running launch (no spaces, so ps shows it as one word); the restart keeps it. */
 const CUSTOM_SETTINGS = '{"includeCoAuthoredBy":false}';
 
@@ -64,6 +71,8 @@ const HELP = [
   "",
 ].join("\\n");
 
+// One source, built per case: -DIGNORE_TERM ignores TERM and HUP; -DSHIM_CHILD/-DSHIM_SCRIPT make it a launcher shim
+// that spawns SHIM_CHILD SHIM_SCRIPT <its own arguments>, waits, and exits on TERM without passing the signal on.
 const STUB_C = `
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,7 +83,24 @@ static void bye(int s) { (void)s; _exit(0); }
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "--version") == 0) { puts("2.1.999 (Claude Code)"); return 0; }
   if (argc > 1 && strcmp(argv[1], "--help") == 0) { fputs("${HELP}", stdout); return 0; }
+#ifdef SHIM_CHILD
+  pid_t child = fork();
+  if (child == 0) {
+    char **args = calloc((size_t)argc + 2, sizeof(char *));
+    args[0] = SHIM_CHILD; args[1] = SHIM_SCRIPT;
+    for (int i = 1; i < argc; i++) args[i + 1] = argv[i];
+    execv(SHIM_CHILD, args);
+    _exit(127);
+  }
   signal(SIGTERM, bye);
+  for (;;) pause();
+#else
+#ifdef IGNORE_TERM
+  signal(SIGTERM, SIG_IGN);
+  signal(SIGHUP, SIG_IGN);
+#else
+  signal(SIGTERM, bye);
+#endif
   const char *conversation = "?";
   for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--resume") == 0 || strcmp(argv[i], "-r") == 0) conversation = argv[i + 1];
   if (!getenv("STUB_QUIET")) for (int i = 1; i <= 30; i++) printf("history line %d from pid %d\\n", i, (int)getpid());
@@ -84,54 +110,103 @@ int main(int argc, char **argv) {
   printf("\\xe2\\x94\\x80\\xe2\\x94\\x80\\xe2\\x94\\x80\\n\\xe2\\x9d\\xaf \\n\\xe2\\x94\\x80\\xe2\\x94\\x80\\xe2\\x94\\x80\\n");
   fflush(stdout);
   for (;;) pause();
+#endif
 }
 `;
 
 const sessions: string[] = [];
-const pids = new Set<number>();
-afterAll(async () => {
-  for (const name of sessions) await tmux(`kill-session -t ${q(name)}`).catch(() => {});
-  for (const pid of pids) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
-  // The private server exits with its last session; its socket lives in the private TMUX_TMPDIR under root.
-  fs.rmSync(root, { recursive: true, force: true });
-});
-
 const bin = nodePath.join(root, "bin");
 const stub = nodePath.join(bin, "claude");
+/** The shim cases' Claude: a node-like stub (its OS name is node) running Claude's entry script. */
+const fakeNode = nodePath.join(root, "node-bin", "node");
+const cliScript = nodePath.join(root, "lib", "claude-code", "cli.js");
 const configDir = nodePath.join(root, "claude-config");
 const work = nodePath.join(root, "work");
 const launchPath = `${bin}:/usr/bin:/bin`;
 
 /** Every running process, with its parent and its full command line (one ps read; no /proc). */
-function processTable(): Array<{ pid: number; ppid: number; args: string }> {
-  const out = execFileSync("ps", ["-A", "-ww", "-o", "pid=,ppid=,args="], { env: cleanEnv, encoding: "utf8" });
+function parseTable(out: string): Array<{ pid: number; ppid: number; args: string }> {
   return out.split("\n").flatMap((line) => {
     const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
     return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), args: m[3]! }] : [];
   });
 }
-/** Running stub processes: their command line's first word is the stub's absolute path. */
+const PS_ARGS = ["-A", "-ww", "-o", "pid=,ppid=,args="];
+function processTable() { return parseTable(execFileSync("ps", PS_ARGS, { env: cleanEnv, encoding: "utf8" })); }
+const startsWith = (args: string, path: string) => args === path || args.startsWith(`${path} `);
+/** Every process this file started from a stub: launchers and Claudes. */
+function ownPids(): number[] {
+  return processTable().filter((row) => startsWith(row.args, stub) || startsWith(row.args, fakeNode)).map((row) => row.pid);
+}
+/** The running Claudes: the stub itself, or the shim's node-like Claude. */
+let claudePath = stub;
 function stubPids(): number[] {
-  return processTable().filter((row) => row.args === stub || row.args.startsWith(`${stub} `)).map((row) => row.pid);
+  return processTable().filter((row) => startsWith(row.args, claudePath)).map((row) => row.pid);
 }
 function argsOf(pid: number): string | null { return processTable().find((row) => row.pid === pid)?.args ?? null; }
 function parentOf(pid: number): number | null { return processTable().find((row) => row.pid === pid)?.ppid ?? null; }
+function killOwn(): void {
+  for (const pid of ownPids()) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+}
+
+afterAll(async () => {
+  for (const name of sessions) await tmux(`kill-session -t ${q(name)}`).catch(() => {});
+  killOwn();
+  // The private server exits with its last session; its socket lives in the private TMUX_TMPDIR under root.
+  fs.rmSync(root, { recursive: true, force: true });
+});
 
 async function panePid(pane: string): Promise<number> {
   return Number((await tmux(`display-message -p -t ${q(pane)} '#{pane_pid}'`)).trim());
 }
 
-describe.runIf(available()).sequential("Claude in-place restart, native (private tmux socket, stub claude)", () => {
-  async function setup(shape: "shell_backed" | "direct_native", opts: { quiet?: boolean } = {}) {
-    for (const name of sessions) await tmux(`kill-session -t ${q(name)}`).catch(() => {});
-    for (let i = 0; i < 50 && stubPids().length > 0; i++) await sleep(100);
-    expect(stubPids(), "no stub left from an earlier case").toEqual([]);
-    for (const dir of [bin, configDir, work]) fs.mkdirSync(dir, { recursive: true });
-    if (!fs.existsSync(stub)) {
-      fs.writeFileSync(nodePath.join(root, "claude.c"), STUB_C);
-      execFileSync("cc", ["-o", stub, nodePath.join(root, "claude.c")], { env: cleanEnv });
-      fs.writeFileSync(nodePath.join(bin, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+function build(output: string, defines: string[]): void {
+  fs.mkdirSync(nodePath.dirname(output), { recursive: true });
+  const source = nodePath.join(root, "claude.c");
+  fs.writeFileSync(source, STUB_C);
+  execFileSync("cc", [...defines, "-o", `${output}.new`, source], { env: cleanEnv });
+  fs.renameSync(`${output}.new`, output);
+}
+
+/** The most Claudes (by `claudePath`) seen running at once while `during` runs, sampled every ~25 ms. */
+async function maxConcurrentClaudes<T>(during: Promise<T>): Promise<{ value: T; max: number }> {
+  let done = false;
+  let max = 0;
+  const sampler = (async () => {
+    while (!done) {
+      const { stdout } = await pexec("ps", PS_ARGS, { env: cleanEnv });
+      max = Math.max(max, parseTable(stdout).filter((row) => startsWith(row.args, claudePath)).length);
+      await sleep(25);
     }
+  })();
+  try { return { value: await during, max }; } finally { done = true; await sampler; }
+}
+
+describe.runIf(available()).sequential("Claude in-place restart, native (private tmux socket, stub claude)", () => {
+  async function setup(shape: "shell_backed" | "direct_native", opts: {
+    quiet?: boolean;
+    /** `claude` is a launcher shim that spawns a node-like Claude; the shim exits on TERM, its Claude ignores TERM and HUP. */
+    shim?: boolean;
+    /** The Claude ignores TERM and HUP. */
+    ignoreTerm?: boolean;
+    /** The tmux adapter withholds every KILL the restart sends (recorded in `withheld`). */
+    withholdKill?: boolean;
+    /** The seat stores TOKEN by a recorded, process-bound rotation from OLD, which the running Claude names. */
+    rotation?: boolean;
+  } = {}) {
+    for (const name of sessions) await tmux(`kill-session -t ${q(name)}`).catch(() => {});
+    killOwn();
+    for (let i = 0; i < 50 && ownPids().length > 0; i++) await sleep(100);
+    expect(ownPids(), "no stub left from an earlier case").toEqual([]);
+    for (const dir of [bin, configDir, work]) fs.mkdirSync(dir, { recursive: true });
+    claudePath = opts.shim ? fakeNode : stub;
+    if (opts.shim) {
+      build(fakeNode, ["-DIGNORE_TERM"]);
+      build(stub, [`-DSHIM_CHILD="${fakeNode}"`, `-DSHIM_SCRIPT="${cliScript}"`]);
+    } else {
+      build(stub, opts.ignoreTerm ? ["-DIGNORE_TERM"] : []);
+    }
+    if (!fs.existsSync(nodePath.join(bin, "rig"))) fs.writeFileSync(nodePath.join(bin, "rig"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const resolved = execFileSync("/bin/sh", ["-c", "command -v claude"], { env: { PATH: launchPath }, encoding: "utf8" }).trim();
     if (resolved !== stub) throw new Error(`Refusing to run: claude on the pinned PATH is ${resolved}, not the stub.`);
     expect(configDir).not.toBe(nodePath.join(os.homedir(), ".claude"));
@@ -140,6 +215,19 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     sessions.push(seat);
     const db = createFullTestDb();
     const realTmux = new TmuxAdapter(exec);
+    const withheld: string[] = [];
+    if (opts.withholdKill) {
+      const signalPid = realTmux.signalPid.bind(realTmux);
+      realTmux.signalPid = async (pid, signal) => {
+        if (signal === "KILL") { withheld.push(`pid ${pid}`); return { ok: true }; }
+        return signalPid(pid, signal);
+      };
+      const signalPaneProcess = realTmux.signalPaneProcess.bind(realTmux);
+      realTmux.signalPaneProcess = async (pane, signal, check) => {
+        if (signal === "KILL") { withheld.push(`pane ${pane}`); return { ok: true }; }
+        return signalPaneProcess(pane, signal, check);
+      };
+    }
     const seatLaunchEnvironment = new SeatLaunchEnvironment(realTmux, { PATH: launchPath, OPENRIG_HOME: root }, work, nodePath.join(bin, "rig"));
     const adapter = new ClaudeCodeAdapter({
       tmux: realTmux, seatLaunchEnvironment, stateDir: root,
@@ -152,12 +240,13 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     const node = setupApp.rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: work });
     const session = setupApp.sessionRegistry.registerSession(node.id, seat);
     setupApp.sessionRegistry.updateStatus(session.id, "running");
-    setupApp.sessionRegistry.updateResumeToken(session.id, "claude_id", TOKEN, "scrape");
+    const running = opts.rotation ? OLD : TOKEN;
+    setupApp.sessionRegistry.updateResumeToken(session.id, "claude_id", running, "scrape");
 
     // The running Claude: a launch with options the continuation maps, and the conversation. (An option OpenRig's argv
     // reader doesn't know, --add-dir included, makes the conversation unprovable: the restart refuses before any signal.)
-    const running = [stub, "--model", "stub-model", "--effort", "high", "--settings", CUSTOM_SETTINGS, "--name", seat, "--resume", TOKEN];
-    const launch = running.map(q).join(" ");
+    const argv = [stub, "--model", "stub-model", "--effort", "high", "--settings", CUSTOM_SETTINGS, "--name", seat, "--resume", running];
+    const launch = argv.map(q).join(" ");
     const env = `-e ${q(`PATH=${launchPath}`)} -e ${q(`CLAUDE_CONFIG_DIR=${configDir}`)} -e ${q(`HOME=${root}`)}`;
     const cleanStart = ["env", "-i", `PATH=${launchPath}`, `HOME=${root}`, `CLAUDE_CONFIG_DIR=${configDir}`, "TERM=screen",
       ...(opts.quiet ? ["STUB_QUIET=1"] : [])];
@@ -180,8 +269,20 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     expect(refused, "the in-pane preflight found the stub and the temp CLAUDE_CONFIG_DIR").toBe(false);
     const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`)).trim();
     setupApp.sessionRegistry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: seat, tmuxPane: pane });
-    for (const pid of stubPids()) pids.add(pid);
-    expect(stubPids(), "exactly one stub claude, started by the pane").toHaveLength(1);
+    expect(stubPids(), "exactly one Claude, started by the pane").toHaveLength(1);
+    if (opts.shim) expect(processTable().filter((row) => startsWith(row.args, stub)), "and one launcher shim above it").toHaveLength(1);
+
+    if (opts.rotation) {
+      // OpenRig launched the running Claude to resume OLD, and its first hook said Claude continued OLD as TOKEN.
+      const claude = processTable().find((row) => startsWith(row.args, stub))!;
+      const startedAt = (await listNativeProcesses()).find((row) => row.pid === claude.pid)?.startedAt;
+      expect(startedAt, "the running Claude's start time, as the product reads it").toBeTruthy();
+      const process = { pid: claude.pid, startedAt: startedAt! };
+      setupApp.sessionRegistry.recordResumeLaunch(session.id, OLD);
+      setupApp.sessionRegistry.recordResumeLaunchProcess(session.id, OLD, process);
+      setupApp.sessionRegistry.recordHookSessionIdentity(session.id, "claude_id", TOKEN, { source: "resume", currentGeneration: true,
+        resumeLaunch: OLD, launchedProcess: process });
+    }
 
     const post = async (route: string, body: Record<string, unknown> = {}) => {
       const res = await setupApp.app.request(`/api/seat/${route}/${encodeURIComponent(seat)}`, {
@@ -189,10 +290,12 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
       return { status: res.status, body: await res.json() as Record<string, any> };
     };
     const sessionRows = () => db.prepare("SELECT id, node_id, session_name, status, resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY id").all(node.id);
+    /** Every column, the rotation and launch records included. */
+    const fullSessionRows = () => db.prepare("SELECT * FROM sessions WHERE node_id = ? ORDER BY id").all(node.id);
     const tenures = () => db.prepare("SELECT * FROM occupant_tenures WHERE node_id = ?").all(node.id);
     const events = () => (db.prepare("SELECT type, payload FROM events WHERE node_id = ? AND type LIKE 'seat.restart_in_place%' ORDER BY seq").all(node.id) as Array<{ type: string; payload: string }>)
       .map((row) => ({ type: row.type, ...JSON.parse(row.payload) as Record<string, any> }));
-    return { seat, pane, post, sessionRows, tenures, events };
+    return { seat, pane, post, sessionRows, fullSessionRows, tenures, events, withheld };
   }
 
   /** The replacement's command line: the stub by path, the running options kept, one exact resume. */
@@ -233,7 +336,6 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     expect(result.body).toMatchObject({ ok: true, outcome: "restarted", pane, paneShape: shape, oldProcess: { pid: shape === "direct_native" ? rootBefore : oldStub },
       conversation: { requested: TOKEN, observed: TOKEN, rotation: null }, versions: { observedAfter: { sameAsTarget: true } } });
     const replacement = result.body.newProcess.pid as number;
-    for (const pid of stubPids()) pids.add(pid);
     expect(replacement).not.toBe(oldStub);
     expect(stubPids(), "only the replacement stub runs").toEqual([replacement]);
     expectResumeArgs(argsOf(replacement));
@@ -277,10 +379,61 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     const plan2 = await post("restart-plan");
     const second = await post("restart", { reason: `native ${shape} round 2`, fingerprint: plan2.body.fingerprint });
     expect(second.body, JSON.stringify(second.body)).toMatchObject({ ok: true, outcome: "restarted", pane, paneShape: shape });
-    for (const pid of stubPids()) pids.add(pid);
     expect(stubPids()).toEqual([second.body.newProcess.pid]);
     expectResumeArgs(argsOf(second.body.newProcess.pid));
     if (shape === "shell_backed") expect(await panePid(pane)).toBe(rootBefore);
     expect(sessionRows()).toEqual(rowsBefore);
+  }, 90_000);
+
+  it.each(["shell_backed", "direct_native"] as const)("%s, launcher shim: the shim exits on TERM, its Claude doesn't; nothing resumes while that Claude runs", async (shape) => {
+    const { pane, post, events } = await setup(shape, { shim: true });
+    const [oldClaude] = stubPids();
+    const shim = processTable().find((row) => startsWith(row.args, stub))!.pid;
+    expect(parentOf(oldClaude!), "the Claude is the shim's child").toBe(shim);
+    expect(argsOf(oldClaude!)).toContain(`${fakeNode} ${cliScript} `);
+
+    const plan = await post("restart-plan");
+    expect(plan.status, JSON.stringify(plan.body)).toBe(200);
+    expect(plan.body).toMatchObject({ ok: true, paneShape: shape, process: { pid: shim }, conversation: { requested: TOKEN, proof: "argv" } });
+    const started = Date.now();
+    const { value: result, max } = await maxConcurrentClaudes(post("restart", { reason: `native shim ${shape}`, fingerprint: plan.body.fingerprint }));
+    const tookMs = Date.now() - started;
+    const remaining = stubPids();
+    // Evidence first, whatever the outcome: what ran, and for how long.
+    const summary = JSON.stringify({ outcome: result.body.outcome, code: result.body.code, message: result.body.message, newProcess: result.body.newProcess,
+      maxConcurrentClaudes: max, oldClaudeStillRunning: remaining.includes(oldClaude!), remaining, tookMs });
+    expect(max, `never two Claudes on the conversation: ${summary}`).toBeLessThanOrEqual(1);
+    expect(remaining, `the old Claude is gone: ${summary}`).not.toContain(oldClaude);
+    expect(result.status, summary).toBe(200);
+    expect(result.body, summary).toMatchObject({ ok: true, outcome: "restarted", pane, paneShape: shape });
+    expect(remaining, "one Claude runs: the replacement shim's").toHaveLength(1);
+    expect(parentOf(remaining[0]!), "under the replacement shim").toBe(result.body.newProcess.pid);
+    expectResumeArgs(argsOf(result.body.newProcess.pid));
+    expect(events().map((e) => [e.type, e.outcome ?? null])).toEqual([["seat.restart_in_place_started", null], ["seat.restart_in_place_finished", "restarted"]]);
+  }, 90_000);
+
+  it.each(["shell_backed", "direct_native"] as const)("%s: a Claude that survives TERM and KILL is not restarted, and the seat still plans on its kept rotation proof", async (shape) => {
+    const { pane, post, fullSessionRows, events, withheld } = await setup(shape, { ignoreTerm: true, withholdKill: true, rotation: true });
+    const [oldStub] = stubPids();
+    const rowsBefore = fullSessionRows();
+
+    const plan = await post("restart-plan");
+    expect(plan.status, JSON.stringify(plan.body)).toBe(200);
+    expect(plan.body).toMatchObject({ ok: true, paneShape: shape, conversation: { requested: TOKEN, proof: "rotation" }, process: { pid: oldStub } });
+    const result = await post("restart", { reason: `native unstoppable ${shape}`, fingerprint: plan.body.fingerprint });
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body, JSON.stringify(result.body)).toMatchObject({ ok: true, outcome: "not_started" });
+    expect(withheld.length, "the restart sent KILL (withheld here)").toBeGreaterThan(0);
+    expect(stubPids(), "the original Claude still runs, and nothing was resumed").toEqual([oldStub]);
+    expect((await tmux(`capture-pane -p -t ${q(pane)} -S -300`)).split("\n").filter((line) => line.startsWith("stub conversation"))).toHaveLength(1);
+    expect(events().map((e) => [e.type, e.outcome ?? null])).toEqual([["seat.restart_in_place_started", null], ["seat.restart_in_place_finished", "not_started"]]);
+    // The launch was never recorded: the rotation proof the running Claude stands on is kept, column for column.
+    expect(fullSessionRows()).toEqual(rowsBefore);
+
+    const again = await post("restart-plan");
+    expect(again.status, JSON.stringify(again.body)).toBe(200);
+    expect(again.body).toMatchObject({ ok: true, planOnly: true, paneShape: shape, conversation: { requested: TOKEN, proof: "rotation" },
+      process: { pid: oldStub }, lastRestart: { outcome: "not_started" } });
+    expect(again.body.staleRestart).toBeUndefined();
   }, 90_000);
 });

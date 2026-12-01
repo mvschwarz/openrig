@@ -8,6 +8,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeCodeAdapter, type ClaudeAdapterFsOps } from "../src/adapters/claude-code-adapter.js";
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { ClaudeManagedLaunch as RealClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { createFullTestDb } from "./helpers/test-app.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
@@ -113,6 +117,34 @@ describe("buildRestartCommand, managed launch (a seat with a permission mode)", 
     expect(built.command).toContain(`OPENRIG_RESUME_LAUNCH=${TOKEN}`);
     expect(built.command).toContain(`:: --model opus --resume ${TOKEN}`);
     expect(resumes(built.command)).toBe(1);
+  });
+
+  it("the real managed launch takes the seat's recorded folder as recorded, and refuses the OS's resolved spelling of it", async () => {
+    // Why the restart passes the recorded folder once it has checked it is Claude's: /tmp is /private/tmp on macOS, and
+    // a seat recorded through a symlink reads back resolved.
+    const root = tmpdir();
+    const real = nodePath.join(root, "real");
+    fs.mkdirSync(real);
+    const link = nodePath.join(root, "link");
+    fs.symlinkSync(real, link);
+    const db = createFullTestDb();
+    try {
+      const rigRepo = new RigRepository(db);
+      const registry = new SessionRegistry(db);
+      const node = rigRepo.addNode(rigRepo.createRig("r").id, "dev.claude", { runtime: "claude-code", cwd: link });
+      const session = registry.registerSession(node.id, "dev-claude@r");
+      registry.updateStatus(session.id, "running");
+      registry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: "dev-claude@r", tmuxPane: "%1" });
+      const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir: tmpdir(), sleep: async () => {},
+        claudeManagedLaunch: new RealClaudeManagedLaunch(db, { PATH: "/nonexistent" }, {}) });
+      const build = (cwd: string) => adapter.buildRestartCommand(binding({ nodeId: node.id, permissionMode: "auto", cwd }),
+        { resumeToken: TOKEN, executable: CLAUDE, args: [], configDir: null });
+      const resolved = await build(fs.realpathSync(real));
+      expect(resolved).toMatchObject({ ok: false, error: expect.stringContaining("disagrees with the current binding") });
+      const recorded = await build(link);
+      // Past the folder check: whatever stops it later (no Claude installed here) isn't the folder.
+      expect(recorded.ok ? "" : recorded.error).not.toContain("disagrees with the current binding");
+    } finally { db.close(); }
   });
 
   it("without the managed launch in this daemon, nothing is built", async () => {

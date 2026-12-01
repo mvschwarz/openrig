@@ -191,9 +191,13 @@ const NOT_VERIFIED = [
 interface Observed {
   report: ClaudeRestartReport;
   top: NativeProcessRow;
-  /** The verified Claude first, then each Claude launcher above it, up to `top`. */
+  /** Any Claude under the verified one (a launcher shim's child), the verified Claude, then each Claude launcher above
+   *  it, up to `top`. */
   chain: NativeProcessRow[];
   panePid: number;
+  /** The folder the relaunch is built for: Claude's own (classic), or the seat's recorded folder, as recorded, when it is
+   *  Claude's (a managed launch takes only the recorded folder). */
+  relaunchCwd: string;
   relaunchArgs: string[];
   configDir: string | null | undefined;
   executable: string;
@@ -302,9 +306,9 @@ export class ClaudeInPlaceRestart {
     const launch = { resumeToken: report.conversation.requested, executable: observed.executable };
 
     progress.stage = "build";
-    // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder), also when the
-    // seat's managed launch would otherwise cd to the seat's recorded folder.
-    const built = await this.deps.claude.buildRestartCommand({ ...target.binding, cwd: report.launch.cwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
+    // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder): a managed
+    // launch's recorded folder only when it is that folder (checked in observe).
+    const built = await this.deps.claude.buildRestartCommand({ ...target.binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
       args: observed.relaunchArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
     if (!built.ok) {
       return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
@@ -355,6 +359,15 @@ export class ClaudeInPlaceRestart {
       progress.stage = "stop";
       const terminated = await terminatePaneInPlace(this.deps.tmux, pane, this.timing, "Claude");
       if (!terminated.ok) return this.afterFailedStop(target, report, top, held, recoveryCommand, terminated.message, progress);
+      // The pane's own process is gone. A Claude it started (a launcher shim's child) may outlive it: the whole chain must
+      // be gone, each by pid and start time, before anything is respawned on this conversation.
+      const chainLeft = await this.stopChain(observed.chain);
+      if (chainLeft !== "gone") {
+        const survivor = chainLeft === "unknown" ? top : chainLeft;
+        return this.afterFailedStop(target, report, survivor, held, recoveryCommand, chainLeft === "unknown"
+          ? "the pane's process exited, but whether every Claude it started did couldn't be read; nothing was respawned"
+          : `the pane's process exited, but the Claude it started (pid ${chainLeft.pid}) survived TERM and KILL; nothing was respawned`, progress);
+      }
       progress.stage = "respawn";
       recordLaunch();
       const respawned = await this.deps.tmux.respawnPane(pane, built.command, { cwd: report.launch.cwd, groupSeatOf: target.seat.nodeId });
@@ -475,7 +488,7 @@ export class ClaudeInPlaceRestart {
     const viaLaunchScript = !!between && between.ppid === panePid && isStagedLaunchScript(between);
     // A launcher shim can spawn Claude rather than exec it: a Claude-named process below the verified one runs the same
     // conversation too, so the stop waits for it as well.
-    const below = descendants(rows, process.pid, chain).filter((row) => isClaudeLauncher(row) || commandNamesClaude(row.command));
+    const below = descendants(rows, process.pid, chain).filter(runsClaude);
     let paneShape: PaneShape;
     if (top.pid === panePid) paneShape = "direct_native";
     else if (root && (top.ppid === panePid || viaLaunchScript) && isShellForeground(executableBase(root))) paneShape = "shell_backed";
@@ -514,6 +527,19 @@ export class ClaudeInPlaceRestart {
           message: `Claude runs in ${cwd}, but the pane's shell is in ${shellCwd}, where a typed relaunch would start and look for the conversation. Nothing was stopped.`,
           guidance: "Return the pane's shell to Claude's folder (or relaunch the seat from its plan) before restarting in place." };
       }
+    }
+    // A managed launch changes to the seat's recorded folder, and takes only that one, as recorded: the OS reports a
+    // resolved path (/private/tmp for /tmp, a symlink's target), which the managed launch would refuse. The same folder
+    // reached another way keeps the recorded spelling; a different folder is refused here, before any effect.
+    let relaunchCwd = cwd;
+    if (binding.permissionMode !== undefined) {
+      const seatCwd = binding.cwd ?? null;
+      if (!seatCwd || !samePath(seatCwd, cwd)) {
+        return { ok: false, code: "relaunch_unavailable", detail: { claudeCwd: cwd, seatCwd },
+          message: `Claude runs in ${cwd}, but the seat's managed launch starts in its recorded folder ${seatCwd ?? "(none recorded)"}, where it would look for the conversation. Nothing was stopped.`,
+          guidance: "Relaunch the seat from its plan, or record Claude's folder as the seat's, before restarting in place." };
+      }
+      relaunchCwd = seatCwd;
     }
 
     const selection = await this.deps.claude.restartSelections(seat.nodeId, launcher.target, cwd, sessionName, { preview: seenStartedSeq === null });
@@ -611,7 +637,7 @@ export class ClaudeInPlaceRestart {
       notVerified: NOT_VERIFIED,
       warnings,
     };
-    return { report, top, chain: [...below, ...chain], panePid, relaunchArgs: composed.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit,
+    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit,
       ...(launchShell ? { launchShell } : {}) };
   }
 
@@ -668,6 +694,31 @@ export class ClaudeInPlaceRestart {
     }
     return { ...lastRestart, staleRestart: { startedAt: startedAt.toISOString(), oldPid: started.oldPid ?? null, pane: started.pane ?? null,
       detail: `Started before this daemon did (${this.daemonStartedAt.toISOString()}) and never recorded a result, so it is not running. The seat's state above is observed now.` } };
+  }
+
+  /** After the pane's own process is gone: wait for every process of the chain to be gone too (each by pid and start
+   *  time), KILL any still running after the timeout, and wait again. A survivor's row, or "unknown" when the process
+   *  table couldn't be read. */
+  private async stopChain(chain: NativeProcessRow[]): Promise<"gone" | "unknown" | NativeProcessRow> {
+    const running = (rows: NativeProcessRow[]) => chain.filter((link) => rows.some((row) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null)));
+    const wait = async (): Promise<"gone" | "unknown" | NativeProcessRow> => {
+      const polls = Math.max(1, Math.ceil(this.timing.timeoutMs / this.timing.pollMs));
+      let last: "unknown" | NativeProcessRow = "unknown";
+      for (let i = 0; i <= polls; i++) {
+        const rows = await this.listProcesses();
+        if (rows.length) {
+          const left = running(rows);
+          if (!left.length) return "gone";
+          last = left[0]!;
+        }
+        if (i < polls) await this.timing.sleep(this.timing.pollMs);
+      }
+      return last;
+    };
+    const first = await wait();
+    if (first === "gone") return first;
+    for (const link of running(await this.listProcesses())) await this.deps.tmux.signalPid(link.pid, "KILL");
+    return wait();
   }
 
   /** Shell-backed: TERM Claude's top process (never the pane's shell), KILL every process of its chain still running after
@@ -814,6 +865,15 @@ function digest(value: unknown): string {
 
 function samePath(a: string, b: string): boolean {
   try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return a === b; }
+}
+
+/** A Claude a launcher shim started under the verified one, by its executable only: a Claude executable, or node
+ *  running Claude Code's own entry script. A hook (the bridge's waiter), an MCP or plugin server under ~/.claude, or any
+ *  other child whose arguments merely mention claude is Claude's child, not another Claude, and isn't waited on. */
+function runsClaude(row: NativeProcessRow): boolean {
+  const argv = processArgv(row.command);
+  if (argv[0] && commandNamesClaude(argv[0])) return true;
+  return executableBase(row) === "node" && /(?:^|\/)(?:@anthropic-ai\/)?claude-code\/cli\.m?js$/.test(argv[1] ?? "");
 }
 
 /** A Claude launcher above the native process: claude itself, or node running Claude's entry script. */

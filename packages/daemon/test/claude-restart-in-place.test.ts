@@ -1,10 +1,14 @@
 // #3766 — in-place restart of one Claude Code seat, driven through the public SeatLifecycleService surface against a fake
 // tmux, process table, Claude launcher and OS reads. The real pane identity and resume-rotation checks run on those fakes.
+import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import type { TmuxAdapter, TmuxResult } from "../src/adapters/tmux.js";
@@ -50,9 +54,16 @@ interface WorldOptions {
   storedByRotation?: boolean;
   respawnFails?: boolean;
   remainOnExit?: string | null;
-  /** Shell-backed: the pane's shell runs a `claude` launcher shim (200) that spawns Claude (201, node running Claude's
-   *  entry script) rather than exec it. */
+  /** The pane runs a `claude` launcher shim that spawns Claude (node running Claude's entry script) rather than exec it:
+   *  shell-backed, shim 200 under the shell with Claude 201; direct, shim 100 as the pane's process with Claude 101. */
   shim?: boolean;
+  /** Direct, under a shim: the Claude the shim started ignores TERM and KILL. */
+  shimChildSurvives?: boolean;
+  /** The running Claude has children whose arguments mention claude without being Claude: the bridge's hook waiter and a
+   *  plugin's MCP server under ~/.claude. A signal never reaches them, as a stop never signals them. */
+  claudeChildren?: boolean;
+  /** A managed seat (an explicit `auto` selection) whose recorded folder is this. */
+  managedCwd?: string;
   /** Shell-backed: Claude exits, but the pane's foreground doesn't return to its shell. */
   shellNotBack?: boolean;
   /** Direct: the pane can't be held with remain-on-exit. */
@@ -81,7 +92,8 @@ function world(options: WorldOptions = {}) {
   const sessionRegistry = new SessionRegistry(db);
   const eventBus = new EventBus(db);
   const rig = rigRepo.createRig("r");
-  const node = rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: "/work", ...(options.savedModel ? { model: options.savedModel } : {}) });
+  const node = rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: options.managedCwd ?? "/work", ...(options.savedModel ? { model: options.savedModel } : {}) });
+  if (options.managedCwd) new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode: "auto" } as never, "test", "a managed seat");
   if (options.sibling) {
     const other = rigRepo.addNode(rig.id, "dev.other", { runtime: "claude-code", cwd: "/work" });
     const otherSession = sessionRegistry.registerSession(other.id, "dev-other@r");
@@ -107,17 +119,25 @@ function world(options: WorldOptions = {}) {
   const runningArgs = ["--resume", options.runningToken ?? (options.storedByRotation ? OLD : TOKEN), ...runningOptions];
   const top = shape === "shell_backed" ? 200 : 100;
   const siblingRows: NativeProcessRow[] = options.sibling ? [shellRow(500, 600), claudeRow(600, 500, ["--resume", OLD])] : [];
+  const shimChild = (pid: number, ppid: number): NativeProcessRow => ({ pid, ppid, pgid: ppid, tpgid: ppid, executableName: "node",
+    command: ["node", "/opt/claude-code/cli.js", ...runningArgs].join(" "), startedAt: LSTART });
+  // Children of the running Claude that only mention claude in their arguments: never waited on, never signalled.
+  const verified = shape === "shell_backed" ? 200 : 100;
+  const claudeChildren: NativeProcessRow[] = options.claudeChildren ? [
+    { pid: 700, ppid: verified, pgid: verified, tpgid: verified, executableName: "node", command: "node /opt/openrig/assets/claude-hook-bridge.cjs waiter", startedAt: LSTART },
+    { pid: 701, ppid: verified, pgid: verified, tpgid: verified, executableName: "node", command: "node /home/u/.claude/plugins/cache/tools/server.js --stdio", startedAt: LSTART },
+  ] : [];
   let rows: NativeProcessRow[] = shape === "shell_backed"
     ? options.shim
-      ? [shellRow(100, 200), claudeRow(200, 100, runningArgs),
-        { pid: 201, ppid: 200, pgid: 200, tpgid: 200, executableName: "node", command: ["node", "/opt/claude-code/cli.js", ...runningArgs].join(" "), startedAt: LSTART },
-        ...siblingRows]
-      : [shellRow(100, 200), claudeRow(200, 100, runningArgs), ...siblingRows]
-    : [claudeRow(100, 1, runningArgs), ...siblingRows];
+      ? [shellRow(100, 200), claudeRow(200, 100, runningArgs), shimChild(201, 200), ...siblingRows]
+      : [shellRow(100, 200), claudeRow(200, 100, runningArgs), ...claudeChildren, ...siblingRows]
+    : options.shim
+      ? [claudeRow(100, 1, runningArgs), shimChild(101, 100), ...siblingRows]
+      : [claudeRow(100, 1, runningArgs), ...claudeChildren, ...siblingRows];
   let authLabel = "team-sub";
   /** The Claude processes still running when each resume was dispatched. */
   const runningAtDispatch: number[][] = [];
-  const claudePids = () => rows.filter((row) => /claude/.test(row.command) && row.pid !== 600).map((row) => row.pid);
+  const claudePids = () => rows.filter((row) => /claude/.test(row.command) && ![600, 700, 701].includes(row.pid)).map((row) => row.pid);
   let paneCommand = "claude";
   let dead = false;
   let relaunched = false;
@@ -149,12 +169,14 @@ function world(options: WorldOptions = {}) {
     getSessionEnv: async () => undefined,
     signalPid: async (pid: number, signal: string): Promise<TmuxResult> => {
       calls.push(`signalPid ${pid} ${signal}`);
+      if (options.shimChildSurvives && pid === 101) return { ok: true };
       if (!options.ignoresSignals) { rows = rows.filter((row) => row.pid !== pid); if (!options.shellNotBack) paneCommand = "bash"; stopped = true; }
       return { ok: true };
     },
     signalPaneProcess: async (_pane: string, signal: string): Promise<TmuxResult> => {
       calls.push(`signalPaneProcess ${signal}`);
-      if (!options.ignoresSignals) { rows = [{ ...shellRow(900, 900), command: "sshd" }, ...siblingRows]; dead = true; stopped = true; }
+      // A shim's TERM ends the shim only: the Claude it started keeps running until it's signalled itself.
+      if (!options.ignoresSignals) { rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => row.pid === 101 || row.pid === 700 || row.pid === 701), ...siblingRows]; dead = true; stopped = true; }
       return { ok: true };
     },
     isPaneDead: async () => dead,
@@ -443,6 +465,51 @@ describe("rig seat restart --keep-conversation, Claude: the stop", () => {
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
     expect(effects(w.calls).slice(0, 2)).toEqual(["signalPid 200 TERM", "signalPid 201 KILL"]);
     expect(w.runningAtDispatch).toEqual([[]]);
+  });
+
+  it("direct: under a launcher shim, the Claude it started is gone too (KILL) before the respawn: never two on one conversation", async () => {
+    const w = world({ shape: "direct_native", shim: true });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+    const kill = w.calls.indexOf("signalPid 101 KILL");
+    expect(kill).toBeGreaterThan(w.calls.indexOf("signalPaneProcess TERM"));
+    expect(kill).toBeLessThan(w.calls.findIndex((call) => call.startsWith("respawn ")));
+    expect(w.runningAtDispatch).toEqual([[]]);
+  });
+
+  it("direct: a Claude the shim started that survives TERM and KILL is reported, nothing is respawned, and the proof is kept", async () => {
+    const w = world({ shape: "direct_native", shim: true, shimChildSurvives: true, storedByRotation: true });
+    const before = w.resumeRow();
+    expect(await planThenRun(w)).toMatchObject({ outcome: "not_started", message: expect.stringContaining("pid 101"),
+      observedAfterStop: { pane: "present", process: "running" }, paneHeld: { option: "remain-on-exit" } });
+    expect(w.calls.some((call) => call.startsWith("respawn "))).toBe(false);
+    expect(w.resumeRow()).toEqual(before);
+  });
+
+  for (const shape of ["shell_backed", "direct_native"] as const) {
+    it(`${shape}: a hook waiter or plugin server under Claude, whose arguments only mention claude, is neither waited on nor signalled`, async () => {
+      const w = world({ shape, claudeChildren: true });
+      expect(await planThenRun(w)).toMatchObject({ outcome: "restarted" });
+      expect(w.calls.filter((call) => /\b70[01]\b/.test(call))).toEqual([]);
+    });
+  }
+
+  it("a managed seat restarts in its recorded folder as recorded, when that is Claude's folder by another spelling; another folder is refused in the plan", async () => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-claude-restart-cwd-"));
+    try {
+      const real = nodePath.join(root, "real");
+      fs.mkdirSync(real);
+      const link = nodePath.join(root, "link");
+      fs.symlinkSync(real, link);
+      // The OS reports Claude's folder resolved; the managed launch takes only the seat's recorded spelling.
+      const resolved = fs.realpathSync(real);
+      const w = world({ managedCwd: link, cwd: { claude: resolved, shell: resolved } });
+      expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", launch: { cwd: resolved } });
+      expect(w.builds[0]!.cwd).toBe(link);
+      const other = world({ managedCwd: link, cwd: { claude: "/work/elsewhere", shell: "/work/elsewhere" } });
+      expect(await other.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "relaunch_unavailable",
+        detail: { claudeCwd: "/work/elsewhere", seatCwd: link } });
+      expect(effects(other.calls)).toEqual([]);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it("Claude exited but the pane's shell isn't back: incomplete, nothing typed, the proof kept", async () => {
