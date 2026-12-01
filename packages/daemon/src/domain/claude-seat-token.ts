@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
 import { OUTRANKING_TOKEN_ENV, type CredentialConflict } from "./claude-credential-precedence.js";
+import { LAUNCH_RESULT_FORMAT, readLaunchRecord, type LaunchAttempt } from "./community-harness-launch-result.js";
 
 // Read at launch through a private pipe, with fixed errors and a bounded non-blocking fd read.
 const API_KEY_READER = `const fs=require('node:fs'); let fd; const data=Buffer.alloc(8193); try {
@@ -24,9 +25,15 @@ export interface ClaudeSeatTokenRef {
 
 const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/;
 
+/** Why a string can't be an operator's account label, or null when it can. */
+export function accountLabelProblem(label: string): string | null {
+  return LABEL_RE.test(label) ? null : "the label must start with a letter or digit, then use letters, digits, '.', '_', '@' or '-' (at most 64)";
+}
+
 /** Why a label or token-file path can't be a seat's reference, or null when it can. */
 export function claudeSeatTokenRefProblem(ref: ClaudeSeatTokenRef): string | null {
-  if (!LABEL_RE.test(ref.label)) return "the label must start with a letter or digit, then use letters, digits, '.', '_', '@' or '-' (at most 64)";
+  const labelProblem = accountLabelProblem(ref.label);
+  if (labelProblem) return labelProblem;
   if (!path.isAbsolute(ref.tokenFile) || /[\0\n\r]/.test(ref.tokenFile)) return "the token file must be an absolute path on one line";
   return null;
 }
@@ -81,9 +88,45 @@ export function claudeSeatTokenFileProblem(ref: ClaudeSeatTokenRef): string | nu
 /** What a launch that couldn't apply the seat's token says, wherever it's reported. */
 export function claudeSeatTokenFallbackNotice(ref: ClaudeSeatTokenRef, problem: string): string {
   if (ref.kind === "api-key") return `This seat's Claude API key (${ref.label}) is unavailable: ${problem}. No Claude process will start; fix its file or switch back to a subscription.`;
-  return `This seat's Claude subscription token (${ref.label}) wasn't applied: ${problem}. Claude started without it, on its config dir's `
-    + "stored login (or a token the daemon gives every seat), which may be another account. Fix the file, or choose another with "
-    + "rig provider switch --seat.";
+  return `This seat's Claude subscription token (${ref.label}) wasn't applied: ${problem}. Claude started without it, on whatever `
+    + "credential it would otherwise receive (its config dir's stored login, a token the daemon gives every seat, or one in the "
+    + "seat's env:), which may be another account. Fix the file, or choose another with rig provider switch --seat.";
+}
+
+/** Why the token step fell back as Claude started: the file couldn't be read, or held nothing once its trailing newlines
+ *  were dropped (the shell's command substitution drops them). */
+export function claudeSeatTokenStartProblem(ref: ClaudeSeatTokenRef): string {
+  return `${ref.tokenFile} couldn't be read or was empty when Claude started`;
+}
+
+/** What a launch says when it couldn't tell whether the seat's token was applied as Claude started. Never read as applied. */
+export function claudeSeatTokenUnknownNotice(ref: ClaudeSeatTokenRef, why: string): string {
+  return `This seat's Claude subscription token (${ref.label}): OpenRig couldn't tell whether it was applied when Claude started `
+    + `(${why}). If it wasn't, Claude runs on whatever credential it would otherwise receive, which may be another account, `
+    + "and the seat's pane shows OpenRig's notice saying so.";
+}
+
+/** Whether a launch warning is the one a launch that couldn't tell whether the seat's token applied gives. */
+export function isClaudeSeatTokenUnknown(warning: string): boolean {
+  return warning.includes("This seat's Claude subscription token (") && warning.includes("): OpenRig couldn't tell whether it was applied");
+}
+
+/** What a launch says when a selected account's required token couldn't be read as Claude was to start: no agent started. */
+export function claudeSeatTokenAbortedNotice(ref: ClaudeSeatTokenRef): string {
+  return `This seat's selected account token (${ref.label}) couldn't be read or was empty when Claude was to start, so no agent `
+    + "started. Fix the file, then start the seat again.";
+}
+
+/** What the token step of one launch recorded as Claude started: applied, fell back, aborted (a required token: no agent
+ *  started), or unknown with why. */
+export function readClaudeSeatTokenRecord(attempt: LaunchAttempt, root?: string): { applied: boolean } | { aborted: true } | { unknown: string } {
+  const read = readLaunchRecord(attempt, root);
+  if (!read.ok) return { unknown: read.reason };
+  const outcome = read.record["claudeToken"];
+  if (outcome === "applied") return { applied: true };
+  if (outcome === "fallback") return { applied: false };
+  if (outcome === "aborted") return { aborted: true };
+  return { unknown: `${attempt.file} names no claudeToken outcome` };
 }
 
 /** The launch-script step that gives Claude the seat's token, read from its file as Claude starts. With the token, the
@@ -92,8 +135,10 @@ export function claudeSeatTokenFallbackNotice(ref: ClaudeSeatTokenRef, problem: 
  *  the pane says so; any token the launch already carried is kept unless `removeOnFailure`, and an empty one is never
  *  exported. API-key references instead fail closed and scrub other auth/routing variables. A pane shell with tracing on
  *  (set -x) would print a subscription token as it's read and assigned, so tracing is suspended for those and restored
- *  afterwards. */
-export function claudeSeatTokenStep(ref: ClaudeSeatTokenRef, quote: (value: string) => string, opts: { removeOnFailure?: boolean; required?: boolean } = {}): string {
+ *  afterwards. With `record`, a subscription step also writes which it was (applied or fallback) to that launch attempt's
+ *  record, so the launch can report what happened rather than what its earlier check expected; a record it can't write
+ *  leaves the outcome unknown and never stops the launch. */
+export function claudeSeatTokenStep(ref: ClaudeSeatTokenRef, quote: (value: string) => string, opts: { removeOnFailure?: boolean; required?: boolean; record?: LaunchAttempt } = {}): string {
   if (ref.kind === "api-key") {
     // A missing API key must never silently fall back to a subscription or another account.
     const file = quote(ref.tokenFile);
@@ -103,12 +148,16 @@ export function claudeSeatTokenStep(ref: ClaudeSeatTokenRef, quote: (value: stri
       + `else unset __openrig_token; printf '%s\\n' 'OpenRig: selected API-key file unavailable; no Claude process started.' >&2; exit 1; fi; }`;
   }
   const notice = opts.required ? "OpenRig: the selected account's token could not be read; no agent started."
-    : `OpenRig: ${claudeSeatTokenFallbackNotice(ref, `${ref.tokenFile} couldn't be read when Claude started`)}`;
+    : `OpenRig: ${claudeSeatTokenFallbackNotice(ref, claudeSeatTokenStartProblem(ref))}`;
   const restore = 'if [ -n "$__openrig_x" ]; then set -x; fi; unset __openrig_x; ';
+  // A required token (a selected account) that can't be read stops the launch: no agent starts, so it isn't a fallback.
+  const record = (outcome: "applied" | "fallback" | "aborted") => opts.record
+    ? `{ printf '%s\\n' ${quote(JSON.stringify({ format: LAUNCH_RESULT_FORMAT, attempt: opts.record.attempt, claudeToken: outcome }))} >${quote(opts.record.file)}; } 2>/dev/null || :; `
+    : "";
   return `{ case $- in *x*) __openrig_x=1; set +x;; *) __openrig_x=;; esac; `
     + `__openrig_token=$(/bin/cat -- ${quote(ref.tokenFile)} 2>/dev/null); if [ -n "$__openrig_token" ]; `
-    + `then unset ${OUTRANKING_TOKEN_ENV.join(" ")}; CLAUDE_CODE_OAUTH_TOKEN=$__openrig_token; export CLAUDE_CODE_OAUTH_TOKEN; unset __openrig_token; ${restore}`
-    + `else ${opts.removeOnFailure || opts.required ? "unset CLAUDE_CODE_OAUTH_TOKEN; " : ""}printf '%s\\n' ${quote(notice)} >&2; unset __openrig_token; ${restore}${opts.required ? "false;" : ""} fi; }`;
+    + `then unset ${OUTRANKING_TOKEN_ENV.join(" ")}; CLAUDE_CODE_OAUTH_TOKEN=$__openrig_token; export CLAUDE_CODE_OAUTH_TOKEN; unset __openrig_token; ${record("applied")}${restore}`
+    + `else ${opts.removeOnFailure || opts.required ? "unset CLAUDE_CODE_OAUTH_TOKEN; " : ""}printf '%s\\n' ${quote(notice)} >&2; unset __openrig_token; ${record(opts.required ? "aborted" : "fallback")}${restore}${opts.required ? "false;" : ""} fi; }`;
 
 }
 

@@ -11,6 +11,8 @@ import type { EventBus } from "../domain/event-bus.js";
 import { recordRefusal } from "../domain/refusal-trace.js";
 import type { QueueRepository, QueueDestinationAdvisory } from "../domain/queue-repository.js";
 import { wrapPaneEnvelope } from "../lib/pane-envelope.js";
+import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
+import { physicalSessionName } from "../domain/session-registry.js";
 
 // S2 (OPR.0.5.4.3) — the sender-side half of two-ended honesty: appended to any
 // unattributed delivery's success payload and surfaced by the CLI renderers.
@@ -21,6 +23,17 @@ const UNKNOWN_SENDER_NOTICE =
 
 // A fan-out where every recipient holds the text hasn't delivered yet, but the text still arrives unsigned.
 const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "Held for delivery");
+
+// The kernel's rig: its operator may be sent a goal the person answers in that pane, which needs no route.
+const KERNEL_RIG = "kernel";
+
+/** An unsigned send to one agent seat on a team: how a person's own agent, with no address OpenRig issued it, hands its team
+ *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation.
+ *  The queue create that carries one also signs the work, with the address it issues. Chosen from who sent it and where it
+ *  went, never from the message's text; the transport's own result is reported as it is. */
+function unroutedHandoverNotice(seat: string): string {
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation. If you're handing ${seat} work, record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+}
 
 // The unknown-sender From: marker, DERIVED from the canonical envelope wrapper
 // (pane-envelope.ts SENDER_FALLBACK is unexported and its literal is
@@ -137,7 +150,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         }
       }
       if (resolved.code === "not_found" && destinationStatus
-        && ["missing", "archived", "hosted", "unknown"].includes(destinationStatus.status ?? "")
+        && ["missing", "archived", "hosted", "conversation", "unknown"].includes(destinationStatus.status ?? "")
         && !expectedIdentity && !body.submitOnly && !body.typeWithoutChecking) {
         // Preserve the ordinary message in the existing sender outbox. This is
         // a failed direct delivery audit, not guard-bound retention or a retry.
@@ -291,8 +304,19 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // S2 (OPR.0.5.4.3) sender-side honesty: an unattributed delivery tells the sender, on the
     // success payload the CLI renderers surface, that the recipient cannot know who sent it.
     // Composes with any existing transport warning; attributed sends see no change and no nag.
+    // To one agent seat on a team, a message says instead that the send created no task or return route, and how to record
+    // the same goal as routed work. The kernel's operator, a terminal seat (read from the destination as send() reads it:
+    // a raw or MCP send carries no exactText, so the result can't say), keys for a prompt, the bare Enter that submits
+    // staged text and a fan-out keep the sign-it notice.
     if (!derivedActor) {
-      result.warning = result.warning ? `${result.warning} ${UNKNOWN_SENDER_NOTICE}` : UNKNOWN_SENDER_NOTICE;
+      const only = resolved.sessions.length === 1 ? resolved.sessions[0]! : null;
+      const message = !body.dangerouslyInteract && !body.submitOnly;
+      const terminal = (name: string) => {
+        try { return isBoundTerminalSeat(db, name) || isBoundTerminalSeat(db, physicalSessionName(db, name)); } catch { return true; }
+      };
+      const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
+        ? unroutedHandoverNotice(only.sessionName) : UNKNOWN_SENDER_NOTICE;
+      result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }
 
     return c.json(result);

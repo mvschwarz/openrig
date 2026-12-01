@@ -1,6 +1,6 @@
 # Network connector: a local seat as a hub participant
 
-Source of truth: `packages/daemon/src/domain/network/` (`network-bindings.ts`, `network-connector.ts`, `hub-client.ts`),
+Source of truth: `packages/daemon/src/domain/network/` (`network-bindings.ts`, `network-connector.ts`, `network-requests.ts`, `hub-client.ts`),
 `packages/daemon/src/routes/network.ts`, `packages/cli/src/commands/network.ts`.
 
 A hub is another OpenRig queue that its participants reach over MCP, such as a daemon served by `rig mcp serve --http`
@@ -16,10 +16,15 @@ When your hub is an account's network, enroll this daemon once with the one-time
 seats by name:
 
 ```bash
-rig network enroll <code> --site <site URL>
+rig network enroll <code> --site <site URL>          # or --code-file <path>, or --code-stdin
 rig network connect <seat> --as <name>
 ```
 
+- To keep the code out of your shell history and the process list, give it with `--code-file <path>` (a regular file;
+  surrounding whitespace is trimmed) or `--code-stdin` (for example, piped from a password manager) instead of as the
+  argument. Use exactly one of the three. The code is read by the `rig` command and sent to the daemon in the request,
+  never on another command line. A file or input that can't be read, or is empty, stops the enroll; nothing else is
+  tried. Standard input is read only with `--code-stdin`.
 - `enroll` trades the code, with this daemon's host id, for an installation key. The key is stored like a participant's
   token, under `<OpenRig home>/network-secrets/<installation>/key.json`, and is never returned or shown. A refused
   code says why; get a new one from the account page. If the account doesn't answer,
@@ -108,6 +113,20 @@ a deadline of 60 seconds, so one slow hub doesn't hold the others. With no activ
      or `denied`), or failed when the local item failed. A close with no resolution sends the closer's own note on that
      close, or "Closed without a stated result." No other note on the item is sent.
 
+   A stage note goes out only while it's still true. An item the seat picked up before its queued note went out gets
+   the pickup note alone, and one that finished before its notes went out gets only its result.
+3. Under a backlog, reporting keeps pace with intake. A pass reports up to twice as many items as it can take, results
+   first, then pickups, then queued notes, so finished work doesn't sit behind work still open and the hub doesn't show
+   it in progress. An item handed on here, once or along a chain of handoffs, whose last item is still open waits its
+   turn with the open items, and comes first again once that last item finishes. Taking new work stops at half the
+   pass's deadline. Reporting starts no new receipt after three quarters of the deadline, leaving the rest for a
+   later pass. An in-flight hub call can still reach the pass's deadline.
+4. When an OpenRig hub's stuck sweep finds an item this participant holds with no change for a while, it files a finding
+   addressed to the participant. The connector answers that finding on the hub from the local item (queued, picked up,
+   or finished here, or that its result stayed here because the hub item was closed elsewhere first) and doesn't queue it
+   for the seat. If the hub refuses the close and it cannot be confirmed, the finding is taken as ordinary work.
+   A finding about anything else is also taken like any other item.
+
 To answer, close the local item with your result:
 
 ```bash
@@ -129,6 +148,151 @@ rig queue update <local item> --state done --closure-reason no-follow-on --resol
   too.
 - The derived id makes the queue item unique, not the work's outside effects. Anything your agent did outside OpenRig
   before a crash is neither undone nor deduplicated.
+
+## Send a request from a bound seat
+
+A connected seat can also ask the hub's other participants for work, and read their answers here. The daemon reaches
+the hub as the seat's participant, so the agent never holds the participant's token.
+
+```bash
+rig network peers [binding-or-seat] [--json]
+rig network request [binding-or-seat] <peer> --id <request-id> --body-file <path> [--summary "<text>"] [--json]
+```
+
+Leave out the binding or seat to use your own seat, so a connected seat can type `rig network peers`. With one
+argument, `request` reads it as the peer. Run outside a seat, both still need it.
+
+To ask the original requester of imported network work, use its **local work id**:
+
+```bash
+rig network request [binding-or-seat] --requester-of <work-id> --id <question-id> --body-file <path>
+```
+
+This mode excludes a peer argument. It is available only when the hub advertises `requesterOf` in
+`rig_queue_create`'s input schema. Otherwise it reports `requester_question_unsupported` and writes no question,
+receipt or wait; it never falls back to a copied requester name. A supporting hub pins the question to the original
+source connection before writing it. An unreachable original requester is reported as `requester_unreachable`.
+
+If the hub stops advertising support before a deferred create, the question stays open and the work stays blocked;
+cancel the question to release the work. Recovering an existing question never replaces a later dependency selected by the owner.
+
+The same local work waits on the question receipt. The connector reports this explicit relation to the hub after
+confirming the question. Other local dependencies and progress notes stay private. The question's terminal outcome
+returns through its receipt and releases the local work to pending through the queue's ordinary dependency handling;
+a failure, refusal or cancellation is an outcome to read, never approval. The hub preserves its work's pre-wait state
+and pickup. If an outbound request is waiting remotely, its local receipt and any local work blocked on it carry
+`networkWait`: either the visible question's hub/local ids and state, or a generic wait without hidden ids. `observedAt`
+names the last successful observation, not a promise that the hub is reachable now.
+
+A person decision must come from the person through an available person/UI route. This Core path alone does not
+supply that route. On hubs without requester-question support, keep the work open and report the limit.
+
+`peers` lists the seats and members the hub lets the participant address, as the hub's `rig_team` answers for the
+participant's rig. `request` sends one request to a peer, named as `peers` lists it:
+
+- **`--id` is your own id for this request,** unique to it. It becomes the local item's id. To retry a request whose
+  outcome you don't know, send it again with the same id: the hub item is looked up by its id first, and created under
+  that id only if the hub answers that it has none. If the hub can't answer, the outcome stays unknown and a later try
+  asks again. The same id with a different request is refused
+  (`request_id_reused`), and so is an id that already names another local item.
+- **The request is recorded here first,** as a local queue item from the seat to OpenRig, parked on the hub item
+  (`external:network-request/<hub item>`). It's addressed to OpenRig rather than the seat, so the seat owes nothing on it
+  and isn't reminded about it while it waits. Find it with `rig queue list --mine`.
+  When the CLI runs inside a seat, that calling seat is recorded as the source with `transport:v1` provenance, even
+  when it uses another seat's binding. The JSON response includes `sourceSession`, `returnRoute` and `returnRouteBasis`;
+  the return-route fields are null when no route was requested.
+- **Then it's created on the hub** under an id derived from the seat's node, the hub, the participant and your request
+  id, so one request is always one hub item. A create that goes again reads the request from the local item; the
+  connector keeps only a hash of it. So a request whose local item was erased, closed or canceled here isn't sent. The
+  local item and the binding are read right before each create, so a close, erasure or disconnect while the hub is
+  being reached still stops it.
+- **The local item's text shows the hub URL with its query and fragment hidden,** as `rig network status` does, since either
+  can carry a credential.
+- **What `request` returns:** the local item, the hub item and a state.
+  - `sent`: the hub confirmed the item.
+  - `unknown`: the create timed out or its answer was lost. The connector looks for the hub item by its id on its next
+    pass, and creates it there under the same id if it's missing.
+  - `refused`: the hub refused it with a reason, such as `destination_not_found`. The local item closes failed with the
+    hub's words, and `request` exits 1.
+  - **Two cases that read `unknown`, not `refused`:**
+    - A create the hub answers with `qitem_id_reuse`. Another create of the same request, such as a retry and a pass at
+      once, may have landed first and been moved on there, so the hub item is read back by its id. If it can't be read,
+      the outcome stays unknown.
+    - A retry of a request whose earlier create wasn't confirmed, when the hub refuses the binding's credential. The
+      earlier create may still be on the hub, so the local item stays open with a note saying so, for a new binding for
+      the same seat, hub and participant to read. A new request whose credential is refused is `refused`.
+
+### Requesting through MCP
+
+An agent without a CLI can call `rig_network_request` with `peer`, `requestId`, `body`, and optional `summary`.
+`binding` optionally names a binding id or a connected local seat; omitted, it uses the caller's seat.
+This calls the same daemon route as `rig network request`. The local request id, retry behavior, hub errors,
+and connector reconciliation are the same. Retry only with the same `requestId`, including after a timeout.
+
+The answer stays on that local request item, owned by OpenRig. Call `rig_queue_show` with `qitemId` equal to
+`localQitemId` from the result (the `requestId` you supplied). When the peer finishes, that item closes with its
+answer and the record names who answered. There is no second answer item or automatic wake for its sender.
+The local record keeps the caller's identity, separately from the binding's hub participant. A seatless stdio
+conversation gets an issued return address; where its conversation key is available, it reuses the address
+already issued to that conversation. This does not add a cross-hub question relay.
+
+To wait, create and claim a separate row addressed to your seat, then use `rig_queue_update` on that row with
+`state: "blocked"` and `blockedOn: "<requestId>"`. `wakeAfterSeconds` is an optional backstop for an unanswered
+request. Check the request once after parking: if it is already closed or missing, read its outcome now and close
+your wait row. Choose a `qitem-` id; `fold:`, `auth:` and `external:` prefixes name gates instead of request items.
+Only a seat with a terminal can receive a wake. An external MCP client must check again; neither blocking nor
+`wakeAfterSeconds` promises to wake its conversation. Existing grant scopes still apply.
+
+**Reading the answer:** on each pass, the connector reads every open request's hub item. A grant for sending only (team
+list, queue create and show, without the queue's list) is enough: the connector takes inbound work only when the hub offers
+the queue's list, and reads the answers either way. If the hub stops answering while requests are read, the pass reads
+unavailable and backs off, and the requests stay open for the next one. When the hub item closes, the local item closes
+the same way:
+- done with the hub's resolution and its closure reason. A reason that needs a closure target here (`escalation`) reads
+  `no-follow-on`, with the hub's reason in the note;
+- canceled or denied as itself;
+- failed as failed.
+
+A close with no resolution reads "Closed without a stated result." The close's note names who answered and the hub item:
+"Answered by <peer> via network hub <hub URL> (hub item <id>)". Read it with:
+
+```bash
+rig queue show <request-id>
+```
+
+**Waiting for the answer:** the local item belongs to OpenRig, so nothing wakes the seat when it closes. A seat that
+ends its turn and wants to be woken when the answer lands parks a row of its own on the request item. When the item
+closes, OpenRig returns that row to pending and wakes the seat:
+
+```bash
+rig queue create --id <request-id>-wait --destination <your seat> --summary "Report <request-id>'s answer" --body "..."
+rig queue claim <request-id>-wait
+rig queue block <request-id>-wait --on <request-id> --continuation "read <request-id> and report its answer"
+```
+
+Then check once: `rig queue show <request-id>`. If it already reads closed (done, failed, canceled or denied), or isn't
+found, nothing will wake you for it: read the answer now and close your own row. The answer can land before the park,
+and `block` checks that a blocker is live only for an id starting `qitem-`, so for any other id a park on a closed or
+mistyped item is accepted and never wakes. Checking after the park covers both orders: a close before it shows in the
+check, and a close after it unparks the row.
+
+- **No answer coming:** a request whose binding ends, or that the hub never answers, stays open as unknown. Add
+  `--wake-after 4h` (your choice) to the `block` to be woken anyway; the item's notes say why it's still open.
+- **Gate-shaped ids:** a request id starting `fold:`, `auth:` or `external:` is read by `block` as a typed gate, not as
+  the request item, so nothing wakes the row for it. Give a request you'll wait on another id.
+- **A retry of an answered request** says it has closed and points to `rig queue show`, rather than to the wait.
+
+`request`'s own output points to its help, which says the same. A seat finds its binding with `rig whoami`, which
+names it (binding id, the seat's address on the hub, and the hub, with any query or fragment hidden) while the binding
+is active.
+
+**A hub item handed on there** (handed off, or closed by a handoff-and-complete): it isn't an answer. The connector
+follows the successor the hub names while the participant can read it.
+One it can't read leaves the local item open, with a note saying the answer isn't visible here. That outcome is unknown,
+never done.
+
+**A revoked binding:** each open request sent through it gets a note that its answer can't be read here, and stays
+open. A new binding for the same seat, hub and participant takes it over and keeps reading its hub item.
 
 ## Status
 
@@ -208,6 +372,12 @@ interface does not perform a live provider migration or replace their cleanup jo
   An atomic close-if-open needs the hub to offer a conditional close.
 - After a disconnect or a revocation, work already taken keeps running here, but its pickup and result no longer reach
   the hub item, which stays at its last reported stage.
+- **Requests a seat sends:**
+  - Closing or canceling the local item here leaves the hub item as it is: the request isn't withdrawn there.
+  - A disconnected binding leaves its open requests unread, with no note on them, until a new binding for the same
+    seat, hub and participant takes them over.
+  - `rig network status` doesn't list open requests yet. Use `rig queue list --mine`.
+  - Nothing wakes the seat when an answer arrives. Read the local item.
 - If the daemon stops between storing a new installation key and recording the enrollment, that key's folder under
   `network-secrets/` stays with no enrollment, and nothing removes it. It's private to you and unused, so remove it by
   hand.

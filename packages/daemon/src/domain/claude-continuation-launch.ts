@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import type { ClaudeAutoMode } from "./claude-auto-mode.js";
 import { ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-settings-transport.js";
+import { shellQuote, shellWords } from "../adapters/shell-quote.js";
+import { collectorCommandScriptPath, isOwnedCollectorCommand, isManagedThrottledCollectorCommand } from "./claude-owned-settings.js";
+import { contextCollectorPath } from "./telemetry-state-paths.js";
 
 /** Transient argv/config selector only; no general environment values or positional startup input. */
 export interface ClaudeContinuationLaunch { args?: string[]; configDir?: string | null; warnings: string[] }
@@ -82,6 +85,130 @@ function withAutoMode(args: string[], block: ClaudeAutoMode | null, seat?: Claud
   return result;
 }
 
+/** What a seat's composed launch owns in a continuation: the allow, ask and deny lists, and OpenRig's own permission
+ *  hook (the team or kernel default's Bash check, which holds that default's asks; kernel-authority.ts
+ *  claudeCommandSettings). The two go together: the default's allows assume its hook. Every other permissions field
+ *  (additionalDirectories, defaultMode and the like) and every other hook stay as the running process had them. */
+export interface SeatPermissionPolicy { lists: Record<string, unknown>; hooks: unknown[] }
+type Settings = Record<string, unknown>;
+const RULE_LISTS = ["allow", "ask", "deny"] as const;
+const PERMISSION_HOOK_SCRIPT = "claude-team-permissions.cjs";
+const isObject = (value: unknown): value is Settings => !!value && typeof value === "object" && !Array.isArray(value);
+const ruleLists = (permissions: Settings) =>
+  Object.fromEntries(RULE_LISTS.filter(key => permissions[key] !== undefined).map(key => [key, permissions[key]]));
+/** The launch policy OpenRig wrote as the hook's third word before it named a kind (#2640): base64 of a JSON object with
+ *  exactly allow and ask string lists. claude-team-permissions.cjs still reads it for sessions launched then. */
+function isEncodedLaunchPolicy(word: string): boolean {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(word)) return false;
+  const bytes = Buffer.from(word, "base64");
+  if (bytes.toString("base64") !== word) return false;
+  try {
+    const policy = JSON.parse(bytes.toString("utf8")) as unknown;
+    const list = (value: unknown) => Array.isArray(value) && value.every(entry => typeof entry === "string");
+    return isObject(policy) && Object.keys(policy).length === 2 && list(policy["allow"]) && list(policy["ask"]);
+  } catch { return false; }
+}
+
+/** OpenRig's own permission hook invocation, as claudeCommandSettings writes it: `<node> <…/claude-team-permissions.cjs>
+ *  <team|kernel>`, or an encoded launch policy from before #2640, each word shell-quoted. It's matched by its words, so
+ *  any install path and conventional quoting count, never by a substring: a command that only names the file, or runs a
+ *  longer file name, isn't OpenRig's. */
+const isPermissionHookCommand = (hook: unknown): boolean => {
+  if (!isObject(hook) || hook["type"] !== "command" || typeof hook["command"] !== "string") return false;
+  const words = shellWords(hook["command"]);
+  return words.length === 3 && /^node(?:js)?(?:\.exe)?$/.test(basename(words[0]!)) && basename(words[1]!) === PERMISSION_HOOK_SCRIPT
+    && (words[2] === "team" || words[2] === "kernel" || isEncodedLaunchPolicy(words[2]!));
+};
+const preToolUse = (settings: Settings): unknown[] => {
+  const entries = isObject(settings["hooks"]) ? settings["hooks"]["PreToolUse"] : undefined;
+  return Array.isArray(entries) ? entries : [];
+};
+/** PreToolUse entries without OpenRig's permission hook. Only that nested hook goes: an entry keeps its other hooks
+ *  and fields, and an entry left with no hooks is dropped. */
+function withoutPermissionHook(entries: unknown[]): unknown[] {
+  return entries.flatMap(entry => {
+    if (!isObject(entry) || !Array.isArray(entry["hooks"])) return [entry];
+    const hooks = entry["hooks"].filter(hook => !isPermissionHookCommand(hook));
+    if (hooks.length === entry["hooks"].length) return [entry];
+    return hooks.length ? [{ ...entry, hooks }] : [];
+  });
+}
+/** The entries that carry OpenRig's permission hook, each with that hook alone. */
+function permissionHookEntries(entries: unknown[]): unknown[] {
+  return entries.flatMap(entry => {
+    if (!isObject(entry) || !Array.isArray(entry["hooks"])) return [];
+    const hooks = entry["hooks"].filter(isPermissionHookCommand);
+    return hooks.length ? [{ ...entry, hooks }] : [];
+  });
+}
+
+/** Settings without the rule lists and permission hook a seat's policy owns; empty containers are left out. */
+function withoutPolicy(settings: Settings): Settings {
+  const { permissions, hooks, ...rest } = settings;
+  const result: Settings = { ...rest };
+  if (isObject(permissions)) {
+    const kept = Object.fromEntries(Object.entries(permissions).filter(([key]) => !(RULE_LISTS as readonly string[]).includes(key)));
+    if (Object.keys(kept).length) result["permissions"] = kept;
+  } else if (permissions !== undefined) result["permissions"] = permissions;
+  if (isObject(hooks)) {
+    const { PreToolUse: _pre, ...otherHooks } = hooks;
+    const kept = withoutPermissionHook(preToolUse(settings));
+    const next = kept.length ? { ...otherHooks, PreToolUse: kept } : otherHooks;
+    if (Object.keys(next).length) result["hooks"] = next;
+  } else if (hooks !== undefined) result["hooks"] = hooks;
+  return result;
+}
+
+function withPolicy(settings: Settings, policy: SeatPermissionPolicy): Settings {
+  const result: Settings = { ...settings, permissions: { ...(isObject(settings["permissions"]) ? settings["permissions"] : {}), ...policy.lists } };
+  if (policy.hooks.length) {
+    const hooks = isObject(settings["hooks"]) ? settings["hooks"] : {};
+    result["hooks"] = { ...hooks, PreToolUse: [...preToolUse(settings), ...policy.hooks] };
+  }
+  return result;
+}
+
+/** Sets a seat's composed policy in captured arguments in place of the running process's, so a relaunch sends the
+ *  seat's recorded rules, and the default's permission hook they depend on, rather than what it was started with.
+ *  Undefined for a foreign or changed settings file, which OpenRig can't see or change. */
+function withPermissions(args: string[], policy: SeatPermissionPolicy, seat?: ClaudeSettingsSeat): string[] | undefined {
+  const found = settingsValues(args, seat);
+  if (found.some(entry => !entry.value)) return undefined;
+  if (!found.length) return [...args, "--settings", JSON.stringify(withPolicy({}, policy))];
+  const result = [...args];
+  found.forEach((entry, index) => {
+    // The last settings value carries the policy; an earlier one keeps only what the policy doesn't own.
+    const stripped = withoutPolicy(entry.value!);
+    const json = JSON.stringify(index === found.length - 1 ? withPolicy(stripped, policy) : stripped);
+    if (entry.inline) result[entry.at] = `--settings=${json}`; else result[entry.at + 1] = json;
+  });
+  return result;
+}
+
+/** The policy a composed launch's one --settings value carries, for a continuation to send instead. */
+export function composedSeatPermissionPolicy(args: string[]): SeatPermissionPolicy | undefined {
+  const at = args.indexOf("--settings");
+  if (at < 0) return undefined;
+  try {
+    const settings = JSON.parse(args[at + 1]!) as unknown;
+    if (!isObject(settings) || !isObject(settings["permissions"])) return undefined;
+    return { lists: ruleLists(settings["permissions"]), hooks: permissionHookEntries(preToolUse(settings)) };
+  } catch { return undefined; }
+}
+
+/** Whether these final arguments send exactly this policy; false when a settings file hides it. */
+export function sendsSeatPermissionPolicy(args: string[], policy: SeatPermissionPolicy, seat?: ClaudeSettingsSeat): boolean {
+  const found = settingsValues(args, seat);
+  if (found.some(entry => !entry.value)) return false;
+  const lists = found.map(entry => entry.value!["permissions"]).filter(isObject).filter(value => Object.keys(ruleLists(value)).length);
+  const hooks = found.flatMap(entry => permissionHookEntries(preToolUse(entry.value!)));
+  return lists.length === 1 && JSON.stringify(ruleLists(lists[0]!)) === JSON.stringify(policy.lists)
+    && JSON.stringify(hooks) === JSON.stringify(policy.hooks);
+}
+
+/** The text a relaunch reports when captured settings keep it from sending the seat's recorded rules. */
+export const CONTINUATION_RULES_NOT_APPLIED = "The running Claude's --settings is a file OpenRig can't read, so this seat's recorded Claude rules were not applied to this relaunch: it keeps the running process's permissions. The rules apply at the seat's next ordinary launch.";
+
 /** The autoMode block these final arguments send: null for none, undefined when a settings file makes it unknown. */
 export function sentClaudeAutoMode(args: string[], seat?: ClaudeSettingsSeat): ClaudeAutoMode | null | undefined {
   const found = settingsValues(args, seat);
@@ -91,11 +218,15 @@ export function sentClaudeAutoMode(args: string[], seat?: ClaudeSettingsSeat): C
   return (blocks[0]?.value!["autoMode"] as ClaudeAutoMode | undefined) ?? null;
 }
 
-/** `autoMode` is the block this launch sends (null: none); undefined leaves captured settings as they are. */
+/** `autoMode` is the block this launch sends (null: none); undefined leaves captured settings as they are.
+ *  `policy` is the composed policy of a seat that records Claude rules (SeatPermissionPolicy): it replaces the running
+ *  rule lists and permission hook, and the running process keeps everything else. Undefined (a seat without rules)
+ *  leaves captured settings as they are. */
 export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefined, fallback: string[], conversation: string, effort?: string | null, posture?: string,
-  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat): string[] {
+  autoMode?: ClaudeAutoMode | null, seat?: ClaudeSettingsSeat, policy?: SeatPermissionPolicy, restoreReads: readonly string[] = []): string[] {
   if (!launch?.args) return fallback;
-  const args = autoMode === undefined ? [...launch.args] : withAutoMode(launch.args, autoMode, seat) ?? [...launch.args];
+  const ruled = policy === undefined ? [...launch.args] : withPermissions(launch.args, policy, seat) ?? [...launch.args];
+  const args = autoMode === undefined ? ruled : withAutoMode(ruled, autoMode, seat) ?? ruled;
   // Keep restore's existing explicit seat-effort precedence.
   if (effort) {
     const at = args.findIndex(a => a === "--effort" || a.startsWith("--effort="));
@@ -109,7 +240,68 @@ export function resumedClaudeArguments(launch: ClaudeContinuationLaunch | undefi
     }
     args.push(...posture.split(" "));
   }
-  return [...args, "--resume", conversation];
+  // OpenRig's own Read grants (managedRestoreReadRules), which the captured settings can predate. Claude Code adds
+  // --allowedTools rules to the ones in --settings, whether inline or a file, where a second --settings would replace the
+  // first (2.1.330). The flag takes several values, so it goes just before --resume. A Claude that was itself continued
+  // already carries them in its captured --allowedTools, so only the missing ones are added: argv doesn't grow each time.
+  const carried = new Set<string>();
+  args.forEach((arg, at) => {
+    if (arg.startsWith("--allowedTools=") || arg.startsWith("--allowed-tools=")) carried.add(arg.slice(arg.indexOf("=") + 1));
+    else if (arg === "--allowedTools" || arg === "--allowed-tools") for (let n = at + 1; n < args.length && !args[n]!.startsWith("-"); n++) carried.add(args[n]!);
+  });
+  const missing = restoreReads.filter(rule => !carried.has(rule));
+  return [...args, ...(missing.length ? ["--allowedTools", ...missing] : []), "--resume", conversation];
+}
+
+/** Rewrite one status line command from the legacy cwd collector to the instance-state copy. A seat launched before
+ *  the collector moved (#3768) carries the old script in its captured launch arguments; the rewrite only fires for
+ *  OpenRig's own collector commands (plain or throttled wrapper — see collectorCommandScriptPath), and only when the
+ *  legacy path occurs exactly once, so a user's own command that merely contains the path is never touched. Returns
+ *  the rewritten command, or null when the command needs no rewrite. */
+export function rewriteLegacyCollectorCommand(command: string, legacy: string, current: string): string | null {
+  if (!isOwnedCollectorCommand(command) && !isManagedThrottledCollectorCommand(command)) return null;
+  if (collectorCommandScriptPath(command) !== legacy) return null;
+  const legacyToken = shellQuote(legacy);
+  if (command.split(legacyToken).length - 1 !== 1) return null;
+  return command.replace(legacyToken, shellQuote(current));
+}
+
+/** Rewrite the collector script inside captured Claude launch arguments, from the legacy cwd copy to the
+ *  instance-state copy (#3768 / #3893 review). Applied to a native resume's replayed arguments, before the settings
+ *  transport stages them: a fresh launch already builds the instance path, so only replayed arguments can still name
+ *  the legacy file. Inline `--settings` JSON is rewritten in place; a settings file OpenRig staged is read back,
+ *  rewritten and left inline for the transport to re-stage; foreign settings files stay opaque and untouched.
+ *  Arguments without a `--settings` value, and values whose status line is not OpenRig's collector, come back
+ *  unchanged — including the autoMode block and every other settings key, which are preserved as parsed. */
+export function rewriteLegacyCollectorSettings(args: string[], options: { cwd: string; stateDir: string },
+  seat?: ClaudeSettingsSeat): string[] {
+  const legacy = join(options.cwd, ".openrig", "context-collector.cjs");
+  const current = contextCollectorPath(options.stateDir);
+  if (legacy === current) return args;
+  const result = [...args];
+  args.forEach((arg, at) => {
+    const inline = arg.startsWith("--settings=");
+    if (arg !== "--settings" && !inline) return;
+    const raw = inline ? arg.slice("--settings=".length) : args[at + 1] ?? "";
+    let parsed: unknown;
+    try { parsed = JSON.parse(ownClaudeSettings(raw, seat) ?? raw); } catch { return; }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const settings = parsed as Record<string, unknown>;
+    const statusLine = settings["statusLine"];
+    if (typeof statusLine !== "object" || statusLine === null || Array.isArray(statusLine)) return;
+    const command = (statusLine as Record<string, unknown>)["command"];
+    if (typeof command !== "string") return;
+    const rewritten = rewriteLegacyCollectorCommand(command, legacy, current);
+    if (rewritten === null) return;
+    const next = { ...settings, statusLine: { ...(statusLine as Record<string, unknown>), command: rewritten } };
+    const json = JSON.stringify(next);
+    if (inline) result[at] = `--settings=${json}`;
+    else result[at + 1] = json;
+    // No legacy cleanup here: this only rewrites launch arguments, it does not write the seat's settings file.
+    // The legacy file goes away when the settings poll repoints `.claude/settings.local.json` to the instance
+    // collector — deleting it now would leave the persisted settings naming a missing file if this launch fails.
+  });
+  return result;
 }
 
 export function continuationPermission(launch: ClaudeContinuationLaunch): string {

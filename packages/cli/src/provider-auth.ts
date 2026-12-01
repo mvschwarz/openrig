@@ -121,25 +121,42 @@ export function checkCodexAuth(deps: ProviderAuthDeps, installed: boolean): Prov
 }
 
 /** Read-only checks: neither installs a CLI nor starts a login or agent session. */
-export function checkProviderReadiness(deps: ProviderAuthDeps): ProviderCheck[] {
+export function checkProviderReadiness(deps: ProviderAuthDeps, selected = ""): ProviderCheck[] {
   const checks: ProviderCheck[] = [];
+  const missing = new Set<string>();
   for (const [command, label, auth] of [
     ["claude", "Claude Code", checkClaudeAuth],
     ["codex", "Codex", checkCodexAuth],
   ] as const) {
+    if (selected && !selected.split(",").includes(command)) {
+      for (const suffix of ["install", "auth"]) checks.push({
+        name: `${command}_${suffix}`, status: "skipped", message: `Not selected: ${label} checks are skipped.`,
+        reason: `Doctor follows provider.selected=${selected}. Set it with rig setup --providers claude,codex for both runtimes; if OPENRIG_PROVIDER_SELECTED is set, change it instead because it overrides configuration.`,
+      });
+      continue;
+    }
     let installed = false;
     try {
       deps.exec(`${command} --version`);
       installed = true;
       checks.push({ name: `${command}_install`, status: "pass", message: `${label} available.` });
-    } catch {
+    } catch (error) {
+      const notFound = (error as { status?: number } | null)?.status === 127;
+      if (notFound) missing.add(`${command}_install`);
       checks.push({
-        name: `${command}_install`, status: "fail", message: `${label} not found.`,
-        reason: `${label} authentication cannot be checked until its CLI is installed.`,
+        name: `${command}_install`, status: "fail", message: notFound ? `${label} not found.` : `${label} version check failed.`,
+        reason: `${label} authentication cannot be checked until its CLI responds to the version probe.`,
         fix: "Run `rig setup` to install the runtime, then rerun `rig doctor`.",
       });
     }
     checks.push(auth(deps, installed));
+  }
+  // With no saved choice, reuse the CLI probes: an absent optional runtime is not a failure when another is available.
+  if (!selected && checks.some(check => check.name.endsWith("_install") && check.status === "pass")) {
+    return checks.map((check): ProviderCheck => missing.has(check.name)
+      ? { name: check.name, status: "skipped", message: `Skipped: ${check.message}`,
+        reason: "With no provider choice recorded, doctor checks the runtimes available on this machine." }
+      : check);
   }
   return checks;
 }
