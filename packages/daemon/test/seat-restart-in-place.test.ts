@@ -2066,6 +2066,24 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
     expect(w.launches[0]!.command).toContain(`resume '${TOKEN}' -C '${expected}'`);
   });
 
+  it.each([{ args: ["-C../target"] }, { args: ["-C=../target"] }, { args: ["--cd", "../target"] }])(
+    "does not stop when relative cwd $args has no verified Codex process directory", async ({ args }) => {
+      const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, ...args];
+      const w = world({ realResumeBuilder: "env", runningArgv: argv, runningArgs: argv.slice(1).join(" "), facts: { 200: facts({ cwd: null }) } });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "unknown relative base" }))
+        .toMatchObject({ ok: false, code: "settings_unverified" });
+      expect(w.calls).not.toContainEqual(expect.stringMatching(/^signal/));
+      expect(w.launches).toEqual([]);
+    },
+  );
+
+  it("an absolute cwd needs no Codex process-directory base", async () => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, "-C=/other/target"];
+    const w = world({ realResumeBuilder: "env", runningArgv: argv, runningArgs: argv.slice(1).join(" "), facts: { 200: facts({ cwd: null }) } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "absolute root" })).toMatchObject({ ok: true });
+    expect(w.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/other/target'`);
+  });
+
   // Codex launched with -C works there while its process cwd stays the launcher's, so the relaunch keeps the running -C.
   it("relaunches in the running Codex's -C directory, and in the observed directory when it had none", async () => {
     const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, "-C", "/seat root"];

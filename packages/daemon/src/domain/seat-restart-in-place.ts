@@ -556,7 +556,9 @@ export class CodexInPlaceRestart {
     }
     // Codex works in its -C directory, which keeps the process's own cwd (a launch from another directory shows the
     // launcher's), so the relaunch names the running Codex's -C when it had one, else the observed directory.
-    const relaunchBinding: NodeBinding = { ...binding, cwd: runningWorkingRoot(runningArgv, cwd) };
+    const workingRoot = runningWorkingRoot(runningArgv, facts.cwd, cwd);
+    if (workingRoot === undefined) return { ok: false, code: "settings_unverified", message: "The running Codex's working directory could not be read to resolve its relative -C option. Nothing was stopped." };
+    const relaunchBinding: NodeBinding = { ...binding, cwd: workingRoot };
     let launchShell: string | undefined;
     if (binding.launchWrapper?.length) {
       launchShell = paneShape === "shell_backed"
@@ -1094,8 +1096,8 @@ const VALUE_OPTIONS: Record<string, keyof Omit<EffectiveSettings, "bypass" | "co
   "-C": null, "--cd": null, "--add-dir": null, "-i": null, "--image": null,
 };
 
-/** The directory a running Codex works in: its last -C/--cd (relative to `cwd`, its process cwd), else `cwd`. */
-function runningWorkingRoot(argv: string[], cwd: string): string {
+/** The effective directory: explicit absolute root, relative root against the Codex process cwd, else the pane fallback. */
+function runningWorkingRoot(argv: string[], cwd: string | null, fallback: string): string | undefined {
   let root: string | undefined;
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -1105,7 +1107,9 @@ function runningWorkingRoot(argv: string[], cwd: string): string {
     else if ((arg === "-C" || arg === "--cd") && argv[index + 1] !== undefined) root = argv[++index];
     else if (Object.hasOwn(VALUE_OPTIONS, arg)) index += 1;
   }
-  return root ? nodePath.resolve(cwd, root) : cwd;
+  if (!root) return fallback;
+  if (nodePath.isAbsolute(root)) return nodePath.normalize(root);
+  return cwd ? nodePath.resolve(cwd, root) : undefined;
 }
 
 /** The launch choices a running Codex's argv records, reused so the relaunch keeps them without probing. */
