@@ -5,6 +5,7 @@
 // soft-wrapped line is the terminal's behavior; this module only controls the bytes it prints.
 // It writes nothing to the clipboard, opens nothing, and reads no input other than the Enter
 // that returns.
+import { finished, type Readable } from "node:stream";
 import { ALT_SCREEN_OFF, ALT_SCREEN_ON, MOUSE_DISABLE, MOUSE_ENABLE, PASTE_DISABLE, PASTE_ENABLE } from "./input.js";
 import { terminalSafeText } from "./terminal-safe-text.js";
 
@@ -50,24 +51,25 @@ export async function printForCopy(term: CopyTerminal, label: string, value: str
   }
 }
 
-type InputStream = Pick<NodeJS.EventEmitter, "on" | "off">;
-
 /** A terminal over given streams. Only Enter (CR or LF) counts as input; other input is ignored.
  *  End, close and error also settle the wait. Every listener is removed when it settles. */
-export function streamCopyTerminal(stdin: InputStream, stdout: { write(text: string): unknown }, setRaw: (on: boolean) => void): CopyTerminal {
+export function streamCopyTerminal(stdin: Readable, stdout: { write(text: string): unknown }, setRaw: (on: boolean) => void): CopyTerminal {
   return {
     write: (text) => { stdout.write(text); },
     setRawMode: setRaw,
     waitForEnter: () => new Promise<CopyWaitEnd>((resolve) => {
       const done = (how: CopyWaitEnd) => {
-        stdin.off("data", onData); stdin.off("end", onEnd); stdin.off("close", onClose); stdin.off("error", onError);
+        cleanup();
+        stdin.off("data", onData);
         resolve(how);
       };
       const onData = (chunk: Buffer | string) => { if (/[\r\n]/.test(String(chunk))) done("enter"); };
-      const onEnd = () => done("end");
-      const onClose = () => done("close");
-      const onError = () => done("error");
-      stdin.on("data", onData); stdin.on("end", onEnd); stdin.on("close", onClose); stdin.on("error", onError);
+      const cleanup = finished(stdin, { writable: false }, error => {
+        if (stdin.readableEnded) done("end");
+        else if (error && (error as NodeJS.ErrnoException).code !== "ERR_STREAM_PREMATURE_CLOSE") done("error");
+        else done("close");
+      });
+      stdin.on("data", onData);
     }),
   };
 }

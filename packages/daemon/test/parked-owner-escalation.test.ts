@@ -32,10 +32,75 @@ describe("who hears that a delivered reminder's row is still unclaimed", () => {
       return [member!, node];
     }));
     if (opts.parent !== false) rigs.addEdge(rig.id, nodes.lead!.id, nodes.writer!.id, "delegates_to");
-    const send = vi.fn(async () => ({ ok: true, verified: true }));
+    const send = vi.fn(async (_destination: string, _body: string) => ({ ok: true, verified: true }));
     const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }), transport: { send } });
     return { db, queue, send };
   }
+
+  it.each([
+    ["terminal creator", "terminal", "codex", "local", lead],
+    ["Codex creator", "codex", "codex", "local", asker],
+    ["remote creator", "codex", "codex", "remote", lead],
+    ["terminal parent", "codex", "terminal", "remote", asker],
+    ["terminal creator alias", "terminal", "codex", "alias", lead],
+  ] as const)("#4209 %s reaches an acting owner once", async (_label, creatorRuntime, parentRuntime, source, expected) => {
+    const { db, queue, send } = fixture();
+    try {
+      db.prepare("UPDATE nodes SET runtime = 'codex'").run();
+      db.prepare("UPDATE nodes SET runtime = ? WHERE logical_id = 'asker'").run(creatorRuntime);
+      db.prepare("UPDATE nodes SET runtime = ? WHERE logical_id = 'lead'").run(parentRuntime);
+      if (parentRuntime === "terminal") vi.spyOn(queueOwner, "readReceivingAgentSetting").mockReturnValue({ session: asker });
+      const creator = source === "remote" ? "creator@remote@another-host"
+        : source === "alias" ? resolveCurrentSessionAddress(db, asker)!.senderAddress : asker;
+      if (source === "alias") expect(creator).not.toBe(asker);
+      const row = await queue.create({ sourceSession: creator, destinationSession: seat, body: "Please review", summary: "Review", nudge: false });
+      const input = { seat, qitemIds: [row.qitemId], deliveredAt: "2026-11-30T00:00:00.000Z", episodeKey: "terminal-owner" };
+      expect(await escalateUnclaimedReminder(db, queue, input)).toEqual([expected]);
+      expect(await escalateUnclaimedReminder(db, queue, input)).toEqual([expected]);
+      const notices = queue.list({ limit: 50 }).filter(q => q.tags?.includes("parked-owner-escalation"));
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({ destinationSession: expected, sourceSession: seat });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]![0]).toBe(expected);
+      expect(send.mock.calls[0]![1]).toContain(notices[0]!.qitemId);
+      expect(queue.claim({ qitemId: notices[0]!.qitemId, destinationSession: expected })).toMatchObject({ state: "in-progress" });
+    } finally { db.close(); }
+  });
+
+  it("#4209 reaches the person when the parent and default receiver are terminal seats", async () => {
+    const { db, queue, send } = fixture();
+    try {
+      db.prepare("UPDATE nodes SET runtime = 'terminal' WHERE logical_id IN ('lead', 'asker')").run();
+      vi.spyOn(queueOwner, "readReceivingAgentSetting").mockReturnValue({ session: asker });
+      const person = "owner@external";
+      vi.spyOn(humanSelection, "workflowHumanDestination").mockReturnValue(person);
+      const row = await queue.create({ sourceSession: "creator@remote@another-host", destinationSession: seat, body: "Please review", nudge: false });
+      const input = { seat, qitemIds: [row.qitemId], deliveredAt: "2026-11-30T00:00:00.000Z", episodeKey: "terminal-person" };
+      expect(await escalateUnclaimedReminder(db, queue, input)).toEqual([person]);
+      expect(await escalateUnclaimedReminder(db, queue, input)).toEqual([person]);
+      const notices = queue.list({ limit: 50 }).filter(q => q.tags?.includes("parked-owner-escalation"));
+      expect(notices).toHaveLength(1);
+      expect(notices[0]!.destinationSession).toBe(person);
+      expect(notices[0]!.lastNudgeResult).toContain("gateway-owned:");
+      expect(send).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("#4209 reports unavailable human selection instead of stranding a terminal notice", async () => {
+    const { db, queue, send } = fixture();
+    try {
+      db.prepare("UPDATE nodes SET runtime = 'terminal' WHERE logical_id IN ('lead', 'asker')").run();
+      vi.spyOn(queueOwner, "readReceivingAgentSetting").mockReturnValue({ session: asker });
+      vi.spyOn(humanSelection, "workflowHumanDestination").mockImplementation(() => {
+        throw new humanSelection.WorkflowHumanDestinationError({ state: "unavailable" }, "person selection unavailable");
+      });
+      const row = await queue.create({ sourceSession: "creator@remote@another-host", destinationSession: seat, body: "Please review", nudge: false });
+      await expect(escalateUnclaimedReminder(db, queue, { seat, qitemIds: [row.qitemId],
+        deliveredAt: "2026-11-30T00:00:00.000Z", episodeKey: "terminal-no-person" })).rejects.toThrow("person selection unavailable");
+      expect(queue.list({ limit: 50 }).filter(q => q.tags?.includes("parked-owner-escalation"))).toHaveLength(0);
+      expect(send).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
 
   it("tells the row's creator when that's a local seat, once, and names the row and the seat", async () => {
     const { db, queue, send } = fixture();
@@ -50,6 +115,18 @@ describe("who hears that a delivered reminder's row is still unclaimed", () => {
       expect(notices[0]!.body).toContain(`${row.qitemId} was named in a parked-owner reminder delivered to ${seat} at 2026-11-21T03:00:00.000Z, and is still pending and unclaimed.`);
       expect(notices[0]!.body).toContain("This notice holds and refuses nothing");
       expect(send).toHaveBeenCalledTimes(1);
+    } finally { db.close(); }
+  });
+
+  it("for a seat held by its minimum reminder interval, says when the next reminder comes instead of that it won't", async () => {
+    const { db, queue } = fixture();
+    try {
+      const row = await queue.create({ sourceSession: asker, destinationSession: seat, body: "Please review", summary: "Review", nudge: false });
+      await escalateUnclaimedReminder(db, queue, { seat, qitemIds: [row.qitemId], deliveredAt: "2026-11-21T03:00:00.000Z",
+        episodeKey: `${seat}|abc#2`, nextReminderAt: "2026-11-21T04:00:00.000Z" });
+      const notice = queue.list({ limit: 50 }).find((q) => q.tags?.includes("parked-owner-escalation"));
+      expect(notice!.body).toContain("its minimum reminder interval holds its next reminder until 2026-11-21T04:00:00.000Z");
+      expect(notice!.body).not.toContain("won't repeat");
     } finally { db.close(); }
   });
 

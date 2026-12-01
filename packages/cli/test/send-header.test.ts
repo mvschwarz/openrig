@@ -11,6 +11,24 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
     expect(out).toContain('↩ Reply: rig send driver-3@my-rig "..."');
   });
 
+  it.each([false, true, undefined])("routes an issued conversation's reply through its queue (reachable=%s)", (senderReachable) => {
+    const sender = "conversation-0123456789ab@kernel";
+    const body = "Question from the person's conversation.";
+    const out = wrapSendBody(sender, "worker@rig", body, { senderIssuedConversation: true, senderReachable });
+    expect(out).toContain(`From: ${sender}\nTo: worker@rig\n`);
+    expect(out.split("\n---\n")[1]).toBe(body);
+    expect(out.split("\n").at(-1)).toBe(`↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify`);
+    expect(out).not.toContain("has no session");
+    expect(out).not.toContain("--human-intent");
+  });
+
+  it("keeps an unrecorded conversation-shaped sender on the existing unreachable line", () => {
+    const sender = "conversation-0123456789ab@kernel";
+    expect(wrapSendBody(sender, "worker@rig", "hi", { senderReachable: false }).split("\n").at(-1))
+      .toBe(`↩ No reply by rig send: ${sender} has no session.`);
+  });
+
+
   // An answer typed at this machine is recorded as human@host, which names nobody: a reply there asks no one, waits on
   // Steering and in the Feed, and OpenRig reports it as undeliverable, so its reply hint says so and points to the person's registered address.
   it.each(["human@host", "human@host@host-origin"])("never points %s's reply at the unattributed address", (sender) => {
@@ -26,7 +44,7 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
       const out = wrapSendBody(sender, "driver@rig", body, { replyToQitem: "qitem-original" });
       expect(out).toContain(`From: ${sender}\nTo: driver@rig\n`);
       expect(out.split("\n---\n")[1]).toBe(body);
-      expect(out.split("\n").at(-1)).toBe(`↩ Reply if needed: rig queue create --destination ${sender} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`);
+      expect(out.split("\n").at(-1)).toBe(`↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination ${sender} --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify`);
       expect(out).not.toContain(`rig send ${sender}`);
       expect(out).not.toContain("--reply-to"); // Slack-thread guidance belongs to registered external addresses.
     },
@@ -40,7 +58,7 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
       const out = wrapSendBody(sender, "driver@receiver", body);
       expect(out).toContain("From: " + sender + "\nTo: driver@receiver\n");
       expect(out.split("\n---\n")[1]).toBe(body);
-      expect(out.split("\n").at(-1)).toBe("↩ Reply if needed: rig queue create --destination " + sender + ' --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify');
+      expect(out.split("\n").at(-1)).toBe("↩ Reply if needed (to ask them to decide instead: --human-intent decision): rig queue create --destination " + sender + ' --human-intent update --summary "<one line>" --evidence-ref "<path>" --body "..." --verify');
     },
   );
 
@@ -69,7 +87,7 @@ describe("wrapSendBody — pre-release CLI/daemon Item 2 (email-style envelope)"
 
   it("a person's message that names its row tells the agent how to answer in that Slack thread", () => {
     const out = wrapSendBody("alex@external", "driver@rig", "Queue handoff: qitem-1 - check your queue.", { replyToQitem: "qitem-1" });
-    expect(out.split("\n").at(-1)).toBe('↩ Reply if needed: rig queue create --destination alex@external --human-intent update --reply-to qitem-1 --summary "<one line>" --body "..." --verify');
+    expect(out.split("\n").at(-1)).toBe('↩ Reply if needed (to ask them to decide instead: --human-intent decision, no --reply-to, saying which message it follows): rig queue create --destination alex@external --human-intent update --reply-to qitem-1 --summary "<one line>" --body "..." --verify');
     expect(wrapSendBody("lead@rig", "driver@rig", "hi", { replyToQitem: "qitem-1" }).split("\n").at(-1)).toBe('↩ Reply: rig send lead@rig "..."');
   });
 

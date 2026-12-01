@@ -5,10 +5,12 @@ command: openrig-cursor-launch
 maintainer: Your name or team
 limits:
   - resume reads a chat as missing unless its store is in the seat's Cursor config folder, under the seat's working directory
-  - no guidance, skills or startup files are placed
+  - no guidance or skills are placed; startup text files go only in the first input
   - needs-input and approval prompts are read from the screen only
 launch_result: true
 resume: true
 startup_assisted: false
 first_input: true
-passes_model: false              # the launcher maps OPENRIG_MODEL for a new session; set true once checked with the real harness
+# passes_model: checked with OpenRig 0.7.19 (738e7a7e) and Cursor CLI 2026.10.19-6bbf2c4. Model passing was checked for a
+# new chat only: the launcher applies the model only to new chats, and resume is not verified.
+passes_model: true               # the launcher maps OPENRIG_MODEL to --model for a new session

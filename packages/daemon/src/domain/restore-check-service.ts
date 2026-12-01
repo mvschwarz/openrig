@@ -283,6 +283,13 @@ interface HostInfraCheckResult {
 // --- Service ---
 
 const DAEMON_HEALTHY_PATTERN = /^Daemon running\b/m;
+/** A seat attached from an outside program (rig attach) counts as it did while its record read running: restore leaves it
+ *  attached, so a routine poll, the startup-context check and the recovery count have nothing to bring back for it. The
+ *  seat's own readiness line still says restore leaves it as it is. */
+function runningOrAttached(node: Pick<NodeInventoryEntry, "sessionStatus">): boolean {
+  return node.sessionStatus === "running" || node.sessionStatus === "attached";
+}
+
 export class RestoreCheckService {
   private deps: RestoreCheckDeps;
 
@@ -373,7 +380,7 @@ export class RestoreCheckService {
       let notRestored: ReadonlySet<string> | undefined;
       let restoreRoster: Set<string> | null | undefined;
       const allReady = nodes.length > 0 && nodes.every((node) =>
-        Boolean(node.canonicalSessionName) && node.sessionStatus === "running" && node.startupStatus === "ready"
+        Boolean(node.canonicalSessionName) && runningOrAttached(node) && node.startupStatus === "ready"
       );
       if (!opts.recoveryOnly || !allReady) {
         const preconditions = this.checkRestorePreconditions(rig, nodes);
@@ -485,8 +492,11 @@ export class RestoreCheckService {
       const input = this.deps.getRestoreInputs(rig.rigId);
       if ("unavailable" in input) throw new Error(input.unavailable);
       if ("currentStateRehydrate" in input) {
-        const { ok, blockers } = input.currentStateRehydrate;
+        const { ok, blockers, awaitingDecision, noSeatStarts } = input.currentStateRehydrate;
         const recorded = this.deps.getMaterializedRoster?.(rig.rigId) ?? null;
+        const waiting = !awaitingDecision?.length ? ""
+          : noSeatStarts ? ` It would start no seat; every seat would wait for a decision: ${awaitingDecision.join("; ")}.`
+          : ` It would not start every seat: ${awaitingDecision.join("; ")}.`;
         return {
           snapshot: null,
           ...(input.notRestoredNodeIds ? { notRestored: new Set(input.notRestoredNodeIds) } : {}),
@@ -495,7 +505,7 @@ export class RestoreCheckService {
             check,
             status: ok ? "yellow" : "red",
             evidence: ok
-              ? `${input.reason}; restore inputs not inspected. Current-state rehydrate is eligible to attempt: ordinary rig up would capture current state. This does not validate that future snapshot or prove native continuity.`
+              ? `${input.reason}; restore inputs not inspected. Current-state rehydrate is eligible to attempt: ordinary rig up would capture current state. This does not validate that future snapshot or prove native continuity.${waiting}`
               : `${input.reason}; current-state rehydrate is not eligible: ${blockers.join("; ")}`,
             remediation: "Inspect the rig's persisted state before choosing manual recovery",
             remediationSafe: true,
@@ -506,6 +516,7 @@ export class RestoreCheckService {
         fsOps: { exists: this.deps.exists },
         servicesRecord: input.servicesRecord,
         currentRuntimes: Object.fromEntries(inventory.map((current) => [current.logicalId, current.runtime])),
+        currentRestorePolicies: Object.fromEntries(inventory.map(current => [current.logicalId, current.restorePolicy])),
         currentCodexProfiles: Object.fromEntries(inventory.filter((current) => current.codexConfigProfile !== undefined)
           .map((current) => [current.logicalId, current.codexConfigProfile!])),
         // the shared-conversation report names the seats a restore would resume by their current record, as it names
@@ -1037,7 +1048,7 @@ export class RestoreCheckService {
     { check: CheckEntry } | { unknownChecks: CheckEntry[] } {
     const session = node.canonicalSessionName ?? node.logicalId;
     const check = `seat.${session}.startup-context`;
-    const runningReady = node.sessionStatus === "running" && node.startupStatus === "ready";
+    const runningReady = runningOrAttached(node) && node.startupStatus === "ready";
 
     if (!node.nodeId) {
       return {
@@ -1818,7 +1829,7 @@ export class RestoreCheckService {
       const nodeChecks = input.checks.filter((check) => check.check.startsWith(`seat.${session}.`));
       const hasBlocking = nodeChecks.some((check) => check.status === "red");
       const hasCaveat = nodeChecks.some((check) => check.status === "yellow");
-      const runningReady = Boolean(node.canonicalSessionName) && node.sessionStatus === "running" && node.startupStatus === "ready";
+      const runningReady = Boolean(node.canonicalSessionName) && runningOrAttached(node) && node.startupStatus === "ready";
       if (runningReady) runningReadyNodes += 1;
       if (hasBlocking) blockedNodes += 1;
       else if (hasCaveat) caveatNodes += 1;

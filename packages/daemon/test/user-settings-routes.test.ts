@@ -124,6 +124,9 @@ describe("config routes (User Settings v0)", () => {
     expect(body.settings["policies.claude_compaction.preparation_root"]).toMatchObject({ value: "", source: "default" });
     // + 1 bundle.services_enabled (service archive packing, preview and target installs; default off).
     expect(body.settings["transport.local_user_guard"]).toMatchObject({ value: false, source: "default", defaultValue: false });
+    // + 4 transport.retry_* (CLI daemon-client retries; twin of the CLI keys).
+    expect(body.settings["transport.retry_enabled"]).toMatchObject({ value: true, source: "default", defaultValue: true });
+    expect(body.settings["transport.retry_attempts"]).toMatchObject({ value: 6, source: "default", defaultValue: 6 });
     expect(body.settings["bundle.services_enabled"]).toMatchObject({ value: false, source: "default", defaultValue: false });
     // (provider.subscription_moves was removed with the subscription move record, which nothing acted on.)
     // + 1 terminal.history_limit (rows of tmux scrollback in the block rig setup writes; default 10000).
@@ -146,7 +149,7 @@ describe("config routes (User Settings v0)", () => {
     // + 1 output.rebuild_recaps (optional rebuild briefing preview; default 3).
     // + 1 daemon.identity_poll_interval_ms (#3146 the identity reconciler's cadence; startup-only, default 5000).
     // + 1 daemon.start_readiness_wait_seconds (#3637 how long a start waits for its child's readiness; default 180).
-    expect(Object.keys(body.settings).length).toBe(108);
+    expect(Object.keys(body.settings).length).toBe(118); // main's final count + 6 policies.seat_scale keys
     expect(body.settings["daemon.identity_poll_interval_ms"]).toMatchObject({ value: 5000, source: "default", defaultValue: 5000 });
     expect(body.settings["output.rebuild_recaps"]).toMatchObject({ value: 3, source: "default", defaultValue: 3 });
     expect(body.settings["launch.codex_login_shell"]).toMatchObject({ value: false, source: "default", defaultValue: false });

@@ -19,7 +19,7 @@ import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
-import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
+import { RestoreOrchestrator, type RestoreOrchestratorDeps } from "../src/domain/restore-orchestrator.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { PiResumeAdapter } from "../src/adapters/pi-resume.js";
 import { SeatColdStarter } from "../src/domain/seat-cold-start.js";
@@ -28,6 +28,17 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import type { RigSpec } from "../src/domain/types.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
+import { OutboxHandler } from "../src/domain/outbox-handler.js";
+import { makeWatchdogDeliver } from "../src/domain/watchdog-delivery.js";
+import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
+import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
+import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
+import { SessionTransport } from "../src/domain/session-transport.js";
+import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
+import { QueueTransferStaging } from "../src/domain/queue-transfer-staging.js";
+import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
+import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
+import { readStandbyStop } from "../src/domain/seat-standby.js";
 
 const RIG = "pi-continuity";
 const SEAT_SESSION = "dev-impl@pi-continuity";
@@ -116,7 +127,7 @@ describe("cold start continuity on the Pi path (#2829 slice 1)", () => {
     sessionRegistry.updateStatus(implSessionId(), "exited");
   }
 
-  function orchestratorWith(pi: PiResumeAdapter, tmux: TmuxAdapter = tmuxWithLivePeer()): RestoreOrchestrator {
+  function orchestratorWith(pi: PiResumeAdapter, tmux: TmuxAdapter = tmuxWithLivePeer(), freshLaunch?: RestoreOrchestratorDeps["freshLaunch"]): RestoreOrchestrator {
     tmux.deliveryGuard = deliveryGuard;
     return new RestoreOrchestrator({
       db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
@@ -125,7 +136,7 @@ describe("cold start continuity on the Pi path (#2829 slice 1)", () => {
       tmuxAdapter: tmux,
       claudeResume: { canResume: () => false, resume: vi.fn() } as never,
       codexResume: { canResume: () => false, resume: vi.fn() } as never,
-      piResume: pi,
+      piResume: pi, freshLaunch,
     });
   }
 
@@ -144,6 +155,228 @@ describe("cold start continuity on the Pi path (#2829 slice 1)", () => {
   function ledger(): string | undefined {
     return (db.prepare("SELECT last_outcome FROM seat_cold_starts WHERE node_id = ?").get(implNodeId) as { last_outcome: string } | undefined)?.last_outcome;
   }
+
+  function recordStandby() {
+    const sessionId = implSessionId();
+    const identity = "$1|42|100|%1";
+    sessionRegistry.updateResumeToken(sessionId, "pi_session_file", SESSION_FILE);
+    sessionRegistry.markIntentionallyStopped(sessionId);
+    sessionRegistry.updateBinding(implNodeId, { attachmentType: "tmux", tmuxSession: SEAT_SESSION, tmuxPane: "%1" });
+    eventBus.emit({ type: "session.stopped", rigId, nodeId: implNodeId, sessionId, sessionName: SEAT_SESSION,
+      operator: "daemon:seat-reaper", reason: "idle_reap", standbyPane: identity });
+    const standby = readStandbyStop(db, implNodeId);
+    if (!standby) throw new Error("fixture did not record standby");
+    return standby;
+  }
+
+  it.each(["rig down", "rig seat stop"])("does not wake a standby seat after %s", async stop => {
+    recordStandby();
+    expect(readStandbyStop(db, implNodeId)).not.toBeNull();
+    const tmux = tmuxWithLivePeer();
+    tmux.deliveryGuard = deliveryGuard;
+    const present = new Set([SEAT_SESSION, PEER_SESSION]);
+    tmux.probeSession = async name => ({ state: present.has(name) ? "present" : "absent" });
+    tmux.killSession = async name => { present.delete(name); return { ok: true }; };
+    const deps = { db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux };
+    if (stop === "rig down") {
+      const teardown = new RigTeardownOrchestrator({ ...deps, snapshotCapture });
+      expect(await teardown.teardown(rigId, { force: true })).toMatchObject({ errors: [], sessionsKilled: 2 });
+    } else {
+      expect(await new SeatLifecycleService(deps).stopSeat({ seatRef: SEAT_SESSION, reason: "stay off" })).toMatchObject({ ok: true });
+      expect(present.has(PEER_SESSION)).toBe(true);
+    }
+    expect(readStandbyStop(db, implNodeId)).toBeNull();
+
+    const launch = vi.fn(async () => ({ ok: false }));
+    const cold = new SeatColdStarter({ db, deliveryGuard, probeSession: tmux.probeSession,
+      getNodeLaunchRecipe: recipeWithColdStart, launchSingleNode: launch });
+    const transport = { deliveryTarget: (name: string) => resolveGuardTarget(db, name),
+      send: async () => ({ ok: false as const, sent: false, error: "no receiver" }) };
+    const queue = new QueueRepo(db, eventBus, { transport });
+    queue.attachOutbox(new OutboxHandler(db));
+    queue.attachStandbyWake(cold.wakeStandby.bind(cold));
+    const row = await queue.create({ sourceSession: "operator@external", destinationSession: SEAT_SESSION, body: "work" });
+    await queue.drainPendingWakeIntents();
+
+    expect(queue.getById(row.qitemId)?.state).toBe("pending");
+    expect(launch).not.toHaveBeenCalled();
+    expect(ledger()).toBeUndefined();
+  });
+
+  it.each(["relaunch_fresh", "resume_if_possible"])("standby admission honors current declaration over legacy session %s", async policy => {
+    const standby = recordStandby(); db.prepare("UPDATE nodes SET restore_policy = ? WHERE id = ?").run(policy, implNodeId);
+    const tmux = tmuxWithLivePeer(); tmux.getDefaultShell = async () => "/bin/sh";
+    tmux.standbyPaneIdentity = async () => standby.identity; tmux.respawnPane = vi.fn(async () => ({ ok: true as const })); tmux.hasSession = async () => false;
+    const resume = vi.fn<PiResumeAdapter["resume"]>(async () => ({ ok: false, code: "attention_required", message: "Needs operator" }));
+    const adapter = { runtime: "pi", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })), launchHarness: vi.fn(async () => ({ ok: true as const })) };
+    const restore = orchestratorWith({ canResume: () => true, resume } as PiResumeAdapter, tmux);
+    const result = await deliveryGuard.lifecycle([implNodeId], () => restore.launchSingleNode(rigId, "dev.impl", { standby, adapters: { pi: adapter } }));
+    expect(adapter.launchHarness).toHaveBeenCalledTimes(policy === "relaunch_fresh" ? 1 : 0);
+    if (policy === "relaunch_fresh") { expect(result.launched?.[0]?.status).toBe("fresh-primed"); expect(tmux.respawnPane).toHaveBeenCalledTimes(1); }
+    else expect(result.launched?.[0]?.status).toBe("attention_required");
+    expect(resume).toHaveBeenCalledTimes(policy === "resume_if_possible" ? 1 : 0);
+  });
+
+  it("work arriving on a legacy standby starts its declared fresh harness and is delivered", async () => {
+    const standby = recordStandby();
+    db.prepare("INSERT INTO pods (id,rig_id,label) VALUES ('fresh-pod', ?, 'Dev')").run(rigId);
+    db.prepare("UPDATE nodes SET restore_policy='relaunch_fresh', pod_id='fresh-pod' WHERE id=?").run(implNodeId);
+    db.prepare("INSERT INTO node_startup_context (node_id,projection_entries_json,resolved_files_json,startup_actions_json,runtime) VALUES (?, '[]', '[]', '[]', 'pi')").run(implNodeId);
+    const tmux = tmuxWithLivePeer(); tmux.probeSession = async name => ({ state: name === SEAT_SESSION || name === PEER_SESSION ? "present" : "absent" });
+    tmux.getDefaultShell = async () => "/bin/sh"; tmux.standbyPaneIdentity = async () => standby.identity;
+    tmux.respawnPane = vi.fn(async () => ({ ok: true as const }));
+    const resume = vi.fn<PiResumeAdapter["resume"]>(async () => ({ ok: true }));
+    const launchHarness = vi.fn(async (_binding: unknown, _opts: unknown) => ({ ok: true as const }));
+    const adapter = { runtime: "pi", listInstalled: vi.fn(async () => []), project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+      deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })), checkReady: vi.fn(async () => ({ ready: true })), launchHarness };
+    const restore = orchestratorWith({ canResume: () => true, resume } as PiResumeAdapter, tmux);
+    const wakeLog: string[] = [];
+    const cold = new SeatColdStarter({ db, deliveryGuard, log: line => wakeLog.push(line), probeSession: tmux.probeSession, getNodeLaunchRecipe: recipeWithColdStart,
+      launchSingleNode: (id, logicalId, oldStandby) => restore.launchSingleNode(id, logicalId, { standby: oldStandby, adapters: { pi: adapter } }) });
+    const outbox = new OutboxHandler(db), deliveryTarget = (destination: string) => resolveGuardTarget(db, destination);
+    const send = vi.fn(async (destination: string, _message: string, opts?: { committedOutboxIds?: string[] }) => {
+      const current = deliveryTarget(destination);
+      const ids = opts?.committedOutboxIds ?? [];
+      const bound = ids.length > 0 && ids.every(id => JSON.stringify(outbox.getById(id)?.guardBinding) === JSON.stringify(current));
+      return ledger() === "fresh_primed" && bound ? { ok: true as const, verified: true } : { ok: false as const, sent: false, error: "fresh harness not ready" };
+    });
+    const queue = new QueueRepo(db, eventBus, { transport: { send, deliveryTarget } });
+    queue.attachOutbox(outbox);
+    let waking: Promise<boolean> | undefined;
+    queue.attachStandbyWake((destination, owed) => waking = cold.wakeStandby(destination, owed));
+    const row = await queue.create({ sourceSession: PEER_SESSION, destinationSession: SEAT_SESSION, body: "new work after upgrade" });
+    await vi.waitFor(() => expect(waking).toBeDefined());
+    expect({ woke: await waking, outcome: ledger(), launches: launchHarness.mock.calls.length },
+      JSON.stringify({ wakeLog, outcome: ledger(), events: eventBus.replayAll(0).filter(e => e.type === "restore.subset_completed") }))
+      .toEqual({ woke: true, outcome: "fresh_primed", launches: 1 });
+    await vi.waitFor(() => expect(queue.getById(row.qitemId)?.lastNudgeResult).toBe("verified"));
+    expect(ledger()).toBe("fresh_primed"); expect(launchHarness).toHaveBeenCalledTimes(1); expect(resume).not.toHaveBeenCalled();
+    expect((launchHarness.mock.calls[0]?.[1] as { resumeToken?: string }).resumeToken).toBeFalsy();
+    expect(tmux.respawnPane).toHaveBeenCalledTimes(1); expect(tmux.createSession).not.toHaveBeenCalled(); expect(tmux.killSession).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalled(); expect(sessionRegistry.getBindingForNode(implNodeId)?.tmuxPane).toBe("%1");
+  });
+
+  it("fresh standby without captured context keeps its retained pane through the recipe launch", async () => {
+    const standby = recordStandby();
+    db.prepare("INSERT INTO pods (id,rig_id,label) VALUES ('recipe-pod', ?, 'Dev')").run(rigId);
+    db.prepare("UPDATE nodes SET restore_policy='relaunch_fresh',pod_id='recipe-pod' WHERE id=?").run(implNodeId);
+    expect(db.prepare("SELECT 1 FROM node_startup_context WHERE node_id=?").get(implNodeId)).toBeUndefined();
+    const tmux = tmuxWithLivePeer(); tmux.getDefaultShell = async () => "/bin/sh";
+    tmux.standbyPaneIdentity = async () => standby.identity; tmux.respawnPane = vi.fn(async () => ({ ok: true as const }));
+    const launchHarness = vi.fn(async () => ({ ok: true as const }));
+    const freshLaunch = vi.fn<NonNullable<RestoreOrchestratorDeps["freshLaunch"]>>(async (_rig, _node, opts) => {
+      expect(opts).toMatchObject({ keepPane: "%1" });
+      expect(sessionRegistry.getBindingForNode(implNodeId)?.tmuxPane).toBe("%1");
+      await launchHarness(); return { status: "launched" };
+    });
+    const resume = vi.fn<PiResumeAdapter["resume"]>(async () => ({ ok: true }));
+    const restore = orchestratorWith({ canResume: () => true, resume } as PiResumeAdapter, tmux, freshLaunch);
+    const result = await deliveryGuard.lifecycle([implNodeId], () => restore.launchSingleNode(rigId, "dev.impl", { standby }));
+    expect(result.launched?.[0]).toMatchObject({ status: "fresh-primed" });
+    expect(tmux.killSession).not.toHaveBeenCalled(); expect(tmux.createSession).not.toHaveBeenCalled();
+    expect(launchHarness).toHaveBeenCalledTimes(1); expect(resume).not.toHaveBeenCalled();
+  });
+
+  it("records the restore attempt when standby resume needs attention", async () => {
+    const standby = recordStandby();
+    const tmux = tmuxWithLivePeer();
+    tmux.getDefaultShell = async () => "/bin/sh";
+    tmux.standbyPaneIdentity = async () => standby.identity;
+    tmux.respawnPane = async () => ({ ok: true });
+    tmux.hasSession = async () => false;
+    const resume = vi.fn<PiResumeAdapter["resume"]>(async () => ({ ok: false, code: "attention_required", message: "Needs operator" }));
+    const restore = orchestratorWith({ canResume: () => true, resume } as PiResumeAdapter, tmux);
+
+    const result = await deliveryGuard.lifecycle([implNodeId], () => restore.launchSingleNode(rigId, "dev.impl", { standby }));
+
+    expect(result.launched).toEqual([expect.objectContaining({ nodeId: implNodeId, status: "attention_required" })]);
+    expect(eventBus.replayAll(0)).toContainEqual(expect.objectContaining({ type: "restore.subset_completed", rigId,
+      result: expect.objectContaining({ nodes: result.launched }) }));
+    // The attempt is found, not missing: reconcile reads this standby resume rather than no attempt at all.
+    expect((await restore.reconcileNodeRuntimeTruth(rigId, implNodeId)).code).not.toBe("no_attempt");
+  });
+
+  it.each(["create", "handoff", "park timer", "standalone reminder", "plain send", "stage-only import"] as const)("dispatches %s against a recorded standby seat", async trigger => {
+    const standby = recordStandby();
+    const tmux = tmuxWithLivePeer();
+    tmux.probeSession = async name => ({ state: name === SEAT_SESSION ? "present" : "absent" });
+    tmux.getDefaultShell = async () => "/bin/sh";
+    tmux.standbyPaneIdentity = async () => standby.identity;
+    tmux.respawnPane = vi.fn(async () => ({ ok: true as const }));
+    const resume = vi.fn<PiResumeAdapter["resume"]>(async () => ({ ok: true }));
+    const restore = orchestratorWith({ canResume: () => true, resume } as PiResumeAdapter, tmux);
+    const cold = new SeatColdStarter({ db, deliveryGuard, probeSession: tmux.probeSession,
+      getNodeLaunchRecipe: recipeWithColdStart, launchSingleNode: (id, logicalId, standby) => restore.launchSingleNode(id, logicalId, { standby }) });
+    const outbox = new OutboxHandler(db);
+    const deliveryTarget = (destination: string) => resolveGuardTarget(db, destination);
+    const send = vi.fn(async (destination: string, _message: string, opts?: { committedOutboxIds?: string[] }) => {
+      const current = deliveryTarget(destination);
+      const matches = (opts?.committedOutboxIds ?? []).every(id =>
+        JSON.stringify(outbox.getById(id)?.guardBinding) === JSON.stringify(current));
+      return ledger() === "resumed" && matches ? { ok: true as const, verified: true }
+        : { ok: false as const, sent: false, error: matches ? "no receiver" : "guard target changed" };
+    });
+    const queue = new QueueRepo(db, eventBus, { transport: { send, deliveryTarget } });
+    queue.attachOutbox(outbox);
+    const wake = cold.wakeStandby.bind(cold);
+    queue.attachStandbyWake(wake);
+    if (trigger === "plain send" || trigger === "stage-only import") {
+      if (trigger === "plain send") {
+        const transport = new SessionTransport({ db, rigRepo, sessionRegistry, tmuxAdapter: tmux });
+        tmux.getPaneCommand = async () => null;
+        await transport.send(SEAT_SESSION, "plain message");
+      } else {
+        const source = new Database(":memory:");
+        try {
+          migrate(source, ALL_MIGRATIONS);
+          source.exec("INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled')");
+          source.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body)
+            VALUES ('qitem-staged', '1', '1', ?, ?, 'pending', 'staged work')`).run(PEER_SESSION, SEAT_SESSION);
+          const archive = buildQueueTransfer(source, { kind: "host" }).archive;
+          expect(new QueueTransferStaging(db).import(archive).stage?.status).toBe("staged");
+        } finally { source.close(); }
+        expect(queue.getById("qitem-staged")).toBeNull();
+        expect((await queue.drainPendingWakeIntents()).delivered).toBe(0);
+      }
+      expect(ledger()).toBeUndefined();
+      expect(resume).not.toHaveBeenCalled();
+      expect(tmux.respawnPane).not.toHaveBeenCalled();
+      return;
+    } else if (trigger === "create") {
+      const row = await queue.create({ sourceSession: PEER_SESSION, destinationSession: SEAT_SESSION, body: "new work" });
+      await vi.waitFor(() => expect(queue.getById(row.qitemId)?.lastNudgeResult).toBe("verified"));
+    } else if (trigger === "handoff") {
+      const source = await queue.create({ sourceSession: "operator@external", destinationSession: PEER_SESSION, body: "handoff work", nudge: false });
+      const { created } = await queue.handoff({ qitemId: source.qitemId, fromSession: PEER_SESSION, toSession: SEAT_SESSION });
+      await vi.waitFor(() => expect(queue.getById(created.qitemId)?.lastNudgeResult).toBe("verified"));
+      expect(send.mock.calls[0]).toEqual([SEAT_SESSION, expect.stringContaining(created.qitemId), expect.anything()]);
+    } else {
+      const deliver = makeWatchdogDeliver({ sessionTransport: { send }, wakeStandby: wake, outbox,
+        resolveParkedRows: ({ jobId, targetSession }) => queue.parkedRowsOwnedBy(jobId, targetSession) });
+      if (trigger === "standalone reminder") {
+        await deliver({ targetSession: SEAT_SESSION, message: "plain reminder" }, { jobId: "unattached", policy: "periodic-reminder" });
+        expect(resume).not.toHaveBeenCalled();
+        expect(tmux.respawnPane).not.toHaveBeenCalled();
+        return;
+      }
+      const row = await queue.create({ sourceSession: PEER_SESSION, destinationSession: SEAT_SESSION, body: "parked work", nudge: false });
+      queue.update({ qitemId: row.qitemId, actorSession: SEAT_SESSION, state: "blocked", wakeAfterSeconds: 5 });
+      const jobId = queue.getParkWakeStatus(row.qitemId)?.ref;
+      if (!jobId) throw new Error("fixture did not arm a park timer");
+      const jobs = new WatchdogJobsRepository(db);
+      const engine = new WatchdogPolicyEngine({ jobsRepo: jobs, historyLog: new WatchdogHistoryLog(db), eventBus, deliver,
+        onWakeAttempt: ({ jobId, deliveryStatus }) => queue.recordWatchdogWakeAttempt(jobId, deliveryStatus) });
+      expect(await engine.evaluate(jobs.getByIdOrThrow(jobId))).toMatchObject({ delivery: { status: "ok" } });
+      expect(queue.getParkWakeStatus(row.qitemId)).toMatchObject({ phase: "fired" });
+      expect(send.mock.calls[0]?.[1]).toContain(row.qitemId);
+    }
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(resume.mock.calls[0]?.slice(1, 4)).toEqual(["pi_session_file", SESSION_FILE, "./"]);
+    expect(sessionRegistry.getBindingForNode(implNodeId)?.tmuxPane).toBe("%1");
+    expect(tmux.createSession).not.toHaveBeenCalled();
+    expect(tmux.killSession).not.toHaveBeenCalled();
+  });
 
   it("resumes the seat's existing Pi conversation from its exact session file", async () => {
     sessionRegistry.updateResumeToken(implSessionId(), "pi_session_file", SESSION_FILE);
