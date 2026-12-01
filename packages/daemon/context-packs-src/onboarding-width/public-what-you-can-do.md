@@ -1440,10 +1440,9 @@ version, from checking the environment to a useful report to the OpenRig team.
   cached hook keeps that trust, as with any hook trusted in Codex; the trust covers that
   `CODEX_HOME`, so your own Codex sessions there load the plugin too, and its hooks do nothing
   outside an OpenRig seat; adding your own Codex hook can trigger a re-review of one OpenRig hook.
-  On 0.7.17 and 0.7.18, when a Codex seat's `config.toml` or `hooks.json` is a symbolic link, OpenRig
-  records its hook trust under the link's target, as in 0.7.14, and such a seat may be asked to review hooks
-  again. With a linked `config.toml`, OpenRig can also miss a setting stored for it that turns
-  OpenRig's hooks off, and set those hooks up anyway when it moves them into `hooks.json` (#3078).
+  When a Codex seat's `config.toml` or `hooks.json` is a symbolic link, its hooks may need review
+  again, and with a linked `config.toml` OpenRig can miss a setting that turns its hooks off. Review
+  hook prompts yourself (#3078).
   Since 0.7.15, when a new openrig-core changes one of those six hook declarations, the boot or
   launch that installs it renews OpenRig's approvals from its own record, in the daemon's Codex
   home at boot and in a seat's own Codex home at its launch, instead of stopping at Codex's review.
