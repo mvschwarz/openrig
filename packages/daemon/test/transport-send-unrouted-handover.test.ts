@@ -4,6 +4,8 @@ import type Database from "better-sqlite3";
 import type { SessionTransport } from "../src/domain/session-transport.js";
 import { transportRoutes } from "../src/routes/transport.js";
 import { createFullTestDb } from "./helpers/test-app.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
 
 // A person's own agent that hands its new team the goal with a plain, unsigned `rig send` gets a receipt saying the send
 // created no task and no return route, with the queue create that records the same goal as routed work. The trigger is
@@ -15,7 +17,17 @@ describe("an unsigned send to one team seat says it created no task or return ro
 
   const ROUTED = "rig queue create --destination dev-impl@my-team --return-route auto --summary \"<the goal in a sentence>\" --body-file <file>";
 
-  function post(opts: { sessions: Array<{ sessionName: string; rigName: string }>; result: Record<string, unknown>; sender?: string; text?: string }) {
+  // A bound terminal seat on the team's rig, as `send()` recognises one (terminal-seat.ts): its shell gets exact text, not work.
+  function seedTerminalSeat() {
+    const rigs = new RigRepository(db), sessions = new SessionRegistry(db);
+    const node = rigs.addNode(rigs.createRig("my-team").id, "shell", { runtime: "terminal" });
+    const session = sessions.registerSession(node.id, "shell@my-team");
+    sessions.updateStatus(session.id, "running");
+    sessions.updateBinding(node.id, { tmuxSession: "shell@my-team" });
+  }
+
+  function post(opts: { sessions: Array<{ sessionName: string; rigName: string }>; result: Record<string, unknown>; sender?: string; text?: string;
+    extra?: Record<string, unknown> }) {
     const transport = {
       resolveSessions: async () => ({ ok: true, sessions: opts.sessions.map(s => ({ ...s, nodeLogicalId: "dev.impl" })) }),
       send: async () => ({ ...opts.result }),
@@ -30,7 +42,7 @@ describe("an unsigned send to one team seat says it created no task or return ro
     return app.request("/api/transport/send", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(opts.sender ? { "X-OpenRig-Session": opts.sender } : {}) },
-      body: JSON.stringify({ session: opts.sessions[0]!.sessionName, text: opts.text ?? "Build the login page" }),
+      body: JSON.stringify({ session: opts.sessions[0]!.sessionName, text: opts.text ?? "Build the login page", ...opts.extra }),
     });
   }
   const team = [{ sessionName: "dev-impl@my-team", rigName: "my-team" }];
@@ -79,8 +91,27 @@ describe("an unsigned send to one team seat says it created no task or return ro
     expect(String(body.warning)).not.toContain("--return-route auto");
   });
 
-  it("keeps the existing notice for a terminal seat, which gets exact text rather than work", async () => {
-    const body = (await (await post({ sessions: team, result: { ...sent, envelopeOmitted: true } })).json()) as Record<string, unknown>;
+  // Whether the destination is a terminal seat is read from the destination, as send() reads it, not from the result: a raw
+  // send, --dangerously-interact or an MCP rig_send carries no exactText, so the result never says envelopeOmitted.
+  const shell = [{ sessionName: "shell@my-team", rigName: "my-team" }];
+  const shellSent = { ...sent, sessionName: "shell@my-team" };
+  it.each([
+    ["a send with exact text (the result says the envelope was left off)", { exactText: "ls" }, { envelopeOmitted: true }],
+    ["a raw send, or an MCP rig_send, which carries no exact text", {}, {}],
+    ["keys for a prompt (--dangerously-interact)", { dangerouslyInteract: true, reason: "answer the prompt" }, {}],
+  ])("keeps the existing notice for a terminal seat: %s", async (_name, extra, resultExtra) => {
+    seedTerminalSeat();
+    const body = (await (await post({ sessions: shell, result: { ...shellSent, ...resultExtra }, extra })).json()) as Record<string, unknown>;
+    expect(String(body.warning)).toMatch(/^Delivered without sender identity/);
+    expect(String(body.warning)).not.toContain("--return-route auto");
+  });
+
+  // Keys for a dialog and the bare Enter that submits staged text are aimed at the prompt, not a message the seat reads.
+  it.each([
+    ["keys for a prompt (--dangerously-interact)", { dangerouslyInteract: true, reason: "answer the prompt" }],
+    ["the bare Enter that submits staged text (submitOnly)", { submitOnly: true }],
+  ])("keeps the existing notice for an agent seat given %s", async (_name, extra) => {
+    const body = (await (await post({ sessions: team, result: sent, extra })).json()) as Record<string, unknown>;
     expect(String(body.warning)).toMatch(/^Delivered without sender identity/);
     expect(String(body.warning)).not.toContain("--return-route auto");
   });

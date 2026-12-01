@@ -11,6 +11,8 @@ import type { EventBus } from "../domain/event-bus.js";
 import { recordRefusal } from "../domain/refusal-trace.js";
 import type { QueueRepository, QueueDestinationAdvisory } from "../domain/queue-repository.js";
 import { wrapPaneEnvelope } from "../lib/pane-envelope.js";
+import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
+import { physicalSessionName } from "../domain/session-registry.js";
 
 // S2 (OPR.0.5.4.3) — the sender-side half of two-ended honesty: appended to any
 // unattributed delivery's success payload and surfaced by the CLI renderers.
@@ -302,11 +304,17 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // S2 (OPR.0.5.4.3) sender-side honesty: an unattributed delivery tells the sender, on the
     // success payload the CLI renderers surface, that the recipient cannot know who sent it.
     // Composes with any existing transport warning; attributed sends see no change and no nag.
-    // To one agent seat on a team, it says instead that the send created no task or return route, and how to record the
-    // same goal as routed work. The kernel's operator, a terminal seat and a fan-out keep the sign-it notice.
+    // To one agent seat on a team, a message says instead that the send created no task or return route, and how to record
+    // the same goal as routed work. The kernel's operator, a terminal seat (read from the destination as send() reads it:
+    // a raw or MCP send carries no exactText, so the result can't say), keys for a prompt, the bare Enter that submits
+    // staged text and a fan-out keep the sign-it notice.
     if (!derivedActor) {
       const only = resolved.sessions.length === 1 ? resolved.sessions[0]! : null;
-      const notice = only && only.rigName !== KERNEL_RIG && !result.envelopeOmitted
+      const message = !body.dangerouslyInteract && !body.submitOnly;
+      const terminal = (name: string) => {
+        try { return isBoundTerminalSeat(db, name) || isBoundTerminalSeat(db, physicalSessionName(db, name)); } catch { return true; }
+      };
+      const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
         ? unroutedHandoverNotice(only.sessionName) : UNKNOWN_SENDER_NOTICE;
       result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }
