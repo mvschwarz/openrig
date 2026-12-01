@@ -8,7 +8,7 @@ import type { Migration } from "../migrate.js";
 // source record only to pair a later sample with its own compaction without re-reading events on every sample.
 // A reading is NULL when unknown (never 0); each of before, after and window is unknown on its own.
 // Rows are small, one per compaction, kept indefinitely (nothing prunes them) and removed with their node.
-// Additive: a new table and two indexes; nothing existing changes.
+// Additive: a new table and three indexes; nothing existing changes.
 export const compactionReadingsSchema: Migration = {
   name: "205_compaction_readings.sql",
   sql: `
@@ -33,5 +33,9 @@ export const compactionReadingsSchema: Migration = {
       ON compaction_readings(node_id, event_seq) WHERE event_seq IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_compaction_readings_pi
       ON compaction_readings(pi_session_id, pi_entry_id) WHERE pi_session_id IS NOT NULL;
+    -- The pairing lookups (a sample's compaction, a report's previous and duplicate) go by node, source and time; the
+    -- two unique indexes above are partial and do not serve them.
+    CREATE INDEX IF NOT EXISTS idx_compaction_readings_node_observed
+      ON compaction_readings(node_id, source, observed_at);
   `,
 };

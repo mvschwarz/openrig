@@ -199,6 +199,16 @@ describe("observed compactions (#4219)", () => {
     expect(by.g2).toMatchObject({ count: 1, foreignCount: 1, unresolvedCount: 0 });
   });
 
+  it("the pairing lookups use the (node, source, time) index, not a scan of the readings", () => {
+    const plan = (sql: string, ...args: unknown[]) => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
+    const settle = plan(`SELECT id, generation, tokens_after FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'
+      AND julianday(observed_at) <= julianday(?) AND julianday(?) - julianday(observed_at) <= 0.25 ORDER BY julianday(observed_at) DESC, id DESC LIMIT 1`, nodeId, T0, T0);
+    const previous = plan(`SELECT observed_at FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'
+      AND julianday(observed_at) < julianday(?) ORDER BY julianday(observed_at) DESC LIMIT 1`, nodeId, T0);
+    const duplicate = plan(`SELECT 1 FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact' AND generation IS ? AND observed_at = ?`, nodeId, "g1", T0);
+    for (const p of [settle, previous, duplicate]) { expect(p).toContain("idx_compaction_readings_node_observed"); expect(p).not.toMatch(/SCAN compaction_readings/); }
+  });
+
   it("the current occupant is marked and first; a no-launch adoption keeps its count, a real launch separates it, a late predecessor report stays behind", () => {
     tenures([["g1", "initial"], ["g2", "adopt"]]);
     hook("SessionStart", "compact", T0, "g1"); // the hook still carries the launch-time generation after the adoption
