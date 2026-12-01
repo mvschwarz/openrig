@@ -372,6 +372,35 @@ describe("the identity recorder on a seat restarted in place (#3766)", () => {
     expect(f.row().resume_token).toBe(T);
   });
 
+  for (const via of ["waiter", "identity"] as const) {
+    it(`a hand relaunch seen by ${via === "waiter" ? "a waiter" : "an identity report"} that then waits on the lease loses to a restart that publishes meanwhile`, async () => {
+      const f = fixture();
+      f.restartInPlace();
+      f.relaunchByHand();
+      // The seat's lease is held, as a restart holds it, while the hand-started Claude's hook observes the relaunch.
+      let release!: () => void;
+      const lease = vi.spyOn(f.guard, "exclusive");
+      const held = f.guard.exclusive(f.node.id, () => new Promise<void>((resolve) => { release = resolve; }));
+      const answer = via === "waiter" ? f.waiter("arm", 510) : f.identity(520, T3, { source: "startup" });
+      await vi.waitFor(() => expect(lease).toHaveBeenCalledTimes(2));
+      // Under that lease the restart enters the fence, records its launch and publishes its replacement, 800.
+      f.sessions.enterLaunchFence(f.node.id, f.sessions.currentOccupantTenure(f.node.id)!.generationUuid);
+      f.bridge.retireArm(f.node.id);
+      f.sessions.recordResumeLaunch(f.session.id, T);
+      f.setRows([{ pid: 100, ppid: 1, pgid: 100, tpgid: 800, executableName: "bash", command: "-bash", startedAt: OLD_START },
+        claude(800, 100, `--resume ${T}`, FRESH_START, true), ...hook(810, 800), ...hook(820, 800)]);
+      f.sessions.recordResumeLaunchProcess(f.session.id, T, { pid: 800, startedAt: FRESH_START });
+      release();
+      await held;
+      expect(await answer).toMatchObject({ status: 409, body: { code: via === "waiter" ? "hook_bridge_retired_process" : "identity_retired_process" } });
+      // The restart's replacement keeps the seat, and its launch marker (its rotation proof to come) is kept.
+      expect(f.sessions.launchFence(f.node.id)).toMatchObject({ state: "required", process: { pid: 800, startedAt: FRESH_START } });
+      expect(f.row()).toMatchObject({ resume_token: T, resume_launch_token: T });
+      expect(await f.waiter("arm", 810)).toMatchObject({ status: 200, body: { ok: true } });
+      lease.mockRestore();
+    });
+  }
+
   it("a Claude that isn't the pane's foreground Claude is not taken for a hand relaunch", async () => {
     const f = fixture();
     f.restartInPlace();
