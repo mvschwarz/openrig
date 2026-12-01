@@ -1471,6 +1471,22 @@ describe("MCP Server", () => {
     await cleanup();
   });
 
+  it("an unseated rig_send returns the daemon's no-route advisory with the send's own result", async () => {
+    // No seat: the request carries no sender header, the case in which the daemon advises routed work for a team seat.
+    const postFn = vi.fn(async () => ({
+      status: 200,
+      data: { ok: true, sessionName: "team-unrouted", verified: false, submission: "unconfirmed", warning: "This message carries no sender identity, so team-unrouted has no way of knowing who sent it, and it created no queue task and no return route, so team-unrouted can't send its questions back to this conversation. If you're handing team-unrouted work, record the same goal as a queue task, which also signs it: `rig queue create --destination team-unrouted --return-route auto --summary \"<the goal in a sentence>\" --body-file <file>`." },
+    }));
+    await setup({ post: postFn });
+    const result = await mcpClient.callTool({ name: "rig_send", arguments: { session: "team-unrouted", text: "Build the login page" } });
+    expect(postFn.mock.calls[0]?.[2]).toBeUndefined();
+    expect(result.isError).toBeUndefined();
+    const parsed = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+    expect(parsed.submission).toBe("unconfirmed");
+    expect(parsed.warning).toContain("rig queue create --destination team-unrouted --return-route auto");
+    await cleanup();
+  });
+
   it("rig_send with waitForIdleSeconds extends request timeout", async () => {
     // A seated server: with no seat the text would open with the unknown-sender note.
     vi.stubEnv("OPENRIG_SESSION_NAME", "desk@my-rig");
