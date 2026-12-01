@@ -84,6 +84,8 @@ function currentSession(db: Database.Database, nodeId: string): string | null {
   return row?.session_name ?? null;
 }
 
+/** `queued_sent_at` and `pickup_sent_at` say a stage is reported, which isn't always that its note was sent: a stage the
+ *  item had already passed when its turn came is marked with no note. */
 interface Receipt {
   local_qitem_id: string; binding_id: string; hub_qitem_id: string; queued_sent_at: string | null; pickup_sent_at: string | null;
   settled_at: string | null; outcome: string | null;
@@ -418,16 +420,22 @@ async function reportBack(deps: NetworkConnectorDeps, binding: NetworkBinding, h
         await unknown("This item's local record is gone, so whether it ran is unknown. It won't be run again.");
         continue;
       }
+      const end = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
+      // A stage note goes out only while it's still true: an item already picked up here gets no "Not picked up yet",
+      // and one that already ended goes straight to its result. Under a backlog those notes reached the hub minutes late,
+      // with the result, and were two of a result's five hub calls. A stage passed this way counts as reported.
+      const ended = !end || FINAL.has(end.state);
       if (!receipt.queued_sent_at) {
-        await hub.note(receipt.hub_qitem_id, "Queued for the connected local seat. Not picked up yet.");
+        if (!local.claimedAt && !ended) await hub.note(receipt.hub_qitem_id, "Queued for the connected local seat. Not picked up yet.");
         mark("queued_sent_at", receipt);
       }
       if (!receipt.pickup_sent_at && local.claimedAt) {
-        await hub.note(receipt.hub_qitem_id, `Picked up by the local seat at ${local.claimedAt}.`);
+        if (!ended) {
+          await hub.note(receipt.hub_qitem_id, `Picked up by the local seat at ${local.claimedAt}.`);
+          result.pickupsSent++;
+        }
         mark("pickup_sent_at", receipt);
-        result.pickupsSent++;
       }
-      const end = local.state === "handed-off" ? finalItem(deps.queueRepo, local) : local;
       if (!end) {
         await unknown("This item was handed on here without one successor, so its outcome is unknown. It won't be run again.");
         continue;

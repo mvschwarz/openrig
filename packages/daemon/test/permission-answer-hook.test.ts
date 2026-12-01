@@ -97,9 +97,13 @@ describe("the permission-answer hook", () => {
     ["the daemon refuses the submit", { status: 409, data: { ok: false, code: "stale_generation" } }],
     ["the daemon permits by default (a runner's rule)", { status: 200, data: { ok: true, state: "permitted", optionId: "allow" } }],
   ])("returns no decision when %s", async (_case, submit) => {
-    const d = daemon(submit as Answer);
+    const d = daemon(submit as Answer, [{ status: 404, data: { ok: false, code: "not_found" } }]);
     expect(await hook.answerPermission({ ...d.opts, input: INPUT })).toMatchObject({ output: null });
-    expect(d.calls).toHaveLength(1);
+    expect(d.calls).toHaveLength(submit === null ? 2 : 1);
+    if (submit === null) {
+      expect(d.calls[1]).toMatchObject({ method: "GET", body: null });
+      expect(d.calls[1]!.route).toMatch(/^\/api\/activity\/permission-requests\/qitem-runner-permission-[a-f0-9]{24}$/);
+    }
   });
 
   // claude10 (21:55Z, 22:22Z): the person answered a prompt still open on the seat's screen after the hook's five-minute

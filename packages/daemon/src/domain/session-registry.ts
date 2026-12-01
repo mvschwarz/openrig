@@ -8,6 +8,7 @@ import type { Session, Binding } from "./types.js";
 import { boundSessionNameProblem, validateSessionName } from "./session-name.js";
 import { formatWatchdogRegistrationError } from "./watchdog-auto-registration.js";
 import type { ClaudeLaunchedProcess, ClaudeResumeRotation } from "./native-process-lineage.js";
+import { reusedStatement } from "../db/reused-statement.js";
 
 // GHOST-STAGE atom-B (P12 3548d8eb) — the occupant-generation tenure.
 export type OccupantKind = "initial" | "handover" | "adopt" | "fresh";
@@ -123,30 +124,35 @@ export interface CurrentSessionAddress {
   logicalId: string; rigName: string;
 }
 
-/** Explicit node/binding join: never reverse-parse a flattened team address.
- * Physical names win over derived names. Archived/historical bindings cannot
- * advertise a new alias, and two current matches never pick an arbitrary seat. */
-export function resolveCurrentSessionAddress(db: Database.Database, address: string): CurrentSessionAddress | null {
-  const current = `SELECT r.name, r.archived_at, n.id AS nodeId, n.logical_id AS logicalId,
+const CURRENT_SESSION = `SELECT r.name, r.archived_at, n.id AS nodeId, n.logical_id AS logicalId,
       s.id AS sessionId, s.session_name AS sessionName, s.status,
       replace(n.logical_id, '.', '-') || '@' || r.name AS senderAddress
     FROM nodes n JOIN rigs r ON r.id=n.rig_id
     JOIN bindings b ON b.node_id=n.id AND b.tmux_session IS NOT NULL
     CROSS JOIN sessions s ON s.node_id=n.id AND s.session_name=b.tmux_session
       AND s.id=(SELECT id FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1)`;
-  // Inventory passes physical names for every seat. The OR with a derived alias
-  // made each lookup walk all nodes (or all historical sessions). Seek the exact
-  // name first; only an absent active exact match needs the alias walk. Keep this
-  // in one statement so both alternatives observe the same database snapshot.
-  const rows = db.prepare(`WITH exact AS MATERIALIZED (
-      ${current} WHERE b.tmux_session=? AND r.archived_at IS NULL
-        AND COALESCE(s.status, '') NOT IN ('superseded', 'detached', 'exited')
-    ) SELECT * FROM exact
+const EXACT_CURRENT_SESSION = `${CURRENT_SESSION} WHERE b.tmux_session=? AND r.archived_at IS NULL
+        AND COALESCE(s.status, '') NOT IN ('superseded', 'detached', 'exited')`;
+const DERIVED_CURRENT_SESSION = `${CURRENT_SESSION}
+    WHERE replace(n.logical_id, '.', '-') || '@' || r.name=?`;
+type CurrentSessionRow = CurrentSessionAddress & { name: string; archived_at?: string | null; status: string };
+
+// Inventory passes physical names for every seat. The OR with a derived alias made each lookup walk all nodes (or all
+// historical sessions). Seek the exact name first; only an absent active exact match needs the alias walk. It stays one
+// statement, so both alternatives observe the same database snapshot without a transaction: the lookup runs inside
+// callers that are iterating a cursor, where better-sqlite3 refuses a BEGIN, and on read models that offer only
+// prepare. `exact` isn't materialized, because building that table on every call was most of the old statement's cost,
+// and the statement is reused instead of compiled each time.
+const CURRENT_SESSION_ROWS = `WITH exact AS NOT MATERIALIZED (${EXACT_CURRENT_SESSION})
+    SELECT * FROM exact
     UNION ALL
-    ${current}
-    WHERE replace(n.logical_id, '.', '-') || '@' || r.name=?
-      AND NOT EXISTS (SELECT 1 FROM exact)`)
-    .all(address, address) as Array<CurrentSessionAddress & { name: string; archived_at?: string | null; status: string }>;
+    ${DERIVED_CURRENT_SESSION} AND NOT EXISTS (SELECT 1 FROM exact)`;
+
+/** Explicit node/binding join: never reverse-parse a flattened team address.
+ * Physical names win over derived names. Archived/historical bindings cannot
+ * advertise a new alias, and two current matches never pick an arbitrary seat. */
+export function resolveCurrentSessionAddress(db: Database.Database, address: string): CurrentSessionAddress | null {
+  const rows = reusedStatement(db, CURRENT_SESSION_ROWS).all(address, address) as CurrentSessionRow[];
   const active = rows.filter(row => row.archived_at == null && !['superseded', 'detached', 'exited'].includes(row.status));
   const exact = active.filter(row => row.sessionName === address);
   // A derived address cannot take another seat's saved spelling. The same seat
@@ -158,13 +164,29 @@ export function resolveCurrentSessionAddress(db: Database.Database, address: str
     senderAddress: row.senderAddress, logicalId: row.logicalId, rigName: row.name };
 }
 
+/** A read pass over many seats asks for the same addresses several times: `rig ps` asks per seat for its hooks and
+ *  again for its provider-failure record, and per queue destination. Inside this, each address resolves once and the
+ *  later asks get that answer. The pass is synchronous, so nothing this daemon writes lands inside it (as the waiting
+ *  view's per-listing table checks), and the answers go when it ends: none outlives the read that made it. */
+const addressPasses = new WeakMap<Database.Database, Map<string, string>>();
+export function withEachAddressResolvedOnce<T>(db: Database.Database, read: () => T): T {
+  if (addressPasses.has(db)) return read();
+  addressPasses.set(db, new Map());
+  try { return read(); } finally { addressPasses.delete(db); }
+}
+
 /** Resolve live routing to the current physical tmux session. Historical readers
  * use savedSessionName instead so reconnecting does not redirect saved context. */
 export function physicalSessionName(db: Database.Database, address: string): string {
   if (!address.includes("@")) return address;
+  const pass = addressPasses.get(db);
+  const known = pass?.get(address);
+  if (known !== undefined) return known;
   // A curated/legacy read model with no binding table has no aliases to resolve.
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bindings'").get()) return address;
-  return resolveCurrentSessionAddress(db, address)?.sessionName ?? address;
+  const physical = reusedStatement(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bindings'").get()
+    ? resolveCurrentSessionAddress(db, address)?.sessionName ?? address : address;
+  pass?.set(address, physical);
+  return physical;
 }
 
 /** Only this predecessor may be omitted when selecting a same-seat successor.
@@ -180,7 +202,7 @@ export function isStoppedSeatPredecessor(
 /** Stopped/archived generations of the same rig/logical seat are its own history;
  * every other saved owner still reserves the spelling, including archived ones. */
 export function hasOtherSeatHistory(db: Database.Database, address: string, nodeId: string): boolean {
-  const owners = db.prepare(`SELECT r.*, n.logical_id AS logicalId,
+  const owners = reusedStatement(db, `SELECT r.*, n.logical_id AS logicalId,
       target.logical_id AS targetLogicalId, target_rig.name AS targetRigName,
       (SELECT status FROM sessions WHERE node_id=n.id ORDER BY id DESC LIMIT 1) AS latestStatus
     FROM sessions s JOIN nodes n ON n.id=s.node_id JOIN rigs r ON r.id=n.rig_id
@@ -310,9 +332,9 @@ export class SessionRegistry {
     const id = ulid();
     this.db
       .prepare(
-        "INSERT INTO sessions (id, node_id, session_name) VALUES (?, ?, ?)"
+        "INSERT INTO sessions (id, node_id, session_name, restore_policy) VALUES (?, ?, ?, COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
       )
-      .run(id, nodeId, sessionName);
+      .run(id, nodeId, sessionName, nodeId);
     this.recordLaunchedCwd(id, opts?.launchedCwd);
     this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
@@ -338,9 +360,9 @@ export class SessionRegistry {
     const id = ulid();
     this.db
       .prepare(
-        "INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status) VALUES (?, ?, ?, 'running', 'claimed', 'ready')"
+        "INSERT INTO sessions (id, node_id, session_name, status, origin, startup_status, restore_policy) VALUES (?, ?, ?, 'running', 'claimed', 'ready', COALESCE((SELECT restore_policy FROM nodes WHERE id = ?), 'resume_if_possible'))"
       )
-      .run(id, nodeId, sessionName);
+      .run(id, nodeId, sessionName, nodeId);
     this.mintOccupantTenureBestEffort(nodeId, kind, reservedGeneration); // atom-B: mint this occupant generation
     this.observeWatchdogRegistration(nodeId, sessionName, kind);
     try { new ActivityGrantStore(this.db).reconcileBinding(nodeId); }
@@ -559,11 +581,15 @@ export class SessionRegistry {
   /** #2940: put back the request this attempt replaced, only while the row still carries this attempt and is still
    *  live or detached (running, idle, unknown or detached: a detached row tmux shows again can be stopped too). An older
    *  or concurrent stop recorded its own attempt and is left alone, a confirmed stop (exited) is kept, and a replacement
-   *  session is another row. Returns whether the row changed. */
-  revertStopRequest(sessionId: string, attemptId: string, prev: { flag: number; attempt: string | null }): boolean {
+   *  session is another row. With `retryable` (a seat pool's own stop), the request goes back whatever the row's status,
+   *  an already exited one included, while the row still carries this attempt: that stop changed nothing, so it stays
+   *  retryable, and a confirmation or another stop would have replaced the attempt. Returns whether the row changed. */
+  revertStopRequest(
+    sessionId: string, attemptId: string, prev: { flag: number; attempt: string | null }, opts?: { retryable?: boolean },
+  ): boolean {
     return this.db.prepare(
-      "UPDATE sessions SET intentionally_stopped = ?, stop_attempt = ? WHERE id = ? AND stop_attempt = ? AND status IN ('running', 'idle', 'unknown', 'detached')",
-    ).run(prev.flag, prev.attempt, sessionId, attemptId).changes > 0;
+      "UPDATE sessions SET intentionally_stopped = ?, stop_attempt = ? WHERE id = ? AND stop_attempt = ? AND (? = 1 OR status IN ('running', 'idle', 'unknown', 'detached'))",
+    ).run(prev.flag, prev.attempt, sessionId, attemptId, opts?.retryable ? 1 : 0).changes > 0;
   }
 
   /** A supported stop is distinct from an observed exit: this confirms one (status exited, request kept). Only a new

@@ -61,6 +61,9 @@ for (const key of [
 // A suite run from a Rex block must not make the CLI and TUI pick Rex, or reach the person's Rex server.
 for (const key of ["REX_SESSION", "REX_BLOCK", "REX_SERVER", "REX_BIN_DIR", "REX_CLIENT"]) delete process.env[key];
 if (process.env["TERM_PROGRAM"] === "rex") delete process.env["TERM_PROGRAM"];
+// Likewise, an Orca terminal running the suite is not a test fixture's placement target.
+for (const key of ["ORCA_TERMINAL_HANDLE", "ORCA_WORKSPACE_ID", "ORCA_WORKTREE_ID"]) delete process.env[key];
+if (process.env["TERM_PROGRAM"]?.toLowerCase() === "orca") delete process.env["TERM_PROGRAM"];
 
 // (2) FORCE a fixture-scoped home — BEFORE importing openrig-compat (whose
 // OPENRIG_HOME const is eager). Node builtins above do not load it; the dynamic
@@ -113,10 +116,24 @@ const fixtureHome =
 if (createdHome) {
   const home = createdHome;
   const tmp = createdTmp;
+  // What of the worker TMPDIR to remove: all of it, unless a test retained a folder in it (a scenario scaffold whose
+  // daemon isn't confirmed gone). Then that folder stays and the rest goes. A retained folder is registered on
+  // `process`, which outlasts a test file's module registry and needs no disk, and marked `.openrig-retained`.
+  const registered = () =>
+    [...((process as unknown as Record<symbol, Set<string> | undefined>)[Symbol.for("openrig.test.retained-roots")] ?? [])];
+  const disposable = (dir: string) => {
+    const isKept = (entry: string) => fs.existsSync(path.join(entry, ".openrig-retained"))
+      || registered().some((root) => root === entry || root.startsWith(entry + path.sep));
+    try {
+      const entries = fs.readdirSync(dir).map((entry) => path.join(dir, entry));
+      const others = entries.filter((entry) => !isKept(entry));
+      return others.length === entries.length ? [dir] : others;
+    } catch { return registered().length ? [] : [dir]; }
+  };
   const remove = () => {
     if (!fs.existsSync(path.join(home, ".openrig-fixture"))) return;
     // A failed removal (busy, permissions) must not turn a signal or a clean exit into a crash.
-    for (const dir of [home, `${home}-user-home`, ...(tmp ? [tmp] : [])]) {
+    for (const dir of [home, `${home}-user-home`, ...(tmp ? disposable(tmp) : [])]) {
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* leave it: the worker is ending */ }
     }
   };

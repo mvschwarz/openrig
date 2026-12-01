@@ -7,7 +7,7 @@ import { daemonFetch, SandboxProxyError } from "./daemon-transport.js";
 import { blockedConnectionGuidance, daemonMayAnswer, isBlockedConnectionCode } from "./daemon-reachability.js";
 export { daemonMayAnswer } from "./daemon-reachability.js";
 import { observeStartReservation, type DaemonStartLock, type ReservationMark } from "./daemon-start-lock.js";
-import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
+import { DAEMON_START_READINESS_WAIT_MS as STARTUP_READINESS_DEADLINE_MS, DAEMON_START_PROBE_TIMEOUT_MS as STARTUP_PROBE_TIMEOUT_MS, DAEMON_STOP_WAIT_MS, DAEMON_SHUTDOWN_RECEIPT, DAEMON_STATE_BY_LAUNCHER_ENV, occupiedPortGuidance, type DaemonShutdownReceipt } from "@openrig/daemon/daemon-shutdown";
 import { ConfigStore } from "./config-store.js";
 import { OPENRIG_HOME, LEGACY_RIGGED_HOME, readOpenRigEnv, readOpenRigUrl } from "./openrig-compat.js";
 // Types only: the module itself (with the daemon's yaml-reading system world) is imported where an
@@ -17,6 +17,7 @@ import type {
   InitWorkspaceResult,
   ManagedPathKind,
 } from "@openrig/daemon/instance-initialization";
+import { resolveBearerChecks, resolveBindPlan, type BearerChecks } from "@openrig/daemon/bind-plan";
 
 export interface DaemonState {
   pid: number;
@@ -28,6 +29,49 @@ export interface DaemonState {
    *  in another namespace cannot tell a missing pid from an invisible one, nor map the number.
    *  Absent on older records. */
   pidNamespace?: string;
+  /** #4181: what each bearer check had in the environment the daemon started with, never a token. Absent on older
+   *  records. */
+  bearerChecks?: BearerChecks;
+}
+
+/** #4181: a daemon's bearer checks as status reports them: `unknown` where no record of them describes that daemon. */
+export interface DaemonBearerChecks {
+  operator: BearerChecks["operator"] | "unknown";
+  terminal: BearerChecks["terminal"] | "unknown";
+}
+
+const UNKNOWN_BEARER_CHECKS: DaemonBearerChecks = { operator: "unknown", terminal: "unknown" };
+
+/** The recorded bearer checks, when a record (daemon.json or a start reservation) holds a well-formed pair. */
+function readBearerChecks(value: unknown): BearerChecks | undefined {
+  const checks = value as Partial<Record<keyof BearerChecks, unknown>> | null | undefined;
+  if (!checks || typeof checks !== "object") return undefined;
+  const { operator, terminal } = checks;
+  if (operator !== "configured" && operator !== "empty" && operator !== "absent") return undefined;
+  if (terminal !== "configured" && terminal !== "operator" && terminal !== "absent") return undefined;
+  return { operator, terminal };
+}
+
+/** A record's bearer checks describe the daemon status shows only when its /healthz named the record's PID. */
+function describedBearerChecks(state: DaemonState, healthPid: number | undefined): Pick<DaemonStatus, "bearerChecks"> {
+  const recorded = readBearerChecks(state.bearerChecks);
+  return recorded && healthPid === state.pid ? { bearerChecks: recorded } : {};
+}
+
+/** What a renderer shows: `unknown` wherever status has no record of them for the daemon it describes. */
+export function statusBearerChecks(status: DaemonStatus): DaemonBearerChecks {
+  return status.bearerChecks ?? UNKNOWN_BEARER_CHECKS;
+}
+
+/** One phrase for `rig daemon start` and `rig daemon status`, such as "operator configured, terminal not configured". */
+export function bearerChecksPhrase(checks: DaemonBearerChecks | undefined): string {
+  const { operator, terminal } = checks ?? UNKNOWN_BEARER_CHECKS;
+  if (operator === "unknown" || terminal === "unknown") return "unknown (no daemon.json record of them is confirmed for this daemon)";
+  const word = (state: DaemonBearerChecks["operator"] | DaemonBearerChecks["terminal"]): string =>
+    state === "absent" ? "not configured" : state === "operator" ? "uses the operator token"
+      : state === "empty" ? "set to an empty value" : state;
+  const open = operator === "absent" || terminal === "absent" ? " (a check with no token lets its routes' requests through this check)" : "";
+  return `operator ${word(operator)}, terminal ${word(terminal)}${open}`;
 }
 
 /** What a start that finished an earlier, pending start did, each part on its own (none of them is a health verdict). */
@@ -116,6 +160,9 @@ export interface DaemonStatus {
   /** T2 — a refused listener under a live start reservation (daemon-start.lock): a launch is in
    *  progress and not listening yet. `pid` is the live launcher (else child) PID; `since` its start. */
   startPending?: { pid: number; since?: string };
+  /** #4181: what each bearer check had when this daemon started, from its daemon.json, present only when /healthz named
+   *  that record's PID. Absent is unknown (`statusBearerChecks`), never "not configured". */
+  bearerChecks?: BearerChecks;
 }
 
 /** "unknown": the process may exist but this shell can neither signal nor inspect it. */
@@ -657,6 +704,8 @@ export function buildDaemonEnv(
 
   // Explicit OPENRIG_* overrides — always win over inherited values
   env["OPENRIG_PORT"] = String(opts.port);
+  // This launcher publishes daemon.json once it has verified the child ready, so the child doesn't publish its own (#4101).
+  env[DAEMON_STATE_BY_LAUNCHER_ENV] = "1";
   if (opts.host !== undefined) {
     // S20 — DECLARED intent exports the dedicated bind surface plus a COHERENT routing
     // value (seats/consumers route where the daemon actually binds).
@@ -682,6 +731,13 @@ export function buildDaemonEnv(
   }
 
   return env;
+}
+
+/** #4181: what each bearer check of a daemon started with `env` has, by the derivation the daemon itself applies to it:
+ *  its bind host from OPENRIG_BIND_HOST, as the daemon's bind plan reads it. */
+export async function daemonBearerChecks(env: Record<string, string>): Promise<BearerChecks> {
+  const plan = resolveBindPlan({ bindHostEnv: env["OPENRIG_BIND_HOST"], routingHostEnv: undefined, tailscaleIp: null });
+  return (await resolveBearerChecks(env, plan.mode === "explicit" ? plan.hosts[0] : undefined)).checks;
 }
 
 // ── OPR.0.5.5.20 — bind-intent provenance + the listener adoption gate (S20 RED: unwired) ──
@@ -979,23 +1035,27 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     throw new Error(`OpenRig instance initialization blocked: ${formatInstanceInitializationConflicts(initialization)}`);
   }
 
+  const daemonEnv = buildDaemonEnv(process.env as Record<string, string>, {
+    port,
+    host: explicitHost,
+    db,
+    transcriptsEnabled: opts.transcriptsEnabled,
+    transcriptsPath: opts.transcriptsPath,
+    transcriptsLines: opts.transcriptsLines,
+    transcriptsPollIntervalSeconds: opts.transcriptsPollIntervalSeconds,
+    skipKernelBoot: opts.skipKernelBoot,
+    allowDbConflict: opts.allowDbConflict,
+  });
+  // #4181: from the environment the child gets, so the record says what this daemon has, whatever a later command's is.
+  const bearerChecks = await daemonBearerChecks(daemonEnv);
+
   const logOffset = deps.fileSize?.(LOG_FILE) ?? Buffer.byteLength(deps.readFile(LOG_FILE) ?? "");
   const logFd = deps.openForAppend(LOG_FILE);
 
   let child: ChildProcess;
   try {
     child = deps.spawn(process.execPath, [daemonEntry], {
-    env: buildDaemonEnv(process.env as Record<string, string>, {
-      port,
-      host: explicitHost,
-      db,
-      transcriptsEnabled: opts.transcriptsEnabled,
-      transcriptsPath: opts.transcriptsPath,
-      transcriptsLines: opts.transcriptsLines,
-      transcriptsPollIntervalSeconds: opts.transcriptsPollIntervalSeconds,
-      skipKernelBoot: opts.skipKernelBoot,
-      allowDbConflict: opts.allowDbConflict,
-    }),
+    env: daemonEnv,
     stdio: ["ignore", logFd, logFd],
     detached: true,
     });
@@ -1040,7 +1100,7 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
 
   try {
     assertChild();
-    lock.recordChild(pid!, { startToken: deps.processStartToken?.(pid!), pidNamespace: deps.pidNamespace?.(), host: probeHost, port, db });
+    lock.recordChild(pid!, { startToken: deps.processStartToken?.(pid!), pidNamespace: deps.pidNamespace?.(), host: probeHost, port, db, bearerChecks });
     const { healthy, databaseWarnings, lastProbe, unverified } = await awaitOwnedReadiness({
       deps, pid: pid!, port, probeHost, waitMs: readinessWaitMs, assertChild, failed,
       childFailed: () => childFailure !== undefined,
@@ -1066,7 +1126,7 @@ async function startOwnedDaemon(opts: StartOptions, deps: LifecycleDeps, lock: D
     assertChild();
     if (!deps.isProcessAlive(pid!)) throw new Error(`Daemon child ${pid} liveness could not be confirmed; state not published`);
     const namespace = deps.pidNamespace?.();
-    const state: DaemonState = { pid: pid!, port, host: probeHost, db, startedAt: new Date().toISOString(), ...(namespace && namespace !== "host" ? { pidNamespace: namespace } : {}) };
+    const state: DaemonState = { pid: pid!, port, host: probeHost, db, startedAt: new Date().toISOString(), ...(namespace && namespace !== "host" ? { pidNamespace: namespace } : {}), bearerChecks };
     try {
       deps.writeFile(STATE_FILE, JSON.stringify(state, null, 2));
       assertChild();
@@ -1153,6 +1213,8 @@ interface StartReservation {
   raw: string; launcherPid: number; bootId?: string; childPid: number;
   startToken?: string; pidNamespace?: string; endpoint?: string;
   host?: string; port?: number; db?: string;
+  /** #4181: the child's bearer checks, as its launcher recorded them. Absent on reservations an older CLI wrote. */
+  bearerChecks?: BearerChecks;
   /** #3637: a stop recorded on it that it was stopping the child, or kept the reservation after that stop. */
   retained: boolean;
 }
@@ -1181,6 +1243,7 @@ function readStartReservation(deps: LifecycleDeps, file: string): StartReservati
   const host = text(child.host);
   const port = Number.isSafeInteger(child.port) && (child.port as number) > 0 && (child.port as number) <= 65535
     ? child.port as number : undefined;
+  const bearerChecks = readBearerChecks(child.bearerChecks);
   let endpoint: string | undefined;
   try {
     endpoint = host && port ? new URL(`http://${formatDaemonHostForUrl(host)}:${port}`).origin : undefined;
@@ -1190,7 +1253,7 @@ function readStartReservation(deps: LifecycleDeps, file: string): StartReservati
   return {
     raw, launcherPid: head.launcherPid, bootId: text(head.bootId), childPid: child.childPid,
     startToken: text(child.startToken), pidNamespace: text(child.pidNamespace), endpoint,
-    host, port, db: text(child.db), retained: lines.length > 2,
+    host, port, db: text(child.db), ...(bearerChecks ? { bearerChecks } : {}), retained: lines.length > 2,
   };
 }
 
@@ -1331,6 +1394,8 @@ async function finishPendingStart(opts: StartOptions, deps: LifecycleDeps): Prom
     const state: DaemonState = {
       pid: r.childPid, port: r.port!, host: r.host!, db: db!, startedAt: new Date().toISOString(),
       ...(r.pidNamespace !== "host" ? { pidNamespace: r.pidNamespace } : {}),
+      // #4181: the checks that launch recorded for its child, never this start's own environment.
+      ...(r.bearerChecks ? { bearerChecks: r.bearerChecks } : {}),
     };
     try {
       deps.writeFile(STATE_FILE, JSON.stringify(state, null, 2));
@@ -1844,7 +1909,8 @@ export async function getDaemonStatus(
     try {
       const res = await probeHealthzWithSettle(deps, `http://${formatDaemonHostForUrl(host)}:${state.port}/healthz`);
       const ev = await readHealthEvidence(res);
-      return { state: "running", port: state.port, host, pid: state.pid, healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop, ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}) };
+      return { state: "running", port: state.port, host, pid: state.pid, healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop, ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}),
+        ...describedBearerChecks(state, ev.pid) };
     } catch (err) {
       // 1ae863d2: refusal = positive down; anything else (timeout/wedged/blocked) = unverified.
       // T2: unless a live start reservation says a launch is in progress.
@@ -1866,6 +1932,7 @@ export async function getDaemonStatus(
   let terminals: DaemonTerminalsEvidence | undefined;
   let backgroundWork: DaemonStatus["backgroundWork"];
   let probeFailure: Pick<DaemonStatus, "probeErrorCode"> = {};
+  let bearerChecks: Pick<DaemonStatus, "bearerChecks"> = {};
   try {
     const res = await probeHealthzWithSettle(deps, `http://${formatDaemonHostForUrl(host)}:${state.port}/healthz`);
     const ev = await readHealthEvidence(res);
@@ -1875,6 +1942,7 @@ export async function getDaemonStatus(
     databaseWarnings = ev.databaseWarnings;
     terminals = ev.terminals;
     backgroundWork = ev.backgroundWork;
+    bearerChecks = describedBearerChecks(state, ev.pid);
   } catch (err) {
     if (err instanceof SandboxProxyError) {
       return { state: "unverified", port: state.port, host, pid: state.pid, ...probeErrorCodeOf(err) };
@@ -1888,7 +1956,7 @@ export async function getDaemonStatus(
 
   // pid alive = running (state file preserved either way)
   return { state: "running", port: state.port, host, pid: state.pid, healthy, reason, eventLoop, ...(databaseWarnings ? { databaseWarnings } : {}),
-    ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}), ...probeFailure };
+    ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}), ...probeFailure, ...bearerChecks };
 }
 
 /** #275 — keep the OS code of a failed health probe (absent for a timeout). */
@@ -1930,16 +1998,19 @@ function readDatabaseWarnings(value: unknown): string[] {
 async function readHealthEvidence(
   res: { ok: boolean; json?: () => Promise<unknown> },
 ): Promise<{ healthy: boolean; reason?: DaemonStatus["reason"]; eventLoop?: DaemonEventLoopEvidence; databaseWarnings?: string[];
-  terminals?: DaemonTerminalsEvidence; backgroundWork?: DaemonStatus["backgroundWork"] }> {
+  terminals?: DaemonTerminalsEvidence; backgroundWork?: DaemonStatus["backgroundWork"]; pid?: number }> {
   if (!res.ok) return { healthy: false };
   if (!res.json) return { healthy: true };
   try {
-    const body = (await res.json()) as { eventLoop?: Partial<DaemonEventLoopEvidence>; databaseWarnings?: unknown; terminals?: unknown; backgroundWork?: unknown } | null;
+    const body = (await res.json()) as { eventLoop?: Partial<DaemonEventLoopEvidence>; databaseWarnings?: unknown; terminals?: unknown; backgroundWork?: unknown; pid?: unknown } | null;
     const warnings = readDatabaseWarnings(body?.databaseWarnings);
     const terminals = readTerminalsEvidence(body?.terminals);
     // #3315: the terminals ride along and never change `healthy`: the daemon up and its terminals reachable are two facts.
     const backgroundWork = readBackgroundWork(body?.backgroundWork);
-    const context = { ...(warnings.length ? { databaseWarnings: warnings } : {}), ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}) };
+    // #4181: the PID that answered, which a record's bearer checks must name to describe this daemon.
+    const pid = typeof body?.pid === "number" ? body.pid : undefined;
+    const context = { ...(warnings.length ? { databaseWarnings: warnings } : {}), ...(terminals ? { terminals } : {}), ...(backgroundWork ? { backgroundWork } : {}),
+      ...(pid !== undefined ? { pid } : {}) };
     const el = body?.eventLoop;
     if (el && typeof el.healthy === "boolean" && typeof el.lagMeanMs === "number") {
       const eventLoop: DaemonEventLoopEvidence = {

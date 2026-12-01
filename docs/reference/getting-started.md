@@ -94,8 +94,21 @@ paths must appear in the output. It starts from the PATH an app starts with on L
 to it; a login shell started from this terminal would also find what this terminal's PATH already has. Use Codex's tool
 shell for this check if it differs from Bash. For `rig`, `rig doctor`'s `rig_login_shell` row below is the same check.
 `rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
-an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. A warning there gives the line for
-your shell and the `OPENRIG_RIG_BIN` alternative; restart the app after the change.
+an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. When none of `OPENRIG_RIG_BIN`, the
+app's PATH, the project's own install and a login shell finds it, the openrig plugin runs the `rig` OpenRig's daemon
+recorded in OpenRig's home (the one the app uses) when it last started, so starting the daemon
+with the `rig` you installed (`rig daemon start`, after `rig daemon stop` if one is already running) is enough. The app
+reads that home from the environment it starts with (`OPENRIG_HOME`, else `~/.openrig`): if your terminal sets
+`OPENRIG_HOME` and the app doesn't, set the same `OPENRIG_HOME` in the environment the app starts with, so the app and
+the daemon use one home. An install from before this record doesn't write it however often its daemon restarts: update
+that same install where it is, then stop and start its daemon, or use `OPENRIG_RIG_BIN`. For an npm global install (its
+`rig` in a `bin` folder whose parent holds `lib/node_modules/@openrig/cli`), run
+`npm install -g --prefix <that parent folder> @openrig/cli`, so the update replaces that copy instead of adding one
+(`npm prefix -g` prints where npm installs now, which needn't be that folder). For an install in a project's
+`node_modules`, update that project's dependency with its own package manager; for any other install, use its own way
+of updating. A warning there gives the daemon step, the line for your
+shell and the `OPENRIG_RIG_BIN` alternative. Then reconnect the plugin's server where the app has `/mcp` (openrig,
+Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
@@ -198,15 +211,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.25` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.26` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -220,6 +233,11 @@ A Claude Code session that was already running doesn't see a skills folder creat
 project's `.claude/skills` that this command adds nor the `~/.claude/skills` the daemon fills on its first start. In
 that session, type `/reload-skills` (Claude Code 2.1.152 or later), or start a new one, before `/rigs`.
 
+**Agents: if you ran that command yourself, in the session that's running now,** your skill tool may not list the
+skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the command just wrote (it prints the
+folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
+install, the OpenRig view and the handoff to the operator, so adding it isn't the last setup step: it's the first.
+
 The Claude Code and Codex lines are the pinned, per-agent forms used on the [rigs pages](https://openrig.dev/rigs).
 You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 
@@ -227,11 +245,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.25/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.26/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.25/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.26/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -1153,15 +1171,131 @@ same). **r** reads actual state again; **d** expands details.
 
 ## Run the daemon under a supervisor
 
-A supervisor such as launchd or systemd keeps the daemon running. These are the
-facts it needs.
+A supervisor such as systemd or launchd keeps the daemon running. It runs the
+daemon entry itself, in the foreground, as in the samples below. Both expect the
+process they start to keep running, while `rig daemon start` returns once the
+daemon is ready and leaves it detached. These are the facts a supervisor needs.
 
-- **Start it through the CLI** (`rig daemon start`), not by running the daemon
-  entry directly: the start reservation, the port checks and the readiness check
-  of the child run only in the CLI's start. `rig daemon start` returns once the
-  daemon is ready and leaves it running detached, so watch the daemon's PID or
-  `rig status --json`, not the exit of that command.
-- **Give the start time.** `rig daemon start` waits up to
+- **The daemon records itself.** Run as the entry with no `rig daemon start`
+  around it, the daemon checks the port of every listener it opens (the Tailscale
+  and guest activity listeners too) before it opens its database. Once every
+  listener is up, it writes `daemon.json`, as `rig daemon start` does for the
+  daemon it starts. So `rig status`, `rig daemon stop` and `rig crash-cart` read a
+  supervised daemon as they read any other. After a clean stop, it removes that
+  record if it still matches its own publication. After a failed shutdown the
+  record stays, as `rig daemon stop` keeps it, so `rig status` still reads it.
+- **Don't also run `rig daemon start` against a supervised daemon.** While the
+  supervised daemon runs, `rig daemon start` stops with `Daemon already running`.
+  A daemon it starts while the supervised one is down holds the port, so the
+  supervisor's next start exits 69 (below). Restart through the supervisor:
+  `systemctl --user restart openrig-daemon`, or
+  `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`. A daemon started
+  any other way (`rig daemon start` in a terminal, or `rig up`, `rig start` or
+  `rig context` starting one) gets that shell's environment, bearer tokens
+  included, not the unit's. `rig daemon status` says which bearer checks the
+  running daemon started with.
+- **Give the daemon its environment in the unit.** As the entry, it reads
+  `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
+  `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
+  `db.path` from the config file, so set them when yours differ. Set
+  `OPENRIG_AUTH_BEARER_TOKEN` and `OPENRIG_TERMINAL_BEARER_TOKEN` there too when
+  you use them ([Bearer tokens](daemon-http-clients.md#bearer-tokens)), for
+  example in a file the unit's `EnvironmentFile=` names, or in the launchd job's
+  `EnvironmentVariables`. systemd reads an environment file at each start, so a
+  restart picks up an edit to it. A change to the unit itself, such as a new
+  `EnvironmentFile=` line, needs `systemctl --user daemon-reload` before the
+  restart. launchd reads the plist only when it loads the job, and
+  `launchctl kickstart -k` restarts the job it already loaded, so after editing
+  the plist reload the job instead:
+  `launchctl bootout gui/$(id -u)/local.openrig.daemon`, then
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`
+  (the sample's `RunAtLoad` starts it). A supervisor
+  starts it with a minimal `PATH`. Give it one with `node`, `tmux`, `rig` and
+  your agents' CLIs, since seats start from the daemon's environment and `rig`
+  runs with the `node` it finds there. For a global npm install, `rig` is in
+  `$(npm prefix -g)/bin`.
+- **Keep seats running across a daemon restart.** The daemon's own stop leaves
+  the tmux server and its seats running. systemd's default,
+  `KillMode=control-group`, kills every process the unit started when the unit
+  stops or its daemon crashes, seats included. So the sample sets
+  `KillMode=process`. systemd calls that "not recommended", because what it leaves
+  running is outside its management: end seats with `rig down` before you stop the
+  unit, when you mean to end them. The launchd sample sets `AbandonProcessGroup`
+  for the same reason.
+- **Restart on a failure, not on exit 69 or a clean stop.** A daemon whose port
+  another process holds, on any of its listeners, writes one
+  `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line and exits 69,
+  before it opens its database. One whose listener
+  can't bind for another reason writes the same line and exits 69 too. That needs
+  a look before another start, so the systemd sample sets
+  `RestartPreventExitStatus=69`. `rig daemon stop` or a
+  SIGTERM ends with a clean exit 0, which `Restart=on-failure` doesn't restart.
+  launchd has no exit-status exception: with `KeepAlive` → `SuccessfulExit` false,
+  it starts a daemon that exited 69 again after `ThrottleInterval` (10 seconds by
+  default). Each try on a held port stops at that check, before the database
+  opens. Unload the job
+  (`launchctl bootout gui/$(id -u)/local.openrig.daemon`) while you find what
+  holds the port.
+
+A systemd user unit, `~/.config/systemd/user/openrig-daemon.service`. `ExecStart`
+names your `node` (`command -v node`) and the daemon entry inside the installed
+CLI, `$(npm root -g)/@openrig/cli/daemon/dist/index.js` for a global npm install.
+
+```ini
+[Unit]
+Description=OpenRig daemon
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/node /usr/lib/node_modules/@openrig/cli/daemon/dist/index.js
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartPreventExitStatus=69
+KillMode=process
+StandardOutput=append:%h/.openrig/daemon.log
+StandardError=append:%h/.openrig/daemon.log
+
+[Install]
+WantedBy=default.target
+```
+
+Enable it with `systemctl --user enable --now openrig-daemon`. Run
+`loginctl enable-linger "$USER"` once, so it keeps running while you aren't
+logged in. The log's folder must exist first (`mkdir -p ~/.openrig`): systemd
+can't open a file in a missing folder, so the start fails with status 209 and
+`Restart=on-failure` repeats it. `Type=exec` reports the unit started once the
+daemon process runs, not once it answers: `rig status --json` says when it's up.
+
+A launchd agent, `~/Library/LaunchAgents/local.openrig.daemon.plist`, loaded with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`.
+launchd doesn't expand `~`, so write the paths out:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.openrig.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/opt/homebrew/lib/node_modules/@openrig/cli/daemon/dist/index.js</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>/Users/you/.openrig/daemon.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.openrig/daemon.log</string>
+</dict>
+</plist>
+```
+
+For anything that watches the daemon, and for a script that starts it with
+`rig daemon start`:
+
+- **Give `rig daemon start` time.** It waits up to
   `daemon.start_readiness_wait_seconds` (default 180) for its child. Allow the
   supervisor's own timeout for that command at least that wait plus 19 seconds.
   When the wait runs out and the child is still alive, the start ends pending: the

@@ -1,6 +1,7 @@
 import type { WatchdogJob, WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
-import type { ReminderPass, WatchdogPolicyEngine } from "./watchdog-policy-engine.js";
+import { watchdogSpecProblem, type ReminderPass, type WatchdogPolicyEngine } from "./watchdog-policy-engine.js";
 import { nextDueAt } from "./watchdog-due.js";
+import { watchdogSpecRepair } from "./watchdog-job-update.js";
 
 /** One turn of the event loop (setImmediate), not a microtask: queued I/O and timers run before the pass goes on. */
 export const yieldToLoop = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
@@ -156,12 +157,27 @@ export class WatchdogScheduler {
       try {
         await this.policyEngine.evaluate(job, passStartedAt.toISOString(), pass);
       } catch (err) {
-        this.onTickError(err);
+        // A stored spec the daemon can't read or use fails the same way on every pass. It's reported once for that spec
+        // and shown in `rig watchdog list` and `status`; the job is retried as before, and the other jobs keep running.
+        const noted = this.policyEngine.noteInvalidSpec(job, err);
+        if (noted !== "known") this.onTickError(noted === "new" ? invalidSpecReport(job, err) : err);
       }
     }
     if (this.shuttingDown) return;
     await this.policyEngine.deliverHeldReminders(pass, (err) => this.onTickError(err), () => this.shuttingDown);
   }
+}
+
+/** The one report for a job whose stored spec can't be used: what's wrong, that it won't repeat, and the repair that
+ *  job supports. */
+function invalidSpecReport(job: WatchdogJob, err: unknown): Error {
+  const problem = watchdogSpecProblem(err)!;
+  return Object.assign(new Error(
+    `watchdog job ${job.jobId} (${job.policy}) can't be used: ${problem.code}${problem.field ? ` (${problem.field})` : ""}: ` +
+    `${problem.message}. This is reported once for this spec, and rig watchdog list and status show it; the other jobs ` +
+    `keep running. ${watchdogSpecRepair(job)}.`,
+    { cause: err },
+  ), { code: problem.code, jobId: job.jobId });
 }
 
 /**

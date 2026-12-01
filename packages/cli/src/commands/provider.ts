@@ -669,7 +669,12 @@ conversation. Then, holding the seat so no other stop, launch or switch runs on 
 relaunches the seat from that snapshot in its own pane: Claude ends there, the pane and its scrollback stay, and restore
 resumes the same conversation in it. Work in flight when it stopped doesn't carry over. Only a refusal before Claude was
 touched reads as unchanged; a relaunch that doesn't report a resumed conversation reads unknown, with the snapshot's recovery
-command, and isn't retried. The relaunch uses the seat's own effort choice (rig seat set-effort) when there is one; otherwise
+command, and isn't retried. A resumed seat's report says whether the token took effect (tokenApplied in --json): false
+when the launch couldn't apply the file, so Claude runs on whatever credential it would otherwise receive (the config dir's
+stored login, a token the daemon gives every seat, or one in the seat's env:), which may be another account; null when
+OpenRig couldn't tell, with the reason. Null doesn't mean the token failed: the seat's pane shows OpenRig's notice when it
+didn't take effect.
+The relaunch uses the seat's own effort choice (rig seat set-effort) when there is one; otherwise
 it asks to keep the running effort, and uses the seat's saved effort when it can't. The report's effort line says which.
 A stopped seat isn't relaunched, and no snapshot is taken: the reference is saved only when the seat's next launch would
 resume its conversation, and the report prints that launch (rig launch <rig> <seat> --snapshot-id <id>, or a plain rig launch

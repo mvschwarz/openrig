@@ -115,6 +115,33 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     );
   }
 
+  it.each(["issued", "issued-actor", "caller", "named", "inherited", null])(
+    "routed recovery preserves its exact stored route and basis (%s)", async (basis) => {
+      const route = "conversation-0123456789ab@kernel";
+      const row = await repo.create({ sourceSession: "sender@r", destinationSession: "worker@r", body: "work",
+        returnRoute: route, returnRouteBasis: basis, nudge: false });
+      expect(repo.getById(row.qitemId)).toMatchObject({ returnRoute: route, returnRouteBasis: basis });
+      repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+      ageClaim(row.qitemId, 60);
+      await runSweep();
+      const [finding] = await findingsFor(row.qitemId);
+      expect(finding).toMatchObject({ destinationSession: "worker@r", returnRoute: route, returnRouteBasis: basis });
+      expect(finding?.handedOffFrom ?? null).toBeNull(); // The sweep is not an ordinary handoff.
+      expect(repo.getById(row.qitemId)?.returnRoute).toBe(route);
+    },
+  );
+
+  it("routed recovery leaves a routeless source unchanged", async () => {
+    const row = await repo.create({ sourceSession: "sender@r", destinationSession: "worker@r", body: "work", nudge: false });
+    repo.claim({ qitemId: row.qitemId, destinationSession: "worker@r" });
+    ageClaim(row.qitemId, 60);
+    await runSweep();
+    const [finding] = await findingsFor(row.qitemId);
+    expect(finding).toBeDefined();
+    expect(finding).not.toHaveProperty("returnRoute");
+    expect(finding).not.toHaveProperty("returnRouteBasis");
+  });
+
   it.each([
     { label: "project, mission and slice", scope: ["project:sample-app", "mission:qitem-sample-mission", "slice:queue-recovery"] },
     { label: "unscoped source", scope: [] as string[] },
@@ -171,10 +198,14 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     });
     setNudgeResult(wake.qitemId, "unroutable:no-pane", new Date(Date.now() - 10 * 60_000));
     let listedScope: string[] | undefined;
-    const route = () => {
-      listedScope ??= repo.getById(row.qitemId)!.tags ?? [];
-      return null;
-    };
+    // The row's first read in the pass is its listing (#331: a stall's route is its owner, so the orchestrator resolver
+    // is no longer asked at listing and can't serve as this probe).
+    const read = repo.getById.bind(repo);
+    const listing = vi.spyOn(repo, "getById").mockImplementation(((id: string, opts?: never) => {
+      const found = read(id, opts);
+      if (id === row.qitemId) listedScope ??= found?.tags ?? [];
+      return found;
+    }) as never);
     const classify = vi.spyOn(repo, "classifyDestinationOf").mockReturnValue({
       class: "pane-bound",
     } as ReturnType<typeof repo.classifyDestinationOf>);
@@ -186,7 +217,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
       repo.recordNudgeAttempt(wake.qitemId, "ok");
     });
     try {
-      const first = await runSweep({ resolveOrchestrator: route });
+      const first = await runSweep();
       expect(deliver).toHaveBeenCalledTimes(1);
       expect(listedScope, "the candidate was listed before the awaited scope update").toEqual(beforeScope);
       expect(repo.getById(row.qitemId)!.tags).toEqual(currentScope);
@@ -206,6 +237,7 @@ describe("S02 standing stuck sweep — both halves, routed findings, quiet-but-o
     } finally {
       deliver.mockRestore();
       classify.mockRestore();
+      listing.mockRestore();
     }
   });
 
@@ -3067,7 +3099,7 @@ describe("#514 unclaimed sweep and a pending ask posted to a registered human", 
           .not.toMatch(/unclaimed|decision/i);
         expect.soft(view!.laterBackstop?.mechanism ?? "", `F2: ${phase} ${surface} has no later claim promise`).not.toMatch(/unclaimed|decision/i);
       }
-      expect(db.serialize()).toEqual(beforeRead);
+      expect(db.serialize().equals(beforeRead), `${phase}: reads must not change any database byte`).toBe(true);
       expect(shown).toMatchObject({ body: row.body, state: "pending", humanIntent: "update", claimedAt: null });
       expect(db.prepare("SELECT * FROM queue_items WHERE qitem_id = ?").get(row.qitemId)).toEqual(stored);
       expect(await findingsFor(row.qitemId)).toEqual([]);

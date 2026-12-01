@@ -51,12 +51,19 @@ import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 // and `absent` mark the slot `drained`, `changed_owner` sends it back to `live`, and `unconfirmed` leaves it `draining`,
 // to be stopped again (never captured again) by the next cycle when a kill was attempted, and only while the agent is
 // free; an unconfirmed stop known to have had no effect gives the slot back to `live`. After `pool: {}` the job drains
-// with the last spec stored on its row and ends once every agent is drained.
+// with the last spec stored on its row and ends once every agent is drained. In any pool, a `live` agent with no hold
+// and no work whose session ended outside the pool (its latest session `exited`, or its node confirmed stopped) is
+// stopped by the checked stop for that session, with no capture, so its slot is `drained` and frees its room under
+// `max`; an unknown or stale status keeps the slot `live`, reported as `notConfirmedGone`. Outside a drain, a latest
+// session stopped on purpose (`rig seat stop`) is not gone: the slot stays `live` and keeps its room.
 //
 // Each unit of an add first brings back the lowest eligible `drained` slot (one with no reuse hold): the comeback. It
 // picks the newest snapshot that is restore-usable, holds the slot's node with its logical id, and recorded exactly one
 // active occupant for it, whatever its kind; with none, the slot stays `drained` with the pool's own reuse hold
-// `no_qualifying_snapshot`, and the unit tries the next eligible slot. A newer usable capture holding the node that
+// `no_qualifying_snapshot`, and the unit tries the next eligible slot, unless the node's latest session,
+// another than the one its drain stopped, already reads ready (the agent relaunched outside the pool since
+// its drain): then the slot is `live` with no hold, as when a launch finds the agent `alreadyRunning`, and
+// that is the unit's comeback. A newer usable capture holding the node that
 // recorded two or more live occupants for it stops the search for that slot: it stays `drained` with the reuse hold
 // `conflicting_occupants`, naming the snapshot and the candidates, and the unit tries the next eligible slot; an
 // occupancy the capture can't tell is named (`unknown`) and skipped. A chosen snapshot reserves the comeback on the
@@ -139,9 +146,9 @@ export interface SeatPoolAddDeps {
    *  Throws when the member can't be exported. */
   exportMember(rigId: string, modelNodeId: string): Record<string, unknown>;
   /** One member added to a pod and launched, as `POST /rigs/:rigId/pods/:pod/members` does it: convergeOp over the
-   *  daemon's instantiator. */
+   *  daemon's instantiator. `onSessionRegistered` is told the id of the session the add's own launch registers. */
   converge(rigId: string, op: SeatPoolAddOp, rigRoot: string,
-    opts: { recordCreated: RecordCreated; launchAdditionsFrom?: SeatSkillPaths }): Promise<ConvergeResult>;
+    opts: { recordCreated: RecordCreated; launchAdditionsFrom?: SeatSkillPaths; onSessionRegistered?: (sessionId: string) => void }): Promise<ConvergeResult>;
   /** Creates a folder and its parents (mkdir -p): all the daemon does for a `cwd_template` folder. */
   makeFolder(path: string): void;
 }
@@ -162,8 +169,10 @@ export interface SeatPoolComebackDeps {
    *  failed (SnapshotRepository.selectComebackSnapshot). Read only. */
   select(rigId: string, nodeId: string, logicalId: string): ComebackSnapshotSelection;
   /** Launch the slot's own node from exactly this snapshot (RestoreOrchestrator.launchSingleNode with the explicit
-   *  `snapshotId`, the daemon's runtime adapters and the filesystem). There is no call without a snapshot id. */
-  launch(rigId: string, logicalId: string, opts: { snapshotId: string }): Promise<SeatPoolComebackLaunch>;
+   *  `snapshotId`, the daemon's runtime adapters and the filesystem). There is no call without a snapshot id.
+   *  `onSessionLaunched` is told each session the launch itself registers, with its node. */
+  launch(rigId: string, logicalId: string,
+    opts: { snapshotId: string; onSessionLaunched?: (nodeId: string, sessionId: string) => void }): Promise<SeatPoolComebackLaunch>;
 }
 
 /** One comeback issued under the model's custody lease, for the executor's `comeback` to launch after it. */
@@ -191,7 +200,8 @@ export interface SeatPoolExecutorDeps {
   slots: Pick<SeatPoolSlotsRepository, "forModel" | "setPhase" | "stopOutcome" | "get" | "reserveAdd" | "issueAttempt"
     | "recordAttemptNode" | "settleAdd" | "settleAddNotRunning" | "recordAttemptOutcome" | "removeAddWithoutNode" | "cancelReservedAdd"
     | "reserveComeback" | "holdComeback" | "settleComebackRefused" | "returnComebackToDrained" | "settleAddHeldLive"
-    | "settleComebackHeld" | "recordHeldSession" | "changeHeld" | "reopenHeld" | "settleIssuedByLater">;
+    | "settleComebackHeld" | "recordHeldSession" | "changeHeld" | "reopenHeld" | "settleIssuedByLater" | "settleAddToStop"
+    | "recordCompensatingStop">;
   jobsRepo: Pick<WatchdogJobsRepository, "getById">;
   queue: SeatPoolQueue;
   /** Messages held for a node in the outbox (OutboxHandler.heldCount). */
@@ -246,33 +256,61 @@ export interface SeatPoolDrainEffects {
 export type SeatPoolStopResult = "stopped" | "absent" | "changed_owner" | "unconfirmed";
 
 export interface SeatPoolStopReport {
-  cause: "drain";
+  /** `drain`: the pool's drain. `rig_down`: the compensating stop of an attempt that settled running after `rig down`,
+   *  with the `seq` of that down's `rig.stopped`. */
+  cause: "drain" | "rig_down";
+  seq?: number;
   result: SeatPoolStopResult;
   code?: string;
   message?: string;
 }
 
-/** The report of a stop from what the checked stop returned. */
-export function seatPoolStopReport(stop: SeatPoolSeatStop): SeatPoolStopReport {
+/** The report of a stop from what the checked stop returned: the drain's, or, with `down`, the compensating stop's,
+ *  naming that down. */
+export function seatPoolStopReport(stop: SeatPoolSeatStop, down?: { seq: number }): SeatPoolStopReport {
+  const of = down === undefined ? { cause: "drain" as const } : { cause: "rig_down" as const, seq: down.seq };
   // A keep_alive seat whose session was already gone is recorded as stopped, but nothing was stopped: an absence.
-  if (stop.ok && stop.alreadyDown) return { cause: "drain", result: "absent", code: "already_down", ...(stop.message ? { message: stop.message } : {}) };
-  if (stop.ok) return { cause: "drain", result: "stopped" };
-  if (stop.code === "session_not_live") return { cause: "drain", result: "absent", code: stop.code, message: stop.message };
+  if (stop.ok && stop.alreadyDown) return { ...of, result: "absent", code: "already_down", ...(stop.message ? { message: stop.message } : {}) };
+  if (stop.ok) return { ...of, result: "stopped" };
+  if (stop.code === "session_not_live") return { ...of, result: "absent", code: stop.code, message: stop.message };
   if (stop.code === "selection_changed" && stop.partialEffect !== true) {
-    return { cause: "drain", result: "changed_owner", code: stop.code, message: stop.message };
+    return { ...of, result: "changed_owner", code: stop.code, message: stop.message };
   }
-  return { cause: "drain", result: "unconfirmed", code: stop.code, message: stop.message };
+  return { ...of, result: "unconfirmed", code: stop.code, message: stop.message };
+}
+
+/** One compensating stop: the attempt that settled running after `rig down`, its own session (`attempt_result`) and the
+ *  `seq` of that down's `rig.stopped`. */
+export interface SeatPoolCompensatingStopRequest {
+  jobId: string;
+  modelNodeId: string;
+  rigId: string;
+  slotId: string;
+  slotNumber: number;
+  attemptId: string;
+  nodeId: string;
+  sessionId: string;
+  seq: number;
 }
 
 export interface SeatPoolExecutor {
   /** One cycle of the job: read, hold, plan, move, drain, add. Never throws for a refused move or a custody refusal. */
   cycle(job: Pick<PolicyJob, "jobId" | "context">): Promise<PolicyEvaluation>;
-  /** Resolves once every add and comeback started so far has settled. */
-  idle(): Promise<void>;
+  /** A rig waits for its currently pending chains; without a rig, drain all calls until idle (tests/cleanup). */
+  idle(rigId?: string): Promise<void>;
   /** Brings one issued comeback back: launches the slot's own node through `launchSingleNode` with the snapshot the
    *  attempt was issued on, and settles the attempt on the slot row. The cycle calls it for each comeback it issued,
    *  after the custody lease is released; the model's next report says what settled. Never rejects. */
   comeback(request: SeatPoolComebackRequest): Promise<void>;
+  /** Stops one attempt that settled running after a `rig down` newer than what it was issued on, through the checked
+   *  stop with `expected` equal to the attempt's own session (`attempt_result`), and records the result on the slot row:
+   *  `stopped` or `absent` (the slot `drained`, with no hold: it no longer takes room under `max`), `changed_owner` (held,
+   *  measured from the attempt's session, so a later change classifies the newer one) or `unconfirmed` (held, with the
+   *  real code and message, and stopped again by a later cycle). A `restore.completed` after that down stops nothing and
+   *  clears the hold. The add and the comeback call it after settling, and a later cycle calls it again for a stop left
+   *  unconfirmed once it holds the model's custody lease (one that returns before taking it, or whose lease is refused,
+   *  does not). Never rejects; null when it recorded nothing (the slot moved on, or a restore ended the down). */
+  compensatingStop(request: SeatPoolCompensatingStopRequest): Promise<SeatPoolStopReport | null>;
 }
 
 /** The queue's reroute actor and note, as the queue records a reroute (the queue's own rule for "was rerouted"). */
@@ -558,6 +596,18 @@ function heldLiveView(attemptId: string, hold: Record<string, unknown>): Attempt
   };
 }
 
+/** A settled attempt that ran, as reported from the outcome kept on its slot, so later reports and one after a daemon
+ *  restart say the same: with the `snapshotSelection` a comeback was launched from, and `own_session_unknown` when it
+ *  settled running after `rig down` with no session of its own told (nothing was stopped). */
+function ranView(attemptId: string, outcome: Record<string, unknown>): AttemptView {
+  const selection = outcome["snapshotSelection"] as AttemptView["snapshotSelection"] | undefined;
+  return {
+    id: attemptId, status: "running",
+    ...(outcome["ownSession"] === "unknown" ? OWN_SESSION_UNKNOWN : {}),
+    ...(selection ? { snapshotSelection: selection } : {}),
+  };
+}
+
 /** A slot's attempt as its row records it. A `live` slot that is held is reported from its hold. A comeback: in flight
  *  while its call runs in this process (`inFlightIds`; without it, every issued one), `unknown` once no call runs it,
  *  then by how it settled. An add: an issued one with an `unknown` outcome is reported so, and a settled one by the
@@ -566,6 +616,14 @@ function attemptView(slot: SeatPoolSlot, inFlightIds?: ReadonlySet<string>): Att
   if (slot.attemptId === null || slot.attemptState === null) return undefined;
   const outcome = readAttemptOutcome(slot.attemptOutcome);
   const text = (key: string) => (typeof outcome[key] === "string" ? { [key]: outcome[key] as string } : {});
+  // A `live` slot settled running after `rig down` with the pool's compensating stop on record (held while the stop is
+  // unconfirmed or `changed_owner`, or with no hold): the attempt ran, and is reported as any attempt that ran; what the
+  // stop did is reported in `stop`, not from the hold. Any other hold (one a later change or a restore set on the slot
+  // since) is reported from that hold below. A slot the confirmed stop made `drained` reads as running below.
+  if (slot.attemptState === "settled" && slot.phase === "live" && downStopOf(outcome) !== null
+    && (slot.reuseHold === null || holdCode(slot) === COMPENSATING_STOP || holdCode(slot) === "changed_owner")) {
+    return ranView(slot.attemptId, outcome);
+  }
   if (slot.attemptState === "settled" && slot.phase === "live" && slot.reuseHold !== null) {
     return heldLiveView(slot.attemptId, slotRecord(slot.reuseHold) ?? {});
   }
@@ -614,14 +672,13 @@ function attemptView(slot: SeatPoolSlot, inFlightIds?: ReadonlySet<string>): Att
     if (outcome["ok"] === false) {
       return { id: slot.attemptId, status: "refused", ...(typeof outcome["code"] === "string" ? { code: outcome["code"] } : {}) };
     }
-    const selection = outcome["snapshotSelection"] as AttemptView["snapshotSelection"] | undefined;
-    return { id: slot.attemptId, status: "running", ...(selection ? { snapshotSelection: selection } : {}) };
+    return ranView(slot.attemptId, outcome);
   }
   if (slot.attemptState === "settled") {
     if (outcome["status"] === "attention_required" || outcome["status"] === "left_attached") {
       return heldLiveView(slot.attemptId, { code: typeof outcome["code"] === "string" ? outcome["code"] : outcome["status"], ...(typeof outcome["message"] === "string" ? { error: outcome["message"] } : {}) });
     }
-    if (outcome["status"] !== "not_running") return { id: slot.attemptId, status: "running" };
+    if (outcome["status"] !== "not_running") return ranView(slot.attemptId, outcome);
     return {
       id: slot.attemptId, status: "not_running",
       ...(outcome["observed"] === "exited" || outcome["observed"] === "probe_absent" ? { observed: outcome["observed"] } : {}),
@@ -634,17 +691,34 @@ function attemptView(slot: SeatPoolSlot, inFlightIds?: ReadonlySet<string>): Att
   return inFlight(slot.attemptId);
 }
 
-/** The slots as reported: each one's attempt and, on a slot the pool does not bring back, its reuse hold, every cycle. */
+/** The compensating stop recorded on a slot's outcome (`stop` with `cause: "rig_down"`), as reported; null when there is
+ *  none (no stop, or the drain's own). */
+function downStopOf(outcome: Record<string, unknown>): SeatPoolStopReport | null {
+  const stop = slotRecord(JSON.stringify(outcome["stop"] ?? null));
+  if (stop === null || stop["cause"] !== "rig_down" || typeof stop["result"] !== "string") return null;
+  return {
+    cause: "rig_down",
+    ...(typeof stop["seq"] === "number" ? { seq: stop["seq"] } : {}),
+    result: stop["result"] as SeatPoolStopResult,
+    ...(typeof stop["code"] === "string" ? { code: stop["code"] } : {}),
+    ...(typeof stop["message"] === "string" ? { message: stop["message"] } : {}),
+  };
+}
+
+/** The slots as reported: each one's attempt, the compensating stop when the pool made one, and, on a slot the pool does
+ *  not bring back, its reuse hold, every cycle. */
 function slotsView(slots: readonly SeatPoolSlot[], inFlightIds?: ReadonlySet<string>): Array<{
-  slotNumber: number; nodeId: string | null; phase: SeatPoolPhase; attempt?: AttemptView; reuseHold?: Record<string, unknown>;
+  slotNumber: number; nodeId: string | null; phase: SeatPoolPhase; attempt?: AttemptView; stop?: SeatPoolStopReport; reuseHold?: Record<string, unknown>;
 }> {
   return slots.map((slot) => {
     const attempt = attemptView(slot, inFlightIds);
+    const stop = downStopOf(readAttemptOutcome(slot.attemptOutcome));
     return {
       slotNumber: slot.slotNumber,
       nodeId: slot.nodeId,
       phase: slot.phase,
       ...(attempt ? { attempt } : {}),
+      ...(stop ? { stop } : {}),
       ...(slot.reuseHold !== null ? { reuseHold: slotRecord(slot.reuseHold) ?? { unreadable: slot.reuseHold } } : {}),
     };
   });
@@ -686,6 +760,7 @@ const NOT_INHERITED = ["pool", "id", "label", "cwd", "session_source", "keep_ali
 
 /** One add issued in a cycle, waiting for its call after the lease is released. */
 interface IssuedAdd {
+  jobId: string;
   slotId: string;
   slotNumber: number;
   logicalId: string;
@@ -700,8 +775,8 @@ interface IssuedAdd {
 }
 
 /** What one add or comeback settled as, reported by the model's next cycle. A comeback whose stored settings differ
- *  from the model's carries a warning naming the fields. */
-interface SettledAdd { slotNumber: number; logicalId: string; nodeId?: string; attempt: AttemptView; warning?: string }
+ *  from the model's carries a warning naming the fields; one the pool stopped after `rig down` carries that `stop`. */
+interface SettledAdd { slotNumber: number; logicalId: string; nodeId?: string; attempt: AttemptView; stop?: SeatPoolStopReport; warning?: string }
 
 /** What a cycle reports for a drained slot it looked at: the comeback issued (with its snapshot and attempt, and the
  *  newer captures skipped because they can't tell the occupant), the reuse hold it got (no snapshot qualifies, or the
@@ -926,11 +1001,54 @@ function heldComeback(nodeStatus: string, sessionRuns: boolean): { as: "not_runn
   return null;
 }
 
+/** The reuse hold of a slot whose attempt settled running after `rig down`, while its compensating stop is in flight or
+ *  unconfirmed: only that stop's result ends it, never a later change. */
+const COMPENSATING_STOP = "compensating_stop";
+
+/** An attempt that settled running after `rig down` whose own launch told no session: nothing is stopped. */
+const OWN_SESSION_UNKNOWN = {
+  code: "own_session_unknown",
+  message: "settled running after rig down, but the session this attempt's launch produced can't be told apart; nothing was stopped",
+};
+
+function holdCode(slot: SeatPoolSlot): unknown {
+  return slotRecord(slot.reuseHold)?.["code"];
+}
+
 /** A slot whose hold a later change on its node can end: a reuse hold on a `drained` or `live` slot with a node, and no
- *  attempt running. */
+ *  attempt running. Not the compensating stop's own hold. */
 function isWatchedHold(slot: SeatPoolSlot): boolean {
   return slot.reuseHold !== null && slot.nodeId !== null && (slot.phase === "drained" || slot.phase === "live")
-    && (slot.attemptState === null || slot.attemptState === "settled");
+    && (slot.attemptState === null || slot.attemptState === "settled") && holdCode(slot) !== COMPENSATING_STOP;
+}
+
+/** The rig's event seq an attempt was issued on (`attempt_basis.eventSeq`); null when its basis keeps none. */
+function basisEventSeq(text: string | null): number | null {
+  const seq = slotRecord(text)?.["eventSeq"];
+  return typeof seq === "number" ? seq : null;
+}
+
+/** The `seq` of the rig's latest `rig.stopped` when it is newer than `basisSeq` and no `restore.completed` came after
+ *  it; null otherwise. */
+function downSince(db: Database.Database, rigId: string, basisSeq: number | null): number | null {
+  if (basisSeq === null) return null;
+  const stopped = readSeatPoolHold(db, rigId).stoppedSeq;
+  return stopped !== null && stopped > basisSeq ? stopped : null;
+}
+
+/** Whether a `restore.completed` was recorded on the rig after `seq`. */
+function restoredSince(db: Database.Database, rigId: string, seq: number): boolean {
+  return db.prepare("SELECT 1 FROM events WHERE rig_id = ? AND type = 'restore.completed' AND seq > ? LIMIT 1").get(rigId, seq) !== undefined;
+}
+
+/** The rig of a node; null when the node is gone. */
+function nodeRig(db: Database.Database, nodeId: string): string | null {
+  return (db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(nodeId) as { rig_id: string } | undefined)?.rig_id ?? null;
+}
+
+/** Whether the session was stopped on purpose (a `rig down`, or any checked stop, records it). */
+function stoppedOnPurpose(db: Database.Database, sessionId: string): boolean {
+  return (db.prepare("SELECT intentionally_stopped AS s FROM sessions WHERE id = ?").get(sessionId) as { s: number } | undefined)?.s === 1;
 }
 
 /** What a later change on a slot's node made of it, as the cycle reports it (`laterChanges`). `read` is how it read: a
@@ -1009,8 +1127,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
   };
   const at = () => deps.now().toISOString();
 
-  /** The adds and comebacks started and not settled yet. */
-  const pending = new Set<Promise<void>>();
+  /** The existing calls not settled yet, with their rig so a restore waits only for its own. */
+  const pending = new Map<Promise<void>, string>();
   /** The attempt ids this process issued and whose call has not settled yet. An `issued` row that is not here is no
    *  process's any more: an add cut off by a daemon restart, or one whose result was unknown when its call returned. */
   const inFlightAttempts = new Set<string>();
@@ -1020,14 +1138,34 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
 
   /** An add with a node, settled by its latest session (classifyAdd). Running: `live`. Not running: `drained`, with a
    *  reuse hold. Unknown: it stays issued, with what was read kept on its row. What settled is returned for the report;
-   *  nothing while unknown, or when the row no longer holds the attempt. */
+   *  nothing while unknown, or when the row no longer holds the attempt. `own` is the session the add's own launch
+   *  registered: null when none was told (a leftover read again, or a launch that registered none). */
   const settleWithNode = (
-    add: { slotId: string; slotNumber: number; logicalId: string; attemptId: string; nodeId: string },
+    add: { jobId: string; modelNodeId: string; slotId: string; slotNumber: number; logicalId: string; attemptId: string; nodeId: string },
     call: AddCallOutcome | null,
     latest: { id: string; status: string; startupStatus: string | null } | null,
-  ): SettledAdd | null => {
+    own: string | null = null,
+  ): (SettledAdd & { compensate?: SeatPoolCompensatingStopRequest }) | null => {
     const settlement = classifyAdd(call, latest, deps.confirmedStopped(add.nodeId));
     const entry = (attempt: AttemptView): SettledAdd => ({ slotNumber: add.slotNumber, logicalId: add.logicalId, nodeId: add.nodeId, attempt });
+    // After a `rig down` newer than what the add was issued on, an add that settles running is stopped: only the session
+    // its own launch registered, never the node's latest read after the call (a replacement in between is not the
+    // attempt's). So is one its call launched whose own session that down stopped on purpose: it settles running with
+    // that session, and the stop confirms the absence. With no session of its own, nothing is stopped, and the report
+    // says why.
+    const rigId = nodeRig(deps.db, add.nodeId);
+    const down = rigId === null ? null : downSince(deps.db, rigId, basisEventSeq(deps.slots.get(add.slotId)?.attemptBasis ?? null));
+    const launched = call !== null && call.ok && call.status === "launched";
+    const stoppedByDown = settlement.status === "not_running" && launched && own !== null && stoppedOnPurpose(deps.db, own);
+    if (down !== null && rigId !== null && own !== null && (settlement.status === "running" || stoppedByDown)) {
+      const toStop = settleToStop({ ...add, rigId, sessionId: own, seq: down }, JSON.stringify(call ?? { replayed: true }));
+      return toStop === null ? null : { ...entry({ id: add.attemptId, status: "running" }), compensate: toStop };
+    }
+    if (down !== null && rigId !== null && settlement.status === "running") {
+      return deps.slots.settleAdd(add.slotId, add.attemptId, {
+        outcome: JSON.stringify({ ...(call ?? { replayed: true }), ownSession: "unknown" }), result: null, at: at(),
+      }) ? entry({ id: add.attemptId, status: "running", ...OWN_SESSION_UNKNOWN }) : null;
+    }
     if (settlement.status === "running") {
       return deps.slots.settleAdd(add.slotId, add.attemptId, {
         outcome: JSON.stringify(call ?? { replayed: true }),
@@ -1066,6 +1204,19 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
     return null;
   };
 
+  /** An attempt that settles running after `rig down`, settled `live` with its own session as `attempt_result` and the
+   *  compensating stop's hold, with the stop on record as in flight before it is made: a daemon exit before its result
+   *  leaves the slot held, and a later cycle stops it again. The stop's request, or null when the row no longer holds
+   *  the issued attempt. */
+  const settleToStop = (request: SeatPoolCompensatingStopRequest, outcome: string): SeatPoolCompensatingStopRequest | null => {
+    const inFlight = { cause: "rig_down", seq: request.seq, result: "unconfirmed", code: "stop_in_flight", sessionId: request.sessionId, at: at() };
+    return deps.slots.settleAddToStop(request.slotId, request.attemptId, {
+      outcome: JSON.stringify({ ...readAttemptOutcome(outcome), stop: inFlight }),
+      result: JSON.stringify({ nodeId: request.nodeId, sessionId: request.sessionId }),
+      hold: JSON.stringify({ code: COMPENSATING_STOP, seq: request.seq }), at: at(),
+    }) ? request : null;
+  };
+
   /** The model's logical id, for the `<model>-s<n>` of a slot read back from its row. */
   const logicalIdOf = (modelNodeId: string, slotNumber: number): string => {
     const row = deps.db.prepare("SELECT logical_id FROM nodes WHERE id = ?").get(modelNodeId) as { logical_id: string } | undefined;
@@ -1078,7 +1229,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
    * no node recorded the row goes, otherwise the node settles it by the same rule as the call that ran it. An operation
    * id with no row is not replayed (that would reserve it anew): unknown, as is any replay that is not one.
    */
-  const settleLeftover = (modelNodeId: string, slot: SeatPoolSlot): SettledAdd | null => {
+  const settleLeftover = (jobId: string, modelNodeId: string, slot: SeatPoolSlot): (SettledAdd & { compensate?: SeatPoolCompensatingStopRequest }) | null => {
     const attemptId = slot.attemptId!;
     const logicalId = logicalIdOf(modelNodeId, slot.slotNumber);
     if (slot.attemptState === "reserved") {
@@ -1108,7 +1259,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
     // An add read with no session yet made none of its own: a session found now is someone else's, so the call that
     // returned without one does not hold it. With still no session, the call is kept with its failure.
     const call = latest !== null && readAttemptOutcome(slot.attemptOutcome)["code"] === "no_session" ? null : keptCall(slot);
-    return settleWithNode({ slotId: slot.slotId, slotNumber: slot.slotNumber, logicalId, attemptId, nodeId: slot.nodeId }, call, latest);
+    return settleWithNode({ jobId, modelNodeId, slotId: slot.slotId, slotNumber: slot.slotNumber, logicalId, attemptId, nodeId: slot.nodeId }, call, latest);
   };
 
   /** Why the model member gives no agent, read from the model node itself (the export leaves these out silently), or null. */
@@ -1134,6 +1285,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
   const runAdd = async (modelNodeId: string, add: IssuedAdd): Promise<void> => {
     const report = (entry: SettledAdd) => reportSettled(modelNodeId, entry);
     let outcome: AddCallOutcome | undefined;
+    /** The session the add's own launch registered, told by the launch itself: the only one a compensating stop stops. */
+    const own: { sessionId: string | null } = { sessionId: null };
     try {
       if (add.folder !== null) {
         try { deps.add!.makeFolder(add.folder); } catch (error) { outcome = { ok: false, code: "cwd_unavailable", message: errorMessage(error) }; }
@@ -1148,6 +1301,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
         try {
           const converged = await deps.add!.converge(add.rigId, add.op, add.rigRoot, {
             recordCreated, ...(add.launchAdditionsFrom ? { launchAdditionsFrom: add.launchAdditionsFrom } : {}),
+            onSessionRegistered: (sessionId) => { own.sessionId = sessionId; },
           });
           outcome = converged.kind === "add_member" && converged.supported
             ? addCallOutcome(converged.outcome)
@@ -1171,8 +1325,12 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       }
       const latest = add.operation.read().current.nodes.find((node) => node.id === slot.nodeId)?.latestSession ?? null;
       // An unknown result stays issued; once this call is over, a later cycle reads it again.
-      const entry = settleWithNode({ ...add, nodeId: slot.nodeId }, outcome, latest);
-      if (entry) report(entry);
+      const settledNow = settleWithNode({ ...add, modelNodeId, nodeId: slot.nodeId }, outcome, latest, own.sessionId);
+      if (settledNow === null) return;
+      const { compensate, ...entry } = settledNow;
+      // Settled running after `rig down`: stopped through the executor's own `compensatingStop`, after this settle.
+      const stopped = compensate === undefined ? null : await compensatingStopCall(compensate);
+      report(stopped === null ? entry : { ...entry, stop: stopped });
     } catch (error) {
       // The call's outcome stays on the row, so the cycle that reads this attempt again settles it with the call.
       try {
@@ -1237,8 +1395,13 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
         : {};
       let launch: SeatPoolComebackLaunch;
       let threw = false;
+      /** The session the comeback's own launch registered on the slot's node: the only one a compensating stop stops. */
+      const own: { sessionId: string | null } = { sessionId: null };
       try {
-        launch = await deps.comeback.launch(request.rigId, request.logicalId, { snapshotId: request.snapshotId });
+        launch = await deps.comeback.launch(request.rigId, request.logicalId, {
+          snapshotId: request.snapshotId,
+          onSessionLaunched: (nodeId, sessionId) => { if (nodeId === request.nodeId) own.sessionId = sessionId; },
+        });
       } catch (error) {
         threw = true;
         const code = (error as { code?: unknown } | null | undefined)?.code;
@@ -1261,6 +1424,30 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       // Running, on the same node: settled, and the slot `live`.
       if (!threw && launch.ok && node && node.nodeId === request.nodeId && launchStatusIsRunning(node.status)) {
         const sessionId = latestSession(deps.db, request.nodeId)?.id ?? null;
+        // After a `rig down` newer than what the comeback was issued on, the session its own launch registered is stopped,
+        // never the node's latest read after the launch (a replacement in between is not the attempt's). With no session
+        // of its own, nothing is stopped, and the report says why.
+        const down = downSince(deps.db, request.rigId, basisEventSeq(slot.attemptBasis));
+        if (down !== null && own.sessionId !== null) {
+          const toStop = settleToStop({
+            jobId: request.jobId, modelNodeId: request.modelNodeId, rigId: request.rigId, slotId: request.slotId, slotNumber: request.slotNumber,
+            attemptId: request.attemptId, nodeId: request.nodeId, sessionId: own.sessionId, seq: down,
+          }, stored);
+          if (toStop !== null) {
+            const stopped = await compensatingStopCall(toStop);
+            report({ ...base, attempt: { id: request.attemptId, status: "running", ...(selection ? { snapshotSelection: selection } : {}) },
+              ...(stopped !== null ? { stop: stopped } : {}), ...warning });
+          }
+          return;
+        }
+        if (down !== null) {
+          if (deps.slots.settleAdd(request.slotId, request.attemptId, {
+            outcome: JSON.stringify({ ...storedOutcome, ownSession: "unknown" }), result: null, at: at(),
+          })) {
+            report({ ...base, attempt: { id: request.attemptId, status: "running", ...OWN_SESSION_UNKNOWN, ...(selection ? { snapshotSelection: selection } : {}) }, ...warning });
+          }
+          return;
+        }
         if (deps.slots.settleAdd(request.slotId, request.attemptId, {
           outcome: stored, result: JSON.stringify({ nodeId: request.nodeId, sessionId }), at: at(),
         })) {
@@ -1597,18 +1784,165 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
     return out;
   };
 
+  /** The slots whose compensating stop runs in this process: a cycle does not stop them again meanwhile. */
+  const stopping = new Set<string>();
+
+  /**
+   * The compensating stop (L15): the attempt that settled running after `rig down` is stopped through the checked stop,
+   * with `expected` equal to its own session, never without it. `stopped` and `absent` leave the slot `drained` with no
+   * hold (eligible for a comeback, and no longer taking room under `max`); `changed_owner` holds it measured from the
+   * attempt's own session, so a later change on the node classifies the newer one, which the pool never stops; anything
+   * else keeps the hold, with the real code and message, and a later cycle stops it again. The stop and its record run
+   * under the node's lifecycle lease, which a `rig up` takes for every node of the rig (only the replaced ones when it
+   * replaces daemon start's restore), so no `rig up` that would launch that node runs between them. A
+   * `restore.completed` after that down (checked before the stop, again when the lease is had or refused, and at the
+   * stop's final step) stops nothing: the hold goes, and the agent stays as any `live` one. A lease the guard refuses
+   * otherwise stops nothing and keeps the hold.
+   * The job not active (read before the stop, again under the lease, and at the stop's final step): nothing is stopped,
+   * and the stop stays `unconfirmed` and held; a later cycle of the active job makes it again, as any `unconfirmed` stop.
+   */
+  const compensatingStop = async (request: SeatPoolCompensatingStopRequest): Promise<SeatPoolStopReport | null> => {
+    const down = { seq: request.seq };
+    const record = (hold: Record<string, unknown> | null, stop: Record<string, unknown> | null, result?: string, drained = false) =>
+      deps.slots.recordCompensatingStop({
+        slotId: request.slotId, attemptId: request.attemptId, holdCode: COMPENSATING_STOP,
+        hold: hold === null ? null : JSON.stringify(hold), stop, ...(result !== undefined ? { result } : {}),
+        ...(drained ? { drainedAt: at() } : {}),
+      });
+    const unconfirmed = (code: string, message: string): SeatPoolStopReport | null => {
+      const report: SeatPoolStopReport = { cause: "rig_down", seq: request.seq, result: "unconfirmed", code, message };
+      return record({ code: COMPENSATING_STOP, seq: request.seq }, { ...report, sessionId: request.sessionId, at: at() }) ? report : null;
+    };
+    const jobActive = () => deps.jobsRepo.getById(request.jobId)?.state === "active";
+    if (stopping.has(request.slotId)) return null;
+    stopping.add(request.slotId);
+    try {
+      const slot = deps.slots.get(request.slotId);
+      if (!slot || slot.attemptId !== request.attemptId || slot.phase !== "live" || holdCode(slot) !== COMPENSATING_STOP) return null;
+      // A `rig up` that completed after the down: no stop, and the agent stays.
+      if (restoredSince(deps.db, request.rigId, request.seq)) { record(null, null); return null; }
+      if (!jobActive()) return unconfirmed("job_stopped", JOB_STOPPED.message);
+      if (!deps.drain) return unconfirmed("stop_not_composed", "the checked stop is not composed; nothing was stopped");
+      const effects = deps.drain;
+      const seatRef = agentNode(deps.db, request.nodeId)?.sessionName ?? null;
+      if (seatRef === null) return unconfirmed("no_canonical_session", "the agent's node has no canonical session name; nothing was stopped");
+      // The stop and its record under the node's lifecycle lease, the one a `rig up` takes for every node of the rig
+      // before it reads which pool agents are `drained`, and holds until it ends: no `rig up` that would launch that
+      // node runs between the stop and its record. One that held the lease first and completed stops nothing; one that
+      // ended without completing (for example refused with `rig_not_stopped`, the attempt's session still running)
+      // leaves the stop to be made. A `rig up` issued once the stop returned waits for the lease, reads the slot
+      // `drained` and keeps the node down; one that read the node's target before a `stopped` result's kill cleared
+      // its binding is refused by the guard (`guard_target_changed`) before it restores anything and can be run again;
+      // any other (an `absent` result, or one that reaches the node after the kill) waits for the lease and reads the
+      // slot `drained`.
+      try {
+        return await effects.lifecycle([request.nodeId], async () => {
+          // Again under the lease: the slot as the stop finds it, and a `rig up` that completed while the lease was
+          // awaited.
+          const held = deps.slots.get(request.slotId);
+          if (!held || held.attemptId !== request.attemptId || held.phase !== "live" || holdCode(held) !== COMPENSATING_STOP) return null;
+          if (restoredSince(deps.db, request.rigId, request.seq)) { record(null, null); return null; }
+          // The job again under the lease: one stopped while the lease was awaited stops nothing yet.
+          if (!jobActive()) return unconfirmed("job_stopped", JOB_STOPPED.message);
+          const refused: { code: string | null } = { code: null };
+          let stop: SeatPoolSeatStop;
+          try {
+            stop = await effects.stopSeat({
+              seatRef, reason: `seat pool ${request.jobId}: settled running after rig down (event ${request.seq})`,
+              expected: { nodeId: request.nodeId, sessionId: request.sessionId },
+              recheck: () => {
+                if (restoredSince(deps.db, request.rigId, request.seq)) {
+                  refused.code = "restored";
+                  return { ok: false, code: "selection_changed", message: "The seat pool's compensating stop stops nothing: a rig up completed after the down." };
+                }
+                if (!jobActive()) {
+                  refused.code = "job_stopped";
+                  return { ok: false, code: "selection_changed", message: "The seat pool's compensating stop stops nothing yet: the job is not active." };
+                }
+                return null;
+              },
+            });
+          } catch (error) {
+            stop = { ok: false, code: "stop_failed", message: errorMessage(error) };
+          }
+          // Refused at the stop's final step, before any effect, by a `rig up` that completed meanwhile: the agent
+          // stays.
+          if (refused.code === "restored" && !stop.ok && stop.partialEffect !== true) { record(null, null); return null; }
+          // Refused there because the job stopped meanwhile: nothing was stopped, and the stop stays to be made.
+          if (refused.code === "job_stopped" && !stop.ok && stop.partialEffect !== true) return unconfirmed("job_stopped", JOB_STOPPED.message);
+          const read = seatPoolStopReport(stop, down);
+          // `selection_changed` with no newer session (the seat could not be resolved, or the guard's target changed)
+          // is no change of owner: the attempt's own session may still run, so the stop stays unconfirmed and is made
+          // again.
+          const report: SeatPoolStopReport = read.result === "changed_owner" && latestSession(deps.db, request.nodeId)?.id === request.sessionId
+            ? { ...read, result: "unconfirmed" } : read;
+          const kept = { ...report, ...(!stop.ok && stop.partialEffect === true ? { partialEffect: true } : {}), sessionId: request.sessionId, at: at() };
+          // Confirmed: nothing of the attempt runs. The slot is `drained` with no hold, as the drain's confirmed stop
+          // leaves it: it no longer takes room, so after `rig up` the pool gets back to its `min` (a comeback or a new
+          // number).
+          if (report.result === "stopped" || report.result === "absent") return record(null, kept, undefined, true) ? report : null;
+          if (report.result === "changed_owner") {
+            // Measured from the attempt's own session: the newer one is a later change, read once the down's hold ends.
+            const measured = heldSession(request.nodeId, sessionViewOf(deps.db, request.sessionId), rigEventSeq(deps.db, request.nodeId));
+            return record({ code: "changed_owner", seq: request.seq }, kept, measured) ? report : null;
+          }
+          return record({ code: COMPENSATING_STOP, seq: request.seq }, kept) ? report : null;
+        });
+      } catch (error) {
+        if (!(error instanceof DeliveryGuardError)) throw error;
+        // The guard refused the lease, and nothing was stopped. A `rig up` that held it and relaunched the node changes
+        // the guard's target: once it completed, no stop, and the agent stays. Otherwise the stop stays unconfirmed,
+        // made again by a later cycle.
+        if (restoredSince(deps.db, request.rigId, request.seq)) { record(null, null); return null; }
+        return unconfirmed(error.code, error.message);
+      }
+    } catch (error) {
+      try {
+        return unconfirmed("settle_failed", errorMessage(error));
+      } catch {
+        return { cause: "rig_down", seq: request.seq, result: "unconfirmed", code: "settle_failed", message: errorMessage(error) };
+      }
+    } finally {
+      stopping.delete(request.slotId);
+    }
+  };
+
+  /** The compensating stop through the executor's own `compensatingStop`, read when it is called. */
+  const compensatingStopCall = (request: SeatPoolCompensatingStopRequest): Promise<SeatPoolStopReport | null> =>
+    typeof executor.compensatingStop === "function" ? executor.compensatingStop(request) : Promise.resolve(null);
+
+  /** A compensating stop a cycle stops again: its slot `live`, settled, held by the compensating stop's own hold, with
+   *  the stop on record (in flight when a daemon exit cut it off, or unconfirmed), and not running in this process. */
+  const compensatingLeftover = (jobId: string, modelNodeId: string, rigId: string, slot: SeatPoolSlot): SeatPoolCompensatingStopRequest | null => {
+    if (slot.phase !== "live" || slot.attemptState !== "settled" || slot.attemptId === null || slot.nodeId === null) return null;
+    if (holdCode(slot) !== COMPENSATING_STOP || stopping.has(slot.slotId)) return null;
+    const stop = slotRecord(JSON.stringify(readAttemptOutcome(slot.attemptOutcome)["stop"] ?? null));
+    if (stop === null || stop["cause"] !== "rig_down" || typeof stop["seq"] !== "number" || typeof stop["sessionId"] !== "string") return null;
+    return {
+      jobId, modelNodeId, rigId, slotId: slot.slotId, slotNumber: slot.slotNumber, attemptId: slot.attemptId, nodeId: slot.nodeId,
+      sessionId: stop["sessionId"], seq: stop["seq"],
+    };
+  };
+
   /** One call after another, each after the lease is released; the cycle does not wait for them. */
-  const startCalls = (calls: ReadonlyArray<() => Promise<void>>) => {
+  const startCalls = (rigId: string, calls: ReadonlyArray<() => Promise<void>>) => {
     if (calls.length === 0) return;
     const run = calls.reduce<Promise<void>>((previous, call) => previous.then(call), Promise.resolve());
-    pending.add(run);
+    pending.set(run, rigId);
     void run.finally(() => pending.delete(run));
   };
 
   const executor: SeatPoolExecutor = {
     comeback,
-    async idle() {
-      while (pending.size > 0) await Promise.all([...pending]);
+    compensatingStop,
+    async idle(rigId) {
+      if (rigId === undefined) {
+        while (pending.size > 0) await Promise.all([...pending.keys()]);
+        return;
+      }
+      // A restore waits only for the chains already in flight. Later cycles may restart a leftover stop;
+      // following them until the pool is empty would turn an empty or retrying pool into an unbounded wait.
+      await Promise.all([...pending].filter(([, rig]) => rig === rigId).map(([call]) => call));
     },
     async cycle(job) {
       const active = () => deps.jobsRepo.getById(job.jobId)?.state === "active";
@@ -1690,6 +2024,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       const toDrain: DrainStep[] = [];
       const restops: Restop[] = [];
       const gone: Restop[] = [];
+      /** `live` agents with no work whose status doesn't prove their session gone: left `live`, keeping their room. */
+      const notConfirmedGone: Array<{ slotNumber: number; session: string }> = [];
 
       /** The block again: a re-apply since the plan (cleared, broken, or with any other value; after `pool: {}`, a block
        *  stored again) ends this cycle's effects, since the plan may no longer hold. The next evaluation plans against the
@@ -1712,10 +2048,21 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       let addNotes: Record<string, unknown> | undefined;
       const issued: IssuedAdd[] = [];
       const comebacks: SeatPoolComebackRequest[] = [];
+      /** The compensating stops this cycle makes after the lease: those left unconfirmed (or cut off by a daemon exit),
+       *  collected under the model's custody lease, while the rig's down holds the pool too. A cycle that returns before
+       *  it takes that lease (for example, a pool block unreadable when it starts, or a model node gone or with no canonical session),
+       *  or whose lease is refused, collects none; the next cycle that collects them makes the stop, or only clears the
+       *  hold if a `rig up` completed after the down meanwhile. A leftover settled here never adds one: its read runs only
+       *  while the pool is not held. */
+      const toCompensate: SeatPoolCompensatingStopRequest[] = [];
       let thrown: unknown;
       try {
         await deps.custody([modelNodeId], async () => {
           if (!active()) { held = JOB_STOPPED; return; }
+          for (const slot of deps.slots.forModel(modelNodeId)) {
+            const again = compensatingLeftover(job.jobId, modelNodeId, rigId, slot);
+            if (again !== null) toCompensate.push(again);
+          }
           hold = readSeatPoolHold(deps.db, rigId);
           if (hold.stoppedSeq !== null) {
             held = {
@@ -1728,8 +2075,9 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
             };
             return;
           }
-          // The block again first: one that became unreadable while the cycle waited for custody holds the leftovers too,
-          // and they stay as they are. A block stored again with another value, or removed, still lets them settle.
+          // The block again first: one that became unreadable while the cycle waited for custody holds the add and
+          // comeback leftovers below too, and they stay as they are; the compensating stops collected above still run
+          // after the lease. A block stored again with another value, or removed, still lets the leftovers settle.
           if (blockView(deps.rigRepo.getNodePool(modelNodeId)).block === "unusable") { blockChangedNow(); return; }
           // An add attempt no process runs any more (a reservation never issued, or an issued add not in flight in this
           // process: cut off by a daemon restart, or left unknown), settled from its row. One in flight here is left alone.
@@ -1746,10 +2094,14 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               if (change) changes.push(change);
               continue;
             }
-            const entry = slot.attemptKind === "add" ? settleLeftover(modelNodeId, slot)
+            const settledNow = slot.attemptKind === "add" ? settleLeftover(job.jobId, modelNodeId, slot)
               : slot.attemptKind === "comeback" && slot.nodeId !== null ? settleComebackLeftover(modelNodeId, slot, changes)
               : null;
-            if (entry) reportSettled(modelNodeId, entry);
+            if (settledNow) {
+              const { compensate, ...entry } = settledNow as SettledAdd & { compensate?: SeatPoolCompensatingStopRequest };
+              if (compensate !== undefined) toCompensate.push(compensate);
+              reportSettled(modelNodeId, entry);
+            }
           }
           // A leftover settled `not_running` here drains its slot, which starts the cooldown the plan could not see: under
           // it, this cycle's drains wait (`drain: true` keeps its exemption), and so does its add, comebacks included.
@@ -1775,11 +2127,15 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               drains.push({ slotNumber: slot.slotNumber, session, phase: "live", outcome: "returned", code: "drain_not_finished" });
             }
           }
-          // Under `drain` (after `pool: {}`, or a block with `drain: true`), a `live` agent positively gone (its latest
-          // session `exited`, or its node confirmed stopped) with no work: the planner never picks it, since only running
-          // agents drain, so it would keep the job from ending. Its slot goes to `draining`, and the checked stop below
-          // confirms the session is absent before the slot is `drained`. An unknown or stale status is not gone.
-          if (spec.drain && deps.drain && !held && !blockChangedNow()) {
+          // A `live` agent with no hold whose session ended outside the pool (it exited, or someone killed it) and that no
+          // restore relaunched, with no work: the planner never picks it, since only running agents drain, so it would
+          // keep its room under `max` (on a `max: 1` pool, the only room) and, under `drain` (after `pool: {}`, or a block
+          // with `drain: true`), keep the job from ending. Gone is its latest session `exited`, or its node confirmed
+          // stopped. Its slot goes to `draining`, and the checked stop below confirms the session is absent before the slot
+          // is `drained`. An unknown or stale status is not gone: the slot stays `live` and keeps its room, and the
+          // evaluation reports it under `notConfirmedGone`. Outside a drain, a latest session stopped on purpose (`rig seat
+          // stop`, as keep-alive reads it) is not gone either: the slot stays `live` and keeps its room, as on main.
+          if (deps.drain && !held && !blockChangedNow()) {
             const current = deps.slots.forModel(modelNodeId);
             const agentsNow = readSeatPoolAgents(deps, current);
             // A held `live` slot is never drained by the pool: only a later change on its node ends its hold.
@@ -1787,9 +2143,13 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               const agent = agentsNow.find((a) => a.slotNumber === slot.slotNumber);
               if (!agent || agent.nodeId === null || agent.sessionName === null || agent.running) continue;
               if (agent.openRows > 0 || agent.heldCount > 0) continue;
-              if (agent.latestSessionStatus !== "exited" && !deps.confirmedStopped(agent.nodeId)) continue;
+              if (agent.latestSessionStatus !== "exited" && !deps.confirmedStopped(agent.nodeId)) {
+                notConfirmedGone.push({ slotNumber: slot.slotNumber, session: agent.sessionName });
+                continue;
+              }
               const sessionId = planSession.get(slot.slotNumber) ?? null;
               if (sessionId === null || latestSession(deps.db, agent.nodeId)?.id !== sessionId) continue;
+              if (!spec.drain && stoppedOnPurpose(deps.db, sessionId)) continue;
               if (!deps.slots.setPhase({ slotId: slot.slotId, from: "live", to: "draining", at: at(), stop: null })) continue;
               gone.push({ slot, nodeId: agent.nodeId, session: agent.sessionName, sessionId });
             }
@@ -1957,12 +2317,26 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               if (!comebackReady) { comebackNotes.push({ ...note, code: "comeback_not_composed" }); break units; }
               const selection = deps.comeback!.select(rigId, nodeId, logicalId);
               if (selection.chosen === null) {
+                const latest = latestSessionView(deps.db, nodeId);
+                // No snapshot qualifies, but the node's latest session reads ready: the agent runs again, relaunched
+                // outside the pool since its drain. A ready session the drain didn't stop is never this hold's baseline
+                // (nothing later would end that hold): the slot is `live` with no hold and no stop, as when a comeback's
+                // launch finds the agent `alreadyRunning`, and that is the unit's comeback.
+                const drainedSession = deps.slots.stopOutcome(slot.slotId)?.["sessionId"];
+                if (selection.conflict === undefined && latest !== null && latest.id !== drainedSession && readSession(nodeId, latest) === "ready") {
+                  if (deps.slots.setPhase({ slotId: slot.slotId, from: "drained", to: "live", at: at(), stop: null })) {
+                    comebackNotes.push({ ...note, code: "already_running" });
+                    continue units;
+                  }
+                  comebackNotes.push({ ...note, code: "slot_moved_on" });
+                  continue;
+                }
                 // No snapshot qualifies, or the newest usable one recorded conflicting occupants: no call, and the slot
                 // keeps `drained` with the pool's own hold.
                 const hold = selection.conflict !== undefined
                   ? { code: "conflicting_occupants", nodeId, snapshotId: selection.conflict.snapshotId, candidateIds: selection.conflict.candidateIds, read: selection.read, failed: selection.failed }
                   : { code: "no_qualifying_snapshot", nodeId, read: selection.read, failed: selection.failed };
-                const measured = heldSession(nodeId, latestSessionView(deps.db, nodeId), rigEventSeq(deps.db, nodeId));
+                const measured = heldSession(nodeId, latest, rigEventSeq(deps.db, nodeId));
                 comebackNotes.push(deps.slots.holdComeback(slot.slotId, JSON.stringify(hold), measured) ? { ...note, hold } : { ...note, code: "slot_moved_on" });
                 continue;
               }
@@ -2069,7 +2443,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
             }
             inFlightAttempts.add(attemptId);
             issued.push({
-              slotId: slot.slotId, slotNumber: slot.slotNumber, logicalId, attemptId, rigId, rigRoot, folder, launchAdditionsFrom, operation,
+              jobId: job.jobId, slotId: slot.slotId, slotNumber: slot.slotNumber, logicalId, attemptId, rigId, rigRoot, folder, launchAdditionsFrom, operation,
               op: { kind: "add_member", pod, member },
             });
             issuedView.push({ slotNumber: slot.slotNumber, logicalId, attempt: inFlight(attemptId) });
@@ -2088,7 +2462,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       }
       // The calls go out after the lease is released, whatever happened after their issue: the comebacks through the
       // executor's own `comeback`, then the new numbers.
-      startCalls([
+      startCalls(rigId, [
+        ...toCompensate.map((request) => async () => { await compensatingStopCall(request); }),
         ...(comebackCall ? comebacks.map((request) => () => comebackCall(request)) : []),
         ...issued.map((add) => () => runAdd(modelNodeId, add)),
       ]);
@@ -2236,6 +2611,11 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
             drains.push(await effects.lifecycle([g.nodeId], async (): Promise<DrainReport> => {
               // Relaunched since the plan read it: someone's seat now, left alone.
               if (latestSession(deps.db, g.nodeId)?.id !== g.sessionId) return { ...step, phase: moveTo(g.slot, "live"), outcome: "left", code: "relaunched" };
+              // Stopped on purpose since the plan read it: left `live`, as the scan leaves such a slot outside a drain. A
+              // `rig seat stop` takes this same lease, so none can follow this read before the checked stop below.
+              if (!spec.drain && stoppedOnPurpose(deps.db, g.sessionId)) {
+                return { ...step, phase: moveTo(g.slot, "live"), outcome: "left", code: "stopped_on_purpose" };
+              }
               const before = keepsGone(g.slot.slotNumber, g.nodeId);
               if (before === "slot_moved_on") return { ...step, phase: phaseNow(g.slot), outcome: "skipped", code: before };
               if (before !== null) {
@@ -2373,6 +2753,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
         ...(failed.length ? { failed } : {}),
         ...(guardErrors.length ? { guardErrors } : {}),
         ...(drains.length ? { drains } : {}),
+        ...(notConfirmedGone.length ? { notConfirmedGone } : {}),
         ...(addNotes && Object.keys(addNotes).length ? { add: addNotes } : {}),
         ...(custody ? { custody } : {}),
       };

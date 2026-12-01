@@ -17,6 +17,7 @@ export function validatePreRestore(
     freshLogicalIds?: string[];
     /** The runtime each seat has now, by logical id. A seat not listed is read as its saved runtime. */
     currentRuntimes?: Record<string, string | null | undefined>;
+    currentRestorePolicies?: Record<string, string | null | undefined>;
     /** Current explicit seat selections; a missing key is unknown, null is an explicit absence. */
     currentCodexProfiles?: Record<string, string | null>;
     /** This run's `--cwd` (already resolved): every seat launches and receives its checkpoint there instead. */
@@ -144,6 +145,7 @@ export function validatePreRestore(
     } else {
       const sess = resolution.session;
       const policy = effectiveRestorePolicy({
+        declaredRestorePolicy: opts.currentRestorePolicies?.[node.logicalId] ?? node.restorePolicy,
         savedRuntime: node.runtime,
         currentRuntime: opts.currentRuntimes?.[node.logicalId] ?? node.runtime,
         recordedSessions: sessions?.filter((recorded) => recorded.nodeId === node.id) ?? [],
@@ -272,6 +274,7 @@ export function resumingConversationSeats(
   opts: {
     freshLogicalIds?: string[];
     currentRuntimes?: Record<string, string | null | undefined>;
+    currentRestorePolicies?: Record<string, string | null | undefined>;
     currentStatuses?: Record<string, string | null | undefined>;
     attachedLogicalIds?: string[];
     /** Seats a startup blocker holds: restore doesn't launch them. */
@@ -290,6 +293,7 @@ export function resumingConversationSeats(
       const resolution = resolveActiveSnapshotSession({ ...data, sessions }, node.id);
       if (resolution.kind !== "resolved") continue;
       const policy = effectiveRestorePolicy({
+        declaredRestorePolicy: opts.currentRestorePolicies?.[node.logicalId] ?? node.restorePolicy,
         savedRuntime: node.runtime,
         currentRuntime,
         recordedSessions: sessions.filter((recorded) => recorded.nodeId === node.id),

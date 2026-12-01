@@ -1,9 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { CommanderError } from "commander";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { PassThrough } from "node:stream";
+import { DaemonConnectionError, type DaemonClient } from "../src/client.js";
 import type { QueueDeps } from "../src/commands/queue.js";
 import { resolveQueueBody, previewBody, previewCutMarker, waitForDeliveryOutcome } from "../src/commands/queue.js";
 import { createProgram } from "../src/index.js";
@@ -34,8 +35,13 @@ interface StubResponse {
 
 const STUB_SENDER = "stub@rig";
 
+// The console/stderr spies are installed per test; restoring them at the test boundary keeps the
+// file's own later assertions honest even when a test fails before its explicit cleanup.
+afterEach(() => { vi.restoreAllMocks(); });
+
 function makeDeps(opts?: {
   routes?: Record<string, StubResponse | StubResponse[]>;
+  postError?: { path: string; error: Error };
 }): { deps: QueueDeps; calls: Array<{ method: string; path: string; body?: unknown }> } {
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
   const routes = opts?.routes ?? {};
@@ -82,6 +88,7 @@ function makeDeps(opts?: {
         }),
         post: vi.fn(async (path: string, body: unknown) => {
           calls.push({ method: "POST", path, body });
+          if (opts?.postError?.path === path) throw opts.postError.error;
           const route = routes[`POST ${path}`];
           return (Array.isArray(route) ? route.shift() : route) ?? { status: 201, data: { qitemId: "qitem-test-1" } };
         }),
@@ -100,6 +107,25 @@ function makeDeps(opts?: {
       }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
     },
   };
+}
+
+function validParkCreateResponse(id: string, changes: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    qitemId: id,
+    sourceSession: STUB_SENDER,
+    destinationSession: "bob@rig",
+    body: "Wait",
+    state: "blocked",
+    blockedOn: "external:condition",
+    parkWarning: null,
+    ...changes,
+  };
+}
+
+async function runQueueCreate(deps: QueueDeps, args: string[]): Promise<void> {
+  const program = createProgram({ queueDeps: deps });
+  program.exitOverride();
+  await program.parseAsync(["node", "rig", "queue", "create", ...args]);
 }
 
 describe("rig queue CLI", () => {
@@ -198,21 +224,39 @@ describe("rig queue CLI", () => {
     expect(errors.join("\n")).toContain("--source is required");
   });
 
-  it("verbs whose actor is the seat's identity name OPENRIG_SESSION_NAME outside a managed seat, never their ignored flag", async () => {
+  it.each([
+    ["update", "actor", ["update", "q1", "--note", "x", "--actor", "me@rig"]],
+    ["handoff", "from", ["handoff", "q1", "--to", "bob@rig", "--body", "next"]],
+    ["claim", "destination", ["claim", "q1"]],
+    ["unclaim", "destination", ["unclaim", "q1"]],
+    ["tag", "actor", ["tag", "q1", "--add", "test"]],
+    ["block", "actor", ["block", "q1", "--on", "q2"]],
+    ["handoff-and-complete", "from", ["handoff-and-complete", "q1", "--to", "bob@rig", "--body", "next"]],
+    ["outbox-record", "sender", ["outbox-record", "--destination", "bob@rig", "--body", "next"]],
+    ["relay-answer", "actor", ["relay-answer", "q1", "--attributed-to", "person@external", "--channel", "fixture", "--text", "yes"]],
+    ["resolve", "actor", ["resolve", "q1", "--decision", "yes"]],
+  ] as const)("unbound %s explains the actor and the person's answer route when relevant", async (verb, flag, argv) => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "");
     vi.stubEnv("RIGGED_SESSION_NAME", "");
-    for (const [flag, argv] of [["actor", ["update", "q1", "--note", "x", "--actor", "me@rig"]], ["from", ["handoff", "q1", "--to", "bob@rig", "--body", "next"]],
-      ["destination", ["claim", "q1"]]] as const) {
-      errors.length = 0;
-      process.exitCode = undefined;
-      const { deps, calls } = makeDeps();
-      await createProgram({ queueDeps: deps }).parseAsync(["node", "rig", "queue", ...argv]);
-      expect(process.exitCode, argv[0]).toBe(1);
-      expect(calls, argv[0]).toEqual([]);
-      const text = errors.join("\n");
-      expect(text, argv[0]).toContain("OPENRIG_SESSION_NAME is not set");
-      expect(text, argv[0]).toContain(`--${flag} is ignored`);
-      expect(text, argv[0]).not.toContain("is required when OPENRIG_SESSION_NAME is not set");
+    const { deps, calls } = makeDeps();
+    await createProgram({ queueDeps: deps }).parseAsync(["node", "rig", "queue", ...argv]);
+    expect(process.exitCode).toBe(1);
+    expect(calls).toEqual([]);
+    const text = errors.join("\n");
+    expect(text).toContain("OPENRIG_SESSION_NAME is not set");
+    expect(text).toContain(`--${flag} is ignored`);
+    expect(text).not.toContain("is required when OPENRIG_SESSION_NAME is not set");
+    if (verb === "relay-answer" || verb === "resolve") {
+      expect(text).toContain("MCP connection bound to you");
+      expect(text).toContain("docs/reference/hosted-members.md");
+      expect(text).toContain("answer as yourself");
+      expect(text).toContain("A person answering the team's questions through their assistant");
+      expect(text).toContain("the TUI (rig tui, then attention) or Steering");
+      expect(text).toContain("Run this from a managed seat.");
+      expect(text).not.toContain("set OPENRIG_SESSION_NAME");
+    } else {
+      expect(text).not.toContain("answer as yourself");
+      expect(text).not.toContain("docs/reference/hosted-members.md");
     }
   });
 
@@ -531,7 +575,7 @@ describe("rig queue CLI", () => {
       let now = 0;
       return { timeoutMs, intervalMs: 1, sleep: async (ms: number) => { now += ms; }, now: () => now };
     }
-    const verify = (rows: Array<Record<string, unknown>>, target: { destinationSession?: string; nudge?: boolean } = { destinationSession: "bob@rig" }) => {
+    const verify = (rows: Array<Record<string, unknown>>, target: { destinationSession?: string; nudge?: boolean; parked?: boolean } = { destinationSession: "bob@rig" }) => {
       const client = rowsClient(rows);
       return waitForDeliveryOutcome(client, "qitem-t", boundedDeps(), target).then((result) => ({ result, reads: client.reads }));
     };
@@ -670,6 +714,27 @@ describe("rig queue CLI", () => {
       expect(result.detail).toContain("No terminal receipt was recorded within 10ms.");
     });
 
+    it("a parked create reports no immediate wake and shows the row's recorded wake", async () => {
+      const { result, reads } = await verify([
+        { state: "blocked", blockedOn: "external:condition", lastNudgeResult: "verified" },
+      ], { destinationSession: "bob@rig", parked: true });
+      expect(reads).toBe(1);
+      expect(result).toMatchObject({ receiptSource: "terminal", outcome: "not-requested", wakeResult: "verified", claim: { observed: false } });
+      expect(result.detail).toContain("This request sent no immediate terminal wake.");
+      expect(result.detail).toContain("Wake and claim details reflect the recorded row state.");
+    });
+
+    it("a parked create keeps its no-wake outcome when the verification read fails", async () => {
+      const client = { get: vi.fn(async () => { throw new Error("read unavailable"); }) } as unknown as Pick<DaemonClient, "get">;
+      const result = await waitForDeliveryOutcome(client, "qitem-parked-read-fails", {}, {
+        destinationSession: "bob@rig",
+        parked: true,
+      });
+      expect(result).toMatchObject({ receiptSource: "terminal", outcome: "not-requested" });
+      expect(result.detail).toContain("This request sent no immediate terminal wake.");
+      expect(result.detail).toContain("delivery receipt could not be read: read unavailable");
+    });
+
     it("a claim before any wake result ends the wait without a null duration", async () => {
       const { result } = await verify([{ state: "in-progress", claimedAt: "2026-10-08T10:00:02.000Z" }]);
       expect(result).toMatchObject({ outcome: "still-pending", claim: { observed: true }, nextAction: null });
@@ -695,6 +760,32 @@ describe("rig queue CLI", () => {
       expect(out.delivery.detail).toBe("The qitem is saved. No terminal wake was requested (--no-nudge). No claim observed yet. This is not a failed handoff.");
       expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
     });
+
+  it("reports a fresh parked create's current Slack failure as current delivery", async () => {
+    const id = "qitem-park-current-slack-failure";
+    const row = validParkCreateResponse(id, {
+      destinationClass: "pane-bound",
+      ownerNotificationLevel: "ALERT",
+      deliveryOutcome: "transport-failed",
+      deliveryFailureDetail: "connector timeout",
+      lastNudgeResult: null,
+    });
+    const { deps, calls } = makeDeps({ routes: {
+      "POST /api/queue/create": { status: 201, data: row },
+      [`GET /api/queue/${id}`]: { status: 200, data: row },
+    } });
+    await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait",
+      "--blocked-on", "external:condition", "--verify", "--json"]);
+    const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+    expect(result.delivery).toMatchObject({
+      receiptSource: "terminal",
+      outcome: "not-requested",
+      gateway: { outcome: "transport-failed", connectorAccepted: false, detail: "connector timeout" },
+    });
+    expect(result.delivery.detail).toContain("Slack delivery transport-failed: connector timeout.");
+    expect(result.delivery.detail).not.toContain("This is not a failed handoff.");
+    expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+  });
 
     it("--no-nudge to a registered person's alias keeps the bounded gateway wait (daemon destinationClass)", async () => {
       const { result, reads } = await verify([{ destinationClass: "gateway-routable" }], { destinationSession: "mike@kernel", nudge: false });
@@ -992,6 +1083,568 @@ describe("rig queue CLI", () => {
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
+    });
+
+    it("create with --blocked-on and --wake-after sends one blocked create request", async () => {
+      const { deps, calls } = makeDeps({
+        routes: {
+          "POST /api/queue/create": {
+            status: 201,
+            data: {
+              qitemId: "qitem-create-park", state: "blocked", sourceSession: STUB_SENDER,
+              destinationSession: "bob@rig", body: "Wait for remote work", blockedOn: "external:remote-work",
+              parkWarning: null,
+            },
+          },
+        },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync([
+        "node", "rig", "queue", "create",
+        "--id", "qitem-create-park",
+        "--destination", "bob@rig",
+        "--body", "Wait for remote work",
+        "--summary", "Wait for remote work",
+        "--blocked-on", "external:remote-work",
+        "--wake-after", "15m",
+        "--json",
+      ]);
+
+      const creates = calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create");
+      expect(creates).toHaveLength(1);
+      expect(creates[0]?.body).toMatchObject({
+        destinationSession: "bob@rig",
+        body: "Wait for remote work",
+        blockedOn: "external:remote-work",
+        wakeAfterSeconds: 900,
+        nudge: false,
+      });
+      expect(JSON.parse(logs.at(-1)!)).toHaveProperty("parkWarning", null);
+      expect(calls.some((call) => call.method === "POST" && /\/update$/.test(call.path))).toBe(false);
+    });
+
+    it("create --verify reports a recorded claim when the timer fires between create and verification", async () => {
+      const id = "qitem-create-park-then-claim";
+      const claimedAt = "2026-11-18T01:00:01.000Z";
+      const row = { qitemId: id, sourceSession: STUB_SENDER, destinationSession: "bob@rig", body: "Wait", destinationClass: "pane-bound" };
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          ...row, state: "blocked", blockedOn: "external:condition", parkWarning: null,
+          createdAt: "2026-11-18T01:00:00.000Z",
+        } },
+        [`GET /api/queue/${id}`]: { status: 200, data: {
+          ...row, state: "in-progress", lastNudgeResult: "verified", claimedAt, pickup: { state: "working" },
+        } },
+      } });
+      await runQueueCreate(deps, [
+        "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait",
+        "--blocked-on", "external:condition", "--wake-after", "1s", "--verify", "--json",
+      ]);
+
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create");
+      expect(request?.body).toMatchObject({ wakeAfterSeconds: 1, nudge: false });
+      const { delivery } = JSON.parse(logs.at(-1)!);
+      expect(delivery).toMatchObject({
+        receiptSource: "terminal", outcome: "not-requested", wakeResult: "verified",
+        claim: { observed: true, claimedAt, pickup: "working" },
+      });
+      expect(delivery.detail).toContain("This request sent no immediate terminal wake. Wake and claim details reflect the recorded row state.");
+      expect(delivery.detail).toContain(`Recorded claim at ${claimedAt} (pickup working).`);
+    });
+
+    it("create --verify for a park leaves the park warning to the daemon", async () => {
+      const id = "qitem-create-old-daemon";
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: { qitemId: id, state: "pending", sourceSession: STUB_SENDER, destinationSession: "bob@rig", body: "Wait" } },
+        [`GET /api/queue/${id}`]: { status: 200, data: { qitemId: id, state: "pending", sourceSession: STUB_SENDER, destinationSession: "bob@rig", body: "Wait", lastNudgeResult: null, destinationClass: "pane-bound" } },
+      } });
+      let now = 0;
+      deps.deliveryVerify = { timeoutMs: 10, intervalMs: 1, sleep: async (ms) => { now += ms; }, now: () => now };
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "create", "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--wake-after", "15m", "--verify", "--json"]);
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create")!;
+      expect(request.body).toMatchObject({ wakeAfterSeconds: 900, nudge: false });
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        state: "pending",
+        persisted: true,
+        delivery: { receiptSource: "terminal", outcome: "not-requested" },
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+      expect(errors.join("\n")).not.toContain("The row is live and may start early.");
+      expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+    });
+
+    it("does not confirm a blocker-only create from a matching row read after the reply is lost", async () => {
+      const id = "qitem-create-lost-reply";
+      const { deps, calls } = makeDeps({
+        postError: { path: "/api/queue/create", error: new DaemonConnectionError("connection dropped", "ECONNRESET") },
+        routes: { [`GET /api/queue/${id}`]: { status: 200, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait for release",
+          state: "blocked",
+          blockedOn: "external:release",
+        } } },
+      });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync([
+        "node", "rig", "queue", "create", "--id", id,
+        "--destination", "bob@rig", "--body", "Wait for release", "--summary", "Wait for release",
+        "--blocked-on", "external:release", "--json",
+      ]);
+
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        qitemId: id,
+        state: "blocked",
+        blockedOn: "external:release",
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+      expect(result).not.toHaveProperty("parkReceipt");
+      expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
+      expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+    });
+
+    it("keeps the prior forwarder's park warning unchanged", async () => {
+      const id = "qitem-create-prior-forwarder-pending";
+      const priorWarning = "The receiving daemon did not confirm the requested park options. The row was returned as saved; inspect its blocker and timer before relying on a wake.";
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "pending",
+          parkWarning: { code: "qitem_park_not_confirmed", message: priorWarning },
+        } },
+      } });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "create", "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--wake-after", "15m", "--json"]);
+
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create")!;
+      expect(request.body).toMatchObject({ wakeAfterSeconds: 900, nudge: false });
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ state: "pending", parkWarning: { code: "qitem_park_not_confirmed" } });
+      expect(result.parkWarning.message).toBe(priorWarning);
+      expect(errors.join("\n")).toContain(result.parkWarning.message);
+    });
+
+    it("accepts a matching blocker-only row from an older receiver", async () => {
+      const id = "qitem-create-prior-forwarder-blocked";
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "blocked",
+          blockedOn: "external:condition",
+        } },
+      } });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "create", "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create")!;
+      expect(request.body).toMatchObject({ nudge: false });
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        state: "blocked",
+        blockedOn: "external:condition",
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+    });
+
+    it("accepts the current daemon marker for a timed park", async () => {
+      const id = "qitem-create-current-forwarder-blocked";
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "blocked",
+          blockedOn: "external:condition",
+          parkWarning: null,
+        } },
+      } });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync([
+        "node", "rig", "queue", "create",
+        "--id", id,
+        "--destination", "bob@rig",
+        "--body", "Wait",
+        "--summary", "Wait",
+        "--blocked-on", "external:condition",
+        "--wake-after", "15m",
+        "--json",
+      ]);
+
+      const request = calls.find((call) => call.method === "POST" && call.path === "/api/queue/create")!;
+      expect(request.body).toMatchObject({ blockedOn: "external:condition", wakeAfterSeconds: 900, nudge: false });
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ state: "blocked", blockedOn: "external:condition" });
+      expect(result).toHaveProperty("parkWarning", null);
+    });
+
+    it("accepts a no-timer blocker wake when the request sent a blocker", async () => {
+      const id = "qitem-create-blocker-wake";
+      const response = validParkCreateResponse(id, { blockedOn: "qitem-dependency", parkWarning: null });
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: response } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "qitem-dependency", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ state: "blocked", blockedOn: "qitem-dependency" });
+      expect(result).not.toHaveProperty("parkReceipt");
+    });
+
+    it("keeps a prior park warning unchanged when the requested blocker differs", async () => {
+      const id = "qitem-prior-park-warning";
+      const prior = { code: "remote_warning", message: "The receiver reported a warning.", fields: ["prior"], observed: { prior: 4 } };
+      const response = validParkCreateResponse(id, { parkWarning: prior, blockedOn: "external:other" });
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: response } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result.parkWarning).toEqual(prior);
+    });
+
+    it("keeps the returned row and warning from a successful park create", async () => {
+      const id = "qitem-create-malformed-park-receipt";
+      const { deps } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "blocked",
+          blockedOn: "external:condition",
+          privateExtension: "kept-with-row",
+          parkWarning: { code: "remote_warning", message: "Saved with a receiver warning.", fields: ["prior"] },
+        } },
+      } });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "create", "--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        state: "blocked",
+        parkWarning: { code: "remote_warning", message: "Saved with a receiver warning.", fields: ["prior"] },
+        privateExtension: "kept-with-row",
+      });
+      expect(result).not.toHaveProperty("parkReceipt");
+    });
+
+    it("does not build a park warning when the daemon omits one", async () => {
+      const id = "qitem-timed-park-old-daemon-row";
+      const response = validParkCreateResponse(id, {
+        waiting: { nextBackstop: { mechanism: "timer:existing", intervalSeconds: 900 } },
+      });
+      delete response.parkWarning;
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: response } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--wake-after", "15m", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        state: "blocked",
+        blockedOn: "external:condition",
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+    });
+
+    const stateWarningCases = ["pending", "blocked", "in-progress", "done", "failed", "denied", "canceled", "handed-off"];
+    it.each(stateWarningCases)("does not synthesize a park warning for state %s", async (state) => {
+      const id = `qitem-warning-${state}`;
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: validParkCreateResponse(id, {
+        state,
+        parkWarning: undefined,
+      }) } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).not.toHaveProperty("parkWarning");
+    });
+
+    it("uses the shared verifier for an earlier gateway post on an unparked same-ID retry", async () => {
+      const id = "qitem-verify-existing-body-unparked";
+      const savedBody = "the existing saved body";
+      const row = validParkCreateResponse(id, {
+        body: savedBody,
+        deliveryOutcome: "posted",
+        createWarning: { code: "qitem_body_not_saved", message: "The supplied body was not saved." },
+      });
+      const { deps, calls } = makeDeps({ routes: {
+        "POST /api/queue/create": { status: 201, data: row },
+        [`GET /api/queue/${id}`]: { status: 200, data: row },
+      } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--verify", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        qitemId: id,
+        body: savedBody,
+        createWarning: { code: "qitem_body_not_saved", message: "The supplied body was not saved." },
+        persisted: true,
+        delivery: {
+          receiptSource: "gateway",
+          outcome: "posted",
+          connectorAccepted: true,
+        },
+      });
+      expect(result.delivery).not.toHaveProperty("gateway");
+      expect(result.delivery.detail).toBeUndefined();
+      expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
+      expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it.each([
+      {
+        label: "same-body retry",
+        rowOverrides: {
+          destinationClass: "gateway-routable",
+          deliveryOutcome: "posted",
+          replyTo: "qitem-parent",
+          parkWarning: {
+            code: "qitem_park_not_confirmed",
+            message: "qitem qitem-verify-parked-gateway-same-body-retry already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.",
+          },
+        },
+      },
+      {
+        label: "different-body retry",
+        rowOverrides: {
+          body: "the existing saved body",
+          destinationClass: "gateway-routable",
+          deliveryOutcome: "posted",
+          createWarning: { code: "qitem_body_not_saved", message: "The supplied body was not saved." },
+          parkWarning: { code: "qitem_park_not_confirmed", message: "The requested park is not confirmed." },
+        },
+      },
+    ])("does not report an earlier gateway human-ask delivery as current on a parked --verify $label", async ({ label, rowOverrides }) => {
+      const id = `qitem-verify-parked-gateway-${label.replace(/\s+/g, "-")}`;
+      const row = validParkCreateResponse(id, rowOverrides);
+      for (const compact of [false, true]) {
+        logs = [];
+        vi.stubEnv("OPENRIG_OUTPUT_COMPACT", compact ? "1" : "0");
+        const { deps, calls } = makeDeps({ routes: {
+          "POST /api/queue/create": { status: 201, data: row },
+          [`GET /api/queue/${id}`]: { status: 200, data: row },
+        } });
+        const flags = compact
+          ? ["--id", id, "--destination", "human@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--verify"]
+          : ["--id", id, "--destination", "human@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--verify", "--json"];
+        await runQueueCreate(deps, flags);
+        const output = logs.at(-1)!;
+        if (compact) {
+          expect(output).toContain("\"outcome\":\"not-requested\"");
+          expect(output).toContain("\"connectorAccepted\":null");
+          expect(output).toContain("This parked retry returned the existing row and started no new delivery. Row history: Slack receipt was posted.");
+          expect(output).not.toContain("\"outcome\":\"posted\"");
+          expect(output).not.toContain("\"connectorAccepted\":true");
+        } else {
+          const result = JSON.parse(output) as Record<string, any>;
+          expect(result).toMatchObject({
+            qitemId: id,
+            persisted: true,
+            parkWarning: { code: "qitem_park_not_confirmed" },
+            delivery: {
+              receiptSource: "gateway",
+              destinationKind: "human",
+              humanReadership: "unknown",
+              outcome: "not-requested",
+              connectorAccepted: null,
+              nextAction: `rig queue show ${id} --json`,
+            },
+          });
+          expect(result.delivery).not.toHaveProperty("threaded");
+          expect(result.delivery.detail).toContain("This parked retry returned the existing row and started no new delivery.");
+          expect(result.delivery.detail).toContain("Row history: Slack receipt was posted.");
+        }
+        expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
+        expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+        expect(process.exitCode).toBeUndefined();
+      }
+    });
+
+    it.each([
+      {
+        label: "earlier Slack post",
+        slackFields: { deliveryOutcome: "posted" },
+        expectedHistory: "Row history: Slack receipt was posted.",
+        forbiddenCurrent: ". Slack receipt: posted.",
+        expectNotFailed: true,
+      },
+      {
+        label: "earlier Slack transport failure",
+        slackFields: { deliveryOutcome: "transport-failed", deliveryFailureDetail: "old slack error" },
+        expectedHistory: "Row history: Slack delivery transport-failed: old slack error.",
+        forbiddenCurrent: ". Slack delivery transport-failed:",
+        expectNotFailed: false,
+      },
+    ])("marks an $label as row history on a hybrid terminal+Slack parked --verify same-ID retry", async ({
+      label, slackFields, expectedHistory, forbiddenCurrent, expectNotFailed,
+    }) => {
+      const id = `qitem-verify-parked-hybrid-${label.replace(/\s+/g, "-")}`;
+      const row = validParkCreateResponse(id, {
+        destinationClass: "pane-bound",
+        ownerNotificationLevel: "ALERT",
+        lastNudgeResult: "verified",
+        ...slackFields,
+        parkWarning: {
+          code: "qitem_park_not_confirmed",
+          message: `qitem ${id} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
+        },
+      });
+      for (const compact of [false, true]) {
+        logs = [];
+        vi.stubEnv("OPENRIG_OUTPUT_COMPACT", compact ? "1" : "0");
+        const { deps, calls } = makeDeps({ routes: {
+          "POST /api/queue/create": { status: 201, data: row },
+          [`GET /api/queue/${id}`]: { status: 200, data: row },
+        } });
+        const flags = compact
+          ? ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--verify"]
+          : ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--verify", "--json"];
+        await runQueueCreate(deps, flags);
+        const output = logs.at(-1)!;
+        if (compact) {
+          expect(output).toContain(expectedHistory);
+          expect(output).not.toContain(forbiddenCurrent);
+          expect(output).not.toContain("\"gateway\":");
+        } else {
+          const result = JSON.parse(output) as Record<string, any>;
+          expect(result.delivery).toMatchObject({
+            receiptSource: "terminal",
+            destinationKind: "human",
+            humanReadership: "unknown",
+            outcome: "not-requested",
+            wakeResult: "verified",
+          });
+          expect(result.delivery).not.toHaveProperty("gateway");
+          expect(result.delivery.detail).toContain(expectedHistory);
+          expect(result.delivery.detail).not.toContain(forbiddenCurrent);
+          if (expectNotFailed) expect(result.delivery.detail).toContain("This is not a failed handoff.");
+          else expect(result.delivery.detail).not.toContain("This is not a failed handoff.");
+        }
+        expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+      }
+    });
+
+    it("keeps an existing matching row from a same-ID retry but does not infer its earlier park", async () => {
+      const id = "qitem-same-id-retry";
+      const row = validParkCreateResponse(id, {
+        parkWarning: {
+          code: "qitem_park_not_confirmed",
+          message: `qitem ${id} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
+        },
+      });
+      const { deps } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: row } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        qitemId: id,
+        parkWarning: { code: "qitem_park_not_confirmed" },
+      });
+      expect(result).not.toHaveProperty("parkReceipt");
+      expect(result.parkWarning.message).toContain("this retry cannot confirm that its original blocker or timer matches the supplied park options");
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("returns the saved row and warns when a same-ID retry body was not saved", async () => {
+      const id = "qitem-same-id-body-mismatch";
+      const receivedBody = "private-body-text";
+      const row = validParkCreateResponse(id, {
+        body: receivedBody,
+        createWarning: { code: "qitem_body_not_saved", message: "The existing row body was not saved." },
+        parkWarning: { code: "qitem_park_not_confirmed", message: "The requested park is not confirmed." },
+      });
+      const { deps, calls } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: row } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ qitemId: id, body: receivedBody, createWarning: { code: "qitem_body_not_saved" } });
+      expect(result).not.toHaveProperty("parkReceipt");
+      expect(result).not.toHaveProperty("createOutcome");
+      expect(calls.filter((call) => call.method === "GET")).toHaveLength(0);
+    });
+
+    it.each([
+      {
+        label: "a previous Slack transport failure",
+        extra: { deliveryOutcome: "transport-failed", deliveryFailureDetail: "old connector failure" },
+      },
+      {
+        label: "a recorded-only Slack row",
+        extra: { ownerNotificationLevel: "RECORD", deliveryOutcome: null },
+      },
+    ])("does not synthesize a Slack receipt from $label for an exact same-body parked retry", async ({ extra }) => {
+      const id = "qitem-same-body-parked-slack-history";
+      const row = validParkCreateResponse(id, {
+        destinationClass: "gateway-routable",
+        ...extra,
+        parkWarning: {
+          code: "qitem_park_not_confirmed",
+          message: `qitem ${id} already exists. The existing row is returned unchanged; this retry cannot confirm that its original blocker or timer matches the supplied park options. No second timer or delivery was created.`,
+        },
+      });
+      const { deps, calls } = makeDeps({ routes: { "POST /api/queue/create": { status: 201, data: row } } });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result.deliveryOutcome).toBe(extra.deliveryOutcome ?? null);
+      expect(result.deliveryFailureDetail).toBe(extra.deliveryFailureDetail);
+      expect(result).not.toHaveProperty("delivery");
+      expect(JSON.stringify(result)).not.toContain("Prior row history: Slack");
+      expect(result.parkWarning).toMatchObject({ code: "qitem_park_not_confirmed" });
+      expect(calls.filter((call) => call.method === "GET")).toHaveLength(0);
+    });
+
+    it("does not treat a matching watchdog backstop as this request's live one-shot timer after readback", async () => {
+      const id = "qitem-park-readback-watchdog";
+      const { deps, calls } = makeDeps({
+        postError: { path: "/api/queue/create", error: new DaemonConnectionError("connection dropped", "ECONNRESET") },
+        routes: { ["GET /api/queue/" + id]: { status: 200, data: {
+          qitemId: id, state: "blocked", blockedOn: "external:condition",
+          sourceSession: STUB_SENDER, destinationSession: "bob@rig", body: "Wait",
+          waiting: { nextBackstop: { mechanism: "watchdog:existing", intervalSeconds: 900 } },
+        } } },
+      });
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait",
+        "--blocked-on", "external:condition", "--wake-after", "15m", "--json"]);
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({
+        qitemId: id,
+        state: "blocked",
+      });
+      expect(result).not.toHaveProperty("parkWarning");
+      expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
+      expect(calls.filter((call) => call.method === "GET" && call.path === "/api/queue/" + id)).toHaveLength(1);
+    });
+
+    it("does not confirm a park from a matching recovery GET", async () => {
+      const id = "qitem-readback-positive-park-row";
+      const { deps, calls } = makeDeps({
+        postError: { path: "/api/queue/create", error: new DaemonConnectionError("connection dropped", "ECONNRESET") },
+        routes: { [`GET /api/queue/${id}`]: { status: 200, data: {
+          qitemId: id,
+          sourceSession: STUB_SENDER,
+          destinationSession: "bob@rig",
+          body: "Wait",
+          state: "blocked",
+          blockedOn: "external:condition",
+        } } },
+      });
+
+      await runQueueCreate(deps, ["--id", id, "--destination", "bob@rig", "--body", "Wait", "--summary", "Wait", "--blocked-on", "external:condition", "--json"]);
+
+      const result = JSON.parse(logs.at(-1)!) as Record<string, any>;
+      expect(result).toMatchObject({ qitemId: id, state: "blocked", blockedOn: "external:condition" });
+      expect(result).not.toHaveProperty("parkWarning");
+      expect(result).not.toHaveProperty("persisted");
+      expect(process.exitCode).toBeUndefined();
+      expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
     });
 
     it("create with both --body and --body-file errors with exit 1 + 3-part error + does NOT contact the daemon", async () => {
@@ -2298,6 +2951,19 @@ describe("rig queue CLI", () => {
       qitemId: "qitem-1", state: "done", body: "work",
       closingTransition: { transitionId: 7, ts: "2026-10-14T21:00:00.000Z", state: "done", closureReason: "no-follow-on", closureTarget: null, actorSession: "b@r", transitionNote: "shipped it" },
     };
+
+    it.each([[[]], [["--full"]], [["--json"]], [["--full", "--json"]]])("show preserves the open note summary with flags %j", async (flags) => {
+      const notesSinceClaim = {
+        count: 2,
+        latest: { actorSession: "a@r", ts: "2026-11-19T12:59:00.000Z", excerpt: "also do Y" },
+        transitionsCommand: "rig queue transitions 'qitem-1' --full",
+      };
+      const { deps } = showRoute({ qitemId: "qitem-1", state: "in-progress", body: "work", notesSinceClaim });
+      const program = createProgram({ queueDeps: deps });
+      program.exitOverride();
+      await program.parseAsync(["node", "rig", "queue", "show", "qitem-1", ...flags]);
+      expect(JSON.parse(logs[0]).notesSinceClaim).toEqual(notesSinceClaim);
+    });
 
     it("show without --full: an open row's readView stays complete", async () => {
       const { deps } = showRoute({ qitemId: "qitem-1", state: "pending", body: "work" });

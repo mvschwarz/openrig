@@ -1,4 +1,5 @@
 import type { DaemonClient } from "../client.js";
+import { daemonFetch } from "../daemon-transport.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
 
 /**
@@ -79,12 +80,12 @@ export interface FollowIo {
   fetchImpl: typeof fetch;
 }
 
-export function realFollowIo(): FollowIo {
+export function realFollowIo(fetchImpl: typeof fetch = fetch): FollowIo {
   return {
     out: (line) => console.log(line),
     err: (line) => process.stderr.write(`${line}\n`),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    fetchImpl: fetch,
+    fetchImpl,
   };
 }
 
@@ -190,7 +191,7 @@ export async function followInstance(
   instanceId: string,
   opts: FollowOptions,
 ): Promise<number> {
-  const io = opts.io ?? realFollowIo();
+  const io = opts.io ?? realFollowIo(daemonFetch(client.baseUrl));
   const maxReconnects = opts.maxReconnects ?? 3;
   const pollIntervalMs = opts.pollIntervalMs ?? 3000;
   const streamConnectTimeoutMs = opts.streamConnectTimeoutMs ?? 5000;

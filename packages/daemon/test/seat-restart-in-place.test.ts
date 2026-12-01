@@ -269,6 +269,8 @@ function world(options: WorldOptions = {}) {
   const builds: Array<{ running?: unknown; launchWrapper?: string[]; launchShell?: string }> = [];
   /** Whether each resume command was built as a preview (one that may not write the Codex config). */
   const previews: boolean[] = [];
+  /** The occupant generation each build was given (the binding's launchGeneration). */
+  const launchGenerations: Array<string | undefined> = [];
   const wrapperEnv = options.realResumeBuilder === "env"
     ? (() => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-inplace-wrapper-"));
@@ -313,6 +315,7 @@ function world(options: WorldOptions = {}) {
     runtime: "codex",
     async buildResumeCommand(binding: NodeBinding, opts: { resumeToken: string; running?: { networkOverride: boolean; daemonOptOut: boolean; addDirs: string[] }; launchShell?: string; preview?: boolean }) {
       previews.push(opts.preview === true);
+      launchGenerations.push(binding.launchGeneration);
       builds.push({
         running: opts.running,
         ...(binding.launchWrapper ? { launchWrapper: binding.launchWrapper } : {}),
@@ -397,7 +400,7 @@ function world(options: WorldOptions = {}) {
   });
   const events = () => (db.prepare("SELECT type, payload FROM events WHERE type LIKE 'seat.restart_in_place%' ORDER BY seq").all() as Array<{ type: string; payload: string }>)
     .map((row) => ({ type: row.type, ...JSON.parse(row.payload) }));
-  return { db, service, node, session, calls, launches, proofHomes, builds, previews, events, sessionRegistry, tmux, respawnOpts,
+  return { db, service, node, session, calls, launches, proofHomes, builds, previews, launchGenerations, events, sessionRegistry, tmux, respawnOpts,
     wrapperBinDir: wrapperEnv?.binDir,
     replacementYields, get replacementReads() { return replacementReads; }, get relaunched() { return relaunched; },
     setRows: (next: NativeProcessRow[]) => { rows = next; },
@@ -420,6 +423,25 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(w.previews).toEqual([true]);
     expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
     expect(w.previews).toEqual([true, false]);
+  });
+
+  it("after a new occupant tenure (a handover), the plan and the relaunch are built for the current occupant, whatever the session env names", async () => {
+    const w = world({});
+    const first = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    // A handover mints the successor's tenure (its write of it to the session env, #4225, is best-effort).
+    const current = w.sessionRegistry.mintOccupantTenure(w.node.id, "handover").generationUuid;
+    expect(current).not.toBe(first);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
+    expect(w.launchGenerations).toEqual([current, current]);
+  });
+
+  it("an unreadable occupant ledger doesn't stop the restart: the relaunch is built as before, with no generation of its own", async () => {
+    const w = world({});
+    w.sessionRegistry.currentOccupantTenure = () => { throw new Error("no such table: occupant_tenures"); };
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
+    expect(w.launchGenerations).toEqual([undefined, undefined]);
   });
 
   it("plan reports activity, child processes and settings, and changes nothing", async () => {
@@ -1479,6 +1501,19 @@ describe("#3253: a seat with process limits: a restart in place never stops for 
     expect(result).not.toMatchObject({ outcome: "not_started" });
     expect("processLimits" in (result as object)).toBe(false);
     expect(w.respawnOpts).toEqual([expect.objectContaining({ keepLimitOf: w.node.id, processLimitsMode: "recovery" })]);
+    // #3328: the launch dir rides along as launchEnv, not env, so the kept-scope branch is still the one that runs.
+    expect(w.respawnOpts[0]).not.toHaveProperty("env");
+  });
+
+  it("#3328: a direct respawn gives the replacement the folder it runs in as its launch dir, with and without a kept limit", async () => {
+    for (const keep of [true, false]) {
+      const w = world({ shape: "direct_native", remainOnExit: "off", ...(keep ? { processLimited: true, processLimitsKeep: { keep: true } } : {}) });
+      const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
+      expect(result, `keep=${keep}`).not.toMatchObject({ outcome: "not_started" });
+      const opts = w.respawnOpts[0] as { cwd: string; launchEnv?: Record<string, string> };
+      expect(opts.launchEnv, `keep=${keep}`).toEqual({ OPENRIG_SEAT_LAUNCH_DIR: opts.cwd });
+      expect(opts, `keep=${keep}`).not.toHaveProperty("env");
+    }
   });
 
   it("a bare pane kept in a new scope whose start can't be told reports unknown, not that it went on without the limit", async () => {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { createProgram } from "../src/index.js";
 import { Command } from "commander";
 import { parse as parseYaml } from "yaml";
-import { setupCommand, runSetup, goldenPathNextSteps, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
+import { setupCommand, runSetup, goldenPathNextSteps, installingAgentReminderLines, permissionPolicyMenuLines, parseSetupProviders, routerLineLines, type SetupDeps, type SetupResult, type SetupStep } from "../src/commands/setup.js";
 import { ConfigStore } from "../src/config-store.js";
 import type { DoctorDeps } from "../src/commands/doctor.js";
 
@@ -56,11 +56,12 @@ function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCod
 
 function expectRuntimeConfigDisclosure(result: SetupResult): void {
   // Setup leaves cmux configuration alone; only managed runtime disclosures remain.
-  expect(result.runtimeConfig).toHaveLength(9);
+  expect(result.runtimeConfig).toHaveLength(8);
   expect(result.runtimeConfig.find((d) => d.path === "~/.claude/settings.json")).toBeUndefined();
-  // The other writes are disclosed beside the router-line choice: guidance blocks, the collector, plugins, ignore entries.
+  // The other writes are disclosed beside the router-line choice: guidance blocks, plugins, ignore entries.
+  // (The context collector no longer writes into the project: it lives in instance state, #3768.)
   expect(result.runtimeConfig.map((d) => `${d.runtime} ${d.path}`)).toEqual(expect.arrayContaining([
-    "claude-code CLAUDE.md (or CLAUDE.local.md when the rig chooses it)", "codex AGENTS.md", "claude-code .openrig/context-collector.cjs",
+    "claude-code CLAUDE.md (or CLAUDE.local.md when the rig chooses it)", "codex AGENTS.md",
     "codex .codex/plugins/<plugin>", "codex .git/info/exclude",
   ]));
   expect(result.runtimeConfig).toEqual(expect.arrayContaining([
@@ -369,6 +370,44 @@ describe("rig setup", () => {
     // the path must point a fresh operator at the right discovery command.
     expect(out).toContain("rig workflow specs");
     expect(out).not.toContain("rig workflow list");
+  });
+
+  it("puts the openrig plugin offer after the logins and before the daemon, as the exception that waits for an answer", () => {
+    // Steps 2 to 5 go on without stopping, so an offer the path doesn't name was skipped or bundled with the next steps.
+    const out = goldenPathNextSteps().join("\n");
+    const loginIdx = out.indexOf("claude auth status");
+    const pluginIdx = out.indexOf("offer this app's openrig plugin as its own question");
+    const daemonIdx = out.indexOf("rig daemon start");
+    expect.soft(pluginIdx).toBeGreaterThan(loginIdx);
+    expect.soft(daemonIdx).toBeGreaterThan(pluginIdx);
+    expect.soft(out).toMatch(/without stopping to ask whether to go on[^\n]*plugin offer is the exception: wait for its answer/);
+    expect.soft(installingAgentReminderLines().join(" ")).toMatch(/plugin offer waits for an answer/);
+  });
+
+  it("ends on the installing agent's path, not the manual one, since an agent can read only setup's end (0.7.26 re-walk)", () => {
+    const lines = goldenPathNextSteps();
+    const out = lines.join("\n");
+    // A C4 leg's agent ran `rig setup | tail -40`, followed the manual path's rig send, and lost the return route.
+    expect(out).toMatch(/Manual path \(without the operator\)[^\n]*no return route/);
+    expect(lines.slice(-2).join(" ")).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
+    expect(lines.slice(-2).join(" ")).toContain("read its SKILL.md with your file-read tool");
+    expect(out.indexOf("Installing agent: steps 1-5")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
+  });
+
+  it("prints the installing agent's reminder as setup's last lines, after the router line and the permission menu", async () => {
+    // CodeRabbit on #4123: the router line and the menu printed after the golden path, so `rig setup | tail` missed the reminder.
+    const program = new Command();
+    program.addCommand(setupCommand(makeDeps()));
+    const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "setup", "--dry-run"]));
+    const out = logs.join("\n").split("\n");
+    expect(out.filter((l) => l.trim()).slice(-2)).toEqual(installingAgentReminderLines());
+    const at = (s: string) => out.findIndex((l) => l.includes(s));
+    const reminders = out.flatMap((l, i) => (l.includes("Installing agent: steps 1-5") ? [i] : []));
+    expect(reminders).toHaveLength(2);
+    // The route (the golden path, with its reminder) still comes before the router line and the menu; the repeat comes after.
+    expect(reminders[0]).toBeLessThan(at("The one line OpenRig can add"));
+    expect(at("The one line OpenRig can add")).toBeLessThan(at("Permission policy (optional"));
+    expect(reminders[1]).toBeGreaterThan(at("Permission policy (optional"));
   });
 
   it("fails setup honestly when tmux is installed but the default control socket is unhealthy", async () => {

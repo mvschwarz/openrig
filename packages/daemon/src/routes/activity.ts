@@ -223,6 +223,9 @@ activityRoutes.post("/runner-channel", async c => {
     return c.json({ ...result, ...(continuation ? { continuation } : {}) });
   } catch (error) { return channelFailure(c, error); }
 });
+/** How often an idle runner-channel stream carries a comment, well inside the runner's 300-second body timeout. */
+export const RUNNER_STREAM_KEEPALIVE_MS = 30_000;
+
 activityRoutes.get("/runner-channel", c => {
   try {
     const channel = channelService(c), token = channelToken(c);
@@ -259,9 +262,14 @@ activityRoutes.get("/runner-channel", c => {
       // Subscribe before the retained read. Notifications are hints; the outbox is authority.
       const unsubscribe = channel.subscribe(() => { void drain(); });
       const timer = setInterval(() => { void drain(); }, 250);
+      // An idle stream sends no bytes, so the runner's fetch would end it at its 300-second body timeout, and streams that
+      // opened together would all reconnect together. A comment keeps it open. It's written only between drains, so it
+      // never lands between a frame's size line and the frame.
+      // A write to a stream the client just dropped can reject before onAbort runs; the keepalive is best effort.
+      const keepalive = setInterval(() => { if (!draining && !closed) void stream.write(": keepalive\n\n").catch(() => {}); }, RUNNER_STREAM_KEEPALIVE_MS);
       stream.onAbort(close);
       try { await drain(); await ended; }
-      finally { clearInterval(timer); unsubscribe(); disconnect(); await stream.close(); }
+      finally { clearInterval(timer); clearInterval(keepalive); unsubscribe(); disconnect(); await stream.close(); }
     });
   } catch (error) { return channelFailure(c, error); }
 });

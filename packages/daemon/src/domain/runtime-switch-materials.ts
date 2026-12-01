@@ -6,7 +6,7 @@ import type { NodeBinding, ResolvedStartupFile, RuntimeAdapter } from "./runtime
 import { resolveConcreteHint } from "./runtime-adapter.js";
 import type { ParsedStartupContext } from "./seat-lifecycle-service.js";
 import { resolveAgentRef, type AgentResolverFsOps } from "./agent-resolver.js";
-import { resolveNodeConfig, selectedPluginPaths, type ResolutionContext } from "./profile-resolver.js";
+import { resolveNodeConfig, selectedPluginPaths, RESTORE_POLICY_LEVEL, type ResolutionContext } from "./profile-resolver.js";
 import { claudeConflictTargetPath, filterProtectedProjections, planProjection, projectionConflictWarnings, type ProjectionPlan } from "./projection-planner.js";
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { isKeptPluginSkill, reconcileSkillLoadout, type SkillLoadout, type SkillRuntime } from "./skill-catalog.js";
@@ -107,7 +107,10 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
       profileName: member.profile, specRoot: source.resolved.sourcePath, member, pod, rig, ...input.resolution });
     if (!resolved.ok) throw new Error(`The seat's agent spec doesn't resolve for ${runtime}: ${resolved.errors.join("; ")}`);
     const config = resolved.config;
-    resolvedSpec = { name: config.resolvedSpecName, version: config.resolvedSpecVersion, hash: config.resolvedSpecHash, restorePolicy: config.restorePolicy };
+    // The node holds a resolved value, not a member override: keep the narrower policy without rejecting a newly narrowed spec.
+    const restorePolicy = node.restorePolicy && (RESTORE_POLICY_LEVEL[node.restorePolicy] ?? -1) > (RESTORE_POLICY_LEVEL[config.restorePolicy] ?? 0)
+      ? node.restorePolicy : config.restorePolicy;
+    resolvedSpec = { name: config.resolvedSpecName, version: config.resolvedSpecVersion, hash: config.resolvedSpecHash, restorePolicy };
     const declared = specSettingsForRuntime(source.resolved.spec, member.profile, runtime);
     specModel = declared.model;
     specEffort = declared.effort;

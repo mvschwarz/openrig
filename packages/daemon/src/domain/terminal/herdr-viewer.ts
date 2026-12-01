@@ -280,11 +280,13 @@ export class HerdrViewer {
       // Recognize legacy ignore-size writable clients as well as sizing attaches.
       const flags = entry.readOnly ? [["-r"]] : [["-f", "ignore-size"], []];
       const targetName = argv[4]!;
+      // Verify the generated script's UTF-8 flag on its foreground native client too.
+      const utf8 = argv[2]?.includes('"$@" -u attach') ? ["-u"] : [];
       const verified = info?.foreground_processes?.some(p => {
         const actual = p.argv;
         if (Array.isArray(actual) && actual.length === argv.length && argv.every((word, index) => actual[index] === word)) return true;
         return Array.isArray(actual) && flags.some(flag => {
-          const expected = [argv[5]!, ...server, "attach", ...flag, "-t"];
+          const expected = [argv[5]!, ...server, ...utf8, "attach", ...flag, "-t"];
           return expected.every((word, index) => actual[index] === word)
             && actual.length === expected.length + 1
             && (actual[expected.length] === `=${targetName}` || actual[expected.length] === binding.sessionId);

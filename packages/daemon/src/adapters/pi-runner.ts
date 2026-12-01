@@ -39,7 +39,7 @@ import { OpenRouterChargeLookup, openRouterGenerationFetcher, type ChargeProvena
 import { OMP_MAX_FRAME_BYTES, OmpFrameDecoder, ompProtocolV2Limit } from "./omp-rpc-frame.js";
 import {
   piSeatPaths, buildPiChildArgs, buildPiChildEnv, buildPendingRunnerState, parsePiRunnerState,
-  PI_RUNNER_READY_MARKER, PI_RUNNER_EXIT_MARKER, PI_RUNNER_ERROR_MARKER, PI_PROVIDER_ENV_VARS,
+  PI_RUNNER_READY_MARKER, PI_RUNNER_EXIT_MARKER, PI_RUNNER_ERROR_MARKER, PI_PROVIDER_ENV_VARS, PI_RUNNER_LAUNCH_PATH_ENV,
   type PiRunnerState, type RunnerRuntime,
 } from "./pi-runner-protocol.js";
 
@@ -2972,9 +2972,30 @@ function runnerFrameBound(buffer: string): { limit: number; chars?: number } {
   return { limit: chars + overhead, chars };
 }
 
+/** How long a runner waits before it dials the daemon again after a failed attempt. The first wait stays short, so a
+ *  healthy daemon is reached at once. Repeated failures double it up to a cap, and every wait is scaled by a random factor
+ *  between 0.5 and 1.5, so runners that failed together don't redial together. It never gives up. (The doubling to a cap
+ *  with a random factor follows the network connector's backoff.) */
+export function runnerRedialDelayMs(failures: number, random: () => number = Math.random): number {
+  const base = Math.min(RUNNER_REDIAL_MAX_MS, RUNNER_REDIAL_FIRST_MS * 2 ** Math.max(0, failures - 1));
+  return Math.round(base * (0.5 + random()));
+}
+const RUNNER_REDIAL_FIRST_MS = 250, RUNNER_REDIAL_MAX_MS = 8_000;
+
+/** Waits `ms`, or ends at once when `signal` aborts, with its timer cleared: a runner that's stopping doesn't sit out a
+ *  backoff of up to 12 s, and no timer holds its exit. It never rejects. */
+function waitUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => { signal.removeEventListener("abort", stop); resolve(); }, ms);
+    const stop = () => { clearTimeout(timer); resolve(); };
+    signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
 /** Pi's HTTP/SSE wire loop; it owns no native executor or durable receiver journal. */
 export async function connectPiRunnerChannel(core: RunnerCore, endpoint: { baseUrl: string; token: string }, runId: string, signal: AbortSignal): Promise<void> {
-  let retained = false, cursor = 0;
+  let retained = false, cursor = 0, failures = 0;
   while (!signal.aborted) {
     try {
       if (!core.isReady()) { await new Promise(resolve => setTimeout(resolve, 100)); continue; }
@@ -3000,6 +3021,7 @@ export async function connectPiRunnerChannel(core: RunnerCore, endpoint: { baseU
       try {
         for (;;) {
           const chunk = await reader.read(); if (chunk.done) break;
+          failures = 0; // The stream delivers, so a later redial starts quick again.
           buffer += chunk.value.replace(/\r/g, "");
           let end: number;
           while ((end = buffer.indexOf("\n\n")) >= 0) {
@@ -3019,11 +3041,12 @@ export async function connectPiRunnerChannel(core: RunnerCore, endpoint: { baseU
         }
       } finally { await reader.cancel().catch(() => {}); }
     } catch { /* Same live process/map reconnects; native writes never replay here. */ }
-    if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 250));
+    if (!signal.aborted) await waitUnlessAborted(runnerRedialDelayMs(++failures), signal);
   }
 }
 
 async function postPiRunnerChannel(endpoint: { baseUrl: string; token: string }, body: Record<string, unknown>, signal: AbortSignal, onPermanentRunRefusal: () => void, onContinuation?: (line: string) => void): Promise<boolean> {
+  let failures = 0;
   while (!signal.aborted) {
     try {
       const response = await fetch(new URL("/api/activity/runner-channel", endpoint.baseUrl), { method: "POST",
@@ -3041,7 +3064,7 @@ async function postPiRunnerChannel(endpoint: { baseUrl: string; token: string },
         return false;
       }
     } catch { /* A lost response retries the saved receipt, never the native operation. */ }
-    if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 250));
+    if (!signal.aborted) await waitUnlessAborted(runnerRedialDelayMs(++failures), signal);
   }
   return false;
 }
@@ -3136,12 +3159,18 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   // OMP runs under a per-seat HOME, wrapped Pi launches hand the resolved
   // Pi binary to the wrapper, and a pi-rpc fork names its own executable
   // (--command), so a HOME-dependent launcher on PATH (a mise shim) is
-  // resolved first with the runner's own environment. Unwrapped Pi stays
-  // bare "pi".
+  // resolved first with the runner's own environment. The lookup tries the
+  // daemon's PATH first, so the seat runs the binary the daemon checked, then
+  // the pane's. Unwrapped Pi found on neither stays bare "pi".
+  const launchPath = process.env[PI_RUNNER_LAUNCH_PATH_ENV];
+  const lookupEnv = launchPath
+    ? { ...process.env, PATH: [launchPath, process.env.PATH].filter(Boolean).join(nodePath.delimiter) } : process.env;
+  const mustResolve = Boolean(args.command || runtime === "omp" || args.launchWrapper?.length);
   let command: string = args.command ?? runtime;
-  if (args.command || runtime === "omp" || args.launchWrapper?.length) {
-    const resolved = resolveRuntimeExecutable(args.command ?? runtime, process.env);
-    if (!resolved.ok) {
+  if (mustResolve || launchPath) {
+    const resolved = resolveRuntimeExecutable(command, lookupEnv);
+    if (resolved.ok) command = resolved.path;
+    else if (mustResolve) {
       console.error(`[${runtime}-runner] ERROR launch: ${resolved.error}`);
       // Record the exit for this launch so the adapter fails it now instead
       // of waiting out its readiness timeout. The durable cursor survives.
@@ -3154,7 +3183,6 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       process.exitCode = 127;
       return;
     }
-    command = resolved.path;
   }
 
   // OPR.0.7.0.2 K4: OpenRouter's charge, looked up with the key this runner forwarded to Pi, only for requests whose

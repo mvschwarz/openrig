@@ -61,3 +61,11 @@ it.each(Object.entries(p.LIFECYCLE_READ_FLAGS) as Array<[string, { read: string;
     const valueFree = cmd.options.filter(o => !o.required && !o.optional).map(o => o.long);
     for (const flag of [form.read, ...form.flags]) expect(valueFree, `${prefix} ${flag}`).toContain(flag);
   });
+
+// The walk reads long options only, and gives every option it doesn't list a value. A short alias or an option whose value
+// is optional would read differently in commander, so none of the read commands declares either.
+it.each(Object.keys(p.LIFECYCLE_READ_FLAGS))("%s declares no short alias and no optional-value option", prefix => {
+  let cmd = createProgram();
+  for (const part of prefix.split(" ")) cmd = cmd.commands.find(c => c.name() === part)!;
+  expect(cmd.options.filter(o => o.short || o.optional).map(o => o.flags)).toEqual([]);
+});

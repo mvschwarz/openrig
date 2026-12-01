@@ -112,6 +112,9 @@ a deadline of 60 seconds, so one slow hub doesn't hold the others. With no activ
      closes the way its queue closes one: done with the resolution and the closure reason (`no-follow-on`, `canceled`
      or `denied`), or failed when the local item failed. A close with no resolution sends the closer's own note on that
      close, or "Closed without a stated result." No other note on the item is sent.
+
+   A stage note goes out only while it's still true. An item the seat picked up before its queued note went out gets
+   the pickup note alone, and one that finished before its notes went out gets only its result.
 3. Under a backlog, reporting keeps pace with intake. A pass reports up to twice as many items as it can take, results
    first, then pickups, then queued notes, so finished work doesn't sit behind work still open and the hub doesn't show
    it in progress. An item handed on here, once or along a chain of handoffs, whose last item is still open waits its
