@@ -229,7 +229,7 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
         LEFT JOIN compaction_readings r ON r.pi_session_id = e.pi_session_id AND r.pi_entry_id = e.entry_id
         LEFT JOIN occupant_tenures t ON t.node_id = e.node_id AND t.generation_uuid = e.occupant_generation
         WHERE e.node_id = ? AND e.kind = 'compaction' AND e.origin = 'own' AND (r.completed IS NULL OR r.completed = 1)
-        ORDER BY e.entry_timestamp ASC, e.id ASC`).all(nodeId) as Array<Reading & { at: string; gen: string | null; boot: string | null }>;
+        ORDER BY e.entry_timestamp ASC, e.id ASC`).all(nodeId) as Array<Reading & { at: string; gen: string | null; boot: string | null; completed: number | null }>;
       for (const e of entries) {
         // An entry is attributed to the occupant whose runner posted it only when it was made after that occupant booted.
         // One made before (a relaunched runner's first post carries its predecessor's) is left out, not credited to this
