@@ -7,7 +7,7 @@
 // contract on the forwarded path (arch ruling 4 addition riding R15-3:
 // origin's audit row is THE record); only the one verb allowlist gates.
 
-import { describe, it, expect } from "vitest";
+import { afterAll, beforeAll, describe, it, expect, vi } from "vitest";
 import { Hono } from "hono";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
@@ -56,7 +56,8 @@ function post(app: Hono, body: Record<string, unknown>) {
 }
 
 // Bearer env for the forward legs.
-process.env["B"] = "remote-token";
+beforeAll(() => { vi.stubEnv("B", "remote-token"); });
+afterAll(() => { vi.unstubAllEnvs(); });
 
 describe("POST /action — FR-4 remote forwarding", () => {
   it("hostId ABSENT: the existing local write path runs byte-for-byte", async () => {
