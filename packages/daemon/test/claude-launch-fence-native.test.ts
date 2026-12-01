@@ -383,5 +383,33 @@ describe.runIf(available()).sequential("Claude launch fence, native (private tmu
     expect(arm).toMatchObject({ generation: current });
     expect(seen.filter((s) => s.under === replacement && s.code === "hook_bridge_stale_occupant"), "no prior-occupant refusal").toEqual([]);
     expect(hookBridge.preference(node.id)).toMatchObject({ desired: true, armedGeneration: current });
+
+    // dev-qa: the replacement's own environment names the current tenure, not the session environment's first one.
+    const generationOf = (pid: number): string | null => {
+      const env = process.platform === "linux"
+        ? fs.readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").join("\n")
+        : execFileSync("ps", ["-E", "-ww", "-o", "command=", "-p", String(pid)], { env: cleanEnv, encoding: "utf8" }).split(" ").join("\n");
+      return /^OPENRIG_OCCUPANT_GENERATION=(\S+)$/m.exec(env)?.[1] ?? null;
+    };
+    expect(generationOf(replacement)).toBe(current);
+    expect((await tmux(`show-environment -t ${q(seat)} OPENRIG_OCCUPANT_GENERATION`)).trim(), "the session env still names the first tenure")
+      .toBe(`OPENRIG_OCCUPANT_GENERATION=${first}`);
+    // dev-qa: the replacement's identity is recorded (before the fix it was refused as another occupant's).
+    const identity = await waitFor("the replacement's identity recorded", () => seen.find((s) => s.route === "activity/hooks" && s.family === "session_identity"
+      && s.under === replacement));
+    expect(identity, JSON.stringify(identity)).toMatchObject({ status: 200, ok: true, tokenPersisted: true });
+    // dev-qa: a send goes through the bridge. The transport's handoff (deposit, under the seat's lease) queues it; the
+    // replacement's real waiter polls, takes it and acks it for the current tenure.
+    const outboxId = `qa-${randomUUID()}`;
+    const deposited = await guard.exclusive(node.id, async () => hookBridge.deposit({ nodeId: node.id, session: seat, occupant: current, pane }, seat,
+      "dev-qa: a message through the bridge", { actorSession: "dev-qa@test" }, [outboxId]));
+    expect(deposited).toMatchObject({ ok: true, outcome: "bridged", outboxIds: [outboxId] });
+    const acked = await waitFor("the replacement's waiter acked the message", () => seen.find((s) => s.route === "hook-bridge/ack" && s.under === replacement && s.status === 200));
+    expect(acked, JSON.stringify(acked)).toMatchObject({ generation: current });
+    const row = db.prepare("SELECT delivery_state AS deliveryState, json_extract(guard_delivery, '$.state') AS state, json_extract(guard_delivery, '$.armId') AS armId FROM outbox_entries WHERE outbox_id = ?")
+      .get(outboxId) as Record<string, unknown>;
+    expect(row, JSON.stringify(row)).toMatchObject({ deliveryState: "delivered", state: "handed-to-hook", armId: arm.armId });
+    expect(hookBridge.queued(node.id).map((r) => r.outboxId), "nothing left queued").toEqual([]);
+    fs.writeFileSync(nodePath.join(process.env["QA_DUMP"] ?? root, "tenure-seen.json"), JSON.stringify({ first, current, running, replacement, row, seen }, null, 1));
   }, 120_000);
 });
