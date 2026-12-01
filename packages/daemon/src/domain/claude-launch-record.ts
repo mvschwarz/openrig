@@ -122,14 +122,16 @@ export function runsUnchangedFile(file: string, process: { executablePath?: stri
  * to, so argv[0] names only that file.
  */
 export function resolveClaudeLauncher(input: { argv: readonly string[]; env: Readonly<Record<string, string>> | null; cwd: string | null;
-  executablePath: string | null; typed?: string | null; lookedUpBy?: "classic" | "managed" }): { launcher: string | null; file: string | null; how: string } {
+  executablePath: string | null; typed?: string | null; lookedUpBy?: "classic" | "managed" | "either" }): { launcher: string | null; file: string | null; how: string } {
   // A launch that looked up a bare name is looked up first, as it did: a wrapper found there that execs a pinned Claude
   // leaves that Claude's path as argv[0], and the wrapper is still the launcher.
   if (input.typed && !input.typed.includes("/")) {
     const found = onPath(input.typed, input.env, input.cwd);
     if (found) return { launcher: found, file: null, how: input.lookedUpBy === "managed"
       ? `the managed launch looked up \`${input.typed}\` on the PATH it gave Claude; looked up there again`
-      : `the launch typed \`${input.typed}\`, looked up on its own PATH` };
+      : input.lookedUpBy === "either"
+        ? `\`${input.typed}\` looked up on the running Claude's own PATH, as its launch did (a classic launch types it; a managed one looks it up there)`
+        : `the launch typed \`${input.typed}\`, looked up on its own PATH` };
   }
   const [argv0, argv1] = input.argv;
   if (argv0 && SCRIPT_RUNTIMES.test(nodePath.basename(argv0)) && argv1 && nodePath.isAbsolute(argv1)) {

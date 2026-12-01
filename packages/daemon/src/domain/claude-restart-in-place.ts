@@ -74,7 +74,7 @@ export interface ClaudeRestartIo {
   /** The file a launcher selects now, and whether it is a custom script; null when it isn't an executable file now. */
   launcherTarget(launcher: string): { target: string; customScript: boolean } | null;
   /** `<executable> --version`, bounded, in `env` when given (else the daemon's); null when it can't be read. */
-  readVersion(executable: string, env?: Readonly<Record<string, string>>): Promise<string | null>;
+  readVersion(executable: string, env?: Readonly<Record<string, string>>, cwd?: string | null): Promise<string | null>;
   /** A process's environment as the OS reads it (its launch's); null when it can't be read. */
   readEnvironment(pid: number): Promise<Record<string, string> | null>;
   /** A file's change time (ms) and identity, never its contents; null when it can't be read. */
@@ -479,13 +479,13 @@ export class ClaudeInPlaceRestart {
     const inPane = row && panePid !== null && paneForegroundHolds(rows2, panePid, row, finished.conversationId);
     const cutover = rows2.length === 0
       ? { state: "unknown" as const, detail: "The process table couldn't be read, so whether the restart's replacement still runs in the pane isn't known." }
+      : row && panePid === null
+      ? { state: "unknown" as const, detail: `Process ${finished.newPid}, the restart's replacement, still runs, but the pane's process couldn't be read, so whether it's the pane's Claude isn't known.` }
       : !row
       ? { state: "seat_restarted_since" as const, detail: "The restart's replacement process is no longer running; what runs in the pane now wasn't started by this restart." }
       : inPane
         ? { state: "verified" as const, detail: `Process ${finished.newPid}, started ${finished.newStartedAt}, the restart's replacement, is still the pane's Claude.` }
-        : { state: "not_in_pane" as const, detail: panePid === null
-          ? `Process ${finished.newPid}, the restart's replacement, still runs, but the pane's process couldn't be read, so it isn't shown to be the pane's Claude.`
-          : `Process ${finished.newPid}, the restart's replacement, still runs, but it isn't the pane's Claude on the requested conversation now.` };
+        : { state: "not_in_pane" as const, detail: `Process ${finished.newPid}, the restart's replacement, still runs, but it isn't the pane's Claude on the requested conversation now.` };
     const conversation = this.conversationAfter(target, finished.conversationId, finished.newPid !== null && finished.newStartedAt !== null
       ? { pid: finished.newPid, startedAt: finished.newStartedAt } : null);
     const argv = row ? processArgv(row.command) : null;
@@ -586,10 +586,10 @@ export class ClaudeInPlaceRestart {
     // A record that names only a version-specific file has no launcher to keep (a backstop: every writer now records no
     // launcher when only the running file is named).
     const launcher = recorded?.launcher && !isVersionFile(recorded.launcher) ? this.recordedLauncher(recorded)
-      // A seat with no explicit executable found `claude` on a PATH: a classic one typed it into its shell, and a managed
-      // one looked it up on the PATH it gave Claude. That lookup, on the running Claude's own PATH, comes first. An
-      // explicit executable (a kept pane's carried file) had no lookup, so it stays its own command line's.
-      : await this.io.resolveLauncher({ pid: process.pid, argv, executablePath, typed: binding.claudeExecutable ? null : "claude",
+      // With no record of this launch, it found `claude` on a PATH: a classic launch typed it into its shell, and a managed
+      // one looked it up on the PATH it gave Claude. That lookup, on the running Claude's own PATH, comes first. A record
+      // that names no launcher (a kept pane's relaunch of its file looked nothing up) stays unknown: it isn't looked up.
+      : await this.io.resolveLauncher({ pid: process.pid, argv, executablePath, typed: recorded ? null : "claude",
         lookedUpBy: binding.permissionMode === undefined ? "classic" : "managed" });
     if (!launcher.target) {
       return { ok: false, code: "launch_unreadable", message: `The executable to relaunch couldn't be established (${launcher.detail}). Nothing was stopped.`,
@@ -640,7 +640,8 @@ export class ClaudeInPlaceRestart {
     // A custom launcher script chooses its Claude itself, possibly by its environment: it's asked in the seat's (the
     // running Claude's, as the OS reads it), and its answer is a prediction of what the relaunch selects.
     const seatEnv = launcher.customScript ? await this.io.readEnvironment(process.pid).catch(() => null) : null;
-    const targetVersion = await this.io.readVersion(launcher.target, seatEnv ?? undefined);
+    const targetVersion = launcher.customScript ? await this.io.readVersion(launcher.target, seatEnv ?? undefined, seatEnv ? cwd : null)
+      : await this.io.readVersion(launcher.target);
 
     let launchShell: string | undefined;
     if (binding.launchWrapper?.length) {
@@ -855,6 +856,10 @@ export class ClaudeInPlaceRestart {
       else if (kill.why !== "process") return { ok: false, signalled: true, failure: `Claude didn't exit within ${window} of TERM, and KILL wasn't sent to pid ${link.pid}: ${kill.message}` };
     }
     const after = await wait();
+    if (after === "gone" && killed.length === 0) {
+      // Every survivor exited before its KILL's check: nothing was killed.
+      return { ok: true, path: "graceful", detail: `Claude exited by itself just past the ${window} TERM window; no KILL was sent.` };
+    }
     if (after === "gone") {
       return { ok: true, path: "forced", detail: `Claude didn't exit within ${window} of TERM; pid ${killed.join(", ")} ${killed.length === 1 ? "was" : "were"} killed.` };
     }
@@ -971,8 +976,9 @@ export class ClaudeInPlaceRestart {
         remainingStep: paneState === "gone" ? "The seat's pane is gone and nothing replaced it. Resume the conversation in a new pane for this seat with the recovery command." : "Resolve the pane, then resume with the recovery command. Nothing was retried.",
         message: `${subject} exited (observed), but the resume was not started: ${failure}` };
     }
-    if (processState === "partial") {
-      // Part of the chain still runs, a Claude among it perhaps: no resume is offered beside it (the maintainer's item 9).
+    if (processState === "partial" || processState === "running") {
+      // Some or all of the chain still runs (here with the pane gone or unread), a Claude among it perhaps: no resume is
+      // offered beside it (the maintainer's item 9).
       const { recoveryCommand: _beside, ...rest } = base;
       return { ...rest, outcome: "native_unknown", couldNotSee: [...report.couldNotSee, `the seat's state after the stop (${observedAfterStop.detail})`],
         remainingStep: `Process ${alive.join(", ")} of the original Claude's chain still ${alive.length === 1 ? "runs" : "run"}. Check the pane (rig capture ${target.sessionName}) and stop ${alive.length === 1 ? "it" : "them"} before resuming the conversation: a resume beside a running Claude puts two on it. Nothing was retried.`,

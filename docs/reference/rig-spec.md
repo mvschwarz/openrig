@@ -1098,14 +1098,15 @@ setting to set or clear) and what is `unknown`.
 - **Target:** the version the seat's installation selects now, read from the file its launcher resolves to. "The
   installation's launcher" is the native installer's `~/.local/bin/claude`, the npm or Homebrew `bin/claude` link, or
   a custom wrapper: the one this Claude's launch recorded, else reconstructed from its command line and its own `PATH`
-  (never the daemon's), and labelled as a reconstruction. A seat that found `claude` on a `PATH` has it looked up there
-  first: a classic launch typed it, and a managed launch looked it up on the `PATH` it gave Claude, so a managed seat
-  running since before OpenRig recorded launches still finds its installation's launcher after an update. An explicit
-  executable isn't looked up. A wrapper's own choice of Claude is kept. When only the file Claude runs can be found (no
+  (never the daemon's), and labelled as a reconstruction. With no record of its launch, `claude` is looked up on that
+  `PATH` first: a classic launch typed it, and a managed launch looked it up on the `PATH` it gave Claude, so a managed
+  seat running since before OpenRig recorded launches still finds its installation's launcher after an update; a kept
+  pane's relaunch carries the same lookup forward. A record that names no launcher (a launch that ran a file it was
+  given) stays unknown and isn't looked up. A wrapper's own choice of Claude is kept. When only the file Claude runs can be found (no
   launcher), the relaunch runs that same file, and the plan says an update can't be seen.
   A custom wrapper's `--version` answer is a prediction of the Claude it will select. It's asked in the seat's
-  environment (the running Claude's, as the OS reads it). When that can't be read, the wrapper's selection is unknown,
-  so its answer can't make a restart `nothing_to_change`.
+  environment and folder (the running Claude's, as the OS reads them). When the environment can't be read, the
+  wrapper's selection is unknown, so its answer can't make a restart `nothing_to_change`.
 - **Observed after:** what the replacement's own launch recorded. The target's version is credited to it only when the
   target was unchanged between reading its version and the launch, and the OS names that file for the replacement.
   Behind a custom wrapper, it's the version of the file the OS names for the replacement, unchanged since it started;
@@ -1138,8 +1139,9 @@ are left for the person.
 recovery command where one applies:
 - `not_started`: nothing was stopped and the original still runs, so there's no recovery command: running one beside it
   would put a second Claude on the conversation.
-- A stop that ended only part of the chain (a launcher gone, the Claude it started still running) is `native_unknown`,
-  with no recovery command: `remainingStep` names the processes still running, to stop before resuming.
+- A stop that ended only part of the chain (a launcher gone, the Claude it started still running), or after which the
+  chain still runs while the pane reads gone or can't be read, is `native_unknown`, with no recovery command:
+  `remainingStep` names the processes still running, to stop before resuming.
 - `incomplete`: it exited, but the resume wasn't proven; the pane may be held for recovery.
 - `native_unknown`: what happened couldn't be observed. When the resume started but the process in the pane couldn't be
   proven to be the replacement, there's no recovery command: look at the pane (`rig capture <seat>`) first.
@@ -1171,7 +1173,7 @@ as `lastRestart`.
 - The same seat checks as a Codex seat's restart, such as `claimed_session` for a seat OpenRig didn't launch.
 
 **`--verify`** re-reads the last restart's evidence; it restarts nothing and writes nothing. It shows:
-- whether its replacement still runs in the pane (`unknown` when the process table can't be read);
+- whether its replacement still runs in the pane (`unknown` when the process table or the pane's process can't be read);
 - whether the conversation is the requested one or a proven rotation;
 - whether the replacement's arguments carry each setting it composed;
 - the replacement's recorded version.
@@ -1193,8 +1195,9 @@ setting took effect.
   the file it runs. The restart refuses such a seat with `resume_binding_unverified` and stops nothing. A managed seat
   whose pinned file is there restarts, but its replacement's hooks aren't tied to it: sends stay typed and its session
   identity isn't recorded until the seat's next OpenRig launch.
-- A managed Homebrew seat with no launch record refuses with `launch_unreadable` once brew has removed the version it
-  runs, until the seat's next OpenRig launch records its `bin/claude`.
+- A seat with no launch record and no readable environment (no `PATH` to look `claude` up on) refuses with
+  `launch_unreadable` once an update (brew, say) has removed the version it runs, until the seat's next OpenRig launch
+  records its launcher.
 
 ### Choosing the Claude instruction file
 

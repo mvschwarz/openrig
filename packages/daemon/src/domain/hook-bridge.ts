@@ -99,10 +99,10 @@ export class HookBridgeError extends Error {
 }
 
 /** A Claude executable's version from `<executable> --version`, or null. It runs off the daemon's event loop. */
-export function claudeVersion(executable: string, env?: Readonly<Record<string, string>>): Promise<string | null> {
+export function claudeVersion(executable: string, env?: Readonly<Record<string, string>>, cwd?: string | null): Promise<string | null> {
   return new Promise((resolve) => {
     try {
-      execFile(executable, ["--version"], { encoding: "utf8", timeout: 5000, ...(env ? { env: { ...env } } : {}) }, (_error, stdout) => resolve(/(\d+\.\d+\.\d+)/.exec(`${stdout ?? ""}`)?.[1] ?? null));
+      execFile(executable, ["--version"], { encoding: "utf8", timeout: 5000, ...(env ? { env: { ...env } } : {}), ...(cwd ? { cwd } : {}) }, (_error, stdout) => resolve(/(\d+\.\d+\.\d+)/.exec(`${stdout ?? ""}`)?.[1] ?? null));
     } catch { resolve(null); }
   });
 }

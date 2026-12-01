@@ -419,6 +419,8 @@ describe.runIf(available()).sequential("Claude in-place restart, native (private
     expect(remaining, `the old Claude is gone: ${summary}`).not.toContain(oldClaude);
     expect(result.status, summary).toBe(200);
     expect(result.body, summary).toMatchObject({ ok: true, outcome: "restarted", pane, paneShape: shape });
+    // The shim's Claude ignored TERM and was killed: the result names the forced stop and the process killed.
+    expect(result.body.stop, summary).toEqual({ path: "forced", detail: expect.stringMatching(new RegExp(`pid ${oldClaude} was killed\\.$`)) });
     expect(remaining, "one Claude runs: the replacement shim's").toHaveLength(1);
     expect(parentOf(remaining[0]!), "under the replacement shim").toBe(result.body.newProcess.pid);
     expectResumeArgs(argsOf(result.body.newProcess.pid));

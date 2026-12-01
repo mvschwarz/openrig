@@ -422,6 +422,24 @@ describe.runIf(available()).sequential("Claude installed version, native (privat
     expect(observation.wrapperRuns, `the forced relaunch went through the wrapper: ${JSON.stringify(observation)}`).toBe(2);
   }, 90_000);
 
+  // dev-review2's A: with no record, a kept pane's reader looks `claude` up on the running Claude's PATH first, as the
+  // restart does: a managed launch runs the version file itself, so its command line names no launcher.
+  it("a kept pane whose Claude was started by its version file, with no record: its launcher is the `claude` on its PATH", async () => {
+    const v300 = nodePath.join(native, "versions", "2.1.300");
+    const link = nodePath.join(nativeBin, "claude");
+    buildStub(v300, "2.1.300");
+    fs.mkdirSync(nativeBin, { recursive: true });
+    repoint(link, v300);
+    const ctx = await setup("kept-version-file", { seatPath: `${nativeBin}:${toolBin}:/usr/bin:/bin`, command: q(v300) });
+    expect(ctx.first.args.split(" ")[0], "the command line names only the version file").toBe(v300);
+    ctx.db.prepare("UPDATE sessions SET claude_launch = NULL WHERE id = ?").run(ctx.sessionId);
+    const continuation = await (ctx.app.restoreOrchestrator as unknown as { claudeContinuationExecutable(pane: string, keepLaunch: boolean,
+      session: string, nodeId: string): Promise<{ executable: string; launcher?: { path: string; how: string; reconstructed: boolean } } | undefined> })
+      .claudeContinuationExecutable(ctx.pane, false, ctx.seat, ctx.nodeId);
+    expect(continuation).toMatchObject({ executable: v300,
+      launcher: { path: link, reconstructed: true, how: expect.stringContaining("looked up on the running Claude's own PATH") } });
+  }, 90_000);
+
   it.each([["recorded", true], ["reconstructed", false]] as const)("a kept-pane relaunch (the provider switch) on a native install, its launcher %s, then the launcher repointed: an update, never 'nothing to change'", async (label, recorded) => {
     const v300 = nodePath.join(native, "versions", "2.1.300");
     const v301 = nodePath.join(native, "versions", "2.1.301");

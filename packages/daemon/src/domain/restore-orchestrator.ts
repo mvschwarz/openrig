@@ -2044,8 +2044,9 @@ export class RestoreOrchestrator {
     }
     const read = await readNativeProcessLaunch(running.pid).catch(() => null);
     const launch = read?.argv.length ? read : null;
+    // No record: its launch found `claude` on its PATH (classic or managed), so that lookup comes first, as a restart's does.
     const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(running.command), env: launch?.env ?? null, cwd: null,
-      executablePath: osExecutable });
+      executablePath: osExecutable, typed: "claude", lookedUpBy: "either" });
     return found.launcher ? { path: found.launcher, how: `reconstructed when the pane was kept, from the previous Claude (${found.how})`, reconstructed: true } : undefined;
   }
 
