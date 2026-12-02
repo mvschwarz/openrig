@@ -15,8 +15,19 @@
 #
 # Time budget: the publish job's worst path is two observations of at most 60 minutes each plus eight npm calls
 # of at most 10 minutes each (two uploads, two installs, two promotions, two cleanups) = 200 minutes, inside its
-# 240-minute cap. A run cut off anyway leaves its reservation and its last persisted event; the next dispatch
-# reads those as possible attempts, never as absence.
+# 240-minute cap. The plan job's worst path is eight registry requests of at most 2 minutes each plus one
+# 10-minute install = 26 minutes, inside its 40-minute cap. A run cut off anyway leaves its reservation and its
+# last persisted event; the next dispatch reads those as possible attempts, never as absence.
+#
+# First use (one-time setup by the package owner, close to the first release that uses this workflow, because
+# npm expires a trusted-publisher entry whose first publish doesn't follow within two days):
+#   - In this repository, create the environment `npm-publish`, limited to the `main` branch.
+#   - On npmjs.com, for BOTH @openrig/cli and @openrig/acp, add a trusted publisher for GitHub Actions with this
+#     repository, the workflow file `publish-npm.yml` and the environment `npm-publish`, and enable BOTH allowed
+#     actions: publishing with `npm publish` and managing dist-tags with `npm dist-tag`. The dist-tag permission is
+#     separate and off by default; without it the uploads succeed but moving `latest` and removing the staging tag
+#     are refused, and the run stops unresolved.
+# No npm token is stored for this workflow.
 #
 # The state machine and its rules live in scripts/npm-exact-publish.mjs.
 name: Publish npm (approved archives)
@@ -100,7 +111,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs: fetch-verify
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     permissions: {}
     outputs:
       needs_run: ${{ steps.plan.outputs.needs_run }}

@@ -341,11 +341,15 @@ export function registryClient({ fetchImpl = fetch, registry = REGISTRY, timeout
 export async function observePackage(registry, pkg, want, version) {
   const doc = await registry.versionDoc(pkg.name, version);
   if (!doc) return { state: "absent", detail: "version document 404" };
-  if (doc.dist?.integrity !== want.integrity) return { state: "divergent", detail: `version document integrity ${doc.dist?.integrity}` };
+  // A present entry without a readable integrity is malformed (unknown); only a well-formed, different integrity
+  // is divergent.
+  if (typeof doc.dist?.integrity !== "string") return { state: "unknown", detail: "version document has no readable integrity" };
+  if (doc.dist.integrity !== want.integrity) return { state: "divergent", detail: `version document integrity ${doc.dist.integrity}` };
   const meta = await registry.installMeta(pkg.name);
   const entry = meta?.versions?.[version];
-  if (!entry) return { state: "partial", detail: "install metadata does not list the version yet" };
-  if (entry.dist?.integrity !== want.integrity) return { state: "divergent", detail: `install metadata integrity ${entry.dist?.integrity}` };
+  if (entry === undefined) return { state: "partial", detail: "install metadata does not list the version yet" };
+  if (typeof entry?.dist?.integrity !== "string") return { state: "unknown", detail: "install metadata entry has no readable integrity" };
+  if (entry.dist.integrity !== want.integrity) return { state: "divergent", detail: `install metadata integrity ${entry.dist.integrity}` };
   if (typeof doc.dist?.tarball !== "string") return { state: "unknown", detail: "version document names no tarball" };
   const buffer = await registry.tarball(doc.dist.tarball);
   if (!buffer) return { state: "partial", detail: "tarball 404" };
@@ -436,18 +440,21 @@ export function uploadStatus(ledger, key, currentRun = null) {
     byRun.set(event.run, attempt);
   }
   const captured = new Set((ledger.runs ?? []).filter((run) => run.events === "captured").map((run) => run.run));
-  // An attempt that may have landed (accepted, unknown, conflict) stays the package's status until the registry
-  // itself resolves it (served): a later refusal says nothing about the earlier attempt's effect. Only a history
-  // of refusals alone reads as "refused".
-  let possiblyLanded = null;
+  // The strongest evidence wins, whatever its order: an upload npm accepted, or a conflict (the version already
+  // exists), outranks any later uncertainty, which outranks a refusal. So a later lost or uncaptured run can never
+  // turn "accepted" back into an "unknown" that an explicit retry could act on, and a later refusal says nothing
+  // about an earlier attempt that may have landed. Only refusals alone read as "refused".
+  let landed = null;
+  let unknown = false;
   let refused = false;
   for (const [run, attempt] of byRun) {
     const status = attempt.outcome
       ?? (attempt.intent ? "unknown" : attempt.reserved && !captured.has(run) ? "unknown" : null);
-    if (status === "refused") refused = true;
-    else if (status) possiblyLanded = status;
+    if (status === "accepted" || status === "conflict") landed = status;
+    else if (status === "unknown") unknown = true;
+    else if (status === "refused") refused = true;
   }
-  return possiblyLanded ?? (refused ? "refused" : null);
+  return landed ?? (unknown ? "unknown" : refused ? "refused" : null);
 }
 
 // Only an absent version with no possibly-landed attempt, or an explicitly selected retry, reaches npm publish.

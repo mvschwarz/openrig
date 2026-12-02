@@ -15,7 +15,7 @@ import {
   PACKAGES, classifyPublish, compareVersions, digests, emptyLedger, planRelease, planUpload, readInputs,
   readTarEntries, runRelease, stageTag, validateInputs, verifyArchive, verifyTag, fetchVerify, ReleaseStop,
   uploadStatus, reserveRun, recordRun, main, NPM_CALL_MINUTES, MAX_OBSERVE_MINUTES, mergeLedgers,
-  validateLedger, observeSafely, registryClient, npmRunner,
+  validateLedger, observeSafely, registryClient, npmRunner, observePackage, REQUEST_TIMEOUT_MS,
 } from "./npm-exact-publish.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -769,6 +769,78 @@ test("CR-F2: a real npm publish against a failing registry submits exactly one P
     "--registry", registry], { encoding: "utf8", env: { ...env, NPM_CONFIG_PROVENANCE: "false" }, timeout: 120000 });
   const defaultPuts = readFileSync(putLog, "utf8").trim().split("\n").filter(Boolean).length;
   assert.ok(defaultPuts > 1, `npm's default submitted ${defaultPuts} PUT(s)`);
+});
+
+// ---------- review r5 (CodeRabbit, second read) ----------
+
+test("CR2-F1: an accepted upload is never downgraded by a later observe-only reservation whose events were lost", async () => {
+  // Run A uploads CLI; npm accepts it, but it is not yet served by the end of the run.
+  const w = world();
+  w.behaviour.publish["@openrig/cli"] = ["accept-never-serve"];
+  const a = await run(w, inputsFor(w.cli, w.acp, { run: "A-1" }));
+  assert.equal(a.outcome, "unresolved");
+  const afterA = recordRun({ base: emptyLedger(V), reserved: null, published: a.ledger, plan: null, inputs: { run: "A-1" } });
+  assert.equal(uploadStatus(afterA, "cli"), "accepted");
+  // Run B plans CLI as observe, reserves it, then loses its publish events entirely.
+  const planB = await planRelease({ inputs: inputsFor(w.cli, w.acp, { run: "B-1" }), registry: w.client, ledger: afterA });
+  assert.equal(planB.packages.cli.upload.action, "observe");
+  const reservedB = structuredClone(afterA);
+  reserveRun({ ledger: reservedB, plan: planB, inputs: { run: "B-1" } });
+  const afterB = recordRun({ base: afterA, reserved: reservedB, published: null, plan: planB, inputs: { run: "B-1" } });
+  assert.equal(afterB.runs.find((r) => r.run === "B-1").events, "missing");
+  assert.equal(uploadStatus(afterB, "cli", "C-1"), "accepted", "the lost observe-only run does not make the accepted upload uncertain");
+  // Run C selects the explicit retry while the registry still reads absent: no republish.
+  const absent = { state: "absent" };
+  assert.equal(planUpload({ key: "cli", observation: absent, ledger: afterB, retryAfterUnknown: "cli", currentRun: "C-1" }).action, "observe");
+  const c = await run(w, inputsFor(w.cli, w.acp, { run: "C-1", retryAfterUnknown: "cli" }), afterB);
+  assert.equal(c.outcome, "unresolved");
+  assert.equal(kinds(w.calls, "publish").length, 1, "only run A's upload was ever submitted");
+});
+
+test("CR2-F1: accepted outranks later unknown or refused; unknown-only history keeps the selected retry; served needs nothing", () => {
+  const absent = { state: "absent" };
+  const history = (...outcomes) => {
+    const ledger = emptyLedger(V);
+    outcomes.forEach((outcome, i) => ledger.packages.cli.push({ run: `r${i}`, kind: "upload", outcome }));
+    return ledger;
+  };
+  for (const ledger of [history("accepted", "unknown"), history("accepted", "refused"), history("unknown", "conflict")]) {
+    assert.notEqual(uploadStatus(ledger, "cli"), "unknown");
+    assert.equal(planUpload({ key: "cli", observation: absent, ledger, retryAfterUnknown: "cli" }).action, "observe");
+  }
+  assert.equal(planUpload({ key: "cli", observation: absent, ledger: history("unknown"), retryAfterUnknown: "cli" }).attempt, "retry-after-unknown");
+  const possiblyUploading = emptyLedger(V);
+  reserveRun({ ledger: possiblyUploading, plan: { packages: { cli: { upload: { action: "upload" } } } }, inputs: { run: "r0" } });
+  assert.equal(planUpload({ key: "cli", observation: absent, ledger: possiblyUploading, retryAfterUnknown: "cli", currentRun: "r1" }).attempt, "retry-after-unknown");
+  assert.equal(planUpload({ key: "cli", observation: { state: "served" }, ledger: history("accepted"), retryAfterUnknown: "cli" }).action, "none");
+});
+
+test("CR2-N1: a present but malformed integrity is unknown; only a well-formed different integrity is divergent", async () => {
+  const [cliPkg] = PACKAGES;
+  const want = inputsFor(cliArchive(), acpArchive()).packages.cli;
+  const other = "sha512-" + "A".repeat(86) + "==";
+  const fake = ({ doc, entry }) => ({
+    versionDoc: async () => doc,
+    installMeta: async () => ({ versions: entry === undefined ? {} : { [V]: entry } }),
+    tarball: async () => null,
+    distTags: async () => ({}),
+  });
+  assert.equal((await observePackage(fake({ doc: { dist: {} } }), cliPkg, want, V)).state, "unknown");
+  assert.equal((await observePackage(fake({ doc: { dist: { integrity: want.integrity, tarball: "t" } }, entry: {} }), cliPkg, want, V)).state, "unknown");
+  assert.equal((await observePackage(fake({ doc: { dist: { integrity: want.integrity, tarball: "t" } }, entry: null }), cliPkg, want, V)).state, "unknown");
+  assert.equal((await observePackage(fake({ doc: { dist: { integrity: want.integrity, tarball: "t" } } }), cliPkg, want, V)).state, "partial");
+  assert.equal((await observePackage(fake({ doc: { dist: { integrity: other, tarball: "t" } } }), cliPkg, want, V)).state, "divergent");
+  assert.equal((await observePackage(fake({ doc: { dist: { integrity: want.integrity, tarball: "t" } }, entry: { dist: { integrity: other } } }), cliPkg, want, V)).state, "divergent");
+});
+
+test("CR2-N2 and first use: the plan job's cap covers its worst path, and the setup names both packages and both permissions", () => {
+  const text = readFileSync(join(import.meta.dirname, "..", ".github", "workflows", "publish-npm.yml"), "utf8");
+  const doc = YAML.parse(text);
+  const planWorst = 8 * (REQUEST_TIMEOUT_MS / 60000) + NPM_CALL_MINUTES;
+  assert.ok(doc.jobs.plan["timeout-minutes"] > planWorst, `plan timeout ${doc.jobs.plan["timeout-minutes"]} exceeds ${planWorst}`);
+  for (const needle of ["@openrig/cli", "@openrig/acp", "publish-npm.yml", "npm-publish", "`npm publish`", "`npm dist-tag`", "two days"]) {
+    assert.ok(text.includes(needle), `first-use instructions mention ${needle}`);
+  }
 });
 
 test("N6: a transient failed read during planning is waited out later, not a crash", async () => {
