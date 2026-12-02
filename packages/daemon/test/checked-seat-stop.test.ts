@@ -220,6 +220,23 @@ describe("seat-stop.v1 checked stop", () => {
     expect(status(a.session.id)).toBe("running");
   });
 
+  // A seat that ran isn't a seat that never started, whatever its sessions read now: its ready was overwritten (the
+  // reaper's attention mark after an uncertain stop) and every session superseded. Launches rolled back before they were
+  // ready still leave a seat never started.
+  it("keeps today's refusal for a seat that ran, though its readiness was overwritten and its sessions superseded", async () => {
+    const ran = seat("dev.ran");
+    registry.updateStartupStatus(ran.session.id, "ready", new Date().toISOString());
+    registry.updateStartupStatus(ran.session.id, "attention_required");
+    registry.markSuperseded(ran.session.id);
+    const rolledBack = seat("dev.rolled");
+    registry.updateStatus(rolledBack.session.id, "superseded");
+    onProbe = () => { throw new Error("can't find session: gone"); };
+    expect(await stop(ran.name, expected(ran.name))).toMatchObject({ ok: false, code: "session_not_live" });
+    expect(await stop(rolledBack.name, expected(rolledBack.name))).toMatchObject({ ok: true, beforeFirstStart: true });
+    expect(db.prepare("SELECT node_id FROM seat_stops_before_start").all()).toEqual([{ node_id: rolledBack.node.id }]);
+    expect(commands.some(command => command.includes("kill-session"))).toBe(false);
+  });
+
   // #2940: `rig seat stop` means stay down; a keep_alive seat that is already gone is held down on the checked path too.
   it("holds down a keep_alive seat whose session is already gone; a seat without keep_alive is still refused", async () => {
     const kept = seat("dev.kept", { keepAlive: true }); const plain = seat("dev.plain");

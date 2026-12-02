@@ -188,6 +188,34 @@ describe("a stop recorded before a seat's first start", () => {
     }
     expect(stopBeforeStart(db, b.id)).toBeNull();
     expect(classifyColdStartStop(db, b.id).kind).not.toBe("intentional");
+    // And it isn't a seat that never started: with its terminal gone, a stop keeps today's refusal though no session
+    // reads ready any more and every one is superseded. (The checked stop's control is in checked-seat-stop.test.ts.)
+    gone.add("dev-b@team");
+    expect((await stop("dev-b@team")).body).toMatchObject({ ok: false, code: "session_not_live" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start WHERE node_id = ?").get(b.id)).toEqual({ n: 0 });
+  });
+
+  it("launches rolled back before they were ready leave a seat never started; an earlier adopted session doesn't", async () => {
+    running("dev.a");
+    const rolledBack = (nodeId: string, name: string) =>
+      setup.sessionRegistry.updateStatus(setup.sessionRegistry.registerSession(nodeId, name).id, "superseded");
+    // dev.g: every launch rolled back before ready. Its stop is a stop before a first start.
+    const g = recorded("dev.g");
+    rolledBack(g.id, "dev-g@team");
+    rolledBack(g.id, "dev-g@team");
+    gone.add("dev-g@team");
+    expect((await stop("dev-g@team")).body).toMatchObject({ ok: true, beforeFirstStart: true });
+    expect(stopBeforeStart(db, g.id)).toMatchObject({ reason: "later" });
+
+    // dev.e ran a session adopted from outside, since flagged for attention and superseded; a later launch was rolled back.
+    const e = recorded("dev.e");
+    const adopted = setup.sessionRegistry.registerClaimedSession(e.id, "outside-e");
+    setup.sessionRegistry.updateStartupStatus(adopted.id, "attention_required");
+    setup.sessionRegistry.markSuperseded(adopted.id);
+    rolledBack(e.id, "dev-e@team");
+    gone.add("dev-e@team");
+    expect((await stop("dev-e@team")).body).toMatchObject({ ok: false, code: "session_not_live" });
+    expect(stopBeforeStart(db, e.id)).toBeNull();
   });
 
   it("a seat that has started keeps today's refusal once all its sessions are superseded, and an adopted session doesn't end a stop", async () => {

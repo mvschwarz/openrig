@@ -38,10 +38,14 @@ export function stoppedBeforeStartReason(logicalId: string, rigName: string): st
   return `${logicalId} was stopped before its first start, so restore leaves it down. Start it with: rig launch ${rigName} ${logicalId}`;
 }
 
-/** Whether the seat has never started: no session other than rolled-back launches, and none that reached a ready
- *  startup. Only such a seat's stop is recorded here; a seat that started keeps its session's own stop and refusals. */
+/** Whether the seat has never started: no session other than rolled-back launches, none that ever reached a ready
+ *  startup, and none adopted from outside. A session's readiness can be overwritten after it was ready (an attention
+ *  prompt, or the reaper after an uncertain stop), so an earlier start is also read from `startup_completed_at`, which
+ *  every timed ready write sets and nothing clears. Only such a seat's stop is recorded here; a seat that started keeps
+ *  its session's own stop and refusals. */
 export function neverStarted(db: Database.Database, nodeId: string): boolean {
-  return !db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND (status != 'superseded' OR startup_status = 'ready') LIMIT 1").get(nodeId);
+  return !db.prepare(`SELECT 1 FROM sessions WHERE node_id = ? AND (status != 'superseded' OR startup_status = 'ready'
+    OR startup_completed_at IS NOT NULL OR origin = 'claimed') LIMIT 1`).get(nodeId);
 }
 
 /** Record the stop for a seat that has never started, under the caller's lifecycle lease. A stop already recorded is
