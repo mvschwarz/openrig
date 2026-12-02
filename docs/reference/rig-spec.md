@@ -1154,9 +1154,11 @@ recovery command where one applies:
 - A stop that ended only part of the chain (a launcher gone, the Claude it started still running), or after which the
   chain still runs while the pane reads gone or can't be read, is `native_unknown`, with no recovery command:
   `remainingStep` names the processes still running, to stop before resuming.
-- `incomplete`: it exited, but the resume wasn't proven; the pane may be held for recovery.
-- `native_unknown`: what happened couldn't be observed. When the resume started but the process in the pane couldn't be
-  proven to be the replacement, there's no recovery command: look at the pane (`rig capture <seat>`) first.
+- `incomplete`: it exited, but the resume wasn't proven; the pane may be held for recovery. When the replacement may be
+  running (it waits at a prompt, or is still starting), there's no recovery command: resolve what the pane shows first.
+- `native_unknown`: what happened couldn't be observed. There's no recovery command when the resume started but the
+  process in the pane couldn't be proven to be the replacement, or when the seat wasn't observed after an error or after
+  the stop: look at the pane (`rig capture <seat>`) first.
 
 After `incomplete`, or `native_unknown` before the replacement's process was recorded, the seat stays fenced until
 OpenRig next launches Claude in it: sends are typed and its session identity isn't recorded. The result's

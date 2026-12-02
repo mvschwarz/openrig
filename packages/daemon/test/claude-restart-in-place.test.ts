@@ -872,6 +872,15 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     expect(w.launchRecord()?.pid).not.toBe(999);
   });
 
+  it("a reused pid: the launch pinned the pane's pid with another start time, so the pane's Claude isn't that process", async () => {
+    // The pane's Claude is pid 300 started at LATER; the launch pinned pid 300 started earlier (the pid's previous owner).
+    const w = world({ shape, launch: { ok: true, launchedProcess: { pid: 300, startedAt: LSTART } } as HarnessLaunchResult });
+    const result = await planThenRun(w);
+    expect(result, JSON.stringify(result)).toMatchObject({ outcome: "native_unknown" });
+    expect(result.newProcess).toBeUndefined();
+    expect(w.launchRecord()?.startedAt).not.toBe(LSTART);
+  });
+
   it("the settings files the running Claude names are kept by the build (its captured arguments go with the composed ones)", async () => {
     const w = world({ shape });
     await planThenRun(w);
@@ -1040,7 +1049,7 @@ describe("rig seat restart --keep-conversation, Claude: the hook and identity fe
   it("a restart whose replacement couldn't be proven leaves the fence pending, and its remaining step says what that costs", async () => {
     const w = world({ launch: { ok: false, error: "not proven" } as HarnessLaunchResult });
     expect(await planThenRun(w)).toMatchObject({ outcome: "incomplete",
-      remainingStep: expect.stringMatching(/Until OpenRig next launches Claude in this seat.*recovery command by hand doesn't lift the fence.*isn't recorded.*process-table read/) });
+      remainingStep: expect.stringMatching(/Until OpenRig next launches Claude in this seat.*isn't recorded.*process-table read.*Relaunching the seat through OpenRig lifts it\./) });
     expect(new SessionRegistry(w.db).launchFence(w.node.id)).toMatchObject({ state: "pending", process: null });
   });
 });

@@ -196,14 +196,14 @@ export type ClaudeRestartVerifyResult =
     }
   | { ok: false; code: "no_restart_recorded" | "restart_not_completed"; message: string };
 
-/** #3766: the step when the seat's state wasn't observed: the original Claude may still run, so no resume is offered. */
+/** #3766: the step when the seat's state wasn't observed: a Claude (the original or its replacement) may still run, so no
+ *  resume is offered. */
 const UNOBSERVED_STEP = (session: string) => `Check the pane (rig capture ${session}) before resuming the conversation: `
-  + "the original Claude may still be running, and a resume beside it puts two on the conversation. Nothing was retried.";
+  + "a Claude may still be running in the pane, and a resume beside it puts two on the conversation. Nothing was retried.";
 
 /** #3766: the step a stop without a published replacement adds; the seat's launch fence stays pending meanwhile. */
 const FENCE_PENDING_STEP = "Until OpenRig next launches Claude in this seat, its hook bridge and identity recorder stay fenced: "
-  + "running the recovery command by hand doesn't lift the fence, the session identity of whatever Claude runs in the pane "
-  + "isn't recorded, sends to the seat are typed, and each hook-bridge request from that Claude costs the daemon a "
+  + "the session identity of whatever Claude runs in the pane isn't recorded, sends to the seat are typed, and each hook-bridge request from that Claude costs the daemon a "
   + "process-table read. Relaunching the seat through OpenRig lifts it.";
 const NOT_VERIFIED = [
   "Whether Claude saved the conversation before it exited (TERM, then KILL after the timeout).",
