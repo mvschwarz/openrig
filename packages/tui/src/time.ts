@@ -6,6 +6,20 @@ export function validTimeZone(value: unknown): value is string {
   try { new Intl.DateTimeFormat("en-US", { timeZone: value }); return true; } catch { return false; }
 }
 
+// Rows in a redraw share the configured zone. Keep just the last formatter so a zone change is picked up immediately.
+let clock: { requested: string; zone: string; format: Intl.DateTimeFormat } | undefined;
+
+function clockFor(timeZone: string) {
+  if (clock?.requested === timeZone) return clock;
+  const zone = validTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
+  const format = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "short",
+  });
+  clock = { requested: timeZone, zone, format };
+  return clock;
+}
+
 export function displayTime(value: unknown, timeZone = DEFAULT_TIME_ZONE): string {
   if (typeof value !== "string") return "time unknown";
   // SQLite datetime('now') is UTC. Zone-less ISO timestamps are ambiguous, not local time.
@@ -17,11 +31,8 @@ export function displayTime(value: unknown, timeZone = DEFAULT_TIME_ZONE): strin
     || Number(stamp.slice(11, 13)) > 23) return "time unknown";
   const date = new Date(stamp);
   if (!Number.isFinite(date.getTime())) return "time unknown";
-  const zone = validTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "short",
-  }).formatToParts(date);
+  const { zone, format } = clockFor(timeZone);
+  const parts = format.formatToParts(date);
   const p = (name: string) => parts.find((part) => part.type === name)?.value ?? "?";
   return `${p("year")}-${p("month")}-${p("day")} ${p("hour")}:${p("minute")}:${p("second")} ${p("timeZoneName")}${zone !== timeZone ? " (timezone fallback)" : ""}`;
 }

@@ -1,3 +1,5 @@
+import { ulid } from "ulid";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 // Tier 1 in-process foundation proof for the lifecycle reboot/recovery
 // scenario matrix. One suite per scenario. Mocks tmuxExec/cmuxExec at the
 // adapter boundary; in-memory SQLite via createDaemon/createFullTestDb.
@@ -14,12 +16,6 @@ import type Database from "better-sqlite3";
 import { createDaemon } from "../src/startup.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
-import { coreSchema } from "../src/db/migrations/001_core_schema.js";
-import { bindingsSessionsSchema } from "../src/db/migrations/002_bindings_sessions.js";
-import { eventsSchema } from "../src/db/migrations/003_events.js";
-import { nodeSpecFieldsSchema } from "../src/db/migrations/007_node_spec_fields.js";
-import { checkpointsSchema } from "../src/db/migrations/005_checkpoints.js";
-import { agentspecRebootSchema } from "../src/db/migrations/014_agentspec_reboot.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
@@ -40,27 +36,18 @@ import { PsProjectionService } from "../src/domain/ps-projection.js";
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-function seedDbWithStaleSessions(
-  dbPath: string,
-  rigs: { rigName: string; logicalId: string; sessionName: string }[],
-): void {
+function seedDbWithStaleSessions(dbPath: string, rigs: { rigName: string; logicalId: string; sessionName: string }[]): void {
   const db = createDb(dbPath);
-  migrate(db, [
-    coreSchema,
-    bindingsSessionsSchema,
-    eventsSchema,
-    nodeSpecFieldsSchema,
-    checkpointsSchema,
-    agentspecRebootSchema,
-  ]);
-  const rigRepo = new RigRepository(db);
-  const sessionRegistry = new SessionRegistry(db);
+  const beforeResume = ALL_MIGRATIONS.findIndex(migration => migration.name === "006_resume_metadata.sql");
+  if (beforeResume < 0) throw new Error("old-schema fixture lost its migration boundary");
+  migrate(db, ALL_MIGRATIONS.slice(0, beforeResume));
+  expect(db.prepare("PRAGMA table_info(sessions)").all().some((column: any) => column.name === "restore_policy")).toBe(false);
+  // Current repositories require migrated schemas. These rows belong to the old installation; createDaemon upgrades them.
   for (const r of rigs) {
-    const rig = rigRepo.createRig(r.rigName);
-    const node = rigRepo.addNode(rig.id, r.logicalId);
-    const session = sessionRegistry.registerSession(node.id, r.sessionName);
-    // Seed the old schema directly; createDaemon must apply newer migrations.
-    db.prepare("UPDATE sessions SET status = 'running', last_seen_at = datetime('now') WHERE id = ?").run(session.id);
+    const rigId = ulid(), nodeId = ulid();
+    db.prepare("INSERT INTO rigs (id,name) VALUES (?,?)").run(rigId, r.rigName);
+    db.prepare("INSERT INTO nodes (id,rig_id,logical_id) VALUES (?,?,?)").run(nodeId, rigId, r.logicalId);
+    db.prepare("INSERT INTO sessions (id,node_id,session_name,status,last_seen_at) VALUES (?,?,?,'running',datetime('now'))").run(ulid(), nodeId, r.sessionName);
   }
   db.close();
 }
@@ -380,7 +367,7 @@ describe("Lifecycle reboot/recovery scenario matrix (Tier 1)", () => {
 
         const r = await adapter.resume("r99-worker", "codex_id", "tok-abc", "/tmp");
 
-        expect(tmux.sendShellCommand).toHaveBeenCalledWith("r99-worker", "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'tok-abc'");
+        expect(tmux.sendShellCommand).toHaveBeenCalledWith("r99-worker", "codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume 'tok-abc' -C '/tmp'");
         expect(tmux.sendText).not.toHaveBeenCalled();
         expect(r).toEqual({
           ok: true,

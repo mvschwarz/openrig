@@ -38,6 +38,20 @@ const VALID_RIG = {
 };
 
 describe("RigSpec schema (pod-aware)", () => {
+  it.each([true, false, undefined])("round-trips default_onboarding_pack = %s", value => {
+    const raw = { ...VALID_RIG, ...(value === undefined ? {} : { default_onboarding_pack: value }) };
+    expect(RigSpecSchema.validate(raw).valid).toBe(true);
+    const yaml = RigSpecCodec.serialize(RigSpecSchema.normalize(raw));
+    if (value === undefined) expect(yaml).not.toContain("default_onboarding_pack");
+    else expect(RigSpecCodec.parse(yaml)).toHaveProperty("default_onboarding_pack", value);
+  });
+
+  it.each(["false", null, 0])("rejects non-boolean default_onboarding_pack = %s", value => {
+    const result = RigSpecSchema.validate({ ...VALID_RIG, default_onboarding_pack: value });
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain("default_onboarding_pack: must be a boolean");
+  });
+
   it.each(["model", "label"])("rejects non-string member %s values in canonical validation", field => {
     for (const value of [null, 7, {}, [], true]) {
       const rig = structuredClone(VALID_RIG);
@@ -1078,6 +1092,53 @@ describe("member process_limits (#3253)", () => {
   });
 });
 
+describe("member keep_alive (#2940)", () => {
+  const withMember = (fields: Record<string, unknown>, runtime = "codex") => ({
+    version: "0.2",
+    name: "keep-rig",
+    pods: [{
+      id: "dev",
+      label: "Dev",
+      members: [{ id: "worker", runtime, cwd: ".",
+        ...(runtime === "terminal" ? { agent_ref: "builtin:terminal", profile: "none" }
+          : { agent_ref: "local:agents/worker", profile: "default" }),
+        ...fields }],
+      edges: [],
+    }],
+    edges: [],
+  });
+
+  it.each(["codex", "claude-code", "pi", "terminal"])("accepts keep_alive true and false on %s and normalizes it", (runtime) => {
+    for (const value of [true, false]) {
+      const spec = withMember({ keep_alive: value }, runtime);
+      expect(RigSpecSchema.validate(spec).errors).toEqual([]);
+      expect(RigSpecSchema.normalize(spec).pods[0]!.members[0]!.keepAlive).toBe(value);
+    }
+  });
+
+  it("keeps an absent key undefined, so the agent spec's lifecycle can decide", () => {
+    const member = RigSpecSchema.normalize(withMember({})).pods[0]!.members[0]!;
+    expect(member.keepAlive).toBeUndefined();
+    expect("keepAlive" in member).toBe(false);
+  });
+
+  it.each([["yes"], [1], [0], [null], [{ enabled: true }]])("refuses %j by name", (value) => {
+    const result = RigSpecSchema.validate(withMember({ keep_alive: value }));
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e) => e.includes("keep_alive: must be true or false")), result.errors.join("; ")).toBe(true);
+  });
+
+  it("round-trips through the codec: true and false as written, absent stays absent", () => {
+    for (const value of [true, false]) {
+      const spec = RigSpecSchema.normalize(withMember({ keep_alive: value }));
+      const yaml = RigSpecCodec.serialize(spec);
+      expect(yaml).toContain(`keep_alive: ${value}`);
+      expect(RigSpecSchema.normalize(RigSpecCodec.parse(yaml) as Record<string, unknown>).pods[0]!.members[0]!.keepAlive).toBe(value);
+    }
+    expect(RigSpecCodec.serialize(RigSpecSchema.normalize(withMember({})))).not.toContain("keep_alive");
+  });
+});
+
 describe("member statusline_throttle (#3416 item 3)", () => {
   const withMember = (fields: Record<string, unknown>, runtime = "claude-code") => ({
     version: "0.2", name: "throttle-rig",
@@ -1138,6 +1199,16 @@ describe("member pool block (#3395 Piece 1)", () => {
     expect(member(spec).pool).toMatchObject({ max: 0, cwdTemplate: "/work/{rig}/shared" });
   });
 
+  it("A `dispatch_guard` argv validates with no advisory, normalizes to `dispatchGuard`, and round-trips through the spec text as the same list (#4061).", () => {
+    const spec = withPool({ max: 3, dispatch_guard: ["/usr/local/bin/pool-guard", "--strict", "a b"] });
+    expect(RigSpecSchema.validate(spec)).toEqual({ valid: true, errors: [] });
+    expect(member(spec).pool).toMatchObject({ max: 3, dispatchGuard: ["/usr/local/bin/pool-guard", "--strict", "a b"] });
+    const normalized = RigSpecSchema.normalize(spec);
+    const again = RigSpecSchema.normalize(RigSpecCodec.parse(RigSpecCodec.serialize(normalized)) as Record<string, unknown>);
+    expect(again.pods[0]!.members[0]!.pool).toEqual(normalized.pods[0]!.members[0]!.pool);
+    expect(member(withPool({ max: 3 })).pool).not.toHaveProperty("dispatchGuard");
+  });
+
   it("`pool: {}` validates with no advisory and normalizes to the explicit clear; an absent key stays absent.", () => {
     const spec = withPool({});
     expect(RigSpecSchema.validate(spec)).toEqual({ valid: true, errors: [] });
@@ -1156,6 +1227,10 @@ describe("member pool block (#3395 Piece 1)", () => {
     ["an unknown placeholder", { max: 3, cwd_template: "/work/{user}/{slot}" }, "dev.impl pool.cwd_template: may use only the placeholders {rig} and {slot}; pool not used"],
     ["a placeholder nested in another", { max: 3, cwd_template: "/work/{r{slot}ig}" }, "dev.impl pool.cwd_template: may use only the placeholders {rig} and {slot}; pool not used"],
     ["a non-boolean drain", { max: 3, drain: "yes" }, "dev.impl pool.drain: must be true or false; pool not used"],
+    ["a guard as a shell string", { max: 3, dispatch_guard: "/usr/local/bin/guard --strict" }, "dev.impl pool.dispatch_guard: must be a non-empty list of non-empty strings: the command, then its arguments; pool not used"],
+    ["an empty guard", { max: 3, dispatch_guard: [] }, "dev.impl pool.dispatch_guard: must be a non-empty list of non-empty strings: the command, then its arguments; pool not used"],
+    ["a guard argument that isn't text", { max: 3, dispatch_guard: ["/usr/local/bin/guard", 3] }, "dev.impl pool.dispatch_guard: must be a non-empty list of non-empty strings: the command, then its arguments; pool not used"],
+    ["a guard command that isn't absolute", { max: 3, dispatch_guard: ["guard", "--strict"] }, "dev.impl pool.dispatch_guard: the command must be an absolute path; pool not used"],
     ["not a mapping", 3, "dev.impl pool: must be a mapping, e.g. { max: 3 } (use {} to clear a stored pool); pool not used"],
   ])("Each bad field (wrong type, out of bounds, `max < min`, a non-absolute `cwd_template` or one with an unknown placeholder) raises `<member> pool.<field>: <reason>; pool not used`, drops the whole block, and the rig still loads with the spec `valid` (%s).", (_case, pool, advisory) => {
     const spec = withPool(pool);
@@ -1180,7 +1255,7 @@ describe("member pool block (#3395 Piece 1)", () => {
     const spec = withPool({ max: 3, adopt: ["dev.other"] });
     expect(RigSpecSchema.validate(spec)).toEqual({
       valid: true, errors: [],
-      advisories: ["dev.impl pool.adopt: unknown field; known fields are max, min, dispatch_after_s, idle_grace_s, cooldown_s, dispatch_tag, cwd_template, drain; pool not used"],
+      advisories: ["dev.impl pool.adopt: unknown field; known fields are max, min, dispatch_after_s, idle_grace_s, cooldown_s, dispatch_tag, cwd_template, drain, dispatch_guard; pool not used"],
     });
     expect(member(spec).pool).toBeUndefined();
     expect(member(spec).unusablePool).toEqual({ raw: { max: 3, adopt: ["dev.other"] } });

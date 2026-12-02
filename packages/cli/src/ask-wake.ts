@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 
 export interface WakeRunResult {
   stdout: string;
@@ -71,9 +71,12 @@ export const defaultWakeRunner: WakeRunner = (cmd, args, opts) =>
       delete env.OPENRIG_RUN_ID;
       delete env.OPENRIG_ACTIVITY_HOOK_TOKEN;
     }
-    execFile(cmd, args, { env, timeout: opts.timeoutMs, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile(cmd, args, { env, timeout: opts.timeoutMs, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       const e = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string }) | null;
-      const timedOut = !!(e && e.killed && e.signal === "SIGTERM");
+      // Node marks the child killed when it stopped it: at this timeout, or when output passed maxBuffer. A child that
+      // catches the stop can exit with any code (Claude Code exits 143), and one that exits 0 gives no error at all, so
+      // the handle's own mark decides. The output-size stop always comes with its error code, and stays a failure.
+      const timedOut = !!((e?.killed || child.killed) && e?.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
       resolve({
         stdout: stdout ?? "",
         stderr: stderr ?? "",
@@ -81,11 +84,15 @@ export const defaultWakeRunner: WakeRunner = (cmd, args, opts) =>
         timedOut,
       });
     });
+    // The question goes in as an argument and nothing is written to stdin. Left open, the pipe costs Claude Code a
+    // 3 s wait ("no stdin data received in 3s") before it answers.
+    child.stdin?.end();
   });
 
-/** Default file locator for the size advisory: scan ~/.claude/projects/<cwd>/<token>.jsonl. */
+/** Default file locator for the size advisory: scan <Claude home>/projects/<cwd>/<token>.jsonl, where the Claude home is
+ *  CLAUDE_CONFIG_DIR when this shell sets it, as it is for the wake's own `claude`, else ~/.claude. */
 export function defaultWakeFileLocator(token: string): { path: string; sizeBytes: number } | null {
-  const root = join(homedir(), ".claude", "projects");
+  const root = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
   if (!existsSync(root)) return null;
   try {
     for (const d of readdirSync(root, { withFileTypes: true })) {
@@ -119,11 +126,12 @@ export async function runWake(deps: WakeDeps, args: WakeArgs): Promise<WakeOutco
   const res = await deps.runner(cmd, cmdArgs, { timeoutMs });
 
   if (res.timedOut) {
+    const size = located ? ` The session file is ${formatSessionSize(located.sizeBytes)}.` : "";
     return {
       ran: true,
       timedOut: true,
       advisory,
-      message: `Wake did not return within ${Math.round(timeoutMs / 1000)}s. The session may be large or slow — retry with a longer --wake-timeout or a background wake. This is a bounded timeout, not a silent hang.`,
+      message: `Wake did not return within ${Math.round(timeoutMs / 1000)}s.${size} The session may be large or slow — retry with a longer --wake-timeout or a background wake. This is a bounded timeout, not a silent hang.`,
     };
   }
 
@@ -141,4 +149,20 @@ export async function runWake(deps: WakeDeps, args: WakeArgs): Promise<WakeOutco
   }
 
   return { ran: true, answer: res.stdout.trim(), advisory };
+}
+
+/** A session file's size as a person reads it: KB below a megabyte, else MB to one decimal. */
+export function formatSessionSize(bytes: number): string {
+  return bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** For a Claude wake that failed or timed out: when the seat declares a Claude home other than the one this wake ran
+ *  with, say so, since a session kept in the seat's home isn't found from another one. The homes are compared as the
+ *  paths `claude` uses: an unset caller is the default ~/.claude, and a trailing separator is the same place. Null when
+ *  they match or the seat declares none. */
+export function seatClaudeHomeNote(seat: { home: string | null; source: string } | null, callerHome: string | undefined): string | null {
+  if (!seat?.home || resolvePath(seat.home) === resolvePath(callerHome || join(homedir(), ".claude"))) return null;
+  return `This seat runs Claude with CLAUDE_CONFIG_DIR=${seat.home} (from ${seat.source}), and this wake ran with `
+    + `${callerHome ? `CLAUDE_CONFIG_DIR=${callerHome}` : "the default Claude home"}, so a session kept in the seat's home isn't found `
+    + `from here. To wake it there, run the same command with CLAUDE_CONFIG_DIR=${seat.home} set.`;
 }

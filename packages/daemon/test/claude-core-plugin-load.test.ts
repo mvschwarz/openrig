@@ -31,6 +31,7 @@ import { ClaudeManagedLaunch as RealManagedLaunch } from "../src/domain/claude-m
 import type { ClaudeManagedLaunch } from "../src/domain/claude-managed-launch.js";
 import { SEAT_ENV_KEYS_VAR } from "../src/domain/seat-env.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV } from "../src/domain/claude-core-plugin-env.js";
+import { SEAT_LAUNCH_DIR_ENV } from "../src/domain/seat-launch-environment.js";
 import {
   persistedPluginPaths, pluginPathsOf, seatCorePluginDir, vendoredCorePluginDir, withCorePlugin,
 } from "../src/domain/claude-core-plugin-env.js";
@@ -70,7 +71,9 @@ function fakeTmux(created: Array<{ name: string; env: Record<string, string> | u
     createSession: async (name: string, _c?: string, env?: Record<string, string>) => { created.push({ name, env }); return { ok: true as const }; },
     setSessionEnv: async (_s: string, key: string, value: string) => { sessionEnvCalls.push(`set ${key}=${value}`); },
     unsetSessionEnv: async (_s: string, key: string) => { sessionEnvCalls.push(`unset ${key}`); },
-    killSession: async () => ({ ok: true as const }), listPanes: async () => [], listSessions: async () => [], listWindows: async () => [],
+    killSession: async () => ({ ok: true as const }), listSessions: async () => [], listWindows: async () => [],
+    listPanes: async () => [{ id: "%1", index: 0, cwd: "/project", width: 80, height: 24, active: true }],
+    getPanePid: async () => 4242, getPaneCommand: async () => "claude",
     hasSession: async () => false, sendText: async () => ({ ok: true as const }), sendKeys: async () => ({ ok: true as const }),
   } as unknown as TmuxAdapterType;
 }
@@ -94,6 +97,11 @@ describe("which Claude seats load the vendored plugin", () => {
       expect(vendoredCorePluginDir()).not.toContain(":");
       expect(deps.runtimeSessionEnv?.["claude-code"]).toBeUndefined();
       expect(deps.runtimeSessionEnv?.codex).toBeUndefined();
+      const scripts = join(vendoredCorePluginDir()!, "hooks", "scripts");
+      expect(require(join(scripts, "permission-answer.cjs")).WINDOW_SECONDS).toBe(86400);
+      expect(require(join(scripts, "permission-request-id.cjs")).permissionRequestId(
+        { nodeId: "node-1", generation: "gen-1" }, { nativeRef: "claude-session-1", requestId: "request-1" },
+      )).toBe("qitem-runner-permission-24f300c2040092ae72b93ca9");
     } finally {
       db.close();
     }
@@ -400,7 +408,9 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
   });
 
   function restoreHarness(entries: unknown[], memberEnv?: Record<string, string>, opts: { fresh?: boolean; files?: unknown[]; realFs?: boolean;
-    seatSkillSelection?: RestoreOrchestratorDeps["seatSkillSelection"] } = {}) {
+    seatSkillSelection?: RestoreOrchestratorDeps["seatSkillSelection"]; armContinuity?: RestoreOrchestratorDeps["armContinuity"];
+    /** The seat's saved folder, and a restore's `--cwd` for this run. */
+    cwd?: string; cwdOverride?: string } = {}) {
     const { pluginsDir } = vendoredPlugins(root);
     const db = createFullTestDb(); dbs.push(db);
     const rigRepo = new RigRepository(db);
@@ -411,7 +421,8 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
     const rig = rigRepo.createRig("restore-test");
     db.prepare("INSERT INTO pods (id, rig_id, label) VALUES (?, ?, ?)").run("restore-pod", rig.id, "Test");
-    const node = rigRepo.addNode(rig.id, "test.c", { runtime: "claude-code", podId: "restore-pod", ...(memberEnv ? { env: memberEnv } : {}) });
+    const node = rigRepo.addNode(rig.id, "test.c", { runtime: "claude-code", podId: "restore-pod", ...(memberEnv ? { env: memberEnv } : {}),
+      ...(opts.cwd ? { cwd: opts.cwd } : {}) });
     const name = "test-c@restore-test";
     const token = "00000000-0000-4000-8000-000000000006";
     const old = sessionRegistry.registerSession(node.id, name);
@@ -454,11 +465,13 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
         const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, sessionEnv: { OPENRIG_HOME: "/state" }, pluginsDir });
         const restore = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
           checkpointStore, nodeLauncher, tmuxAdapter: tmux, claudeResume: new ClaudeResumeAdapter(tmux),
-          codexResume: new CodexResumeAdapter(tmux), listProcesses, ...(opts.seatSkillSelection ? { seatSkillSelection: opts.seatSkillSelection } : {}) });
+          codexResume: new CodexResumeAdapter(tmux), listProcesses, ...(opts.seatSkillSelection ? { seatSkillSelection: opts.seatSkillSelection } : {}),
+          ...(opts.armContinuity ? { armContinuity: opts.armContinuity } : {}) });
         const project = adapter.project.bind(adapter);
         adapter.project = async (plan, b) => { projected.push(...plan.entries.map((e) => e.effectiveId)); return project(plan, b); };
         return await restore.restore(down.snapshotId!, { adapters: { "claude-code": adapter }, ...(opts.fresh ? { freshLogicalIds: ["test.c"] } : {}),
-          ...(opts.realFs ? { fsOps: { exists: (p: string) => existsSync(p) } } : {}) });
+          ...(opts.realFs ? { fsOps: { exists: (p: string) => existsSync(p) } } : {}),
+          ...(opts.cwdOverride ? { cwdOverride: opts.cwdOverride } : {}) });
       },
     };
   }
@@ -472,6 +485,26 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     const own = restoreHarness([{ category: "plugin", absolutePath: vendored }], { [PLUGIN_ENV]: OWN_LIST });
     await own.run();
     expect(own.created[0]).toMatchObject({ [PLUGIN_ENV]: `${OWN_LIST}:${vendored}` });
+  });
+
+  // #3328. This checks the seat terminal's environment (what a classic Claude or Codex launch inherits). A managed Claude
+  // launch cds into the saved folder and exports that itself (seat-launch-dir.test.ts), so a restore's --cwd moves only
+  // the terminal for such a seat; that divergence predates the variable.
+  it("restore: every seat's terminal gets OPENRIG_SEAT_LAUNCH_DIR, the saved folder or this run's --cwd, with or without the plugin", async () => {
+    const { vendored } = vendoredPlugins(root);
+    for (const entries of [[{ category: "plugin", absolutePath: vendored }], []]) {
+      const saved = restoreHarness(entries, undefined, { cwd: "/work/saved seat" });
+      await saved.run();
+      expect(saved.created).toHaveLength(1);
+      expect(saved.created[0]).toMatchObject({ OPENRIG_SEAT_LAUNCH_DIR: "/work/saved seat" });
+      const moved = restoreHarness(entries, undefined, { cwd: "/work/saved seat", cwdOverride: "/work/chosen" });
+      await moved.run();
+      expect(moved.created[0]).toMatchObject({ OPENRIG_SEAT_LAUNCH_DIR: "/work/chosen" });
+    }
+    // A seat with no saved folder gets none: tmux picks its folder, which OpenRig doesn't know.
+    const none = restoreHarness([]);
+    await none.run();
+    expect(none.created[0]).not.toHaveProperty("OPENRIG_SEAT_LAUNCH_DIR");
   });
 
   it("restore (native resume): a seat with kept skills gets its seat plugin, from storage keyed by its rig and logical seat", async () => {
@@ -524,6 +557,27 @@ describe("a Claude seat's launch env, on the launch paths that don't re-resolve 
     expect(seen).toBe("v2\n");
     expect(JSON.stringify(result)).toContain("Restore: test.c follows its skills' sources (on_restore: follow_source): refreshed infra-review");
     expect(JSON.stringify(result)).not.toContain("not substituted");
+  });
+
+  it("restore (fresh-primed): a seat started fresh by `rig up --existing --fresh` gets its continuity notice armed too (#3579)", async () => {
+    const armed: string[] = [];
+    const h = restoreHarness([], undefined, { fresh: true, realFs: true, armContinuity: async (_rig, nodeId) => { armed.push(nodeId); return null; } });
+    const out = await h.run();
+    expect(out.ok, JSON.stringify(out)).toBe(true);
+    const nodes = out.ok ? out.result.nodes : [];
+    expect(nodes[0]!.status).toBe("fresh-primed");
+    expect(armed).toEqual([nodes[0]!.nodeId]);
+  });
+
+  it("restore: a continuity notice that can't be armed is a warning on the restore, never a failure of the seat (#3579)", async () => {
+    const h = restoreHarness([], undefined, { fresh: true, realFs: true, armContinuity: async () => "continuity policy was not re-armed: spec unreadable" });
+    const out = await h.run();
+    expect(out.ok && out.result.nodes[0]!.status).toBe("fresh-primed");
+    expect(JSON.stringify(out)).toContain("continuity policy was not re-armed: spec unreadable");
+    const thrown = restoreHarness([], undefined, { fresh: true, realFs: true, armContinuity: async () => { throw new Error("boom"); } });
+    const second = await thrown.run();
+    expect(second.ok && second.result.nodes[0]!.status).toBe("fresh-primed");
+    expect(JSON.stringify(second)).toContain("continuity policy was not armed for test.c: boom");
   });
 
   it("restore (native resume): when today's selection can't be read, the seat keeps its saved skills and the restore says why", async () => {
@@ -661,6 +715,7 @@ describe("handover successor, on a real tmux server", () => {
   // A test run from inside a seat that loads the plugin must not hand its own plugin variables to the tmux server under test.
   delete cleanEnv.CLAUDE_CODE_PLUGIN_DIRS;
   delete cleanEnv.OPENRIG_SEAT_PROJECT_DIR;
+  delete cleanEnv.OPENRIG_SEAT_LAUNCH_DIR;
   const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   const exec = async (cmd: string): Promise<string> => {
     const safe = cmd.startsWith("tmux ") ? `tmux -L ${SOCK} ${cmd.slice(5)}` : cmd;
@@ -681,7 +736,13 @@ describe("handover successor, on a real tmux server", () => {
     const pane = (await tmux(`list-panes -t ${q(seat)} -F '#{pane_id}'`)).trim();
     await tmux(`send-keys -t ${q(pane)} -l -- ${q(`env > ${q(file)}.part && mv ${q(file)}.part ${q(file)}`)}`);
     await tmux(`send-keys -t ${q(pane)} Enter`);
-    for (let i = 0; i < 50 && !existsSync(file); i++) await sleep(100);
+    // A successor pane's new shell can take seconds to start on a loaded runner: 5 s wasn't enough on macOS CI, where the
+    // file wasn't there yet and the read failed with ENOENT. Wait up to 20 s, and say what the pane shows if it never writes.
+    for (let i = 0; i < 200 && !existsSync(file); i++) await sleep(100);
+    if (!existsSync(file)) {
+      const screen = await tmux(`capture-pane -p -t ${q(pane)}`).catch((error: unknown) => `(capture failed: ${String(error)})`);
+      throw new Error(`pane ${pane} of ${seat} didn't write its environment within 20 s; it shows:\n${screen}`);
+    }
     const out: Record<string, string> = {};
     for (const line of readFileSync(file, "utf8").split("\n")) {
       const eq = line.indexOf("=");
@@ -690,7 +751,7 @@ describe("handover successor, on a real tmux server", () => {
     return out;
   }
 
-  async function successorEnviron(rigName: string, saved: unknown[], seatSkills = false): Promise<Record<string, string>> {
+  async function successorEnviron(rigName: string, saved: unknown[], seatSkills = false, movedTo?: string): Promise<Record<string, string>> {
     const { pluginsDir, vendored } = vendoredPlugins(scratch);
     const seat = `dev-impl@${rigName}`;
     seats.push(seat);
@@ -713,6 +774,8 @@ describe("handover successor, on a real tmux server", () => {
       await tmux(`send-keys -t ${q(pane)} Enter`);
       await sleep(200);
       sessionRegistry.updateStartupStatus(sessionRegistry.getSessionsForRig(rig.id)[0]!.id, "ready", new Date("2026-08-07T09:00:00Z").toISOString());
+      // `rig seat set-cwd`: the seat's next launch, here its successor, starts in the new folder.
+      if (movedTo) { mkdirSync(movedTo, { recursive: true }); expect(rigRepo.setNodeCwd(node.id, movedTo, scratch)).toBe(true); }
       const runtime = {
         runtime: "claude-code",
         async launchHarness() { return { ok: true, resumeToken: "tok", resumeType: "claude_id" }; },
@@ -741,6 +804,15 @@ describe("handover successor, on a real tmux server", () => {
     const other = await successorEnviron("coreplug-no", [{ category: "plugin", absolutePath: "/elsewhere" }]);
     expect(other).not.toHaveProperty(PLUGIN_ENV);
     expect(other).not.toHaveProperty(SEAT_PROJECT_DIR_ENV);
+    // #3328: the successor's launch folder, whether or not the seat selected the plugin.
+    expect(selecting[SEAT_LAUNCH_DIR_ENV]).toBe(scratch);
+    expect(other[SEAT_LAUNCH_DIR_ENV]).toBe(scratch);
+  }, 90_000);
+
+  it.runIf(available)("#3328: a successor launched after the seat's folder changed carries the new folder, not its predecessor's", async () => {
+    const moved = join(scratch, "moved seat");
+    const env = await successorEnviron("launchdir-moved", [], false, moved);
+    expect(env[SEAT_LAUNCH_DIR_ENV]).toBe(moved);
   }, 90_000);
 
   it.runIf(available)("has the seat's own skill plugin, the same storage as its predecessor's", async () => {
@@ -1110,9 +1182,9 @@ describe("the plugin's seat effects stay inside the seat's project", () => {
     }
   });
 
-  it("keeps one copy of the boundary check in the four scripts that have it", () => {
+  it("keeps one copy of the boundary check in the five scripts that have it", () => {
     const files = ["hooks/scripts/activity-relay.cjs", "hooks/scripts/compaction-restore-bridge.cjs", "hooks/scripts/refocus.cjs",
-      "skills/claude-compaction-restore/scripts/precompact-hook.mjs"];
+      "skills/claude-compaction-restore/scripts/precompact-hook.mjs", "hooks/scripts/permission-answer.cjs"];
     const block = (file: string) => {
       const text = readFileSync(join(scripts, file), "utf8");
       const start = text.indexOf("// --- seat project boundary");

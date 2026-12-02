@@ -154,6 +154,16 @@ describe("FR-6 restore-plan token state", () => {
     expect(p.mutated).toBe(false);
   });
 
+  it.each(["relaunch_fresh", "resume_if_possible"] as const)("tokenless declaration decides whether fresh is required (%s)", policy => {
+    const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "claude-code" }]);
+    rig.nodes[0]!.restorePolicy = policy;
+    const preview = buildRestorePlanPreview(rig, null, [row("n1", { resumeToken: null, resumeType: null,
+      resumeProvenance: null, restorePolicy: "resume_if_possible" })], undefined, NOW);
+    expect(preview.nodes[0]).toMatchObject({ tokenState: "missing", freshRequired: policy === "resume_if_possible",
+      intendedAction: policy === "relaunch_fresh" ? "fresh-primed" : "awaiting-decision" });
+    expect(preview.mutated).toBe(false);
+  });
+
   it("unverified: a present token that was never probed", () => {
     const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "claude-code" }]);
     const p = buildRestorePlanPreview(rig, null, [row("n1", { resumeLastVerified: null, resumeLastProbeStatus: null })], undefined, NOW);

@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.7.20
+## Released in 0.7.26
 
-[0.7.20 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.20): OpenRig 0.7.20 tells a person's own agent the consent rules first and where a handed-over task's result is, holds automatic delivery while a seat's tmux server is gone, and, when a parked row's wake is refused at a Claude seat's usage limit, retries it at the stated reset. It also lets a workflow instance stay on one pod, adds an opt-in Claude status-line throttle, and fixes a run of smaller CLI, TUI, scope and workflow problems. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
+[0.7.26 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.26): OpenRig 0.7.26 is a patch with two aims: a person's first OpenRig team gets to its first useful result in their own Claude Code or Codex conversation, and a busy daemon keeps answering. The openrig plugin can bring team questions and results into your own Claude Code conversation; in Codex, your agent can read results sent to your conversation's address. Some questions and results still don't reach a conversation, and the release notes' known issues say when. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
 
 ## How to help
 
@@ -29,14 +29,11 @@ tie. Feel free to coordinate on the issue first.
 
 ## Agents and runtimes
 
-- **Operator recovery for Pi and Oh My Pi seats** (#41).
 - **More harnesses:** we're working out one way for any coding-agent CLI to plug into OpenRig. More on this soon
   (design discussion: #43).
 
 ## Reliability and everyday use
 
-- **Draft-aware delivery** (#48): automated sends wait while someone is typing in a seat, or a seat can be set to
-  inbox-only.
 - **A host-aware resource budget for seats** (#80).
 - **Predictable `rig up` over a stopped rig with the same name.**
 - **Codex seats that leave a repository's tracked `AGENTS.md` alone** (related: #64).

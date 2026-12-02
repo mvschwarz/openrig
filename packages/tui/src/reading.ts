@@ -34,14 +34,20 @@ export function referenceAction(origin: FileTarget, href: string): Action {
   } catch { return { type: "error", message: "Invalid percent-encoding in reference" }; }
 }
 
-export function referenceLines(text: string, origin: FileTarget): ContentLine[] {
+export function referenceLines(text: string, origin: FileTarget, options: { prosePaths?: boolean } = {}): ContentLine[] {
   const links: ContentLine[] = [];
   const seen = new Set<string>();
-  for (const match of text.matchAll(/\[([^\]\n]+)\]\(<?([^\s)>]+)>?(?:\s+"[^"\n]*")?\)/g)) {
-    const href = match[2]!;
+  const markdownLink = /\[([^\]\n]+)\]\((?:<([^<>\r\n]+)>|([^\s)<>]+))(?:\s+"[^"\n]*")?\)/g;
+  for (const match of text.matchAll(markdownLink)) {
+    const href = (match[2] ?? match[3])!;
     if (seen.has(href)) continue;
     seen.add(href);
     links.push(listItem(`${match[1]} · ${/^https?:/i.test(href) ? "external URL" : href}`, referenceAction(origin, href)));
+  }
+  if (options.prosePaths) {
+    for (const match of text.replace(markdownLink, " ").matchAll(/(?:[\w.-]+\/)+[\w.-]+\.(?:md|txt|ya?ml)(?:#[\w-]+)?/g)) {
+      if (!seen.has(match[0])) links.push(listItem(`Reference: ${match[0]} · relative to source`, referenceAction(origin, match[0])));
+    }
   }
   return links;
 }
@@ -82,8 +88,12 @@ export function fileLines(result: FileReadResult | null | undefined, target: Fil
       const heading = !fence && row.match(/^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);
       if (!heading) return false;
       const slug = headingSlug(heading[1]!);
-      const n = slugs.get(slug) ?? 0; slugs.set(slug, n + 1);
-      return (n ? `${slug}-${n}` : slug) === target.anchor;
+      let n = slugs.get(slug) ?? 0;
+      let unique = n ? `${slug}-${n}` : slug;
+      while (slugs.has(unique)) unique = `${slug}-${++n}`;
+      slugs.set(slug, n);
+      slugs.set(unique, 0);
+      return unique === target.anchor;
     });
     if (found < 0) lines.push({ text: `Heading not found: #${target.anchor}${result.truncated ? " in the returned prefix" : ""}; showing from start.` });
     else { start = found; lines.push({ text: `Showing from #${target.anchor} · source line ${start + 1}` }); }
