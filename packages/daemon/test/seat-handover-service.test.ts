@@ -315,6 +315,16 @@ describe("SeatHandoverService", () => {
         .toMatchObject({ ok: true, result: { mutated: true, currentOccupant: "successor-session" } });
       expect(launchHarness).not.toHaveBeenCalled();
     });
+    it.each([false, true])("plain route accepts the bare logical ref checked (recover=%s)", async recover => {
+      const setup = createTestApp(db, { tmux: tmux() });
+      const rig = setup.rigRepo.createRig("logical-rig");
+      const node = setup.rigRepo.addNode(rig.id, "checked", { runtime: "codex" });
+      setup.sessionRegistry.registerSession(node.id, "checked@logical-rig");
+      const response = await setup.app.request(`/api/seat/handover/checked${recover ? "/recover" : ""}`, { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason, ...(recover ? {} : { dryRun: true }) }) });
+      expect(response.status).toBe(recover ? 404 : 200);
+      expect(await response.json()).toMatchObject(recover ? { code: "no_handover_to_recover" } : { dryRun: true, willMutate: false });
+    });
     it.each(["/checked", "/checked/recover"])("checked route refuses a missing or malformed condition: %s", async suffix => {
       const setup = createTestApp(db, { tmux: tmux() });
       for (const body of [null, [], 3, "bad"]) {

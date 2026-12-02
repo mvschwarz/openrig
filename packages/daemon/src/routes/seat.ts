@@ -414,9 +414,8 @@ seatRoutes.post("/set-runtime/:seatRef/recover", async (c) => {
 
 
 // A separate checked route is intentional: an older daemon returns 404 instead of ignoring a new body field.
-seatRoutes.on("POST", ["/handover/:seatRef", "/handover/:seatRef/checked"], async (c) => {
+const handoverHandler = (checked: boolean) => async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
-  const checked = c.req.path.endsWith("/checked");
   if (checked && (!body || typeof body !== "object" || Array.isArray(body) || typeof body["expectOccupant"] !== "string")) return c.json({ ok: false,
     code: "invalid_expect_occupant", noEffect: true, message: "A checked handover requires expectOccupant as a full generation UUID." }, 400);
   // Refuse misplaced expectations too: a caller must never mistake this route for a checked operation.
@@ -468,13 +467,14 @@ seatRoutes.on("POST", ["/handover/:seatRef", "/handover/:seatRef/checked"], asyn
     return c.json(result, 500);
   }
   return c.json(result, 404);
-});
+};
+seatRoutes.post("/handover/:seatRef", handoverHandler(false));
+seatRoutes.post("/handover/:seatRef/checked", handoverHandler(true));
 
 // #2985 / #2861: adopt the running successor of a handover that failed after launching it, keeping its conversation.
-seatRoutes.on("POST", ["/handover/:seatRef/recover", "/handover/:seatRef/checked/recover"], async (c) => {
+const handoverRecoverHandler = (checked: boolean) => async (c: Context) => {
   const body: Record<string, unknown> = await c.req.json().catch(() => ({}));
   const service = new SeatHandoverService(handoverDeps(c));
-  const checked = c.req.path.endsWith("/checked/recover");
   if (checked && (!body || typeof body !== "object" || Array.isArray(body))) return c.json({ ok: false,
     code: "invalid_expect_occupant", noEffect: true, message: "A checked recovery requires an object with expectOccupant." }, 400);
   if (checked && ("source" in body || body["dryRun"] === true)) return c.json({ ok: false,
@@ -498,7 +498,9 @@ seatRoutes.on("POST", ["/handover/:seatRef/recover", "/handover/:seatRef/checked
   if (result.code === "handover_commit_failed") return c.json(result, 500);
   if (result.code === "seat_not_found") return c.json(result, 404);
   return c.json(result, 409);
-});
+};
+seatRoutes.post("/handover/:seatRef/recover", handoverRecoverHandler(false));
+seatRoutes.post("/handover/:seatRef/checked/recover", handoverRecoverHandler(true));
 
 // S5 (OPR.0.5.4.7) — the seat-lifecycle verb surface: set-model / stop / clean.
 // One service, one resolution path, one status mapping shared by all three verbs.
