@@ -1157,7 +1157,9 @@ recovery command where one applies:
 - A stop that ended only part of the chain (a launcher gone, the Claude it started still running), or after which the
   chain still runs while the pane reads gone or can't be read, is `native_unknown`, with no recovery command:
   `remainingStep` names the processes still running, to stop before resuming.
-- `incomplete`: it exited, but the resume wasn't proven; the pane may be held for recovery. When the replacement may be
+- `incomplete`: it exited, but the resume wasn't proven; the pane may be held for recovery. The pane reads gone only when
+  tmux positively reports its session absent; when tmux doesn't answer, the pane is unknown, stays held, and
+  `remainingStep` says to check it before resuming. When the replacement may be
   running (it waits at a prompt, or is still starting), there's no recovery command: resolve what the pane shows first.
 - `native_unknown`: what happened couldn't be observed. There's no recovery command when the resume started but the
   process in the pane couldn't be proven to be the replacement, or when the seat wasn't observed after an error or after

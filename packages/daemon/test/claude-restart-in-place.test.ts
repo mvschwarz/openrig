@@ -123,6 +123,9 @@ interface WorldOptions {
   guardRefusesEarly?: "TERM" | "KILL";
   /** The replacement's own file (CLAUDE) is replaced while its --version is read, after the restart's relaunch. */
   replacementChangedDuringRead?: boolean;
+  /** Once the restart records the replacement's launch (after its pane check), pid 300's row is this: another start time
+   *  (a recycled pid) or the same one, running the given file. */
+  pid300After?: { startedAt: "other" | "same"; executablePath: string };
   /** Building the restart command throws (before anything is stopped). */
   buildThrows?: boolean;
 }
@@ -143,6 +146,14 @@ function world(options: WorldOptions = {}) {
   dbs.push(db);
   const rigRepo = new RigRepository(db);
   const sessionRegistry = new SessionRegistry(db);
+  let pid300Swapped = false;
+  if (options.pid300After) {
+    const record = sessionRegistry.recordClaudeLaunch.bind(sessionRegistry);
+    sessionRegistry.recordClaudeLaunch = ((...args: Parameters<typeof record>) => {
+      if (args[1].by === "restart_in_place") pid300Swapped = true;
+      return record(...args);
+    }) as typeof record;
+  }
   const eventBus = new EventBus(db);
   const rig = rigRepo.createRig("r");
   const node = rigRepo.addNode(rig.id, "dev.claude", { runtime: "claude-code", cwd: options.managedCwd ?? "/work", ...(options.savedModel ? { model: options.savedModel } : {}) });
@@ -231,10 +242,16 @@ function world(options: WorldOptions = {}) {
 
   let panePidFails = false;
   let tableUnreadable = false;
-  /** Pids that exit at the second process-table read after a failed TERM that did reach Claude: the first read still
-   *  sees them, so only a wait (a poll, then another read) sees them gone. */
-  let exitAtNextRead: number[] = [];
-  let readsBeforeExit = 0;
+  /** Pids that exit once the restart sleeps after a failed signal that did reach Claude: tied to the polling sleep, so only
+   *  the bounded wait (a sleep, then another read) sees them gone, and a missing or shortened wait fails the test. */
+  let exitOnSleep: number[] = [];
+  const sleep = async () => {
+    if (!exitOnSleep.length) return;
+    const gone = exitOnSleep;
+    exitOnSleep = [];
+    rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => !gone.includes(row.pid) && row.pid !== 900)];
+    if (shape === "shell_backed") paneCommand = "bash"; else if (gone.includes(100)) dead = true;
+  };
   let terminal = { sessionName: SEAT, sessionId: "$1", server: { pid: "4242", start: "1760000000" } };
   const tmux = {
     probeSession: async () => stopped && options.paneAfterStop === "gone" ? { state: "absent" as const }
@@ -265,7 +282,7 @@ function world(options: WorldOptions = {}) {
       attempt?.();
       if (signal === "KILL" && options.killFails) {
         calls.push(`signal-failed ${pid} ${signal}`);
-        if (options.killFails === "exitsInWindow") { exitAtNextRead = claudePids(); readsBeforeExit = 1; }
+        if (options.killFails === "exitsInWindow") exitOnSleep = claudePids();
         return { ok: false, code: "unknown", message: "injected kill failure" } as TmuxResult;
       }
       if (signal === "TERM" && options.termFails) {
@@ -273,7 +290,7 @@ function world(options: WorldOptions = {}) {
         calls.push(`signal-failed ${pid} ${signal}`);
         stopped = true;
         if (options.termFails === "unreadable") tableUnreadable = true;
-        else if (options.termFails === "exitsInWindow") { exitAtNextRead = claudePids(); readsBeforeExit = 1; }
+        else if (options.termFails === "exitsInWindow") exitOnSleep = claudePids();
         else if (options.termFails === "whole") { /* it didn't reach Claude: the chain runs on */ }
         else if (options.termFails === "zombie" || options.termFails === "zombieMix") {
           // Exited but not yet reaped: the same pids and start times, in state Z; the pane is still there (held).
@@ -383,19 +400,15 @@ function world(options: WorldOptions = {}) {
     db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux,
     runtimeAdapters: { "claude-code": claude as never },
     listProcesses: () => {
-      if (exitAtNextRead.length && readsBeforeExit > 0) readsBeforeExit--;
-      else if (exitAtNextRead.length) {
-        const gone = exitAtNextRead;
-        exitAtNextRead = [];
-        rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => !gone.includes(row.pid) && row.pid !== 900)];
-        if (shape === "shell_backed") paneCommand = "bash"; else if (gone.includes(100)) dead = true;
-        return rows;
+      if (pid300Swapped && options.pid300After) {
+        const { startedAt, executablePath } = options.pid300After;
+        rows = rows.map((row) => row.pid === 300 ? { ...row, executablePath, ...(startedAt === "other" ? { startedAt: "Mon Jan  1 00:00:00 2120" } : {}) } : row);
       }
       return tableUnreadable ? [] : ((options.unreadableAfterStop || (options.unreadableUntilPaneCheck && !paneChecked)) && stopped && !relaunched ? [] : rows);
     },
     activityOracle: { declareOccupantSwap: () => {}, getSeatState: () => null },
     claudeRestartIo: io,
-    inPlaceRestartTiming: { pollMs: 1, timeoutMs: 2, sleep: async () => {} },
+    inPlaceRestartTiming: { pollMs: 1, timeoutMs: 2, sleep },
     inPlaceRestartDaemonStartedAt: new Date("2000-01-01T00:00:00Z"),
     hookBridge: { retireArm: (nodeId: string) => { calls.push(`retireArm ${nodeId}`); } },
   });
@@ -669,6 +682,26 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { executable: CLAUDE, value: null,
       detail: expect.stringContaining("changed after the process started") } } });
     expect(w.launchRecord()).toMatchObject({ pid: 300, version: null, versionNote: expect.stringContaining("changed after the process started") });
+  });
+
+  // CodeRabbit via the maintainer's round 4: the replacement's file and version are read for the launched process by pid
+  // and start time. A pid reused by another process (an older Claude) isn't the replacement, so nothing is credited.
+  it("a wrapper's replacement whose pid is reused by another process after its pane check: no file or version is credited", async () => {
+    const WRAPPER = "/home/u/bin/claude", OLD = "/opt/claude/old/claude";
+    const w = world({ launchRecord: { launcher: WRAPPER, executable: WRAPPER, version: "2.1.299" }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      versions: { [WRAPPER]: "2.1.300", [CLAUDE]: "2.1.301", [OLD]: "2.1.250" }, pid300After: { startedAt: "other", executablePath: OLD } });
+    const result = await planThenRun(w) as Record<string, any>;
+    expect(result, JSON.stringify(result)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { executable: null, value: null } } });
+    expect(JSON.stringify(result.versions.observedAfter)).not.toContain("2.1.250");
+    expect(w.launchRecord()).toMatchObject({ pid: 300, version: null });
+  });
+
+  it("the same identity (pid and start time) after the pane check: its file and version are credited", async () => {
+    const WRAPPER = "/home/u/bin/claude", OLD = "/opt/claude/old/claude";
+    const w = world({ launchRecord: { launcher: WRAPPER, executable: WRAPPER, version: "2.1.299" }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      versions: { [WRAPPER]: "2.1.300", [CLAUDE]: "2.1.301", [OLD]: "2.1.250" }, pid300After: { startedAt: "same", executablePath: OLD } });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { executable: OLD, value: "2.1.250" } } });
+    expect(w.launchRecord()).toMatchObject({ pid: 300, version: "2.1.250" });
   });
 
   it("a wrapper's replacement whose file is replaced during its version read: the version read isn't credited, and stays unknown", async () => {

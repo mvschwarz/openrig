@@ -952,9 +952,17 @@ export class ClaudeInPlaceRestart {
           message: "Claude reported a resumed conversation, but the process in the pane could not be proven to be that conversation. Nothing was retried." };
       }
       const conversation = this.conversationAfter(target, requested, launched);
-      const rows = await this.listProcesses();
-      const after = rows.find((r) => r.pid === launched.pid);
-      const exe = after?.executablePath ?? (await readNativeExecutablePaths([launched.pid]).catch(() => new Map<number, string>())).get(launched.pid) ?? null;
+      // The replacement's file is read for the launched process by pid and start time, never by pid alone: a pid reused by
+      // another process since (an older Claude, say) isn't the replacement, and then its file and version stay unknown.
+      const isLaunched = (r: NativeProcessRow) => r.pid === launched.pid && (r.startedAt ?? null) === (launched.startedAt ?? null);
+      const after = (await this.listProcesses()).find(isLaunched);
+      let exe = after?.executablePath ?? null;
+      if (after && !exe) {
+        // The OS's path read is by pid: it counts only while that pid is still the launched process, read again after it.
+        const read = (await readNativeExecutablePaths([launched.pid]).catch(() => new Map<number, string>())).get(launched.pid) ?? null;
+        exe = read && (await this.listProcesses()).some(isLaunched) ? read : null;
+      }
+      const unbound = !after;
       const underRuntime = !!exe && /^(?:node|nodejs|bun)$/.test(nodePath.basename(exe));
       const sameAsTarget = exe && !underRuntime && report.versions.target.executable ? samePath(exe, report.versions.target.executable) : null;
       // The OS names another file for the replacement than the target: the target's version isn't its, unless the target
@@ -969,7 +977,7 @@ export class ClaudeInPlaceRestart {
         // against the start, and again after the read. An update landing in between leaves the version unknown.
         const observed = underRuntime ? { version: null, note: "the replacement runs under its script runtime, so the OS doesn't name its Claude's file" }
           : exe ? await versionOfRunningFile(exe, { executablePath: exe, startedAt: launched.startedAt }, (file) => this.io.readVersion(file), (path) => this.io.statFile(path))
-          : { version: null, note: "the OS didn't name the replacement's file" };
+          : { version: null, note: unbound ? `the launched process (pid ${launched.pid}, started ${launched.startedAt}) wasn't found by its pid and start time after its check, so no file is credited to it` : "the OS didn't name the replacement's file" };
         const version = observed.version;
         observedNote = observed.note ?? (version ? null : `${exe} --version couldn't be read`);
         recordLaunch(launched, observedNote ?? undefined, version);
