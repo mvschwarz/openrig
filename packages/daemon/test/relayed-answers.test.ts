@@ -86,15 +86,23 @@ it("refuses a relay to an ordinary ask at an agent's own address by naming it an
       { attributedTo: person, channel: "this conversation", text: "Yes, launch" });
     return { status: response.status, ...(await response.json() as { error: string; message: string }) };
   };
+  // The conversation handed its goal over naming itself as the return route, as a front-door conversation does.
+  await f.repo.create({ sourceSession: conversation, destinationSession: asker, summary: "Goal", body: "Add word counts",
+    returnRoute: conversation, returnRouteBasis: "caller", nudge: false });
   const question = await f.repo.create({ sourceSession: asker, destinationSession: conversation, summary: "Launch?",
     body: "Should I launch the team?", nudge: false });
   const refused = await relayTo(question.qitemId);
   expect(refused).toMatchObject({ status: 409, error: "relayed_answer_refused" });
-  expect(refused.message).toContain(`addressed to ${conversation}, not to a registered person`);
-  expect(refused.message).toContain(`If you're the agent at that address, record the person's answer by closing it: `
-    + `OPENRIG_SESSION_NAME=${conversation} rig queue update ${question.qitemId} --state done --closure-reason no-follow-on --resolution`);
-  expect(refused.message).toContain("If you aren't, give the person's words to that agent.");
+  expect(refused.message).toMatch(new RegExp(`^This ask is addressed to ${conversation}, not to a registered person, so it takes no `
+    + `relayed answer\\. If you aren't the agent at that address, give the person's words to that agent\\. If you are, record their `
+    + `answer by closing it: OPENRIG_SESSION_NAME='${conversation}' rig queue update '${question.qitemId}' --state done `
+    + `--closure-reason no-follow-on --resolution '<their words>'$`));
   expect(refused.message).not.toContain("permission requests or host pairing");
+  // An agent's ordinary seat isn't a conversation: the refusal says so without a close to copy.
+  const seatAsk = await f.repo.create({ sourceSession: asker, destinationSession: "dev-build@team", summary: "Plan?",
+    body: "Which plan?", nudge: false });
+  expect((await relayTo(seatAsk.qitemId, relaySeat)).message)
+    .toBe("This ask is addressed to dev-build@team, not to a registered person, so it takes no relayed answer.");
   expect(f.repo.getById(question.qitemId)?.state).toBe("pending");
   expect((await f.post(`/api/queue/${question.qitemId}/update`, conversation,
     { state: "done", closureReason: "no-follow-on", resolution: "Yes, launch" })).status).toBe(200);
