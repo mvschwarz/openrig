@@ -457,9 +457,9 @@ On Linux with Codex 0.171.0, account for two native sandbox shapes:
   below that file (for example, `README.md/.git`). Use a folder the person has
   agreed the seat may write, and put its outputs there; do not expand a file-only
   restriction without their choice.
-- A `deny` on a missing protected name (`.git`, `.agents`, `.codex` or `.aws`)
-  conflicts with Codex's own missing-path mask. Create that directory before
-  launch and keep the `deny` rule.
+- A `deny` on a missing `.git`, `.agents`, `.codex` or `.aws` directly inside
+  a folder granted `write` conflicts with Codex's own missing-path mask. Create
+  that directory before launch and keep the `deny` rule.
 
 Filesystem approval accepts `never` or `on-request`; the retired `untrusted`
 approval is rejected before the selection is saved.

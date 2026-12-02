@@ -6,8 +6,8 @@
 
 **If they ask for fewer prompts in this session, offer the ready operator first.**
 Carry their goal, folder, branch and permission choices through step 2's handoff,
-then point them to its conversation. Once they are talking there, stop this
-installer's repeated queue, capture and status polling. If they prefer to stay
+then point them to its conversation (the OpenRig window from step 2). Once they
+are talking there, stop this installer's repeated queue, capture and status polling. If they prefer to stay
 here, keep the individual approvals they chose. The optional rules below take
 effect only in the next Codex session, so they cannot remove this session's prompts.
 
