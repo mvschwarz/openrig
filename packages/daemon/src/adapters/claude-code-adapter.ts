@@ -724,7 +724,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *  launch's environment for a seat with a permission mode, else the seat launch environment and its token step, as any
    *  launch of this seat. No saved choice is laid over the arguments. */
   async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
-    configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }> {
+    /** The running Claude's own arguments: the settings files they name aren't pruned while it may still run. */
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }> {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const warnings: string[] = [];
     const settingsSeat = { openrigHome: this.stateDir, session: binding.tmuxSession };
@@ -738,7 +739,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         paneSession: binding.tmuxSession, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
         warnings, keepProjectSettings: true });
     }
-    const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, opts.args);
+    const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, [...opts.args, ...(opts.liveArgs ?? [])]);
     if (binding.permissionMode !== undefined) {
       if (!this.claudeManagedLaunch) return { ok: false, error: "The managed Claude launch is unavailable in this daemon; nothing was built." };
       try {

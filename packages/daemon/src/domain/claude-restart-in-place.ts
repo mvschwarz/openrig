@@ -47,7 +47,7 @@ import {
 export interface InPlaceClaudeLauncher {
   restartSelections(nodeId: string, executable: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
-    configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }>;
+    liveArgs?: readonly string[]; configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
   verifyRestartInPane(binding: NodeBinding, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
 }
@@ -80,7 +80,7 @@ export interface ClaudeRestartIo {
   /** A file's change time (ms) and identity, never its contents; null when it can't be read. */
   statFile(path: string): { ctimeMs: number; ino: number; size: number } | null;
   /** The seat's auth reference by name only (a subscription token's label, an API key's), never its value. */
-  authReference(nodeId: string): { label: string; kind: "subscription_token" | "api_key" } | null;
+  authReference(nodeId: string): { label: string; kind: "subscription_token" | "api_key"; tokenFile: string } | null;
   /** A running Claude's CLAUDE_CONFIG_DIR (null when unset), or undefined when its environment can't be read. Only that
    *  one value leaves the read. */
   readConfigDir(pid: number): Promise<string | null | undefined>;
@@ -196,6 +196,10 @@ export type ClaudeRestartVerifyResult =
     }
   | { ok: false; code: "no_restart_recorded" | "restart_not_completed"; message: string };
 
+/** #3766: the step when the seat's state wasn't observed: the original Claude may still run, so no resume is offered. */
+const UNOBSERVED_STEP = (session: string) => `Check the pane (rig capture ${session}) before resuming the conversation: `
+  + "the original Claude may still be running, and a resume beside it puts two on the conversation. Nothing was retried.";
+
 /** #3766: the step a stop without a published replacement adds; the seat's launch fence stays pending meanwhile. */
 const FENCE_PENDING_STEP = "Until OpenRig next launches Claude in this seat, its hook bridge and identity recorder stay fenced: "
   + "running the recovery command by hand doesn't lift the fence, the session identity of whatever Claude runs in the pane "
@@ -217,6 +221,8 @@ interface Observed {
    *  Claude's (a managed launch takes only the recorded folder). */
   relaunchCwd: string;
   relaunchArgs: string[];
+  /** The running Claude's own arguments, as captured: the settings files they name stay while it may still run. */
+  liveArgs: readonly string[];
   configDir: string | null | undefined;
   executable: string;
   priorRemainOnExit: string | null;
@@ -307,8 +313,10 @@ export class ClaudeInPlaceRestart {
         result = rest;
       }
     } catch (error) {
+      // The seat wasn't observed after the error: the original Claude may still run (an error before the stop leaves it
+      // running), so no resume is offered beside it.
       result = {
-        ...report, outcome: "native_unknown", recoveryCommand: this.recoveryCommand(observed),
+        ...report, outcome: "native_unknown", remainingStep: UNOBSERVED_STEP(target.sessionName),
         ...(progress.paneHeld ? { paneHeld: progress.paneHeld } : {}),
         couldNotSee: [...report.couldNotSee, `what happened after an error during ${progress.stage}: ${error instanceof Error ? error.message : String(error)}`],
         message: `The restart stopped with an error during ${progress.stage}; the seat's state was not observed afterwards. It was not retried.`,
@@ -354,7 +362,7 @@ export class ClaudeInPlaceRestart {
     // The relaunch runs in the folder the running Claude runs in (Claude keeps conversations per folder): a managed
     // launch's recorded folder only when it is that folder (checked in observe).
     const built = await this.deps.claude.buildRestartCommand({ ...binding, cwd: observed.relaunchCwd }, { resumeToken: launch.resumeToken, executable: launch.executable,
-      args: observed.relaunchArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
+      args: observed.relaunchArgs, liveArgs: observed.liveArgs, configDir: observed.configDir, ...(observed.launchShell ? { launchShell: observed.launchShell } : {}) });
     if (!built.ok) {
       return { ...report, outcome: "not_started", message: `Nothing was stopped: the restart command couldn't be built: ${built.error}` };
     }
@@ -437,8 +445,9 @@ export class ClaudeInPlaceRestart {
 
     if (!launched.ok) {
       const missing = launched.recovery === "retry_fresh";
+      // attention_required: the replacement may be running (at a prompt, or still starting), so no resume is offered beside it.
       return {
-        ...report, outcome: "incomplete", recoveryCommand, ...(held ? { paneHeld: held } : {}),
+        ...report, outcome: "incomplete", ...(launched.recovery === "attention_required" ? {} : { recoveryCommand }), ...(held ? { paneHeld: held } : {}),
         remainingStep: missing
           ? `Claude found no saved conversation ${launch.resumeToken} for this seat; no fresh conversation was started. Find where it was saved before resuming. ${recoveryNote}`
           : launched.recovery === "attention_required"
@@ -704,7 +713,7 @@ export class ClaudeInPlaceRestart {
       configDir, cwd, wrapper: binding.launchWrapper ?? null, settings: composed.settings.map((s) => [s.name, s.result, s.composed]),
       // What the run applies besides the arguments: the seat's token reference, the permission selection that picks the
       // managed or classic launch, and the shell a wrapped relaunch runs in.
-      auth: auth ? [auth.label, auth.kind] : null, permission: [binding.permissionMode ?? null, binding.launchPosture ?? null], launchShell: launchShell ?? null,
+      auth: auth ? [auth.label, auth.kind, auth.tokenFile] : null, permission: [binding.permissionMode ?? null, binding.launchPosture ?? null], launchShell: launchShell ?? null,
     });
     if (!targetVersion) couldNotSee.push(`the target's version (${launcher.target} --version)`);
     if (!executablePath) couldNotSee.push("the running Claude's executable file (the OS didn't name it)");
@@ -748,7 +757,7 @@ export class ClaudeInPlaceRestart {
       notVerified: NOT_VERIFIED,
       warnings,
     };
-    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
+    return { report, top, chain: [...below, ...chain], panePid, relaunchCwd, relaunchArgs: composed.args, liveArgs: captured.args, configDir: captured.configDir, executable: launcher.target, priorRemainOnExit, terminal,
       ...(launchShell ? { launchShell } : {}),
       launchRecord: { launcher: launcher.launcher,
         launcherHow: !launcher.launcher ? `no launcher: ${launcher.detail}` : recorded?.launcher === launcher.launcher ? recorded.launcherHow
@@ -909,7 +918,7 @@ export class ClaudeInPlaceRestart {
     const polls = Math.max(1, Math.ceil(this.timing.timeoutMs / this.timing.pollMs));
     for (let attempt = 0; ; attempt++) {
       const launched = pinned ?? await observeClaudeResumeLaunch({ target: report.pane, tmux: this.deps.tmux, listProcesses: this.listProcesses, token: requested });
-      if (launched) { this.deps.sessionRegistry.recordResumeLaunchProcess(target.sessionId, requested, launched); recordLaunch(launched); }
+      if (launched) this.deps.sessionRegistry.recordResumeLaunchProcess(target.sessionId, requested, launched);
       const row = this.sessionRow(target.sessionId);
       const stored = row?.resume_type === "claude_id" ? row.resume_token?.trim() || null : null;
       const identity = await rebindAndVerifyPaneIdentity({
@@ -917,10 +926,17 @@ export class ClaudeInPlaceRestart {
         sessionName: target.sessionName, runtime: "claude-code", expectedResumeToken: stored ?? requested, requireExactResumeLineage: true,
         resumeRotation: claudeResumeRotation(row), listProcesses: this.listProcesses, explainFailure: attempt >= polls,
       });
-      if (!launched || !identity.ok) {
+      // The pane check proves the pane's Claude on this conversation; the replacement is reported only when that is the
+      // process the launch pinned (by pid and start time), never one that took the pane after the pinned one exited.
+      const proved = identity.ok ? identity.nativeProcess : undefined;
+      const another = !!launched && !!proved && (proved.pid !== launched.pid || (!!proved.startedAt && proved.startedAt !== launched.startedAt));
+      // The launch is recorded for the launched process, as before, unless the pane check proved another one.
+      if (launched && !another) recordLaunch(launched);
+      if (!launched || !identity.ok || another) {
         if (attempt < polls) { await this.timing.sleep(this.timing.pollMs); continue; }
         return { ...report, outcome: "native_unknown",
-          couldNotSee: [...report.couldNotSee, `the replacement Claude's identity: ${identity.ok ? "its process wasn't observed" : identity.detail}`],
+          couldNotSee: [...report.couldNotSee, `the replacement Claude's identity: ${!identity.ok ? identity.detail : another
+            ? `the pane's Claude on this conversation is pid ${proved!.pid}, not the launched pid ${launched!.pid}` : "its process wasn't observed"}`],
           message: "Claude reported a resumed conversation, but the process in the pane could not be proven to be that conversation. Nothing was retried." };
       }
       const conversation = this.conversationAfter(target, requested, launched);
@@ -984,7 +1000,10 @@ export class ClaudeInPlaceRestart {
         remainingStep: `Process ${alive.join(", ")} of the original Claude's chain still ${alive.length === 1 ? "runs" : "run"}. Check the pane (rig capture ${target.sessionName}) and stop ${alive.length === 1 ? "it" : "them"} before resuming the conversation: a resume beside a running Claude puts two on it. Nothing was retried.`,
         message: `The stop did not complete as expected and the seat's state is not fully known: ${failure}` };
     }
-    return { ...base, outcome: "native_unknown", couldNotSee: [...report.couldNotSee, `the seat's state after the stop (${observedAfterStop.detail})`],
+    // The original chain's state is unknown: it may still run, so no resume is offered beside it.
+    const { recoveryCommand: _unknown, ...unseen } = base;
+    return { ...unseen, outcome: "native_unknown", couldNotSee: [...report.couldNotSee, `the seat's state after the stop (${observedAfterStop.detail})`],
+      remainingStep: UNOBSERVED_STEP(target.sessionName),
       message: `The stop did not complete as expected and the seat's state is not fully known: ${failure}` };
   }
 
@@ -1113,7 +1132,7 @@ export function defaultClaudeRestartIo(db: BetterSqlite3.Database): ClaudeRestar
     authReference: (nodeId) => {
       try {
         const ref = readClaudeSeatTokenRef(db, nodeId);
-        return ref ? { label: ref.label, kind: ref.kind === "api-key" ? "api_key" : "subscription_token" } : null;
+        return ref ? { label: ref.label, kind: ref.kind === "api-key" ? "api_key" : "subscription_token", tokenFile: ref.tokenFile } : null;
       } catch { return null; }
     },
   };

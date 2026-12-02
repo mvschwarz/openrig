@@ -112,6 +112,8 @@ interface WorldOptions {
   realLauncher?: boolean;
   /** The running Claude's own PATH (its environment as the OS reads it), for the real launcher resolver. */
   processPath?: string;
+  /** Building the restart command throws (before anything is stopped). */
+  buildThrows?: boolean;
 }
 
 const dbs: Database.Database[] = [];
@@ -183,6 +185,7 @@ function world(options: WorldOptions = {}) {
       : [claudeRow(100, 1, runningArgs), ...claudeChildren, ...siblingRows];
   rows = rows.map(asRunningFile);
   let authLabel = "team-sub";
+  let authFile = "/home/u/.tokens/team-sub";
   /** The Claude processes still running when each resume was dispatched. */
   const runningAtDispatch: number[][] = [];
   const claudePids = () => rows.filter((row) => /claude/.test(row.command) && ![600, 700, 701].includes(row.pid)).map((row) => row.pid);
@@ -193,7 +196,7 @@ function world(options: WorldOptions = {}) {
   let paneChecked = false;
   let remainOnExit: string | null = options.remainOnExit ?? null;
   const calls: string[] = [];
-  const builds: Array<{ args: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
+  const builds: Array<{ args: readonly string[]; liveArgs?: readonly string[]; resumeToken: string; executable: string; configDir: string | null | undefined; cwd?: string }> = [];
   /** The occupant generation each launch step was given (the replacement's OPENRIG_OCCUPANT_GENERATION). */
   const launchGenerations: Array<[string, string | undefined]> = [];
 
@@ -273,7 +276,8 @@ function world(options: WorldOptions = {}) {
       calls.push("restartSelections");
       return options.selection ?? { hookBridge: { on: false } };
     },
-    async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[]; configDir: string | null | undefined }) {
+    async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[]; liveArgs?: readonly string[]; configDir: string | null | undefined }) {
+      if (options.buildThrows) throw new Error("injected build failure");
       if (options.changesBeforeStop === "process") {
         const verifiedPid = shape === "shell_backed" ? 200 : 100;
         rows = rows.map((row) => row.pid === verifiedPid ? { ...row, startedAt: LATER } : row);
@@ -323,7 +327,7 @@ function world(options: WorldOptions = {}) {
     readEnvironment: async () => (options.seatEnv === null ? null : options.seatEnv ?? {}),
     statFile: () => options.targetCtimeMs === null ? null
       : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: (options.targetReplacedAtLaunch && relaunched) || (options.targetReplacedDuringRunRead && versionReads >= 2) ? 8 : 7, size: 100 },
-    authReference: () => ({ label: authLabel, kind: "subscription_token" }),
+    authReference: () => ({ label: authLabel, kind: "subscription_token", tokenFile: authFile }),
   };
 
   const service = new SeatLifecycleService({
@@ -344,7 +348,7 @@ function world(options: WorldOptions = {}) {
   const stored = () => (db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(session.id) as { resume_token: string | null }).resume_token;
   const launchRecord = () => sessionRegistry.claudeLaunch(session.id);
   return { db, eventBus, service, node, session, sessionRegistry, calls, builds, launchGenerations, events, sessionRows, stored, top, resumeRow, runningAtDispatch, launchRecord, launcherInputs,
-    setAuth: (label: string) => { authLabel = label; },
+    setAuth: (label: string) => { authLabel = label; }, setAuthFile: (file: string) => { authFile = file; },
     setRows: (next: NativeProcessRow[]) => { rows = next; }, get rows() { return rows; },
     failPanePid: () => { panePidFails = true; }, versionAsks };
 }
@@ -440,6 +444,15 @@ describe("rig seat restart --keep-conversation, Claude: plan and fingerprint", (
     w.setAuth("another-sub");
     expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint }))
       .toMatchObject({ ok: false, code: "plan_changed", plan: { launch: { auth: { reference: "another-sub" } } } });
+    expect(effects(w.calls)).toEqual([]);
+  });
+
+  it("a credential file changed since the plan under the same label is refused with the plan now", async () => {
+    const w = world();
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true }) as Record<string, any>;
+    w.setAuthFile("/home/u/.tokens/other-file");
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "x", fingerprint: plan.fingerprint }))
+      .toMatchObject({ ok: false, code: "plan_changed" });
     expect(effects(w.calls)).toEqual([]);
   });
 
@@ -786,7 +799,8 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
       versions: { observedAfter: { executable: CLAUDE, sameAsTarget: true } },
     });
     // One exact-id resume, built from the running launch.
-    expect(w.builds).toEqual([{ resumeToken: TOKEN, executable: CLAUDE, args: ["--model", "opus", "--permission-mode", "auto"], configDir: "/home/u/.claude-seat" }]);
+    expect(w.builds).toEqual([{ resumeToken: TOKEN, executable: CLAUDE, args: ["--model", "opus", "--permission-mode", "auto"],
+      liveArgs: ["--model", "opus", "--permission-mode", "auto"], configDir: "/home/u/.claude-seat" }]);
     if (shape === "shell_backed") {
       expect(effects(w.calls)).toEqual(["signal 200 TERM", `send exec ${CLAUDE} --model opus --permission-mode auto --resume ${TOKEN}`]);
     } else {
@@ -840,6 +854,28 @@ describe.each(["shell_backed", "direct_native"] as const)("rig seat restart --ke
     expect(result).toMatchObject({ ok: true, outcome: "incomplete", remainingStep: expect.stringContaining("no fresh conversation was started"),
       recoveryCommand: RECOVERY });
     expect(w.builds).toHaveLength(1);
+  });
+
+  it("a replacement waiting for input (or still starting) gets no recovery command: a resume beside it would put two on the conversation", async () => {
+    const w = world({ shape, launch: { ok: false, error: "Claude is waiting at a prompt", recovery: "attention_required" } as HarnessLaunchResult });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "incomplete", remainingStep: expect.stringContaining("Resolve what Claude shows in the pane") });
+    expect(result).not.toHaveProperty("recoveryCommand");
+  });
+
+  it("a replacement other than the one the launch pinned, proven in the pane, isn't reported as the replacement", async () => {
+    // The launch pinned 999; the pane's Claude on the conversation is another process (300).
+    const w = world({ shape, launch: { ok: true, launchedProcess: { pid: 999, startedAt: LATER } } as HarnessLaunchResult });
+    const result = await planThenRun(w);
+    expect(result, JSON.stringify(result)).toMatchObject({ outcome: "native_unknown" });
+    expect(result.newProcess).toBeUndefined();
+    expect(w.launchRecord()?.pid).not.toBe(999);
+  });
+
+  it("the settings files the running Claude names are kept by the build (its captured arguments go with the composed ones)", async () => {
+    const w = world({ shape });
+    await planThenRun(w);
+    expect(w.builds[0]?.liveArgs).toEqual(["--model", "opus", "--permission-mode", "auto"]);
   });
 
   it("resumes in the folder the running Claude runs in, not the seat's recorded one", async () => {
@@ -1058,7 +1094,16 @@ describe("rig seat restart --keep-conversation, Claude: requests and the journal
     const w = world({ unreadableAfterStop: true });
     const result = await planThenRun(w);
     expect(result).toMatchObject({ outcome: "native_unknown" });
+    expect(result, "the original chain may still run: no resume offered").not.toHaveProperty("recoveryCommand");
     expect(w.calls.some((call) => call.startsWith("send "))).toBe(false);
+  });
+
+  it("an error before the stop (building the command) offers no recovery command: the original Claude still runs", async () => {
+    const w = world({ buildThrows: true });
+    const result = await planThenRun(w);
+    expect(result).toMatchObject({ outcome: "native_unknown" });
+    expect(result).not.toHaveProperty("recoveryCommand");
+    expect(w.calls.some((call) => call.startsWith("signal "))).toBe(false);
   });
 });
 

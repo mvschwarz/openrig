@@ -17,6 +17,7 @@ import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
+import { transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
 
 const TOKEN = "11111111-1111-4111-8111-111111111111";
 const CLAUDE = "/usr/local/bin/claude";
@@ -103,6 +104,24 @@ describe("buildRestartCommand, classic launch", () => {
     expect(built).toMatchObject({ ok: true });
     if (built.ok) expect(built.command).toContain(step);
     expect(managed.seatTokenLaunch).toHaveBeenCalledWith("n1");
+  });
+});
+
+describe("buildRestartCommand, the settings files the running Claude names", () => {
+  // CodeRabbit 4766295033: the composer can turn the running Claude's staged settings file into new inline JSON, so the
+  // composed arguments no longer name it; a large value then spills, and the transport prunes the staged files no
+  // argument names, before the stop, which can still be refused.
+  const big = (tag: string) => JSON.stringify({ env: { TAG: tag, PAD: "x".repeat(70 * 1024) } });
+  it("keeps the file named by the running Claude's own arguments while the replacement's settings spill", async () => {
+    const stateDir = tmpdir();
+    const live = transportClaudeSettings(["--settings", big("running")], { openrigHome: stateDir, session: "dev-claude@r" }, []);
+    const liveFile = live[1]!;
+    expect(fs.existsSync(liveFile)).toBe(true);
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir, sleep: async () => {} });
+    const built = await adapter.buildRestartCommand(binding(), { resumeToken: TOKEN, executable: CLAUDE, args: ["--settings", big("replacement")],
+      liveArgs: live, configDir: null });
+    expect(built).toMatchObject({ ok: true });
+    expect(fs.existsSync(liveFile), "the running Claude's settings file is kept").toBe(true);
   });
 });
 
