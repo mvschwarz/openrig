@@ -59,7 +59,7 @@ describe("queue create --return-route", () => {
       + "too (its hooks check only for two hours after each Claude Code turn): until "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
     expect(stderr).toContain("To record the person's answer to a question that arrives there, close it, with the same "
-      + "OPENRIG_SESSION_NAME in front: rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'");
+      + "OPENRIG_SESSION_NAME in front: rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>' (a seat's permission ask there is decided with rig seat decide-permission instead)");
   });
 
   // Slice 15: the record the openrig plugin's hooks read. Only an issued address on this host's daemon is recorded with the

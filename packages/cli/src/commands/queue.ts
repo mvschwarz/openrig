@@ -1829,7 +1829,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 `until OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`);
               // Agents reliably load this receipt; the skill's answer route for a question here may not have been read.
               console.error(`To record the person's answer to a question that arrives there, close it, with the same OPENRIG_SESSION_NAME ` +
-                `in front: rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`);
+                `in front: rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>' (a seat's permission ask there is decided with rig seat decide-permission instead)`);
             }
           }
           // An ask to a shared channel was accepted; nothing there will answer it (0.7.3).
