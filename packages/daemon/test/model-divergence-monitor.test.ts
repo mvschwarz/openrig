@@ -258,7 +258,7 @@ describe("modelsMatch — pin canonicalized through the ONE shipped map, then EX
     const monitorMod = await import("../src/domain/model-divergence/model-divergence-monitor.js");
     expect("CLAUDE_ALIAS_MIGRATION_BRIDGE" in monitorMod).toBe(false);
     const advisory = await import("../src/domain/spec-validation-advisory.js");
-    expect(advisory.CANONICAL_MODEL_PINS.fable).toBe("claude-fable-5-2");
+    expect(advisory.CANONICAL_MODEL_PINS.fable).toBe("claude-fable-5-1");
     expect(modelsMatch("fable", advisory.CANONICAL_MODEL_PINS.fable)).toBe(true); // same data drives both
     // r2 BLOCKING-1 structural half: the map must stay null-prototype so arbitrary string pins
     // can never read inherited Object members (behavioral pins cover both consumers).
@@ -288,15 +288,16 @@ describe("f7dfca0c — alias-pin false positives end AT THE DETECTOR via the one
   // The pin canonicalizes through CANONICAL_MODEL_PINS (spec-validation-advisory.ts, the ONE
   // mapping home) and then compares EXACT. No token containment; r2's ambiguity discriminators
   // (one pin blessing multiple models) stay false in the neighbors above.
-  it("RED-1: alias pin canonicalizes — fable matches claude-fable-5-2, with trim/case retained", () => {
-    expect(modelsMatch("fable", "claude-fable-5-2")).toBe(true);
-    expect(modelsMatch(" FABLE ", " Claude-Fable-5-2 ")).toBe(true);
+  it("RED-1: alias pin canonicalizes — fable matches claude-fable-5-1, with trim/case retained", () => {
+    expect(modelsMatch("fable", "claude-fable-5-1")).toBe(true);
+    expect(modelsMatch(" FABLE ", " Claude-Fable-5-1 ")).toBe(true);
   });
 
-  // #4000: every alias Claude Code's /model picker offers (fixtures/claude-model-2.1.322.txt) resolves.
+  // #4000: opus, sonnet and haiku resolve as Claude Code 2.1.322's /model picker shows them
+  // (fixtures/claude-model-2.1.322.txt); fable stays at claude-fable-5-1.
   it.each([
     ["opus", "claude-opus-5-5"],
-    ["fable", "claude-fable-5-2"],
+    ["fable", "claude-fable-5-1"],
     ["sonnet", "claude-sonnet-5-5"],
     ["haiku", "claude-haiku-5-5"],
     [" Opus ", "CLAUDE-OPUS-5-5"],
@@ -308,7 +309,6 @@ describe("f7dfca0c — alias-pin false positives end AT THE DETECTOR via the one
   it("control: alias pin vs a DIFFERENT canonical model still diverges (unknown aliases too)", () => {
     expect(modelsMatch("fable", "claude-opus-5")).toBe(false);
     expect(modelsMatch("fable", "claude-fable-6")).toBe(false);
-    expect(modelsMatch("fable", "claude-fable-5-1")).toBe(false); // the alias names the current model
     expect(modelsMatch("opus", "claude-opus-5")).toBe(false);
     expect(modelsMatch("sonnet", "claude-opus-5-5")).toBe(false);
     expect(modelsMatch("haiku", "claude-haiku-4-5-20251001")).toBe(false);
@@ -319,7 +319,7 @@ describe("f7dfca0c — alias-pin false positives end AT THE DETECTOR via the one
     const seat: PinnedSeat = { ...SEAT, runtime: "claude", pinnedModel: "fable" };
     const { monitor, recorded } = makeMonitor({
       listPinnedSeats: () => [seat],
-      readEffectiveModel: () => ({ ok: true as const, model: "claude-fable-5-2" }),
+      readEffectiveModel: () => ({ ok: true as const, model: "claude-fable-5-1" }),
     });
     expect(await monitor.checkOnce()).toHaveLength(0);
     expect(recorded).toHaveLength(0);
@@ -380,7 +380,7 @@ describe("Claude context-window pins", () => {
   it.each([
     ["claude-opus-5-5[1m]", "claude-opus-5-5"],
     ["  Claude-Opus-5-5[1M] ", " CLAUDE-OPUS-5-5 "],
-    ["fable[1m]", "claude-fable-5-2"],
+    ["fable[1m]", "claude-fable-5-1"],
     ["opus[1m]", "claude-opus-5-5"],
     ["claude-opus-5-5", "claude-opus-5-5[1m]"],
     ["claude-opus-5-5[1m]", "claude-opus-5-5[1m]"],
@@ -396,11 +396,11 @@ describe("Claude context-window pins", () => {
   });
 
   it.each([
-    ["claude-code", "claude-opus-5-5[1m]", "claude-fable-5-2"],
+    ["claude-code", "claude-opus-5-5[1m]", "claude-fable-5-1"],
     ["claude-code", "claude-opus-5-5[2m]", "claude-opus-5-5"],
     ["claude-code", "claude-opus-5-5[1m]-extra", "claude-opus-5-5"],
     ["claude-code", "opus[1m]", "claude-opus-5"],
-    ["claude-code", "fable", "claude-fable-5-1"],
+    ["claude-code", "fable", "claude-fable-5"],
     ["codex", "claude-opus-5-5[1m]", "claude-opus-5-5"],
     ["pi", "claude-opus-5-5[1m]", "claude-opus-5-5"],
     ["omp", "claude-opus-5-5[1m]", "claude-opus-5-5"],
@@ -431,7 +431,7 @@ describe("Claude snapshot pins", () => {
     ["  Claude-Haiku-4-5 ", " CLAUDE-HAIKU-4-5-20251001 "],
     ["claude-haiku-4-5-20251001", "claude-haiku-4-5"],
     ["claude-sonnet-4-5[1m]", "claude-sonnet-4-5-20250929"],
-    ["fable", "claude-fable-5-2-20261001"],
+    ["fable", "claude-fable-5-1-20261001"],
   ])("matches %s to %s without proclaiming", async (pinnedModel, model) => {
     const { monitor, sent, recorded } = makeMonitor({
       listPinnedSeats: () => [{ ...SEAT, runtime: "claude-code", pinnedModel }],
