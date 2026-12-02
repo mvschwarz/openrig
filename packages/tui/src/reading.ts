@@ -58,7 +58,9 @@ function headingSlug(value: string): string {
 
 function fenceTracker() {
   let fence: { marker: string; length: number; column: number } | null = null;
-  const listColumns: number[] = [];
+  const lists: Array<{ column: number; parent: number }> = [];
+  const thematicBreak = /^ {0,3}([*_-])(?: *\1){2,} *$/;
+  let paragraph = false;
   return (row: string): boolean => {
     // CommonMark measures list padding in columns, with tabs at four-column stops.
     let added = 0;
@@ -74,21 +76,27 @@ function fenceTracker() {
     } else {
       // A fenced block ends with its list item, even without a closing fence.
       fence = null;
+      let previousItem = lists.at(-1);
       if (row.trim()) {
-        while (listColumns.length && listColumns.at(-1)! > indent) listColumns.pop();
+        while (lists.length && lists.at(-1)!.column > indent) previousItem = lists.pop();
       }
-      let column = listColumns.at(-1) ?? 0;
+      let column = lists.at(-1)?.column ?? 0;
       content = row.slice(column);
       let item: RegExpMatchArray | null;
-      while ((item = content.match(/^ {0,3}(?:[-+*]|\d{1,9}[.)])( +|$)/))) {
-        // A thematic break is not a chain of list-item markers.
-        if (/^ {0,3}([*_-])(?: *\1){2,} *$/.test(content)) break;
-        const padding = item[1]!.length;
+      while ((item = content.match(/^ {0,3}([-+*]|\d{1,9}[.)])( +|$)/))) {
+        if (thematicBreak.test(content)) break;
+        // Returning to the old item's parent permits a sibling or a new list.
+        const itemBoundary = previousItem?.parent === column;
+        const empty = !content.slice(item[0].length).trim();
+        // Empty items cannot interrupt paragraphs; an ordered interruption must start at 1.
+        if (paragraph && !itemBoundary && (empty || (/^\d/.test(item[1]!) && Number(item[1]!.slice(0, -1)) !== 1))) break;
+        const padding = item[2]!.length;
         const width = item[0].length - padding
           + (padding > 0 && padding <= 4 && content.length > item[0].length ? padding : 1);
+        lists.push({ parent: column, column: column + width });
         column += width;
-        listColumns.push(column);
         content = content.slice(width);
+        paragraph = false;
       }
     }
     const marker = content.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
@@ -96,13 +104,18 @@ function fenceTracker() {
       const run = marker[1]!;
       const tail = marker[2]!;
       if (!fence) {
-        if (run[0] === "`" && tail.includes("`")) return false;
-        fence = { marker: run[0]!, length: run.length, column: listColumns.at(-1) ?? 0 };
+        if (run[0] === "`" && tail.includes("`")) { paragraph = true; return false; }
+        fence = { marker: run[0]!, length: run.length, column: lists.at(-1)?.column ?? 0 };
       } else if (run[0] === fence.marker && run.length >= fence.length && /^[ \t]*$/.test(tail)) {
         fence = null;
       }
+      paragraph = false;
       return true;
     }
+    const heading = /^ {0,3}#{1,6}(?:\s|$)/.test(content)
+      || (paragraph && /^ {0,3}(?:=+|-+) *$/.test(content));
+    paragraph = !fence && !!content.trim() && !heading && !thematicBreak.test(content)
+      && (paragraph || !/^ {4}/.test(content));
     return fence !== null;
   };
 }

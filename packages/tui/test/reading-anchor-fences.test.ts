@@ -55,7 +55,7 @@ describe("list-item fenced examples share heading and link state", () => {
     ["ordered", "1. ~~~~markdown", "   ", "~~~~"],
     ["wide ordered marker", "12) ~~~~markdown", "    ", "~~~~"],
     ["nested bullet", "- outer\n  - ~~~~markdown", "    ", "~~~~"],
-    ["nested ordered", "- outer\n  12) ~~~markdown", "      ", "~~~"],
+    ["nested ordered", "- outer\n\n  12) ~~~markdown", "      ", "~~~"],
     ["same-line nested markers", "- - ~~~", "    ", "~~~"],
     ["continuation block", "- item\n\n  ~~~", "  ", "~~~"],
     ["nested continuation block", "- outer\n  - item\n\n    ~~~", "    ", "~~~"],
@@ -110,5 +110,51 @@ describe("list-item fenced examples share heading and link state", () => {
     const content = ["- ````", "  ```", "  ~~~~", "  [Inside](inside.md)", "  ````",
       "# Target", "[Outside](outside.md)"].join("\n");
     expect(linkedPaths(content)).toEqual(["outside.md"]);
+  });
+});
+
+
+describe("list fences at paragraph boundaries", () => {
+  it.each([
+    ["non-1", "Prose", "2.", "   "],
+    ["zero", "Prose", "0.", "   "],
+    ["parenthesis", "Prose", "12)", "    "],
+    ["nested", "- parent\n  Prose", "  2.", "     "],
+    ["wide nested", "- outer", "  12)", "      "],
+  ])("%s ordered marker cannot interrupt a paragraph", (_name, prose, marker, indent) => {
+    const content = [prose, marker + " ~~~", indent + "[Visible](visible.md)", "# Target"].join("\n");
+    expect(linkedPaths(content)).toEqual(["visible.md"]);
+    expect(shownFrom(content, "target")).toContain(`source line ${content.split("\n").length}`);
+  });
+
+  it.each([["-", "  "], ["1.", "   "]])("empty %s cannot interrupt a paragraph and steal the next fence", (marker, indent) => {
+    const content = ["Prose", marker, indent + "~~~", "[Inside](inside.md)", "~~~",
+      "# Target", "[Outside](outside.md)"].join("\n");
+    expect(linkedPaths(content)).toEqual(["outside.md"]);
+    expect(shownFrom(content, "target")).toContain("source line 6");
+  });
+
+  it.each([
+    ["start 1 interrupts", "Prose", "1.", "   "],
+    ["after blank", "Prose\n", "2.", "   "],
+    ["after heading", "# Before", "2.", "   "],
+    ["after setext heading", "Before\n-", "2.", "   "],
+    ["after fence", "~~~\nexample\n~~~", "2.", "   "],
+    ["ordered sibling", "1. previous", "2.", "   "],
+    ["parenthesis sibling", "1) previous", "2)", "   "],
+    ["new delimiter after list", "1. previous", "2)", "   "],
+    ["nested sibling", "- parent\n  1. previous", "  2.", "     "],
+  ])("%s still opens a list fence", (_name, before, marker, indent) => {
+    const content = [before, marker + " ~~~", indent + "[Inside](inside.md)", indent + "~~~",
+      "# Target", "[Outside](outside.md)"].join("\n");
+    expect(linkedPaths(content)).toEqual(["outside.md"]);
+    expect(shownFrom(content, "target")).toContain(`source line ${content.split("\n").length - 1}`);
+  });
+
+  it("allows an empty sibling item after a list paragraph", () => {
+    const content = ["- previous", "-", "  ~~~", "  [Inside](inside.md)", "  ~~~",
+      "# Target", "[Outside](outside.md)"].join("\n");
+    expect(linkedPaths(content)).toEqual(["outside.md"]);
+    expect(shownFrom(content, "target")).toContain("source line 6");
   });
 });
