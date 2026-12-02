@@ -559,8 +559,11 @@ export class SeatDeliveryGuard {
     let input = await read();
     // A pane left in a tmux mode (copy mode, after a person scrolled back) shows no input to read, and that's no sign of a
     // draft. deliver() leaves every mode before it types (#331); leave it here first, the same way, so the input is read
-    // as it is (#4272). A mode that can't be left still reads unknown and holds, as before.
+    // as it is (#4272). Not while a writable client is active: the person may still be scrolling, and the paste boundary
+    // would hold on that same activity, so leaving would only lose their place. A mode that can't be left still reads
+    // unknown and holds, as before.
     if (input?.state === "unknown" && input.unknownReason === "pane_in_mode" && this.leaveMode) {
+      await this.assertClientsQuiet(target);
       await this.leaveMode(target).catch(() => undefined);
       input = await read();
     }
@@ -643,17 +646,7 @@ export class SeatDeliveryGuard {
    *  submitted or deleted; that isn't a guarantee for every interleaving (#3076). */
   private async quietBeforePaste(target: GuardTarget, read: () => Promise<ComposerInput | null>,
     unknown: (reading: ComposerInput | null) => DeliveryGuardError): Promise<ComposerInput> {
-    const quiet = async () => {
-      if (!this.inputActivity) return;
-      const last = await this.inputActivity(target).then(at => ({ at }), () => null);
-      // Its own diagnostic: a caller keeps the last one it was given, which would otherwise be an earlier refusal's.
-      if (!last) throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't read the recent activity of the seat's terminal clients. Automatic delivery is held; nothing was pasted.",
-        inputReadDiagnostic("draft-aware", null, "client_activity_unavailable"));
-      // tmux reports whole seconds: activity at N.999 s reads as N, so the quiet window counts from the end of that second.
-      if (last.at !== null && Date.now() - (last.at + CLIENT_ACTIVITY_PRECISION_MS) < INPUT_QUIET_MS) {
-        throw new DeliveryGuardError("draft_input_busy", "A writable client of this seat had recent activity. Automatic delivery is held; nothing was pasted.");
-      }
-    };
+    const quiet = () => this.assertClientsQuiet(target);
     await quiet();
     await this.sleep(PASTE_SETTLE_MS);
     const again = await read();
@@ -661,6 +654,20 @@ export class SeatDeliveryGuard {
     if (again.state !== "empty") throw new DeliveryGuardError("draft_input_busy", "The input changed just before the paste. Automatic delivery is held; nothing was pasted.");
     await quiet();
     return again;
+  }
+
+  /** No writable client of the seat had activity within the quiet window. A time tmux can't report holds as unreadable;
+   *  recent activity holds as busy. With no activity reader, there's nothing to check. */
+  private async assertClientsQuiet(target: GuardTarget): Promise<void> {
+    if (!this.inputActivity) return;
+    const last = await this.inputActivity(target).then(at => ({ at }), () => null);
+    // Its own diagnostic: a caller keeps the last one it was given, which would otherwise be an earlier refusal's.
+    if (!last) throw new DeliveryGuardError("draft_input_unknown", "OpenRig couldn't read the recent activity of the seat's terminal clients. Automatic delivery is held; nothing was pasted.",
+      inputReadDiagnostic("draft-aware", null, "client_activity_unavailable"));
+    // tmux reports whole seconds: activity at N.999 s reads as N, so the quiet window counts from the end of that second.
+    if (last.at !== null && Date.now() - (last.at + CLIENT_ACTIVITY_PRECISION_MS) < INPUT_QUIET_MS) {
+      throw new DeliveryGuardError("draft_input_busy", "A writable client of this seat had recent activity. Automatic delivery is held; nothing was pasted.");
+    }
   }
 
   /** Whether a writable client of the seat was active since `since` (epoch ms). tmux reports whole seconds, so activity
