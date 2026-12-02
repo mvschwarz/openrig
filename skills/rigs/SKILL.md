@@ -22,6 +22,10 @@ up until step 2's handover is done. The same goes if `/rigs` or your skill tool 
 **The goal is a team doing the person's work, not just an install.** Go through the steps in order and stop early only
 if the person asks. Give what they want built to OpenRig's operator (step 2) instead of building it yourself.
 
+**If the person uses Codex:** when OpenRig is running, or they ask for fewer permission prompts, read
+[the one-time offer](references/codex-rules-offer.md). In the current session, offer the ready operator
+handoff first; new rules apply only from the next Codex session. Keep the permissions they chose.
+
 **The journey, in order** (each step is below; these are the ones that get skipped):
 1. Install and set up OpenRig (step 1).
 2. Start OpenRig. If no one is registered, offer to register the person before the handoff (step 2).
@@ -232,7 +236,10 @@ commands; if the two ever differ, this step is right.
         until OPENRIG_SESSION_NAME='<address>' rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done
 
     When it ends, claim each pending task at once (claiming isn't answering), handle it (below), then start the wait
-    again. Tell the person the team's results will come back here by themselves only while a wait is running in an app
+    again. It ends on any pending task at your address, so one you leave pending ends the next wait at once: claim or
+    close it rather than filter it out (`rig queue list --json` prints one line, so `grep -v` drops every task). Say a
+    wait is running only on current evidence: you started it this turn, or you've checked it hasn't ended. Tell the person the team's results will come back here by
+    themselves only while a wait is running in an app
     that wakes you when it ends, or while the plugin is active here (in Claude Code, for two hours after each turn; an
     older Codex, such as 0.162.1, holds them until the person's next message). Otherwise say what's true, such as that
     you'll check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).

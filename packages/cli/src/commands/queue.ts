@@ -2023,8 +2023,15 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 `At each wake, before anything else, check that address first: OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending,in-progress` +
                 (created.returnRouteBasis === "issued-actor" ? `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : ".") +
                 ` Where your app wakes you when a background command ends, start this wait in the background now, and again after ` +
-                `you handle each task, with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ` +
+                `you handle each task (it ends on any pending task there, so claim each one it brings first; claiming isn't answering), ` +
+                `with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ` +
                 `until OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`);
+              // Agents reliably load this receipt; the skill's answer route for a question here may not have been read. Only a
+              // person's conversation gets the answer's return when it closes a question, and the route alone doesn't say whether
+              // this address is one, so the advice names when it applies.
+              console.error(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
+                `with the same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): ` +
+                `rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`);
             }
           }
           // An ask to a shared channel was accepted; nothing there will answer it (0.7.3).
@@ -2287,7 +2294,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
 
   cmd
     .command("relay-answer <qitemId>")
-    .description("Record a person's verbatim answer given elsewhere and return it when the ask is fully answered")
+    .description("Record a person's verbatim answer given elsewhere, on an ask addressed to that person, and return it when the ask is fully answered (an ordinary question addressed to the person's own conversation is closed there with rig queue update --resolution instead; a seat's permission ask there is decided with rig seat decide-permission)")
     .requiredOption("--attributed-to <person>", "The person who actually answered (a human seat or @external address), e.g. reader@external")
     .requiredOption("--channel <channel>", "Where the person gave the answer")
     .requiredOption("--text <text>", "The person's verbatim words")

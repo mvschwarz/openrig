@@ -103,7 +103,7 @@ export function attentionLines(state: ViewState, snap: FleetSnapshot, width: num
               { type: "act", act: "answer", qitemId, verb, actorSession, questionId: q.id, optionId: o.id }));
         }
         if (verb !== "resolve" && (verb === "approve" || open.length)) {
-          lines.push({ text: `Or answer in your own words: reply <text>, ${as}${verb === "answer" ? " (it fills the first unanswered question and closes the request)" : ""}.` });
+          lines.push({ text: `Or answer in your own words: reply <text>, ${as}${verb === "answer" ? " (it answers the first unanswered question; the request closes once every question has an answer)" : ""}.` });
         }
       }
       // An open update addressed to a person can be dismissed here, as the terminal's act on their behalf. Opening it stays
@@ -181,8 +181,13 @@ export function replyAct(read: AttentionRead | null | undefined, openId: string 
   if (!item?.answer || item.id !== openId || !item.id.startsWith("queue:") || !text.trim()) {
     return { type: "notice", message: "reply answers the open request addressed to a person: open it in the Feed, then reply <your words>." };
   }
-  return { type: "act", act: "answer", qitemId: item.id.slice("queue:".length), verb: item.answer.verb === "resolve" ? "resolve" : "answer",
-    actorSession: item.answer.actorSession, decision: text.trim() };
+  const verb = item.answer.verb === "resolve" ? "resolve" : "answer";
+  // On an ask with several questions the words answer the question the hint names (the first open one in this read), by
+  // id, so an answer that lands elsewhere meanwhile can't move them onto the next question (#3556).
+  const named = verb === "answer" && (item.humanQuestions?.length ?? 0) > 1
+    ? (item.humanQuestions ?? []).find(q => answerOf(item, q.id) == null) : undefined;
+  return { type: "act", act: "answer", qitemId: item.id.slice("queue:".length), verb,
+    actorSession: item.answer.actorSession, decision: text.trim(), ...(named ? { questionId: named.id } : {}) };
 }
 
 /** A question's recorded answer, by own key only (a question id like "constructor" isn't an answer). */

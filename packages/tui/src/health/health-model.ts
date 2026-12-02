@@ -30,7 +30,8 @@ function compareHealthRecords(a: HealthRecord, b: HealthRecord): number {
   const severity = { critical: 0, warning: 1, info: 2 } as const;
   return status[a.status] - status[b.status]
     || severity[a.severity] - severity[b.severity]
-    || Date.parse(b.lastObservedAt ?? "") - Date.parse(a.lastObservedAt ?? "")
+    || (b.lastObservedAt === null ? -Infinity : Date.parse(b.lastObservedAt))
+      - (a.lastObservedAt === null ? -Infinity : Date.parse(a.lastObservedAt))
     || a.id.localeCompare(b.id, "en-US");
 }
 
