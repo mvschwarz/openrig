@@ -1,4 +1,5 @@
 import type { DaemonClient } from "../client.js";
+import { daemonFetch } from "../daemon-transport.js";
 import { fetchWithTimeout } from "../fetch-with-timeout.js";
 
 /**
@@ -14,7 +15,7 @@ import { fetchWithTimeout } from "../fetch-with-timeout.js";
  * Attach race (arch R2, snapshot-first-then-stream): the stream is
  * OPENED first, then a state snapshot (`/trace`) is rendered, then
  * live events flow. Events that duplicate a trail row already in the
- * snapshot are deduped by priorQitemId, so fast early steps that
+ * snapshot are deduped by priorQitemId (poll rows by trailId), so fast early steps that
  * close before attach are still shown exactly once.
  *
  * Exit codes (arch n1 — outcome codes DISTINCT from error codes):
@@ -41,9 +42,16 @@ export interface FollowTrailRow {
   stepRole?: string;
   closedAt?: string;
   closureReason: string;
+  closureEvidence?: Record<string, unknown> | null;
   actorSession: string;
   nextQitemId?: string | null;
   priorQitemId: string;
+  trailId?: string;
+}
+
+/** A trail row's identity: its trailId (a resume row shares its priorQitemId with another row). */
+function trailKey(row: FollowTrailRow): string {
+  return row.trailId ?? `${row.priorQitemId}:${row.closureReason}`;
 }
 
 interface WorkflowEvent {
@@ -72,12 +80,12 @@ export interface FollowIo {
   fetchImpl: typeof fetch;
 }
 
-export function realFollowIo(): FollowIo {
+export function realFollowIo(fetchImpl: typeof fetch = fetch): FollowIo {
   return {
     out: (line) => console.log(line),
     err: (line) => process.stderr.write(`${line}\n`),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    fetchImpl: fetch,
+    fetchImpl,
   };
 }
 
@@ -105,9 +113,13 @@ function glyphFor(status: string): string {
 }
 
 function renderTrailRow(row: FollowTrailRow): string {
-  const exitGlyph = row.closureReason === "failed" ? "✖" : "✔";
+  const exitGlyph = row.closureReason === "failed" ? "✖" : row.closureReason === "resumed" ? "↻" : "✔";
   const next = row.nextQitemId ? ` → ${row.nextQitemId}` : "";
-  return `  ${exitGlyph} ${row.stepId}  ${row.closureReason}  by ${row.actorSession}${next}`;
+  const resume = row.closureEvidence?.["resume"] as { ownerSession?: unknown; ownerSource?: unknown } | undefined;
+  const owner = row.closureReason === "resumed" && typeof resume?.ownerSession === "string"
+    ? `  owner ${resume.ownerSession} (${resume.ownerSource === "named" ? "named" : "resolved"})`
+    : "";
+  return `  ${exitGlyph} ${row.stepId}  ${row.closureReason}  by ${row.actorSession}${owner}${next}`;
 }
 
 function renderEvent(event: WorkflowEvent): string | null {
@@ -179,7 +191,7 @@ export async function followInstance(
   instanceId: string,
   opts: FollowOptions,
 ): Promise<number> {
-  const io = opts.io ?? realFollowIo();
+  const io = opts.io ?? realFollowIo(daemonFetch(client.baseUrl));
   const maxReconnects = opts.maxReconnects ?? 3;
   const pollIntervalMs = opts.pollIntervalMs ?? 3000;
   const streamConnectTimeoutMs = opts.streamConnectTimeoutMs ?? 5000;
@@ -219,9 +231,14 @@ export async function followInstance(
 
     // Dedup guard: trail rows already rendered by the snapshot must not
     // re-render when the (already-open) stream replays their events.
-    const seenClosures = new Set(snap.snapshot.trail.map((row) => row.priorQitemId));
+    // Stream step_closed events carry only priorQitemId, so that set holds closures, never
+    // resume rows: a resume row reuses the failed (or the redrive's own) packet id and would
+    // otherwise hide a later closure of that packet. The poll path skips by trail row identity.
+    const seenClosures = new Set(snap.snapshot.trail.filter((row) => row.closureReason !== "resumed").map((row) => row.priorQitemId));
+    const seenRows = new Set(snap.snapshot.trail.map(trailKey));
 
     let reconnectsLeft = maxReconnects;
+    let polling = false;
     // 3. Stream loop with honest degradation.
     while (true) {
       if (streamRes?.body) {
@@ -238,19 +255,18 @@ export async function followInstance(
             headers: { Accept: "text/event-stream" },
             signal: aborter.signal,
           }, { timeoutMs: streamConnectTimeoutMs, timeoutMessage: "Workflow stream connection timed out." });
-          if (retry.ok && retry.body) {
-            streamRes = retry;
-            continue;
-          }
+          if (retry.ok && retry.body) streamRes = retry;
         } catch {
           // fall through to next reconnect / poll fallback
         }
-        continue;
+        if (!streamRes) continue;
+      } else {
+        if (!polling) io.err(`stream unavailable — degrading to poll fallback every ${Math.round(pollIntervalMs / 1000)}s`);
+        polling = true;
+        await io.sleep(pollIntervalMs);
       }
-    // 4. Poll fallback — announced, never silent (the chatroom rule).
-    io.err(`stream unavailable — degrading to poll fallback every ${Math.round(pollIntervalMs / 1000)}s`);
-    while (true) {
-      await io.sleep(pollIntervalMs);
+      // A reconnected stream only carries future events. Catch up from the trace
+      // after opening it, using the same deduplication as the polling fallback.
       const poll = await fetchSnapshot(client, instanceId);
       if (!poll.ok) {
         io.out(JSON.stringify(poll.body ?? { error: "poll_failed" }, null, opts.json ? 0 : 2));
@@ -258,8 +274,14 @@ export async function followInstance(
       }
       // Render only trail rows not yet seen, preserving exactly-once.
       for (const row of poll.snapshot.trail) {
-        if (seenClosures.has(row.priorQitemId)) continue;
-        seenClosures.add(row.priorQitemId);
+        const key = trailKey(row);
+        if (seenRows.has(key)) continue;
+        seenRows.add(key);
+        if (row.closureReason !== "resumed") {
+          // A closure the stream already printed renders once.
+          if (seenClosures.has(row.priorQitemId)) continue;
+          seenClosures.add(row.priorQitemId);
+        }
         if (opts.json) io.out(JSON.stringify({ type: "trail", row }));
         else io.out(renderTrailRow(row));
       }
@@ -268,7 +290,6 @@ export async function followInstance(
         else io.out(`  ${glyphFor(poll.snapshot.instance.status)} workflow ${poll.snapshot.instance.status}`);
         return outcomeExitCode(poll.snapshot.instance.status);
       }
-    }
     }
   } finally {
     // Kill the SSE socket so the process exits promptly on outcome

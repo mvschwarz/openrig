@@ -1,6 +1,6 @@
 import { isPerSeatRoleStartupFile } from "./managed-blocks.js";
 import type { Binding, StartupFile } from "./types.js";
-import type { ProjectionPlan } from "./projection-planner.js";
+import type { ClaudeFragmentEntry, ProjectionPlan } from "./projection-planner.js";
 import type { ClaudeResumeRotation } from "./native-process-lineage.js";
 
 // -- Bridge type: NodeBinding extends Binding with cwd --
@@ -28,6 +28,8 @@ export interface NodeBinding extends Binding {
   accountHome?: string | null;
   accountToken?: import("./claude-seat-token.js").ClaudeSeatTokenRef | null;
   claudePermissions?: import("./claude-permission-rules.js").ClaudePermissionRules;
+  /** The seat's Claude `autoMode` block, read live; composed into the launch's one --settings value. */
+  claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   launchWrapper?: readonly string[];
   /** A Codex seat's own permission envelope, read live; emitted instead of the posture decision. */
@@ -160,6 +162,10 @@ export type HarnessLaunchResult = {
     /** Launch notes for the person, such as a community harness whose launch identity is unavailable. */
     warnings?: string[];
     launchedProcess?: import("./native-process-lineage.js").ClaudeLaunchedProcess;
+    /** Claude: the executable the launch ran (a managed launch's frozen one, or a classic continuation's verified launch
+     *  path) and whether it is a #! script (#2341), which a later proof of that launch needs as readiness has it (the
+     *  handover recovery, #2985). */
+    launchedExecutable?: { path: string; isScript: boolean };
     /** Codex (#1524): the native process a managed resume was proven on from Codex's own records. Restore's join
      *  compares the process it verifies later against this one before it reports the seat resumed. */
     resumedProcess?: { pid: number; startedAt: string } }
@@ -170,6 +176,8 @@ export type HarnessLaunchResult = {
   // conversation doesn't exist; other `retry_fresh` failures (such as a pane back at its shell)
   // leave it unset.
   | { ok: false; error: string; recovery?: HarnessLaunchRecovery; evidence?: string; missingConversation?: true;
+    /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
+    warnings?: string[];
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
     /** The native resume probe's code for the startup gate that stopped the launch (for example `hook_trust_gate`),
      *  when one did. Reporting only: it changes no recovery decision. */
@@ -253,6 +261,9 @@ export interface RuntimeAdapter {
   /** Claude's managed capability/launch seam, shared with seat selection. */
   readonly claudeManagedLaunch?: import("./claude-managed-launch.js").ClaudeManagedLaunch;
   readonly runtime: string;
+  /** Check launch preconditions before an in-place handover ends the predecessor.
+   * A concrete conflict refuses; an inconclusive check may allow launch with a warning. */
+  preflightLaunch?(binding: NodeBinding): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
   /** The file an adapter's project() writes for a skill when it lives outside
    *  the Claude project tree, for "already in place" detection. Absent = the
    *  instantiator's default target. */
@@ -267,11 +278,17 @@ export interface RuntimeAdapter {
    *  cleared when read, and when a later projection carries guidance). Undefined when that launch sent none or the adapter doesn't carry any. */
   launchGuidanceSent?(tmuxSession: string): string[] | undefined;
 
+  /** Prove operator recovery without submitting a prompt or launching a replacement. */
+  verifyRecovery?(input: import("./runtime-recovery.js").RecoveryVerificationInput): Promise<import("./runtime-recovery.js").RecoveryVerificationResult>;
+
   /** List currently installed/projected resources for a node. */
   listInstalled(binding: NodeBinding): Promise<InstalledResource[]>;
 
   /** Project resources from a projection plan to the runtime target locations. */
   project(plan: ProjectionPlan, binding: NodeBinding): Promise<ProjectionResult>;
+
+  /** Refresh opted-in fragments before a native start without replaying unrelated projection. */
+  refreshRuntimeFragments?(entries: ClaudeFragmentEntry[], binding: NodeBinding): ProjectionResult;
 
   /** Deliver startup files. Claude's post-launch path can reuse the orchestrator's checked send.
    * The adapter still owns file reads, ordering, provisioning and required/optional errors. */
@@ -294,8 +311,8 @@ export interface RuntimeAdapter {
       resumeType?: string;
       /** Explicit selected-history startup rechecks identity at the adapter's actual input boundary. */
       beforeNativeDispatch?: () => boolean;
-      /** Fresh successor in the retired occupant's pane; not an adopt, resume or fork. */
-      freshInPlace?: boolean },
+      /** A successor launched in a reused pane that still holds the retired occupant's output. */
+      inPlace?: boolean },
   ): Promise<HarnessLaunchResult>;
 
   /** Observe an already launched fork without sending input or starting another process. */

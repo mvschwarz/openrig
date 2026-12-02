@@ -51,7 +51,7 @@ describe("rig ps: connected assistants and their check-in status", () => {
       }
       return reply(404, { error: "not found" });
     });
-    await new Promise<void>((resolve) => server.listen(0, resolve));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     port = (server.address() as { port: number }).port;
   });
   afterAll(() => {
@@ -155,6 +155,6 @@ describe("rig ps: connected assistants and their check-in status", () => {
       expect(process.exitCode ?? 0).toBe(0);
     }
     rigs = [];
-    expect((await run([])).join("\n")).toContain("No rigs\n\nConnected assistants: check-in unavailable");
+    expect((await run([])).join("\n")).toContain(`No rigs · daemon http://127.0.0.1:${port}\n\nConnected assistants: check-in unavailable`);
   });
 });

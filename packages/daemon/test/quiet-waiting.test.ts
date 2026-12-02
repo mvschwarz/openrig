@@ -147,7 +147,11 @@ describe("quiet waits and bounded recovery on existing domain seams", () => {
     expect(notices[0]!.body).toContain("delivery=failed");
     const count = sends.length, transitions = queue.listTransitions(notices[0]!.qitemId).length;
     advance(2400); await scheduler.runTickNow(); await sweep();
-    expect(sends).toHaveLength(count);
+    // #331: the blocker's own stall finding went to its owner first and, unanswered past the bound, moved once to its
+    // parent route. That's the one new send; the waiter's notice doesn't re-send on reminders.
+    const blockerFinding = queue.list({ tag: recoveryTag(blocker), limit: 100 }).filter((r) => r.state === "pending");
+    expect(blockerFinding).toEqual([expect.objectContaining({ destinationSession: "orch@rig" })]);
+    expect(sends.slice(count)).toEqual([expect.objectContaining({ target: "orch@rig" })]);
     expect(queue.listTransitions(notices[0]!.qitemId)).toHaveLength(transitions);
     // A real response, not an observer refresh, clears the diagnostic.
     advance(1); await queue.update({ qitemId: waiter, actorSession: "owner@rig", transitionNote: `Inspected ${blocker}; continuing the recorded wait` });

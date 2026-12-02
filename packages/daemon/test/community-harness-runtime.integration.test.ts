@@ -20,6 +20,8 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 describe("a community harness from a data preset", () => {
   let scaffold: HermeticScaffold;
   let daemon: ScenarioDaemon;
+  // Once the scaffold is handed to spawnScenarioDaemon, a failed start releases it there.
+  let handedOver = false;
   let rigRoot: string;
   let appScript: string;
   let rigId: string;
@@ -64,12 +66,16 @@ describe("a community harness from a data preset", () => {
     mkdirSync(previousDir);
     writeFileSync(join(previousDir, "legacy-only.yaml"), "format: 1\nname: legacy-only\ncommand: node -e 0\nmaintainer: Example Maintainer\n");
     writePreset("codex.yaml", ["format: 1", "name: codex", "command: node -e 0", "maintainer: someone", ""].join("\n"));
+    handedOver = true;
     daemon = await spawnScenarioDaemon(scaffold, { rigBin });
   }, 120_000);
 
   afterAll(async () => {
     try { if (daemon) for (const r of ["community-harness-rig", "free-rig", "first-input-rig", "wrapped-plain-rig", "wrapped-runner-rig"]) await rig(["down", r, "--json", "--force"]); }
-    finally { await daemon?.stop(); }
+    finally {
+      await daemon?.stop();
+      if (!handedOver) scaffold?.cleanup();
+    }
   }, 60_000);
 
   function recordingWrapper(name: string) {
@@ -330,13 +336,13 @@ exec "$@"
     await sleep(4_000);
     await check();
     // A relaunch doesn't start the same-named app in its place. The self-attached session is the person's own terminal,
-    // which OpenRig didn't create, so rig down leaves it running and says so (exit 2) instead of stopping a terminal it can't
-    // show is the seat's.
+    // which OpenRig didn't start, so rig down releases its seat, as rig unclaim does, names it, and leaves the terminal
+    // running. The one session it stops is the rig's own launched worker.
     const down = await rig(["down", "free-rig", "--json", "--force"]);
-    expect(down.code, JSON.stringify(down)).toBe(2);
-    expect(JSON.parse(down.stdout).errors).toEqual([expect.stringMatching(
-      /^Kill failed for session '[^']+': '[^']+' was left running: its tmux session \$\d+ doesn't carry this seat's OpenRig marker/)]);
-    // The manual path it names: the person stops their own terminal on the daemon's server, then runs rig down again.
+    expect(down.code, JSON.stringify(down)).toBe(0);
+    expect(JSON.parse(down.stdout)).toMatchObject({ errors: [], released: ["free-seat"], sessionsKilled: 1 });
+    execFileSync("tmux", ["-S", scaffold.tmuxSocketPath, "has-session", "-t", "=free-seat"], { env: scaffold.env as NodeJS.ProcessEnv });
+    // The person stops their own terminal when they choose; a later rig down then has nothing left to stop or release.
     execFileSync("tmux", ["-S", scaffold.tmuxSocketPath, "kill-session", "-t", "=free-seat"], { env: scaffold.env as NodeJS.ProcessEnv });
     const again = await rig(["down", "free-rig", "--json", "--force"]);
     expect(JSON.parse(again.stdout).errors, JSON.stringify(again)).toEqual([]);

@@ -38,6 +38,7 @@
 // loud + revisitable, false negatives are the corruption class).
 
 import os from "node:os";
+import { isIPv6 } from "node:net";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { spawn as nodeSpawn } from "node:child_process";
@@ -136,8 +137,9 @@ export function checkLocalPath(raw: string): PathCheck {
       error: `refused: '${raw}' resolves into the active OPENRIG_HOME (${activeOpenRigHome}) — live OpenRig state is not a copy source/target in v0 (crash-safety). This is the FR-4 default-deny wall (a short closed list; extension requires a ruling).`,
     };
   }
-  // rsync distinguishes a directory from its contents by the source's trailing separator.
-  const normalizedPath = raw.endsWith(path.sep) && !resolved.endsWith(path.sep)
+  // Both dir/ and dir/. ask rsync to copy the contents of the directory.
+  const contentsOnly = raw.endsWith(path.sep) || path.basename(raw) === ".";
+  const normalizedPath = contentsOnly && !resolved.endsWith(path.sep)
     ? resolved + path.sep : resolved;
   return { ok: true, normalizedPath };
 }
@@ -167,7 +169,7 @@ export function checkRemotePath(raw: string, hostId: string): PathCheck {
   if (raw.split("/").includes("..")) {
     return { ok: false, error: `refused: remote path '${raw}' contains a '..' traversal segment (FR-4). Remote paths are absolute-only — write the final path without '..'.` };
   }
-  const normalized = path.posix.normalize(raw);
+  const normalized = path.posix.normalize(raw.endsWith("/.") ? raw + "/" : raw);
   for (const part of normalized.split("/")) {
     if ((DENIED_SEGMENTS as readonly string[]).includes(part)) {
       return {
@@ -261,7 +263,12 @@ export function planFileCopy(rawSrc: string, rawDst: string, opts: { dryRun?: bo
 
 function sideOperand(side: CopySide): string {
   if (side.kind === "local") return side.path;
-  return `${side.host!.target}:${side.path}`;
+  const target = side.host!.target;
+  const hostStart = target.lastIndexOf("@") + 1;
+  const host = target.slice(hostStart);
+  // rsync needs brackets to distinguish IPv6 colons from its host:path and host::module syntax.
+  const operandHost = isIPv6(host) ? `${target.slice(0, hostStart)}[${host}]` : target;
+  return `${operandHost}:${side.path}`;
 }
 
 /** The ONLY place rsync arguments are assembled. Properties (test-asserted):

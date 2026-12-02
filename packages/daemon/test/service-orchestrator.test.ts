@@ -25,8 +25,11 @@ function mockExec(responses?: Record<string, string | Error>): ExecFn {
 }
 
 /** A local HTTP fixture the wait-target probe can reach. */
-async function startHealthServer(): Promise<{ url: string; close: () => Promise<void> }> {
-  const server = createServer((_req, res) => { res.writeHead(200); res.end(); });
+async function startHealthServer(status = 200): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = createServer((_req, res) => {
+    res.writeHead(status, status === 101 ? { Connection: "Upgrade", Upgrade: "test" } : {});
+    res.end();
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   return {
@@ -417,6 +420,36 @@ describe("ServiceOrchestrator", () => {
     expect(result.error).toContain("not healthy");
     expect(result.receipt).toBeDefined();
     expect(result.receipt!.waitFor[0]!.status).toBe("unhealthy");
+  });
+
+  it("a 101 target lets readiness and boot finish with an unhealthy receipt", async () => {
+    const health = await startHealthServer(101);
+    try {
+      const adapter = new ComposeServicesAdapter(mockExec({
+        "up -d": "",
+        "ps --format json": COMPOSE_PS_LINE,
+      }));
+      const target = { url: health.url };
+      let readiness: Awaited<ReturnType<typeof evaluateWaitTargets>> | undefined;
+      void evaluateWaitTargets([target], adapter).then((value) => { readiness = value; });
+      await vi.waitFor(() => expect(readiness).toEqual([{
+        target, status: "unhealthy", detail: `HTTP probe failed: ${health.url}`,
+      }]), { timeout: 2000 });
+
+      const rig = seedRigWithServices({ kind: "compose", composeFile: "docker-compose.yml", waitFor: [target] });
+      const orchestrator = new ServiceOrchestrator({ rigRepo, composeAdapter: adapter });
+      let result: Awaited<ReturnType<typeof orchestrator.boot>> | undefined;
+      void orchestrator.boot(rig.id, { waitTimeoutMs: 0, waitPollIntervalMs: 100 }).then((value) => { result = value; });
+      await vi.waitFor(() => expect(result).toBeDefined(), { timeout: 2000 });
+      expect(result!.ok).toBe(false);
+      if (!result!.ok) {
+        expect(result!.code).toBe("wait_timeout");
+        expect(result!.receipt?.waitFor).toEqual(readiness);
+        expect(JSON.parse(rigRepo.getServicesRecord(rig.id)!.latestReceiptJson!).waitFor).toEqual(readiness);
+      }
+    } finally {
+      await health.close();
+    }
   });
 
   it("teardown — tears down per down_policy", async () => {

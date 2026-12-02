@@ -9,6 +9,12 @@
 # that differs, so such flags fail even on a new name. Other arguments go only to a new session, never to a resume.
 set -eu
 
+# Managed run authority belongs to the parent runner, never this native TUI or its probes.
+# Keep legacy hook-only environments unchanged.
+if [ "${OPENRIG_RUN_ID+x}" = x ]; then
+  unset OPENRIG_RUN_ID OPENRIG_ACTIVITY_HOOK_TOKEN
+fi
+
 hermes="${OPENRIG_HERMES:-hermes}"
 
 # Each seat gets its own Hermes home, so seats don't share sessions or a gateway, and a seat's stop concerns only its own.
@@ -43,6 +49,16 @@ if [ -n "${OPENRIG_RESUME_REF:-}" ]; then
   exec "$hermes" chat -c "$OPENRIG_RESUME_REF"
 fi
 if [ -n "${OPENRIG_CONVERSATION:-}" ]; then
+  # This first_input example targets Hermes v0.23.4's --query-file route (the naming notes above are from v0.22.4).
+  # Its source seeds the interactive TTY from this file without a paste/Enter race.
+  # Passing the path avoids shell expansion and argument-size limits on the startup text.
+  if [ -n "${OPENRIG_FIRST_INPUT:-}" ]; then
+    if [ ! -f "$OPENRIG_FIRST_INPUT" ] || [ ! -r "$OPENRIG_FIRST_INPUT" ] || [ ! -s "$OPENRIG_FIRST_INPUT" ]; then
+      echo "openrig-hermes-launch: the first-input file is missing, unreadable or empty; nothing was started" >&2
+      exit 1
+    fi
+    set -- "$@" --query-file "$OPENRIG_FIRST_INPUT"
+  fi
   exec "$hermes" chat -c "$OPENRIG_CONVERSATION" --create-if-missing "$@"
 fi
 echo "openrig-hermes-launch: OpenRig passed no conversation name; is names_conversation set in the preset?" >&2

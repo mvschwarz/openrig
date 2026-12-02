@@ -7,7 +7,12 @@ import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runti
 import { runtimeSwitchCommittedSince, runtimeSwitchSummary } from "../domain/seat-runtime-switch-service.js";
 import type Database from "better-sqlite3";
 import type { OutboxHandler } from "../domain/outbox-handler.js";
+import type { EventBus } from "../domain/event-bus.js";
+import { recordRefusal } from "../domain/refusal-trace.js";
+import type { QueueRepository, QueueDestinationAdvisory } from "../domain/queue-repository.js";
 import { wrapPaneEnvelope } from "../lib/pane-envelope.js";
+import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
+import { physicalSessionName } from "../domain/session-registry.js";
 
 // S2 (OPR.0.5.4.3) — the sender-side half of two-ended honesty: appended to any
 // unattributed delivery's success payload and surfaced by the CLI renderers.
@@ -16,8 +21,32 @@ import { wrapPaneEnvelope } from "../lib/pane-envelope.js";
 const UNKNOWN_SENDER_NOTICE =
   "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically; from anywhere else, send it as a declared sender, `rig queue create --source <you>@external --destination <seat> --summary \"<one line>\" --body-file <file>` (recorded as declared; a registered human gets a reply route), or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
 
+// The sign-it notice for a send relayed from another host leaves out the declared-sender queue create: run where the notice is
+// read, it would make the task on the caller's host, not the recipient's.
+const UNKNOWN_SENDER_RELAYED_NOTICE =
+  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically, or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
+
 // A fan-out where every recipient holds the text hasn't delivered yet, but the text still arrives unsigned.
 const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "Held for delivery");
+
+// The kernel's rig: its operator may be sent a goal the person answers in that pane, which needs no route.
+const KERNEL_RIG = "kernel";
+
+/** An unsigned send to one agent seat on a team: how a person's own agent, with no address OpenRig issued it, hands its team
+ *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation.
+ *  The queue create that carries one also signs the work, with the address it issues. Chosen from who sent it and where it
+ *  went, never from the message's text; the transport's own result is reported as it is. */
+function unroutedHandoverNotice(seat: string): string {
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation. If you're handing ${seat} work, record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+}
+
+/** The same send relayed from another host (`rig send --host`, MCP `rig_send` with a host). A queue task created from there
+ *  can't bring the seat's questions back either: its return route names the caller's host, and this host delivers only to
+ *  routes on its own (return-route.ts `routeOnThisHost`). So no queue create is offered: followed there, it would make the
+ *  task on the caller's host, not this one. */
+function crossHostUnroutedNotice(seat: string): string {
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route. It was sent from a different host than ${seat}'s, and a queue task created from there wouldn't bring ${seat}'s questions back to this conversation either: ${seat}'s host doesn't deliver to a return route on another host, so they'd take the usual path on ${seat}'s host. A send from a seat's shell is signed with that seat's name.`;
+}
 
 // The unknown-sender From: marker, DERIVED from the canonical envelope wrapper
 // (pane-envelope.ts SENDER_FALLBACK is unexported and its literal is
@@ -52,6 +81,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** The unwrapped text; typed instead of `text` when the recipient is a terminal seat. */
       exactText?: string;
       urgent?: boolean;
+      /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
+       *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
+      fromAnotherHost?: boolean;
     }>();
 
     let expectedIdentity: ExpectedConversation | undefined;
@@ -120,11 +152,48 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     const switchHeld = runtimeSwitchCustodyRefusal(db, derivedActor, c.req.header(OCCUPANT_GENERATION_HEADER));
     if (switchHeld) return c.json(switchHeld.body, switchHeld.status);
 
-    // Check for ambiguity first
     const resolved = await transport.resolveSessions({ session: body.session });
     if (!resolved.ok) {
+      // Status is best-effort teaching only after transport finds no receiver.
+      // Resolved and ambiguous sends never read the roster or human registry.
+      let destinationStatus: QueueDestinationAdvisory | undefined;
+      if (resolved.code === "not_found") {
+        try {
+          destinationStatus = (c.get("queueRepo" as never) as QueueRepository | undefined)?.destinationAdvisory(body.session) ?? undefined;
+        } catch {
+          destinationStatus = { code: "destination_status", status: "unknown", destinationSession: body.session,
+            availableDestinations: [], message: "Destination status unknown: registry lookup unavailable." };
+        }
+      }
+      if (resolved.code === "not_found" && destinationStatus
+        && ["missing", "archived", "hosted", "conversation", "unknown"].includes(destinationStatus.status ?? "")
+        && !expectedIdentity && !body.submitOnly && !body.typeWithoutChecking) {
+        // Preserve the ordinary message in the existing sender outbox. This is
+        // a failed direct delivery audit, not guard-bound retention or a retry.
+        let recordId: string | undefined;
+        try {
+          const outbox = c.get("outboxHandler" as never) as OutboxHandler | undefined;
+          if (!outbox) throw new Error("outbox unavailable");
+          const entry = outbox.record({ senderSession: derivedActor ?? "unknown", destinationSession: body.session,
+            body: typeof body.exactText === "string" ? body.exactText : body.text, ...sendIdentity });
+          recordId = entry.outboxId;
+          outbox.markFailed(recordId);
+          return c.json({ ok: true, outcome: "recorded", sent: false, verified: false, persisted: true,
+            sessionName: body.session, destinationStatus, outboxIds: [recordId],
+            warning: "Message recorded in the sender outbox, not delivered. No forwarding or automatic reassignment was performed." });
+        } catch {
+          // Only when no record was written is the refusal itself what the log keeps (#3728); a kept record is read from the outbox.
+          if (!recordId) recordRefusal(c.get("eventBus" as never) as EventBus | undefined, { type: "transport.send_refused", senderSession: derivedActor,
+            session: body.session, reason: "destination_not_found_unrecorded", status: 503 });
+          return c.json({ ok: false, outcome: "unconfirmed", sent: false, persisted: null, destinationStatus,
+            ...(recordId ? { outboxIds: [recordId] } : {}), error: "Message-record storage is unconfirmed; no delivery was attempted." }, 503);
+        }
+      }
       const status = resolved.code === "ambiguous" ? 409 : 404;
-      return c.json({ ok: false, error: resolved.error }, status);
+      // #3728: nothing was saved for this send (no outbox record), so the refusal itself is what the log keeps.
+      recordRefusal(c.get("eventBus" as never) as EventBus | undefined, { type: "transport.send_refused", senderSession: derivedActor,
+        session: body.session, reason: resolved.code === "ambiguous" ? "ambiguous_destination" : "destination_not_found", status });
+      return c.json({ ok: false, error: resolved.error, ...(destinationStatus ? { destinationStatus } : {}) }, status);
     }
 
     const exactText = typeof body.exactText === "string" ? body.exactText : undefined;
@@ -251,8 +320,22 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // S2 (OPR.0.5.4.3) sender-side honesty: an unattributed delivery tells the sender, on the
     // success payload the CLI renderers surface, that the recipient cannot know who sent it.
     // Composes with any existing transport warning; attributed sends see no change and no nag.
+    // To one agent seat on a team, a message says instead that the send created no task or return route, and how to record
+    // the same goal as routed work. The kernel's operator, a terminal seat (read from the destination as send() reads it:
+    // a raw or MCP send carries no exactText, so the result can't say), keys for a prompt, the bare Enter that submits
+    // staged text and a fan-out keep the sign-it notice. A send relayed from another host says no task from there would
+    // bring the questions back, and offers no queue create, in either notice.
     if (!derivedActor) {
-      result.warning = result.warning ? `${result.warning} ${UNKNOWN_SENDER_NOTICE}` : UNKNOWN_SENDER_NOTICE;
+      const only = resolved.sessions.length === 1 ? resolved.sessions[0]! : null;
+      const message = !body.dangerouslyInteract && !body.submitOnly;
+      const terminal = (name: string) => {
+        try { return isBoundTerminalSeat(db, name) || isBoundTerminalSeat(db, physicalSessionName(db, name)); } catch { return true; }
+      };
+      const relayed = body.fromAnotherHost === true;
+      const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
+        ? (relayed ? crossHostUnroutedNotice : unroutedHandoverNotice)(only.sessionName)
+        : relayed ? UNKNOWN_SENDER_RELAYED_NOTICE : UNKNOWN_SENDER_NOTICE;
+      result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }
 
     return c.json(result);
@@ -397,8 +480,12 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       ...(body.urgent === true ? { urgent: { by: derivedActor ?? "unknown" } } : {}),
       envelopeSender, // the From: is the DERIVED identity (never the body value) — orch ruling (a)
       ...(derivedActor ? { identityProvenance: "transport:v1" } : {}),
-      // Recipients not yet started when the caller goes away are not written; started ones keep their results.
-      signal: c.req.raw.signal,
+      // With waitForIdleMs (a direct API caller; the CLI refuses --wait-for-idle on a fan-out), recipients not
+      // yet started when the caller goes away are not written, as for a single send (#1513): a canceled wait
+      // must not type later. Without it (every `rig broadcast` and `rig send --to/--pod/--rig`), the fan-out runs
+      // to the end after the caller goes away, so a client deadline doesn't drop the recipients it hadn't reached
+      // yet (#3726); each one's outcome is recorded below as usual.
+      ...(body.waitForIdleMs !== undefined ? { signal: c.req.raw.signal } : {}),
     });
 
     // A3b (P22 follow-on, planner-ruled IN scope): auto-record the fan-out — N rows, ONE per RESOLVED

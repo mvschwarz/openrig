@@ -339,13 +339,25 @@ export function isUsageRow(v: unknown): v is ProviderUsageAllowance {
 
 const seatConfiguration: Check = (v) =>
   record({ source: oneOf("registry"), profileRef: str, recordedAt: str, profileSaved: nullable(bool) })(v)
+  || record({ source: oneOf("claude_token"), label: str, kind: optional(oneOf("api-key")), note: str })(v)
   || record({
     source: oneOf("default_login"),
     home: nullable(str),
     homeNote: str,
-    homeFrom: optional(oneOf("member", "rig")),
+    homeFrom: optional(oneOf("member", "rig", "account-switch")),
   })(v)
   || record({ source: oneOf("unknown"), reason: str })(v);
+
+/** #3625: a seat against its rig's assignment. Optional on a seat, so a host from before it stays valid. */
+const seatAssignment: Check = record({
+  provider: oneOf("claude", "codex"),
+  state: oneOf("follows", "override", "not_applied", "no_assignment"),
+  intended: nullable(record({ label: str, reference: str, requestedBy: nullable(str), at: str })),
+  applied: nullable(record({ kind: str, label: str, detail: str, at: str, recovery: optional(str), activity: optional(str) })),
+  override: optional(str),
+  asApplied: optional(oneOf(true)),
+  referenceMissing: optional(oneOf(true)),
+});
 
 /** A served seat account with every field the views read, typed as provider-types.ts says. */
 export const isSeat = record({
@@ -363,6 +375,7 @@ export const isSeat = record({
     withheld: optional(oneOf(true)),
     note: optional(str),
   })),
+  assignment: optional(seatAssignment),
 });
 
 /**
@@ -449,7 +462,8 @@ async function readHost(host: HostEntry, deps: UsageHostsDeps, now: () => string
       status: {
         hostId,
         status: "unsupported-transport",
-        error: `host '${hostId}' is ssh-declared; usage across hosts needs an http registry entry (url; bearer optional)`,
+        error: `host '${hostId}' is ssh-declared; usage across hosts needs an http registry entry (url; bearer optional). `
+          + `Its seats and assignments: rig provider status --host ${hostId}`,
         usage: "unavailable",
         usageReason: "not read",
         readAt: null,

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { createServer } from "node:http";
+import http, { createServer } from "node:http";
+import { EventEmitter } from "node:events";
 import type { AddressInfo } from "node:net";
 import { ComposeServicesAdapter } from "../src/adapters/compose-services-adapter.js";
 
@@ -144,5 +145,65 @@ describe("ComposeServicesAdapter.probeHttp (native http, no shell)", () => {
     await withServer((_req, res) => { setTimeout(() => { res.writeHead(200); res.end(); }, 400); }, async (url) => {
       expect(await shellFreeAdapter().probeHttp(url, 50)).toBe(false);
     });
+  });
+
+  it("sends a password-only URL as the actual Basic authorization header", async () => {
+    let authorization: string | undefined;
+    await withServer((req, res) => {
+      authorization = req.headers.authorization;
+      res.writeHead(authorization === `Basic ${Buffer.from(":p@ss").toString("base64")}` ? 200 : 401);
+      res.end();
+    }, async (url) => {
+      expect(await shellFreeAdapter().probeHttp(url.replace("http://", "http://:p%40ss@"), 2000)).toBe(true);
+      expect(authorization).toBe(`Basic ${Buffer.from(":p@ss").toString("base64")}`);
+    });
+  });
+
+  it("settles a 101 upgrade as unhealthy instead of leaving the probe pending", async () => {
+    await withServer((_req, res) => {
+      res.writeHead(101, { Connection: "Upgrade", Upgrade: "test" });
+      res.end();
+    }, async (url) => {
+      let settled: boolean | undefined;
+      void shellFreeAdapter().probeHttp(url, 50).then((value) => { settled = value; });
+      await vi.waitFor(() => expect(settled).toBe(false), { timeout: 2000 });
+    });
+  });
+
+  it("settles its own deadline even when destroy emits no error or close", async () => {
+    vi.useFakeTimers();
+    const request = Object.assign(new EventEmitter(), { end: vi.fn(), destroy: vi.fn() });
+    const spy = vi.spyOn(http, "request").mockReturnValue(request as unknown as http.ClientRequest);
+    try {
+      let settled: boolean | undefined;
+      void shellFreeAdapter().probeHttp("http://example.invalid/", 50).then((value) => { settled = value; });
+      await vi.advanceTimersByTimeAsync(49);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(false);
+      expect(request.destroy).toHaveBeenCalledOnce();
+    } finally {
+      spy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("settles a quiet request close without waiting for its deadline", async () => {
+    vi.useFakeTimers();
+    const request = Object.assign(new EventEmitter(), { end: vi.fn(), destroy: vi.fn() });
+    const spy = vi.spyOn(http, "request").mockReturnValue(request as unknown as http.ClientRequest);
+    try {
+      let settled: boolean | undefined;
+      void shellFreeAdapter().probeHttp("http://example.invalid/", 50).then((value) => { settled = value; });
+      request.emit("close");
+      // Flush both the inner promise and the async method without advancing
+      // the deadline: a timeout result must not stand in for close settlement.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+      expect(request.destroy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

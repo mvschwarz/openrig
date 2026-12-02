@@ -1,120 +1,13 @@
-import { runBoundActivityGrantsSchema } from "../../src/db/migrations/165_run_bound_activity_grants.js";
-import { piAccountSwitchesSchema } from "../../src/db/migrations/151_pi_account_switches.js";
-import { eventsRetentionMarksSchema } from "../../src/db/migrations/153_events_retention_marks.js";
-import { queueErasureSchema } from "../../src/db/migrations/155_queue_erasure.js";
-import { queueErasureBatchesSchema } from "../../src/db/migrations/157_queue_erasure_batches.js";
-import { queueInboxCheckinsSchema } from "../../src/db/migrations/158_queue_inbox_checkins.js";
-import { queueItemsHandedOffFromIndexSchema } from "../../src/db/migrations/159_queue_items_handed_off_from_index.js";
-import { networkBindingsSchema } from "../../src/db/migrations/160_network_bindings.js";
-import { networkReceiptsSchema } from "../../src/db/migrations/161_network_receipts.js";
-import { networkInstallationsSchema } from "../../src/db/migrations/163_network_installations.js";
-import { queueItemsReplyToIndexSchema } from "../../src/db/migrations/164_queue_items_reply_to_index.js";
-import { activityGrantsSchema } from "../../src/db/migrations/143_activity_grants.js";
-import { environmentBindingsSchema } from "../../src/db/migrations/144_environment_bindings.js";
-import { nodePermissionsToSchema } from "../../src/db/migrations/145_node_permissions_to.js";
-import { nodeStartupGuidanceFileSchema } from "../../src/db/migrations/146_node_startup_guidance_file.js";
-import { managedBlockWritesSchema } from "../../src/db/migrations/147_managed_block_writes.js";
-import { streamIntakeCursorSchema } from "../../src/db/migrations/149_stream_intake_cursor.js";
-import { nodeLaunchWrapperSchema } from "../../src/db/migrations/150_node_launch_wrapper.js";
-import { nodeAccountHomeSchema } from "../../src/db/migrations/141_node_account_home.js";
-import { escalationTargetRefsSchema } from "../../src/db/migrations/126_escalation_target_refs.js";
-import { nodeClaudePermissionsSchema } from "../../src/db/migrations/139_node_claude_permissions.js";
-import { nodeClaudeMcpSchema } from "../../src/db/migrations/142_node_claude_mcp.js";
-import { nodeCodexPermissionsSchema } from "../../src/db/migrations/137_node_codex_permissions.js";
-import { claudeTokenReadingsSchema } from "../../src/db/migrations/134_claude_token_readings.js";
-import { terminalPolicySchema } from "../../src/db/migrations/128_terminal_policy.js";
-import { seatRuntimeSwitchesSchema } from "../../src/db/migrations/132_seat_runtime_switches.js";
-import { seatIdentityPanePidSchema } from "../../src/db/migrations/119_seat_identity_pane_pid.js";
-import { seatIdentityProcessEvidenceSchema } from "../../src/db/migrations/135_seat_identity_process_evidence.js";
-import { nodeClaudeTokenRefSchema } from "../../src/db/migrations/138_node_claude_token_ref.js";
-import { rigStartupLayersSchema } from "../../src/db/migrations/121_rig_startup_layers.js";
-import { humanOperatingModesSchema } from "../../src/db/migrations/122_human_operating_modes.js";
-import { queueDelegatedDecisionSchema } from "../../src/db/migrations/123_queue_delegated_decision.js";
-import { rigInstallRootSchema } from "../../src/db/migrations/096_rig_install_root.js";
-import { threadPartMapSchema } from "../../src/db/migrations/097_thread_part_map.js";
-import { queueTransitionsQitemIdOrderSchema } from "../../src/db/migrations/098_queue_transitions_qitem_id_order.js";
-import { queueItemsRecoveryTagsSchema } from "../../src/db/migrations/099_queue_items_recovery_tags.js";
-import { resumeRotationSchema } from "../../src/db/migrations/101_claude_resume_rotation.js";
-import { nodeAdvisorSchema } from "../../src/db/migrations/125_node_advisor.js";
-import { operationCorrelationSchema } from "../../src/db/migrations/127_operation_correlation.js";
-import { sessionStopIntentSchema } from "../../src/db/migrations/103_session_stop_intent.js";
-import { nodeEffortChoiceSchema } from "../../src/db/migrations/104_node_effort_choice.js";
-import { seatEnvSchema } from "../../src/db/migrations/111_seat_env.js";
-import { appliedLaunchDaemonOptOutSchema } from "../../src/db/migrations/113_applied_launch_daemon_opt_out.js";
-import { sessionAgentAppSchema as sessionCommunityHarnessSchema } from "../../src/db/migrations/114_session_agent_app.js";
-import { sessionAgentRunnerSchema } from "../../src/db/migrations/141_session_agent_runner.js";
-import { threadSeatMapChannelKeySchema } from "../../src/db/migrations/115_thread_seat_map_channel_key.js";
-import { nodeLaunchRecipeSchema } from "../../src/db/migrations/136_node_launch_recipe.js";
-import { queueItemWakeInputBoxSchema } from "../../src/db/migrations/116_queue_item_wake_input_box.js";
-import { providerAccountReadingsSchema } from "../../src/db/migrations/117_provider_account_readings.js";
-import { humanQuietWindowsSchema } from "../../src/db/migrations/118_human_quiet_windows.js";
-import { modePostureCoexistSchema } from "../../src/db/migrations/109_mode_posture_coexist.js";
-import { rigNonInterruptiveSchema } from "../../src/db/migrations/095_rig_non_interruptive.js";
 import { mockShellCommand } from "./shell-command-mock.js";
 import { vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createDb } from "../../src/db/connection.js";
 import { migrate } from "../../src/db/migrate.js";
-import { coreSchema } from "../../src/db/migrations/001_core_schema.js";
-import { bindingsSessionsSchema } from "../../src/db/migrations/002_bindings_sessions.js";
-import { eventsSchema } from "../../src/db/migrations/003_events.js";
-import { snapshotsSchema } from "../../src/db/migrations/004_snapshots.js";
-import { checkpointsSchema } from "../../src/db/migrations/005_checkpoints.js";
-import { resumeMetadataSchema } from "../../src/db/migrations/006_resume_metadata.js";
-import { nodeSpecFieldsSchema } from "../../src/db/migrations/007_node_spec_fields.js";
-import { packagesSchema } from "../../src/db/migrations/008_packages.js";
-import { installJournalSchema } from "../../src/db/migrations/009_install_journal.js";
-import { journalSeqSchema } from "../../src/db/migrations/010_journal_seq.js";
-import { bootstrapSchema } from "../../src/db/migrations/011_bootstrap.js";
-import { discoverySchema } from "../../src/db/migrations/012_discovery.js";
-import { discoveryFkFix } from "../../src/db/migrations/013_discovery_fk_fix.js";
-import { agentspecRebootSchema } from "../../src/db/migrations/014_agentspec_reboot.js";
-import { startupContextSchema } from "../../src/db/migrations/015_startup_context.js";
-import { chatMessagesSchema } from "../../src/db/migrations/016_chat_messages.js";
-import { podNamespaceSchema } from "../../src/db/migrations/017_pod_namespace.js";
-import { contextUsageSchema } from "../../src/db/migrations/018_context_usage.js";
-import { externalCliAttachmentSchema } from "../../src/db/migrations/019_external_cli_attachment.js";
-import { rigServicesSchema } from "../../src/db/migrations/020_rig_services.js";
-import { seatHandoverObservabilitySchema } from "../../src/db/migrations/021_seat_handover_observability.js";
-import { nodePermissionPolicySchema } from "../../src/db/migrations/055_node_permission_policy.js";
-import { rigPermissionPolicySchema } from "../../src/db/migrations/056_rig_permission_policy.js";
-import { nodePolicyProvenanceSchema } from "../../src/db/migrations/057_node_policy_provenance.js";
-import { rigPolicyProvenanceSchema } from "../../src/db/migrations/058_rig_policy_provenance.js";
-import { selfHostIdentitySchema } from "../../src/db/migrations/059_self_host_identity.js";
-import { occupantTenuresSchema } from "../../src/db/migrations/060_occupant_tenures.js";
-import { daemonLifecycleSchema } from "../../src/db/migrations/061_daemon_lifecycle.js";
-import { watchdogJobsSchema } from "../../src/db/migrations/031_watchdog_jobs.js";
-import { occupantGenerationStampsSchema } from "../../src/db/migrations/063_occupant_generation_stamps.js";
-import { projectionManifestSchema } from "../../src/db/migrations/064_projection_manifest.js";
-import { watchdogTargetGenerationSchema } from "../../src/db/migrations/066_watchdog_target_generation.js";
-import { appliedLaunchObservationsSchema } from "../../src/db/migrations/069_applied_launch_observations.js";
-import { appliedLaunchObservationInvalidationsSchema } from "../../src/db/migrations/070_applied_launch_observation_invalidations.js";
-import { threadSeatMapSchema } from "../../src/db/migrations/072_thread_seat_map.js";
-import { queueTransitionWakesSchema } from "../../src/db/migrations/073_queue_transition_wakes.js";
-import { nodeCodexConfigProfileSchema } from "../../src/db/migrations/022_node_codex_config_profile.js";
-import { nodeSessionSourceSchema } from "../../src/db/migrations/077_node_session_source.js";
+import { ALL_MIGRATIONS } from "../../src/db/all-migrations.js";
 // PL-019: GET /api/rigs/:id/graph + GET /api/rigs/:rigId/nodes/:logicalId
 // now perform a read-side join over queue_items (in-progress qitem
 // ownership per session). The route returns 500 if the table is absent,
 // so the integration harness needs the queue migrations through 025.
-import { streamItemsSchema } from "../../src/db/migrations/023_stream_items.js";
-import { queueItemsSchema } from "../../src/db/migrations/024_queue_items.js";
-import { queueTransitionsSchema } from "../../src/db/migrations/025_queue_transitions.js";
-import { scopedOperatingPostureSchema } from "../../src/db/migrations/080_scoped_operating_posture.js";
-import { humanNotificationIntentSchema } from "../../src/db/migrations/081_human_notification_intent.js";
-import { reviewReadIndexesSchema } from "../../src/db/migrations/083_review_read_indexes.js";
-import { inventoryEventIndexesSchema } from "../../src/db/migrations/084_inventory_event_indexes.js";
-import { rigClaudeManagedBlockFileSchema } from "../../src/db/migrations/085_rig_claude_managed_block_file.js";
-import { nodePermissionSelectionsSchema } from "../../src/db/migrations/088_node_permission_selections.js";
-import { humanReplyToSchema } from "../../src/db/migrations/090_human_reply_to.js";
-import { humanQuestionsSchema } from "../../src/db/migrations/091_human_questions.js";
-import { nodeEffortSchema } from "../../src/db/migrations/092_node_effort.js";
-import { rigPolicySchema } from "../../src/db/migrations/041_rig_policy.js";
-import { rigArchiveSchema } from "../../src/db/migrations/042_rig_archive.js";
-import { sessionAddressReadIndexesSchema } from "../../src/db/migrations/162_session_address_read_indexes.js";
-import { resumeProvenanceSchema } from "../../src/db/migrations/043_resume_provenance.js";
-import { resumeVerificationSchema } from "../../src/db/migrations/045_resume_verification.js";
-import { seatIdentityVerdictsSchema } from "../../src/db/migrations/046_seat_identity_verdicts.js";
 import { BootstrapRepository } from "../../src/domain/bootstrap-repository.js";
 import { RuntimeVerifier } from "../../src/domain/runtime-verifier.js";
 import { RequirementsProbeRegistry } from "../../src/domain/requirements-probe.js";
@@ -170,10 +63,6 @@ import { SeatAttentionReconciler } from "../../src/domain/seat-attention-reconci
 import { createApp, createAppWithWebSocket } from "../../src/server.js";
 import fs from "node:fs";
 
-/** Seam B R6: the canonical full-fixture migration list, exported so file-backed
- *  DB-reopen tests migrate IDENTICALLY to createFullTestDb. */
-export const migrationsForFullTestDb = [coreSchema, bindingsSessionsSchema, eventsSchema, snapshotsSchema, checkpointsSchema, resumeMetadataSchema, nodeSpecFieldsSchema, packagesSchema, installJournalSchema, journalSeqSchema, bootstrapSchema, discoverySchema, discoveryFkFix, agentspecRebootSchema, startupContextSchema, chatMessagesSchema, podNamespaceSchema, contextUsageSchema, externalCliAttachmentSchema, rigServicesSchema, seatHandoverObservabilitySchema, nodeCodexConfigProfileSchema, nodePermissionPolicySchema, rigPermissionPolicySchema, nodePolicyProvenanceSchema, rigPolicyProvenanceSchema, streamItemsSchema, queueItemsSchema, queueTransitionsSchema, rigPolicySchema, rigArchiveSchema, resumeProvenanceSchema, resumeVerificationSchema, seatIdentityVerdictsSchema, selfHostIdentitySchema, occupantTenuresSchema, daemonLifecycleSchema, watchdogJobsSchema, occupantGenerationStampsSchema, projectionManifestSchema, watchdogTargetGenerationSchema, appliedLaunchObservationsSchema, appliedLaunchObservationInvalidationsSchema, threadSeatMapSchema, queueTransitionWakesSchema, nodeSessionSourceSchema, scopedOperatingPostureSchema, humanNotificationIntentSchema, reviewReadIndexesSchema, inventoryEventIndexesSchema, rigClaudeManagedBlockFileSchema, nodePermissionSelectionsSchema, humanReplyToSchema, humanQuestionsSchema, nodeEffortSchema, rigNonInterruptiveSchema, rigInstallRootSchema, threadPartMapSchema, queueTransitionsQitemIdOrderSchema, queueItemsRecoveryTagsSchema, resumeRotationSchema, sessionStopIntentSchema, nodeEffortChoiceSchema, modePostureCoexistSchema, seatEnvSchema, appliedLaunchDaemonOptOutSchema, sessionCommunityHarnessSchema, threadSeatMapChannelKeySchema, queueItemWakeInputBoxSchema, providerAccountReadingsSchema, humanQuietWindowsSchema, seatIdentityPanePidSchema, seatIdentityProcessEvidenceSchema, rigStartupLayersSchema, humanOperatingModesSchema, queueDelegatedDecisionSchema, nodeAdvisorSchema, operationCorrelationSchema, terminalPolicySchema, seatRuntimeSwitchesSchema, claudeTokenReadingsSchema, nodeLaunchRecipeSchema, nodeClaudeTokenRefSchema, nodeClaudePermissionsSchema, nodeCodexPermissionsSchema, escalationTargetRefsSchema, sessionAgentRunnerSchema, nodeAccountHomeSchema, nodeClaudeMcpSchema, activityGrantsSchema, environmentBindingsSchema, nodePermissionsToSchema, nodeStartupGuidanceFileSchema, managedBlockWritesSchema, streamIntakeCursorSchema, nodeLaunchWrapperSchema, piAccountSwitchesSchema, eventsRetentionMarksSchema, queueErasureSchema, queueErasureBatchesSchema, queueInboxCheckinsSchema, queueItemsHandedOffFromIndexSchema, networkBindingsSchema, networkReceiptsSchema, sessionAddressReadIndexesSchema, networkInstallationsSchema, queueItemsReplyToIndexSchema, runBoundActivityGrantsSchema];
-
 /**
  * P24 — the DECLARED exclusions for {@link migrationsForFullTestDb}. That list is deliberately a
  * schema-MINIMAL core-topology DB (node / rig / session / pod / discovery / stream / queue items+
@@ -181,14 +70,15 @@ export const migrationsForFullTestDb = [coreSchema, bindingsSessionsSchema, even
  * migration intentionally omitted so the shared fixture stays lean. The exclusion is SAFE evidence,
  * not a guess: the fixture omits these AND all ~135 consumers pass, which proves no createFullTestDb
  * consumer reads them — a subsystem that needs its table migrates that migration in its own suite's
- * inline list. The P24 guard (migration-fixture-parity.test.ts) fails LOUD if a shipped migration is
- * neither in the list above nor declared here (the 064/066/067 silent-omission tax).
+ * inline list. migrationsForFullTestDb below is every shipped migration except these, so a new migration
+ * joins the fixture with no edit here; the P24 guard (migration-fixture-parity.test.ts) still fails loud on a
+ * stale entry (one naming no shipped migration).
  *
  * TO RE-EVALUATE any entry: check whether a createFullTestDb consumer now reads that table/column
- * (e.g. a new shared read). If one does, the migration must MOVE INTO migrationsForFullTestDb (delete
- * its exclusion); the guard's redundant-exclusion check then keeps the two in sync.
+ * (e.g. a new shared read). If one does, delete its exclusion and the fixture carries it.
  */
 export const migrationsForFullTestDbExclusions: Record<string, string> = {
+  "171_seat_hook_bridge.sql": "the hook bridge's own tables (slice 13), read only by its suites, which migrate ALL_MIGRATIONS (they also need outbox_entries).",
   "166_queue_list_read_indexes.sql": "read indexes depend on owner-notification columns/archive omitted here (054/076); startup and queue-list-order-indexes.test.ts exercise ALL_MIGRATIONS.",
   "156_queue_erasure_link_indexes.sql": "indexes outbox_entries, inbox_entries and the stream tables (all excluded from the core edge) for queue erasure's lookups; erasure tests migrate the canonical full schema.",
   "082_archive_identity_provenance.sql": "archive extension; 054 is excluded from this core fixture. Archive identity regressions use ALL_MIGRATIONS.",
@@ -200,6 +90,7 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "087_seat_delivery_guard.sql": "extends outbox_entries (027 is excluded); delivery-guard suites use ALL_MIGRATIONS. Revisit if a core-fixture consumer uses retained delivery.",
   "100_typing_guard_modes.sql": "extends outbox_entries and its typing guard (027 and 087 are excluded); guard-mode and retry suites use ALL_MIGRATIONS.",
   "148_outbox_dispatched_index.sql": "indexes outbox_entries (027 is excluded); outbox suites migrate it inline.",
+  "203_outbox_runner_receipts_index.sql": "indexes outbox_entries' runner receipts (027 and 100 are excluded); runner and outbox suites migrate ALL_MIGRATIONS.",
   "089_classification_identity_provenance.sql": "extends project_classifications (028 is excluded); classifier fixtures migrate it inline.",
   "129_stream_dispositions.sql": "companion of project_classifications (028 is excluded); stream-disposition suites migrate it inline.",
   "130_stream_subscriptions.sql": "stream reader subscriptions and retention marks; stream suites migrate it inline.",
@@ -211,19 +102,23 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "034_workflow_instances.sql": "workflow subsystem table — workflow-* suites migrate the workflow schema inline.",
   "035_workflow_step_trails.sql": "workflow subsystem table — workflow-* suites migrate the workflow schema inline.",
   "036_watchdog_policy_enum_extension.sql": "watchdog policy extension — watchdog suites migrate it inline.",
-  "037_mission_control_actions.sql": "mission-control subsystem table — mission-control + review-freeze suites migrate it inline.",
   "038_workspace_primitive.sql": "workspace subsystem table — workspace suites migrate it inline.",
   "039_queue_target_repo.sql": "queue-spine EXTENSION beyond core items+transitions — suites needing target_repo (queue-routes, queue-target-repo) migrate it inline.",
   "040_workflow_specs_diagnostic.sql": "workflow subsystem table — workflow-* suites migrate the workflow schema inline.",
   "044_queue_item_summary.sql": "queue-spine EXTENSION column — suites needing the summary column migrate it inline.",
   "047_events_node_type_index.sql": "events perf index — index/perf suites add it inline; the core edge uses the base events table.",
   "048_queue_item_evidence_ref.sql": "queue-spine EXTENSION column — suites needing evidence_ref migrate it inline.",
+  "196_queue_item_evidence_ref_roots.sql": "queue-spine EXTENSION column beside evidence_ref (048) — suites needing evidence_ref migrate both inline.",
   "049_workflow_instance_version.sql": "workflow subsystem column — workflow-* suites migrate the workflow schema inline.",
   "050_workflow_spec_json.sql": "workflow subsystem column — workflow-* suites migrate the workflow schema inline.",
   "051_workflow_resume.sql": "workflow subsystem column — workflow-* suites migrate the workflow schema inline.",
   "052_workflow_instance_bound_rig.sql": "workflow subsystem column — workflow-* suites migrate the workflow schema inline.",
+  "177_workflow_bound_pod.sql": "workflow subsystem column — workflow-* suites migrate the workflow schema inline.",
+  "194_workflow_run_title.sql": "workflow instance column — workflow suites migrate the workflow schema.",
+  "195_workflow_start_operations.sql": "workflow receipt table — workflow suites migrate the workflow schema.",
   "053_sessions_node_id_index.sql": "sessions perf index — index/perf suites add it inline; the core edge uses the base sessions table.",
   "054_queue_transitions_archive.sql": "queue-retention EXTENSION table — queue-retention suites migrate it inline.",
+  "201_queue_transitions_archive_actor_index.sql": "indexes the archive table (054 is excluded). Speed only: an attached seat's newest own queue action reads the same row without it; its suites migrate the canonical full list.",
   "112_queue_transitions_ts_qitem.sql": "indexes queue transitions plus the archive table (054 is excluded). Speed only: the recent-activity read returns the same rows without these indexes, and queue-recent-transitions.test.ts tests that read without them (it migrates 054 inline, not 112).",
   "062_usage_samples.sql": "usage-metering subsystem table — usage suites migrate it inline.",
   "094_usage_samples_latest_indexes.sql": "indexes usage_samples (062 is excluded); usage index tests migrate the canonical full schema.",
@@ -233,7 +128,6 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "110_workflow_instance_scope.sql": "adds scope_json to workflow_instances (034 is excluded); workflow suites migrate the canonical workflow schema inline.",
   "152_workflow_instance_spec.sql": "adds spec_source_path and spec_json to workflow_instances (034 is excluded); workflow suites migrate the canonical workflow schema inline.",
   "154_workflow_instance_root_objective.sql": "adds root_objective to workflow_instances (034 is excluded); workflow suites migrate the canonical workflow schema inline.",
-  "065_identity_provenance.sql": "P21 additive era-stamp column on 037_mission_control_actions (itself excluded) — mission-control / review-freeze / scope suites migrate it inline where they assert provenance.",
   "067_i3_identity_provenance.sql": "P21 additive era-stamp columns; it ALTERs inbox_entries + outbox_entries (both excluded from the core edge) alongside queue_transitions/stream_items, so it cannot ride the core-edge list — queue / inbox / outbox / stream suites asserting provenance migrate it inline.",
   "140_identity_principal.sql": "the MCP adapter's principal beside 067's stamp (itself excluded); it ALTERs inbox_entries, outbox_entries and queue_transitions_archive (all excluded from the core edge) alongside queue_transitions/stream_items — suites asserting the principal migrate ALL_MIGRATIONS.",
   "068_enforcer_decisions.sql": "W4 compaction-enforcement decision table — the suite was unbuilt and 071 drops the table forward; 068 stays as applied history. No consumer reads it, and 071 is IF EXISTS so it is a no-op on this fixture.",
@@ -245,6 +139,10 @@ export const migrationsForFullTestDbExclusions: Record<string, string> = {
   "124_context_usage_watchdog_units.sql": "context watchdog token and percent units, extending 074 and 075 (excluded here); migrated inline by the context-usage watchdog units suite.",
   "079_workflow_lifecycle_parallel.sql": "workflow lifecycle identity, frontier, and failure tables — workflow suites migrate the canonical workflow schema inline; the shared core fixture does not read them.",
 };
+
+/** Seam B R6: the full-fixture migration list, exported so file-backed DB-reopen tests migrate IDENTICALLY to
+ *  createFullTestDb: every shipped migration except the declared exclusions above. */
+export const migrationsForFullTestDb = ALL_MIGRATIONS.filter((migration) => !(migration.name in migrationsForFullTestDbExclusions));
 
 export function createFullTestDb(): Database.Database {
   const db = createDb();
@@ -259,7 +157,11 @@ export function mockTmuxAdapter(): TmuxAdapter {
     killSession: vi.fn(async () => ({ ok: true as const })),
     listSessions: vi.fn(async () => []),
     listWindows: vi.fn(async () => []),
-    listPanes: async () => [],
+    // The default ready adapters below model a live local runtime. Tests for
+    // absent panes/processes override this evidence explicitly.
+    listPanes: async () => [{ id: "%1", index: 0, cwd: "/", width: 80, height: 24, active: true }],
+    getPanePid: vi.fn(async () => 4242),
+    getPaneCommand: vi.fn(async () => "claude"),
     listClients: vi.fn(async () => []),
     switchClient: vi.fn(async () => ({ ok: true as const })),
     hasSession: vi.fn(async () => false),
@@ -276,6 +178,33 @@ export function unavailableCmuxAdapter(): CmuxAdapter {
     throw Object.assign(new Error("no socket"), { code: "ENOENT" });
   };
   return new CmuxAdapter(factory, { timeoutMs: 50 });
+}
+
+/** Fresh ready-adapter fixtures with matching, per-session local process evidence.
+ * Exact resume, process-loss and turnover tests supply their own observations. */
+export function mockNativeRuntime(runtimeForSession: (session: string) => "claude-code" | "codex" | "terminal") {
+  const tmux = mockTmuxAdapter();
+  const panes = new Map<string, { id: string; pid: number; command: string }>();
+  const forSession = (session: string) => {
+    let pane = panes.get(session);
+    if (!pane) {
+      const runtime = runtimeForSession(session);
+      const pid = 4242 + panes.size;
+      pane = { id: `%${pid}`, pid, command: runtime === "claude-code" ? "claude" : runtime === "terminal" ? "bash" : "codex" };
+      panes.set(session, pane);
+    }
+    return pane;
+  };
+  const forTarget = (target: string) => target.startsWith("%")
+    ? [...panes.values()].find(pane => pane.id === target) : forSession(target);
+  tmux.listPanes = vi.fn(async session => [{ ...forSession(session), index: 0, cwd: "/", width: 80, height: 24, active: true }]);
+  tmux.getPanePid = vi.fn(async target => forTarget(target)?.pid ?? null);
+  tmux.getPaneCommand = vi.fn(async target => forTarget(target)?.command ?? null);
+  const listProcesses = async () => [...panes.values()].map(({ pid, command }) => ({
+    pid, ppid: 1, pgid: pid, tpgid: pid, command, argv: [command], executableName: command,
+    startedAt: "Tue Oct 20 05:00:01 2026",
+  }));
+  return { tmux, listProcesses };
 }
 
 function readyRuntimeAdapter(runtime: string): RuntimeAdapter {
@@ -303,6 +232,7 @@ export function createTestApp(
     // stress proofs. Omitted by default so every existing test keeps the exact
     // legacy `/healthz` `{ status: "ok" }` body.
     eventLoopMonitor?: import("../../src/domain/event-loop-monitor.js").EventLoopMonitor;
+    terminalReachability?: import("../../src/domain/terminal-server-reachability.js").TerminalServerReachability;
     routeTimingRecorder?: import("../../src/domain/route-timing-recorder.js").RouteTimingRecorder;
     permissionDriftObserver?: {
       diagnose(nodeId: string): import("../../src/domain/permission-drift.js").PermissionDriftDiagnostic | null;
@@ -333,12 +263,10 @@ export function createTestApp(
      *  delivery-gap warning through the real /api/up route. */
     claudeActivityAssets?: { relayPath?: string; manifestPath?: string };
     /** Optional persisted fresh-launch callbacks for restore-to-instantiator integration tests. */
-    freshLaunch?: (rigId: string, nodeId: string) => Promise<{
-      status: "launched" | "failed" | "attention_required";
-      error?: string;
-      warnings?: string[];
-    }>;
+    freshLaunch?: import("../../src/domain/restore-orchestrator.js").RestoreOrchestratorDeps["freshLaunch"];
     freshLaunchAvailable?: (rigId: string, nodeId: string) => boolean;
+    /** The launcher's folder creation, as startup wires it; omitted, a launch creates no folder. */
+    createFolder?: (path: string) => void;
     /** Wire the ready runtime adapters into the routes' `runtimeAdapters`, as startup does, so a
      *  route launch can start harnesses. Off by default: existing tests keep no route adapters. */
     wireRuntimeAdapters?: boolean;
@@ -363,7 +291,8 @@ export function createTestApp(
   const tmux = opts?.tmux ?? mockTmuxAdapter();
   const cmux = opts?.cmux ?? unavailableCmuxAdapter();
   const transcriptStore = opts?.transcriptStore ?? new TranscriptStore("/tmp/openrig-test-transcripts");
-  const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux });
+  const nodeLauncher = new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux,
+    ...(opts?.createFolder ? { createFolder: opts.createFolder } : {}) });
   const snapshotRepo = new SnapshotRepository(db);
   const checkpointStore = new CheckpointStore(db);
   const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
@@ -407,7 +336,8 @@ export function createTestApp(
   const externalInstallPlanner = new ExternalInstallPlanner();
   const externalInstallExecutor = new ExternalInstallExecutor({ exec, db });
   const packageInstallService = new PackageInstallService({ packageRepo, installRepo, installEngine, installVerifier });
-  const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux });
+  const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux,
+    ...(opts?.listProcesses ? { listProcesses: opts.listProcesses } : {}) });
   const adapters: Record<string, RuntimeAdapter> = {
     terminal: readyRuntimeAdapter("terminal"),
     "claude-code": readyRuntimeAdapter("claude-code"),
@@ -450,16 +380,6 @@ export function createTestApp(
   const selfAttachService = new SelfAttachService({ db, rigRepo, podRepo, sessionRegistry, eventBus, tmuxAdapter: tmux, transcriptStore });
   const rigExpansionService = new RigExpansionService({ db, rigRepo, eventBus, nodeLauncher, podInstantiator, sessionRegistry });
   const rigLifecycleService = new RigLifecycleService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus, queueRepo, tmuxAdapter: tmux });
-  const contextUsageStore = new ContextUsageStore(db, { stateDir: "/tmp/openrig-test" });
-  const healthProjection = new HealthProjectionService(new LiveContextHealthSource({
-    db,
-    rigRepo,
-    sessionRegistry,
-    contextUsageStore,
-  }));
-  const whoamiService = new WhoamiService({ db, rigRepo, sessionRegistry, transcriptStore, contextUsageStore });
-  const cmuxTmux = { ...tmux, hasSession: vi.fn(async () => true) } as unknown as TmuxAdapter;
-  const nodeCmuxService = new NodeCmuxService(rigRepo, sessionRegistry, cmux, cmuxTmux);
   const agentActivityStore = new AgentActivityStore({
     db,
     eventBus,
@@ -470,7 +390,19 @@ export function createTestApp(
     resolveOccupantGeneration: (nodeId) => sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
     isRegisteredOccupantGeneration: (nodeId, generation) =>
       sessionRegistry.isOccupantGenerationRegistered(nodeId, generation),
+    isOccupantContinuedByAdoption: (nodeId, generation) =>
+      sessionRegistry.isOccupantContinuedByAdoption(nodeId, generation),
   });
+  const contextUsageStore = new ContextUsageStore(db, { stateDir: "/tmp/openrig-test", runnerObservations: agentActivityStore });
+  const healthProjection = new HealthProjectionService(new LiveContextHealthSource({
+    db,
+    rigRepo,
+    sessionRegistry,
+    contextUsageStore,
+  }));
+  const whoamiService = new WhoamiService({ db, rigRepo, sessionRegistry, transcriptStore, contextUsageStore });
+  const cmuxTmux = { ...tmux, hasSession: vi.fn(async () => true) } as unknown as TmuxAdapter;
+  const nodeCmuxService = new NodeCmuxService(rigRepo, sessionRegistry, cmux, cmuxTmux);
   const seatAttentionReconciler = new SeatAttentionReconciler({
     sessionRegistry,
     eventBus,
@@ -511,6 +443,7 @@ export function createTestApp(
     seatStructuralActivityService: opts?.seatStructuralActivityService,
     activityHookToken: opts?.activityHookToken,
     eventLoopMonitor: opts?.eventLoopMonitor,
+    terminalReachability: opts?.terminalReachability,
     routeTimingRecorder: opts?.routeTimingRecorder,
     // Hermeticity (hotfix qitem-20260822230440-da0d2ad6 FIX 2): default to a
     // null observer — leaving this undefined makes createApp construct the

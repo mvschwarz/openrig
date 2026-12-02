@@ -1,5 +1,6 @@
 import { codexEnvelopeArgs } from "../domain/codex-rebuild-permissions.js";
-import { codexMemberEnvelope, observeCodexEnvelope, readProfileFingerprint, type CodexProfileObservation, type ProfileFingerprint } from "../domain/codex-member-permissions.js";
+import { codexMemberLaunch, observeCodexEnvelope, readProfileFingerprint, runningSeatPermissions, withSeatGitDirs, type CodexMemberPermissions, type CodexProfileObservation, type ProfileFingerprint } from "../domain/codex-member-permissions.js";
+import { codexPolicyWarning, resolveCodexFilesystemHome, verifyCodexFilesystemPolicy, type CodexFilesystemDecision, type CodexFilesystemVerifier } from "../domain/codex-filesystem-preflight.js";
 import { operationalLaunchArg } from "./kernel-authority.js";
 import nodePath from "node:path";
 import fs from "node:fs";
@@ -9,8 +10,9 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
+import { readNativeProcessLaunches } from "../domain/native-process-arguments.js";
 import { parse as parseToml } from "smol-toml";
-import type { TmuxAdapter } from "./tmux.js";
+import { isMissingTmuxServer, type TmuxAdapter } from "./tmux.js";
 import { tmuxAttachCommand } from "./tmux-server.js";
 import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
 import { codexPostureArg } from "./yolo-mode.js";
@@ -26,6 +28,7 @@ import type { CodexProfileProbeResult } from "../domain/codex-profile-preflight.
 import { resolveConcreteHint } from "../domain/runtime-adapter.js";
 import type { ProjectionPlan, ProjectionEntry } from "../domain/projection-planner.js";
 import { observeCodexSandbox, type AppliedLaunchObservation } from "../domain/permission-drift.js";
+import { insideMissingFolder } from "../domain/cwd-resolution.js";
 import {
   defaultResolveHomeDirByPid,
   CodexThreadIdResolver,
@@ -42,6 +45,7 @@ import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/m
 import { excludeNewGeneratedFiles } from "../domain/generated-file-hygiene.js";
 import { codexQueueStateRoot, codexTeamWorkspaceArg, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
 import { shellQuote } from "./shell-quote.js";
+import { readOwnedCodexRecord, writeOwnedCodexRecord } from "../domain/codex-owned-plugin-trust.js";
 import { execRuntimeProbe } from "./runtime-probe-exec.js";
 import { resolveReadinessTimeoutMs } from "../domain/readiness-timeout.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
@@ -50,6 +54,9 @@ import {
   codexCoreMarketplaceManifest, codexCorePluginEnablement, codexReadableConfigLayers, recordedMarketplaceSource, userLayerEnablesCorePlugin,
   type CodexConfigLayerRead,
 } from "../domain/codex-core-plugin-install.js";
+
+/** One Codex seat as OpenRig records it: its node and the tmux session its binding names (null when unbound). */
+export interface CodexSeatRecord { nodeId: string; tmuxSession: string | null }
 
 /** Runs Codex's own CLI with the daemon's CODEX_HOME; tests inject a recorder. */
 export type CodexCliRunner = (args: string[], env: NodeJS.ProcessEnv) => Promise<{ status: number | null; stdout: string; stderr: string }>;
@@ -93,6 +100,8 @@ type CodexProcess = NativeProcessRow;
  *  reader, the --no-daemon support probe) or by preparing directories (add-dirs). A relaunch that must keep the
  *  running Codex's effective settings takes these from its argv instead. */
 export interface RunningCodexLaunch {
+  /** Its `permissions=` config override, when it runs a filesystem envelope. */
+  permissionsConfig?: string;
   networkOverride: boolean;
   daemonOptOut: boolean;
   /** Whether it was launched with tool commands in a non-login shell (`allow_login_shell=false`). */
@@ -119,6 +128,8 @@ interface PreparedCodexLaunch {
   networkArg: string;
   /** Keeps OpenRig's command folder on the PATH of the seat's tool commands; see codexNonLoginShellArg. */
   loginShellArg: string;
+  /** What the launch's plugin setup reports to the launch's result: an openrig-core install that waits (#3385). */
+  warnings: string[];
 }
 
 export interface CodexAdapterFsOps {
@@ -132,6 +143,9 @@ export interface CodexAdapterFsOps {
   /** Apply permission bits to a file (for mode-preserving projection). Optional: no-op if absent. */
   chmod?(path: string, mode: number): void;
   homedir?: string;
+  /** Whether a folder is there (cwd-resolution's folderPresent), to leave a missing seat folder uncreated. Optional: a
+   *  folder reads as present if absent. */
+  folderPresent?(path: string): boolean;
 }
 
 /** #1524 (b): what Codex's own records say about one process's conversation: its thread id, or why none was read
@@ -176,6 +190,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   // the real probe by default.
   private verifyProfilePreflight: (profile: string, cwd: string, home?: string) => Promise<CodexProfileProbeResult>;
   private profileFingerprint: (path: string) => Promise<ProfileFingerprint>;
+  private verifyFilesystemPolicy: CodexFilesystemVerifier;
+  // A handover checks the exact binding before retiring its predecessor. Consume
+  // that result once at dispatch, rather than repeat a refusal after cutover.
+  private filesystemPreflight = new WeakMap<NodeBinding, CodexFilesystemDecision>();
   // #69: whether the installed Codex supports --no-daemon. Startup wires the real probe;
   // absent (unit tests, other embedders) keeps the existing invocation unchanged.
   private detectDaemonSupport?: CodexDaemonSupportDetector;
@@ -192,8 +210,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private prepareTeamWorkspace?: PrepareCodexTeamWorkspace;
   private resolveManagedConfigSettings?: () => Promise<{ enabled: boolean; codexVersion?: string }>;
   private resolveHooksEnabled?: () => Promise<boolean>;
-  // OPR.0.4.1.10 FR-B — absolute path to the daemon's own shipped activity-relay.cjs,
-  // resolved by startup from import.meta.dirname. Used by ensureCodexActivityHooks
+  // OPR.0.4.1.10 FR-B — absolute path to the daemon's own staged activity-relay.cjs,
+  // resolved by startup under OPENRIG_HOME. Used by ensureCodexActivityHooks
   // (FR-A) to write config-layer [hooks] command entries that are cwd-independent and
   // version-matched to the running daemon (NOT ${PLUGIN_ROOT}, NOT a per-cwd copy).
   private activityRelayPath?: string;
@@ -201,6 +219,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private resolveCorePluginDir?: () => string | undefined;
   // Whether a node's resolved plugin selection includes openrig-core (the test that also gives it OPENRIG_SEAT_PROJECT_DIR).
   private resolveCorePluginSelected?: (nodeId: string) => boolean;
+  // #3385: the Codex seats OpenRig records, for the check that holds an openrig-core upgrade while one runs in that home.
+  private listCodexSeats?: () => CodexSeatRecord[] | Promise<CodexSeatRecord[]>;
+  private readCodexHomes: (pids: number[]) => ReadonlyMap<number, string> | Promise<ReadonlyMap<number, string>>;
   private runCodexCli: CodexCliRunner;
   // One Codex config.toml per adapter: launches, the boot step and resume all write it (and Codex's install writes it too),
   // so each of those runs its whole setup under this one lock, one after another.
@@ -238,6 +259,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     verifyProfilePreflight?: (profile: string, cwd?: string, home?: string) => Promise<CodexProfileProbeResult>;
     /** The setter's optional profile hash; defaults to a bounded, non-blocking read. */
     profileFingerprint?: (path: string) => Promise<ProfileFingerprint>;
+    verifyFilesystemPolicy?: CodexFilesystemVerifier;
     detectDaemonSupport?: CodexDaemonSupportDetector;
     readNetworkDefault?: CodexNetworkDefaultReader;
     codexLoginShell?: () => boolean;
@@ -253,6 +275,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     resolveCorePluginDir?: () => string | undefined;
     /** Whether the node's resolved plugin selection includes openrig-core. Absent: no launch ever installs it. */
     resolveCorePluginSelected?: (nodeId: string) => boolean;
+    /** #3385: every Codex seat OpenRig records, with its bound tmux session. Absent: no seat holds an upgrade. */
+    listCodexSeats?: () => CodexSeatRecord[] | Promise<CodexSeatRecord[]>;
+    /** The running processes' homes, not their next-launch selections. Missing values remain unknown. */
+    readCodexHomes?: (pids: number[]) => ReadonlyMap<number, string> | Promise<ReadonlyMap<number, string>>;
     runCodexCli?: CodexCliRunner;
     /** Where Codex's system and legacy managed config files live (default /etc/codex). */
     codexSystemConfigDir?: string;
@@ -263,6 +289,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     this.managedBlockRecords = deps.managedBlockRecords;
     this.resolveCorePluginDir = deps.resolveCorePluginDir;
     this.resolveCorePluginSelected = deps.resolveCorePluginSelected;
+    this.listCodexSeats = deps.listCodexSeats;
+    this.readCodexHomes = deps.readCodexHomes ?? readRunningCodexHomes;
     this.runCodexCli = deps.runCodexCli ?? defaultCodexCli;
     this.codexSystemConfigDir = deps.codexSystemConfigDir ?? "/etc/codex";
     this.tmux = deps.tmux;
@@ -275,6 +303,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     this.codexHome = deps.codexHome;
     this.seatHome = deps.seatHome;
     this.profileFingerprint = deps.profileFingerprint ?? readProfileFingerprint;
+    this.verifyFilesystemPolicy = deps.verifyFilesystemPolicy ?? verifyCodexFilesystemPolicy;
     this.launchPath = deps.launchPath;
     this.detectDaemonSupport = deps.detectDaemonSupport;
     this.readNetworkDefault = deps.readNetworkDefault;
@@ -309,8 +338,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   /** The home a seat's Codex uses: its own from its member or rig `env:`, else the daemon's explicit CODEX_HOME. Undefined
    *  keeps the legacy OS/PID home behavior. */
-  private homeFor(binding: { nodeId?: string; accountHome?: string | null } | undefined): string | undefined {
-    return this.ownHome(binding) ?? this.codexHome;
+  private homeFor(binding: { nodeId?: string; accountHome?: string | null; codexPermissions?: NodeBinding["codexPermissions"] } | undefined): string | undefined {
+    const selected = this.ownHome(binding) ?? this.codexHome;
+    return binding?.codexPermissions && "filesystem" in binding.codexPermissions
+      ? selected ?? resolveCodexFilesystemHome(undefined, this.fs.homedir) : selected;
   }
 
   /** Only the seat's own CODEX_HOME, undefined when it declares none. Probes and readers get it as an extra argument
@@ -319,8 +350,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     return binding?.accountHome ?? (binding?.nodeId ? this.seatHome?.(binding.nodeId, binding.accountHome === null) : undefined);
   }
 
-  private ownHomeCommandOpt(binding: { nodeId?: string; accountHome?: string | null }): { codexHome?: string } {
-    const own = this.ownHome(binding);
+  private ownHomeCommandOpt(binding: NodeBinding): { codexHome?: string } {
+    const own = binding.codexPermissions && "filesystem" in binding.codexPermissions ? this.homeFor(binding) : this.ownHome(binding);
     return own ? { codexHome: own } : {};
   }
 
@@ -382,7 +413,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   /**
    * Boot step, run after the plugin is vendored: install openrig-core into Codex only when hooks are enabled and some
-   * Codex seat's resolved selection includes it. A daemon whose Codex seats didn't select it never installs it.
+   * Codex seat's resolved selection includes it. A daemon whose Codex seats didn't select it never installs it. An
+   * upgrade waits while a Codex seat runs in the daemon's Codex home (#3385).
    */
   async ensureCodexCorePluginAtBoot(anySeatSelected: boolean): Promise<void> {
     if (!anySeatSelected || !this.resolveHooksEnabled) return;
@@ -397,13 +429,37 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   }
 
   /**
+   * #3385: a Codex start that resumes a conversation (an in-place restart, once its old Codex has stopped, or a restore)
+   * completes an openrig-core upgrade waiting in its home, before its Codex starts, once no other Codex seat runs there.
+   * It never makes a first install. Returns why the upgrade still waits, for the start's own result; undefined otherwise.
+   */
+  async upgradeCorePluginForResume(nodeId: string | undefined, home?: string): Promise<string | undefined> {
+    if (!this.resolveCorePluginSelected || !this.resolveHooksEnabled) return undefined;
+    const resolveHooksEnabled = this.resolveHooksEnabled;
+    return this.withConfigLock(async () => {
+      try {
+        if (!(await resolveHooksEnabled())) return undefined;
+        const result = await this.ensureCodexCorePlugin(home, { exceptNodeId: nodeId, upgradeOnly: true });
+        return result.outcome === "deferred" ? result.reason : undefined;
+      } catch (err) {
+        console.error(`[openrig] runtime setup warning: ${(err as Error).message}`);
+        return undefined;
+      }
+    });
+  }
+
+  /**
    * Install the vendored openrig-core plugin into Codex through Codex's own commands, so a seat that selected it gets its
    * refocus and skills, trusting exact shipped hooks on first install and renewing proven owned content approvals. It runs only when the person's config
    * doesn't disable the plugin (codexCorePluginEnablement), and only when the installed version differs from the vendored
    * one. Codex owns its plugin cache; its immutable legacy trust baseline is never rewritten.
+   *
+   * #3385: replacing an installed version waits ("deferred") while a Codex seat other than `exceptNodeId` runs in that
+   * home, or might: a running Codex points its hooks at the new folder but keeps the approvals it started with, so Codex
+   * turns them off until it restarts. `upgradeOnly` does nothing unless such an upgrade is waiting.
    */
-  async ensureCodexCorePlugin(home?: string): Promise<{ outcome: "installed" | "current" | "skipped"; reason: string }> {
-    const report = (outcome: "installed" | "current" | "skipped", reason: string) => {
+  async ensureCodexCorePlugin(home?: string, opts: { exceptNodeId?: string; upgradeOnly?: boolean } = {}): Promise<{ outcome: "installed" | "current" | "skipped" | "deferred"; reason: string }> {
+    const report = (outcome: "installed" | "current" | "skipped" | "deferred", reason: string) => {
       if (outcome !== "current") console.error(`[openrig] codex core plugin ${outcome}: ${reason}`);
       return { outcome, reason };
     };
@@ -413,6 +469,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     try { version = (JSON.parse(this.fs.readFile(nodePath.join(pluginDir, ".codex-plugin", "plugin.json"))) as { version?: unknown }).version; }
     catch { return report("skipped", "the vendored plugin has no readable Codex manifest"); }
     if (typeof version !== "string" || !/^[0-9A-Za-z._-]+$/.test(version)) return report("skipped", "the vendored plugin's Codex manifest has no usable version");
+    const codexHome = nodePath.dirname(this.resolveCodexConfigPath(home));
+    const cacheRoot = nodePath.join(codexHome, "plugins", "cache", CODEX_CORE_MARKETPLACE, CODEX_CORE_PLUGIN);
+    const cachedDir = nodePath.join(cacheRoot, version);
+    const cached = this.fs.exists(cachedDir);
+    // The versions Codex's install would replace: the ones it keeps beside the vendored one's folder (null: unreadable).
+    const replaced = cached ? [] : otherCoreVersions(cacheRoot, version);
+    if (opts.upgradeOnly && replaced?.length === 0) return { outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home" };
 
     const shipped = nodePath.resolve(import.meta.dirname, "../../assets/plugins/openrig-core");
     const ownFiles: string[] = [];
@@ -436,7 +499,6 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       catch { return false; }
     };
 
-    const codexHome = nodePath.dirname(this.resolveCodexConfigPath(home));
     const readLayers = (): CodexConfigLayerRead[] => codexReadableConfigLayers(codexHome, this.codexSystemConfigDir).map((layer) => {
       if (!this.fs.exists(layer.path)) return { ...layer, state: "absent" as const };
       try { return { ...layer, state: "read" as const, content: this.fs.readFile(layer.path) }; }
@@ -459,13 +521,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // Current only when Codex would load it: the vendored version is in its store AND the user config still registers it
     // (our marketplace, and an explicit enabled = true, which Codex's install writes). Codex loads only configured
     // plugins, so a cache left behind after the entry or the marketplace was removed is installed again.
-    const cacheRoot = nodePath.join(codexHome, "plugins", "cache", CODEX_CORE_MARKETPLACE, CODEX_CORE_PLUGIN);
-    const cachedDir = nodePath.join(cacheRoot, version);
-    const cached = this.fs.exists(cachedDir);
     // Codex's "continue without trusting" choice writes no state, so an existing install with no hooks.state entry for any
     // of OpenRig's hooks may be an unrecorded skip, or an older install that never granted them. OpenRig trusts its own
     // exact shipped hooks there as on a first install (#17). Any recorded choice for one of them, or a layer it can't read,
-    // leaves native review in place. A proven owned grant may renew its content approval.
+    // leaves native review in place. A proven owned grant may renew its content approval, and its declarations when a new
+    // shipped bundle changes them and every approval still matches OpenRig's own record.
     const firstInstall = !this.fs.exists(cacheRoot) && !layers.some(layer => layer.state === "read"
       && Object.hasOwn((parseToml(layer.content).plugins ?? {}) as object, CODEX_CORE_PLUGIN_KEY));
     const noOwnHookChoice = (read: CodexConfigLayerRead[]) => {
@@ -482,14 +542,20 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       let content = before;
       const planned = planOwnedCodexContentApproval({ configPath, content, layers: currentLayers, shipped, installed: cachedDir, freshGrant });
       if (!planned) return;
+      for (const [key, hash] of Object.entries(planned.trustedHashes)) content = upsertCodexHookTrust(content, key, hash);
+      // The declaration writer ends the file with one newline; keep the owner's own ending.
+      if (content !== before) content = content.replace(/\n*$/, /\n*$/.exec(before)?.[0] ?? "");
       for (const [key, hash] of Object.entries(planned.hashes)) content = upsertCodexHookTrust(content, key, hash, "trusted_content_hash");
       // The line writer must not alter examples in strings or duplicate quoted keys.
       try {
         const expected = parseToml(before) as { hooks: { state: Record<string, Record<string, unknown>> } };
+        for (const [key, hash] of Object.entries(planned.trustedHashes)) expected.hooks.state[key]!.trusted_hash = hash;
         for (const [key, hash] of Object.entries(planned.hashes)) expected.hooks.state[key]!.trusted_content_hash = hash;
         if (!isDeepStrictEqual(parseToml(content), expected)) return;
       } catch { return; } // Leave native review and owner bytes intact for unsupported TOML spellings.
-      if (this.fs.readFile(configPath) !== before) return; // A concurrent native choice wins.
+      // A concurrent native choice wins: in this file, or in any layer the plan read (a layer appearing, changing,
+      // disappearing or becoming unreadable counts).
+      if (this.fs.readFile(configPath) !== before || !isDeepStrictEqual(readLayers(), currentLayers)) return;
       if (content !== before) this.fs.writeFile(configPath, content);
       recordOwnedCodexApproval(configPath, planned.approval);
     };
@@ -533,6 +599,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       renewContentApproval(noOwnHookChoice(layers) && grantOwnHooks() === 6);
       return report("current", `${CODEX_CORE_PLUGIN_KEY} ${version} is installed and registered`);
     }
+    if (replaced === null || replaced.length > 0) {
+      const holding = await this.codexSeatsRunningIn(codexHome, opts.exceptNodeId);
+      if (holding.running.length > 0 || holding.unknown.length > 0 || holding.unlisted) {
+        return report("deferred", corePluginWait({ home: codexHome, version, installed: replaced, ...holding }));
+      }
+    }
     const manifestPath = nodePath.join(pluginsDir, CODEX_MARKETPLACE_MANIFEST_PATH);
     const manifest = codexCoreMarketplaceManifest();
     if (!this.fs.exists(manifestPath) || this.fs.readFile(manifestPath) !== manifest) {
@@ -548,6 +620,60 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (installed.status !== 0) return report("skipped", `codex plugin add failed: ${(installed.stderr || installed.stdout).trim() || `exit ${installed.status}`}`);
     renewContentApproval((firstInstall || noOwnHookChoice(layers)) && grantOwnHooks() === 6);
     return report("installed", `${CODEX_CORE_PLUGIN_KEY} ${version} through Codex's own install (${enablement.reason})`);
+  }
+
+  /**
+   * #3385: the Codex seats that run in `codexHome`, other than `exceptNodeId`. A seat counts when its home (its own
+   * CODEX_HOME, else HOME/.codex, from the process itself) is this one and the pane of its bound tmux session runs a Codex process. Codex loads the
+   * installed plugin into every session in a home, so seats that didn't select openrig-core count too. A seat whose session,
+   * pane or processes can't be read is `unknown`, never not running; an unbound seat, or a session tmux says is gone, isn't
+   * running.
+   */
+  private async codexSeatsRunningIn(codexHome: string, exceptNodeId: string | undefined): Promise<{ running: string[]; unknown: string[]; unlisted?: true }> {
+    const running: string[] = [];
+    const unknown: string[] = [];
+    if (!this.listCodexSeats) return { running, unknown };
+    let seats: CodexSeatRecord[];
+    try { seats = await this.listCodexSeats(); }
+    catch { return { running, unknown, unlisted: true }; }
+    const target = realPathOf(codexHome);
+    let rows: Promise<CodexProcess[]> | undefined;
+    const table = () => (rows ??= Promise.resolve().then(() => this.listProcessesShared()));
+    const live: Array<{ session: string; pids: number[] }> = [];
+    for (const seat of seats) {
+      if (seat.nodeId === exceptNodeId || !seat.tmuxSession) continue;
+      const pids = await this.sessionCodexPids(seat.tmuxSession, table);
+      if (pids === "unknown") unknown.push(seat.tmuxSession);
+      else if (pids.length > 0) live.push({ session: seat.tmuxSession, pids });
+    }
+    // Batch the OS capture: a macOS daemon must not start one osascript process per seat.
+    let homes: ReadonlyMap<number, string>;
+    try { homes = await this.readCodexHomes([...new Set(live.flatMap(seat => seat.pids))]); }
+    catch { homes = new Map(); }
+    for (const seat of live) {
+      const values = seat.pids.map(pid => homes.get(pid));
+      if (values.some(home => home && nodePath.isAbsolute(home) && realPathOf(home) === target)) running.push(seat.session);
+      else if (values.some(home => !home || !nodePath.isAbsolute(home))) unknown.push(`${seat.session} (Codex home unreadable)`);
+    }
+    return { running, unknown };
+  }
+
+  /** Whether a tmux session's pane runs a Codex process: the pane's own process or one below it. */
+  private async sessionCodexPids(session: string, table: () => Promise<CodexProcess[]>): Promise<number[] | "unknown"> {
+    try {
+      const probe = await this.tmux.probeSession(session);
+      if (probe.state === "absent" || isMissingTmuxServer(probe)) return [];
+      if (probe.state !== "present") return "unknown";
+      const panePid = await this.tmux.getPanePid(session);
+      if (!panePid) return "unknown";
+      const rows = await table();
+      // A pane tmux keeps after its process exited (remain-on-exit, as the pane cutover leaves it) still reports that pid.
+      // tmux says when the pane is dead: then its seat runs no Codex. A live pid the table missed stays unknown.
+      if (!rows.some((row) => row.pid === panePid)) return (await this.tmux.isPaneDead(session)) ? [] : "unknown";
+      return paneCodexProcesses(rows, panePid).map(row => row.pid);
+    } catch {
+      return "unknown";
+    }
   }
 
   /**
@@ -644,12 +770,14 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // clean config on EVERY path a fresh Codex process reads config (launch/adopt/reconcile)
     // — without a blanket native trust keystroke. If native identity/hash semantics
     // change, the remaining review is surfaced for a decision. Idempotent
-    // + non-clobbering; only touches our 4 keys. See applyCodexActivityHookTrust for the RTFM.
-    const trusted = this.applyCodexActivityHookTrust(withHooks, configPath, relay);
+    // + non-clobbering; only touches our four hooks' source aliases. See applyCodexActivityHookTrust below.
+    const remainingDisables = this.readParkedActivityHookDisables(configPath);
+    const trusted = this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables);
     if (trusted !== withHooks) {
       this.fs.mkdirp(nodePath.dirname(configPath));
       this.fs.writeFile(configPath, trusted);
     }
+    this.writeParkedActivityHookDisables(configPath, remainingDisables);
   }
 
   /**
@@ -668,7 +796,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return;
     }
     const command = `node "${relay}"`;
-    const keySource = codexHookSourcePath(hooksPath);
+    const keySources = codexHookSourcePaths(hooksPath);
+    const parked = this.readParkedActivityHookDisables(configPath);
     const stripped = upsertCodexFeaturesHooksEnabled(stripCodexActivityHooks(existing, command));
     let before: unknown = null;
     let expected: { hooks?: { state?: CodexHookState } } | null = null;
@@ -678,7 +807,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return;
     }
     if (!expected) return;
-    const inlineSource = codexHookSourcePath(configPath);
+    const inlineSources = codexHookSourcePaths(configPath);
+    const beforeState = codexHookStateOf(before);
     let config = stripped;
     for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
       const groups = document.hooks[event] ?? [];
@@ -686,15 +816,19 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const groupIndex = found < 0 ? groups.length : found;
       groups[groupIndex] = openRigActivityGroup(command);
       document.hooks[event] = groups;
-      const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex, statusMessage: OPENRIG_ACTIVITY_STATUS });
-      config = upsertCodexHookTrust(config, key, hash);
-      // A person's disable of OpenRig's inline hook moves with it; an existing choice at the new key is kept as it is.
+      const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
       const inlineIndex = openRigInlineGroupIndex(before, event);
-      const disabled = inlineIndex >= 0
-        && codexHookStateOf(before)[`${inlineSource}:${CODEX_HOOK_EVENT_KEY_LABEL[event]}:${inlineIndex}:0`]?.enabled === false;
-      if (disabled) config = upsertCodexHookDisabled(config, key);
+      const disabled = parked.has(event) || keySources.some(source => beforeState[`${source}:${label}:${groupIndex}:0`]?.enabled === false)
+        || (inlineIndex >= 0 && inlineSources.some(source => beforeState[`${source}:${label}:${inlineIndex}:0`]?.enabled === false));
       const state = ((expected.hooks ??= {}).state ??= {});
-      state[key] = { ...state[key], trusted_hash: hash, ...(disabled ? { enabled: false } : {}) };
+      for (const keySource of keySources) {
+        const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex, statusMessage: OPENRIG_ACTIVITY_STATUS });
+        config = upsertCodexHookTrust(config, key, hash);
+        // A disable can fill an absent choice, never replace an explicit enable at another spelling.
+        const carryDisable = disabled && state[key]?.enabled === undefined;
+        if (carryDisable) config = upsertCodexHookDisabled(config, key);
+        state[key] = { ...state[key], trusted_hash: hash, ...(carryDisable ? { enabled: false } : {}) };
+      }
     }
     // The line writers must give exactly the planned fields in valid TOML (they don't read every TOML spelling);
     // otherwise neither file changes, and OpenRig's old inline block, if any, stays working.
@@ -710,17 +844,20 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       this.fs.mkdirp(nodePath.dirname(configPath));
       this.fs.writeFile(configPath, config);
     }
+    this.writeParkedActivityHookDisables(configPath, new Set());
   }
 
   /**
    * OPR.0.4.3.33 — compute + splice Codex's `[hooks.state."<key>"] trusted_hash` for our 4
-   * authored activity hooks into `content`. Codex 0.167.2 resolves the source folder but
-   * keeps the file name, including a linked file, as returned by app-server hooks/list. The command
+   * authored activity hooks into `content`. Keep the supplied, resolved-folder and resolved-file
+   * spellings compatible without choosing one native identity for every Codex release. The command
    * string is the value Codex deserializes from our TOML literal `'node "<relay>"'` — i.e.
-   * `node "<relay>"` WITHOUT the outer TOML quote delimiters. Timeout=5, matcher/status None.
+   * `node "<relay>"` WITHOUT the outer TOML quote delimiters. Retained inline handlers
+   * may have a status message even when Codex has moved them outside the managed block.
    */
-  private applyCodexActivityHookTrust(content: string, configPath: string, relay: string): string {
-    const keySource = codexHookSourcePath(configPath);
+  private applyCodexActivityHookTrust(content: string, configPath: string, relay: string, remainingDisables: Set<string>): string {
+    const keySources = codexHookSourcePaths(configPath);
+    const state = codexHookStateOf(parseToml(content));
     const command = `node "${relay}"`;
     // upsertCodexActivityHooks has just written our marked block. Codex keys by the
     // group's position among this event's groups, not its position inside our block.
@@ -731,14 +868,55 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const parsed = parseToml(begin >= 0 ? content.slice(0, begin) : content) as {
       hooks?: Partial<Record<(typeof OPENRIG_ACTIVITY_HOOK_EVENTS)[number], unknown[]>>;
     };
+    const full = parseToml(content) as {
+      hooks?: Partial<Record<(typeof OPENRIG_ACTIVITY_HOOK_EVENTS)[number], Array<{ hooks?: Array<{ statusMessage?: string }> }>>>;
+    };
     let next = content;
     for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
       const groupIndex = begin >= 0 ? parsed.hooks?.[event]?.length ?? 0 : openRigInlineGroupIndex(parsed, event);
       if (groupIndex < 0) continue;
-      const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex });
-      next = upsertCodexHookTrust(next, key, hash);
+      const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
+      const disabled = remainingDisables.has(event) || keySources.some(source => state[`${source}:${label}:${groupIndex}:0`]?.enabled === false);
+      const statusMessage = full.hooks?.[event]?.[groupIndex]?.hooks?.[0]?.statusMessage;
+      let applied = true;
+      for (const keySource of keySources) {
+        const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex, statusMessage });
+        next = upsertCodexHookTrust(next, key, hash);
+        if (disabled && state[key]?.enabled === undefined) {
+          next = upsertCodexHookDisabled(next, key);
+          if (codexHookStateOf(parseToml(next))[key]?.enabled !== false) applied = false;
+        }
+      }
+      if (applied) remainingDisables.delete(event);
     }
     return next;
+  }
+
+  // Only a removed OpenRig activity group's explicit disable waits here. Native
+  // position keys belong to live groups; this per-home record survives a source switch.
+  private readParkedActivityHookDisables(configPath: string): Set<string> {
+    const file = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
+    try {
+      const saved = readOwnedCodexRecord(file);
+      return saved === undefined ? new Set() : parseParkedActivityHookDisables(saved);
+    } catch (err) {
+      console.error(`[openrig] activity-hook choice read warning: ${file}: ${(err as Error).message}`);
+      return new Set();
+    }
+  }
+
+  private writeParkedActivityHookDisables(configPath: string, disabled: Set<string>): boolean {
+    const file = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
+    try {
+      const saved = readOwnedCodexRecord(file);
+      if (saved !== undefined) parseParkedActivityHookDisables(saved);
+      writeOwnedCodexRecord(file, disabled.size
+        ? `${JSON.stringify({ schema: 1, disabledEvents: [...disabled].sort() }, null, 2)}\n` : undefined);
+      return true;
+    } catch (err) {
+      console.error(`[openrig] activity-hook choice write warning: ${file}: ${(err as Error).message}`);
+      return false;
+    }
   }
 
   /**
@@ -758,23 +936,69 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       console.error(`[openrig] codex activity hook removal skipped for ${configPath}: it can't be read as TOML, or removing OpenRig's hooks would change anything else; left untouched`);
       updated = existing;
     }
+    let parked = this.readParkedActivityHookDisables(configPath);
+    if (existing !== null && updated !== null && updated !== existing) {
+      // Stripping an inline group also frees its native position. Move later
+      // groups' state with them, rather than leaving our disable for a new user hook.
+      try {
+        const before = parseToml(existing) as { hooks?: Record<string, unknown> };
+        const expected = parseToml(updated) as { hooks?: Record<string, unknown> };
+        const beforeState = codexHookStateOf(before);
+        const nextParked = new Set(parked);
+        let config = updated;
+        for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
+          const groups = before.hooks?.[event];
+          if (!Array.isArray(groups)) continue;
+          const kept = groups.flatMap((group, index) => runsOnlyOpenRigRelay(group, current) ? [] : [index]);
+          if (kept.length === groups.length || !isDeepStrictEqual(expected.hooks?.[event] ?? [], kept.map(index => groups[index]))) continue;
+          const newIndexOf = (index: number) => index >= groups.length ? index : kept.indexOf(index) < 0 ? null : kept.indexOf(index);
+          for (const source of codexHookSourcePaths(configPath)) {
+            const prefix = `${source}:${CODEX_HOOK_EVENT_KEY_LABEL[event]}:`;
+            if (groups.some((group, index) => runsOnlyOpenRigRelay(group, current) && beforeState[`${prefix}${index}:0`]?.enabled === false)) nextParked.add(event);
+            config = rekeyCodexHookStateText(config, prefix, newIndexOf);
+            if (expected.hooks?.state) expected.hooks.state = rekeyCodexHookState(codexHookStateOf(expected), prefix, newIndexOf);
+          }
+        }
+        if (!sameToml(withoutEmptyHookTables(parseToml(config)), withoutEmptyHookTables(expected))) throw new Error("inline activity-hook state couldn't be moved exactly");
+        if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
+          throw new Error("the captured disable could not be saved");
+        }
+        parked = nextParked;
+        updated = config;
+      } catch (err) {
+        console.error(`[openrig] codex activity hook removal skipped for ${configPath}: ${(err as Error).message}; left untouched`);
+        updated = existing;
+      }
+    }
     if (this.fs.exists(hooksPath)) {
       // Only OpenRig's groups leave. Codex keys trust and disables by position, so each later group's state moves with it.
       try {
         const original = this.fs.readFile(hooksPath);
         const document = parseCodexHooksJson(original);
-        const keySource = codexHookSourcePath(hooksPath);
+        const keySources = codexHookSourcePaths(hooksPath);
         let config = updated ?? "";
         const expected = parseToml(config) as { hooks?: { state?: CodexHookState } };
+        const nextParked = new Set(parked);
         for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
           const groups = document.hooks[event];
           if (!groups) continue;
           const kept = groups.flatMap((group, index) => isOpenRigActivityGroup(group) ? [] : [index]);
           if (kept.length === groups.length) continue;
-          const prefix = `${keySource}:${CODEX_HOOK_EVENT_KEY_LABEL[event]}:`;
-          const newIndexOf = (index: number) => { const at = kept.indexOf(index); return at < 0 ? null : at; };
-          config = rekeyCodexHookStateText(config, prefix, newIndexOf);
-          if (expected.hooks?.state) expected.hooks.state = rekeyCodexHookState(expected.hooks.state, prefix, newIndexOf);
+          const newIndexOf = (index: number) => {
+            if (index >= groups.length) return index; // Stale or unfamiliar state is not one of the groups we removed.
+            const at = kept.indexOf(index);
+            return at < 0 ? null : at;
+          };
+          for (const keySource of keySources) {
+            const prefix = `${keySource}:${CODEX_HOOK_EVENT_KEY_LABEL[event]}:`;
+            // Capture the removed group's choice before rekeying. No native
+            // position is reserved while OpenRig is absent.
+            const disabled = groups.some((group, index) => isOpenRigActivityGroup(group)
+              && codexHookStateOf(expected)[`${prefix}${index}:0`]?.enabled === false);
+            config = rekeyCodexHookStateText(config, prefix, newIndexOf);
+            if (expected.hooks?.state) expected.hooks.state = rekeyCodexHookState(expected.hooks.state, prefix, newIndexOf);
+            if (disabled) nextParked.add(event);
+          }
           if (kept.length > 0) document.hooks[event] = kept.map((index) => groups[index]!);
           else delete document.hooks[event];
         }
@@ -782,6 +1006,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           throw new Error("its hooks' trust records couldn't be moved exactly");
         }
         const json = `${JSON.stringify(document, null, 2)}\n`;
+        if (!this.writeParkedActivityHookDisables(configPath, nextParked) && nextParked.size > 0) {
+          throw new Error("the captured disable could not be saved");
+        }
         if (json !== original) this.fs.writeFile(hooksPath, json);
         if (updated !== null) updated = config;
       } catch (err) {
@@ -864,6 +1091,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
             // OPR.0.7.0.13: never write through a link out of the seat's storage.
             const refusal = binding.seatSkillsRoot ? binding.seatSkillsRefused ?? seatSkillWriteRefusal(binding.seatSkillsRoot, skillTarget) : undefined;
             if (refusal) { warnings.push(`skill_install: ${refusal}`); continue; }
+            if (insideMissingFolder(targetDir, binding.cwd, this.folderPresent)) { warnings.push(`${file.path}: not written, because ${binding.cwd} doesn't exist on this machine`); continue; }
             this.fs.mkdirp(targetDir);
             this.fs.writeFile(skillTarget, content);
             if (binding.seatSkillsRoot) recordSeatSkillWrite(binding.seatSkillsRoot, skillTarget, file.absolutePath, content);
@@ -891,6 +1119,52 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     return { delivered, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
+  /** No managed config writes, pane input, termination or bindings change here. */
+  async preflightLaunch(binding: NodeBinding): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }> {
+    const decision = await this.checkFilesystemPolicy(binding);
+    if (!decision) return { ok: true };
+    if (!decision.ok) return decision;
+    const profile = await this.checkProfileLoad(binding);
+    if (!profile.ok) return profile;
+    this.filesystemPreflight.set(binding, decision);
+    return decision.verified ? { ok: true } : { ok: true, warnings: [codexPolicyWarning(decision.reason)] };
+  }
+
+  /** The seat's codex_permissions as its launch emits them: a filesystem envelope that lets the seat write its working
+   *  folder also names its git dirs as writable (withSeatGitDirs), from the resolver plain launches use. On an in-place
+   *  restart a running Codex keeps the override it runs with when that is the saved envelope plus only git-dir write rules
+   *  (runningSeatPermissions, which names two accepted limits), as a plain launch's add-dirs carry over. Any other
+   *  difference is emitted fresh from the saved envelope, and the restart's drift check reports it. Every launch and
+   *  in-place restart of such a seat runs git discovery, under the resolver's existing 5 s git timeout. */
+  private async seatPermissions(binding: NodeBinding, running?: RunningCodexLaunch): Promise<CodexMemberPermissions | undefined> {
+    const authored = binding.codexPermissions;
+    if (!authored || !("filesystem" in authored)) return authored;
+    const gitDirs = await this.resolveGitAddDirs(binding.cwd);
+    const ran = running?.permissionsConfig !== undefined ? runningSeatPermissions(authored, running.permissionsConfig, gitDirs) : undefined;
+    return ran ?? withSeatGitDirs(authored, gitDirs, binding.cwd);
+  }
+
+  /** The native-read preflight of the policy this launch emits (`permissions`, when the caller has it). */
+  private async checkFilesystemPolicy(binding: NodeBinding, emitted?: CodexMemberPermissions): Promise<CodexFilesystemDecision | undefined> {
+    const permissions = emitted ?? await this.seatPermissions(binding);
+    if (!permissions || !("filesystem" in permissions)) return undefined;
+    try {
+      return await this.verifyFilesystemPolicy({ permissions, cwd: binding.cwd,
+        codexHome: this.homeFor(binding), launchPath: this.launchPath, launchWrapper: binding.launchWrapper,
+        codexConfigProfile: binding.codexConfigProfile?.trim() || undefined });
+    } catch {
+      return { ok: true, verified: false, reason: "Native Codex configuration reader failed" };
+    }
+  }
+
+  private async checkProfileLoad(binding: NodeBinding): Promise<{ ok: true } | { ok: false; error: string }> {
+    const profile = binding.codexConfigProfile?.trim();
+    if (!profile) return { ok: true };
+    const own = this.ownHome(binding);
+    const probe = await (own ? this.verifyProfilePreflight(profile, binding.cwd, own) : this.verifyProfilePreflight(profile, binding.cwd));
+    return probe.ok ? { ok: true } : { ok: false, error: `${probe.error}${probe.migrationHint ? `\n  Fix: ${probe.migrationHint}` : ""}` };
+  }
+
   async launchHarness(
     binding: NodeBinding,
     opts: { name: string; resumeToken?: string; forkSource?: import("../domain/runtime-adapter.js").ForkSource; beforeNativeDispatch?: () => boolean },
@@ -910,10 +1184,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
 
     const updatePrompt: UpdatePromptAttempt = { handled: false };
-    // Only a launch that starts a conversation may install the core plugin; a resume never does.
-    const prepared = await this.prepareLaunch(binding, opts.name, undefined, { installCorePlugin: !opts.resumeToken });
+    // Only a launch that starts a conversation may install the core plugin; a resume only completes a waiting upgrade.
+    const prepared = await this.prepareLaunch(binding, opts.name, undefined, { corePlugin: opts.resumeToken ? "upgrade" : "install" });
     if (!prepared.ok) return prepared;
     const { modelArg, effortArg, appliedLaunch, postureArg, queueStateDirArg, gitDirArg, seatFolderArg, daemonArg, networkArg, loginShellArg } = prepared;
+    const notices = [...(appliedLaunch.reason?.startsWith("policy not verified:") ? [appliedLaunch.reason] : []), ...prepared.warnings];
+    const policyNotice = notices.length > 0 ? { warnings: notices } : {};
 
     // Fork branch: `codex fork <parent_thread_id>`. Captures the NEW thread id
     // post-fork. Parent thread id is NOT persisted onto the new seat record
@@ -934,8 +1210,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // -s workspace-write floor flag.
       // 0.5.2-07 A2-3: the FORK path threads the SPEC model too (fork-instantiate reverted it before).
       // The git dirs and the seat folder follow the parent id: ps flattens argv, so a path with a space placed before the
-      // id would be read as the id when the fork is verified.
-      const cmd = `codex${daemonArg}${postureArg}${networkArg}${loginShellArg}${modelArg}${effortArg} fork${queueStateDirArg} ${shellQuote(parentId)}${gitDirArg}${seatFolderArg}`;
+      // id would be read as the id when the fork is verified. -C names the seat's directory, as on a fresh launch and a
+      // resume: without it, a parent recorded in another directory makes Codex ask which one to use.
+      const cmd = `codex${daemonArg}${postureArg}${networkArg}${loginShellArg}${modelArg}${effortArg} fork${queueStateDirArg} ${shellQuote(parentId)} -C ${shellQuote(binding.cwd)}${gitDirArg}${seatFolderArg}`;
       const textResult = await this.tmux.sendShellCommand(binding.tmuxSession, await this.seatCommand(binding, cmd));
       if (!textResult.ok) {
         return { ok: false, error: `Failed to send launch command: ${textResult.message}` };
@@ -954,7 +1231,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         // For a handover a missed capture is pending metadata, not a failed launch: the fork returns
         // without a token and the handover's readiness checks still decide success. Any other fork
         // keeps its unsent context pending for `rig seat continue`, which verifies the child first.
-        if (opts.forkSource.pendingIdAllowed) return { ok: true, appliedLaunch };
+        if (opts.forkSource.pendingIdAllowed) return { ok: true, appliedLaunch, ...policyNotice };
         return {
           ok: false,
           error: "codex fork: could not capture new post-fork thread id",
@@ -962,7 +1239,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           forkIdentityPending: true,
         };
       }
-      return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch };
+      return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch, ...policyNotice };
     }
 
     // OPR.0.4.8.2: one posture decision (codexPostureArg) for the fresh launch too — YOLO forces
@@ -989,31 +1266,32 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (opts.resumeToken) {
       const verification = await this.verifyResumeLaunch(binding.tmuxSession, updatePrompt, { resumeToken: opts.resumeToken, ...this.ownHomeOpt(binding) });
       if (!verification.ok) return verification;
-      return { ok: true, resumeToken: opts.resumeToken, resumeType: "codex_id", appliedLaunch,
+      return { ok: true, resumeToken: opts.resumeToken, resumeType: "codex_id", appliedLaunch, ...policyNotice,
         ...(verification.resumedProcess ? { resumedProcess: verification.resumedProcess } : {}) };
     }
 
     const threadId = await this.captureFreshThreadId(binding, updatePrompt);
     if (updatePrompt.failure) return updatePrompt.failure;
     if (threadId) {
-      return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch };
+      return { ok: true, resumeToken: threadId, resumeType: "codex_id", appliedLaunch, ...policyNotice };
     }
 
-    return { ok: true, appliedLaunch };
+    return { ok: true, appliedLaunch, ...policyNotice };
   }
 
   /** The command launchHarness would type to resume `resumeToken`, wrapped in the seat launch environment,
    *  for a caller that runs it itself (a respawned direct-native pane). Nothing is sent to the pane. */
   async buildResumeCommand(
     binding: NodeBinding,
-    opts: { name: string; resumeToken: string; running?: RunningCodexLaunch; launchShell?: string },
-  ): Promise<{ ok: true; command: string; core: string; appliedLaunch: AppliedLaunchObservation } | { ok: false; error: string }> {
+    opts: { name: string; resumeToken: string; running?: RunningCodexLaunch; launchShell?: string; preview?: boolean },
+  ): Promise<{ ok: true; command: string; core: string; appliedLaunch: AppliedLaunchObservation; warnings?: string[] } | { ok: false; error: string }> {
     if (binding.launchWrapper?.length && !this.seatLaunchEnvironment) {
       return { ok: false, error: "launch_wrapper support unavailable; no agent started." };
     }
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound — cannot build a Codex resume command" };
-    // Building a resume command (the in-place restart's) never installs the core plugin.
-    const prepared = await this.prepareLaunch(binding, opts.name, opts.running, { installCorePlugin: false });
+    // Building a resume command (the in-place restart's) never installs the core plugin: the restart completes a waiting
+    // upgrade once its old Codex has stopped (upgradeCorePluginForResume). A preview leaves the Codex config alone.
+    const prepared = await this.prepareLaunch(binding, opts.name, opts.running, { corePlugin: "none", preview: opts.preview === true });
     if (!prepared.ok) return prepared;
     const core = this.resumeCore(prepared, opts.resumeToken, binding);
     let command: string;
@@ -1022,7 +1300,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     } catch {
       return { ok: false, error: "launch_wrapper unavailable; no agent started." };
     }
-    return { ok: true, command, core, appliedLaunch: prepared.appliedLaunch };
+    return { ok: true, command, core, appliedLaunch: prepared.appliedLaunch,
+      ...(prepared.appliedLaunch.reason?.startsWith("policy not verified:") ? { warnings: [prepared.appliedLaunch.reason] } : {}) };
   }
 
   /** Type a command buildResumeCommand built into the pane's shell, then verify the resume as launchHarness
@@ -1072,17 +1351,30 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /** Launch flags shared by fresh, fork and resume, decided once per launch. With `running`, the probed and
    *  prepared parts come from the running Codex instead, and no Codex process is started to decide them. */
   private async prepareLaunch(binding: NodeBinding, name: string, running: RunningCodexLaunch | undefined,
-    opts: { installCorePlugin: boolean }): Promise<PreparedCodexLaunch | { ok: false; error: string }> {
-    // The config write and, for a seat that selected openrig-core, its install run as one step under the config lock, so
-    // concurrent launches never interleave them. An unselected seat's launch never installs.
+    opts: { corePlugin: "install" | "upgrade" | "none"; preview?: boolean }): Promise<PreparedCodexLaunch | { ok: false; error: string }> {
+    // One policy for the preflight and the launch: an in-place restart checks the override it will carry.
+    const codexPermissions = await this.seatPermissions(binding, running);
+    const checkedBeforeCutover = running ? undefined : this.filesystemPreflight.get(binding);
+    const decision = checkedBeforeCutover ?? await this.checkFilesystemPolicy(binding, codexPermissions);
+    this.filesystemPreflight.delete(binding);
+    if (decision && !decision.ok) return decision;
+    // The config write and the plugin step run as one step under the config lock, so concurrent launches never interleave
+    // them. Only a fresh start of a seat that selected openrig-core may install it; any other Codex start (a resume, an
+    // unselected seat) only completes an upgrade waiting in that home, which a running seat there held (#3385).
     // A seat with its own CODEX_HOME gets OpenRig's managed config (hooks, feature flag) and plugin in that home.
+    // A preview (a restart plan, a switch's precheck) leaves the Codex config alone; the launch it previews converges it.
     const home = this.homeFor(binding);
     const own = this.ownHome(binding);
-    await this.withConfigLock(async () => {
+    const warnings: string[] = [];
+    if (!opts.preview) await this.withConfigLock(async () => {
       const managed = await this.applyManagedConfig(home);
-      if (opts.installCorePlugin && managed?.hooksEnabled && this.resolveCorePluginSelected?.(binding.nodeId)) {
-        try { await this.ensureCodexCorePlugin(home); }
-        catch (err) { console.error(`[openrig] runtime setup warning: ${(err as Error).message}`); }
+      const selected = this.resolveCorePluginSelected;
+      if (opts.corePlugin !== "none" && managed?.hooksEnabled && selected) {
+        try {
+          const upgradeOnly = opts.corePlugin === "upgrade" || !selected(binding.nodeId);
+          const result = await this.ensureCodexCorePlugin(home, { exceptNodeId: binding.nodeId, upgradeOnly });
+          if (result.outcome === "deferred") warnings.push(result.reason);
+        } catch (err) { console.error(`[openrig] runtime setup warning: ${(err as Error).message}`); }
       }
     });
     const model = binding.model?.trim();
@@ -1091,15 +1383,17 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const effortArg = effort ? ` -c ${shellQuote(`model_reasoning_effort="${effort}"`)}` : "";
     const profile = binding.codexConfigProfile?.trim();
     const profileArg = profile ? ` -p ${shellQuote(profile)}` : "";
-    // A handover rebuild's observed predecessor envelope, else the seat's own envelope, replaces the posture decision.
-    const memberEnvelope = binding.codexRebuildPermissions || !binding.codexPermissions ? undefined : codexMemberEnvelope(binding.codexPermissions);
-    const envelope = binding.codexRebuildPermissions ?? memberEnvelope;
-    const posture = envelope
+    const filesystemPermissions = codexPermissions && "filesystem" in codexPermissions ? codexPermissions : undefined;
+    // An authored filesystem policy always wins over a stale observed legacy envelope. Legacy rebuilds keep their carry behavior.
+    const memberChoice = codexPermissions && (!binding.codexRebuildPermissions || filesystemPermissions) ? codexMemberLaunch(codexPermissions) : undefined;
+    const envelope = memberChoice ? undefined : binding.codexRebuildPermissions;
+    const posture = memberChoice ? profileArg + memberChoice.args : envelope
       ? profileArg + codexEnvelopeArgs(envelope)
       : codexPostureArg(profileArg, process.env, binding.launchPosture);
-    const appliedLaunch: AppliedLaunchObservation = envelope ? observeCodexEnvelope(envelope) : observeCodexSandbox(posture);
+    const appliedLaunch: AppliedLaunchObservation = memberChoice?.observation ?? (envelope ? observeCodexEnvelope(envelope) : observeCodexSandbox(posture));
+    if (decision && !decision.verified) appliedLaunch.reason = codexPolicyWarning(decision.reason);
     // The seat's envelope is not full access, so a policy's full_bypass extras don't follow it.
-    const postureArg = posture + operationalLaunchArg(this.runtime, memberEnvelope ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding);
+    const postureArg = posture + operationalLaunchArg(this.runtime, memberChoice ? { ...binding, kernelAuthority: false, launchPosture: undefined } : binding);
 
     if (running) {
       // The running Codex already loaded its profile; drift in -p is the caller's to compare.
@@ -1107,30 +1401,25 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // conversation id, as on every resume, so the resume proof reads the id even when a dir has a space.
       return { ok: true, model, modelArg, effort, effortArg, profile, appliedLaunch, postureArg,
         queueStateDirArg: "",
-        gitDirArg: running.addDirs.map((dir) => ` --add-dir ${shellQuote(dir)}`).join(""),
+        gitDirArg: (filesystemPermissions ? [] : running.addDirs).map((dir) => ` --add-dir ${shellQuote(dir)}`).join(""),
         seatFolderArg: "",
         daemonOptOut: running.daemonOptOut, daemonArg: running.daemonOptOut ? " --no-daemon" : "",
-        networkArg: running.networkOverride ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "",
-        loginShellArg: running.nonLoginShell ? codexNonLoginShellArg : "" };
+        networkArg: !filesystemPermissions && running.networkOverride ? ` -c ${shellQuote(CODEX_NETWORK_DEFAULT_OVERRIDE)}` : "",
+        loginShellArg: running.nonLoginShell ? codexNonLoginShellArg : "", warnings };
     }
 
     // OPR.0.3.4.7 — profile-LOAD probe before launch/resume. A legacy
     // [profiles.<name>] table or invalid TOML must fail BEFORE the opaque
     // `codex -p <profile> resume` failure. An absent .config.toml passes
     // (Codex default-layers it; advisor Option B).
-    if (profile) {
-      const probeResult = await (own ? this.verifyProfilePreflight(profile, binding.cwd, own) : this.verifyProfilePreflight(profile, binding.cwd));
-      if (!probeResult.ok) {
-        return {
-          ok: false,
-          error: `${probeResult.error}${probeResult.migrationHint ? `\n  Fix: ${probeResult.migrationHint}` : ""}`,
-        };
-      }
+    if (profile && !checkedBeforeCutover) {
+      const loaded = await this.checkProfileLoad(binding);
+      if (!loaded.ok) return loaded;
     }
     // Codex rejects writable --add-dir roots under a read-only sandbox. Only
     // suppress OpenRig's generated roots when later project layers cannot make it writable.
     // A seat envelope states its sandbox: read-only gets no generated roots; workspace-write keeps them.
-    const suppressAutoAddDirs = memberEnvelope ? memberEnvelope.sandboxPolicy.type === "read-only"
+    const suppressAutoAddDirs = memberChoice ? memberChoice.suppressAutoAddDirs
       : Boolean(!binding.codexRebuildPermissions && profile && posture === profileArg && this.profileRemainsReadOnly(profile, binding.cwd, home));
     // Issue #121: fresh, resume and fork get the same git metadata dirs, so a restored or forked seat can still commit.
     // A rebuild keeps the writable roots its observed envelope names instead.
@@ -1139,11 +1428,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // The seat's own topology folder, so it can keep its LEARNED.md and recap: the same launches and the same suppression.
     const seatFolder = binding.codexRebuildPermissions || suppressAutoAddDirs ? undefined : this.prepareSeatFolder?.(name);
     const seatFolderArg = seatFolder ? ` --add-dir ${shellQuote(seatFolder)}` : "";
-    const teamWorkspaceArg = !envelope && binding.teamPermissionDefault && !profile
+    const teamWorkspaceArg = !memberChoice && !envelope && binding.teamPermissionDefault && !profile
       && appliedLaunch.state === "observed" && appliedLaunch.value === "workspace-write"
       ? codexTeamWorkspaceArg(this.prepareTeamWorkspace, name) : "";
     const queueStateDirArg = binding.codexRebuildPermissions || suppressAutoAddDirs
-      ? "" : teamWorkspaceArg || this.buildQueueStateAddDirArg(name);
+      ? "" : teamWorkspaceArg || this.prepareQueueStateAddDirArg(name);
     // #69: one daemon-support decision for this launch, for the Codex the seat pane runs
     // (its cwd, the launch PATH), applied to fresh, fork and resume.
     const daemonSupport = this.detectDaemonSupport ? await (own ? this.detectDaemonSupport(binding.cwd, own) : this.detectDaemonSupport(binding.cwd)) : undefined;
@@ -1153,22 +1442,23 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const daemonOptOut = daemonSupport?.kind === "supported";
     const daemonArg = daemonOptOut ? " --no-daemon" : "";
     // #275: on the plain floor, network access unless Codex reports an opt-out or policy. An envelope states its own.
-    const networkArg = envelope ? ""
+    const networkArg = memberChoice || envelope ? ""
       : await codexNetworkDefaultArg(own && this.readNetworkDefault ? ((cwd: string) => this.readNetworkDefault!(cwd, own)) : this.readNetworkDefault, appliedLaunch, binding.cwd, name);
 
     // The launch facts keep the probed daemon choice, so a printed recovery command can repeat it; no probe, no fact.
     const launchFacts = daemonSupport ? { ...appliedLaunch, daemonOptOut } : appliedLaunch;
     return { ok: true, model, modelArg, effort, effortArg, profile, appliedLaunch: launchFacts, postureArg, queueStateDirArg, gitDirArg, seatFolderArg, daemonOptOut, daemonArg, networkArg,
-      loginShellArg: this.codexLoginShell?.() ? "" : codexNonLoginShellArg };
+      loginShellArg: this.codexLoginShell?.() ? "" : codexNonLoginShellArg, warnings };
   }
 
   private resumeCore(prepared: PreparedCodexLaunch, resumeToken: string, binding: NodeBinding): string {
     const { profile, queueStateDirArg, gitDirArg, seatFolderArg, model, postureArg, networkArg, loginShellArg, daemonOptOut, effort } = prepared;
     // The git dirs and the seat folder follow the conversation id, as on a fork, so the resume proof reads the id even
-    // from a path with a space.
+    // from a path with a space. -C names the seat's directory, as a fresh launch does: without it, a conversation recorded in
+    // another directory makes Codex ask which one to use.
     // A resume whose startup queued the managed guidance carries it as developer instructions, as a fresh launch does.
     return buildCodexResumeCore(resumeToken, profile, false, queueStateDirArg.trim() || undefined, binding.launchPosture, model, `${postureArg}${networkArg}${loginShellArg}`, daemonOptOut, effort)
-      + gitDirArg + seatFolderArg + (binding.guidanceLaunchInstructions && binding.tmuxSession ? this.developerInstructionsArg(binding.tmuxSession) : "");
+      + ` -C ${shellQuote(binding.cwd)}` + gitDirArg + seatFolderArg + (binding.guidanceLaunchInstructions && binding.tmuxSession ? this.developerInstructionsArg(binding.tmuxSession) : "");
   }
 
   private async seatCommand(binding: NodeBinding, cmd: string, launchShell?: string): Promise<string> {
@@ -1177,11 +1467,20 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       : this.launchCommand(cmd, this.homeFor(binding));
   }
 
-  private buildQueueStateAddDirArg(sessionName: string): string {
+  private prepareQueueStateAddDirArg(sessionName: string): string {
     const sharedDocsRoot = process.env.OPENRIG_SHARED_DOCS_ROOT?.trim()
       || nodePath.join(this.fs.homedir ?? os.homedir(), ".openrig", "shared-docs");
     const root = codexQueueStateRoot(sessionName, sharedDocsRoot);
-    return root ? ` --add-dir ${shellQuote(root)}` : "";
+    if (!root) return "";
+    try {
+      // Named profiles skip the team-default workspace preparation, but Codex still
+      // needs its generated pod-state root to exist before it can use --add-dir.
+      this.fs.mkdirp(root);
+      return ` --add-dir ${shellQuote(root)}`;
+    } catch (error) {
+      console.warn(`[openrig] Codex pod state not added (${root}): ${error instanceof Error ? error.message : String(error)}`);
+      return "";
+    }
   }
 
   /**
@@ -1407,6 +1706,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     this.provisionWorkspaceTrust(binding.cwd ?? null, this.homeFor(binding));
   }
 
+  /** A folder reads as present unless the filesystem can say it isn't (insideMissingFolder). */
+  private readonly folderPresent = (path: string): boolean => this.fs.folderPresent?.(path) ?? true;
+
   /** Copy one selected resource, preserving source modes and recording owned seat-skill files after writing. */
   private projectEntry(entry: ProjectionEntry, cwd: string, warnings: string[], seatSkillsRoot?: string, seatSkillsRefused?: string,
     home?: string, binding?: NodeBinding): boolean {
@@ -1441,6 +1743,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       ? (dest: string, src: string, content: string) => recordSeatSkillWrite(seatSkillsRoot, dest, src, content)
       : () => {};
 
+    if (insideMissingFolder(targetDir, cwd, this.folderPresent)) {
+      warnings.push(`${entry.effectiveId}: not written, because ${cwd} doesn't exist on this machine`);
+      return false;
+    }
     this.fs.mkdirp(targetDir);
     let isDir = false;
     if (this.fs.listFiles) {
@@ -1582,6 +1888,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const targetPath = nodePath.join(cwd, "AGENTS.md");
     const queued = binding?.guidanceLaunchInstructions && binding.tmuxSession ? this.launchInstructions.get(binding.tmuxSession) : undefined;
     if (!queued || blockId === SEAT_SKILLS_BOOTSTRAP_BLOCK_ID || isPerSeatRoleGuidance(blockId, sourcePath)) {
+      // A seat folder this machine doesn't have isn't recreated to hold it (insideMissingFolder). Guidance queued for the
+      // launch below still goes with it.
+      if (insideMissingFolder(targetPath, cwd, this.folderPresent)) {
+        warnings.push(`${blockId}: not written, because ${cwd} doesn't exist on this machine`);
+        return false;
+      }
       return this.mergeGuidance(targetPath, blockId, content, warnings, sourcePath);
     }
     if (blockId === "openrig-start.md") queued.delete("using-openrig.md");
@@ -2229,16 +2541,21 @@ export function upsertCodexHookTrust(content: string, key: string, hash: string,
     return `${prefix}${header}\n${trustLine}\n`;
   }
 
+  const topLevel = lineStartsAtDocumentLevel(content);
   let nextSectionIndex = lines.length;
   for (let i = headerIndex + 1; i < lines.length; i++) {
-    if (lines[i]!.trim().startsWith("[")) {
+    if (topLevel[i] && lines[i]!.trim().startsWith("[")) {
       nextSectionIndex = i;
       break;
     }
   }
 
+  // Declaration keys may be quoted. Keep owned-plugin content-approval handling unchanged.
+  const matchesField = (line: string) => field === "trusted_hash"
+    ? /^(?:trusted_hash|"trusted_hash"|'trusted_hash')\s*=/.test(line.trim())
+    : line.trim().startsWith(field);
   const hashIndex = lines.findIndex(
-    (line, index) => index > headerIndex && index < nextSectionIndex && line.trim().startsWith(field),
+    (line, index) => index > headerIndex && index < nextSectionIndex && topLevel[index] && matchesField(line),
   );
   if (hashIndex >= 0) {
     lines[hashIndex] = trustLine;
@@ -2334,6 +2651,14 @@ const OPENRIG_ACTIVITY_HOOKS_BEGIN = "# BEGIN OPENRIG MANAGED ACTIVITY HOOKS";
 const OPENRIG_ACTIVITY_STATUS = "OpenRig activity";
 const OPENRIG_ACTIVITY_HOOKS_END = "# END OPENRIG MANAGED ACTIVITY HOOKS";
 const OPENRIG_ACTIVITY_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
+
+function parseParkedActivityHookDisables(saved: string): Set<string> {
+  const record = JSON.parse(saved) as { schema?: unknown; disabledEvents?: unknown } | null;
+  if (!record || record.schema !== 1 || Object.keys(record).some(key => key !== "schema" && key !== "disabledEvents")
+    || !Array.isArray(record.disabledEvents) || !record.disabledEvents.every(event => typeof event === "string"
+      && (OPENRIG_ACTIVITY_HOOK_EVENTS as readonly string[]).includes(event))) throw new Error("unsupported activity-hook choice record");
+  return new Set(record.disabledEvents as string[]);
+}
 
 /**
  * Idempotently write the OpenRig activity hooks into a Codex config.toml: pin
@@ -2442,10 +2767,12 @@ function tomlSections(text: string, current?: string): TomlSection[] {
   return sections;
 }
 
-function codexHookSourcePath(file: string): string {
-  // Resolve a linked home folder, but retain a linked config.toml/hooks.json file's own name.
-  try { return nodePath.join(fs.realpathSync.native(nodePath.dirname(file)), nodePath.basename(file)); }
-  catch { return file; } // The folder may not exist yet, including with an injected filesystem.
+function codexHookSourcePaths(file: string): string[] {
+  // Only our existing activity hooks get compatibility aliases; no person's hook or plugin is approved here.
+  const sources = new Set([file]);
+  try { sources.add(nodePath.join(fs.realpathSync.native(nodePath.dirname(file)), nodePath.basename(file))); } catch { /* folder may not exist yet */ }
+  try { sources.add(fs.realpathSync.native(file)); } catch { /* file may not exist yet */ }
+  return [...sources];
 }
 
 /** A hooks.json document as Codex reads it: `hooks` maps each event to matcher groups, each with a `hooks` list. */
@@ -2564,9 +2891,11 @@ function upsertCodexHookDisabled(content: string, key: string): string {
   const lines = content.split("\n");
   const at = findTomlTable(lines, path);
   if (at < 0) return tomlDefines(content, path) ? content : `${content.replace(/\n*$/, "")}\n\n${header}\nenabled = false\n`;
+  const topLevel = lineStartsAtDocumentLevel(content);
   let end = lines.length;
-  for (let i = at + 1; i < lines.length; i++) if (lines[i]!.trim().startsWith("[")) { end = i; break; }
-  const enabledAt = lines.findIndex((line, i) => i > at && i < end && /^\s*enabled\s*=/.test(line));
+  for (let i = at + 1; i < lines.length; i++) if (topLevel[i] && lines[i]!.trim().startsWith("[")) { end = i; break; }
+  const enabledAt = lines.findIndex((line, i) => i > at && i < end && topLevel[i]
+    && /^(?:enabled|"enabled"|'enabled')\s*=/.test(line.trim()));
   if (enabledAt >= 0) lines[enabledAt] = "enabled = false";
   else lines.splice(at + 1, 0, "enabled = false");
   return lines.join("\n");
@@ -2579,7 +2908,7 @@ function rekeyCodexHookState(state: CodexHookState, prefix: string, newIndexOf: 
     const tail = key.startsWith(prefix) ? /^(\d+):(\d+)$/.exec(key.slice(prefix.length)) : null;
     if (!tail) { next[key] = value; continue; }
     const index = newIndexOf(Number(tail[1]));
-    if (index !== null) next[`${prefix}${index}:${tail[2]}`] = value;
+    if (index !== null) next[index === Number(tail[1]) ? key : `${prefix}${index}:${tail[2]}`] = value;
   }
   return next;
 }
@@ -2601,6 +2930,7 @@ function rekeyCodexHookStateText(content: string, prefix: string, newIndexOf: (i
       if (tail) {
         const index = newIndexOf(Number(tail[1]));
         if (index === null) { dropping = true; continue; }
+        if (index === Number(tail[1])) { out.push(line); continue; }
         out.push(`[hooks.state.${JSON.stringify(`${prefix}${index}:${tail[2]}`)}]`);
         continue;
       }
@@ -3050,6 +3380,69 @@ function findCodexDescendantPids(
 
   visit(parentPid);
   return matches;
+}
+
+/** #3385: the version folders Codex keeps for openrig-core in `cacheRoot` other than `version`: none when there's no cache
+ *  yet, null when the folder can't be read. */
+function otherCoreVersions(cacheRoot: string, version: string): string[] | null {
+  try {
+    return fs.readdirSync(cacheRoot, { withFileTypes: true })
+      .filter((entry) => (entry.isDirectory() || entry.isSymbolicLink()) && entry.name !== version && !entry.name.startsWith("."))
+      .map((entry) => entry.name).sort();
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
+  }
+}
+
+function realPathOf(path: string): string {
+  try { return fs.realpathSync.native(nodePath.resolve(path)); } catch { return nodePath.resolve(path); }
+}
+
+/** #3385: whether a pane's own process, or any process below it, is a Codex (by its OS name, or a `codex` argv token). A
+ *  zombie isn't. */
+function paneCodexProcesses(rows: CodexProcess[], panePid: number): CodexProcess[] {
+  const children = new Map<number, CodexProcess[]>();
+  for (const row of rows) {
+    const siblings = children.get(row.ppid);
+    if (siblings) siblings.push(row); else children.set(row.ppid, [row]);
+  }
+  const seen = new Set<number>();
+  const found: CodexProcess[] = [];
+  const queue = rows.filter((row) => row.pid === panePid);
+  while (queue.length > 0) {
+    const row = queue.shift()!;
+    if (seen.has(row.pid)) continue;
+    seen.add(row.pid);
+    if (row.state !== "Z" && (row.executableName === "codex" || commandLooksLikeCodex(row.command))) found.push(row);
+    queue.push(...(children.get(row.pid) ?? []));
+  }
+  return found;
+}
+
+/** Only the two home variables leave the transient OS capture; credentials and other environment values do not. */
+async function readRunningCodexHomes(pids: number[]): Promise<ReadonlyMap<number, string>> {
+  const homes = new Map<number, string>();
+  for (const [pid, launch] of await readNativeProcessLaunches(pids)) {
+    const home = launch.env.CODEX_HOME ?? (launch.env.HOME ? nodePath.join(launch.env.HOME, ".codex") : undefined);
+    if (home && nodePath.isAbsolute(home)) homes.set(pid, home);
+  }
+  return homes;
+}
+
+/** #3385: why an openrig-core install waits in a Codex home, for the runtime setup report and the start's own result. */
+function corePluginWait(input: { home: string; version: string; installed: string[] | null; running: string[]; unknown: string[]; unlisted?: true }): string {
+  const installed = input.installed?.length ? `${CODEX_CORE_PLUGIN} ${input.installed.join(", ")}` : `the ${CODEX_CORE_PLUGIN} version installed there`;
+  const parts = [`${CODEX_CORE_PLUGIN} ${input.version} waits to install in ${input.home}: replacing ${installed} under a running Codex turns off its hooks (refocus and compaction context) until that Codex restarts.`];
+  if (input.running.length > 0) parts.push(`Codex seats running there: ${input.running.join(", ")}.`);
+  if (input.unknown.length > 0) {
+    const one = input.unknown.length === 1;
+    parts.push(`Couldn't tell whether ${input.unknown.join(", ")} ${one ? "is" : "are"} running there, so ${one ? "it counts" : "they count"} as running.`);
+  }
+  if (input.unlisted) parts.push("OpenRig's records of its Codex seats couldn't be read, so a seat may be running there.");
+  parts.push(`Until it installs, Codex seats there, new ones included, start with ${installed}.`
+    + " It installs once none of them is running: rig seat restart <seat> --keep-conversation --reason \"<why>\" on the last one"
+    + " installs it before that seat's Codex starts again, and rig down <rig> then rig up <rig> --existing restarts several together.");
+  return parts.join(" ");
 }
 
 function commandLooksLikeCodex(command: string): boolean {

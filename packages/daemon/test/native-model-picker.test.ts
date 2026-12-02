@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { classifyPaneActivity, SessionTransport } from "../src/domain/session-transport.js";
-import { currentClaudeModelMenu, currentCodexModelPicker } from "../src/domain/native-model-picker.js";
+import { currentClaudeModelMenu, currentCodexModelPicker, isModelPickerHeader } from "../src/domain/native-model-picker.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -101,6 +101,17 @@ describe("an ordinary send never types into an open model picker", () => {
     expect({ ok: sent.result.ok, reason: (sent.result as { reason?: string }).reason, written: sent.written })
       .toEqual({ ok: false, reason: "target_needs_input", written: 0 });
     expect(sent.result).toMatchObject({ sent: false });
+    // It says it's the model picker and to close it; the route that types into a prompt would pick a model here.
+    const header = runtime === "codex" ? currentCodexModelPicker(pane) : currentClaudeModelMenu(pane);
+    const error = (sent.result as { error?: string }).error ?? "";
+    expect(error).toContain("is at an interactive prompt (selection_prompt).");
+    expect(error).toContain(`A model picker is open (${header}): close it (Esc) in that pane, then send again.`);
+    expect(error).not.toContain("--dangerously-interact");
+  });
+
+  it("names only these pickers' headers as a model picker", () => {
+    for (const header of ["Select model", "Select Model and Effort", "Select Reasoning Level for GPT-6.1-Sol"]) expect(isModelPickerHeader(header)).toBe(true);
+    for (const other of ["Select tools", "Select Reasoning Level for", "Do you want to proceed?", "", null, undefined]) expect(isModelPickerHeader(other)).toBe(false);
   });
 
   it.each([
@@ -128,6 +139,25 @@ describe("an ordinary send never types into an open model picker", () => {
     const sent = await send("codex", "• Working (4s • esc to interrupt)\n\n" + codexComposer, "UserPromptSubmit");
     expect(sent.result).toMatchObject({ ok: true });
     expect((sent.result as { warning?: string }).warning).toContain("mid-task");
+    expect(sent.written).toBeGreaterThan(0);
+  });
+});
+
+// Codex asks to run a command outside its sandbox (0.171.0, the 0.7.26 re-walk's dev-build): an Enter there runs the
+// highlighted answer, so an ordinary send must not type into it whichever hook came last.
+describe("an ordinary send never types into Codex's open command approval", () => {
+  const approval = fixture("codex-command-approval-0.171.0.txt");
+  it.each([null, "Stop", "UserPromptSubmit", "SessionStart"] as const)("after %s: refused before any input", async hook => {
+    const sent = await send("codex", approval, hook);
+    expect({ ok: sent.result.ok, reason: (sent.result as { reason?: string }).reason, written: sent.written })
+      .toEqual({ ok: false, reason: "target_needs_input", written: 0 });
+    expect((sent.result as { error?: string }).error ?? "").toContain("is at an interactive prompt (permission_prompt).");
+  });
+
+  it("once answered, a send to its empty composer after a fresh Stop hook delivers as before", async () => {
+    const answered = "✔ You approved codex to run rig whoami --json this\n  time\n\n• Ran rig whoami --json\n\n" + codexComposer;
+    const sent = await send("codex", answered, "Stop");
+    expect(sent.result.ok).toBe(true);
     expect(sent.written).toBeGreaterThan(0);
   });
 });

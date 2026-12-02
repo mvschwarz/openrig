@@ -1,4 +1,5 @@
 import { readClaudePermissionRules } from "../domain/claude-permission-rules.js";
+import { claudeAutoModeForLaunch, readClaudeAutoModeForLaunch } from "../domain/claude-auto-mode.js";
 import { readCodexMemberPermissions } from "../domain/codex-member-permissions.js";
 import { physicalSessionName } from "../domain/session-registry.js";
 // Fork Primitive + Starter Agent Images v0 (PL-016) — daemon HTTP
@@ -30,6 +31,11 @@ import { convergeOp } from "../domain/topology-converge.js";
 import { seatLaunchAdditionPathsForNode } from "../domain/seat-launch-additions.js";
 import type { PodRigInstantiator } from "../domain/rigspec-instantiator.js";
 import { AgentImageError, type AgentImageEntry } from "../domain/agent-images/agent-image-types.js";
+import { RigRepository } from "../domain/rig-repository.js";
+import { isLaunchWrapperRuntime } from "../domain/launch-wrapper.js";
+import { processLimitsToSpec } from "../domain/process-limits.js";
+import { resolveSeatEffort } from "../domain/seat-effort.js";
+import type { Node } from "../domain/types.js";
 
 interface PruneBody {
   dryRun?: boolean;
@@ -217,9 +223,21 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       }, 404);
     }
 
+    // The rest of the source's stored launch settings, parsed as `rig export` reads them, from the source node alone so
+    // another seat in its rig can't fail the fork: without them the successor launches on its agent spec's effort,
+    // advisor and MCP choice, unwrapped, unlimited and without the seat's env.
+    let launchSettings: Node | undefined;
+    try { launchSettings = new RigRepository(db).getNode(source.nodeId); }
+    catch (error) { return c.json({ error: "launch_settings_unavailable", message: (error as Error).message }, 409); }
+    // The effort the source runs at: its own `rig seat set-effort` choice, else its authored effort.
+    const effort = launchSettings ? resolveSeatEffort(launchSettings).effective : null;
+
     let sourceRules: ReturnType<typeof readClaudePermissionRules>;
     try { sourceRules = source.runtime === "claude-code" ? readClaudePermissionRules(db, source.nodeId) : undefined; }
     catch (error) { return c.json({ error: "permission_rules_unavailable", message: (error as Error).message }, 409); }
+    // A source block that can't be read is left out of the fork and named in the response.
+    const { block: sourceAutoMode, warning: autoModeWarning } = claudeAutoModeForLaunch(
+      source.runtime === "claude-code" ? readClaudeAutoModeForLaunch(db, source.nodeId) : undefined);
     let sourceEnvelope: ReturnType<typeof readCodexMemberPermissions>;
     try { sourceEnvelope = source.runtime === "codex" ? readCodexMemberPermissions(db, source.nodeId) : undefined; }
     catch (error) { return c.json({ error: "permission_envelope_unavailable", message: (error as Error).message }, 409); }
@@ -284,6 +302,7 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(source.codexConfigProfile ? { codex_config_profile: source.codexConfigProfile } : {}),
       ...(source.permissionPolicy ? { permission_policy: source.permissionPolicy } : {}),
       ...(sourceRules === undefined ? {} : { claude_permissions: sourceRules }),
+      ...(sourceAutoMode === undefined ? {} : { claude_auto_mode: sourceAutoMode }),
       // The source's current envelope, as an independent copy on the new member.
       ...(sourceEnvelope === undefined ? {} : { codex_permissions: sourceEnvelope }),
       // OPR.0.5.6.23 member (b): every node-carried optional rides the fork.
@@ -291,6 +310,16 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
       ...(source.role ? { role: source.role } : {}),
       ...(source.restorePolicy ? { restore_policy: source.restorePolicy } : {}),
       ...(source.label ? { label: source.label } : {}),
+      ...(effort ? { effort } : {}),
+      ...(launchSettings?.advisor ? { advisor: launchSettings.advisor } : {}),
+      ...(source.runtime === "claude-code" && launchSettings?.claudeMcp ? { claude_mcp: launchSettings.claudeMcp } : {}),
+      ...(isLaunchWrapperRuntime(source.runtime) && launchSettings?.launchWrapper?.length
+        ? { launch_wrapper: [...launchSettings.launchWrapper] } : {}),
+      // An unreadable stored limit has no processLimits here; as in the export, it is left out and named (below).
+      ...(launchSettings?.processLimits ? { process_limits: processLimitsToSpec(launchSettings.processLimits) } : {}),
+      ...(source.runtime === "claude-code" && launchSettings?.statuslineThrottle
+        ? { statusline_throttle: launchSettings.statuslineThrottle } : {}),
+      ...(launchSettings?.env ? { env: { ...launchSettings.env } } : {}),
       session_source: sessionSource,
     };
 
@@ -324,7 +353,10 @@ export function agentImagesRoutes(deps: AgentImageRoutesDeps): Hono {
     const { launchAdditions: carry, ...result } = outcome.result;
     return c.json({ ok: true, result, ...(keptImage ? { image: keptImage } : {}),
       ...(carry ? { launchAdditions: carry.status } : {}),
-      ...(carry?.omitted.length ? { launchAdditionsNote: `launch additions left out of the fork: ${carry.omitted.join("; ")}` } : {}) }, 201);
+      ...(carry?.omitted.length ? { launchAdditionsNote: `launch additions left out of the fork: ${carry.omitted.join("; ")}` } : {}),
+      ...(autoModeWarning ? { claudeAutoModeNote: `claude_auto_mode left out of the fork: ${autoModeWarning}` } : {}),
+      ...(launchSettings?.processLimitsError
+        ? { processLimitsNote: `process_limits left out of the fork: ${launchSettings.processLimitsError}` } : {}) }, 201);
   });
 
   router.post("/prune", async (c) => {

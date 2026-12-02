@@ -1,8 +1,10 @@
+import { claudeAutoModeStatus, type ClaudeAutoModeStatus } from "./claude-auto-mode.js";
 import type { ClaudeCompactionEnforcer, ObservedCompaction } from "./claude-compaction-enforcer.js";
 import path from "node:path";
 import { TerminalPolicyStore } from "./terminal-policy.js";
 import type { RigRepository } from "./rig-repository.js";
-import { deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import { attachTerminalActivityAndWork, deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
+import type { SeatActivityService } from "./seat-activity-service.js";
 import { parseSessionName } from "./session-name.js";
 import { recordedRunner, sessionCommunityRunnerSelect } from "./session-registry.js";
 import type { NodeInventoryEntry, SeatIdentityVerdict } from "./types.js";
@@ -20,6 +22,7 @@ import { readNodeStartupSnapshot, seatGuidanceFile } from "./restore-guidance.js
 const SEAT_LOOKUP_GUIDANCE = "List seats with: rig ps --nodes";
 
 export interface SeatStatus {
+  inputRoute?: "typed" | "native";
   /** Latest bounded observation across actors, not aggregate pending state or proof a guard ran.
    * Completion applies only to the displayed actor; other actors' pending state is unknown. */
   permission_stop?: PermissionStopStatus;
@@ -40,8 +43,25 @@ export interface SeatStatus {
   permissions_to: string | null;
   /** Whether the seat's newest session was launched as a community runner, the kind that submits permission requests. */
   runner: boolean;
+  /** #4003: `launched` when OpenRig launched the seat's newest session; `claimed` when it adopted one it didn't launch, which
+   *  stop, restart and clean refuse; null with no session or an unreadable record. */
+  origin: "launched" | "claimed" | null;
   current_occupant: string | null;
+  /** The session record's own status. A pane OpenRig can't confirm as the seat's runtime (a bare shell) keeps it
+   *  `running`; `lifecycle_state` says how the seat reads. */
   session_status: string | null;
+  /** The same capture-free activity projection served by rig ps --nodes. */
+  activityState?: NodeInventoryEntry["activityState"];
+  /** A seat attached from an outside program (`rig attach`): its liveness is unknown to OpenRig, and its own newest queue
+   *  action is the only evidence (node-inventory's externalAttachment). */
+  external_attachment?: NonNullable<NodeInventoryEntry["externalAttachment"]>;
+  standby_stopped?: true;
+  /** The seat's state as `rig ps --nodes` shows it (node-inventory's lifecycleState): `attention_required`, never
+   *  `running`, while startup needs attention or the pane's process identity down-ranks it. */
+  lifecycle_state: NodeInventoryEntry["lifecycleState"];
+  /** Beside the lifecycle, as `rig ps --nodes` reads it (node-inventory's agentLiveness): the current identity check saw a
+   *  shell in the pane's foreground and didn't verify the seat's agent. Absent otherwise. */
+  agent_liveness?: NonNullable<NodeInventoryEntry["agentLiveness"]>;
   session_reason: SeatIdentityVerdict["reason"];
   startup_status: NodeInventoryEntry["startupStatus"];
   occupant_lifecycle: NodeInventoryEntry["occupantLifecycle"];
@@ -74,6 +94,8 @@ export interface SeatStatus {
     effective?: ResolvedSeatPermission;
     /** The planned account for the next fresh managed launch (permission-account.ts); absent when it can't be read. */
     account?: PermissionAccount;
+    /** A Claude seat's autoMode block, saved against the last launch's; absent when neither has one. */
+    claudeAutoMode?: ClaudeAutoModeStatus;
   };
 }
 
@@ -91,10 +113,12 @@ export class SeatStatusService {
   private env: NodeJS.ProcessEnv;
   private compactionEnforcer?: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "observedCompaction" | "getOwedRestore">;
   private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode">;
+  private seatActivity?: SeatActivityService;
 
   constructor(deps: { rigRepo: RigRepository; env?: NodeJS.ProcessEnv; compactionEnforcer?: SeatStatusService["compactionEnforcer"];
-    activityStore?: SeatStatusService["activityStore"] }) {
+    activityStore?: SeatStatusService["activityStore"]; seatActivity?: SeatActivityService }) {
     this.activityStore = deps.activityStore;
+    this.seatActivity = deps.seatActivity;
     this.compactionEnforcer = deps.compactionEnforcer;
     this.rigRepo = deps.rigRepo;
     this.env = deps.env ?? process.env;
@@ -159,7 +183,8 @@ export class SeatStatusService {
   }
 
   private entriesForRig(rigId: string): NodeInventoryEntry[] {
-    return getNodeInventory(this.rigRepo.db, rigId);
+    const entries = getNodeInventory(this.rigRepo.db, rigId);
+    return this.seatActivity ? attachTerminalActivityAndWork(entries, { db: this.rigRepo.db, seatActivity: this.seatActivity }) : entries;
   }
 
   private projectStatus(seatRef: string, entry: NodeInventoryEntry): SeatStatus {
@@ -168,6 +193,7 @@ export class SeatStatusService {
       ...this.compactionStatus(entry),
       ...this.refocusStatus(entry),
       seat_ref: seatRef,
+      inputRoute: this.rigRepo.getNodeInputRoute(entry.nodeId),
       rig_id: entry.rigId,
       rig_name: entry.rigName,
       logical_id: entry.logicalId,
@@ -177,8 +203,14 @@ export class SeatStatusService {
       launch_cwd: entry.cwd,
       permissions_to: this.rigRepo.getNodePermissionsTo(entry.nodeId),
       runner: this.launchedAsRunner(entry.nodeId),
+      origin: this.sessionOrigin(entry.nodeId),
       current_occupant: entry.canonicalSessionName,
       session_status: entry.sessionStatus,
+      ...(entry.externalAttachment ? { external_attachment: entry.externalAttachment } : {}),
+      ...(entry.standbyStopped ? { standby_stopped: true as const } : {}),
+      lifecycle_state: entry.lifecycleState,
+      ...(entry.agentLiveness ? { agent_liveness: entry.agentLiveness } : {}),
+      ...(entry.activityState !== undefined ? { activityState: entry.activityState } : {}),
       session_reason: entry.identityVerdict?.reason ?? null,
       startup_status: entry.startupStatus,
       occupant_lifecycle: entry.occupantLifecycle,
@@ -220,9 +252,9 @@ export class SeatStatusService {
     if (!file) return {};
     let session: GuidanceSession | null = null;
     try {
-      const row = db.prepare("SELECT origin, created_at, startup_completed_at FROM sessions WHERE node_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      const row = db.prepare("SELECT origin, created_at, startup_completed_at FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
         .get(entry.nodeId) as { origin: string; created_at: string | null; startup_completed_at: string | null } | undefined;
-      if (row) session = { origin: row.origin === "claimed" ? "claimed" : "launched", createdAt: row.created_at, startupCompletedAt: row.startup_completed_at };
+      if (row && (row.origin === "claimed" || row.origin === "launched")) session = { origin: row.origin, createdAt: row.created_at, startupCompletedAt: row.startup_completed_at };
     } catch { /* no session to place the blocks against: they read unknown */ }
     return { guidance: readGuidanceProjection({ db, file, runtime: entry.runtime, session }) };
   }
@@ -233,6 +265,16 @@ export class SeatStatusService {
     enforcer.recoverSeat({ sessionName: session, cwd: entry.cwd, runtime: entry.runtime });
     const observed = enforcer.observedCompaction(session);
     return observed ? { compaction: { ...observed, owedRestore: enforcer.getOwedRestore(session) } } : {};
+  }
+
+  /** #4003: whether OpenRig launched the seat's newest session, or adopted one it didn't launch (stop, restart and clean
+   *  refuse those); null with no session, or when the record can't be read. */
+  private sessionOrigin(nodeId: string): "launched" | "claimed" | null {
+    try {
+      const row = this.rigRepo.db.prepare("SELECT origin FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+        .get(nodeId) as { origin: string | null } | undefined;
+      return row?.origin === "claimed" || row?.origin === "launched" ? row.origin : null;
+    } catch { return null; }
   }
 
   private launchedAsRunner(nodeId: string): boolean {
@@ -275,14 +317,24 @@ export class SeatStatusService {
 
   private permissionStatus(nodeId: string, runtime: string | null | undefined, seat: string): SeatStatus["permissions"] {
     const lastLaunchArguments = new AppliedLaunchObservationStore(this.rigRepo.db).readCurrent(nodeId);
-    try {
-      const store = new NativePermissionStore(this.rigRepo.db);
-      const desired = store.read(nodeId);
-      const effective = runtime ? store.resolve(nodeId, runtime) : undefined;
-      const account = planPermissionAccount(this.rigRepo.db, nodeId, seat, runtime ?? null);
-      return { selectionState: desired ? "explicit" : "inherit", desired, lastLaunchArguments, nativeEffect: "unverified", ...(effective ? { effective } : {}), account };
-    } catch (error) {
-      return { selectionState: "unknown", desired: null, lastLaunchArguments, nativeEffect: "unverified", error: (error as Error).message };
-    }
+    // Without a plan, whether the next launch is in auto mode is unknown, not false.
+    const autoModeStatus = (account?: PermissionAccount) => {
+      const status = runtime === "claude-code" ? claudeAutoModeStatus(this.rigRepo.db, nodeId, lastLaunchArguments?.claudeAutoMode,
+        account ? /--permission-mode auto\b/.test(account.nativeArgument ?? "") : undefined) : undefined;
+      return status ? { claudeAutoMode: status } : {};
+    };
+    // Each fact is read on its own, so one that can't be read doesn't hide the others.
+    const store = new NativePermissionStore(this.rigRepo.db);
+    let desired: ReturnType<NativePermissionStore["read"]> | undefined;
+    let effective: ReturnType<NativePermissionStore["resolve"]> | undefined;
+    let account: PermissionAccount | undefined;
+    const errors: string[] = [];
+    try { desired = store.read(nodeId); } catch (error) { errors.push((error as Error).message); }
+    try { if (runtime) effective = store.resolve(nodeId, runtime); } catch (error) { errors.push((error as Error).message); }
+    try { account = planPermissionAccount(this.rigRepo.db, nodeId, seat, runtime ?? null); } catch (error) { errors.push((error as Error).message); }
+    return { selectionState: desired === undefined ? "unknown" : desired ? "explicit" : "inherit", desired: desired ?? null, lastLaunchArguments,
+      nativeEffect: "unverified", ...(effective ? { effective } : {}), ...(account ? { account } : {}),
+      ...(errors.length ? { error: errors.join("; ") } : {}), ...autoModeStatus(account) };
   }
+
 }

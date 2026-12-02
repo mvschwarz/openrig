@@ -32,6 +32,8 @@ interface ForkResponse {
   /** OPR.0.7.0.9: whether the source seat's launch additions were carried into the fork, and why not if they weren't. */
   launchAdditions?: "carried" | "partial" | "not_carried";
   launchAdditionsNote?: string;
+  claudeAutoModeNote?: string;
+  processLimitsNote?: string;
 }
 
 export function forkCommand(depsOverride?: StatusDeps): Command {
@@ -67,7 +69,7 @@ Examples:
           clientFactory: (url: string) => new DaemonClient(url),
         };
         const status = await getDaemonStatus(deps.lifecycleDeps);
-        if (!daemonStatusGuard(status)) return;
+        if (!daemonStatusGuard(status, { json: opts.json })) return;
         const client = deps.clientFactory(getDaemonUrl(status));
         const resolution = await resolveRigHandle(client, opts.rig);
         if (resolution.kind === "ambiguous") {
@@ -119,6 +121,8 @@ Examples:
         if (data.launchAdditions === "carried") console.log("  Launch additions: carried from the source seat");
         if (data.launchAdditions === "partial") console.log("  Launch additions: partly carried from the source seat");
         if (data.launchAdditionsNote) console.log(`  Warning: ${data.launchAdditionsNote}`);
+        if (data.claudeAutoModeNote) console.log(`  Warning: ${data.claudeAutoModeNote}`);
+        if (data.processLimitsNote) console.log(`  Warning: ${data.processLimitsNote}`);
         if (data.image) {
           console.log(`  Kept image: ${data.image.name} v${data.image.version} (pinned, protected from prune)`);
         } else {

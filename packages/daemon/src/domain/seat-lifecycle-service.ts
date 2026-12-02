@@ -1,21 +1,29 @@
-import { communityHarnessOf } from "./built-in-runtimes.js";
+import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
+import { validateStatuslineThrottle } from "./claude-statusline-throttle.js";
+import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import { readClaudePermissionRules, validateClaudePermissionRules } from "./claude-permission-rules.js";
-import { clearCodexMemberPermissions, readCodexMemberPermissions, validateCodexMemberPermissions, type CodexProfileObserver } from "./codex-member-permissions.js";
+import { claudeAutoModeAdvisories, readClaudeAutoMode, validateClaudeAutoMode } from "./claude-auto-mode.js";
+import { clearCodexMemberPermissions, codexRigReach, codexRigReachWarning, readCodexMemberPermissions, validateCodexMemberPermissions, type CodexProfileObserver } from "./codex-member-permissions.js";
+import { seatRigReachPaths } from "./seat-launch-environment.js";
 import { parseTerminalPolicy, TerminalPolicyRefusal, TerminalPolicyStore, type TerminalAction } from "./terminal-policy.js";
-import type { NativeProcessLister } from "./native-process-lineage.js";
+import { verifyPaneEmptyShell, type NativeProcessLister } from "./native-process-lineage.js";
 import type { CurrentModelReader } from "./model-divergence/current-model-reader.js";
 import type Database from "better-sqlite3";
+import { clearStartupTextOverride, editSavedStartupText, inspectSavedStartupText, type StartupTextLayer } from "./seat-startup-text.js";
 import type { RigRepository } from "./rig-repository.js";
+import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
-import type { TmuxAdapter, SessionProbe, StopPhase } from "../adapters/tmux.js";
+import { probeShowsNoServer, problemText, type TmuxAdapter, type SessionProbe, type StopPhase, type SeatProcessLimitsNotice,
+  type SeatProcessLimitsProblem } from "../adapters/tmux.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { EFFORT_SHAPE, piThinkingValue } from "../adapters/pi-runner-protocol.js";
 import type { NodeInventoryEntry, PersistedEvent } from "./types.js";
 import { deriveCanonicalFromEntry, getNodeInventory } from "./node-inventory.js";
 import { deriveSessionName, parseSessionName } from "./session-name.js";
 import type { NodeLauncher } from "./node-launcher.js";
-import type { PendingStartupContext, StartupOrchestrator } from "./startup-orchestrator.js";
+import { getLatestStartupFailedEvent, type PendingStartupContext, type StartupOrchestrator } from "./startup-orchestrator.js";
 import type { RuntimeAdapter, ResolvedStartupFile } from "./runtime-adapter.js";
 import type { ProjectionEntry, ProjectionPlan } from "./projection-planner.js";
 import type { StartupAction } from "./types.js";
@@ -24,8 +32,9 @@ import { reanchorBuiltinStartupFile, reanchorShippedProjectionEntry, withContext
 import type { OccupantInvalidator } from "./occupant-invalidator.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { observeSolePane } from "./pane-binding-observation.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { NativePermissionStore } from "./native-permission-store.js";
+import { preferenceHoldsLifecycle } from "./seat-delivery-guard.js";
 import { validateNativePermissionSelection, unresolvedClaudePermissionModes } from "./native-permission-selection.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -37,8 +46,9 @@ import { planCwdPreparation } from "./seat-cwd-preparation.js";
 import { resolvePermissionPolicyAttachment, validatePermissionPolicyRef } from "./permission-policy/policy-ref.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import type { PaneCutoverTiming } from "./pane-cutover.js";
+import { terminatePaneInPlace } from "./pane-cutover.js";
 import {
-  effortPrecedence, emittedEffortFromArgv, readNativeEffort, resolveSeatEffort, unknownLevelWarning,
+  effortPrecedence, emittedEffortFromArgv, readNativeEffort, readSeatEffort, resolveSeatEffort, unknownLevelWarning,
   type EffortResolution, type NativeEffortObservation,
 } from "./seat-effort.js";
 import {
@@ -51,12 +61,14 @@ import {
   type InPlaceRestartReport, type InPlaceRestartTarget, type InPlaceVerifyResult,
 } from "./seat-restart-in-place.js";
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
-import { sessionCommunityHarnessSelect } from "./session-registry.js";
+import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
 import { seatLaunchAdditionsReport } from "./seat-launch-additions.js";
 import { seatSkillPaths } from "./seat-skill-storage.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
-import { recordedProcessStillRunning } from "./reconciler.js";
-import { readProcessTable, type ProcessTableRow } from "./process-table.js";
+import { recordedProcessEnded, recordedProcessStillRunning } from "./reconciler.js";
+import { readProcessTable, readProcessTableCensusNow, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
+import { applySelectedHome, readRuntimeHomeState, recordRuntimeHome, revertSelectedHome, RECORDABLE_HOME_RUNTIMES, type RecordRuntimeHomeResult, type RuntimeHomeRecordRef,
+  type RuntimeHomeState, type SelectedHomePlan } from "./seat-runtime-home-record.js";
 
 /**
  * S5 (OPR.0.5.4.7) — the seat-lifecycle verb surface: set-model, single-seat stop,
@@ -114,8 +126,14 @@ export interface SeatLifecycleDeps {
   listProcesses?: NativeProcessLister;
   /** The OS process table, read before reopening a released seat's tmux server; injectable for tests. */
   readProcesses?: () => Promise<ProcessTableRow[]>;
+  /** A census begun now, with the pids hidden from this user, read before reopening a detached seat's server; injectable for tests. */
+  readProcessCensus?: () => Promise<ProcessTableCensus>;
   nodeLauncher?: NodeLauncher;
   startupOrchestrator?: StartupOrchestrator;
+  inspectStartupActions?: (rigId: string, nodeId: string) => Promise<import("./types.js").StartupAction[] | null>;
+  /** Arms the seat's continuity notice (its `managed-compaction` or `apprentice-handover` jobs) for the occupant a fresh launch just
+   *  started, reconciled by the seat's stable address. Resolves to a warning to report, or null. A failure never fails the launch. */
+  armContinuity?: (rigId: string, nodeId: string) => Promise<string | null>;
   runtimeAdapters?: Record<string, RuntimeAdapter>;
   occupantInvalidator?: OccupantInvalidator;
   activityOracle?: { declareOccupantSwap(nodeId: string, generation: string): void; getSeatState?(nodeId: string): ArbitratedSeatState | null };
@@ -147,9 +165,12 @@ export interface SeatRefusal {
     | "seat_ref_required"
     | "seat_not_found"
     | "seat_ambiguous"
+    | "seat_name_shared"
     | "missing_model"
     | "missing_cwd"
     | "invalid_cwd"
+    | "invalid_expectation"
+    | "cwd_baseline_changed"
     | "cwd_check_failed"
     | "cwd_persistence_failed"
     | "cwd_configuration_changed"
@@ -186,11 +207,20 @@ export interface SeatRefusal {
     | "selection_changed"
     | "stop_uncertain"
     | "missing_permissions_to"
+    | "invalid_statusline_throttle"
+    | "statusline_throttle_unsupported_runtime"
+    | "statusline_throttle_unavailable"
+    /** #3253: an explicit fresh launch whose process limit can't be applied, refused before anything is stopped. */
+    | ProcessLimitsCode
+    | "runtime_home_unsupported"
     | "permissions_to_not_a_person"
     | "permissions_to_unavailable";
   message: string;
   guidance?: string;
   matches?: Array<{ rig_name: string; logical_id: string; current_occupant: string | null }>;
+  /** #3253: with a `process_limits_*` code, whether a retry may succeed, and the limit's problem. */
+  retryable?: boolean;
+  processLimits?: SeatProcessLimitsProblem;
 }
 
 export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | SeatRefusal;
@@ -214,13 +244,15 @@ export type SetPermissionsToResult =
 export type SetCwdResult =
   | { ok: true; seat: SeatDescriptor; from: string | null; to: string; changed: boolean;
       effect: "next_launch"; warnings: string[] }
-  | (SeatRefusal & { warnings?: string[] });
+  | (SeatRefusal & { warnings?: string[]; expected?: { nodeId?: string; cwd?: string }; current?: { nodeId: string; cwd: string | null } });
 
 interface SetCwdInput {
   seatRef: string;
   cwd: string;
   reason: string;
   operator?: string | null;
+  expectedNodeId?: unknown;
+  expectedCwd?: unknown;
 }
 
 export type SetPolicyResult =
@@ -246,6 +278,11 @@ export interface EffortReport {
   summary: string;
 }
 
+/** #3416 (3): the result of `rig seat set-statusline-throttle`. */
+export type SetStatuslineThrottleResult =
+  | { ok: true; seat: SeatDescriptor; from: number | null; to: number | null; changed: boolean; effect: string }
+  | SeatRefusal;
+
 export type SetEffortResult =
   | {
       ok: true;
@@ -270,7 +307,9 @@ export type SetEffortResult =
   | SeatRefusal;
 
 export type StopSeatResult =
-  | { ok: true; seat: SeatDescriptor; sessionName: string; sessionId: string; paneOnly?: boolean }
+  | { ok: true; seat: SeatDescriptor; sessionName: string; sessionId: string; paneOnly?: boolean;
+    /** #2940: a keep_alive seat whose session was already gone; the stop is recorded so it stays down. */
+    alreadyDown?: true; message?: string }
   | (SeatRefusal & { partialEffect?: boolean; stopPhase?: StopPhase });
 
 /** The narrow identity reviewed before an optional checked stop. */
@@ -288,6 +327,20 @@ function validStopPrecondition(value: unknown): value is StopPrecondition {
 export type CleanSeatResult =
   | { ok: true; seat: SeatDescriptor; actions: { sessionsExited: string[]; bindingCleared: boolean } }
   | SeatRefusal;
+
+type ProcessLimitsCode = "process_limits_unsupported" | "process_limits_setup" | "process_limits_unverified" | "process_limits_invalid";
+
+/** #3253: a launch refused because the seat's process limit can't be applied. */
+function isProcessLimitsCode(code: string): code is ProcessLimitsCode {
+  return code === "process_limits_unsupported" || code === "process_limits_setup" || code === "process_limits_unverified"
+    || code === "process_limits_invalid";
+}
+
+/** The problem of a plan's warning, as a refused launch returns it. */
+function processLimitsProblem(notice: SeatProcessLimitsNotice): SeatProcessLimitsProblem {
+  const { state: _state, retryable: _retryable, ...problem } = notice;
+  return problem;
+}
 
 export type LaunchFreshResult =
   | {
@@ -312,11 +365,15 @@ export type LaunchFreshResult =
       warnings?: string[];
     });
 
+const UNSTARTED_SHELL_REPLACED = "The seat's pane holds only a shell (its harness never started or returned to the shell), "
+  + "so a fresh launch replaces it without --stop.";
+
 interface LatestSessionRow {
   id: string;
   session_name: string;
   status: string;
   origin: string;
+  created_at?: string | null;
   community_harness?: string | null;
 }
 
@@ -337,14 +394,17 @@ export interface ParsedStartupContext {
 
 export class SeatLifecycleService {
   private readonly db: Database.Database;
+  private readonly inspectStartupActions: SeatLifecycleDeps["inspectStartupActions"];
   private readonly rigRepo: RigRepository;
   private readonly sessionRegistry: SessionRegistry;
   private readonly eventBus: EventBus;
   private readonly tmuxAdapter: TmuxAdapter;
   private readonly listProcesses?: NativeProcessLister;
   private readonly readProcesses: () => Promise<ProcessTableRow[]>;
+  private readonly readProcessCensus: () => Promise<ProcessTableCensus>;
   private readonly nodeLauncher: NodeLauncher | null;
   private readonly startupOrchestrator: StartupOrchestrator | null;
+  private readonly armContinuity: SeatLifecycleDeps["armContinuity"] | null;
   private readonly runtimeAdapters: Record<string, RuntimeAdapter>;
   private readonly occupantInvalidator: OccupantInvalidator | null;
   private readonly activityOracle: SeatLifecycleDeps["activityOracle"] | null;
@@ -360,14 +420,17 @@ export class SeatLifecycleService {
     if (deps.db !== deps.sessionRegistry.db) throw new Error("SeatLifecycleService: sessionRegistry must share the same db handle");
     if (deps.db !== deps.eventBus.db) throw new Error("SeatLifecycleService: eventBus must share the same db handle");
     this.db = deps.db;
+    this.inspectStartupActions = deps.inspectStartupActions;
     this.rigRepo = deps.rigRepo;
     this.sessionRegistry = deps.sessionRegistry;
     this.eventBus = deps.eventBus;
     this.tmuxAdapter = deps.tmuxAdapter;
     this.listProcesses = deps.listProcesses;
     this.readProcesses = deps.readProcesses ?? readProcessTable;
+    this.readProcessCensus = deps.readProcessCensus ?? readProcessTableCensusNow;
     this.nodeLauncher = deps.nodeLauncher ?? null;
     this.startupOrchestrator = deps.startupOrchestrator ?? null;
+    this.armContinuity = deps.armContinuity ?? null;
     this.runtimeAdapters = deps.runtimeAdapters ?? {};
     this.occupantInvalidator = deps.occupantInvalidator ?? null;
     this.activityOracle = deps.activityOracle ?? null;
@@ -419,6 +482,29 @@ export class SeatLifecycleService {
     } catch (error) {
       return { ok: false as const, code: "terminal_policy_unavailable" as const, message: (error as Error).message };
     }
+  }
+
+  /** Settings suggestions and the seat's saved choices. This read never starts or interrogates a runtime. */
+  modelCatalog(target: SeatSettingTarget) {
+    const resolved = this.resolveSettingTarget(target);
+    if ("code" in resolved) return resolved;
+    const { runtime, model } = resolved.entry;
+    const seat = this.describe(resolved);
+    const saved = { model: model ?? null, effort: readSeatEffort(this.db, seat.nodeId) };
+    const preset = isCommunityHarnessRuntime(runtime) ? loadCommunityHarnessPreset(runtime) : undefined;
+    const declaration = preset?.ok ? preset.preset.modelCatalog : undefined;
+    if (!declaration) {
+      const diagnostic = preset?.ok ? preset.modelCatalogDiagnostic : preset?.diagnostic;
+      return { ok: true as const, seat, runtime, saved,
+        catalog: { status: "unavailable" as const, ...(diagnostic ?? { reason: "No supported local catalog for this seat's runtime." }) } };
+    }
+    const observedAt = new Date().toISOString();
+    const { runtimeVersion } = declaration;
+    const models = declaration.models.map(entry => ({
+      ...entry, source: "community-harness-preset" as const, observedAt,
+      ...(runtimeVersion === undefined ? {} : { runtimeVersion }),
+    }));
+    return { ok: true as const, seat, runtime, saved, catalog: { status: "available" as const, models } };
   }
 
   async setModel(input: SeatSettingTarget & { model: string; reason: string; operator?: string | null }): Promise<SetModelResult> {
@@ -532,12 +618,54 @@ export class SeatLifecycleService {
     if (to === path.parse(to).root) {
       return { ok: false, code: "invalid_cwd", message: "Choose a project directory, not a filesystem root, for managed startup files." };
     }
+    let expectedNodeId: string | undefined;
+    if (input.expectedNodeId !== undefined) {
+      if (typeof input.expectedNodeId !== "string" || !input.expectedNodeId.length || /\s/.test(input.expectedNodeId) || input.expectedNodeId.includes("\0")) {
+        return { ok: false, code: "invalid_expectation", message: "expectedNodeId must be a nonempty node id without whitespace." };
+      }
+      expectedNodeId = input.expectedNodeId;
+    }
+    let expectedCwd: string | undefined;
+    if (input.expectedCwd !== undefined) {
+      if (typeof input.expectedCwd !== "string" || !input.expectedCwd.trim() || !path.isAbsolute(input.expectedCwd) || input.expectedCwd.includes("\0")) {
+        return { ok: false, code: "invalid_expectation", message: "expectedCwd must be an absolute working directory on the daemon's host." };
+      }
+      expectedCwd = input.expectedCwd;
+    }
     const resolved = this.resolveSeat(input.seatRef);
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const node = this.rigRepo.getRig(seat.rigId)?.nodes.find(candidate => candidate.id === seat.nodeId);
     if (!node) return { ok: false, code: "seat_not_found", message: "The seat no longer exists.", guidance: SEAT_LOOKUP_GUIDANCE };
     const from = node.cwd;
+    if (expectedNodeId !== undefined || expectedCwd !== undefined) {
+      const canonical = (dir: string): string => {
+        const resolvedPath = path.resolve(dir);
+        try { return fs.realpathSync(resolvedPath); } catch { return resolvedPath; }
+      };
+      const nodeMismatch = expectedNodeId !== undefined && node.id !== expectedNodeId;
+      const cwdMismatch = expectedCwd !== undefined && (
+        from === null || !path.isAbsolute(from) || canonical(from) !== canonical(expectedCwd)
+      );
+      if (nodeMismatch || cwdMismatch) {
+        const detail = nodeMismatch && cwdMismatch
+          ? `node id and saved working directory changed since you inspected it (expected node ${expectedNodeId} and cwd ${expectedCwd}; currently node ${node.id} and cwd ${from ?? "none"})`
+          : nodeMismatch
+            ? `node id changed since you inspected it (expected ${expectedNodeId}, currently ${node.id})`
+            : `saved working directory changed since you inspected it (expected ${expectedCwd}, currently ${from ?? "none"})`;
+        return {
+          ok: false,
+          code: "cwd_baseline_changed",
+          message: `The seat's ${detail}; no directory was created and the cwd was not changed.`,
+          guidance: `Re-inspect the seat with: rig ps --nodes --full --json or rig seat status ${input.seatRef}`,
+          expected: {
+            ...(expectedNodeId !== undefined ? { nodeId: expectedNodeId } : {}),
+            ...(expectedCwd !== undefined ? { cwd: expectedCwd } : {}),
+          },
+          current: { nodeId: node.id, cwd: from },
+        };
+      }
+    }
     try {
       fs.mkdirSync(to, { recursive: true });
       to = fs.realpathSync(to);
@@ -551,7 +679,7 @@ export class SeatLifecycleService {
       return { ok: false, code: "startup_context_runtime_mismatch", message: "The saved startup context belongs to a different runtime." };
     }
     // Resolved as launch resolves it, so a recorded community harness finds its adapter too.
-    const adapter = seatAdapter(this.runtimeAdapters, node.runtime, this.latestSession(node.id)?.community_harness);
+    const adapter = seatAdapter(this.runtimeAdapters, node.runtime, seatRecordedCommunityHarness(this.db, node.id));
     if (!adapter) return { ok: false, code: "runtime_adapter_missing", message: "The configured runtime adapter is unavailable." };
 
     const warnings: string[] = [];
@@ -620,6 +748,52 @@ export class SeatLifecycleService {
     return { ok: true, seat, from, to, changed, effect: "next_launch", warnings };
   }
 
+  /** The runtime home a seat's next launch uses, with the occupant, original conversation and revision a recording is
+   *  made against (rig seat runtime-home). Read only. */
+  runtimeHome(seatRef: string): ({ ok: true; seat: SeatDescriptor } & RuntimeHomeState) | SeatRefusal {
+    const resolved = this.resolveSeat(seatRef);
+    if ("code" in resolved) return resolved;
+    const seat = this.describe(resolved);
+    const runtime = resolved.entry.runtime;
+    if (!runtime || !(RECORDABLE_HOME_RUNTIMES as readonly string[]).includes(runtime)) {
+      return { ok: false, code: "runtime_home_unsupported", message: `A runtime home is reported for Claude Code and Codex seats; this seat runs ${runtime ?? "no runtime"}.` };
+    }
+    return { ok: true, seat, ...readRuntimeHomeState(this.db, this.sessionRegistry, seat.nodeId, runtime as typeof RECORDABLE_HOME_RUNTIMES[number]) };
+  }
+
+  /** Record an operator-selected runtime home for an existing seat's next launch (rig seat record-runtime-home): see
+   *  recordRuntimeHome. Nothing running is changed and nothing is launched. */
+  recordRuntimeHome(input: { seatRef: string; home: unknown; expectedOccupant: unknown; expectedOriginal: unknown; expectedRevision: unknown;
+    operationId: unknown; reason: string; operator?: string | null }): ({ seat: SeatDescriptor } & RecordRuntimeHomeResult) | SeatRefusal {
+    const required = this.requireReason(input.reason);
+    if (required) return required;
+    const resolved = this.resolveSeat(input.seatRef);
+    if ("code" in resolved) return resolved;
+    const seat = this.describe(resolved);
+    return { seat, ...recordRuntimeHome({ db: this.db, sessions: this.sessionRegistry, eventBus: this.eventBus }, {
+      node: { id: seat.nodeId, runtime: resolved.entry.runtime ?? null }, seat, home: input.home,
+      expectedOccupant: input.expectedOccupant, expectedOriginal: input.expectedOriginal, expectedRevision: input.expectedRevision,
+      operationId: input.operationId, reason: input.reason.trim(), operator: input.operator ?? null }) };
+  }
+
+  /** A selected-history resume's bound apply: write the selected original's recorded home back to the seat's slot as a
+   *  new revision for it (applySelectedHome). Null when the records moved since the review. */
+  applySelectedRuntimeHome(input: { nodeId: string; runtime: "claude-code" | "codex"; rigId: string; logicalId: string;
+    plan: Extract<SelectedHomePlan, { kind: "apply" }>; original: string; operationId: string; operator: string | null }): RuntimeHomeRecordRef | null {
+    return applySelectedHome({ db: this.db, sessions: this.sessionRegistry, eventBus: this.eventBus }, {
+      node: { id: input.nodeId, runtime: input.runtime }, seat: { rigId: input.rigId, logicalId: input.logicalId }, plan: input.plan,
+      original: input.original, operationId: input.operationId, operator: input.operator });
+  }
+
+  /** After a selected resume that didn't take, put back the home its apply replaced (revertSelectedHome). Null when
+   *  nothing was put back, such as when a record was made since. */
+  revertSelectedRuntimeHome(input: { nodeId: string; runtime: "claude-code" | "codex"; rigId: string; logicalId: string;
+    applied: RuntimeHomeRecordRef; operator: string | null }): RuntimeHomeRecordRef | null {
+    return revertSelectedHome({ db: this.db, sessions: this.sessionRegistry, eventBus: this.eventBus }, {
+      node: { id: input.nodeId, runtime: input.runtime }, seat: { rigId: input.rigId, logicalId: input.logicalId }, applied: input.applied,
+      operator: input.operator });
+  }
+
   /** OPR.0.7.0.7 — save one seat's effort for its next managed continuation. Like set-model it
    *  validates, writes, and persists an audited event in the same transaction; it never restarts
    *  the seat or touches its peers, model or account. `effort: null` clears the explicit choice. */
@@ -683,6 +857,49 @@ export class SeatLifecycleService {
       emitted: "not_yet", observed: "not_observed", effect,
       ...(unknownLevelWarning(runtime, requested) ? { warning: unknownLevelWarning(runtime, requested) } : {}),
     };
+  }
+
+  /** #3416 (3): save (or, with null, clear) a Claude seat's status line throttle for its next launch, resume or restore.
+   *  Validated and written with an audited event in one transaction; it never restarts the seat. */
+  setStatuslineThrottle(input: SeatSettingTarget & { seconds: number | null; reason: string; operator?: string | null }): SetStatuslineThrottleResult {
+    const required = this.requireReason(input.reason);
+    if (required) return required;
+    if (input.seconds !== null) {
+      try { validateStatuslineThrottle(input.seconds, "--seconds"); }
+      catch (error) { return { ok: false, code: "invalid_statusline_throttle", message: (error as Error).message }; }
+    }
+    const resolved = this.resolveSettingTarget(input);
+    if ("code" in resolved) return resolved;
+    const seat = this.describe(resolved);
+    const runtime = resolved.entry.runtime ?? "unknown";
+    if (runtime !== "claude-code") {
+      return { ok: false, code: "statusline_throttle_unsupported_runtime", message: `Seat "${this.settingTargetLabel(input)}" runs ${runtime}; the status line throttle applies to claude-code seats only.` };
+    }
+    const from = this.rigRepo.getNodeStatuslineThrottle(seat.nodeId);
+    let changed = false;
+    if (from !== input.seconds) {
+      let persisted: PersistedEvent | null = null;
+      let saveError: string | null = null;
+      this.db.transaction(() => {
+        try { changed = this.rigRepo.setNodeStatuslineThrottle(seat.nodeId, input.seconds); }
+        catch (error) { saveError = (error as Error).message; return; }
+        if (!changed) return;
+        persisted = this.eventBus.persistWithinTransaction({
+          type: "node.statusline_throttle_changed", rigId: seat.rigId, nodeId: seat.nodeId, logicalId: seat.logicalId,
+          from, to: input.seconds, reason: input.reason.trim(), operator: input.operator ?? null,
+        });
+      })();
+      if (saveError) return { ok: false, code: "statusline_throttle_unavailable", message: `${saveError}; nothing was saved.` };
+      if (persisted) this.eventBus.notifySubscribers(persisted);
+      if (!changed) {
+        return { ok: false, code: "statusline_throttle_unavailable", message: `The status line throttle for seat "${this.settingTargetLabel(input)}" was not saved (no node row was updated); nothing changed.` };
+      }
+    }
+    const effect = (input.seconds === null
+      ? "Cleared: the seat's status line runs the context collector on every update again"
+      : `Saved: the seat's status line runs the context collector at most once every ${input.seconds} s`)
+      + " from its next launch, resume or restore. The running process is unchanged; nothing was restarted.";
+    return { ok: true, seat, from, to: input.seconds, changed, effect };
   }
 
   /** OPR.0.7.0.7 — requested, saved, emitted at launch and observed in the native session, each from
@@ -856,8 +1073,8 @@ export class SeatLifecycleService {
     return probe.state === "present" ? { state: "yes" } : { state: "no", detail: "tmux session absent" };
   }
 
-  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
-    | { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; replaced?: unknown; observation?: unknown }
+  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
+    | { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; replaced?: unknown; observation?: unknown; advisories?: string[] }
     | SeatRefusal
   > {
     input = { ...input };
@@ -868,9 +1085,10 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    const choices = [input.mode, input.rules, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
-    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, codex permissions or codex profile." };
-    if (input.codexPermissions !== undefined) return this.setCodexPermissions(seat, runtime, input.codexPermissions, input.actor.trim(), input.reason.trim());
+    const choices = [input.mode, input.rules, input.autoMode, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
+    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, codex permissions or codex profile." };
+    if (input.autoMode !== undefined) return this.setClaudeAutoMode(seat, runtime, input.autoMode, input.actor.trim(), input.reason.trim());
+    if (input.codexPermissions !== undefined) return this.setCodexPermissions(seat, runtime, input.codexPermissions, resolved.entry.cwd ?? undefined, input.actor.trim(), input.reason.trim());
     if (input.codexProfile !== undefined) return this.setCodexProfile(seat, runtime, input.codexProfile, resolved.entry.cwd ?? undefined,
       input.actor.trim(), input.reason.trim(), input.nodeId !== undefined);
     if (input.rules !== undefined) {
@@ -892,7 +1110,8 @@ export class SeatLifecycleService {
               nodeId: seat.nodeId, from, to, actor: input.actor.trim(), reason: input.reason.trim(), effect: "future_launches_only" });
           }
           return { ok: true as const, seat, from, to, changed,
-            effect: "Rules apply at the next separately authorized managed launch or resume. The current process, permission mode and history are unchanged. Older readers may ignore these rules; check rollback compatibility and preserve restrictions before downgrading." };
+            effect: "Rules apply at the next separately authorized managed launch or resume. The current process, permission mode and history are unchanged. Older readers may ignore these rules; check rollback compatibility and preserve restrictions before downgrading."
+              + (to.ask ? " An older OpenRig without ask rules refuses to launch a seat whose rules include ask. Before downgrading, record this seat's rules without ask with the same command; this audit keeps the asks." : "") };
         })();
         if (persisted) this.eventBus.notifySubscribers(persisted);
         return result;
@@ -941,9 +1160,37 @@ export class SeatLifecycleService {
     }
   }
 
+  /** Replaces the seat's Claude autoMode block, or clears it when `value` is null. */
+  private setClaudeAutoMode(seat: SeatDescriptor, runtime: string, value: unknown, actor: string, reason: string):
+    { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; advisories: string[] } | SeatRefusal {
+    if (runtime !== "claude-code") return { ok: false, code: "permission_selection_refused", message: "claude_auto_mode is only supported for claude-code seats." };
+    try {
+      const to = value === null ? null : validateClaudeAutoMode(value);
+      let persisted: PersistedEvent | null = null;
+      const result = this.db.transaction(() => {
+        // Read the current record for the audit; malformed old bytes stay visible as such and are replaced.
+        const row = this.db.prepare("SELECT claude_auto_mode_json FROM nodes WHERE id = ? AND runtime = 'claude-code'").get(seat.nodeId) as { claude_auto_mode_json: string | null } | undefined;
+        if (!row) throw new Error("Seat runtime changed; the auto mode block was not changed.");
+        let from: unknown = null;
+        try { from = readClaudeAutoMode(this.db, seat.nodeId) ?? null; }
+        catch { from = { state: "invalid", stored: row.claude_auto_mode_json }; }
+        const changed = JSON.stringify(from) !== JSON.stringify(to);
+        if (changed) {
+          this.db.prepare("UPDATE nodes SET claude_auto_mode_json = ? WHERE id = ?").run(to === null ? null : JSON.stringify(to), seat.nodeId);
+          persisted = this.eventBus.persistWithinTransaction({ type: "node.claude_auto_mode_changed", rigId: seat.rigId,
+            nodeId: seat.nodeId, from, to, actor, reason, effect: "future_launches_only" });
+        }
+        return { ok: true as const, seat, from, to, changed, advisories: to === null ? [] : claudeAutoModeAdvisories(to),
+          effect: `${to === null ? "Clearing this seat's block stops OpenRig passing one; your user and managed auto mode settings are unaffected and still apply." : "The block is added to the seat's launch settings beside your user and managed auto mode settings."} It applies at the next separately authorized managed launch or resume. The current process, permission mode and history are unchanged. Older readers may ignore it.` };
+      })();
+      if (persisted) this.eventBus.notifySubscribers(persisted);
+      return result;
+    } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
+  }
+
   /** A Codex seat's envelope: its explicit permission choice, which replaces a recorded mode in the same write. */
-  private setCodexPermissions(seat: SeatDescriptor, runtime: string, value: unknown, actor: string, reason: string):
-    { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; replaced?: unknown } | SeatRefusal {
+  private setCodexPermissions(seat: SeatDescriptor, runtime: string, value: unknown, cwd: string | undefined, actor: string, reason: string):
+    { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; replaced?: unknown; advisories?: string[] } | SeatRefusal {
     if (runtime !== "codex") return { ok: false, code: "permission_selection_refused", message: "codex_permissions is only supported for codex seats." };
     try {
       const to = validateCodexMemberPermissions(value);
@@ -951,7 +1198,7 @@ export class SeatLifecycleService {
       let persisted: PersistedEvent | null = null;
       const result = this.db.transaction(() => {
         // Read the current record for the audit; malformed old bytes stay visible as such and are replaced.
-        const row = this.db.prepare("SELECT codex_permissions_json FROM nodes WHERE id = ? AND runtime = 'codex'").get(seat.nodeId) as { codex_permissions_json: string | null } | undefined;
+        const row = this.db.prepare("SELECT codex_permissions_json, codex_config_profile FROM nodes WHERE id = ? AND runtime = 'codex'").get(seat.nodeId) as { codex_permissions_json: string | null; codex_config_profile: string | null } | undefined;
         if (!row) throw new Error("Seat runtime changed; the envelope was not changed.");
         let from: unknown = null;
         try { from = readCodexMemberPermissions(this.db, seat.nodeId) ?? null; }
@@ -968,10 +1215,17 @@ export class SeatLifecycleService {
             nodeId: seat.nodeId, from, to, ...(replaced ? { replaced } : {}), actor, reason, effect: "future_launches_only" });
         }
         return { ok: true as const, seat, from, to, changed, ...(replaced ? { replaced } : {}),
-          effect: `The envelope applies at the next separately authorized managed launch or resume, as explicit sandbox and approval flags that a profile or policy posture doesn't override.${replaced ? " It replaces the seat's recorded permission mode." : ""} The current process and history are unchanged. Older readers may ignore it; check rollback compatibility and preserve restrictions before downgrading.` };
+          effect: `The envelope applies at the next separately authorized managed launch or resume, ${"filesystem" in to ? "as explicit permission and approval flags, with native configuration conflicts refused and inconclusive checks reported as policy not verified." : "as explicit sandbox and approval flags that a profile or policy posture doesn't override."}${replaced ? " It replaces the seat's recorded permission mode." : ""} The current process and history are unchanged. Older readers may ignore it; check rollback compatibility and preserve restrictions before downgrading.` };
       })();
       if (persisted) this.eventBus.notifySubscribers(persisted);
-      return result;
+      // The launch warning a spec preflight gives, so the setter hears now that the seat won't take its tasks.
+      try {
+        const gap = codexRigReach(to, { ...seatRigReachPaths(this.rigRepo.getEffectiveSeatEnv(seat.nodeId)), cwd });
+        return gap ? { ...result, advisories: [codexRigReachWarning(seat.logicalId, gap)] } : result;
+      } catch {
+        // The selection was saved above. Advisory metadata must not turn that successful write into a refusal.
+        return { ...result, advisories: ["Your permission selection was saved. Rig read coverage could not be checked; run rig whoami inside the seat after its next separately selected launch."] };
+      }
     } catch (error) { return { ok: false, code: "permission_selection_refused", message: (error as Error).message }; }
   }
 
@@ -1099,8 +1353,13 @@ export class SeatLifecycleService {
     return { contract: "seat-stop.v1", expected: { nodeId: resolved.nodeId, sessionId: this.latestSession(resolved.nodeId)?.id ?? null } };
   }
 
-  /** Stop one managed seat; an explicit expected tuple activates strict identity checks. */
-  async stopSeat(input: { seatRef: string; reason: string; operator?: string | null; expected?: unknown }): Promise<StopSeatResult> {
+  /** Stop one managed seat; an explicit expected tuple activates strict identity checks. `recheck` (in-process only, with
+   *  `expected`) is the caller's own refusal, run at the final step before each effect, after the liveness probe.
+   *  `retryable` (in-process only, with `expected`; a seat pool's own stop) puts this stop's request back after a failure
+   *  proven to have had no effect also when the session was already exited, so the caller can try again. */
+  async stopSeat(input: {
+    seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null; retryable?: boolean;
+  }): Promise<StopSeatResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
     if ("expected" in input) {
@@ -1134,6 +1393,9 @@ export class SeatLifecycleService {
     const probed = await this.probeLiveness(session.session_name, "stop refuses rather than kill blind");
     if ("code" in probed) return probed;
     if (probed.state === "absent") {
+      if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
+        return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator);
+      }
       return {
         ok: false,
         code: "session_not_live",
@@ -1147,7 +1409,7 @@ export class SeatLifecycleService {
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
   private async stopSeatChecked(
-    input: { seatRef: string; reason: string; operator?: string | null }, expected: StopPrecondition,
+    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null; retryable?: boolean }, expected: StopPrecondition,
   ): Promise<StopSeatResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (!guard) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard." };
@@ -1176,8 +1438,15 @@ export class SeatLifecycleService {
         const afterProbe = selection();
         if (afterProbe) return afterProbe;
         guard.checkInput(resolved.nodeId);
-        if (probed.state === "absent") return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to stop.`, guidance: "A dead seat with stale records is returned to launchable with: rig seat clean" };
-        return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true, { selection, guard });
+        if (probed.state === "absent") {
+          if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
+            return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator, selection);
+          }
+          return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to stop.`, guidance: "A dead seat with stale records is returned to launchable with: rig seat clean" };
+        }
+        const recheck = input.recheck;
+        return this.stopManagedTmuxSeat(resolved, session, input.reason, input.operator, true,
+          { selection, guard, ...(recheck ? { prove: async () => recheck() } : {}), ...(input.retryable ? { retryable: true } : {}) });
       });
     } catch (error) {
       const code = (error as { code?: string }).code;
@@ -1254,7 +1523,10 @@ export class SeatLifecycleService {
     let persisted: PersistedEvent | null = null;
     const tx = this.db.transaction(() => {
       for (const row of nonTerminal) {
-        this.sessionRegistry.updateStatus(row.id, "exited");
+        // #2940: each row was just proven gone, so a stop still pending on it (a daemon lost mid-stop) is confirmed;
+        // left pending on an exited row, nothing would look at it again.
+        if (this.stopStillRequested(row.id)) this.sessionRegistry.markIntentionallyStopped(row.id);
+        else this.sessionRegistry.updateStatus(row.id, "exited");
         sessionsExited.push(row.session_name);
       }
       this.sessionRegistry.clearBinding(resolved.nodeId);
@@ -1351,7 +1623,9 @@ export class SeatLifecycleService {
         message: `Persisted startup context runtime '${startup.context.runtime}' does not match current node runtime '${node.runtime ?? "missing"}'.`,
       };
     }
-    const adapter = seatAdapter(this.runtimeAdapters, node.runtime, this.latestSession(node.id)?.community_harness);
+    // The harness the seat was last launched for, even when a newer session lost the selection (#4047: a restore launch
+    // that couldn't tell the harness left a bare shell's row on top), so this fresh launch is how such a seat recovers.
+    const adapter = seatAdapter(this.runtimeAdapters, node.runtime, seatRecordedCommunityHarness(this.db, node.id));
     if (!adapter) {
       return {
         ok: false as const,
@@ -1396,7 +1670,7 @@ export class SeatLifecycleService {
           + "then launch again. Closing only its viewing window doesn't end the session.",
       };
     }
-    if (!stop) {
+    if (!stop && !await this.holdsUnstartedShell(resolved.nodeId, currentSession!.id, currentBinding?.tmuxPane)) {
       return {
         ok: false,
         code: "session_live",
@@ -1420,6 +1694,22 @@ export class SeatLifecycleService {
       };
     }
     return currentSession!;
+  }
+
+  /** The seat's current session holds no conversation: it's still the seat's latest session, its startup failed with the
+   *  harness gone and the pane left as a shell (a launch's readiness saw it return to a proven idle shell, or restore
+   *  marked it), and the pane is still nothing but that shell now, with no process under it. A fresh launch replaces such
+   *  a shell without --stop; a harness started there since, even suspended or in the background, keeps the refusal. */
+  private async holdsUnstartedShell(nodeId: string, sessionId: string, pane: string | null | undefined): Promise<boolean> {
+    return this.unstartedShellMarked(nodeId, sessionId) && !!pane && await verifyPaneEmptyShell({ target: pane,
+      tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
+  }
+
+  /** The recorded half of `holdsUnstartedShell`, readable at a stop's effect boundary: no newer startup event or session. */
+  private unstartedShellMarked(nodeId: string, sessionId: string): boolean {
+    if (this.latestSession(nodeId)?.id !== sessionId) return false;
+    const failure = getLatestStartupFailedEvent(this.db, nodeId, sessionId);
+    return failure?.readinessCode === "returned_to_shell" || failure?.stage === "harness_not_started";
   }
 
   /**
@@ -1483,8 +1773,7 @@ export class SeatLifecycleService {
     const warnings = ["Snapshot only; execution resolves and validates again. Native readiness is not checked."];
     let complete = true;
     let tmuxUnknown = false;
-    const guard = this.tmuxAdapter.deliveryGuard?.preference(node.id);
-    if (guard?.effective || guard?.desired) blockers.push({ code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat." });
+    if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) blockers.push({ code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat." });
     const record = (error: SeatRefusal) => {
       if (error.code === "tmux_probe_failed") {
         complete = false;
@@ -1500,6 +1789,7 @@ export class SeatLifecycleService {
     const currentOccupant = "code" in probe ? "unknown" : probe.state;
     let stopRequired: boolean | null = currentOccupant === "absent" ? false : null;
     let owned = false;
+    let unstartedShell = false;
     if ("code" in probe) record(probe);
     else if (probe.state === "present") {
       // Check ownership even without --stop; presence alone is not permission to stop.
@@ -1507,8 +1797,11 @@ export class SeatLifecycleService {
       if ("code" in collision) record(collision);
       else {
         owned = true;
-        stopRequired = true;
-        if (!input.stop) blockers.push({ code: "session_live", message: "A live managed occupant requires --stop." });
+        unstartedShell = await this.holdsUnstartedShell(resolved.nodeId, collision.id,
+          this.sessionRegistry.getBindingForNode(resolved.nodeId)?.tmuxPane);
+        stopRequired = !unstartedShell;
+        if (unstartedShell) warnings.push(UNSTARTED_SHELL_REPLACED);
+        else if (!input.stop) blockers.push({ code: "session_live", message: "A live managed occupant requires --stop." });
       }
     }
     const launchable = blockers.length > 0 ? false : complete ? true : null;
@@ -1518,7 +1811,7 @@ export class SeatLifecycleService {
     return {
       ok: true as const, planOnly: true as const, complete, launchable, seat,
       sessionName: canonicalSessionName, currentOccupant,
-      stopRequired, wouldStop: blockers.length > 0 ? false : tmuxUnknown ? null : owned && input.stop === true,
+      stopRequired, wouldStop: blockers.length > 0 ? false : tmuxUnknown ? null : owned && (input.stop === true || unstartedShell),
       blockers, warnings, siblings,
       // OPR.0.7.0.9: what this seat's launch passes of its own additions (null when none).
       launchAdditions: node.runtime === "claude-code"
@@ -1563,6 +1856,16 @@ export class SeatLifecycleService {
     const { seat, node, adapter, startup, canonicalSessionName, nodeLauncher, startupOrchestrator } = prepared;
     const historyRefusal = await this.validateFreshHistory(seat, canonicalSessionName, input.seatRef);
     if (historyRefusal) return historyRefusal;
+    // #3253: an explicit fresh launch that can't get the seat's limit says so before anything is probed, stopped,
+    // cleaned or superseded, for a running seat and a stopped one alike (a stop or clean followed by a refused launch
+    // would leave the seat with no process, or its history retired for nothing).
+    const limits = await this.tmuxAdapter.seatProcessLimitsRecoveryPlan?.(resolved.nodeId);
+    if (limits) {
+      return { ok: false, code: `process_limits_${limits.kind}`,
+        message: `Nothing was stopped or cleaned: process_limits is set for this seat, but ${problemText(limits)}.` +
+          (limits.retryable ? " This may be temporary: retry." : ""),
+        retryable: limits.retryable, processLimits: processLimitsProblem(limits) };
+    }
     const retiringRows = this.nonTerminalSessions(node.id);
     // Detached is terminal for process cleanup, but remains a reboot candidate.
     // A deliberate fresh launch must retire that prior history as well.
@@ -1571,10 +1874,14 @@ export class SeatLifecycleService {
     ).all(node.id) as Array<{ id: string }>).map((row) => row.id);
     const retiringGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid ?? null;
 
-    const viewWarnings: string[] = [];
+    // #3395: a fresh launch of an existing seat starts from its stored settings: a stored pool block that can't be used
+    // is reported once, from the node.
+    const viewWarnings: string[] = [...storedPoolAdvisories(node.logicalId, this.rigRepo.getNodePool(node.id))];
+    const canonicalSeen: { probe?: SessionProbe } = {};
     let canonicalProbe = await this.probeLiveness(
       canonicalSessionName,
       "fresh launch refuses rather than overwrite a possibly-live canonical session",
+      (probe) => { canonicalSeen.probe = probe; },
     );
     // `rig seat stop` persists an exited row after killing its managed session.
     // When that was the last tmux session, tmux exits too, so the next classified
@@ -1595,21 +1902,55 @@ export class SeatLifecycleService {
         && ((latest.status === "exited" && latest.origin !== "claimed") || released)
         && !hasCurrentBinding
         && this.nonTerminalSessions(node.id).length === 0;
-      // Unclaim doesn't end the process. While the released session's recorded process still runs, its server may
-      // only have lost its socket: a server started there would read the session absent and launch a second occupant
-      // beside it. So keep the refusal, as the reconciler keeps such a session (the same evidence).
-      const stillRuns = stoppedManagedOccupant && released
-        ? await recordedProcessStillRunning(this.db, { nodeId: node.id, sessionName: canonicalSessionName },
-          () => this.readProcesses().catch(() => null))
-        : null;
+      // A host restart ends tmux with every seat in it, and the daemon's boot reconcile marks those managed sessions
+      // detached while keeping their bindings. Nothing was stopped on purpose, so a missing socket file alone isn't
+      // absence: a server may still run after losing it. Reopen an empty server for that row only on positive
+      // evidence that the seat's recorded process has ended (recordedProcessEnded: a census; hidden pids, evidence older
+      // than this session and evidence that changed while the census ran count as unknown); unknown keeps the refusal. Its binding stays for the stale-row clean
+      // below, which proves absence again on the reopened server. Limit: only the last recorded process is proven; a
+      // replacement no poll ever saw, followed by a lost socket, is outside this proof.
+      const detachedManaged = latest !== null
+        && latest.session_name === canonicalSessionName
+        && latest.status === "detached" && latest.origin !== "claimed"
+        && this.nonTerminalSessions(node.id).length === 0;
+      const table = stoppedManagedOccupant && released ? this.readProcesses().catch(() => null) : null;
+      const detachedUnstopped = detachedManaged && !stoppedManagedOccupant;
+      // Begun when first asked, so after recordedProcessEnded has read the evidence it tests.
+      let census: Promise<ProcessTableCensus | null> | undefined;
+      const readCensus = () => census ??= this.readProcessCensus().catch(() => null);
+      const session = { nodeId: node.id, sessionName: canonicalSessionName };
+      const detachedEnded = detachedUnstopped
+        && await recordedProcessEnded(this.db, { ...session, createdAt: latest?.created_at }, readCensus);
+      const processes = () => table ?? readCensus().then((read) => read ? read.rows : null);
+      // #3435 follow-up: tmux says "no server running on <socket>" when its socket file is there and nothing listens on
+      // it, as after `tmux kill-server`, exit-empty or a killed server. No seat runs on that server, so a fresh launch
+      // reopens it whatever the row's state, unless the seat's recorded process is known to still run. A missing socket
+      // file ("error connecting to <socket> (No such file or directory)") keeps the checks above.
+      const staleSocket = canonicalSeen.probe !== undefined && probeShowsNoServer(canonicalSeen.probe);
+      // Unclaim doesn't end the process. While the released (or detached) session's recorded process still runs, its
+      // server may only have lost its socket: a server started there would read the session absent and launch a second
+      // occupant beside it. So keep the refusal, as the reconciler keeps such a session (the same evidence).
+      const stillRuns = table || staleSocket || (detachedUnstopped && !detachedEnded)
+        ? await recordedProcessStillRunning(this.db, session, processes) : null;
       if (stillRuns) {
         return {
           ...canonicalProbe,
-          guidance: `This seat's released session last ran as process ${stillRuns.pid}, which is still running, so it may be `
+          guidance: `This seat's ${released ? "released " : detachedManaged ? "detached " : ""}session last ran as process ${stillRuns.pid}, which is still running, so it may be `
             + "on a tmux server this daemon can't reach. End that process, then launch again.",
         };
       }
-      if (stoppedManagedOccupant) {
+      if (detachedUnstopped && !detachedEnded && !staleSocket) {
+        return {
+          ...canonicalProbe,
+          guidance: "This seat's detached session has no proof its recorded process ended (no process evidence for it since "
+            + "this session began, process evidence recorded while the process table was read, a recorded process hidden "
+            + "from this daemon, or the process table can't be read), so a "
+            + "server that only lost its socket can't be ruled out. Start the "
+            + "terminal server once the seat is known to be gone, then launch again.",
+        };
+      }
+      if (stoppedManagedOccupant || detachedEnded || staleSocket) {
+        let failed: string | undefined;
         try {
           const restored = await this.tmuxAdapter.startServer();
           if (restored.ok) {
@@ -1617,23 +1958,64 @@ export class SeatLifecycleService {
               canonicalSessionName,
               "fresh launch refuses rather than overwrite a possibly-live canonical session",
             );
+          } else {
+            failed = restored.message;
           }
-        } catch {
+        } catch (error) {
           // Keep the original classified refusal when the transport cannot be
           // restored; never translate a failed start into absence.
+          failed = error instanceof Error ? error.message : String(error);
         }
+        if (failed !== undefined && "code" in canonicalProbe) {
+          return { ...canonicalProbe, guidance: `Reopening the terminal server failed (${failed}), so nothing was launched. `
+            + "Check tmux and its socket, then launch again." };
+        }
+      } else {
+        const missingSocket = canonicalSeen.probe?.state === "transport_unavailable"
+          && /\(No such file or directory\)/.test(canonicalSeen.probe.cause);
+        return { ...canonicalProbe, guidance: "A reopen of the terminal server wasn't tried: " + (missingSocket
+          ? "the socket file is missing, and a server may still run after losing it, while this seat's session wasn't "
+            + "stopped, released, or detached with its recorded process proven ended. Start the terminal server once the "
+            + "seat is known to be gone, then launch again."
+          : "tmux's answer doesn't show that its server is gone.") };
       }
     }
     if ("code" in canonicalProbe) return canonicalProbe;
     if (canonicalProbe.state === "present") {
       const currentSession = await this.validateFreshCollision(resolved, canonicalSessionName, input.stop === true);
       if ("code" in currentSession) return currentSession;
+      // Without --stop, validation passed only for a pane that held just a shell. The pane observation since may have
+      // seen a start, so prove it again right before the stop, and have the stop re-read the record at its effect.
+      let shellOnly: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
+        prove: () => Promise<SeatRefusal | null> } | undefined;
+      if (input.stop !== true) {
+        if (!await this.holdsUnstartedShell(node.id, currentSession.id, this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane)) {
+          return { ok: false, code: "session_live", message: `Seat "${canonicalSessionName}" is live; fresh launch refuses without --stop.`,
+            guidance: "Its pane no longer holds only a failed start's shell. Re-run with --stop to end exactly this managed occupant." };
+        }
+        viewWarnings.push(UNSTARTED_SHELL_REPLACED);
+        // At each effect, after the adapter's own reads: the pane's processes are observed again, then the record re-read.
+        const guard = this.tmuxAdapter.deliveryGuard;
+        const changed = (what: string): SeatRefusal => ({ ok: false, code: "selection_changed", message: `${what}, so the pane of `
+          + `"${canonicalSessionName}" may no longer hold only a shell; the session wasn't killed. Re-run with --stop to end `
+          + "exactly this managed occupant." });
+        if (guard) shellOnly = { guard,
+          prove: async () => {
+            const pane = this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane;
+            return pane && await verifyPaneEmptyShell({ target: pane, tmux: this.tmuxAdapter,
+              ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) })
+              ? null : changed("Right before the stop, its shell had a process under it or couldn't be observed");
+          },
+          selection: () => this.unstartedShellMarked(node.id, currentSession.id) ? null
+            : changed("A startup event or a newer session arrived before the stop") };
+      }
       const stopped = await this.stopManagedTmuxSeat(
         resolved,
         currentSession,
         input.reason,
         input.operator,
         false,
+        shellOnly,
       );
       if (!stopped.ok) return stopped;
       // Older open views still attach once. Keep recovery guidance for those
@@ -1689,6 +2071,12 @@ export class SeatLifecycleService {
       occupantKind: "fresh",
     });
     if (!launch.ok) {
+      // #3253: a launch refused for the seat's limit (its check failed after the plan passed) keeps its code.
+      if (isProcessLimitsCode(launch.code)) {
+        return { ok: false, code: launch.code, message: launch.message, warnings: viewWarnings,
+          ...(launch.retryable !== undefined ? { retryable: launch.retryable } : {}),
+          ...(launch.processLimits ? { processLimits: launch.processLimits } : {}) };
+      }
       return { ok: false, code: "launch_failed", message: launch.message, warnings: viewWarnings };
     }
     // #2426: the launch's own notes (such as what became of openrig-core's earlier skill copies) reach the result.
@@ -1738,7 +2126,9 @@ export class SeatLifecycleService {
       plan: startup.plan,
       resolvedStartupFiles: startup.resolvedStartupFiles,
       startupActions: startup.startupActions,
+      startupActionsSource: "saved",
       isRestore: false,
+      refreshClaudeFragments: true,
       includeDurableObligations: true,
       sessionName: canonicalSessionName,
       allowFreshFallback: false,
@@ -1831,6 +2221,17 @@ export class SeatLifecycleService {
     tx();
     if (persisted) this.eventBus.notifySubscribers(persisted);
 
+    // The new occupant is running: its continuity notice is armed the way a first start arms it (one job per seat address).
+    let resultWarnings = warnings;
+    if (this.armContinuity) {
+      try {
+        const problem = await this.armContinuity(seat.rigId, node.id);
+        if (problem) resultWarnings = [...(warnings ?? []), problem];
+      } catch (error) {
+        resultWarnings = [...(warnings ?? []), `continuity policy was not armed for ${seat.logicalId}: ${(error as Error).message}`];
+      }
+    }
+
     if (attentionRequired) {
       return {
         ok: false,
@@ -1842,7 +2243,7 @@ export class SeatLifecycleService {
         sessionName: canonicalSessionName,
         sessionId: launch.session.id,
         generation,
-        warnings,
+        warnings: resultWarnings,
       };
     }
 
@@ -1858,7 +2259,7 @@ export class SeatLifecycleService {
       advisor: node.advisor ?? undefined,
       startupPolicyHash: startup.hash,
       supersededSessionIds,
-      warnings,
+      warnings: resultWarnings,
     };
   }
 
@@ -1868,24 +2269,38 @@ export class SeatLifecycleService {
    * needs input) and child processes are reported for the operator to judge, not refused. Identity, typing
    * guard, adopted sessions, unreadable tmux and settings drift are named refusals before any signal.
    */
-  async restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null }): Promise<RestartInPlaceResult> {
+  async restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string }): Promise<RestartInPlaceResult> {
     if (!input.plan) {
       const required = this.requireReason(input.reason ?? "");
       if (required) return required;
     }
     const resolved = this.resolveSeat(input.seatRef);
-    if ("code" in resolved) return resolved;
+    // #3625: a caller that selected the seat by its node (an assignment) passes it, so a name that now resolves to another
+    // seat, to more than one (another rig took it meanwhile), or to none (its rig was archived), restarts nothing, and is
+    // refused as a name that no longer reaches that seat alone.
+    if (input.nodeId !== undefined && "code" in resolved && resolved.code === "seat_ambiguous") {
+      return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names more than one seat, not only the one this restart was for; nothing was restarted.` };
+    }
+    // The same when the node is gone by the time its target is read (a removal held the seat's lease first).
+    const gone = <T,>(r: T | SeatRefusal): T | SeatRefusal => input.nodeId !== undefined && typeof r === "object" && r !== null
+      && "code" in r && r.code === "seat_not_found"
+      ? { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" no longer names the seat this restart was for, or any seat; nothing was restarted.` }
+      : r;
+    if ("code" in resolved) return gone(resolved);
+    if (input.nodeId !== undefined && resolved.nodeId !== input.nodeId) {
+      return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was restarted.` };
+    }
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
-      const target = await this.inPlaceTarget(resolved, input.seatRef);
+      const target = gone(await this.inPlaceTarget(resolved, input.seatRef));
       return "code" in target ? target : prepared.plan(target);
     }
     // Recorded before waiting for the lease: a restart that ran meanwhile refuses this one (no repeat
     // on a slow reply).
     const seenStartedSeq = prepared.latestStartedSeq(resolved.nodeId);
     const run = async (): Promise<RestartInPlaceResult> => {
-      const target = await this.inPlaceTarget(resolved, input.seatRef);
+      const target = gone(await this.inPlaceTarget(resolved, input.seatRef));
       if ("code" in target) return target;
       return prepared.execute(target, { reason: input.reason ?? "", operator: input.operator ?? null, seenStartedSeq });
     };
@@ -1924,8 +2339,7 @@ export class SeatLifecycleService {
     if (node.runtime !== "codex") {
       return { ok: false, code: "not_codex", message: `Seat "${seatRef}" runs ${node.runtime ?? "an unknown runtime"}; in-place restart supports Codex seats only.` };
     }
-    const preference = this.tmuxAdapter.deliveryGuard?.preference(node.id);
-    if (preference?.effective || preference?.desired) {
+    if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) {
       return { ok: false, code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat; nothing was restarted." };
     }
     const session = this.latestSession(node.id);
@@ -1940,7 +2354,11 @@ export class SeatLifecycleService {
     const probed = await this.probeLiveness(session.session_name, "in-place restart refuses rather than act on an unknown session");
     if ("code" in probed) return probed;
     if (probed.state === "absent") {
-      return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to restart in place.` };
+      return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to restart in place.`,
+        // A recoverable seat (#3131) comes back in its saved conversation through the ordinary launch, leaving the rest of the rig alone.
+        ...(resolved.entry.lifecycleState === "recoverable"
+          ? { guidance: `The seat is recoverable from its saved conversation: rig launch ${shellQuote(seat.rigName)} ${shellQuote(seat.logicalId)} (add --plan to preview).` }
+          : {}) };
     }
     const binding = this.sessionRegistry.getBindingForNode(node.id);
     if (!binding?.tmuxSession || binding.tmuxSession !== session.session_name || !binding.tmuxPane) {
@@ -1958,11 +2376,18 @@ export class SeatLifecycleService {
       ?? "floor";
     // OPR.0.7.0.7: an in-place restart is a managed continuation, so it relaunches with the seat's saved effort.
     const savedEffort = resolveSeatEffort(node);
+    // The relaunch runs as the seat's current occupant, not as the one the tmux session's environment names. A handover
+    // writes its successor there when it commits (#4225), but that write is best-effort (a failed one is a warning), and
+    // a seat handed over in place by a daemon from before it still names its predecessor there. A relaunch as that one
+    // has its identity hooks refused as an earlier occupant's. An unreadable ledger keeps the session's.
+    let launchGeneration: string | undefined;
+    try { launchGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid; } catch { /* the session's */ }
     return {
       seat, sessionId: session.id, sessionName: session.session_name,
       saved: { model: node.model ?? null, effort: savedEffort.effective, codexConfigProfile: node.codexConfigProfile ?? null, effortSource: savedEffort.source },
       binding: {
         ...binding, cwd: node.cwd ?? ".",
+        ...(launchGeneration ? { launchGeneration } : {}),
         ...(node.model ? { model: node.model } : {}),
         ...(savedEffort.effective ? { effort: savedEffort.effective } : {}),
         ...(node.codexConfigProfile ? { codexConfigProfile: node.codexConfigProfile } : {}),
@@ -1983,30 +2408,92 @@ export class SeatLifecycleService {
     reason: string,
     operator: string | null | undefined,
     recordStopIntent: boolean,
-    checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]> },
+    checked?: { selection: () => SeatRefusal | null; guard: NonNullable<TmuxAdapter["deliveryGuard"]>;
+      /** Fresh evidence observed right before each effect, after the adapter's own reads; the selection follows it. */
+      prove?: () => Promise<SeatRefusal | null>;
+      /** A seat pool's own stop: a request with no effect goes back whatever the row's status, while it carries this attempt. */
+      retryable?: boolean },
   ): Promise<StopSeatResult> {
     const seat = this.describe(resolved);
-    const beforeEffect = checked && (() => {
+    const refuse = (refusal: SeatRefusal): never => { throw Object.assign(new Error(refusal.message), { code: refusal.code }); };
+    const beforeEffect = checked && (async () => {
+      const unproven = await checked.prove?.();
+      if (unproven) refuse(unproven);
       const changed = checked.selection();
-      if (changed) throw Object.assign(new Error(changed.message), { code: changed.code });
+      if (changed) refuse(changed);
       checked.guard.checkInput(resolved.nodeId);
     });
-    const kill = checked
+    // Only the checked daemon reaper requests standby. Ordinary operator stops still close the pane.
+    const standby = checked && operator === "daemon:seat-reaper" && reason === "idle_reap";
+    const binding = standby ? this.sessionRegistry.getBindingForNode(resolved.nodeId) : null;
+    const target = binding?.attachmentType === "tmux" && binding.tmuxSession === session.session_name && binding.tmuxPane
+      ? { session: session.session_name, pane: binding.tmuxPane, nodeId: resolved.nodeId } : null;
+    const standbyPane = target ? await this.tmuxAdapter.standbyPaneIdentity(target, false) : null;
+    if (standby && (!standbyPane || !this.db.prepare(`SELECT 1 FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.id = ?
+      AND COALESCE(n.restore_policy, s.restore_policy, 'resume_if_possible') = 'resume_if_possible'
+      AND length(trim(s.resume_token)) > 0 AND s.resume_type <> 'none'`).get(session.id))) {
+      return { ok: false, code: "selection_changed", message: "Standby requires the exact bound pane and a resumable conversation." };
+    }
+    // #2940: a supported stop records its request durably before the first step that stops anything, after the target
+    // was resolved under the lifecycle lease. A daemon lost after this point leaves a pending stop, which the startup
+    // reconcile confirms once the session is gone; it is never read as a fall.
+    let request: { attemptId: string; prev: { flag: number; attempt: string | null } } | null = null;
+    if (recordStopIntent) {
+      const attemptId = randomUUID();
+      const recorded = this.db.transaction((): SeatRefusal | { flag: number; attempt: string | null } | null => {
+        const changed = checked?.selection();
+        if (changed) return changed;
+        return this.sessionRegistry.requestStop(session.id, attemptId);
+      })();
+      if (recorded && "code" in recorded) return recorded;
+      if (recorded) request = { attemptId, prev: recorded };
+    }
+    // Only a failure proven to have had no effect (nothing was detached or killed) puts back this attempt's request. The
+    // revert is refused when the row changed meanwhile (another stop recorded its own attempt, or confirmed one): that
+    // request stays recorded, and the result says so. A seat pool's own stop (`retryable`) puts it back whatever the row's
+    // status, an already exited one included, so the pool can try again.
+    const undoRequest = () => !request || this.sessionRegistry.revertStopRequest(session.id, request.attemptId, request.prev,
+      checked?.retryable ? { retryable: true } : undefined);
+    const keptNote = " The stop request stays recorded: the row changed meanwhile, so this attempt's request couldn't be put back.";
+    const kill = target && standbyPane
+      ? await this.stopStandbyPane(target, standbyPane, beforeEffect)
+      : checked
       ? await this.tmuxAdapter.killSession(session.session_name, beforeEffect)
       : await this.tmuxAdapter.killSession(session.session_name);
-    if (checked && !kill.ok) {
+    // #2940: a keep_alive seat whose session ended before the kill reached it is gone either way. Its stop is confirmed,
+    // not undone, so keep-alive leaves it down as the person asked.
+    const goneBeforeKill = !kill.ok && kill.code === "session_not_found" && recordStopIntent && request !== null
+      && this.holdsKeepAliveSeatDown(resolved.nodeId, session);
+    if (checked && !kill.ok && !goneBeforeKill) {
       const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
       if (kill.code === "selection_changed" || kill.code === "guard_target_changed" || kill.code === "guard_target_unknown") {
-        return { ok: false, code: "selection_changed", message: kill.message, partialEffect, stopPhase: kill.stopPhase };
+        const kept = !partialEffect && !undoRequest();
+        return { ok: false, code: "selection_changed", message: `${kill.message}${kept ? keptNote : ""}`, partialEffect, stopPhase: kill.stopPhase };
       }
-      if (!partialEffect && kill.code !== "session_not_found") return { ok: false, code: "tmux_probe_failed", message: kill.message };
-      return { ok: false, code: "stop_uncertain", message: `Checked stop did not complete: ${kill.message}`, partialEffect, stopPhase: kill.stopPhase };
+      // A seat pool's own stop that found the session already gone before any effect had no effect either: its request
+      // goes back too. The absence is reported as `tmux_probe_failed` on purpose, not as a confirmed absence: tmux's
+      // "no server running" also reads as session_not_found here, and the pool's next evaluation confirms the absence
+      // with its own liveness probe.
+      if (!partialEffect && (kill.code !== "session_not_found" || checked.retryable)) {
+        const kept = !undoRequest();
+        return { ok: false, code: "tmux_probe_failed", message: `${kill.message}${kept ? keptNote : ""}` };
+      }
+      return { ok: false, code: "stop_uncertain", message: `Checked stop did not complete: ${kill.message}${request ? " The stop request stays recorded." : ""}`, partialEffect, stopPhase: kill.stopPhase };
     }
+    // The session ended on its own before this stop reached it: the stop had no effect, so its request goes back and
+    // the exit stays an unexplained one.
+    if (kill && !kill.ok && kill.code === "session_not_found" && !goneBeforeKill) undoRequest();
     if (kill && !kill.ok && kill.code !== "session_not_found") {
+      // A timeout or a partial effect is no proof that nothing stopped: the request stays and the result says so.
+      const partialEffect = kill.stopPhase !== undefined && kill.stopPhase !== "none";
+      const kept = !partialEffect && !undoRequest();
       return {
         ok: false,
         code: "tmux_probe_failed",
-        message: `tmux kill-session for "${session.session_name}" failed: ${kill.message ?? kill.code}`,
+        message: `tmux kill-session for "${session.session_name}" failed: ${kill.message ?? kill.code}`
+          + (partialEffect && request ? ` It got as far as ${kill.stopPhase}; the stop request stays recorded.` : "")
+          + (kept ? keptNote : ""),
+        ...(partialEffect ? { partialEffect, stopPhase: kill.stopPhase } : {}),
       };
     }
     let persisted: PersistedEvent | null = null;
@@ -2016,20 +2503,24 @@ export class SeatLifecycleService {
         if (changed) return changed;
         checked.guard.checkInput(resolved.nodeId);
       }
-      if (recordStopIntent && kill?.ok) {
+      if ((recordStopIntent && (kill?.ok || goneBeforeKill))
+        // #2940: a request the row still carries (an earlier stop's) is confirmed once tmux proves the session gone.
+        || ((kill?.ok || (kill && !kill.ok && kill.code === "session_not_found")) && this.stopStillRequested(session.id))) {
         this.sessionRegistry.markIntentionallyStopped(session.id);
       } else {
         // An internal replacement stop or an unconfirmed kill must still affect health.
         this.sessionRegistry.updateStatus(session.id, "exited");
       }
-      this.sessionRegistry.clearBinding(resolved.nodeId);
+      if (!standbyPane) this.sessionRegistry.clearBinding(resolved.nodeId);
       persisted = this.eventBus.persistWithinTransaction({
         type: "session.stopped",
         rigId: seat.rigId,
         nodeId: seat.nodeId,
+        sessionId: session.id,
         sessionName: session.session_name,
         reason: reason.trim(),
         operator: operator ?? null,
+        ...(standbyPane ? { standbyPane } : {}),
       });
       return null;
     });
@@ -2050,6 +2541,98 @@ export class SeatLifecycleService {
     }
     return { ok: true, seat, sessionName: session.session_name, sessionId: session.id,
       ...(communityHarnessOf(session.community_harness, (this.db.prepare("SELECT runtime FROM nodes WHERE id=?").get(resolved.nodeId) as { runtime: string | null } | undefined)?.runtime) ? { paneOnly: true } : {}) };
+  }
+
+  private async stopStandbyPane(target: { session: string; pane: string; nodeId: string }, identity: string,
+    beforeEffect?: () => Promise<void>): Promise<import("../adapters/tmux.js").TmuxResult> {
+    let began = false;
+    try {
+      const processes = await this.tmuxAdapter.observeStandbyProcesses(target.pane);
+      if (!processes) return { ok: false, code: "standby_unconfirmed", message: "The pane's foreground runner could not be observed." };
+      // The exit check reads every observation this stop accepted before signalling, not just the first: a runner
+      // first seen in a later pre-signal look is still required to be gone (only looks after the last signal are out of scope).
+      const accepted = [processes];
+      const result = await terminatePaneInPlace(this.tmuxAdapter, target.pane,
+        { pollMs: 100, timeoutMs: 3_000, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)), ...this.inPlaceRestartTiming },
+        "Standby process", target.nodeId, undefined, { witness: { target, identity, processes, observations: accepted },
+          processesGone: async () => {
+            for (const observed of accepted) if (!await this.tmuxAdapter.standbyProcessesGone(observed)) return false;
+            return true;
+          }, beforeEffect: async () => {
+          if (await this.tmuxAdapter.standbyPaneIdentity(target, false) !== identity) {
+            throw Object.assign(new Error("The standby pane changed before stop."), { code: "selection_changed" });
+          }
+          await beforeEffect?.();
+          began = true;
+        } });
+      if (result.ok && await this.tmuxAdapter.standbyPaneIdentity(target, true) === identity) return { ok: true };
+      return { ok: false, code: "standby_unconfirmed", message: result.ok ? "The stopped pane could not be verified." : result.message, stopPhase: "kill_attempted" };
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      return { ok: false, code: "code" in error && typeof error.code === "string" ? error.code : "standby_unconfirmed",
+        message: error.message, stopPhase: began ? "kill_attempted" : "none" };
+    }
+  }
+
+  /** #2940: whether the session row still carries a stop request. */
+  private stopStillRequested(sessionId: string): boolean {
+    return (this.db.prepare("SELECT intentionally_stopped AS flag FROM sessions WHERE id = ?").get(sessionId) as
+      { flag: number | null } | undefined)?.flag === 1;
+  }
+
+  /** #2940: a seat that declares keep_alive, whose latest session OpenRig launched (not claimed, not attached from
+   *  outside). When its session is already gone, a stop is recorded instead of refused: `rig seat stop` means stay down,
+   *  and without the record the supervisor would bring the seat back. Other seats keep the refusal. */
+  private holdsKeepAliveSeatDown(nodeId: string, session: LatestSessionRow): boolean {
+    if (session.origin === "claimed") return false;
+    const binding = this.sessionRegistry.getBindingForNode(nodeId);
+    if (seatProcessOwner(resolveSeatKind(binding?.attachmentType)) === "external") return false;
+    // Another session of the seat may still be live (an older one under an earlier name), or the binding points
+    // elsewhere: that is not a seat that is simply down, so the refusal and its `rig seat clean` guidance stand.
+    if (binding?.attachmentType === "tmux" && binding.tmuxSession && binding.tmuxSession !== session.session_name) return false;
+    if (this.nonTerminalSessions(nodeId).some((row) => row.id !== session.id)) return false;
+    const hasColumn = this.db.prepare("PRAGMA table_info(nodes)").all().some((row) => (row as { name?: string }).name === "keep_alive");
+    if (!hasColumn) return false;
+    return (this.db.prepare("SELECT keep_alive FROM nodes WHERE id = ?").get(nodeId) as { keep_alive: number | null } | undefined)
+      ?.keep_alive === 1;
+  }
+
+  /** #2940: record the stop of a keep_alive seat whose session tmux already shows absent, under the lifecycle lease. The
+   *  stop is confirmed; a failed relaunch's superseded row keeps its status (restore reads it as occupant history). The
+   *  binding is cleared as on any confirmed stop. */
+  private recordKeepAliveSeatDown(
+    resolved: ResolvedSeat,
+    session: LatestSessionRow,
+    reason: string,
+    operator: string | null | undefined,
+    selection?: () => SeatRefusal | null,
+  ): StopSeatResult {
+    const seat = this.describe(resolved);
+    let persisted: PersistedEvent | null = null;
+    const changed = this.db.transaction((): SeatRefusal | null => {
+      const stale = selection?.();
+      if (stale) return stale;
+      if (session.status === "superseded") this.sessionRegistry.recordStopIntent(session.id);
+      else this.sessionRegistry.markIntentionallyStopped(session.id);
+      this.sessionRegistry.clearBinding(resolved.nodeId);
+      persisted = this.eventBus.persistWithinTransaction({
+        type: "session.stopped",
+        rigId: seat.rigId,
+        nodeId: seat.nodeId,
+        sessionName: session.session_name,
+        reason: reason.trim(),
+        operator: operator ?? null,
+      });
+      return null;
+    })();
+    if (changed) return changed;
+    this.tmuxAdapter.deliveryGuard?.rebindLifecycle(resolved.nodeId);
+    if (persisted) this.eventBus.notifySubscribers(persisted);
+    return {
+      ok: true, seat, sessionName: session.session_name, sessionId: session.id, alreadyDown: true,
+      message: `Session "${session.session_name}" was already gone (checked: tmux has-session, POSITIVE absence evidence). `
+        + "The seat declares keep_alive, so the stop is recorded and the seat is now held down until it is started again.",
+    };
   }
 
   private nonTerminalSessions(nodeId: string): LatestSessionRow[] {
@@ -2124,6 +2707,7 @@ export class SeatLifecycleService {
         ...(typeof raw["mergeStrategy"] === "string" ? { mergeStrategy: raw["mergeStrategy"] as ProjectionEntry["mergeStrategy"] } : {}),
         ...(typeof raw["target"] === "string" ? { target: raw["target"] } : {}),
         ...(typeof raw["pluginType"] === "string" ? { pluginType: raw["pluginType"] as ProjectionEntry["pluginType"] } : {}),
+        ...(raw["onRestore"] === "follow_source" ? { onRestore: "follow_source" as const } : {}),
       }));
     }
 
@@ -2286,6 +2870,7 @@ export class SeatLifecycleService {
   private async probeLiveness(
     sessionName: string,
     refusalConsequence: string,
+    seen?: (probe: SessionProbe) => void,
   ): Promise<{ state: "present" | "absent" } | SeatRefusal> {
     let probe: SessionProbe;
     try {
@@ -2297,6 +2882,7 @@ export class SeatLifecycleService {
         message: `tmux liveness probe for "${sessionName}" failed (${err instanceof Error ? err.message : String(err)}) — liveness is INDETERMINATE, so ${refusalConsequence}.`,
       };
     }
+    seen?.(probe);
     if (probe.state === "transport_unavailable") {
       return {
         ok: false,
@@ -2320,6 +2906,26 @@ export class SeatLifecycleService {
       seatProcessOwner(resolveSeatKind(this.sessionRegistry.getBindingForNode(seat.nodeId)?.attachmentType)) === "external");
   }
 
+  async setStartupText(input: { seatRef: string; inspect?: boolean; clearOverride?: boolean; overrideIndex?: unknown; layer: unknown; recipeIndex: unknown; contextIndex: unknown; value: unknown; expectedRevision?: unknown }): Promise<ReturnType<typeof editSavedStartupText> | ReturnType<typeof inspectSavedStartupText> | ReturnType<typeof clearStartupTextOverride> | SeatRefusal | { ok: false; code: string; message: string }> {
+    if (!input.inspect && ((!input.clearOverride && (!(["rig", "pod", "member", "context"] as unknown[]).includes(input.layer)
+      || !Number.isInteger(input.recipeIndex) || (input.recipeIndex as number) < 0 || typeof input.value !== "string" || !input.value))
+      || (input.clearOverride && input.overrideIndex !== undefined ? !Number.isInteger(input.overrideIndex) || (input.overrideIndex as number) < 0 : !Number.isInteger(input.contextIndex) || (input.contextIndex as number) < 0)
+      || (input.expectedRevision !== undefined && (typeof input.expectedRevision !== "string" || !input.expectedRevision)))) {
+      return { ok: false as const, code: "invalid_startup_text", message: "Supply a layer, two nonnegative action indexes, nonempty text, and an expected revision when applying." };
+    }
+    const resolved = this.resolveSeat(input.seatRef);
+    if ("code" in resolved) return resolved;
+    const guard = this.tmuxAdapter.deliveryGuard;
+    if (guard && !guard.ownsLifecycle(resolved.nodeId)) return guard.lifecycle([resolved.nodeId], () => this.setStartupText(input));
+    if (input.inspect) return inspectSavedStartupText(this.db, resolved.nodeId, resolved.entry.logicalId,
+      await this.inspectStartupActions?.(resolved.entry.rigId, resolved.nodeId));
+    if (input.clearOverride) return clearStartupTextOverride(this.db, { nodeId: resolved.nodeId, logicalId: resolved.entry.logicalId,
+      contextIndex: input.contextIndex as number, ...(typeof input.overrideIndex === "number" ? { overrideIndex: input.overrideIndex } : {}), ...(typeof input.expectedRevision === "string" ? { expectedRevision: input.expectedRevision } : {}) });
+    return editSavedStartupText(this.db, { nodeId: resolved.nodeId, logicalId: resolved.entry.logicalId,
+      layer: input.layer as StartupTextLayer, recipeIndex: input.recipeIndex as number, contextIndex: input.contextIndex as number,
+      value: input.value as string, ...(typeof input.expectedRevision === "string" ? { expectedRevision: input.expectedRevision } : {}) });
+  }
+
   private describe(resolved: ResolvedSeat): SeatDescriptor {
     return {
       rigId: resolved.entry.rigId,
@@ -2331,18 +2937,17 @@ export class SeatLifecycleService {
 
   private latestSession(nodeId: string): LatestSessionRow | null {
     const row = this.db.prepare(
-      `SELECT id, session_name, status, origin, ${sessionCommunityHarnessSelect(this.db, "sessions")} AS community_harness FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
+      `SELECT id, session_name, status, origin, created_at, ${sessionCommunityHarnessSelect(this.db, "sessions")} AS community_harness FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1`,
     ).get(nodeId) as LatestSessionRow | undefined;
     return row ?? null;
   }
 
-  /** From 0.7.9 a fresh, fork or rebuild handover records its successor as launched (#2440); a successor from before
-   *  keeps origin=claimed. Name that case rather than suggest `rig unclaim`, which would end OpenRig's management. */
+  /** Migration 200 repairs established earlier successors. A released one still reads claimed; explain that case only
+   *  from the same positive evidence, never merely because this node had some earlier handover. */
   private earlierHandoverRefusal(nodeId: string, session: { id: string; session_name: string }, refuses: string): SeatRefusal | null {
-    if (this.latestSession(nodeId)?.id !== session.id) return null;
     const handover = this.db.prepare(
-      "SELECT continuity_outcome, handover_at FROM nodes WHERE id = ? AND handover_result = 'complete' AND continuity_outcome IN ('fresh', 'forked', 'rebuilt')",
-    ).get(nodeId) as { continuity_outcome: string; handover_at: string | null } | undefined;
+      `SELECT continuity_outcome, handover_at FROM (${earlierHandoverSuccessorQuery}) WHERE session_id = ? AND node_id = ?`,
+    ).get(session.id, nodeId) as { continuity_outcome: string; handover_at: string | null } | undefined;
     if (!handover) return null;
     return {
       ok: false,

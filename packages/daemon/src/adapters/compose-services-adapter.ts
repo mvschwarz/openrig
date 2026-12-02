@@ -242,10 +242,7 @@ export class ComposeServicesAdapter {
       };
       try {
         const transport = parsed.protocol === "https:" ? https : http;
-        const auth = parsed.username
-          ? `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`
-          : undefined;
-        const request = transport.request(parsed, { method: "GET", auth }, (response) => {
+        const request = transport.request(parsed, { method: "GET" }, (response) => {
           const status = response.statusCode ?? 0;
           // Settle first, then drop the socket on every status: an unread body
           // would hold the connection until timeout or GC, and a late error
@@ -253,8 +250,13 @@ export class ComposeServicesAdapter {
           done(status >= 200 && status < 400);
           response.destroy();
         });
-        timer = setTimeout(() => request.destroy(new Error("probe timeout")), timeoutMs);
+        timer = setTimeout(() => {
+          // Destroying an already-closed request need not emit another event.
+          done(false);
+          request.destroy();
+        }, timeoutMs);
         request.on("error", () => done(false));
+        request.on("close", () => done(false));
         request.end();
       } catch {
         done(false);

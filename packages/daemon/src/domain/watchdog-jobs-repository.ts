@@ -45,7 +45,23 @@ export const PHASE_D_POLICIES = [
   "quiet-release",
   // A person's mode ends at its scheduled end: one job per application.
   "mode-scheduled-end",
+  // Seat pool (#3395): one job per model member with a `pool` block, ensured by the daemon on launch, re-apply and
+  // daemon start once the job is armed (see seat-pool-registration.ts).
+  "seat-pool",
 ] as const;
+
+/**
+ * Policies daemon start ensures one active-or-stopped row for, keyed by the exact target session
+ * (`ensureAutoRegistrationAtStartup`). `idle-gate-qitem` is left out: its key is the seat's whole
+ * set of session aliases, and startup only audits it. `seat-pool` is left out too: it is also keyed by
+ * aliases, and its own daemon-start loop passes them to `ensureAutoRegistrationAtStartup`; on launch and
+ * re-apply its ensure reports duplicates without picking one. So a hand registration never replaces (and
+ * so never restarts) a job an operator stopped.
+ */
+export const AUTO_REGISTERED_POLICIES: readonly string[] = [
+  "parked-owner-consumer",
+  "delivery-digest-flush",
+];
 
 /** @deprecated since Phase D — use PHASE_D_POLICIES. */
 export const PHASE_C_POLICIES = PHASE_D_POLICIES;
@@ -288,6 +304,7 @@ export class WatchdogJobsRepository {
           WHERE session.session_name = ?
             AND usage.session_name = ?
             AND usage.availability = 'known'
+            AND COALESCE(usage.source, '') != 'runner_reported'
             AND usage.sampled_at IS NOT NULL
             AND julianday(usage.sampled_at) >= julianday(tenure.boot_at)
           ORDER BY session.id DESC
@@ -538,6 +555,96 @@ export class WatchdogJobsRepository {
   }
 
   /**
+   * `ensureAutoRegistration` for daemon start (#3437): when the tuple already holds more than one
+   * active/stopped row, keep one (a stopped row wins, as an operator opt-out; otherwise the newest),
+   * retire the rest as terminal, warn with every job id, and ensure again. Startup never aborts on it.
+   * `historicalTargetSessions` are the target's other names, as `ensureAutoRegistration` takes them: the rows under
+   * any of them count as one tuple (by default only the target's own name, as before).
+   */
+  ensureAutoRegistrationResolvingDuplicates(
+    input: EnsureAutoRegistrationInput,
+    warn: (message: string) => void,
+    historicalTargetSessions: string[] = [input.targetSession],
+  ): WatchdogJob {
+    try {
+      return this.ensureAutoRegistration(input, historicalTargetSessions);
+    } catch (error) {
+      if (!(error instanceof WatchdogJobsError) || error.code !== "auto_registration_ambiguous") throw error;
+    }
+    const targetGenerationUuid = input.targetGenerationUuid ?? null;
+    const rows = this.listAliasTuples(input.policy, historicalTargetSessions, targetGenerationUuid)
+      .filter((row) => row.state === "active" || row.state === "stopped");
+    const kept = [...rows].reverse().find((row) => row.state === "stopped") ?? rows[rows.length - 1]!;
+    const retired = rows.filter((row) => row.jobId !== kept.jobId);
+    this.db.transaction(() => {
+      for (const row of retired) {
+        this.markTerminal(
+          row.jobId,
+          `superseded: duplicate of ${kept.jobId}, retired at daemon start (auto_registration_ambiguous); was ${row.state}`,
+        );
+      }
+    })();
+    warn(
+      `[watchdog] ${input.policy}/${input.targetSession} had ${rows.length} active/stopped jobs; ` +
+      `kept ${kept.jobId} (${kept.state}) and retired ${retired.map((row) => `${row.jobId} (${row.state})`).join(", ")} as terminal. ` +
+      (kept.state !== "stopped"
+        ? `No action needed.`
+        : AUTO_REGISTERED_POLICIES.includes(input.policy)
+          ? `To turn it back on, run 'rig watchdog register' for the same policy and target; it now replaces the stopped job.`
+          : `It stays stopped: the daemon never restarts a job an operator stopped.`),
+    );
+    return this.ensureAutoRegistration(input, historicalTargetSessions);
+  }
+
+  /**
+   * Daemon start, one target at a time (#3437): `ensureAutoRegistrationResolvingDuplicates`, but any
+   * other failure for this target (e.g. `auto_registration_state_invalid` from a row in an unknown
+   * state) is warned with its error and startup moves on to the next target, so one bad target
+   * never stops the daemon from starting. The failure may come after duplicates were already
+   * retired, so the warning makes no claim that this target's jobs are unchanged.
+   */
+  ensureAutoRegistrationAtStartup(
+    input: EnsureAutoRegistrationInput,
+    warn: (message: string) => void,
+    historicalTargetSessions: string[] = [input.targetSession],
+  ): WatchdogJob | null {
+    try {
+      return this.ensureAutoRegistrationResolvingDuplicates(input, warn, historicalTargetSessions);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const details = error instanceof WatchdogJobsError && error.details !== undefined
+        ? `; details=${JSON.stringify(error.details)}`
+        : "";
+      warn(
+        `[watchdog] startup could not finish ensuring ${input.policy}/${input.targetSession} and continued: ` +
+        `${message}${details}`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Register a job. For an auto-registered policy, an existing active/stopped row for the same
+   * policy and target is replaced (marked terminal) in the same transaction, so stop-then-register
+   * never leaves two rows for the daemon's next `ensureAutoRegistration` to refuse (#3437).
+   */
+  registerReplacing(input: RegisterWatchdogJobInput): {
+    job: WatchdogJob;
+    replaced: Array<{ jobId: string; state: WatchdogJobState }>;
+  } {
+    if (!AUTO_REGISTERED_POLICIES.includes(input.policy)) return { job: this.register(input), replaced: [] };
+    return this.db.transaction(() => {
+      const prior = this.listExactTuple(input.policy, input.targetSession, input.targetGenerationUuid ?? null)
+        .filter((row) => row.state === "active" || row.state === "stopped");
+      const job = this.register(input);
+      for (const row of prior) {
+        this.markTerminal(row.jobId, `replaced by ${job.jobId} (watchdog register); was ${row.state}`);
+      }
+      return { job, replaced: prior.map((row) => ({ jobId: row.jobId, state: row.state })) };
+    })();
+  }
+
+  /**
    * Resolve the one active/stopped role-bound row across every historical
    * session alias for a node. Persisted states are intentionally closed:
    * unknown values are neither runnable jobs nor operator opt-outs.
@@ -656,6 +763,15 @@ export class WatchdogJobsRepository {
     const rows = this.db
       .prepare(`SELECT * FROM watchdog_jobs WHERE state = 'active' ORDER BY registered_at ASC`)
       .all() as JobRow[];
+    return rows.map(rowToJob);
+  }
+
+  /** The active jobs whose stored spec contains `text` (an exact substring, not a pattern), in listActive's order. A
+   *  reader that keys on one value loads only those, instead of every active job. */
+  listActiveContaining(text: string): WatchdogJob[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM watchdog_jobs WHERE state = 'active' AND instr(spec_yaml, ?) > 0 ORDER BY registered_at ASC`)
+      .all(text) as JobRow[];
     return rows.map(rowToJob);
   }
 
@@ -796,6 +912,22 @@ export class WatchdogJobsRepository {
     this.db
       .prepare(`UPDATE watchdog_jobs SET last_fired_condition = ? WHERE job_id = ?`)
       .run(receipt, jobId);
+  }
+
+  /**
+   * #3634: when the tuple has no active or stopped row and its newest row is terminal with one of `reasons` (a
+   * retirement the caller made and may undo), put that row back to active, keeping its id and history. Returns it,
+   * or null when there is nothing to put back (an ensure then registers as before).
+   */
+  reviveRetired(policy: string, targetSession: string, reasons: readonly string[]): WatchdogJob | null {
+    const rows = this.listExactTuple(policy, targetSession, null);
+    if (rows.some((row) => row.state === "active" || row.state === "stopped")) return null;
+    const newest = rows[rows.length - 1];
+    if (!newest || newest.state !== "terminal" || !reasons.includes(newest.terminalReason ?? "")) return null;
+    this.db
+      .prepare(`UPDATE watchdog_jobs SET state = 'active', terminal_reason = NULL WHERE job_id = ? AND state = 'terminal'`)
+      .run(newest.jobId);
+    return this.getByIdOrThrow(newest.jobId);
   }
 
   markTerminal(jobId: string, reason: string): void {

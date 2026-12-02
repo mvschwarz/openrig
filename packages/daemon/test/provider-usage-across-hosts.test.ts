@@ -273,6 +273,8 @@ describe("GET /api/provider/usage/hosts", () => {
       ["off", "ok", "off", "usage windows are off on this host (provider.usage_windows = false)"],
       ["shell", "unsupported-transport", "unavailable", "not read"],
     ]);
+    // #3625: an ssh entry points at the command that reads that host's seats and assignments over SSH.
+    expect(body.hosts.find((h) => h.hostId === "shell")!.error).toContain("rig provider status --host shell");
     expect(body.items.flatMap((g) => g.observations.map((o) => o.hostId)).sort()).toEqual(["a", "a", "local", "local"]);
   });
 
@@ -594,13 +596,17 @@ describe("round 3: every rendered field checked, failures kept to their host, a 
     expect(all.filter((r) => !isUsageRow(r))).toEqual([]);
     const seat = (seatSession: string, runtime: string) => ({ seatSession, rigName: "r", runtime, lifecycleState: "running" });
     const seats = configuredSeatAccounts({
-      seats: [seat("q@r", "codex"), seat("d@r", "codex"), seat("a@r", "claude-code"), seat("b@r", "claude-code"), seat("x@r", "pi"), seat("q@r", "codex")],
+      seats: [seat("q@r", "codex"), seat("d@r", "codex"), seat("a@r", "claude-code"), seat("b@r", "claude-code"), seat("x@r", "pi"), seat("q@r", "codex"),
+        // A Claude seat's own token or API key, and a seat moved to its own home by an account switch.
+        { ...seat("t@r", "claude-code"), claudeToken: { label: "team-a" } }, { ...seat("k@r", "claude-code"), claudeToken: { label: "ci", kind: "api-key" as const } },
+        { ...seat("h@r", "codex"), runtimeHome: { home: "/homes/h", source: "account-switch" as const } }],
       auth: { profiles: ["work-a"], seats: [{ seat: "q@r", rig: "r", runtime: "codex", cwd: "/w", authProfile: "work-a", updatedTs: "2026-10-12T10:00:00Z" },
         { seat: "d@r", rig: "r", runtime: "claude-code", cwd: "/w", authProfile: "gone", updatedTs: "2026-10-12T10:00:00Z" }] } as never,
       usage: after, claudeSamples: h.samples, codexHome: "/h/.codex", claudeConfigDir: undefined, home: "/h",
     });
-    expect(seats.length).toBe(6);
-    expect(new Set(seats.map((s) => s.configured.source))).toEqual(new Set(["registry", "default_login", "unknown"]));
+    expect(seats.length).toBe(9);
+    expect(new Set(seats.map((s) => s.configured.source))).toEqual(new Set(["registry", "default_login", "unknown", "claude_token"]));
+    expect(seats.find((s) => s.seatSession === "h@r")!.configured).toMatchObject({ homeFrom: "account-switch" });
     expect(seats.filter((s) => !isSeat(s))).toEqual([]);
   });
 
@@ -618,8 +624,22 @@ describe("round 3: every rendered field checked, failures kept to their host, a 
     ["seat account label", withSeat((x) => ({ ...x, configured: { ...(x["configured"] as Body), profileRef: TRAP } })), "seats"],
     ["seat registryNotes not a list", withSeat((x) => ({ ...x, registryNotes: 5 })), "seats"],
     ["seat differsFrom not a list", withSeat((x) => ({ ...x, observed: { ...(x["observed"] as Body), differsFrom: "dev-b@r" } })), "seats"],
+    ["seat assignment state", withSeat((x) => ({ ...x, assignment: { provider: "codex", state: TRAP, intended: null, applied: null } })), "seats"],
   ];
   const REASON = { rows: "this host served usage rows in a shape this daemon doesn't recognize", seats: "this host served seat accounts in a shape this daemon doesn't recognize" };
+
+  it("#3625: a host's seats carry its assignment verbatim; a host from before assignments still reads", async () => {
+    const assignment = { provider: "codex", state: "follows", intended: { label: "team", reference: "the login team saved in /h", requestedBy: "lead@r", at: "t" },
+      applied: { kind: "switched", label: "team", detail: "restarted in place", at: "t" } };
+    const newer = await host("newer", { rewrite: withSeat((x) => ({ ...x, assignment })) });
+    const older = await host("older-seats", { rewrite: withSeat((x) => x) });
+    const hub = await host("hub", { registry: [newer.entry(), older.entry()] });
+    const { body } = await view(hub);
+    expect(body.hosts.filter((h) => h.hostId !== "local").map((h) => [h.hostId, h.usage])).toEqual([["newer", "served"], ["older-seats", "served"]]);
+    const seatsOf = (id: string) => body.seatAccounts.find((s) => s.hostId === id)!.seats;
+    expect(seatsOf("newer")[0]!.assignment).toEqual(assignment);
+    expect(seatsOf("older-seats")[0]!.assignment).toBeUndefined();
+  });
 
   it("each rendered field class: a malformed host is unavailable with the reason; this host and a healthy one are served", async () => {
     const good = await host("good");

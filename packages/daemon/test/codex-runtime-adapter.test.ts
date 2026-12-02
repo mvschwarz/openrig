@@ -7,6 +7,10 @@ import Database from "better-sqlite3";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
+import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
+import { codexFilesystemOverrides } from "../src/domain/codex-member-permissions.js";
+import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import type { CodexFilesystemVerifier } from "../src/domain/codex-filesystem-preflight.js";
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { codexNonLoginShellArg } from "../src/domain/native-resume-probe.js";
 import type { NodeBinding, ResolvedStartupFile } from "../src/domain/runtime-adapter.js";
@@ -112,18 +116,18 @@ function gitDirOption(gitCwd: string | null): string {
   return gitCwd === null ? "" : ` --add-dir ${quote(nodePath.join(gitCwd, ".git"))}`;
 }
 
-function expectedResumeCommand(token = "sess-456", queueRoot: string | null = testQueueRoot(), model?: string, effort?: string, gitCwd: string | null = "/project"): string {
+function expectedResumeCommand(token = "sess-456", queueRoot: string | null = testQueueRoot(), model?: string, effort?: string, gitCwd: string | null = "/project", cwd = "/project"): string {
   const queueDirArg = queueRoot === null ? "" : ` --add-dir ${quote(queueRoot)}`;
   const modelArg = model ? ` -m ${quote(model)}` : "";
   const effortArg = effort ? ` -c ${quote(`model_reasoning_effort="${effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} resume ${quote(token)}${queueDirArg}${gitDirOption(gitCwd)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
 }
 
-function expectedForkCommand(parentId = "parent-thread-id", options: { model?: string; effort?: string; queueRoot?: string | null; gitCwd?: string | null } = {}): string {
+function expectedForkCommand(parentId = "parent-thread-id", options: { model?: string; effort?: string; queueRoot?: string | null; gitCwd?: string | null; cwd?: string } = {}): string {
   const queueDirArg = options.queueRoot === null ? "" : ` --add-dir ${quote(options.queueRoot ?? testQueueRoot())}`;
   const modelArg = options.model ? ` -m ${quote(options.model)}` : "";
   const effortArg = options.effort ? ` -c ${quote(`model_reasoning_effort="${options.effort}"`)}` : "";
-  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)}${gitDirOption(options.gitCwd === undefined ? "/project" : options.gitCwd)}`;
+  return `codex -s workspace-write '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false'${modelArg}${effortArg} fork${queueDirArg} ${quote(parentId)} -C ${quote(options.cwd ?? "/project")}${gitDirOption(options.gitCwd === undefined ? "/project" : options.gitCwd)}`;
 }
 
 function expectedProfileFreshLaunchCommand(profile: string, options: { cwd?: string; model?: string; queueRoot?: string | null } = {}): string {
@@ -134,9 +138,9 @@ function expectedProfileFreshLaunchCommand(profile: string, options: { cwd?: str
   return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' -C ${quote(cwd)}${gitDirArg}${queueDirArg}${modelArg}`;
 }
 
-function expectedProfileResumeCommand(profile: string, token = "sess-456", queueRoot: string | null = testQueueRoot(), gitCwd: string | null = "/project"): string {
+function expectedProfileResumeCommand(profile: string, token = "sess-456", queueRoot: string | null = testQueueRoot(), gitCwd: string | null = "/project", cwd = "/project"): string {
   const queueDirArg = queueRoot === null ? "" : ` --add-dir ${quote(queueRoot)}`;
-  return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume ${quote(token)}${queueDirArg}${gitDirOption(gitCwd)}`;
+  return `codex -p ${quote(profile)} '-c' 'check_for_update_on_startup=false' -c 'allow_login_shell=false' resume ${quote(token)}${queueDirArg} -C ${quote(cwd)}${gitDirOption(gitCwd)}`;
 }
 
 beforeEach(() => {
@@ -220,7 +224,7 @@ describe("Codex runtime adapter", () => {
     expect(result.ready).toBe(true);
   });
 
-  it.each(["codex-first-login.txt", "codex-first-login-0.162.1.txt"])("checkReady reports %s as a first-login gate instead of waiting for the runtime", async (fixture) => {
+  it.each(["codex-first-login.txt", "codex-first-login-0.162.1.txt", "codex-first-login-0.171.0.txt"])("checkReady reports %s as a first-login gate instead of waiting for the runtime", async (fixture) => {
     const firstLoginPrompt = fs.readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url), "utf8");
     const tmux = mockTmux({ capturePaneContent: vi.fn(async () => firstLoginPrompt) });
     const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses: () => [] });
@@ -230,7 +234,7 @@ describe("Codex runtime adapter", () => {
   });
 
   it.each(["bash", "node"])("checkReady rechecks a %s wrapper before reporting its first-login gate", async (paneCommand) => {
-    for (const fixture of ["codex-first-login-no-daemon.txt", "codex-first-login-no-daemon-80x24.txt", "codex-api-key-login-no-daemon.txt", "codex-first-login-0.162.1.txt"]) {
+    for (const fixture of ["codex-first-login-no-daemon.txt", "codex-first-login-no-daemon-80x24.txt", "codex-api-key-login-no-daemon.txt", "codex-first-login-0.162.1.txt", "codex-first-login-0.171.0.txt"]) {
       const paneContent = fs.readFileSync(new URL(`./fixtures/${fixture}`, import.meta.url), "utf8");
       const tmux = mockTmux({
         getPaneCommand: vi.fn(async () => paneCommand),
@@ -687,6 +691,56 @@ describe("Codex runtime adapter", () => {
     expect(result.ok).toBe(true);
     const sendText = tmux.sendText as ReturnType<typeof vi.fn>;
     expect(sendText).toHaveBeenCalledWith("r01-qa", expectedProfileFreshLaunchCommand("fleet"));
+  });
+
+  it.each(["fresh", "resume", "fork"] as const)("prepares a named profile's generated pod state before %s dispatch", async kind => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "codex-profile-state-"));
+    try {
+      const home = nodePath.join(root, "home"), cwd = nodePath.join(root, "project");
+      const shared = nodePath.join(root, "shared-docs"), state = nodePath.join(shared, "rigs/test-rig/state/dev");
+      const workspace = nodePath.join(root, "workspace");
+      fs.mkdirSync(home); fs.mkdirSync(cwd);
+      fs.writeFileSync(nodePath.join(home, "fleet.config.toml"), 'sandbox_mode = "workspace-write"\n');
+      vi.stubEnv("OPENRIG_SHARED_DOCS_ROOT", shared);
+      const prepareTeamWorkspace = vi.fn(() => [workspace]);
+      const tmux = mockTmux();
+      let stateReadyAtDispatch = false;
+      vi.mocked(tmux.sendText).mockImplementation(async () => {
+        stateReadyAtDispatch = fs.existsSync(state);
+        return { ok: true };
+      });
+      const adapter = new CodexRuntimeAdapter({ tmux, codexHome: home, sleep: async () => {},
+        listProcesses: () => [], resolveGitAddDirs: async () => [], prepareTeamWorkspace,
+        verifyProfilePreflight: async profile => ({ ok: true, profile }),
+        fsOps: { readFile: p => fs.readFileSync(p, "utf8"), writeFile: (p, text) => fs.writeFileSync(p, text),
+          exists: fs.existsSync, mkdirp: p => fs.mkdirSync(p, { recursive: true }), homedir: home },
+      });
+      const opts = { name: "dev-qa@test-rig", ...(kind === "resume" ? { resumeToken: "previous-thread" } : {}),
+        ...(kind === "fork" ? { forkSource: { kind: "native_id" as const, value: "parent-thread", pendingIdAllowed: true } } : {}) };
+      await adapter.launchHarness({ ...makeBinding(cwd), codexConfigProfile: "fleet", teamPermissionDefault: true }, opts);
+      expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).toContain(`--add-dir ${quote(state)}`);
+      expect(stateReadyAtDispatch).toBe(true);
+      expect(fs.existsSync(workspace)).toBe(false);
+      expect(prepareTeamWorkspace).not.toHaveBeenCalled();
+      fs.writeFileSync(nodePath.join(state, "proof.md"), "owned pod state");
+      expect(fs.readFileSync(nodePath.join(state, "proof.md"), "utf8")).toBe("owned pod state");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); vi.unstubAllEnvs(); }
+  });
+
+  it("omits the generated pod state when its preparation fails", async () => {
+    const tmux = mockTmux(), fsOps = mockFs();
+    const state = testQueueRoot("/fixture/shared");
+    vi.stubEnv("OPENRIG_SHARED_DOCS_ROOT", "/fixture/shared");
+    fsOps.mkdirp = p => { if (p === state) throw new Error("fixture state unavailable"); };
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps, sleep: async () => {},
+        resolveGitAddDirs: async () => [], verifyProfilePreflight: async profile => ({ ok: true, profile }) });
+      const result = await adapter.launchHarness({ ...makeBinding(), codexConfigProfile: "fleet" }, { name: "dev-qa@test-rig" });
+      expect(result.ok).toBe(true);
+      expect(vi.mocked(tmux.sendText).mock.calls[0]?.[1]).not.toContain(state);
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining("fixture state unavailable"));
+    } finally { warning.mockRestore(); vi.unstubAllEnvs(); }
   });
 
   it("omits generated writable roots for a read-only profile on fresh, resume and fork launches", async () => {
@@ -1543,7 +1597,25 @@ describe("Codex runtime adapter", () => {
     const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
     // ps joins argv with spaces; it does not retain the shell's quotes around each path.
     expect(codexCommandResumeToken(command.replace(/'/g, ""))).toBe("sess-456");
-    expect(command).toContain(`resume 'sess-456' --add-dir '${testQueueRoot(sharedDocsRoot)}' --add-dir '/project/.git'`);
+    expect(command).toContain(`resume 'sess-456' --add-dir '${testQueueRoot(sharedDocsRoot)}' -C '/project' --add-dir '/project/.git'`);
+  });
+
+  // A seat whose saved directory differs from the one its conversation was recorded in (rig seat set-cwd) would otherwise
+  // meet Codex's own "Working directory" picker; -C names the seat's directory, as the fresh launch does.
+  it("a resume names the seat's directory with -C after the conversation id, as the fresh launch does", async () => {
+    const cwd = "/work/seat dir";
+    const proof = provenCodexResume("sess-456");
+    const tmux = mockTmux({ getPanePid: proof.getPanePid });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), listProcesses: proof.listProcesses as never, readResumeEvidence: proof.readResumeEvidence });
+
+    const result = await adapter.launchHarness(makeBinding(cwd), { name: "dev-qa@test-rig", resumeToken: "sess-456" });
+
+    expect(result.ok).toBe(true);
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toBe(expectedResumeCommand("sess-456", testQueueRoot(), undefined, undefined, cwd, cwd));
+    expect(command).toContain("resume 'sess-456' --add-dir");
+    expect(command).toContain(" -C '/work/seat dir' --add-dir '/work/seat dir/.git'");
+    expect(codexCommandResumeToken(command.replace(/'/g, ""))).toBe("sess-456");
   });
 
   it("launchHarness sends correct resume command", async () => {
@@ -2839,6 +2911,311 @@ describe("a seat's own permission envelope (argv only, not native enforcement)",
     expect(command).toContain(" -s workspace-write");
     expect(command).not.toContain(" -a ");
     expect(command).not.toContain("exclude_slash_tmp");
+  });
+});
+
+describe("a seat's explicit filesystem policy (argv and native-read preflight, not enforcement)", () => {
+  const filesystemChoice = { approval: "never", filesystem: { ":minimal": "read", "/same": "write", "/same/private": "deny" }, network_access: false } satisfies import("../src/domain/codex-member-permissions.js").CodexFilesystemPermissions;
+
+  it.each(["fresh", "resume", "codex_id", "codex_last"])("keeps a wrapped filesystem launch and reports unverified policy on %s", async kind => {
+    const tmux = mockTmux();
+    const environment = new SeatLaunchEnvironment(tmux, { PATH: "/bin" }, "/same");
+    const command = vi.spyOn(environment, "command").mockImplementation(async (_session, core) => core);
+    const verifyFilesystemPolicy: CodexFilesystemVerifier = async request => request.launchWrapper?.length
+      ? { ok: true, verified: false, reason: "launch_wrapper can change the checked configuration" } : { ok: true, verified: true };
+    const launchWrapper = ["env", "CODEX_HOME=/other"];
+    const options = { codexHome: "/shared-home", verifyFilesystemPolicy, seatLaunchEnvironment: environment,
+      sleep: async () => {} };
+    if (kind === "fresh" || kind === "resume") {
+      const adapter = new CodexRuntimeAdapter({ ...options, tmux, fsOps: mockFs() });
+      const binding = { ...makeBinding("/same"), codexPermissions: filesystemChoice, launchWrapper };
+      const result = kind === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+        : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+      expect(result).toMatchObject({ ok: true, appliedLaunch: { reason: expect.stringContaining("policy not verified: launch_wrapper") } });
+    } else {
+      const restore = new CodexResumeAdapter(tmux, { ...options, maxWaitMs: 0 });
+      expect(await restore.resume("dev-a@test-rig", kind, "thread-A", "/same", undefined, "floor", undefined, undefined,
+        undefined, undefined, undefined, undefined, filesystemChoice, undefined, launchWrapper))
+        .toMatchObject({ ok: true, appliedLaunch: { reason: expect.stringContaining("policy not verified: launch_wrapper") } });
+    }
+    expect(command).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('default_permissions="openrig-seat"'), expect.objectContaining({ launchWrapper }));
+  });
+
+  it.each(["fresh", "resume"])("emits the selected policy on %s, with the seat's git dirs as write rules but no extra writable roots or shared policy files", async path => {
+    const tmux = mockTmux(), filesystem = mockFs();
+    const writes = vi.spyOn(filesystem, "writeFile");
+    const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: true }));
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: filesystem, sleep: async () => {}, verifyFilesystemPolicy,
+      codexHome: "/shared-home", resolveGitAddDirs: async () => ["/same/.git"], prepareSeatFolder: () => "/seat-state" });
+    const binding = { ...makeBinding("/same"), codexPermissions: filesystemChoice, launchPosture: "full_bypass" as const };
+    const result = path === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+      : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+    expect(result).toMatchObject({ ok: true });
+    const command = path === "fresh" ? vi.mocked(tmux.sendText).mock.calls[0]![1] : "core" in result ? result.core : "";
+    expect(command).toContain('default_permissions="openrig-seat"');
+    expect(command).toContain('"/same/private"="deny"');
+    // The envelope lets the seat write /same, so its git dir gets the explicit write rule Codex needs for `.git`.
+    expect(command).toContain('"/same/.git"="write"');
+    expect(command).not.toMatch(/--add-dir|danger-full-access|sandbox_workspace_write| -s /);
+    const withGit = { ...filesystemChoice, filesystem: { ...filesystemChoice.filesystem, "/same/.git": "write" } };
+    expect(verifyFilesystemPolicy).toHaveBeenCalledWith(expect.objectContaining({ permissions: withGit, cwd: "/same", codexHome: "/shared-home" }));
+    expect(writes.mock.calls.every(([path]) => !path.endsWith(".codex/config.toml"))).toBe(true);
+  });
+
+  // Plain workspace-write launches get the seat's git dirs as writable roots (#2000). Under a filesystem envelope Codex keeps
+  // `.git` read-only inside a writable root unless the profile names it, so a seat granted its folder couldn't commit.
+  it.each([
+    ["grants the folder through :workspace_roots", { ":workspace_roots": "write", ":minimal": "read" }, true],
+    ["grants the folder by its path", { "/same": "write", ":minimal": "read" }, true],
+    ["only reads the folder", { ":workspace_roots": "read", ":minimal": "read" }, false],
+    ["denies the folder under a broader write", { "/": "write", "/same": "deny" }, false],
+  ] as const)("an envelope that %s names the git dirs as writable only when it lets the seat write its folder", async (_label, rules, granted) => {
+    for (const path of ["fresh", "resume"]) {
+      const tmux = mockTmux();
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+        verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git", "/common/repo.git"] });
+      const binding = { ...makeBinding("/same"), codexPermissions: { approval: "never" as const, filesystem: { ...rules }, network_access: false } };
+      const result = path === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+        : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+      expect(result).toMatchObject({ ok: true });
+      const command = path === "fresh" ? vi.mocked(tmux.sendText).mock.calls[0]![1] : "core" in result ? result.core : "";
+      // A linked worktree's common git dir comes too, as on the plain launch.
+      expect(command.includes('"/same/.git"="write"') && command.includes('"/common/repo.git"="write"')).toBe(granted);
+      expect(command).not.toContain("--add-dir");
+    }
+  });
+
+  it("gives a restored seat (codex_id) the same git-dir write rules as its launch", async () => {
+    const tmux = mockTmux();
+    const restore = new CodexResumeAdapter(tmux, { codexHome: "/shared-home", sleep: async () => {}, maxWaitMs: 0,
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const envelope = { approval: "never" as const, filesystem: { ":workspace_roots": "write" as const }, network_access: false };
+    await restore.resume("dev-a@test-rig", "codex_id", "thread-A", "/same", undefined, "floor", undefined, undefined,
+      undefined, undefined, undefined, undefined, envelope);
+    const typed = vi.mocked(tmux.sendText).mock.calls.map((call) => call[1]).join("\n");
+    expect(typed).toContain('default_permissions="openrig-seat"');
+    expect(typed).toContain('"/same/.git"="write"');
+    expect(typed).not.toContain("--add-dir");
+  });
+
+  it("keeps an authored rule for a git dir, and a running Codex's own rules on an in-place restart", async () => {
+    const authored = { approval: "never" as const, filesystem: { "/same": "write" as const, "/same/.git": "read" as const }, network_access: false };
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const kept = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: authored }, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+    expect(kept.ok && kept.core).toContain('"/same/.git"="read"');
+    expect(kept.ok && kept.core).not.toContain('"/same/.git"="write"');
+    // A seat launched before the git-dir rules restarts in place with what it runs; one launched with them keeps them.
+    const envelope = { approval: "never" as const, filesystem: { "/same": "write" as const }, network_access: false };
+    const running = (permissionsConfig: string) => ({ permissionsConfig, networkOverride: false, daemonOptOut: false, nonLoginShell: false, addDirs: [] });
+    const before = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: envelope },
+      { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(envelope)[1]!) });
+    expect(before.ok && before.core).not.toContain('"/same/.git"');
+    const withGit = { ...envelope, filesystem: { ...envelope.filesystem, "/same/.git": "write" as const } };
+    const after = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: envelope },
+      { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(withGit)[1]!) });
+    expect(after.ok && after.core).toContain('"/same/.git"="write"');
+  });
+
+  // #4031 review X-F1: an authored rule for the git dir in another accepted spelling is the person's choice, kept as is.
+  it("keeps an authored git-dir rule written with a trailing slash, with no write rule beside it", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const authored = { approval: "never" as const, filesystem: { "/same": "write" as const, "/same/.git/": "read" as const }, network_access: false };
+    expect(await adapter.launchHarness({ ...makeBinding("/same"), codexPermissions: authored }, { name: "dev-a@test-rig" })).toMatchObject({ ok: true });
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toContain('"/same/.git/"="read"');
+    expect(command).not.toContain('"/same/.git"="write"');
+  });
+
+  // #4031 review X-F2: an in-place restart carries the override the running Codex has, whatever the resolver says now, and
+  // preflights that same policy; a changed saved choice isn't carried, so the restart's drift check reports it.
+  it("carries a running Codex's generated git-dir rules through an in-place restart, and preflights them", async () => {
+    const envelope = { approval: "never" as const, filesystem: { "/same": "write" as const }, network_access: false };
+    const ranWith = { ...envelope, filesystem: { ...envelope.filesystem, "/same/.git": "write" as const } };
+    const running = (permissionsConfig: string) => ({ permissionsConfig, networkOverride: false, daemonOptOut: false, nonLoginShell: false, addDirs: [] });
+    for (const resolved of [[], ["/other/.git"]]) {
+      const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: true }));
+      const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+        verifyFilesystemPolicy, resolveGitAddDirs: async () => resolved });
+      const restart = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: envelope },
+        { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(ranWith)[1]!) });
+      expect(restart.ok && restart.core).toContain(codexFilesystemOverrides(ranWith)[1]!.replaceAll("'", ""));
+      expect(restart.ok && restart.core).not.toContain("/other/.git");
+      expect(verifyFilesystemPolicy).toHaveBeenCalledWith(expect.objectContaining({ permissions: ranWith }));
+    }
+    // #4031 round 3: a write grant removed from the saved envelope since launch isn't carried. The restart emits the saved
+    // envelope fresh, so its permissions override differs from the running one, which is what the drift check compares.
+    const launchedWith = { ...envelope, filesystem: { "/same": "write" as const, "/scratch": "write" as const, "/same/.git": "write" as const } };
+    const removed = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const afterRemoval = await removed.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: envelope },
+      { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(launchedWith)[1]!) });
+    expect(afterRemoval.ok && afterRemoval.core).not.toContain("/scratch");
+    expect(afterRemoval.ok && afterRemoval.core).toContain(codexFilesystemOverrides(ranWith)[1]!);
+    expect(afterRemoval.ok && afterRemoval.core).not.toContain(codexFilesystemOverrides(launchedWith)[1]!);
+    // The saved choice changed since launch: the restart emits the new envelope (with its git dir), not the running one.
+    const changed = { ...envelope, filesystem: { ...envelope.filesystem, "/same/private": "deny" as const } };
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: mockFs(), sleep: async () => {}, codexHome: "/shared-home",
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    const fresh = await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: changed },
+      { name: "dev-a@test-rig", resumeToken: "thread-A", running: running(codexFilesystemOverrides(ranWith)[1]!) });
+    expect(fresh.ok && fresh.core).toContain('"/same/private"="deny"');
+    expect(fresh.ok && fresh.core).toContain('"/same/.git"="write"');
+  });
+
+  it("refuses a native-read mismatch before dispatching any command", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), verifyFilesystemPolicy: async () => ({ ok: false, error: "lower profile adds a writable root" }) });
+    expect(await adapter.launchHarness({ ...makeBinding("/same"), codexPermissions: filesystemChoice }, { name: "dev-a@test-rig" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("lower profile") });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["fresh", "resume"])("pins the normal account home on the native read and %s command", async kind => {
+    const previous = process.env.CODEX_HOME;
+    delete process.env.CODEX_HOME;
+    try {
+      const tmux = mockTmux();
+      const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: false, reason: "native read timed out" }));
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps: { ...mockFs(), homedir: "/normal-account" }, sleep: async () => {}, verifyFilesystemPolicy });
+      const binding = { ...makeBinding("/same"), codexPermissions: filesystemChoice };
+      const result = kind === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+        : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+      expect(result).toMatchObject({ ok: true, appliedLaunch: { reason: "policy not verified: native read timed out" } });
+      expect(verifyFilesystemPolicy).toHaveBeenCalledWith(expect.objectContaining({ codexHome: "/normal-account/.codex" }));
+      const command = kind === "fresh" ? vi.mocked(tmux.sendText).mock.calls[0]?.[1] : "command" in result ? result.command : "";
+      expect(command).toContain("CODEX_HOME='/normal-account/.codex'");
+      expect(command).toContain('default_permissions="openrig-seat"');
+      expect(command).toContain('"/same/private"="deny"');
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previous;
+    }
+  });
+
+  it("reports a thrown native reader as unverified before handover without changing config or sending input", async () => {
+    const tmux = mockTmux(), filesystem = mockFs();
+    const write = vi.spyOn(filesystem, "writeFile");
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: filesystem,
+      verifyFilesystemPolicy: async () => { throw new Error("private error contents"); } });
+    expect(await adapter.preflightLaunch({ ...makeBinding(), codexPermissions: filesystemChoice }))
+      .toEqual({ ok: true, warnings: ["policy not verified: Native Codex configuration reader failed"] });
+    expect(write).not.toHaveBeenCalled();
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it("carries a pre-cutover check into one launch and checks again for a later launch", async () => {
+    const tmux = mockTmux();
+    const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>()
+      .mockResolvedValueOnce({ ok: true, verified: false, reason: "native read timed out" })
+      .mockResolvedValueOnce({ ok: false, error: "later policy conflict" });
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, verifyFilesystemPolicy });
+    const binding = { ...makeBinding("/same"), codexPermissions: filesystemChoice };
+    expect(await adapter.preflightLaunch(binding)).toMatchObject({ ok: true });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+    expect(await adapter.launchHarness(binding, { name: "dev-a@test-rig" }))
+      .toMatchObject({ ok: true, warnings: ["policy not verified: native read timed out"],
+        appliedLaunch: { reason: "policy not verified: native read timed out" } });
+    expect(verifyFilesystemPolicy).toHaveBeenCalledTimes(1);
+    vi.mocked(tmux.sendText).mockClear();
+    expect(await adapter.launchHarness(binding, { name: "dev-a@test-rig" })).toMatchObject({ ok: false, error: "later policy conflict" });
+    expect(verifyFilesystemPolicy).toHaveBeenCalledTimes(2);
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { homes: ["/shared-home", "/shared-home"], cwds: ["/same", "/same"] },
+    { homes: ["/shared-home", "/shared-home"], cwds: ["/project-a", "/project-b"] },
+    { homes: ["/home-a", "/home-b"], cwds: ["/same", "/same"] },
+  ] satisfies { homes: [string, string]; cwds: [string, string] }[])("keeps A/B/A policies separate with home/cwd sharing: %j", async ({ homes, cwds }) => {
+    const tmux = mockTmux();
+    const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: true }));
+    // Separation only: git-dir write rules are their own cells above.
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), sleep: async () => {}, verifyFilesystemPolicy,
+      seatHome: id => id === "A" ? homes[0] : homes[1], resolveGitAddDirs: async () => [] });
+    const other: import("../src/domain/codex-member-permissions.js").CodexFilesystemPermissions = {
+      approval: "on-request", filesystem: { ":minimal": "read", "/lease/b": "write" }, network_access: false,
+    };
+    for (const { id, cwd, permissions } of [
+      { id: "A", cwd: cwds[0], permissions: filesystemChoice },
+      { id: "B", cwd: cwds[1], permissions: other },
+      { id: "A", cwd: cwds[0], permissions: filesystemChoice },
+    ]) {
+      expect(await adapter.launchHarness({ ...makeBinding(cwd), nodeId: id,
+        codexPermissions: permissions }, { name: `dev-${id}@test-rig` })).toMatchObject({ ok: true });
+    }
+    const commands = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
+    expect(commands).toHaveLength(3);
+    expect(commands[0]).toContain('"/same/private"="deny"');
+    expect(commands[0]).not.toContain('"/lease/b"');
+    expect(commands[1]).toContain('"/lease/b"="write"');
+    expect(commands[1]).not.toContain('"/same/private"');
+    expect(commands[2]).toEqual(commands[0]);
+    expect(verifyFilesystemPolicy.mock.calls.map(call => call[0])).toEqual([
+      expect.objectContaining({ codexHome: homes[0], cwd: cwds[0], permissions: filesystemChoice }),
+      expect.objectContaining({ codexHome: homes[1], cwd: cwds[1], permissions: other }),
+      expect.objectContaining({ codexHome: homes[0], cwd: cwds[0], permissions: filesystemChoice }),
+    ]);
+  });
+
+  it("keeps a named configuration profile and the authored filesystem policy on resume", async () => {
+    const tmux = mockTmux();
+    const verifyFilesystemPolicy = vi.fn<CodexFilesystemVerifier>(async () => ({ ok: true, verified: false, reason: "profile reader unavailable" }));
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), verifyFilesystemPolicy,
+      verifyProfilePreflight: async profile => ({ ok: true, profile }) });
+    expect(await adapter.buildResumeCommand({ ...makeBinding("/same"), codexPermissions: filesystemChoice, codexConfigProfile: "named" },
+      { name: "dev-a@test-rig", resumeToken: "thread-A" })).toMatchObject({ ok: true,
+        core: expect.stringMatching(/-p 'named' .*default_permissions="openrig-seat"/), appliedLaunch: { reason: "policy not verified: profile reader unavailable" } });
+    expect(verifyFilesystemPolicy).toHaveBeenCalledWith(expect.objectContaining({ codexConfigProfile: "named" }));
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["codex_id", "codex_last"])("legacy restore %s carries the same policy and refuses a failed native read", async kind => {
+    const tmux = mockTmux();
+    const restore = new CodexResumeAdapter(tmux, { codexHome: "/shared-home", maxWaitMs: 0, sleep: async () => {},
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: true }), resolveGitAddDirs: async () => ["/same/.git"] });
+    await restore.resume("dev-a@test-rig", kind, "thread-A", "/same", undefined, "full_bypass", undefined, undefined,
+      undefined, undefined, undefined, undefined, filesystemChoice);
+    const command = vi.mocked(tmux.sendText).mock.calls[0]![1];
+    expect(command).toContain('default_permissions="openrig-seat"');
+    expect(command).toContain('"/same/private"="deny"');
+    expect(command).not.toMatch(/--add-dir|danger-full-access|sandbox_workspace_write| -s /);
+    vi.mocked(tmux.sendText).mockClear();
+    const refusing = new CodexResumeAdapter(tmux, { verifyFilesystemPolicy: async () => ({ ok: false, error: "policy mismatch" }) });
+    expect(await refusing.resume("dev-a@test-rig", kind, "thread-A", "/same", undefined, "floor", undefined, undefined,
+      undefined, undefined, undefined, undefined, filesystemChoice)).toMatchObject({ ok: false, message: "policy mismatch" });
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["fresh", "resume", "codex_id", "codex_last"])("checks a filesystem seat's named profile load before dispatch on %s", async kind => {
+    const tmux = mockTmux();
+    const verifyFilesystemPolicy: CodexFilesystemVerifier = async () => ({ ok: true, verified: false, reason: "profile configuration cannot be compared" });
+    if (kind === "fresh" || kind === "resume") {
+      const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(), verifyFilesystemPolicy,
+        verifyProfilePreflight: async profile => ({ ok: false, profile, error: "profile failed to load" }) });
+      const binding = { ...makeBinding(), codexPermissions: filesystemChoice, codexConfigProfile: "broken" };
+      const result = kind === "fresh" ? await adapter.launchHarness(binding, { name: "dev-a@test-rig" })
+        : await adapter.buildResumeCommand(binding, { name: "dev-a@test-rig", resumeToken: "thread-A" });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining("profile failed to load") });
+    } else {
+      const restore = new CodexResumeAdapter(tmux, { verifyFilesystemPolicy, exec: async () => { throw new Error("profile failed to load"); } });
+      expect(await restore.resume("dev-a@test-rig", kind, "thread-A", "/same", "broken", "floor", undefined, undefined,
+        undefined, undefined, undefined, undefined, filesystemChoice)).toMatchObject({ ok: false, message: expect.stringContaining("profile failed to load") });
+    }
+    expect(tmux.sendText).not.toHaveBeenCalled();
+  });
+
+  it("refuses a filesystem seat's broken named profile during pre-cutover checks", async () => {
+    const tmux = mockTmux();
+    const adapter = new CodexRuntimeAdapter({ tmux, fsOps: mockFs(),
+      verifyFilesystemPolicy: async () => ({ ok: true, verified: false, reason: "profile configuration cannot be compared" }),
+      verifyProfilePreflight: async profile => ({ ok: false, profile, error: "profile failed to load" }) });
+    expect(await adapter.preflightLaunch({ ...makeBinding(), codexPermissions: filesystemChoice, codexConfigProfile: "broken" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("profile failed to load") });
+    expect(tmux.sendText).not.toHaveBeenCalled();
   });
 });
 

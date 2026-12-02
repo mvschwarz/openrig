@@ -52,6 +52,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
   let local: Awaited<ReturnType<typeof serve>>;
   let remote: Awaited<ReturnType<typeof serve>>;
   let remoteAnswer: Answer;
+  let remoteRow: Record<string, unknown>;
   let home: string;
   let out: string[];
   let err: string[];
@@ -79,11 +80,22 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
       ? { status: 200, data: { healthy: true, selfHostId: "vm-a" } }
       : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
     localPort = Number(new URL(local.url).port);
+    remoteRow = { ...ROW };
+    const remoteTransitions: Array<{ transitionId: number; state: string; transitionNote: string | null }> = [
+      { transitionId: 1, state: "pending", transitionNote: null },
+    ];
     remoteAnswer = (req) => {
       if (req.path === "/healthz") return { status: 200, data: { healthy: true, selfHostId: "devbox-id" } };
-      if (req.path.endsWith("/transitions")) return { status: 200, data: [{ transitionId: 1, state: "pending" }] };
+      if (req.path.endsWith("/transitions")) return { status: 200, data: remoteTransitions };
       if (req.path.startsWith("/api/queue/list")) return { status: 200, data: [ROW] };
-      return { status: 200, data: ROW };
+      if (req.method === "POST" && req.path.endsWith("/update")) {
+        remoteRow = { ...remoteRow, ...(req.body as Record<string, unknown>) };
+        const transitionNote = (req.body as { transitionNote?: unknown }).transitionNote;
+        if (typeof transitionNote === "string") {
+          remoteTransitions.push({ transitionId: remoteTransitions.length + 1, state: String(remoteRow.state), transitionNote });
+        }
+      }
+      return { status: 200, data: remoteRow };
     };
     remote = await serve((req) => remoteAnswer(req));
     hosts = [
@@ -118,10 +130,24 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(process.exitCode).toBeUndefined();
   });
 
+  it.each([[[]], [["--full"]]])("show --host gives a command for the same remote notes with flags %j", async (flags) => {
+    const notes = {
+      count: 1,
+      latest: { actorSession: "sender@foo", ts: "2026-11-19T12:59:00.000Z", excerpt: "extra context" },
+      transitionsCommand: "rig queue transitions 'qitem-remote-1' --full",
+    };
+    remoteRow = { ...remoteRow, state: "in-progress", notesSinceClaim: notes };
+    await run("show", "qitem-remote-1", "--host", "devbox", "--json", ...flags);
+    expect(JSON.parse(out.join("\n")).notesSinceClaim).toEqual({
+      ...notes,
+      transitionsCommand: "rig queue transitions 'qitem-remote-1' --host 'devbox' --full",
+    });
+  });
+
   it("transitions --host reads the remote log", async () => {
     await run("transitions", "qitem-remote-1", "--host", "devbox", "--json", "--full");
     expect(remoteQueueCalls().map((c) => c.path)).toEqual(["/api/queue/qitem-remote-1/transitions"]);
-    expect(JSON.parse(out.join("\n"))).toEqual([{ transitionId: 1, state: "pending" }]);
+    expect(JSON.parse(out.join("\n"))).toEqual([{ transitionId: 1, state: "pending", transitionNote: null }]);
   });
 
   it("list --host lists the remote rows, its filters kept and no rig derived from this host's seat", async () => {
@@ -143,7 +169,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
 
   it("update --host writes on the remote daemon, the actor stamped with this host's id", async () => {
     await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--note", "settled from vm-a", "--json");
-    const [call] = remoteQueueCalls();
+    const call = remoteQueueCalls().find((entry) => entry.method === "POST");
     expect(call).toMatchObject({ method: "POST", path: "/api/queue/qitem-remote-1/update" });
     expect(call!.headers["x-openrig-session"]).toBe("dev@fabrica@vm-a");
     expect(call!.headers.authorization).toBe("Bearer s3cret");
@@ -208,7 +234,7 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
   it("a self-id learned at the entry's current URL routes to that entry", async () => {
     bind({ observedUrl: remote.url });
     await run("update", "qitem-remote-1", "--host", "devbox-self-id", "--state", "done", "--json");
-    expect(remoteQueueCalls().map((c) => c.path)).toEqual(["/api/queue/qitem-remote-1/update"]);
+    expect(remoteQueueCalls().map((c) => c.path)).toEqual(["/api/queue/qitem-remote-1/update", "/api/queue/qitem-remote-1"]);
     expect(process.exitCode).toBeUndefined();
   });
 
@@ -263,24 +289,84 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     const { compactOutputEnabled } = await import("../src/queue-receipt.js");
     expect(compactOutputEnabled()).toBe(true);
     // The remote daemon's own id equals the alias: the receipt must still call the row remote.
-    remoteAnswer = (req) => req.path === "/healthz" ? { status: 200, data: { selfHostId: "devbox" } } : { status: 200, data: ROW };
+    remoteAnswer = (req) => req.path === "/healthz"
+      ? { status: 200, data: { selfHostId: "devbox" } }
+      : { status: 200, data: { ...ROW, state: "in-progress" } };
     await run("update", "qitem-remote-1", "--host", "devbox", "--state", "in-progress", "--json");
     const receipt = JSON.parse(out.join("\n"));
     expect(receipt.host).toBe("devbox");
     expect(receipt.receipt.fullCommand).toBe("rig queue show 'qitem-remote-1' --host 'devbox' --full --json");
   });
 
+  // The owner's daemon computes a note's advice with commands that run there. Written with --host, the writer runs its
+  // next command here, so both commands carry the same --host, in the JSON and in the compact text receipt.
+  const advice = (to: string) => `Recorded on qitem-remote-1's history. This note does not wake ops@devbox. If they need it now, `
+    + `send them a message or create a queue item addressed to them: rig send ops@devbox "<message>"${to}, or rig queue create `
+    + `--destination ops@devbox${to} --summary "<what they need>" --body-file <file>.`;
+  /** The remote answers a note with that advice, and records the note under the sender it was sent as, which is how the
+   *  CLI proves the note landed. */
+  const remoteAdvisesNotes = () => {
+    const transitions: Array<Record<string, unknown>> = [{ transitionId: 1, state: "pending", transitionNote: null, actorSession: "ops@devbox" }];
+    remoteAnswer = (req) => {
+      if (req.path === "/healthz") return { status: 200, data: { healthy: true, selfHostId: "devbox-id" } };
+      if (req.path.endsWith("/transitions")) return { status: 200, data: transitions };
+      if (req.method === "POST" && req.path.endsWith("/update")) {
+        transitions.push({ transitionId: transitions.length + 1, state: "pending",
+          transitionNote: (req.body as { transitionNote: string }).transitionNote, actorSession: String(req.headers["x-openrig-session"]) });
+        return { status: 200, data: { ...ROW, advisories: [
+          { code: "note_without_wake", qitemId: "qitem-remote-1", owner: "ops@devbox", message: advice("") }] } };
+      }
+      return { status: 200, data: ROW };
+    };
+  };
+
+  it("a --host note's advice names the registry entry when the note was written with a learned self-id", async () => {
+    // rig send --host reads the registry alone, so the commands name the entry the self-id resolved to.
+    bind({ observedUrl: remote.url });
+    remoteAdvisesNotes();
+    await run("update", "qitem-remote-1", "--host", "devbox-self-id", "--note", "the answer you asked for", "--json");
+    expect(err).toEqual([]);
+    expect(JSON.parse(out.join("\n")).advisories).toEqual([
+      { code: "note_without_wake", qitemId: "qitem-remote-1", owner: "ops@devbox", host: "devbox", message: advice(" --host devbox") }]);
+  });
+
+  it("a --host note's advice names commands that reach the owner from this host", async () => {
+    remoteAdvisesNotes();
+    await run("update", "qitem-remote-1", "--host", "devbox", "--note", "the answer you asked for", "--json");
+    expect(err).toEqual([]);
+    expect(JSON.parse(out.join("\n")).advisories).toEqual([
+      { code: "note_without_wake", qitemId: "qitem-remote-1", owner: "ops@devbox", host: "devbox", message: advice(" --host devbox") }]);
+    out.length = 0;
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "1");
+    await run("update", "qitem-remote-1", "--host", "devbox", "--note", "one more detail");
+    expect(err).toEqual([]);
+    expect(out.join("\n")).toContain(`  advisory: ${advice(" --host devbox")}`);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("only a --host write's note advice changes; wording this CLI doesn't know gains one sentence", async () => {
+    const { noteAdvisoriesForHost } = await import("../src/queue-receipt.js");
+    const park = { code: "park_without_wake", qitemId: "qitem-remote-1", message: "No wake is set for this park." };
+    const note = { code: "note_without_wake", qitemId: "qitem-remote-1", owner: "ops@devbox", message: "This note does not wake ops@devbox." };
+    const row = { qitemId: "qitem-remote-1", advisories: [park, note] };
+    expect(noteAdvisoriesForHost(row, undefined)).toBe(row);
+    expect(noteAdvisoriesForHost(row, "devbox")).toEqual({ qitemId: "qitem-remote-1", advisories: [park,
+      { ...note, host: "devbox", message: "This note does not wake ops@devbox. ops@devbox is on host devbox: add --host devbox to reach them from here." }] });
+  });
+
   it("without --host every verb asks the selected daemon, as before", async () => {
     local.close();
     local = await serve((req) => req.path === "/healthz"
       ? { status: 200, data: { selfHostId: "vm-a" } }
-      : { status: 200, data: req.path.startsWith("/api/queue/list") ? [] : ROW });
+      : { status: 200, data: req.path.startsWith("/api/queue/list") ? [] : { ...ROW, state: "done" } });
     localPort = Number(new URL(local.url).port);
     await run("show", "qitem-remote-1", "--json");
     await run("list", "--json");
     await run("update", "qitem-remote-1", "--state", "done", "--json");
     expect(remote.seen).toEqual([]);
-    expect(localQueueCalls().map((c) => c.path.split("?")[0])).toEqual(["/api/queue/qitem-remote-1", "/api/queue/list", "/api/queue/qitem-remote-1/update"]);
+    expect(localQueueCalls().map((c) => c.path.split("?")[0])).toEqual([
+      "/api/queue/qitem-remote-1", "/api/queue/list", "/api/queue/qitem-remote-1/update", "/api/queue/qitem-remote-1",
+    ]);
     // The local list still derives the rig from the seat, and no sender is stamped with a host id.
     expect(new URL(localQueueCalls()[1]!.path, "http://x").searchParams.get("rig")).toBe("fabrica");
     expect(localQueueCalls()[2]!.headers["x-openrig-session"]).toBe("dev@fabrica");

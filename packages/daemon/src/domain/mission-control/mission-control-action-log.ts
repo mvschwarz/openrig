@@ -26,11 +26,16 @@ export const MISSION_CONTROL_VERBS = [
   // answer: the person's answer to an ask addressed to them (a choice or their words), recorded on that row and
   // returned to the asking seat as Slack's answers are.
   "answer",
+  // dismiss: the person closes an open informational update addressed to them (state=done, no-follow-on). Not approval,
+  // proof of delivery or a reply: the update's body and history stay inspectable.
+  "dismiss",
 ] as const;
 
 export type MissionControlVerb = (typeof MISSION_CONTROL_VERBS)[number];
 
 export interface MissionControlActionRecordInput {
+  /** Reserved by a composing transactional writer; ordinary callers let the log allocate it. */
+  actionId?: string;
   actionVerb: MissionControlVerb;
   qitemId: string | null;
   actorSession: string;
@@ -48,6 +53,7 @@ export interface MissionControlActionRecordInput {
 }
 
 export interface MissionControlActionEntry {
+  importedFrom?: string;
   actionId: string;
   actionVerb: MissionControlVerb;
   qitemId: string | null;
@@ -77,6 +83,7 @@ interface ActionRow {
   notify_result: string | null;
   audit_notes_json: string | null;
   identity_provenance?: string | null;
+  imported_from?: string | null;
 }
 
 export class MissionControlActionLogError extends Error {
@@ -103,8 +110,10 @@ function hasIdentityProvenanceColumn(db: Database.Database): boolean {
 
 export class MissionControlActionLog {
   private readonly hasProvenanceCol: boolean;
+  private readonly hasImportedFrom: boolean;
   constructor(private readonly db: Database.Database) {
     this.hasProvenanceCol = hasIdentityProvenanceColumn(db);
+    this.hasImportedFrom = !!db.prepare("SELECT 1 FROM pragma_table_info('mission_control_actions') WHERE name = 'imported_from'").get();
   }
 
   /**
@@ -135,7 +144,7 @@ export class MissionControlActionLog {
         { actionVerb: input.actionVerb },
       );
     }
-    const actionId = ulid();
+    const actionId = input.actionId ?? ulid();
     const baseCols = [
       actionId,
       input.actionVerb,
@@ -188,6 +197,15 @@ export class MissionControlActionLog {
     };
   }
 
+  /** Exact all-history reconciliation; unrelated later actions cannot evict a committed operation. */
+  findOperation(qitemId: string, operation: string): MissionControlActionEntry | null {
+    const row = this.db.prepare(`SELECT * FROM mission_control_actions WHERE qitem_id = ?
+      ${this.hasImportedFrom ? "AND imported_from IS NULL" : ""}
+      AND json_valid(audit_notes_json) AND json_extract(audit_notes_json, '$.operation') = ? ORDER BY rowid LIMIT 1`)
+      .get(qitemId, operation) as ActionRow | undefined;
+    return row ? rowToEntry(row) : null;
+  }
+
   listRecent(limit = 50): MissionControlActionEntry[] {
     const rows = this.db
       .prepare(
@@ -228,6 +246,7 @@ export class MissionControlActionLog {
 
 function rowToEntry(row: ActionRow): MissionControlActionEntry {
   return {
+    ...(row.imported_from ? { importedFrom: row.imported_from } : {}),
     actionId: row.action_id,
     actionVerb: row.action_verb as MissionControlVerb,
     qitemId: row.qitem_id,

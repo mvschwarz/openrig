@@ -105,11 +105,41 @@ it("reads the census without projecting non-owned topical rows, and still refuse
   t.db.prepare("UPDATE queue_items SET chain_of_record = ? WHERE qitem_id = ?").run("{not json", foreign.qitemId);
   expect(t.service.list().map((o) => o.row.qitemId)).toEqual([id]);
 
-  // Exactly 10000 tagged rows refuses the census even though none of the extra rows is owned.
+  // The census reads only the occurrence namespace: topical rows can't fill it and hide an occurrence.
   const insert = t.db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, tags)
     VALUES (?, ?, ?, 'peer@rig', 'owner@rig', 'done', 'x', '["health-diagnosis"]')`);
-  t.db.transaction(() => { for (let i = 0; i < 9998; i++) insert.run(`qitem-topical-${i}`, "2026-09-01T00:00:00Z", "2026-09-01T00:00:00Z"); })();
+  t.db.transaction(() => { for (let i = 0; i < 9999; i++) insert.run(`qitem-topical-${i}`, "2026-09-01T00:00:00Z", "2026-09-01T00:00:00Z"); })();
+  const prepare = vi.spyOn(t.db, "prepare");
+  expect(t.service.list().map((o) => o.row.qitemId)).toEqual([id]);
+  const census = prepare.mock.calls.map(([sql]) => String(sql)).find((sql) => sql.includes("json_each(queue_items.tags)"))!;
+  prepare.mockRestore();
+  // A search of the primary-key range, not a scan of every queue row.
+  const plan = t.db.prepare(`EXPLAIN QUERY PLAN ${census}`).all("a", "b", "health-diagnosis", 1) as Array<{ detail: string }>;
+  expect(plan.map((row) => row.detail).join(" | ")).toMatch(/SEARCH queue_items USING INDEX sqlite_autoindex_queue_items_1 \(qitem_id>\? AND qitem_id<\?\)/);
+
+  // Exactly 10000 tagged rows in the namespace refuses the census before ownership is read.
+  t.db.transaction(() => { for (let i = 0; i < 9999; i++) insert.run(`qitem-health-diagnosis-x${i}`, "2026-09-01T00:00:00Z", "2026-09-01T00:00:00Z"); })();
   expect(() => t.service.list()).toThrow("health_diagnosis_census_truncated");
+});
+
+it("keeps exact census membership and newest-first order across the id range", async () => {
+  const t = setup(); const p = t.policy.read().policy;
+  t.policy.apply({ ...p, diagnosis: { ...p.diagnosis, enabled: true, owner: "owner@rig" } }, "actor@rig");
+  const original = (await t.service.evaluate("actor@rig", true)).actions[0]!.qitemId;
+  const packet = JSON.parse(t.queue.getById(original)!.body);
+  t.db.prepare("UPDATE queue_items SET ts_created = ? WHERE qitem_id = ?").run("2026-09-02T00:00:00Z", original);
+  const insert = t.db.prepare(`INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, body, tags)
+    VALUES (?, ?, ?, 'peer@rig', 'owner@rig', 'done', ?, ?)`);
+  const add = (id: string, date: string, tags: string[], findingId?: string) => {
+    const body = findingId ? JSON.stringify({ ...packet, finding: { ...packet.finding, id: findingId } }) : "not an occurrence";
+    insert.run(id, date, date, body, JSON.stringify(tags));
+  };
+  add("qitem-health-diagnosis-a", "2026-09-03T00:00:00Z", ["health-diagnosis"], "a");
+  add("qitem-health-diagnosis-Ω", "2026-09-01T00:00:00Z", ["health-diagnosis"], "Ω");
+  for (const id of ["qitem-health-diagnosis", "qitem-health-diagnosis.extra", "qitem-topical"])
+    add(id, "2026-09-04T00:00:00Z", ["health-diagnosis"]);
+  add("qitem-health-diagnosis-no-tag", "2026-09-04T00:00:00Z", ["health-diagnosis-extra"]);
+  expect(t.service.list(false).map(o => o.row.qitemId)).toEqual(["qitem-health-diagnosis-a", original, "qitem-health-diagnosis-Ω"]);
 });
 
 it.each(["markdown", "null", "schema", "finding-id", "authority", "presentedAt"])("refuses corrupt owned occurrence state (%s) instead of hiding or certifying it", async (defect) => {
@@ -454,4 +484,20 @@ it("binds authority categories and slice IDs to the finding scope", async () => 
   expect(JSON.stringify(changed)).not.toContain("Changed identity marker");
   const unscoped = healthAuthority(workspace, t.source, { ...finding, scope: { type: "rig", rigId: "rig" } });
   expect(unscoped.filter((a) => (a as { level?: string }).level !== "project").every((a) => a.state === "unavailable")).toBe(true);
+});
+
+// A maintenance hold must not spend a representation receipt without a send.
+it("defers a drained diagnosis representation before its receipt, then resumes on END", async () => {
+  const t=setup(); const p=t.policy.read().policy;
+  t.db.prepare("INSERT OR IGNORE INTO rigs (id,name) VALUES ('drain-rig','rig')").run();
+  const send=vi.fn(async()=>({ok:true,verified:true}));t.queue.attachTransport({send});
+  t.policy.apply({...p,freshnessSeconds:86400,diagnosis:{...p.diagnosis,enabled:true,owner:"owner@rig",cooldownSeconds:60}},"actor@rig");
+  const first=await t.service.evaluate("actor@rig",true);const id=first.actions[0]!.qitemId!;
+  const jobs=new (await import("../src/domain/watchdog-jobs-repository.js")).WatchdogJobsRepository(t.db);
+  const drain=t.queue.deliveryDrains.begin("drain-rig",{drainId:"window",owner:"owner@rig",reviewAt:"2026-11-15T00:00:00Z"},jobs);
+  const receipts=t.service.show(id).receipts.filter(r=>r.action==="presented"); t.tick("2026-09-05T21:01:01Z");
+  expect((await t.service.evaluate("actor@rig",true)).actions[0]?.action).toBe("deferred");
+  expect(t.service.show(id).receipts.filter(r=>r.action==="presented")).toEqual(receipts);expect(send).toHaveBeenCalledTimes(1);
+  t.queue.deliveryDrains.end(drain.rigId,drain.drainId,jobs);expect((await t.service.evaluate("actor@rig",true)).actions[0]?.action).toBe("represent");
+  expect(send).toHaveBeenCalledTimes(2);
 });

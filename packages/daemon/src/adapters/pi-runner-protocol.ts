@@ -18,6 +18,12 @@
 
 import nodePath from "node:path";
 import { shellQuote } from "./shell-quote.js";
+/** Run-local managed channel input, shared wire only; native execution remains in each runner. */
+export interface PiManagedRequest {
+  version: 1; runId: string; requestId: string; sequence: number; kind: "input" | "wake" | "cancel";
+  payload: { text?: string; question?: string; target?: { runId: string; nativeTurnId: string } };
+}
+
 export type RunnerRuntime = "pi" | "omp";
 
 // ── Seat state layout ────────────────────────────────────────────────────────
@@ -50,8 +56,34 @@ export const PI_RUNNER_ERROR_MARKER = "[pi-runner] ERROR";
 
 // ── Runner-state sidecar ─────────────────────────────────────────────────────
 
+export interface PiCompactionRecord {
+  /** The OpenRig manual-compaction attempt this run answers. Present only for a
+   *  requested run: the runner stamps the id carried by `/openrig-compact <id>`.
+   *  Automatic runs carry none, so an earlier result never answers a new request. */
+  readonly attemptId?: string;
+  readonly requestId?: string;
+  readonly reason?: string;
+  readonly startedAt?: string;
+  readonly endedAt?: string;
+  readonly result?: { readonly summary?: string; readonly firstKeptEntryId?: string; readonly tokensBefore?: number; readonly estimatedTokensAfter?: number } | null;
+  readonly aborted?: boolean;
+  readonly willRetry?: boolean;
+  readonly errorMessage?: string;
+}
+
 export interface PiRunnerState {
+  /** The latest run, automatic (threshold/overflow) or requested. */
+  compaction?: PiCompactionRecord;
+  /** The last attempt-stamped record, kept BESIDE `compaction`: a later
+   *  automatic run replaces `compaction` without erasing a completed request. */
+  requestedCompaction?: PiCompactionRecord;
+  /** The attempt the newest `/openrig-compact <id>` input named, written before
+   *  the native compact RPC is sent. It survives a daemon restart, so the newest
+   *  request reads uncertain instead of falling back to an older completion. */
+  pendingCompaction?: { readonly attemptId: string; readonly requestedAt: string };
   ready: boolean;
+  /** This live runner's read-only recovery endpoint; absent on older runners. */
+  recovery?: { port: number; pid: number; childPid: number };
   /** Launch-attempt scope (guard fold, code-review):
    *  the adapter mints a launchId per attempt, pre-writes a pending sidecar
    *  carrying it, and passes --launch-id to the runner; the runner stamps it
@@ -241,6 +273,11 @@ export function buildPiChildEnv(
 
 // ── Command construction ─────────────────────────────────────────────────────
 
+/** Carries the daemon's PATH to the runner. A pane's login shell can reorder PATH (macOS path_helper puts
+ *  /etc/paths.d first), so without it the runner could start a different binary from the one the daemon checked.
+ *  Not in the child allowlist: the runtime's own tools keep the pane's PATH. */
+export const PI_RUNNER_LAUNCH_PATH_ENV = "OPENRIG_LAUNCH_PATH";
+
 export interface PiRunnerLaunchOpts {
   /** Explicit prepared account, never inferred from the shell environment. */
   accountHome?: string;
@@ -274,6 +311,8 @@ export interface PiRunnerLaunchOpts {
   launchId: string;
   /** Pi only: resolved launch_wrapper argv (wrapper[0] resolved to an absolute path by the daemon). */
   launchWrapper?: readonly string[];
+  /** The daemon's PATH, which its `<runtime> --version` probe used. The runner looks the runtime up there first. */
+  launchPath?: string;
 }
 
 /** The shape `rig seat set-effort` accepts for an effort level. */
@@ -290,6 +329,8 @@ export function piThinkingValue(thinking: string | null | undefined): string | u
  *  past this boundary (pi spawn, env allowlist, RPC, mirror, sidecar). */
 export function buildPiRunnerCommand(opts: PiRunnerLaunchOpts): string {
   const parts = [
+    // env execs node, so the runner's process line still starts with "node <entry>" (the identity checks read it).
+    ...(opts.launchPath ? ["env", shellQuote(`${PI_RUNNER_LAUNCH_PATH_ENV}=${opts.launchPath}`)] : []),
     "node",
     shellQuote(opts.runnerEntryPath),
     "--session-name", shellQuote(opts.sessionName),

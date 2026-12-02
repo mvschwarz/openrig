@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { Command } from "commander";
 import { seatCommand } from "../src/commands/seat.js";
-import { DaemonTimeoutError } from "../src/client.js";
+import { DaemonConnectionError, DaemonResponseError, DaemonTimeoutError } from "../src/client.js";
 import { STATE_FILE, type DaemonState, type LifecycleDeps } from "../src/daemon-lifecycle.js";
 import type { StatusDeps } from "../src/commands/status.js";
 
@@ -202,6 +202,53 @@ describe("rig seat set-permissions", () => {
   });
 });
 
+describe("rig seat runtime-home and record-runtime-home", () => {
+  const args = ["node", "rig", "seat", "record-runtime-home", "dev-impl@homes", "--home", "/homes/codex-b", "--expect-occupant", "gen-1",
+    "--expect-original", "none", "--expect-revision", "0", "--reason", "home after recovery"];
+
+  it("shows what a recording is made against, with the command that records against it", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "homes" }, runtime: "codex",
+      variable: "CODEX_HOME", home: "/homes/codex-a", source: "member", occupantGeneration: "gen-1", original: "019a-orig", revision: 2,
+      record: { revision: 2, home: "/homes/codex-a", recordedAt: "2026-11-13T22:00:00Z" } } }, calls);
+    const { logs } = await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "runtime-home", "dev-impl@homes"]).then(() => {}));
+    expect(calls).toEqual([{ path: "/api/seat/runtime-home/dev-impl%40homes", body: undefined }]);
+    expect(logs.join("\n")).toContain("CODEX_HOME=/homes/codex-a from member");
+    expect(logs.join("\n")).toContain("--expect-occupant gen-1 --expect-original 019a-orig --expect-revision 2");
+  });
+
+  it("sends every expectation, none as null, with an operation id it prints", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "dev.impl", rigName: "homes" }, to: "/homes/codex-b",
+      revision: 1, changed: true, replayed: false, observation: { home: "present", original: "none" } } }, calls);
+    const { logs } = await captureLogs(() => makeCommand(deps).parseAsync(args).then(() => {}));
+    expect(calls).toEqual([{ path: "/api/seat/record-runtime-home/dev-impl%40homes", body: { home: "/homes/codex-b", expectedOccupant: "gen-1",
+      expectedOriginal: null, expectedRevision: 0, operationId: expect.stringMatching(/^runtime-home-/), reason: "home after recovery", operator: undefined } }]);
+    expect(logs.join("\n")).toContain(`Operation id: ${(calls[0]!.body as { operationId: string }).operationId}`);
+  });
+
+  it("treats a timeout as an unknown result and gives the same operation id to retry with", async () => {
+    const post = vi.fn(async () => { throw new DaemonTimeoutError("timed out"); });
+    const deps = { ...makeDeps({ status: 200, data: {} }, []), clientFactory: () => ({ post }) as never };
+    const { logs, exitCode } = await captureLogs(() => makeCommand(deps).parseAsync([...args, "--operation-id", "op-retry-00001", "--json"]).then(() => {}));
+    expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code: "record_runtime_home_outcome_unknown",
+      guidance: expect.stringContaining("--operation-id op-retry-00001") });
+    expect(exitCode).toBe(1);
+  });
+
+  it.each([
+    ["a lost connection", () => new DaemonConnectionError("fetch failed", "ECONNRESET"), "The connection to the daemon was lost"],
+    ["an unreadable answer", () => new DaemonResponseError(200, ""), "The daemon's answer couldn't be read"],
+  ])("treats %s as an unknown result too, with the same operation id", async (_label, error, said) => {
+    const post = vi.fn(async () => { throw error(); });
+    const deps = { ...makeDeps({ status: 200, data: {} }, []), clientFactory: () => ({ post }) as never };
+    const { logs, exitCode } = await captureLogs(() => makeCommand(deps).parseAsync([...args, "--operation-id", "op-retry-00002", "--json"]).then(() => {}));
+    expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, code: "record_runtime_home_outcome_unknown", message: expect.stringContaining(said),
+      guidance: expect.stringContaining("--operation-id op-retry-00002") });
+    expect(exitCode).toBe(1);
+  });
+});
+
 describe("rig seat set-cwd", () => {
   const args = ["node", "rig", "seat", "set-cwd", "planner@project", "--cwd", "/srv/remote/space dir/../planner", "--reason", "isolate planning"];
 
@@ -265,6 +312,70 @@ describe("rig seat set-cwd", () => {
     expect(errors.join("\n")).toContain("inspect and move/merge");
     expect(exitCode).toBe(1);
   });
+
+  it("forwards --expected-node-id and --expected-cwd in the request body when given", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat: { logicalId: "planner", rigName: "project" },
+      from: "/srv/shared", to: "/srv/remote/planner", changed: true, effect: "next_launch", warnings: [] } }, calls);
+    const { exitCode } = await captureLogs(() => makeCommand(deps).parseAsync([
+      ...args, "--expected-node-id", "01JNODE123", "--expected-cwd", "/srv/shared", "--json",
+    ]).then(() => {}));
+    expect(calls).toEqual([{ path: "/api/seat/set-cwd/planner%40project", body: {
+      cwd: "/srv/remote/space dir/../planner",
+      reason: "isolate planning",
+      operator: undefined,
+      expectedNodeId: "01JNODE123",
+      expectedCwd: "/srv/shared",
+    } }]);
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("omits the other expectation field when only one of --expected-node-id or --expected-cwd is passed", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const okData = { ok: true, seat: { logicalId: "planner", rigName: "project" },
+      from: "/srv/shared", to: "/srv/remote/planner", changed: true, effect: "next_launch", warnings: [] };
+    await captureLogs(() => makeCommand(makeDeps({ status: 200, data: okData }, calls)).parseAsync([
+      ...args, "--expected-node-id", "01JNODE123", "--json",
+    ]).then(() => {}));
+    await captureLogs(() => makeCommand(makeDeps({ status: 200, data: okData }, calls)).parseAsync([
+      ...args, "--expected-cwd", "/srv/shared", "--json",
+    ]).then(() => {}));
+    expect(calls[0]!.body).toEqual({
+      cwd: "/srv/remote/space dir/../planner",
+      reason: "isolate planning",
+      operator: undefined,
+      expectedNodeId: "01JNODE123",
+    });
+    expect(calls[1]!.body).toEqual({
+      cwd: "/srv/remote/space dir/../planner",
+      reason: "isolate planning",
+      operator: undefined,
+      expectedCwd: "/srv/shared",
+    });
+  });
+
+  it("surfaces a cwd_baseline_changed conflict in JSON and plain output with exit code 1", async () => {
+    const data = {
+      ok: false,
+      code: "cwd_baseline_changed",
+      message: "The seat's node id changed since you inspected it (expected 01JOLD, currently 01JNEW); no directory was created and the cwd was not changed.",
+      guidance: "Re-inspect the seat with: rig ps --nodes --full --json or rig seat status planner@project",
+      expected: { nodeId: "01JOLD" },
+      current: { nodeId: "01JNEW", cwd: "/srv/shared" },
+    };
+    const jsonOut = await captureLogs(() => makeCommand(makeDeps({ status: 409, data }, [])).parseAsync([
+      ...args, "--expected-node-id", "01JOLD", "--json",
+    ]).then(() => {}));
+    expect(JSON.parse(jsonOut.logs[0]!)).toEqual(data);
+    expect(jsonOut.exitCode).toBe(1);
+
+    const plainOut = await captureLogs(() => makeCommand(makeDeps({ status: 409, data }, [])).parseAsync([
+      ...args, "--expected-node-id", "01JOLD",
+    ]).then(() => {}));
+    expect(plainOut.errors.join("\n")).toContain("no directory was created");
+    expect(plainOut.errors.join("\n")).toContain("rig ps --nodes --full --json");
+    expect(plainOut.exitCode).toBe(1);
+  });
 });
 
 describe("rig seat set-model", () => {
@@ -307,6 +418,42 @@ describe("rig seat set-model", () => {
     expect(exitCode).toBe(1);
     expect(errors.join("\n")).toContain("matched multiple nodes");
     expect(errors.join("\n")).toContain("rig ps --nodes");
+  });
+});
+
+describe("rig seat set-statusline-throttle (#3416 item 3)", () => {
+  const seat = { logicalId: "dev.impl", rigName: "seat-rig" };
+
+  it("posts the seconds and reason to /api/seat/set-statusline-throttle/<seat> and prints the saved throttle", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat, from: null, to: 30, changed: true,
+      effect: "Saved: the seat's status line runs the context collector at most once every 30 s from its next launch, resume or restore." } }, calls);
+    const { logs, exitCode } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-statusline-throttle", "dev-impl@seat-rig", "--seconds", "30", "--reason", "many seats"]);
+    });
+    expect(calls[0]!.path).toBe("/api/seat/set-statusline-throttle/dev-impl%40seat-rig");
+    expect(calls[0]!.body).toEqual({ seconds: 30, reason: "many seats" });
+    expect(exitCode).toBeUndefined();
+    expect(logs.join("\n")).toContain("Status line throttle for dev.impl@seat-rig: at most once every 30 s.");
+  });
+
+  it("--clear posts clear; a value that isn't whole digits goes to the daemon as invalid; one of the two is required", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = makeDeps({ status: 200, data: { ok: true, seat, from: 30, to: null, changed: true, effect: "Cleared." } }, calls);
+    const { logs } = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-statusline-throttle", "dev.impl", "--clear", "--reason", "back"]);
+    });
+    expect(calls[0]!.body).toEqual({ clear: true, reason: "back" });
+    expect(logs.join("\n")).toContain("no throttle");
+    await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-statusline-throttle", "dev.impl", "--seconds", "3e1", "--reason", "x"]);
+    });
+    expect(calls[1]!.body).toEqual({ seconds: Number.NaN, reason: "x" }); // sent as JSON null, which the daemon refuses
+    const neither = await captureLogs(async () => {
+      await makeCommand(deps).parseAsync(["node", "rig", "seat", "set-statusline-throttle", "dev.impl", "--reason", "x"]);
+    });
+    expect(neither.exitCode).toBe(1);
+    expect(calls).toHaveLength(2);
   });
 });
 
@@ -528,6 +675,14 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
     peers: [{ logicalId: "dev.peer", effect: "Not restarted; account unverified." }], warnings: [],
   });
 
+  it("--verify's own help line says it goes with --keep-conversation", () => {
+    const restart = makeCommand(makeDeps({ status: 200, data: {} }, [])).commands.find((c) => c.name() === "seat")!
+      .commands.find((c) => c.name() === "restart")!;
+    expect(restart.options.find((option) => option.long === "--verify")?.description).toContain("--keep-conversation");
+    // What `rig seat restart --help` prints, with its line wrapping undone.
+    expect(restart.helpInformation().replace(/\s+/g, " ")).toContain("--verify With --keep-conversation, after a real tool-using turn: check whether the restarted seat can be reported as moved");
+  });
+
   it("prints the --no-daemon launch evidence and a named startup gate's kind", async () => {
     const data = { ...report("incomplete"), codexNoDaemonFlag: { present: true, detail: "Launch evidence: the running Codex was started with --no-daemon. This doesn't show whether an app-server process, its login or any lock is involved." },
       account: { credentialStore: { detail: "File-backed." }, authFile: { detail: "Stat only." }, startupGate: "Codex is waiting for hook trust approval.", startupGateKind: "hook_trust_gate" },
@@ -540,6 +695,28 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
     expect(text).not.toContain("Billing route");
     expect(text).toContain("Codex startup gate (hook_trust_gate): Codex is waiting for hook trust approval.");
     expect(text).toContain("Remaining step: Codex is waiting for a hook review decision");
+  });
+
+  it("#3253: says, by the restart's outcome, that it went on without the seat's process limit, or that whether it runs under it is unknown", async () => {
+    const restart = async (data: Record<string, unknown>) => (await captureLogs(() => makeCommand(makeDeps({ status: 200, data }, [])).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "x"]).then(() => undefined))).logs.join("\n");
+    const notApplied = { state: "not_applied", kind: "setup", requested: { tasksMax: 256 }, retryable: false,
+      reason: "a restart in place respawns a bare pane without the seat's environment" };
+    expect(await restart({ ...report("restarted_account_unverified"), processLimits: notApplied })).toContain(
+      "Process limits: tasks_max 256: requested, not applied; the restart went on without it (setup: a restart in place respawns a bare pane " +
+      "without the seat's environment). The request stays stored, and a fresh launch applies it.");
+    expect(await restart({ ...report("not_started"), processLimits: notApplied }))
+      .toContain("nothing was restarted, so the seat keeps the process it had; a restart would go on without it (setup:");
+    expect(await restart({ ...report("incomplete"), processLimits: { ...notApplied, kind: "unverified", retryable: true, ageSeconds: 12 } }))
+      .toContain("the restart did not finish; what it started runs without it (unverified: a restart in place respawns a bare pane without " +
+        "the seat's environment, observed 12s ago; this may be temporary)");
+    expect(await restart({ ...report("restarted_account_unverified"), processLimits: { state: "unknown", kind: "unverified", retryable: true,
+      requested: { tasksMax: 256 }, reason: "the scope start was not confirmed" } })).toContain(
+      "Process limits: tasks_max 256: unknown (unverified: the scope start was not confirmed; this may be temporary); whether the restarted " +
+      "seat runs under the limit can't be told, and nothing was run a second time.");
+    expect(await restart(report("restarted_account_unverified"))).not.toContain("Process limits");
+    expect(await restart({ ...report("restarted_account_unverified"), processLimits: { ...notApplied, requested: { memoryMax: 1073741824 } } }))
+      .toContain("Process limits: memory_max 1G: requested, not applied; the restart went on without it (setup:");
   });
 
   it("requires a reason before contacting the daemon, and refuses --plan with --verify", async () => {
@@ -625,4 +802,24 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
       expect(output.exitCode).toBe(1);
     }
   });
+});
+
+
+it("set-input-route posts the explicit seat choice and validates unsupported routes locally", async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const deps = makeDeps({ status: 200, data: { inputRoute: "typed" } }, calls);
+  await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-input-route", "dev@rig", "--route", "typed", "--reason", "use pane", "--json"], { from: "user" }));
+  expect(calls).toEqual([{ path: "/api/seat/set-input-route/dev%40rig", body: { route: "typed", reason: "use pane" } }]);
+  calls.length = 0;
+  const result = await captureLogs(() => makeCommand(deps).parseAsync(["seat", "set-input-route", "dev@rig", "--route", "automatic", "--reason", "no"], { from: "user" }));
+  expect(result.exitCode).toBe(1);
+  expect(calls).toEqual([]);
+});
+
+
+it("seat cancel posts an immutable explicit native target and request ID without a status re-resolution", async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const deps = makeDeps({ status: 202, data: { receipt: { stage: "pending" } } }, calls);
+  await captureLogs(() => makeCommand(deps).parseAsync(["node", "rig", "seat", "cancel", "dev@rig", "--run-id", "run-E", "--native-turn-id", "epoch-E", "--request-id", "cancel-one", "--json"]));
+  expect(calls).toEqual([{ path: "/api/seat/command/dev%40rig", body: { type: "cancel", requestId: "cancel-one", target: { runId: "run-E", nativeTurnId: "epoch-E" } } }]);
 });

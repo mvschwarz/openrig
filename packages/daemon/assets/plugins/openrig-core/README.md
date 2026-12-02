@@ -7,9 +7,17 @@ Canonical OpenRig skills and hooks for cross-runtime agent topology coordination
 **Skills (19):** canonical OpenRig operating knowledge, including the public `refocusing` skill and
 its path-only topology/work trace.
 
-**Hooks:** activity tracking, compaction continuity, and the default-on refocus channel. Refocus is
-post-compaction on both runtimes, threshold-triggered on Claude, on-demand on both, configurable
+**Hooks:** activity tracking, compaction continuity, the default-on refocus channel, and on Claude the permission
+answer. Refocus is post-compaction on both runtimes, threshold-triggered on Claude, on-demand on both, configurable
 off, and never runs at fresh session start.
+
+**The permission answer (Claude Code):** when a seat's Claude asks permission for a tool call, `permission-answer.cjs`
+(its own synchronous `PermissionRequest` hook, beside the passive relay) asks the seat's person through OpenRig, with the
+exact action, and waits as long as the prompt is open, up to 24 hours. Claude Code's own prompt stays open in the terminal
+meanwhile, and whichever answer comes first counts. The hook returns only Allow once, or Deny with the person's words.
+With no one to ask, no answer in time, or any failure, it returns no decision and the prompt carries on as before. It never remembers a rule, never
+changes the request, and never blocks a tool call on its own failure. Who's asked, and what an answer means, is in
+`docs/reference/harness-runner-contract.md` ("A seat's own Claude Code prompt").
 
 ## Runtimes
 
@@ -26,7 +34,7 @@ This plugin ships dual-manifest packaging — both `.claude-plugin/` and `.codex
   A seat that has OpenRig's activity relay in its own `settings.local.json` (the `claude-activity-hooks` runtime resource)
   already reports activity from there, so the plugin's `activity-relay.cjs` (which the manifest starts with `--from-plugin`)
   exits for an event the seat's settings register it for. It does so only when the entry is exactly the one OpenRig writes
-  (legacy `node` or a quoted absolute Node executable, then one quoted path to
+  (legacy `node` or a quoted absolute Node executable, optionally after one plain leading `exec`, then one quoted path to
   `state/claude-activity-hooks/activity-relay.cjs`), the interpreter is executable, and the script at that path is this same
   script. A missing interpreter/script, a different script, or a wrapper around it never silences the plugin. A seat without
   that resource, and a plugin installed outside OpenRig, report through the plugin's relay, so each event is reported once.

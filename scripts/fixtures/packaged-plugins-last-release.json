@@ -1,14 +1,18 @@
 {
-  "release": "0.7.12",
-  "archiveSha256": "e90b2487fb744d7ca69e52e13b2aaef2a204fcfa76db00c373248acc0795eb52",
+  "release": "0.7.26",
+  "archiveSha256": "4d80b7a36438b7139ea9a8f34d4ba8f79c58cdf8a08e75fd758da0e452f31bf2",
   "plugins": {
     "openrig": {
-      "version": "0.1.0",
-      "sha256": "ee8a1300119576f36889cc6494988c69faa3dfb2c3172cfd856a7ecc3edc0506"
+      "version": "0.7.26",
+      "sha256": "f3d1430c90f6075b7e996c25622e32a466287124af8c6842f3614f040ce06d9f"
+    },
+    "openrig-codex": {
+      "version": "0.7.26",
+      "sha256": "40996cd9c43582d3f2e967b0745e5bf1158d847422bcd01981c6ccebf30c4b27"
     },
     "openrig-core": {
-      "version": "0.1.28",
-      "sha256": "59b2fb34be931a423583283696c22034fa417530ea682268a68156a70730fb5f"
+      "version": "0.1.42",
+      "sha256": "555dbfec8c3f1c6295160170aa3e0b91c988e609eae2407d64b20a313e831a7b"
     }
   }
 }

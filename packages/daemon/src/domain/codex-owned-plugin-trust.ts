@@ -56,14 +56,14 @@ export function codexPluginContentHash(root: string, strict = false): string {
   return `sha256:${hash.digest("hex")}`;
 }
 
-function readRecord(file: string): string | undefined {
+export function readOwnedCodexRecord(file: string): string | undefined {
   let fd: number;
   try { fd = fs.openSync(file, readFlags); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   try {
     const info = fs.fstatSync(fd);
     if (!info.isFile() || info.size > 65536 || (process.platform !== "win32" && (info.mode & 0o022) !== 0)
-      || (process.getuid && info.uid !== process.getuid())) throw new Error("unreadable hook approval record");
+      || (process.getuid && info.uid !== process.getuid())) throw new Error("unreadable OpenRig record");
     return fs.readFileSync(fd, "utf8");
   } finally { fs.closeSync(fd); }
 }
@@ -79,10 +79,14 @@ export function codexLegacyPluginTrustPath(configPath: string): string {
 interface OwnedApproval { schema: 1; plugin: string; contentHash: string; declarations: Record<string, string> }
 export const ownedCodexApprovalPath = (configPath: string) => path.join(path.dirname(configPath), ".openrig-core-hook-trust.json");
 
-/** No native baseline is changed. Existing declarations must already be approved; only content approval may advance. */
+/**
+ * No native baseline is changed. Content approval advances for approved declarations. A declaration changed by a new
+ * shipped bundle is renewed only from OpenRig's own record (#17): every approval must still equal the recorded
+ * declaration and content. `trustedHashes` names the declarations to rewrite; `hashes` the content approvals.
+ */
 export function planOwnedCodexContentApproval(input: {
   configPath: string; content: string; layers: CodexConfigLayerRead[]; shipped: string; installed: string; freshGrant?: boolean;
-}): { hashes: Record<string, string>; approval: OwnedApproval } | undefined {
+}): { hashes: Record<string, string>; trustedHashes: Record<string, string>; approval: OwnedApproval } | undefined {
   try {
     if (codexPluginContentHash(input.shipped, true) !== codexPluginContentHash(input.installed, true)) return;
     // The trees just matched byte for byte, so approve the shipped bytes rather than a second read of the cache.
@@ -111,33 +115,53 @@ export function planOwnedCodexContentApproval(input: {
     const states = doc.hooks?.state ?? {};
     for (const [key, hash] of Object.entries(declarations)) {
       const state = states[key];
-      if (!state || (state.enabled !== undefined && state.enabled !== true) || state.trusted_hash !== hash
+      if (!state || (state.enabled !== undefined && state.enabled !== true) || typeof state.trusted_hash !== "string"
         || Object.keys(state).some(field => !["enabled", "trusted_hash", "trusted_content_hash"].includes(field))
         || findTomlTable(input.content.split("\n"), ["hooks", "state", key]) < 0
         || docs.some(layer => otherChoice(layer.doc, key, layer.path !== input.configPath))) return;
     }
     const approval: OwnedApproval = { schema: 1, plugin: CODEX_CORE_PLUGIN_KEY, contentHash, declarations };
     const hashes = Object.fromEntries(Object.keys(declarations).map(key => [key, contentHash]));
-    if (input.freshGrant) return { hashes, approval };
-    if (Object.keys(declarations).every(key => states[key].trusted_content_hash === contentHash)) return { hashes: {}, approval };
-    const baseline = readRecord(codexLegacyPluginTrustPath(input.configPath));
-    if (Object.keys(declarations).every(key => (states[key].trusted_content_hash ?? baseline) === contentHash)) return { hashes, approval };
-    const saved = readRecord(ownedCodexApprovalPath(input.configPath));
-    const previous: OwnedApproval = saved === undefined ? { schema: 1, plugin: CODEX_CORE_PLUGIN_KEY,
-      contentHash: LEGACY_CONTENT, declarations: legacyDeclarations } : JSON.parse(saved);
-    if (previous.schema !== 1 || previous.plugin !== CODEX_CORE_PLUGIN_KEY || !/^sha256:[a-f0-9]{64}$/.test(previous.contentHash)
-      || Object.keys(previous.declarations).length !== 6) return;
+    const changed = Object.entries(declarations).filter(([key, hash]) => states[key].trusted_hash !== hash);
+    const parseRecord = (saved: string): OwnedApproval | undefined => {
+      const previous: OwnedApproval = JSON.parse(saved);
+      return previous.schema === 1 && previous.plugin === CODEX_CORE_PLUGIN_KEY && /^sha256:[a-f0-9]{64}$/.test(previous.contentHash)
+        && Object.keys(previous.declarations).length === 6 ? previous : undefined;
+    };
+    if (changed.length > 0) {
+      // Only OpenRig's own saved record proves these approvals are its earlier grant; the legacy fallback below doesn't.
+      const saved = readOwnedCodexRecord(ownedCodexApprovalPath(input.configPath));
+      const previous = saved === undefined ? undefined : parseRecord(saved);
+      if (input.freshGrant || !previous) return;
+      for (const key of Object.keys(declarations)) {
+        if (states[key].trusted_hash !== previous.declarations[key] || states[key].trusted_content_hash !== previous.contentHash) return;
+      }
+      return { hashes, trustedHashes: Object.fromEntries(changed), approval };
+    }
+    if (input.freshGrant) return { hashes, trustedHashes: {}, approval };
+    if (Object.keys(declarations).every(key => states[key].trusted_content_hash === contentHash)) return { hashes: {}, trustedHashes: {}, approval };
+    const baseline = readOwnedCodexRecord(codexLegacyPluginTrustPath(input.configPath));
+    if (Object.keys(declarations).every(key => (states[key].trusted_content_hash ?? baseline) === contentHash)) return { hashes, trustedHashes: {}, approval };
+    const saved = readOwnedCodexRecord(ownedCodexApprovalPath(input.configPath));
+    const previous = saved === undefined ? { schema: 1 as const, plugin: CODEX_CORE_PLUGIN_KEY,
+      contentHash: LEGACY_CONTENT, declarations: legacyDeclarations } : parseRecord(saved);
+    if (!previous) return;
     for (const [key, hash] of Object.entries(declarations)) {
       if (previous.declarations[key] !== hash || (states[key].trusted_content_hash ?? baseline) !== previous.contentHash) return;
     }
-    return { hashes, approval };
+    return { hashes, trustedHashes: {}, approval };
   } catch { return undefined; } // Unknown ownership or config leaves native review in place.
 }
 
-export function recordOwnedCodexApproval(configPath: string, approval: OwnedApproval): void {
-  const file = ownedCodexApprovalPath(configPath), content = `${JSON.stringify(approval, null, 2)}\n`;
-  if (readRecord(file) === content) return;
+/** Shared owned-record I/O; undefined consumes a record after its native write succeeds. */
+export function writeOwnedCodexRecord(file: string, content: string | undefined): void {
+  if (readOwnedCodexRecord(file) === content) return;
+  if (content === undefined) { fs.unlinkSync(file); return; }
   const temporary = `${file}.${randomUUID()}.tmp`;
   try { fs.writeFileSync(temporary, content, { flag: "wx", mode: 0o600 }); fs.renameSync(temporary, file); }
   finally { try { fs.unlinkSync(temporary); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } }
+}
+
+export function recordOwnedCodexApproval(configPath: string, approval: OwnedApproval): void {
+  writeOwnedCodexRecord(ownedCodexApprovalPath(configPath), `${JSON.stringify(approval, null, 2)}\n`);
 }

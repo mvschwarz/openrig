@@ -102,7 +102,7 @@ interface ClaimServiceDeps {
   tmuxAdapter?: TmuxAdapter;
   transcriptStore?: TranscriptStore;
   claudeContextProvisioner?: {
-    ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+    ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   };
   // OPR.0.4.3.20 FR-3 — adoption-boundary resume-token capture. Both optional
   // and structurally typed (avoid a domain import cycle; older wirings / tests
@@ -115,9 +115,7 @@ interface ClaimServiceDeps {
   claudeProcessStartedAt?: ResumeTokenCaptureDeps["claudeProcessStartedAt"];
   /** Process census for the runtime proof in `reconcileSession`; defaults to the live process table. */
   listProcesses?: NativeProcessLister;
-  resumeTokenCapturer?: {
-    captureCodexThreadId(sessionName: string): Promise<string | undefined>;
-  };
+  resumeTokenCapturer?: ResumeTokenCaptureDeps["resumeTokenCapturer"];
   /** OPR.0.4.6.PI1 FR-6 — pi-runner sidecar reader for Pi resume-token capture. */
   piRunnerStateStore?: {
     readSessionFile(sessionName: string): { ok: true; sessionFile: string } | { ok: false; reason: string };
@@ -262,10 +260,11 @@ export class ClaimService {
     if (!result.ok) console.warn(`[claim] ${describeHintFailure(tmuxSession, result)}`);
   }
 
-  private maybeProvisionContextCollector(runtime: string | null | undefined, cwd: string | null | undefined, tmuxSession: string): void {
+  private maybeProvisionContextCollector(nodeId: string, runtime: string | null | undefined, cwd: string | null | undefined, tmuxSession: string): void {
     if (runtime !== "claude-code") return;
     try {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId,
         cwd: cwd ?? undefined,
         tmuxSession,
       });
@@ -297,8 +296,10 @@ export class ClaimService {
       // Derivation is the shared PURE helper (OPR.0.4.3.04 B2 — reused by the
       // seat-handover discovered-mode capture); persistence + events stay here so
       // FR-3's adoption provenance/audit semantics are unchanged.
+      const cwd = input.runtime === "claude-code"
+        ? (this.db.prepare("SELECT cwd FROM nodes WHERE id=?").get(input.nodeId) as { cwd: string | null } | undefined)?.cwd ?? undefined : undefined;
       const derived = await deriveResumeToken(
-        { runtime: input.runtime, sessionName: input.sessionName, nodeId: input.nodeId },
+        { runtime: input.runtime, sessionName: input.sessionName, nodeId: input.nodeId, cwd },
         { contextUsageStore: this.contextUsageStore, claudeProcessStartedAt: this.claudeProcessStartedAt, resumeTokenCapturer: this.resumeTokenCapturer, piRunnerStateStore: this.piRunnerStateStore, ompRunnerStateStore: this.ompRunnerStateStore },
       );
       if (derived.outcome === "exempt" || derived.outcome === "noop") return { outcome: derived.outcome };
@@ -435,7 +436,7 @@ export class ClaimService {
           rigId: opts.rigId, rigName: rig!.rig.name, logicalId: opts.logicalId,
         });
       } catch { /* best-effort */ }
-      this.maybeProvisionContextCollector(node.runtime ?? discoveredRuntime, node.cwd ?? discovered.cwd, discovered.tmuxSession);
+      this.maybeProvisionContextCollector(nodeId, node.runtime ?? discoveredRuntime, node.cwd ?? discovered.cwd, discovered.tmuxSession);
       try {
         await startTmuxTranscriptCapture(this.tmuxAdapter, this.transcriptStore, rig!.rig.name, discovered.tmuxSession);
       } catch { /* best-effort */ }
@@ -882,7 +883,7 @@ export class ClaimService {
           rigId: opts.rigId, rigName: rig!.rig.name, logicalId,
         });
       } catch { /* best-effort */ }
-      this.maybeProvisionContextCollector(discoveredRuntime, discovered.cwd, discovered.tmuxSession);
+      this.maybeProvisionContextCollector(nodeId, discoveredRuntime, discovered.cwd, discovered.tmuxSession);
       try {
         await startTmuxTranscriptCapture(this.tmuxAdapter, this.transcriptStore, rig!.rig.name, discovered.tmuxSession);
       } catch { /* best-effort */ }

@@ -64,6 +64,17 @@ function conversationFields(providerPayload, env) {
   };
 }
 
+// #3513: the Remote Control session Claude Code is connected to, which it sets in its hook subprocesses as
+// CLAUDE_CODE_BRIDGE_SESSION_ID while Remote Control is connected (documented from v2.1.199). A well-formed id is
+// reported as is; an unset or empty variable as null (the daemon counts that as a disconnect only for a conversation
+// that earlier reported a session); a malformed value is left out, as no claim. Claude seats only.
+function remoteControlFields(runtime, env) {
+  if (runtime !== "claude-code") return {};
+  const value = firstString(env.CLAUDE_CODE_BRIDGE_SESSION_ID);
+  if (value === null) return { remoteControlSessionId: null };
+  return /^session_[A-Za-z0-9]{1,128}$/.test(value) ? { remoteControlSessionId: value } : {};
+}
+
 // The prompt the harness received at UserPromptSubmit, as a fingerprint and byte length, with Claude's own prompt id
 // when it sends one: enough for the daemon to match it to a message OpenRig wrote, without the prompt leaving this
 // process. Any other event, or a prompt that isn't a string, adds nothing.
@@ -78,9 +89,56 @@ function promptBoundaryFields(hookEvent, providerPayload) {
   };
 }
 
+// #3633: Claude Code runs short headless helpers of its own (`claude -p`, such as a conversation summary on Haiku) inside
+// an interactive seat. They inherit the seat's environment and load this plugin, so this relay would post their hooks as
+// the seat, and their transcript is their own `<session id>.jsonl`, so #2702's transcript check lets them through: a
+// helper's SessionStart became the seat's resume target, and its turn read as the seat's activity. Claude Code runs such
+// a process with CLAUDE_CODE_ENTRYPOINT=sdk-cli, where a seat's own interactive Claude runs as `cli` (recorded on Claude
+// Code 2.1.330). For a helper this relay posts nothing: no activity, no session identity, no first-launch marker. An unset
+// or other entrypoint (an older Claude Code, another runtime, an SDK or ACP runner) leaves the relay as it was.
+function isHeadlessClaudeHelper(env = process.env) {
+  return firstString(env.CLAUDE_CODE_ENTRYPOINT) === "sdk-cli";
+}
+
+/** JSON with every object's keys sorted, so the same value reads the same however a harness ordered its keys. */
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+/** One Claude tool call's fingerprint: its conversation, its actor (the main session or a subagent), its tool and its exact
+ *  input, hashed. Claude's PermissionRequest carries no tool-call id, so this is how a permission ask and the tool call that
+ *  later completes are matched: by content, within one conversation. The permission-answer hook computes the same value for
+ *  its ask. Only the hash leaves this process. */
+function claudeToolCallFingerprint(sessionId, agentId, toolName, toolInput) {
+  if (typeof sessionId !== "string" || !sessionId || typeof toolName !== "string" || !toolName) return null;
+  const key = `${sessionId}\0${typeof agentId === "string" && agentId ? agentId : "main"}\0${toolName}\0${canonicalJson(toolInput)}`;
+  return crypto.createHash("sha256").update(key, "utf8").digest("hex").slice(0, 32);
+}
+
+// A Claude PostToolBatch: the fingerprint of each tool call in the batch (at most 64), so the daemon can tell a waiting
+// permission ask that its tool call completed (answered in the seat's terminal). No tool input or result leaves the relay.
+function toolCallFingerprintFields(runtime, hookEvent, providerPayload) {
+  if (runtime !== "claude-code" || hookEvent !== "PostToolBatch" || !Array.isArray(providerPayload.tool_calls)) return {};
+  try {
+    const sessionId = firstString(providerPayload.session_id);
+    const agentId = firstString(providerPayload.agent_id);
+    const fingerprints = providerPayload.tool_calls.slice(0, 64)
+      .map((call) => call && typeof call === "object" ? claudeToolCallFingerprint(sessionId, agentId, call.tool_name, call.tool_input) : null)
+      .filter(Boolean);
+    return fingerprints.length ? { toolCallFingerprints: fingerprints } : {};
+  } catch {
+    return {};
+  }
+}
+
 // The route this run reports by, so the daemon can count one event once per route: "plugin" for the plugin's hook
 // (started with --from-plugin), "managed" for the settings or managed hook copy.
 function buildOpenRigPayload(providerPayload, env = process.env, now = () => new Date(), argv = process.argv) {
+  if (isHeadlessClaudeHelper(env)) return null;
   const sessionName = firstString(env.OPENRIG_SESSION_NAME, env.RIGGED_SESSION_NAME);
   const nodeId = firstString(env.OPENRIG_NODE_ID, env.RIGGED_NODE_ID);
   const runtime = firstString(env.OPENRIG_RUNTIME, env.RIGGED_RUNTIME);
@@ -114,6 +172,16 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
       relayRoute: argv.includes("--from-plugin") ? "plugin" : "managed" };
   }
 
+  if (runtime === "claude-code" && (hookEvent === "Elicitation" || hookEvent === "ElicitationResult")) {
+    // Observation and settlement only: the server's message, schema, form fields and the person's response never leave
+    // the relay, and nothing is returned to answer, cancel or change the request.
+    const actor = providerPayload.agent_id;
+    return { sessionName, nodeId, runtime, generation, hookEvent,
+      ...(actor == null ? { hookAgentId: null }
+        : typeof actor === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(actor) ? { hookAgentId: actor } : {}),
+      occurredAt: now().toISOString(), relayRoute: argv.includes("--from-plugin") ? "plugin" : "managed" };
+  }
+
   // StopFailure has a typed error field. Never infer it from rendered error text,
   // a tool name, or another event's subtype; those are not provider failures.
   const subtype = runtime === "claude-code" && hookEvent === "StopFailure"
@@ -142,10 +210,12 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
       ? { hookAgentId: firstString(providerPayload.agent_id) } : {}),
     turnId: firstString(providerPayload.turn_id, providerPayload.turnId),
     ...promptBoundaryFields(hookEvent, providerPayload),
+    ...toolCallFingerprintFields(runtime, hookEvent, providerPayload),
     occurredAt: now().toISOString(),
     relayRoute: argv.includes("--from-plugin") ? "plugin" : "managed",
     ...limitResetField(runtime, hookEvent, subtype, providerPayload, now),
     ...conversationFields(providerPayload, env),
+    ...remoteControlFields(runtime, env),
   };
 }
 
@@ -312,31 +382,52 @@ function resolveEndpoint(env = process.env) {
   return { baseUrl, token };
 }
 
-async function postHookPayload(payload, env = process.env) {
-  const { baseUrl, token } = resolveEndpoint(env);
-  if (!baseUrl || !token || !payload || typeof fetch !== "function") return;
+// #3416 (2): node:http rather than the global fetch. This script runs once per hook event, and the first fetch call
+// loads Node's bundled HTTP client (undici), which more than doubles the CPU of a run; node:http is already in the binary.
+// The post carries the same JSON body and bearer token, waits at most 1.5 s for the answer, closes the connection when the
+// answer arrives, and swallows every error.
+const POST_TIMEOUT_MS = 1500;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 1500);
-  try {
-    await fetch(new URL("/api/activity/hooks", baseUrl).toString(), {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "authorization": `Bearer ${token}`,
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
-  } catch {
-    // Provider hooks must not block the agent loop if OpenRig is unavailable.
-  } finally {
-    clearTimeout(timeout);
-  }
+function postHookPayload(payload, env = process.env) {
+  const { baseUrl, token } = resolveEndpoint(env);
+  if (!baseUrl || !token || !payload) return Promise.resolve();
+  return new Promise((resolve) => {
+    let request = null;
+    const timer = setTimeout(() => { if (request) request.destroy(); resolve(); }, POST_TIMEOUT_MS);
+    const done = () => { clearTimeout(timer); resolve(); };
+    try {
+      const url = new URL("/api/activity/hooks", baseUrl);
+      const client = url.protocol === "http:" ? require("node:http") : url.protocol === "https:" ? require("node:https") : null;
+      if (!client) return done();
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      // A fresh connection, closed after the answer: nothing pooled keeps this short-lived process waiting.
+      request = client.request(url, {
+        method: "POST",
+        agent: false,
+        headers: {
+          "content-type": "application/json",
+          "authorization": `Bearer ${token}`,
+          "content-length": body.length,
+        },
+      }, (response) => {
+        // As with fetch, the answer's arrival ends the post. Its body is not needed, so the connection closes here: a
+        // daemon that sends headers and then stalls can't hold the hook past the answer.
+        response.on("error", () => {});
+        request.destroy();
+        done();
+      });
+      // Provider hooks must not block the agent loop if OpenRig is unavailable.
+      request.on("error", done);
+      request.end(body);
+    } catch {
+      done();
+    }
+  });
 }
 
 function buildSessionIdentityPayload(providerPayload, env = process.env, now = () => new Date()) {
   if (!providerPayload || typeof providerPayload !== "object") return null;
+  if (isHeadlessClaudeHelper(env)) return null;
   const hookEvent = firstString(
     providerPayload.hookEvent, providerPayload.hookEventName,
     providerPayload.hook_event_name, providerPayload.event, providerPayload.eventName
@@ -379,6 +470,7 @@ function buildSessionIdentityPayload(providerPayload, env = process.env, now = (
     ...(transcriptPathPresent ? { transcriptPath: providerPayload.transcript_path } : {}),
     claudeHook: firstString(env.CLAUDE_PROJECT_DIR) !== null,
     occurredAt: now().toISOString(),
+    ...remoteControlFields(runtime, env),
   };
 }
 
@@ -411,11 +503,12 @@ function uid() {
 const SETTINGS_RELAY_TAIL = "state/claude-activity-hooks/activity-relay.cjs";
 
 // Keep this finite Node-command grammar in parity with parseManagedClaudeNodeCommand.
-// Canonical POSIX quotes and literal unquoted words only; no expansion or wrappers.
+// Canonical POSIX quotes and literal unquoted words only, optionally after one leading `exec` (the shape OpenRig writes
+// since #3416; the one without it is an earlier version's); no expansion or other wrappers.
 function settingsRelayPath(command) {
   if (/[\r\n]/.test(command)) return null;
   const token = /'(?:[^']|'"'"')*'|[-A-Za-z0-9_./:@%+=,]+/.source;
-  const m = new RegExp(`^(${token})[ \t]+(${token})$`).exec(command.trim());
+  const m = new RegExp(`^(${token})[ \t]+(${token})$`).exec(command.trim().replace(/^exec[ \t]+/, ""));
   if (!m) return null;
   const decode = token => token.startsWith("'") ? token.slice(1, -1).split(`'"'"'`).join("'") : token;
   const quote = value => "'" + value.replace(/'/g, `'"'"'`) + "'";
@@ -515,6 +608,7 @@ if (require.main === module) {
 module.exports = {
   buildOpenRigPayload,
   claudeLimitResetAt,
+  claudeToolCallFingerprint,
   claimFirstLaunchHook,
   buildSessionIdentityPayload,
   parseJson,

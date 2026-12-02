@@ -207,6 +207,7 @@ export function ownerNotificationLevelAtLeast(
 }
 
 export interface QueueTransition {
+  importedFrom?: { hostId: string; mintedAt: string; transitionId: number };
   transitionId: number;
   qitemId: string;
   ts: string;
@@ -218,8 +219,8 @@ export interface QueueTransition {
   /** P21 §4 era-stamp: how actorSession was established. `transport:v1` = derived from the
    *  transport chokepoint; null/absent = claimed-era (pre-verification), never re-labeled. */
   identityProvenance: string | null;
-  /** With `principal:v1`: the caller the local MCP adapter checked a grant for (JSON: source, id, and for a
-   *  grant-service grant its id and version). Null on every other row. */
+  /** With `principal:v1`, the checked MCP caller (JSON: source, id and optional grant/version).
+   *  With `gateway:slack:v1`, the registered person's entity id mapped from Slack. Otherwise null. */
   identityPrincipal: string | null;
   ownerNotificationKind: string | null;
   ownerNotificationLevel: OwnerNotificationLevel;
@@ -235,7 +236,7 @@ export interface QueueTransitionInput {
   /** P21 §4 era-stamp: the route passes `transport:v1` when actorSession came from the transport
    *  header chokepoint; omit (null) for system/claimed-era transitions — absence is the marker. */
   identityProvenance?: string | null;
-  /** Recorded only with identityProvenance `principal:v1` (resolveRecordedIdentity). */
+  /** The MCP principal (`principal:v1`) or registered person (`gateway:slack:v1`) that made this change. */
   identityPrincipal?: string | null;
   ownerNotificationKind?: string | null;
   ownerNotificationLevel?: OwnerNotificationLevel | null;
@@ -298,6 +299,9 @@ interface RecentQueueTransitionRow {
   destination_session: string;
   source_session: string;
 }
+
+export const DEFAULT_RECENT_TRANSITIONS_LIMIT = 20;
+export const MAX_RECENT_TRANSITIONS_LIMIT = 1000;
 
 /** How much of a body is read for bodyPreview, and the longest preview shown (the Story card's preview bound). */
 const BODY_HEAD_CODE_POINTS = 2000;
@@ -366,7 +370,7 @@ function qualifiesAsRecent(row: Pick<RecentQueueTransitionRow, "state" | "closur
  * This log is the authoritative audit trail for queue state evolution.
  */
 /** The prefix `rig queue block --continuation` writes on the park transition, matched exactly. */
-const CONTINUATION_MARKER = "continuation: ";
+export const CONTINUATION_MARKER = "continuation: ";
 
 export class QueueTransitionLog {
   readonly db: Database.Database;
@@ -376,11 +380,14 @@ export class QueueTransitionLog {
   private readonly hasOwnerNotificationColumns: boolean;
   private readonly hasIdentityPrincipalColumn: boolean;
   private readonly historySource: string;
+  private readonly localHistorySource: string;
+  private readonly hasTransferOrigins: boolean;
   /** The history tables this schema has: the live table, and the archive where it exists. */
   private readonly historyTables: string[];
 
   constructor(db: Database.Database) {
     this.db = db;
+    this.hasTransferOrigins = !!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'queue_transfer_transition_origins' AND type = 'table'").get();
     this.hasIdentityProvenanceColumn = (
       this.db.prepare("PRAGMA table_info(queue_transitions)").all() as Array<{ name: string }>
     ).some((c) => c.name === "identity_provenance");
@@ -401,7 +408,13 @@ export class QueueTransitionLog {
       return [`SELECT ${fields.map((field) => available.has(field) ? field : `NULL AS ${field}`).join(", ")} FROM ${table}`];
     });
     this.historySource = `(${sources.join(" UNION ALL ")})`;
+    this.localHistorySource = this.hasTransferOrigins
+      ? `(SELECT * FROM ${this.historySource} WHERE ${this.localTransition("transition_id")})` : this.historySource;
 
+  }
+
+  private localTransition(id: string): string {
+    return this.hasTransferOrigins ? `${id} NOT IN (SELECT transition_id FROM queue_transfer_transition_origins)` : "1";
   }
 
   /**
@@ -421,8 +434,9 @@ export class QueueTransitionLog {
       input.closureReason ?? null,
       input.closureTarget ?? null,
     ];
-    // A principal is kept only beside principal:v1; a schema without the column records today's stamp instead.
-    const principal = input.identityProvenance === "principal:v1" && this.hasIdentityPrincipalColumn ? input.identityPrincipal ?? null : null;
+    // Preserve the recorded caller or mapped Slack person; this attribution grants no permission.
+    const principal = (input.identityProvenance === "principal:v1" || input.identityProvenance === "gateway:slack:v1")
+      && this.hasIdentityPrincipalColumn ? input.identityPrincipal ?? null : null;
     if (this.hasIdentityProvenanceColumn) {
       columns.push("identity_provenance");
       values.push(input.identityProvenance === "principal:v1" && !principal ? "transport:v1" : input.identityProvenance ?? null);
@@ -446,13 +460,25 @@ export class QueueTransitionLog {
     return this.rowToTransition(row);
   }
 
+  /** Ordered state and note rows for a display projection, without loading transfer or wake details. */
+  noteHistory(qitemId: string): Iterable<Pick<QueueTransition, "state" | "actorSession" | "transitionNote" | "closureReason" | "ts">> {
+    return this.db.prepare(`SELECT state, actor_session AS actorSession, transition_note AS transitionNote,
+      closure_reason AS closureReason, ts FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id ASC`)
+      .iterate(qitemId) as Iterable<Pick<QueueTransition, "state" | "actorSession" | "transitionNote" | "closureReason" | "ts">>;
+  }
+
   listForQitem(qitemId: string): QueueTransition[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM ${this.historySource} WHERE qitem_id = ? ORDER BY transition_id ASC`
       )
       .all(qitemId) as QueueTransitionRow[];
-    return rows.map((r) => this.rowToTransition(r));
+    const origins = this.hasTransferOrigins ? this.db.prepare<[number], NonNullable<QueueTransition["importedFrom"]>>(`SELECT origin_host_id AS hostId, origin_minted_at AS mintedAt,
+      origin_transition_id AS transitionId FROM queue_transfer_transition_origins WHERE transition_id = ?`) : null;
+    return rows.map((r) => {
+      const importedFrom = origins?.get(r.transition_id);
+      return { ...this.rowToTransition(r), ...(importedFrom ? { importedFrom } : {}) };
+    });
   }
 
   /**
@@ -468,7 +494,7 @@ export class QueueTransitionLog {
    */
   currentParkContinuation(qitemId: string): string | null {
     const newestFirst = this.db.prepare(
-      "SELECT state, transition_note FROM queue_transitions WHERE qitem_id = ? ORDER BY transition_id DESC",
+      `SELECT state, transition_note FROM queue_transitions WHERE qitem_id = ? AND ${this.localTransition("transition_id")} ORDER BY transition_id DESC`,
     );
     // Leaving the loop early releases the statement (better-sqlite3 closes the iterator).
     for (const row of newestFirst.iterate(qitemId) as Iterable<{ state: string; transition_note: string | null }>) {
@@ -505,10 +531,19 @@ export class QueueTransitionLog {
     return rows.map((row) => this.rowToTransition(row));
   }
 
+  /** The first transition after `afterTransitionId` of any of these rows, live or archived: retention may archive
+   * the member whose transition opened a health ceremony episode, and the episode must keep its name (#3192). */
+  firstAfter(qitemIds: string[], afterTransitionId: number): { transitionId: number; ts: string } | undefined {
+    if (qitemIds.length === 0) return undefined;
+    return this.db.prepare(`SELECT transition_id AS transitionId, ts FROM ${this.historySource}
+      WHERE qitem_id IN (${qitemIds.map(() => "?").join(",")}) AND transition_id > ?
+      ORDER BY transition_id ASC LIMIT 1`).get(...qitemIds, afterTransitionId) as { transitionId: number; ts: string } | undefined;
+  }
+
   listForActor(actorSession: string, limit = 100): QueueTransition[] {
     const rows = this.db
       .prepare(
-        `SELECT * FROM ${this.historySource} WHERE actor_session = ? ORDER BY transition_id DESC LIMIT ?`
+        `SELECT * FROM ${this.localHistorySource} WHERE actor_session = ? ORDER BY transition_id DESC LIMIT ?`
       )
       .all(actorSession, limit) as QueueTransitionRow[];
     return rows.map((r) => this.rowToTransition(r));
@@ -518,10 +553,10 @@ export class QueueTransitionLog {
    * newest last. The window function observes the complete per-qitem state
    * sequence before the allowlist is applied, so note-only same-state writes
    * cannot masquerade as claims, resumes, or blocks. */
-  listRecent(scope: RecentQueueTransitionScope, requestedLimit = 20): RecentQueueTransition[] {
+  listRecent(scope: RecentQueueTransitionScope, requestedLimit = DEFAULT_RECENT_TRANSITIONS_LIMIT): RecentQueueTransition[] {
     const limit = Number.isFinite(requestedLimit)
-      ? Math.min(20, Math.max(1, Math.floor(requestedLimit)))
-      : 20;
+      ? Math.min(MAX_RECENT_TRANSITIONS_LIMIT, Math.max(1, Math.floor(requestedLimit)))
+      : DEFAULT_RECENT_TRANSITIONS_LIMIT;
     const activeRigWhere = archiveWhereClause("archived_at");
     const rigNames = scope.kind === "rig"
       ? [scope.rig]
@@ -574,11 +609,11 @@ export class QueueTransitionLog {
       ${this.historyTables.map((table) => `
       SELECT t.transition_id, t.qitem_id, t.ts, t.state, t.actor_session, t.closure_reason, t.closure_target
       FROM ${table} t
-      WHERE +t.qitem_id IN (SELECT qitem_id FROM scope_items)`).join(" UNION ALL ")}
+      WHERE +t.qitem_id IN (SELECT qitem_id FROM scope_items) AND ${this.localTransition("t.transition_id")}`).join(" UNION ALL ")}
       ORDER BY ts DESC, transition_id DESC`);
     // max() with a bare column reads the state from the row holding the max, one per table.
     const predecessors = this.historyTables.map((table) => this.db.prepare(
-      `SELECT MAX(transition_id) AS transition_id, state FROM ${table} WHERE qitem_id = ? AND transition_id < ?`,
+      `SELECT MAX(transition_id) AS transition_id, state FROM ${table} WHERE qitem_id = ? AND transition_id < ? AND ${this.localTransition("transition_id")}`,
     ));
     const metadata = this.db.prepare(
       "SELECT tags, summary, destination_session, source_session, CASE WHEN summary IS NULL OR ltrim(summary, ?) = '' THEN substr(body, 1, ?) END AS body_head FROM queue_items WHERE qitem_id = ?",
@@ -605,7 +640,7 @@ export class QueueTransitionLog {
     return rows;
   }
 
-  listRecentForRig(rig: string, requestedLimit = 20): RecentQueueTransition[] {
+  listRecentForRig(rig: string, requestedLimit = DEFAULT_RECENT_TRANSITIONS_LIMIT): RecentQueueTransition[] {
     return this.listRecent({ kind: "rig", rig }, requestedLimit);
   }
 
@@ -613,7 +648,7 @@ export class QueueTransitionLog {
     if (!this.hasOwnerNotificationColumns) return null;
     const row = this.db
       .prepare(
-        `SELECT * FROM ${this.historySource}
+        `SELECT * FROM ${this.localHistorySource}
           WHERE qitem_id = ? AND owner_notification_level IS NOT NULL
           ORDER BY transition_id DESC LIMIT 1`,
       )
@@ -634,7 +669,7 @@ export class QueueTransitionLog {
          SELECT history.*, ROW_NUMBER() OVER (
            PARTITION BY qitem_id, (owner_notification_kind IS NOT NULL AND owner_notification_kind != 'human-decision-resolved')
            ORDER BY transition_id DESC) AS newest
-           FROM ${this.historySource} history
+           FROM ${this.localHistorySource} history
           WHERE qitem_id IN (SELECT value FROM json_each(?)) AND owner_notification_level IS NOT NULL)
         WHERE newest = 1
         ORDER BY transition_id DESC`,
@@ -650,8 +685,8 @@ export class QueueTransitionLog {
   /** Startup catch-up includes retained terminal rows, unlike active-episode selection. */
   postedHumanAskIds(): string[] {
     if (!this.hasOwnerNotificationColumns) return [];
-    return (this.db.prepare(`SELECT DISTINCT qitem_id FROM ${this.historySource}
-      WHERE transition_note LIKE 'slack-owner-notification-posted %'
+    return (this.db.prepare(`SELECT DISTINCT qitem_id FROM ${this.localHistorySource}
+      WHERE (transition_note LIKE 'slack-owner-notification-posted %' OR transition_note LIKE 'slack-owner-notification-marked %')
         AND qitem_id IN (SELECT qitem_id FROM queue_items)
         AND instr(' ' || transition_note || ' ', ' kind=human-required ') > 0`).all() as Array<{ qitem_id: string }>).map((r) => r.qitem_id);
   }
@@ -683,9 +718,9 @@ export class QueueTransitionLog {
     // contain characters LIKE would treat as wildcards).
     const receipt = (qitemIdExpr: string, transitionIdExpr: string) =>
       `EXISTS (
-         SELECT 1 FROM ${this.historySource} r
+         SELECT 1 FROM ${this.localHistorySource} r
          WHERE r.qitem_id = ${qitemIdExpr}
-           AND (r.transition_note LIKE 'slack-owner-notification-posted %' OR r.transition_note LIKE 'relay-owner-notification-accepted %')
+           AND (r.transition_note LIKE 'slack-owner-notification-posted %' OR r.transition_note LIKE 'slack-owner-notification-marked %' OR r.transition_note LIKE 'relay-owner-notification-accepted %')
            AND instr(' ' || r.transition_note || ' ', ' notification_key=' || ${qitemIdExpr} || ':' || ${transitionIdExpr} || ' ') > 0
        )`;
     const postedFilter = includePosted ? "" : `AND NOT ${receipt("latest.qitem_id", "latest.transition_id")}`;
@@ -698,7 +733,7 @@ export class QueueTransitionLog {
            SELECT qitem_id, ts_created FROM queue_items WHERE state IN ('pending', 'in-progress', 'blocked')
          ),
          history_active AS (
-           SELECT h.* FROM ${this.historySource} h
+           SELECT h.* FROM ${this.localHistorySource} h
            WHERE h.qitem_id IN (SELECT qitem_id FROM active_ids)
              AND h.owner_notification_level IS NOT NULL
          ),
@@ -726,8 +761,8 @@ export class QueueTransitionLog {
   getOwnerNotificationReceipt(qitemId: string, notificationKey: string): { messageTs: string | null; threadTs: string | null; digest: string | null } | null {
     const rows = this.db
       .prepare(
-        `SELECT transition_note FROM ${this.historySource}
-          WHERE qitem_id = ? AND transition_note LIKE 'slack-owner-notification-posted %'
+        `SELECT transition_note FROM ${this.localHistorySource}
+          WHERE qitem_id = ? AND (transition_note LIKE 'slack-owner-notification-posted %' OR transition_note LIKE 'slack-owner-notification-marked %')
           ORDER BY transition_id DESC`,
       )
       .all(qitemId) as Array<{ transition_note: string }>;
@@ -743,7 +778,7 @@ export class QueueTransitionLog {
   listRelayOwnerNotificationReceipts(qitemId: string): RelayOwnerNotificationReceipt[] {
     const rows = this.db
       .prepare(
-        `SELECT transition_id, transition_note FROM ${this.historySource}
+        `SELECT transition_id, transition_note FROM ${this.localHistorySource}
           WHERE qitem_id = ? AND transition_note LIKE 'relay-owner-notification-accepted %'
           ORDER BY transition_id DESC`,
       )
@@ -781,7 +816,7 @@ export class QueueTransitionLog {
     const fullHash = createHash("sha256").update(trimmed, "utf8").digest("hex");
     const rows = this.db
       .prepare(
-        `SELECT qitem_id, transition_note FROM ${this.historySource}
+        `SELECT qitem_id, transition_note FROM ${this.localHistorySource}
           WHERE transition_note LIKE 'relay-owner-notification-accepted %'
             AND (
               instr(' ' || transition_note || ' ', ' reply_ref_hash=' || ? || ' ') > 0
@@ -815,7 +850,7 @@ export class QueueTransitionLog {
     if (!encoded) return null;
     const rows = this.db
       .prepare(
-        `SELECT qitem_id, transition_note FROM ${this.historySource}
+        `SELECT qitem_id, transition_note FROM ${this.localHistorySource}
           WHERE transition_note LIKE 'relay-owner-notification-accepted %'
             AND instr(' ' || transition_note || ' ', ' delivery_id=' || ? || ' ') > 0
           ORDER BY transition_id DESC`,

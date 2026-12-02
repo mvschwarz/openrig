@@ -15,6 +15,7 @@ import type { CheckpointStore } from "./checkpoint-store.js";
 import type { Snapshot, SnapshotData } from "./types.js";
 import { RigNotFoundError } from "./errors.js";
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
+import { runtimeHomeRecordsByNode } from "./seat-runtime-home-record.js";
 
 interface SnapshotCaptureDeps {
   db: Database.Database;
@@ -61,6 +62,18 @@ export class SnapshotCapture {
   /** Capture truthful occupancy and, on periodic ticks, eligible whole-session resume sources. */
   captureSnapshot(rigId: string, kind: string, opts?: { intendedNodeIds?: string[]; /** Slice 16: notify after the caller's own
     transaction commits, not from inside it. */ deferNotify?: (event: PersistedEvent) => void }): Snapshot {
+    const data = this.readSnapshotData(rigId, kind, opts);
+    const { snapshot, persistedEvent } = this.db.transaction(() => {
+      const snapshot = this.snapshotRepo.createSnapshot(rigId, kind, data);
+      const persistedEvent = this.eventBus.persistWithinTransaction({ type: "snapshot.created", rigId, snapshotId: snapshot.id, kind });
+      return { snapshot, persistedEvent };
+    })();
+    if (opts?.deferNotify) opts.deferNotify(persistedEvent);
+    else this.eventBus.notifySubscribers(persistedEvent);
+    return snapshot;
+  }
+
+  readSnapshotData(rigId: string, kind: string, opts?: { intendedNodeIds?: string[] }): SnapshotData {
     // 1. Get rig with nodes, edges, bindings
     const rig = this.rigRepo.getRig(rigId);
     if (!rig) {
@@ -157,6 +170,10 @@ export class SnapshotCapture {
       },
       checkpoints,
       ...(Object.keys(environmentBindingsByNode).length ? { environmentBindingsByNode } : {}),
+      ...(() => {
+        const records = runtimeHomeRecordsByNode(this.db, rig.nodes.map(node => node.id));
+        return Object.keys(records).length ? { runtimeHomeRecordsByNode: records } : {};
+      })(),
       pods: podRows.map((p) => ({ id: p.id, rigId: p.rig_id, namespace: p.namespace, label: p.label, summary: p.summary, continuityPolicyJson: p.continuity_policy_json, createdAt: p.created_at })),
       continuityStates: continuityRows.map((r) => ({ podId: r.pod_id, nodeId: r.node_id, status: r.status as "healthy" | "degraded" | "restoring", artifactsJson: r.artifacts_json, lastSyncAt: r.last_sync_at, updatedAt: r.updated_at })),
       nodeStartupContext,
@@ -190,7 +207,8 @@ export class SnapshotCapture {
           if (!newest || newest.id !== source.id
             || (Object.hasOwn(fresh, node.id) && fresh[node.id] !== source.id)) continue;
           const retained = newest.resumeToken ? newest : source;
-          if (newest.restorePolicy !== "resume_if_possible" || retained.restorePolicy !== "resume_if_possible"
+          if ((node.restorePolicy ?? newest.restorePolicy ?? "resume_if_possible") !== "resume_if_possible"
+            || (node.restorePolicy ?? retained.restorePolicy ?? "resume_if_possible") !== "resume_if_possible"
             || !retained.resumeToken?.trim() || !retained.resumeType || retained.resumeType === "none") continue;
           (data.periodicResumeSourcesByNode ??= {})[node.id] = structuredClone({
             ...retained, status: newest.status,
@@ -199,40 +217,31 @@ export class SnapshotCapture {
       }
     }
 
-    // 5. Atomic: persist snapshot + event in one transaction
-    const txn = this.db.transaction(() => {
-      const snapshot = this.snapshotRepo.createSnapshot(rigId, kind, data);
-      const persistedEvent = this.eventBus.persistWithinTransaction({
-        type: "snapshot.created",
-        rigId,
-        snapshotId: snapshot.id,
-        kind,
-      });
-      return { snapshot, persistedEvent };
-    });
-
-    const { snapshot, persistedEvent } = txn();
-
-    // 6. Notify subscribers after commit (best-effort)
-    if (opts?.deferNotify) opts.deferNotify(persistedEvent);
-    else this.eventBus.notifySubscribers(persistedEvent);
-
-    return snapshot;
+    return data;
   }
 
   private materializedRoster(rigId: string): string[] | null {
-    const row = this.db.prepare(
-      "SELECT payload FROM events WHERE rig_id = ? AND type = 'topology.roster_recorded' ORDER BY seq DESC LIMIT 1",
-    ).get(rigId) as { payload: string } | undefined;
-    if (!row) return null;
-    try {
-      const parsed = JSON.parse(row.payload) as { intendedNodeIds?: unknown };
-      if (!Array.isArray(parsed.intendedNodeIds) || !parsed.intendedNodeIds.every((id) => typeof id === "string")) {
-        throw new Error("latest topology roster event has no string intendedNodeIds array");
-      }
-      return parsed.intendedNodeIds;
-    } catch (error) {
-      throw new Error(`Cannot capture snapshot from malformed authoritative topology roster: ${(error as Error).message}`);
-    }
+    return readMaterializedRoster(this.db, rigId);
   }
 }
+
+/** The rig's latest recorded topology roster (node ids), or null when none is recorded. A malformed recorded roster
+ *  throws: it isn't the same as no roster, which means every current node. */
+export function readMaterializedRoster(db: Database.Database, rigId: string): string[] | null {
+  const row = db.prepare(
+    "SELECT payload FROM events WHERE rig_id = ? AND type = 'topology.roster_recorded' ORDER BY seq DESC LIMIT 1",
+  ).get(rigId) as { payload: string } | undefined;
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.payload) as { intendedNodeIds?: unknown };
+    if (!Array.isArray(parsed.intendedNodeIds) || !parsed.intendedNodeIds.every((id) => typeof id === "string")) {
+      throw new Error("latest topology roster event has no string intendedNodeIds array");
+    }
+    return parsed.intendedNodeIds;
+  } catch (error) {
+    throw new Error(`Cannot capture snapshot from malformed authoritative topology roster: ${(error as Error).message}`);
+  }
+}
+
+// Both restore-check call sites use the same authoritative roster reader.
+export { readMaterializedRoster as readTopologyRoster };

@@ -18,6 +18,8 @@ import {
   getNodeInventoryWithContext,
   attachAgentActivity,
   attachTerminalActivityAndWork,
+  countAssignedWorkForEntry,
+  readAssignedWorkBySession,
 } from "../domain/node-inventory.js";
 import { projectionLane } from "../domain/projection-lane.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
@@ -143,9 +145,10 @@ rigsRoutes.get("/summary", (c) => {
   return projectionLane.run(() => {
     const summaries = repo.getRigSummaries({ includeArchived, archivedOnly });
     const invByRig = getNodeInventoryForRigs(repo.db, new Set(summaries.map((s) => s.id)));
+    const assignedByDest = readAssignedWorkBySession(repo.db);
     const enriched = summaries.map((s) => {
       const inventory = invByRig.get(s.id) ?? [];
-      const lifecycleState = deriveRigLifecycleFromInventory(inventory);
+      const lifecycleState = deriveRigLifecycleFromInventory(inventory, (node) => countAssignedWorkForEntry(node, assignedByDest).assignedWorkCount);
       // Restore eligibility still accounts for every seat, including intentional stops.
       const restoreLifecycleState = deriveRigLifecycleState(inventory.map((entry) => entry.lifecycleState));
       const agents = inventory.filter((e) => e.nodeKind === "agent");
@@ -330,12 +333,15 @@ rigsRoutes.get("/:id/graph", async (c) => {
     restoreOutcome: n.restoreOutcome,
     oriented: n.oriented,
     contextUsedPercentage: n.contextUsage?.usedPercentage ?? null,
+    contextConfiguredBudget: n.contextUsage?.configuredBudget ?? null,
     contextFresh: n.contextUsage?.fresh ?? false,
     contextAvailability: n.contextUsage?.availability ?? "unknown",
     contextTotalInputTokens: n.contextUsage?.totalInputTokens ?? null,
     contextTotalOutputTokens: n.contextUsage?.totalOutputTokens ?? null,
     needsAttention: n.needsAttention,
     agentActivity: n.agentActivity ?? null,
+    // The oracle's decision, as rig ps renders it: the graph's glyph reads it before the older agentActivity.
+    activityState: n.activityState ?? null,
     currentQitems: n.canonicalSessionName
       ? currentQitemsBySession.get(n.canonicalSessionName) ?? []
       : [],
@@ -688,6 +694,8 @@ async function renderExplorerRestore(
     snapshotKind: snapshot.kind,
     rigResult: result.result.rigResult,
     nodes: result.result.nodes,
+    // Seats this restore left stopped on purpose (a drained seat pool agent), outside `nodes` and the rig result.
+    keptDown: result.result.keptDown,
     warnings: [...joinedWarning, ...(capturedCurrentState
       ? [staleSnapshot
           ? "Existing restore snapshots named an older occupant; captured current DB state as auto-rehydrate snapshot for reboot recovery."

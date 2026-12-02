@@ -353,6 +353,29 @@ describe("buildRsyncArgv — closed-builder properties (every permutation)", () 
     const argv = buildRsyncArgv({ src: local("/tmp/a.md"), dst: remote("/srv/briefs/a.md"), dryRun: false });
     expect(argv[argv.length - 1]).toBe("vps-a.tail.net:/srv/briefs/a.md");
   });
+
+  it.each([
+    ["::1", "[::1]"],
+    ["2001:db8::1", "[2001:db8::1]"],
+    ["fe80::1%eth0", "[fe80::1%eth0]"],
+    ["[::1]", "[::1]"],
+    ["openrig@::1", "openrig@[::1]"],
+    ["openrig@[::1]", "openrig@[::1]"],
+    ["127.0.0.1", "127.0.0.1"],
+    ["openrig@vps-a.tail.net", "openrig@vps-a.tail.net"],
+  ])("formats target %s in both transfer directions", (target, operandHost) => {
+    const host = { ...VPS, target };
+    const registryLoader = () => ({ ok: true as const, registry: { hosts: [host] } });
+    const expected = `${operandHost}:/srv/file.md`;
+    for (const [src, dst, index] of [
+      ["vps-a:/srv/file.md", "/tmp/local.md", -2],
+      ["/tmp/local.md", "vps-a:/srv/file.md", -1],
+    ] as const) {
+      const result = planFileCopy(src, dst, { registryLoader });
+      expect(result.ok).toBe(true);
+      if (result.ok) expect(buildRsyncArgv(result.plan).at(index)).toBe(expected);
+    }
+  });
 });
 
 // ── classification (executor taxonomy minus the daemon class) ───────────────
@@ -444,6 +467,12 @@ catch (error) {
 }
 
 describe("local directory copy semantics", () => {
+  it("passes the current directory's contents to rsync for a bare dot", () => {
+    const planned = planFileCopy(".", "./destination");
+    expect(planned.ok).toBe(true);
+    if (planned.ok) expect(buildRsyncArgv(planned.plan).at(-2)).toBe(path.join(process.cwd(), path.sep));
+  });
+
   it("preserves the trailing slash in the normalized local source and rsync argv", () => {
     const source = "." + path.sep + "copy-source" + path.sep;
     const planned = planFileCopy(source, "." + path.sep + "copy-destination");
@@ -454,7 +483,14 @@ describe("local directory copy semantics", () => {
     expect(buildRsyncArgv(planned.plan).slice(-2)[0]).toBe(expectedSource);
   });
 
-  it.skipIf(!rsyncAvailable).each([false, true])("native rsync preserves source directory trailing slash=%s (requires installed rsync)", async (contentsOnly) => {
+  it("keeps the directory meaning of a remote source ending in /.", () => {
+    const result = planFileCopy("vps-a:/srv/artifacts/.", "./output", { registryLoader: REGISTRY_OK });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(buildRsyncArgv(result.plan).at(-2)).toBe("vps-a.tail.net:/srv/artifacts/");
+  });
+
+  it.skipIf(!rsyncAvailable).each(["", path.sep, path.sep + "."])("native rsync preserves source directory suffix %j", async (suffix) => {
+    const contentsOnly = suffix !== "";
     const root = mkdtempSync(path.join(process.cwd(), "openrig-copy-contents-"));
     try {
       const src = path.join(root, "source");
@@ -463,7 +499,7 @@ describe("local directory copy semantics", () => {
       writeFileSync(path.join(src, "artifact.txt"), "owned test artifact");
       const localSrc = "." + path.sep + path.relative(process.cwd(), src);
       const localDst = "." + path.sep + path.relative(process.cwd(), dst);
-      const planned = planFileCopy(localSrc + (contentsOnly ? path.sep : ""), localDst);
+      const planned = planFileCopy(localSrc + suffix, localDst);
       expect(planned.ok).toBe(true);
       if (!planned.ok) return;
       const result = await runFileCopy(planned.plan);

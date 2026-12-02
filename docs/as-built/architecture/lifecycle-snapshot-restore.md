@@ -160,9 +160,14 @@ Restore behavior, each point checked in `restore-orchestrator.ts`:
   `:780`; if `status === "restoring"` the node is skipped with a warning and
   reported as `fresh`, `:783–785`; `degraded` only adds a warning).
 - Reuses the seat's durably bound tmux session name when the prior binding
-  has a usable one, and otherwise falls back to the derived name. A missing
-  binding after the latest session's recorded intentional exit is quiet;
-  unclean/legacy missing bindings and incomplete or invalid binding rows still warn.
+  has a usable one: a canonical or legacy name, or any other name that tmux
+  creates and finds as given and OpenRig's address readers read back
+  unchanged, such as an adopted seat's own session name
+  (`boundSessionNameProblem`, `session-name.ts`). Otherwise it launches the
+  derived name and says so before the launch, old name to planned name, with
+  the reason. A missing binding after the latest session's recorded
+  intentional exit is quiet; unclean/legacy missing bindings and incomplete
+  binding rows still warn.
 - Replays restore-safe startup using persisted startup context;
   prefilters missing optional artifacts into warnings; **hard-fails a node if
   a required startup file is missing** (`:1161` — status `"failed"`, error
@@ -244,6 +249,24 @@ cited here by number with the code that carries them):
   live sessions (`packages/daemon/src/domain/rig-teardown.ts:117`, capture
   at `:128`, after refreshing resume metadata at `:119`; an already-stopped
   rig returns at `:93–115` without one).
+- Before it closes the terminals, `rig down` lets each Claude Code or Codex
+  seat's agent exit through its own shutdown (#3901,
+  `RigTeardownOrchestrator.exitSeatRuntimes`, `domain/runtime-exit.ts`):
+  Claude Code gets TERM itself, not its pane's shell; Codex gets `/exit`
+  typed into its input box only while that box is empty with no prompt open,
+  and TERM otherwise. All seats go at once. Each waits up to 3 s for the
+  agent's exit, then sends KILL and waits up to 3 s again; the reads and
+  writes between take time of their own. Only sessions the stop below would
+  end are touched (`downDisposition`, shared with the kill loop), with the
+  stop's own proof: the pane's session id and tmux server (pid and start
+  time) read together, the seat's marker read by that id, and each signal and
+  typed input held to that session and server. The exit is read from the process table, never
+  from the pane. Closing the terminals still stops everything afterwards.
+  `--force` skips the step. The result's `runtimeExits` says, per seat, what
+  the step saw, with a sentence: `graceful` (its own shutdown, or no agent
+  left), `forced` (seen to end on a signal it doesn't handle, or on KILL) or
+  `unverified` (its end wasn't seen). Whether a terminal closed is the stop's
+  own result (`sessionsKilled`, `errors`).
 - `rig up <rig-name>`: a source with no `/` and no
   `.yaml`/`.yml`/`.rigbundle`/`.rigtopology` extension is a rig name
   (`packages/daemon/src/domain/up-command-router.ts:49–50`). The CLI refuses
@@ -265,6 +288,24 @@ cited here by number with the code that carries them):
   eligible (`routes/up.ts:137–146`). Otherwise it errors with code
   `no_snapshot` and guidance ("… current DB state is insufficient for
   rehydrate. Start fresh with: rig up <spec-path>", `routes/up.ts:118–123`).
+  Eligibility (`assessCurrentStateRehydrateEligibility`) is the one rule for
+  both fallbacks, `chooseRestoreSnapshot` (`rig up --existing`, daemon start)
+  and `POST /api/rigs/:id/up` (`rig start`), and restore-check reports it. A
+  seat with neither startup context nor a resume token blocks, unless its
+  current occupant resolves unambiguously, as the auto-rehydrate capture
+  resolves it, under `resume_if_possible`, and another seat is eligible. That
+  seat is listed in `awaitingDecision`: the capture keeps its row and null
+  token, and restore stops it as `awaiting-decision` before any launch while
+  the other seats resume from their own rows. Its result carries
+  `noStartupContext` and names no fresh launch, which would refuse without
+  startup context; the CLI doesn't offer one either. It names
+  `rig seat set-resume-token` only when that command records on this seat's
+  session: its lookup (`findResumeContextByName`, the newest row under the
+  name) returns the occupant's row, and the runtime has a token type
+  (`resumeTypeForRuntime`). Otherwise it names manual recovery alone. An
+  eligible agent seat whose current occupant has no token stops the same way,
+  so it is listed too, and `noSeatStarts` marks a rig where every seat would
+  wait.
 - Post-command handoff: `down` output includes the snapshot ID and
   `To restore: rig up <name>` (or `rig restore <snapshotId> --rig <rigId>`
   when the name is not unique); `up` output includes node statuses and an
@@ -301,11 +342,68 @@ cited here by number with the code that carries them):
   `POST /api/seat/handover/:seatRef` (`routes/seat.ts:94`), which runs
   `SeatHandoverService.handover` (`seat-handover-service.ts:266`).
   `SuccessorSessionLauncher` (`successor-session-launcher.ts:92`) respawns
-  the same pane in place, so the session name stays the same. The fresh
+  the same pane in place, so the session name stays the same. Before the
+  respawn, the departing occupant exits through its own shutdown where it has
+  one (#3901: `terminatePaneInPlace` in `pane-cutover.ts`, then
+  `runtime-exit.ts`, the same exit `rig down` uses; also a kept-pane relaunch
+  and a runtime switch's retirement), read from the process table. Only then
+  is the pane's shell ended (HUP, then KILL), since the respawn needs a dead
+  pane. Another runtime, an agent that can't be identified, or an exit that
+  couldn't be checked (an unreadable process table or terminal, KILL withheld
+  because its check didn't hold) keeps the pane-level TERM then KILL, reported
+  forced;
+  the handover fails (`retiree_not_terminated`) only for an agent seen running
+  after its KILL, or when the pane's own end can't be established (its dead
+  state unreadable). The pane's terminal (session id and tmux server) is read
+  as the pane is resolved, and the destructive effects (the agent's signals,
+  typed input and the pane-level retirement signals) are held to it, though
+  setting remain-on-exit and the later respawn aren't: a pane seen in another session or on another
+  server is left alone (`guard_target_changed`). A later terminal read that
+  comes back unreadable isn't that: the agent's own signals and typed input
+  go only on a read that matches, and the pane-level signals go on with their
+  own checks (the delivery guard, the pane's pid). `sideEffects.departingProcess`
+  and `departingProcessDetail` say how the occupant ended. The fresh
   source delivers a daemon-built restore packet (`buildRestorePacket`,
   `seat-handover-service.ts:1151`), which is separate from the CLI
   `rig restore-packet` below. The rebuild source primes from the seat's
   durable chain (`buildRebuildPrimingChain`, `rebuild-priming-chain.ts:22`).
+- **Seat handover recovery** (#2985, #2861) — a handover that fails after
+  the in-place respawn with its Claude successor launched records the attempt
+  in `seat_handover_attempts` (migration 167; `seat-handover-attempts.ts`):
+  the generation it reserved, the pane, the session id it generated for
+  the launch and its frozen executable (a `#!` script or not, #2341).
+  `rig seat handover <seat> --recover --reason <reason>` calls
+  `POST /api/seat/handover/:seatRef/recover`, which runs
+  `SeatHandoverService.recover`: under the seat's lifecycle lease it checks
+  the attempt still replaces the current occupant, proves the session's only
+  pane holds exactly one foreground Claude naming that session id (two
+  samples, unchanged PID, with the launch's executable as readiness has it),
+  takes the conversation that process holds now from Claude's
+  `sessions/<pid>.json` (`readClaudePidSessionId`, as the resume refresher
+  does; a `/clear` rotates it, and the conversation title is not compared)
+  as the seat's resume target. Recovery also reads the fork parent's process
+  file, checking that its pane belongs to the parent session before and after
+  the read. This applies even when the conversation is the
+  retiring occupant's or a fork parent's (`recoveredConversation`: the result
+  says so, and a fork on its parent's conversation reports `forkId: "none"`,
+  not a distinct fork; the token is written to the successor's session row only,
+  so the parent's binding and process are untouched), then commits through the same `commit()` with
+  the reserved generation (rolled back if it doesn't register). A classic
+  launch (one not in a native Claude permission mode: the `floor` and
+  `full_bypass` postures included) records no executable, so a Claude a `#!`
+  wrapper starts without exec is proven only when it is itself one the proof
+  recognizes (`claude`, the native installer's version, Nix); as `node cli.js`
+  or a renamed binary it is not, and when the foreground runs the launch's
+  conversation with no such Claude (nor a native one whose executable path
+  this sample could not read), the refusal says `--recover` can't prove it
+  (to run it again only once the pane shows a waiting wrapper has started
+  Claude), but only when a second sample,
+  `UNPROVABLE_CONFIRM_MS` (3 s) later, finds the same foreground: a `#!`
+  wrapper in its start window has not yet exec'd or started its Claude.
+  The result and
+  `seat.handover_completed` carry `recoveredFrom`. Codes: 404
+  `no_handover_to_recover`, 409 `handover_attempt_superseded` and
+  `successor_identity_unproven`, 501 `recover_runtime_unsupported`.
 
 ## 5. Daemon-side restore-check and CLI restore-packet
 

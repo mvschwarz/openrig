@@ -32,7 +32,9 @@ function resourceNames(resource: ResourceKind, snap: FleetSnapshot): string[] {
       if (resource === "agent") for (const a of p.agents) entries.push({ name: a.name, qualified: `${h.name}/${r.name}/${p.name}/${a.name}` });
     }
   }
-  return entries.map((entry) => entries.filter((e) => e.name === entry.name).length > 1 ? entry.qualified : entry.name);
+  const counts = new Map<string, number>();
+  for (const { name } of entries) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return entries.map(({ name, qualified }) => counts.get(name)! > 1 ? qualified : name);
 }
 
 function workflowArgs(ctx: CompletionContext, packets: boolean): string[] {
@@ -118,6 +120,7 @@ export const COMMAND_REGISTRY: readonly CommandEntry[] = [
   { name: "connections", aliases: [], args: "", description: "System Connections: gateway, recipients and routes", context: "standard", sample: "connections", build: () => ({ type: "jump", section: "connections" }) },
   { name: "back", aliases: [], args: "", description: "return to the previous view, selection and scroll", context: "standard", sample: "back", build: () => ({ type: "back" }) },
   { name: "projects", aliases: [], args: "", description: "choose a project from the workspace catalog", context: "standard", sample: "projects", build: () => ({ type: "jump", section: "scopes" }) },
+  { name: "fleet", aliases: [], args: "", description: "Projects on every registered host, each row attributed to its origin host (read-only)", context: "standard", sample: "fleet", build: () => ({ type: "jump", section: "fleet" }) },
   { name: "project", aliases: [], args: "<id>", description: "select an exact catalog project", context: "standard", sample: "project example", complete: ({ snapshot }) => (snapshot.projects?.projects ?? []).map(p => p.id), build: id => id ? { type: "project-select", id } : { type: "error", message: "project needs a catalog ID" } },
   { name: "source", aliases: [], args: "", description: "read the selected project, mission or slice source", context: "standard", sample: "source", build: () => ({ type: "project-source" }) },
   { name: "mission", aliases: [], args: "<name>", description: "open a mission's work and workflows", context: "standard", sample: "mission release-demo", complete: ({ snapshot }) => (snapshot.scopes ?? []).map((m) => m.mission), build: (name) => name ? { type: "scopes-mission-open", mission: name } : { type: "error", message: "mission needs a name" } },

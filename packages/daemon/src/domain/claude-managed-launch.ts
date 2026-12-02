@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { accessSync, closeSync, constants, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, openSync, readSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import type { RigEvent } from "./types.js";
-import { publicSeatEnvironment, resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
+import { launchDirEnv, publicSeatEnvironment, resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
 import { SEAT_ENV_KEYS_VAR, parseStoredSeatEnv, validateSeatEnvName } from "./seat-env.js";
 import { CLAUDE_PLUGIN_DIRS_ENV, SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV, seatCorePluginDir } from "./claude-core-plugin-env.js";
 import { seatSkillPluginDirForNode } from "./seat-skill-storage.js";
@@ -14,7 +14,9 @@ import { validateNativePermissionSelection } from "./native-permission-selection
 import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { NO_SESSION_BUS } from "./seat-runtime-dir.js";
 import { ACCOUNT_HOME_PROVIDER_ENV, seatAccountHome, effectiveRuntimeHome } from "./seat-runtime-home.js";
-import { claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, claudeSeatTokenOutrankedNotice, claudeSeatTokenStep, readClaudeSeatTokenRef, type ClaudeSeatTokenRef } from "./claude-seat-token.js";
+import { claudeSeatTokenAbortedNotice, claudeSeatTokenFallbackNotice, claudeSeatTokenFileProblem, claudeSeatTokenOutrankedNotice, claudeSeatTokenStartProblem, claudeSeatTokenStep,
+  claudeSeatTokenUnknownNotice, readClaudeSeatTokenRecord, readClaudeSeatTokenRef, type ClaudeSeatTokenRef } from "./claude-seat-token.js";
+import { launchResultRoot, newLaunchAttempt, type LaunchAttempt } from "./community-harness-launch-result.js";
 import { isolatedClaudeAccountProblem, OUTRANKING_TOKEN_ENV, projectRootForLocalSettings, settingsFileConflicts, type CredentialConflict, type CredentialPrecedence } from "./claude-credential-precedence.js";
 
 export interface ClaudeLaunchTarget {
@@ -35,6 +37,14 @@ export interface ClaudeLaunchTarget {
   /** Slice 16: a Claude successor staged beside the seat's current occupant on another runtime (from #1214 by
    *  Aschenbath). The seat still records that occupant until the switch commits; it must still be bound exactly. */
   runtimeSwitch?: { fromRuntime: string; session: string; pane: string; generation: string };
+  /** A resume, which waits for Claude to start: its token step records what it did, for the launch to read afterwards. */
+  recordToken?: boolean;
+}
+
+/** A launch's token step, and where it records what it did as Claude started (or why it can't). */
+export interface ClaudeSeatTokenLaunch {
+  ref: ClaudeSeatTokenRef; step: string; warnings: readonly string[];
+  record?: LaunchAttempt; recordProblem?: string;
 }
 
 interface TargetSnapshot {
@@ -136,7 +146,9 @@ export class ClaudeManagedLaunch {
   /** The launch step that gives the seat's Claude its own subscription token (`rig provider switch --seat`), and the
    *  launch's warning when the file won't apply (checked without reading it); null for a seat without a reference.
    *  Launches without an explicit permission mode use it too, through the seat launch environment. */
-  seatTokenLaunch(nodeId: string, opts: { removeOnFailure?: boolean; required?: boolean; ref?: ClaudeSeatTokenRef | null; accountHome?: string | null } = {}): { ref: ClaudeSeatTokenRef; step: string; warnings: readonly string[] } | null {
+  seatTokenLaunch(nodeId: string, opts: { removeOnFailure?: boolean; required?: boolean; ref?: ClaudeSeatTokenRef | null; accountHome?: string | null;
+    /** The seat's session, for a launch that reads its token step's record once Claude has started (a resume). */
+    recordFor?: string } = {}): ClaudeSeatTokenLaunch | null {
     const ref = opts.ref === undefined ? readClaudeSeatTokenRef(this.db, nodeId) : opts.ref;
     const required = opts.required || !!this.accountHome(nodeId);
     if (!ref) return null;
@@ -153,8 +165,32 @@ export class ClaudeManagedLaunch {
         if (found.conflicts.length || found.notChecked) throw new Error("Claude credential settings could override the selected API key or could not be checked; no Claude process started.");
       }
     }
-    return { ref, step: claudeSeatTokenStep(ref, shellQuote, { ...opts, required }), warnings: Object.freeze(problem ? [required ? "The selected account token is unusable; no agent will start."
-      : this.tokenNotApplied(nodeId, ref, problem)] : []) };
+    let record: LaunchAttempt | undefined, recordProblem: string | undefined;
+    // A resume reports what its step actually did. Even a file unavailable now may be repaired before launch.
+    if (opts.recordFor !== undefined && ref.kind !== "api-key") {
+      try { record = newLaunchAttempt(opts.recordFor, this.launchResultRoot ?? launchResultRoot()); }
+      catch (error) { recordProblem = `its launch record couldn't be made (${(error as Error).message})`; }
+    }
+    return { ref, step: claudeSeatTokenStep(ref, shellQuote, { removeOnFailure: opts.removeOnFailure, required, ...(record ? { record } : {}) }),
+      warnings: Object.freeze(problem && opts.recordFor === undefined ? [required ? "The selected account token is unusable; no agent will start."
+        : this.tokenNotApplied(nodeId, ref, problem)] : []), ...(record ? { record } : {}), ...(recordProblem ? { recordProblem } : {}) };
+  }
+
+  /** Where launch records go; default is `state/launch-results` under the OpenRig home (tests). */
+  launchResultRoot?: string;
+
+  /** What a started launch's token step recorded, said as the launch's warnings: nothing when it applied the token, the
+   *  fallback warning (recorded, as at any launch) when it didn't, and an unknown warning when no usable record says
+   *  which. Read once Claude has started, so the step has run; the record is removed after it's read. */
+  tokenLaunchWarnings(nodeId: string, token: ClaudeSeatTokenLaunch): string[] {
+    if (token.ref.kind === "api-key") return [];
+    if (!token.record) return [claudeSeatTokenUnknownNotice(token.ref, token.recordProblem ?? "this launch kept no record of it")];
+    const read = readClaudeSeatTokenRecord(token.record, this.launchResultRoot ?? launchResultRoot());
+    try { if (!("unknown" in read)) unlinkSync(token.record.file); } catch { /* a leftover record is harmless */ }
+    if ("unknown" in read) return [claudeSeatTokenUnknownNotice(token.ref, read.unknown)];
+    // A required token that couldn't be read stopped the launch: no agent started, so nothing started without its token.
+    if ("aborted" in read) return [claudeSeatTokenAbortedNotice(token.ref)];
+    return read.applied ? [] : [this.tokenNotApplied(nodeId, token.ref, claudeSeatTokenStartProblem(token.ref))];
   }
 
   /** The switch's credential-precedence check, said as a launch warning for a seat with its own token reference, such as a
@@ -310,6 +346,8 @@ export class ClaudeManagedLaunch {
     assertCurrent: () => void; command: (args: readonly string[], launchEnv?: Readonly<Record<string, string>>) => string; configDir: string; executable: string; executableIsScript: boolean;
     /** Launch notes for the person, such as a seat token that won't apply. */
     warnings: readonly string[];
+    /** The seat's own token step, when it has a reference: a resume reads its record once Claude has started. */
+    seatToken?: ClaudeSeatTokenLaunch;
   }> {
     const target = Object.freeze({ ...request, ...(request.runtimeSwitch ? { runtimeSwitch: Object.freeze({ ...request.runtimeSwitch }) } : {}) });
     const switching = target.runtimeSwitch;
@@ -359,9 +397,11 @@ export class ClaudeManagedLaunch {
     assertCurrent();
     validateNativePermissionSelection("claude-code", mode, parseClaudePermissionModes(help));
     const generation = target.generation ?? before.generation;
+    // #3328: the launch dir is the absolute folder this command cds into before Claude starts, whatever the pane holds.
     const identity: Record<string, string> = { OPENRIG_NODE_ID: target.nodeId, OPENRIG_RUNTIME: "claude-code",
       ...(before.session ? { OPENRIG_SESSION_NAME: before.session } : {}),
-      ...(generation ? { OPENRIG_OCCUPANT_GENERATION: generation } : {}) };
+      ...(generation ? { OPENRIG_OCCUPANT_GENERATION: generation } : {}),
+      ...launchDirEnv(cwd) };
     const seatKeys = (await this.seatEnvKeys(target.nodeId, before.session ?? undefined)).filter(key => !credentialKeys.includes(key));
     const publicEnv = publicSeatEnvironment(this.sessionEnv);
     const assignments = Object.entries({ ...context.env, ...publicEnv, ...identity }).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);
@@ -401,10 +441,11 @@ export class ClaudeManagedLaunch {
     // file can't be read, Claude still starts, and a token the reduction would have removed is removed by the step instead.
     const tokenKept = selectedKeys.includes("CLAUDE_CODE_OAUTH_TOKEN");
     const token = this.seatTokenLaunch(target.nodeId, { removeOnFailure: !tokenKept, accountHome: target.accountHome,
+      ...(target.recordToken && target.session ? { recordFor: target.session } : {}),
       ...(target.accountHome !== undefined ? { ref: target.accountHome === null ? target.accountToken : target.accountToken ?? null, required: !!target.accountHome } : {}) });
     const tokenStep = token ? `${token.step} && ` : "";
     const warnings = Object.freeze([...(token?.warnings ?? []), ...(token ? await this.tokenPrecedenceWarnings(target.nodeId, token.ref) : [])]);
-    return Object.freeze({ assertCurrent, warnings, configDir: context.configDir, executable: context.executable, executableIsScript: context.executableIsScript, command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
+    return Object.freeze({ assertCurrent, warnings, ...(token ? { seatToken: token } : {}), configDir: context.configDir, executable: context.executable, executableIsScript: context.executableIsScript, command: (args: readonly string[], launchEnv: Readonly<Record<string, string>> = {}) => {
       assertCurrent();
       if (token?.ref.kind === "api-key") this.seatTokenLaunch(target.nodeId, { ref: token.ref, accountHome: target.accountHome });
       const launch = Object.entries(launchEnv).filter(([key]) => !credentialKeys.includes(key)).map(([key, value]) => `export ${shellQuote(`${key}=${value}`)}`);

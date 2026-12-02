@@ -31,6 +31,10 @@ export type SpawnFn = (
   args: readonly string[],
 ) => ChildProcess;
 
+/** Set on a `rig send` the SSH relay runs on the seat's host for a caller on this one: that `rig send` tells its daemon the
+ *  send came from another host, so the receipt printed back here offers no queue create made from here (routes/transport.ts). */
+export const SEND_FROM_ANOTHER_HOST_ENV = "OPENRIG_SEND_FROM_ANOTHER_HOST";
+
 export interface RunCrossHostCommandOpts {
   /** Optional stdin to write to the spawned ssh process (forwarded to remote stdin). */
   stdin?: string;
@@ -47,6 +51,10 @@ export interface RunCrossHostCommandOpts {
    * (byte-unchanged). This is a DERIVED origin, never a caller-supplied identity claim.
    */
   originTriple?: string;
+  /** A `rig send` relayed for a caller on this host: prefixed as `OPENRIG_SEND_FROM_ANOTHER_HOST=1` inside the remote
+   *  `sh -lc` line, after any origin, so the remote CLI tells its daemon (see SEND_FROM_ANOTHER_HOST_ENV). Absent ⇒ no
+   *  prefix. An older remote CLI ignores the variable. */
+  fromAnotherHost?: boolean;
 }
 
 /**
@@ -97,9 +105,11 @@ export async function runCrossHostCommand(
   // INSIDE the sh -lc line so the remote's rig derives the ORIGIN identity, not its own seat. The
   // prefix rides the SAME shellQuote layer as the argv; absent ⇒ byte-unchanged from D13.
   const quotedArgv = argv.map(shellQuote).join(" ");
-  const innerCommand = opts.originTriple
-    ? `OPENRIG_SESSION_NAME=${shellQuote(opts.originTriple)} ${quotedArgv}`
-    : quotedArgv;
+  const innerCommand = [
+    ...(opts.originTriple ? [`OPENRIG_SESSION_NAME=${shellQuote(opts.originTriple)}`] : []),
+    ...(opts.fromAnotherHost ? [`${SEND_FROM_ANOTHER_HOST_ENV}=1`] : []),
+    quotedArgv,
+  ].join(" ");
   const remoteCommandLine = `sh -lc ${shellQuote(innerCommand)}`;
   // SEP-1: `--` ends ssh's own option parsing, so a target that begins with `-` reaches ssh as the
   // destination instead of being read as one more option. That misreading is the harm: `-V`, for
@@ -234,4 +244,10 @@ function looksLikeDaemonUnreachable(text: string): boolean {
  */
 export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** A word the shell reads as itself is left as it is; anything else is quoted with shellQuote. A name that needed no
+ *  quoting prints exactly as before. */
+export function shellWord(s: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : shellQuote(s);
 }

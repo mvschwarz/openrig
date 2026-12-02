@@ -2,17 +2,26 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
-import { planPermissionAccount } from "../src/domain/permission-account.js";
+import { planPermissionAccount, planRestorePermission } from "../src/domain/permission-account.js";
+import { claudePostureFlag } from "../src/adapters/yolo-mode.js";
 import { SeatStatusService } from "../src/domain/seat-status-service.js";
 import { KERNEL_CLAUDE_ALLOW, TEAM_CLAUDE_ALLOW, TEAM_CLAUDE_ASK } from "../src/adapters/kernel-authority.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
+import { readReceivingAgentSetting } from "../src/domain/queue-owner.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
+// The receiving agent as the daemon resolves it; null reads the real setting.
+const receiving = vi.hoisted(() => ({ value: null as null | { session: string | null; source?: "env" | "file" | "default" } }));
+vi.mock("../src/domain/queue-owner.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/domain/queue-owner.js")>();
+  return { ...actual, readReceivingAgentSetting: () => receiving.value ?? actual.readReceivingAgentSetting() };
+});
+
 const dbs: ReturnType<typeof createFullTestDb>[] = [];
-afterEach(() => { for (const db of dbs.splice(0)) db.close(); vi.unstubAllEnvs(); });
+afterEach(() => { for (const db of dbs.splice(0)) db.close(); vi.unstubAllEnvs(); receiving.value = null; });
 
 function seat(runtime: string, rigName = "workshop") {
   const db = createFullTestDb(); dbs.push(db);
@@ -39,6 +48,36 @@ describe("the planned permission account", () => {
     expect(account.summary).toContain(`OpenRig adds ${TEAM_CLAUDE_ALLOW.length} allowances and asks before ${TEAM_CLAUDE_ASK.length} lifecycle commands`);
     expect(account.unknown.join(" ")).toContain("aren't read here");
     expect(account.controls[0]).toBe('rig seat set-permissions dev-builder@workshop --mode <mode> --reason "<why>"');
+  });
+
+  it("leaves seat decide-permission out of the asks only on the host's receiving agent, and says why", () => {
+    const { db, rigRepo, rig, node } = seat("claude-code");
+    const other = rigRepo.addNode(rig.id, "dev.reviewer", { runtime: "claude-code", cwd: "/inert/project" });
+    new SessionRegistry(db).registerSession(node.id, "dev-builder@workshop");
+    new SessionRegistry(db).registerSession(other.id, "dev-reviewer@workshop");
+    receiving.value = { session: "dev-builder@workshop", source: "file" };
+    const receiver = planPermissionAccount(db, node.id, "dev-builder@workshop", "claude-code", env);
+    expect(receiver.openRigAdds.claudeAsk).toEqual(TEAM_CLAUDE_ASK.filter(rule => rule !== "Bash(rig seat decide-permission:*)"));
+    expect(receiver.openRigAdds.claudeAsk).toContain("Bash(rig seat set-permissions:*)");
+    expect(receiver.openRigAdds.notes.join(" ")).toContain("receiving agent (agents.operator_session), so rig seat decide-permission doesn't ask here");
+    const teammate = planPermissionAccount(db, other.id, "dev-reviewer@workshop", "claude-code", env);
+    expect(teammate.openRigAdds.claudeAsk).toEqual(TEAM_CLAUDE_ASK);
+    expect(teammate.openRigAdds.notes.join(" ")).not.toContain("agents.operator_session");
+  });
+
+  it("keeps the ask listed when only the daemon's environment names the receiving agent, and says why", () => {
+    const { db, node } = seat("claude-code");
+    new SessionRegistry(db).registerSession(node.id, "dev-builder@workshop");
+    receiving.value = { session: "dev-builder@workshop", source: "env" };
+    const account = planPermissionAccount(db, node.id, "dev-builder@workshop", "claude-code", env);
+    expect(account.openRigAdds.claudeAsk).toEqual(TEAM_CLAUDE_ASK);
+    expect(account.openRigAdds.notes.join(" ")).toContain("from OPENRIG_AGENTS_OPERATOR_SESSION in its own environment");
+    expect(account.openRigAdds.notes.join(" ")).toContain("whether it's skipped depends on what the seat's rig config resolves");
+  });
+
+  it("reads the receiving agent's source from the settings store", () => {
+    vi.stubEnv("OPENRIG_AGENTS_OPERATOR_SESSION", "dev-builder@workshop");
+    expect(readReceivingAgentSetting()).toEqual({ session: "dev-builder@workshop", source: "env" });
   });
 
   it("names the kernel default and the kernel list for a kernel Claude seat", () => {
@@ -147,5 +186,101 @@ describe("the planned permission account", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.status.permissions).toMatchObject({ selectionState: "inherit", nativeEffect: "unverified", account: { basis: "planned", runtime: "claude-code" } });
+  });
+});
+
+// After a reboot a seat came back in a mode the person didn't expect. The plan previews now show, per seat, the permission
+// restore will start it with: restore's own posture through the launch's resolver, with no precedence change.
+describe("a seat's planned permission on restore", () => {
+  const inputs = (nodeId: string, restorePosture: () => "floor" | "full_bypass" | "auto") =>
+    ({ nodeId, seat: "dev-builder@workshop", runtime: "claude-code", restorePosture, podAware: true, startupContext: true });
+
+  it("starts from the posture restore re-reads, not the cached one a fresh launch uses", () => {
+    const { db, rigRepo, node } = seat("claude-code");
+    attach(rigRepo, db, node.id, "builtin:yolo", "full_bypass");
+    const restored = planRestorePermission(db, inputs(node.id, () => "floor"), env);
+    const fresh = planPermissionAccount(db, node.id, "dev-builder@workshop", "claude-code", env);
+    expect(fresh.nativeArgument).toBe(claudePostureFlag(env, "full_bypass", undefined));
+    expect(restored).toMatchObject({ basis: "planned", source: "member_policy", nativeArgument: claudePostureFlag(env, "floor", undefined) });
+    expect(restored.summary.startsWith("On restore: ")).toBe(true);
+    expect(fresh.summary.startsWith("Next launch: ")).toBe(true);
+  });
+
+  it("keeps the seat's own choice ahead of restore's posture, as the launch does", () => {
+    const { db, rigRepo, node } = seat("claude-code");
+    attach(rigRepo, db, node.id, "builtin:yolo", "full_bypass");
+    new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode: "auto" }, "person@host", "after the reboot");
+    const restored = planRestorePermission(db, inputs(node.id, () => "full_bypass"), env);
+    expect(restored).toMatchObject({ basis: "planned", source: "explicit", nativeArgument: "--permission-mode auto",
+      explicit: { mode: "auto", actor: "person@host", reason: "after the reboot" }, overrides: ["member policy builtin:yolo"] });
+  });
+
+  it("reads unknown, with restore's own reason, when restore would refuse the seat's permission facts", () => {
+    const { db, node } = seat("claude-code");
+    new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode: "plan" }, "person@host", "review");
+    const restored = planRestorePermission(db, { ...inputs(node.id, () => "floor"), runtime: "codex" }, env);
+    expect(restored.basis).toBe("unknown");
+    expect(restored.summary).toContain("Seat runtime changed since permission selection");
+  });
+
+  it.each([
+    [{ podAware: false }, "runtime from its resume token"],
+    // Restore resumes a seat with a resume token and no saved context, so the reason mustn't say it starts fresh.
+    [{ podAware: true, startupContext: false }, "no saved startup context, so this read can't settle whether restore resumes its saved conversation or starts it fresh"],
+    [{ podAware: undefined, startupContext: undefined }, "no saved snapshot names this seat"],
+    [{ podAware: true, startupContext: true, runtimeError: "No session was started for this seat." }, "restore stops for a runtime decision"],
+  ])("reads a restore path it can't settle as unknown with the reason, never a definite mode (%o)", (path, words) => {
+    const { db, rigRepo, node } = seat("claude-code");
+    attach(rigRepo, db, node.id, "builtin:yolo", "full_bypass");
+    const restored = planRestorePermission(db, { ...inputs(node.id, () => "floor"), ...path }, env);
+    expect(restored).toEqual({ basis: "unknown", runtime: "claude-code", summary: expect.stringContaining(words) });
+    expect(restored.summary).not.toContain("On restore");
+  });
+
+  // A custom policy file can move between auto and full_bypass after its posture was cached; restore re-reads it, so the
+  // note on Codex's missing auto mode must agree with the flags restore plans, for a member's policy and a rig's.
+  it.each([
+    ["member", "auto", "full_bypass", "-s danger-full-access -a never", false],
+    ["member", "full_bypass", "auto", "-s workspace-write", true],
+    ["rig", "auto", "full_bypass", "-s danger-full-access -a never", false],
+    ["rig", "full_bypass", "auto", "-s workspace-write", true],
+  ] as const)("explains a Codex %s policy's floor fallback from the posture restore plans (cached %s, now %s)", (level, cached, now, argument, floor) => {
+    const { db, rigRepo, rig, node } = seat("codex");
+    const provenance = { origin: "custom" as const, resolvedTarget: "/policies/team.yaml", declaringDir: "/policies", launchPosture: cached };
+    if (level === "member") {
+      db.prepare("UPDATE nodes SET permission_policy = ? WHERE id = ?").run("./team.yaml", node.id);
+      rigRepo.setNodePolicyProvenance(node.id, provenance);
+    } else {
+      db.prepare("UPDATE rigs SET permission_policy = ? WHERE id = ?").run("./team.yaml", rig.id);
+      rigRepo.setRigPolicyProvenance(rig.id, provenance);
+    }
+    const restored = planRestorePermission(db, { ...inputs(node.id, () => now), runtime: "codex" }, env);
+    expect(restored).toMatchObject({ basis: "planned", source: `${level}_policy`, nativeArgument: argument });
+    expect(restored.summary.includes("Codex has no auto mode and launches at the floor")).toBe(floor);
+  });
+
+  it("plans only the path restore's posture is exact for: a pod seat with saved startup context", () => {
+    const { db, node } = seat("claude-code");
+    const restored = planRestorePermission(db, inputs(node.id, () => "floor"), env);
+    expect(restored.basis).toBe("planned");
+    expect(restored.summary.startsWith("On restore: ")).toBe(true);
+    expect(restored.basis === "planned" ? restored.unknown.join(" ") : "").toContain("This is the plan for restoring this seat");
+  });
+
+  // Startup makes the permission decision for every runtime, Pi included, and fails the seat on its error.
+  it("reads unknown when startup would refuse a Pi seat's choice, made for another runtime or unreadable", () => {
+    const { db, node } = seat("pi");
+    expect(planRestorePermission(db, { ...inputs(node.id, () => "floor"), runtime: "pi" }, env))
+      .toMatchObject({ basis: "planned", summary: "Pi has no native permission policy; its resource trust is set at launch." });
+    new NativePermissionStore(db).write(node.id, { runtime: "claude-code", mode: "plan" }, "person@host", "before the switch");
+    const changed = planRestorePermission(db, { ...inputs(node.id, () => "floor"), runtime: "pi" }, env);
+    expect(changed).toMatchObject({ basis: "unknown", runtime: "pi" });
+    expect(changed.summary).toContain("Seat runtime changed since permission selection");
+    // A stored choice is only ever Claude's or Codex's (the table checks it); an unreadable mode fails startup's read first.
+    db.prepare("UPDATE node_permission_selections SET mode = 'not-a-mode' WHERE node_id = ?").run(node.id);
+    const unreadable = planRestorePermission(db, { ...inputs(node.id, () => "floor"), runtime: "pi" }, env);
+    expect(unreadable).toMatchObject({ basis: "unknown", runtime: "pi" });
+    expect(unreadable.summary).toContain("Invalid persisted native permission selection");
+    expect(unreadable.summary).not.toContain("Pi has no native permission policy");
   });
 });

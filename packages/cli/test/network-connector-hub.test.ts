@@ -1,7 +1,7 @@
 // The outbound connector against a real hub: the daemon's routes behind `rig mcp serve --http` with a grant per
 // participant, reached by the connector's own MCP client. A second, local queue takes the work, and what happens there
 // comes back to the hub item: queued, picked up, the result, and a revoked grant ending the binding.
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,6 +18,7 @@ import { OutboxHandler } from "../../daemon/src/domain/outbox-handler.js";
 import { RigRepository } from "../../daemon/src/domain/rig-repository.js";
 import { NetworkBindingStore } from "../../daemon/src/domain/network/network-bindings.js";
 import { networkClosedElsewhere, runNetworkBindingPass, type NetworkConnectorDeps } from "../../daemon/src/domain/network/network-connector.js";
+import { runStuckSweep } from "../../daemon/src/domain/queue-stuck-sweep.js";
 import { addGrant, revokeGrant, startMcpHttpServer } from "../src/mcp-http.js";
 
 let hubDb: Database.Database;
@@ -74,6 +75,21 @@ afterEach(async () => {
   if (saved.session === undefined) delete process.env.OPENRIG_SESSION_NAME; else process.env.OPENRIG_SESSION_NAME = saved.session;
 });
 
+it("takes a cut pending page from Core's hub without parsing its page note as JSON", async () => {
+  const token = await addGrant(tokenFile, { name: "alex", seat: "alex@team", rigs: ["team"], roots: [], workspace: false, owner: false });
+  const tasks = [];
+  for (let i = 0; i < 26; i++) tasks.push(await hubRepo.create({ sourceSession: "lead@team", destinationSession: "alex@team", summary: `Task ${i}`, body: `Body ${i}`, nudge: false } as never));
+  const localRepo = queue(localDb);
+  const bindings = new NetworkBindingStore(localDb, localHome);
+  const binding = bindings.create({ session: "dev-impl@lab", hubUrl, hubSeat: "alex@team", token, allowHttp: true });
+  const result = await runNetworkBindingPass({ db: localDb, queueRepo: localRepo, bindings, home: localHome }, binding);
+  expect(result.error).toBeUndefined();
+  expect(result.taken).toBe(26);
+  expect(localRepo.list({ limit: 50 })).toHaveLength(26);
+  for (const task of tasks) expect(hubRepo.getById(task.qitemId)!.state).toBe("in-progress");
+  expect(bindings.get(binding.id)!.lastError).toBeNull();
+});
+
 it("takes the participant's item over the wire, carries pickup and the result back, and a revoked grant ends the binding", async () => {
   const token = await addGrant(tokenFile, { name: "alex", seat: "alex@team", rigs: ["team"], roots: [], workspace: false, owner: false });
   // Longer than a list preview, with its end marked, so a shortened body would show.
@@ -96,7 +112,7 @@ it("takes the participant's item over the wire, carries pickup and the result ba
   expect(local!.body!.split("\n")[0]).toBe(`From lead@team through the network hub ${hubUrl}, as alex@team (hub item ${task.qitemId}).`);
   expect(local!.body).toContain(body);
   expect(hubRepo.getById(task.qitemId)!.state).toBe("in-progress");
-  expect(notes().at(-1)).toBe(`Queued for the connected local seat as ${local!.qitemId}. Not picked up yet.`);
+  expect(notes().at(-1)).toBe("Queued for the connected local seat. Not picked up yet.");
   expect(hubRepo.listTransitions(task.qitemId).find((t) => t.state === "in-progress")?.actorSession).toMatch(/^alex@team/);
 
   expect(await pass()).toMatchObject({ taken: 0, pickupsSent: 0 });
@@ -199,4 +215,36 @@ it("a lead's aggregate over its own local child work comes back once on the orig
   expect(hubRepo.listTransitions(task.qitemId)).toHaveLength(transitions.length);
   expect(transitions.filter((t) => t.state === "done")).toHaveLength(1);
   expect(transitions.map((t) => t.transitionNote ?? "").join("\n")).not.toMatch(/Waiting on|Built:.*\n.*Reviewed:/);
+});
+
+it("an item the seat holds past the hub's stall threshold: the hub's stuck sweep asks the participant, and the connector answers it there instead of carrying it to the seat", async () => {
+  const token = await addGrant(tokenFile, { name: "alex", seat: "alex@team", rigs: ["team"], roots: [], workspace: false, owner: false });
+  const task = await hubRepo.create({ sourceSession: "lead@team", destinationSession: "alex@team", summary: "Review the plan", body: "Review the plan.", nudge: false } as never);
+  const localRepo = queue(localDb);
+  const bindings = new NetworkBindingStore(localDb, localHome);
+  const binding = bindings.create({ session: "dev-impl@lab", hubUrl, hubSeat: "alex@team", token, allowHttp: true });
+  const pass = () => runNetworkBindingPass({ db: localDb, queueRepo: localRepo, bindings, home: localHome }, bindings.get(binding.id)!);
+  expect(await pass()).toMatchObject({ taken: 1 });
+
+  // Ten minutes on, with the seat still working on it here: nothing new has reached the hub item since it was queued.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    const swept = await runStuckSweep({ db: hubDb, queueRepo: hubRepo, resolveOrchestrator: () => null, sessionConfirmedMissing: () => false });
+    const found = swept.findings.find((f) => f.qitemId === task.qitemId && f.action === "created");
+    // The hub's finding goes to the claimant: the participant this binding connects.
+    expect(hubRepo.getById(found!.findingQitemId)).toMatchObject({ destinationSession: "alex@team", state: "pending" });
+    expect(await pass()).toMatchObject({ taken: 0, findingsAnswered: 1 });
+    // The seat holds only the work it was sent; the finding is answered on the hub.
+    expect(localRepo.list({ limit: 50 })).toHaveLength(1);
+    expect(hubRepo.getById(found!.findingQitemId)).toMatchObject({ state: "done", closureReason: "no-follow-on",
+      resolution: `alex@team holds ${task.qitemId} through a connected OpenRig: it's queued for the seat there and not picked up yet. That OpenRig follows it and brings its result back to ${task.qitemId}.` });
+    expect(hubRepo.getById(task.qitemId)!.state).toBe("in-progress");
+    // Answered, the same stall isn't asked about again: the sweep files a new finding only on newer evidence.
+    vi.setSystemTime(Date.now() + 5 * 60_000);
+    const again = await runStuckSweep({ db: hubDb, queueRepo: hubRepo, resolveOrchestrator: () => null, sessionConfirmedMissing: () => false });
+    expect(again.findings.filter((f) => f.qitemId === task.qitemId && f.action === "created")).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

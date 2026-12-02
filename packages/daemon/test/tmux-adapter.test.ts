@@ -1,5 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
-import { TmuxAdapter, defaultTmuxFileOps } from "../src/adapters/tmux.js";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { TmuxAdapter, defaultTmuxFileOps, escapeTmuxCommandSeparator, isStagedSendScriptPath, tmuxStagingDir } from "../src/adapters/tmux.js";
 import type { ExecFn, TmuxResult, TmuxFileOps, ArgvExecFn } from "../src/adapters/tmux.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 
@@ -7,10 +10,14 @@ import { DeliveryGuardError, type SeatDeliveryGuard } from "../src/domain/seat-d
 // tmux-credential-environment tests observe the raw process boundary and real tmux instead.
 function adapterFor(exec: ExecFn, files: TmuxFileOps = defaultTmuxFileOps(), argv?: ArgvExecFn): TmuxAdapter {
   const content = new Map<string, string>();
-  return new TmuxAdapter(async command => {
+  const adapter = new TmuxAdapter(async command => {
     const file = [...content.keys()].find(p => command.endsWith(p) || command.endsWith("'" + p + "'"));
     return exec(command.includes("source-file ") && file ? "tmux " + content.get(file)!.trimEnd() : command);
   }, { ...files, writeFile: async (p, body, opts) => { await files.writeFile(p, body, opts); content.set(p, body); } }, argv);
+  // #3253: the calls pinned here are a daemon's that has already checked its server's bus once (on Linux, a daemon's
+  // first launch runs startServer first; tmux-server-systemd-scope.test.ts covers that).
+  (adapter as unknown as { sessionBusRestorePending: boolean }).sessionBusRestorePending = false;
+  return adapter;
 }
 
 const NO_SERVER_ERROR = new Error("no server running on /tmp/tmux-1000/default");
@@ -205,6 +212,16 @@ describe("TmuxAdapter", () => {
       const adapter = new TmuxAdapter(mockExec({ "list-windows": { error: NO_SERVER_ERROR } }));
       const windows = await adapter.listWindows("my-session");
       expect(windows).toEqual([]);
+    });
+  });
+
+  describe("serverStartTime", () => {
+    it("reads the server's start time through the exact session, and null when it can't be read", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("1792810800\n");
+      expect(await new TmuxAdapter(exec).serverStartTime("my-session")).toBe(1792810800);
+      expect(exec.mock.calls[0]![0]).toBe("tmux display-message -p -t '=my-session' '#{start_time}'");
+      expect(await new TmuxAdapter(mockExec({ "display-message": { error: NO_SERVER_ERROR } })).serverStartTime("my-session")).toBeNull();
+      expect(await new TmuxAdapter(mockExec({ "display-message": { stdout: "\n" } })).serverStartTime("my-session")).toBeNull();
     });
   });
 
@@ -593,6 +610,53 @@ describe("TmuxAdapter", () => {
       );
     });
 
+    // tmux ends its command at an argument ending in an unescaped `;` (commandsOf in
+    // adapters/tmux-control.ts, pinned against real tmux in test/tmux-control-native.test.ts). Quoting
+    // protects the shell, not tmux, so a trailing `;` is escaped rather than the key being refused.
+    it("escapes a key that ends in a semicolon, so tmux keeps it as one argument", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("");
+      const adapter = new TmuxAdapter(exec);
+
+      await adapter.sendKeys("r01-dev1-impl", ["x;", "run-shell", "C-c"]);
+
+      expect(exec).toHaveBeenCalledOnce();
+      expect(exec.mock.calls[0]![0]).toBe(
+        "tmux send-keys -t 'r01-dev1-impl' 'x\\;' 'run-shell' 'C-c'"
+      );
+    });
+
+    it("escapes every trailing semicolon unconditionally, so each key arrives byte for byte", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("");
+      const adapter = new TmuxAdapter(exec);
+
+      // tmux checks only the character before a final `;`: backslash means it drops the `;` and turns
+      // that backslash into `;`, anything else ends the command. One backslash added either way, so
+      // `x\;` arrives as `x\;` rather than losing its backslash. Raw strings here so the backslashes
+      // in this expectation are the ones the transport carries.
+      await adapter.sendKeys("r01-dev1-impl", [String.raw`x\;`, String.raw`x\\;`]);
+
+      expect(exec.mock.calls[0]![0]).toBe(String.raw`tmux send-keys -t 'r01-dev1-impl' 'x\\;' 'x\\\;'`);
+
+      // And the property that matters: what tmux's own parser makes of each escaped argument is the
+      // key that was sent. tmux drops the final `;` and turns the one backslash before it into `;`.
+      const asTmuxReads = (arg: string) => (arg.endsWith("\\;") ? `${arg.slice(0, -2)};` : arg);
+      for (const key of ["x;", String.raw`x\;`, String.raw`x\\;`, ";", "Enter"]) {
+        expect(asTmuxReads(escapeTmuxCommandSeparator(key)), key).toBe(key);
+      }
+    });
+
+    it("keeps the vocabulary a caller may send, punctuation included", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("");
+      const adapter = new TmuxAdapter(exec);
+
+      const result = await adapter.sendKeys("r01-dev1-impl", ["/", "?", ":", "M-Left", "F12", "a-b"]);
+
+      expect(result).toEqual({ ok: true });
+      expect(exec.mock.calls[0]![0]).toBe(
+        "tmux send-keys -t 'r01-dev1-impl' '/' '?' ':' 'M-Left' 'F12' 'a-b'"
+      );
+    });
+
     it("returns { ok: true } on success", async () => {
       const adapter = new TmuxAdapter(mockExec({ "send-keys": { stdout: "" } }));
       const result: TmuxResult = await adapter.sendKeys("r01-dev1-impl", ["Enter"]);
@@ -695,6 +759,47 @@ describe("TmuxAdapter", () => {
       expect(tmux.cmds()).toContain("tmux delete-buffer -b 'cr'");
       expect(seat.noteSubmitted).not.toHaveBeenCalled();
     });
+
+    it("input typed while the carriage return's re-check awaits the caller's checks stops it (#3076)", async () => {
+      const tmux = readOnlyTmux();
+      const adapter = new TmuxAdapter(tmux.exec, tmux.files);
+      let composer = "notice";
+      const seat = guard(async () => {
+        if (composer !== "notice") throw new DeliveryGuardError("draft_input_changed", "The input changed; Enter was not sent.");
+      });
+      adapter.deliveryGuard = seat as unknown as SeatDeliveryGuard;
+      let calls = 0;
+      const beforeKeys = vi.fn(async () => { calls += 1; if (calls === 2) composer = "notice PERSONDRAFT-k7"; });
+      expect(await adapter.sendKeys("dev@rig", ["Enter"], undefined, { beforeKeys }))
+        .toEqual({ ok: false, code: "draft_input_changed", message: "The input changed; Enter was not sent." });
+      expect(tmux.cmds().some(cmd => cmd.startsWith("tmux paste-buffer"))).toBe(false);
+      expect(tmux.cmds()).toContain("tmux delete-buffer -b 'cr'");
+      expect(seat.noteSubmitted).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("sendKeys reads the input after the caller's waiting checks (#3076)", () => {
+    const TARGET = { nodeId: "n1", session: "dev@rig", occupant: "o1", pane: "%1" };
+
+    it("a draft typed while beforeKeys awaits stops the Enter, and nothing reaches the pane", async () => {
+      const exec = vi.fn<ExecFn>(async (cmd: string) => cmd.startsWith("tmux list-panes") ? "%1|0|/w|80|24|1\n" : "");
+      const adapter = new TmuxAdapter(exec);
+      let composer = "notice";
+      const seat = {
+        maybeTarget: () => TARGET, target: () => TARGET, ownsLifecycle: () => false,
+        checkInput: vi.fn(), noteSubmitted: vi.fn(), notePasted: async () => {}, attachInputInspection: () => {},
+        input: (_name: string, fn: () => Promise<unknown>) => fn(), humanInput: (_name: string, fn: () => Promise<unknown>) => fn(),
+        needsInputCheck: () => true,
+        beforeInput: vi.fn(async () => {
+          if (composer !== "notice") throw new DeliveryGuardError("draft_input_changed", "The input changed; Enter was not sent.");
+        }),
+      };
+      adapter.deliveryGuard = seat as unknown as SeatDeliveryGuard;
+      const result = await adapter.sendKeys("dev@rig", ["Enter"], undefined, { beforeKeys: async () => { composer = "notice PERSONDRAFT-k7"; } });
+      expect(result).toEqual({ ok: false, code: "draft_input_changed", message: "The input changed; Enter was not sent." });
+      expect(exec.mock.calls.map(([cmd]) => cmd).some(cmd => cmd.startsWith("tmux send-keys"))).toBe(false);
+      expect(seat.noteSubmitted).not.toHaveBeenCalled();
+    });
   });
 
   describe("killSession", () => {
@@ -735,7 +840,9 @@ describe("TmuxAdapter", () => {
 
       const result = await adapter.killSession("r01-dev1-impl");
 
-      expect(result).toEqual({ ok: false, code: "unknown", message: "permission denied" });
+      // The unguarded stop reports how far it got, so a caller can tell a
+      // no-effect failure from an uncertain one (#2940).
+      expect(result).toEqual({ ok: false, code: "unknown", message: "permission denied", stopPhase: "detach_attempted" });
       expect(exec.mock.calls.map((call) => call[0])).toEqual([
         "tmux detach-client -s '=r01-dev1-impl'",
       ]);
@@ -1589,6 +1696,54 @@ describe("TmuxAdapter", () => {
   });
 
   describe("respawnPane", () => {
+    it("refuses all later writes and respawn if the managed target changes during environment lookup", async () => {
+      let targetChanged = false;
+      const exec = vi.fn<ExecFn>(async command => {
+        if (command === "tmux show-environment -g") targetChanged = true;
+        return "";
+      });
+      const adapter = adapterFor(exec);
+      vi.spyOn(adapter, "listPanes").mockResolvedValue([{ id: "%3", index: 0, cwd: "/w", width: 80, height: 24, active: true }]);
+      const target = { nodeId: "n1", session: "dev@rig", pane: "%3" };
+      adapter.deliveryGuard = {
+        maybeTarget: () => target, target: () => target, ownsLifecycle: () => true,
+        needsInputCheck: () => false, input: (_identity: string, run: () => Promise<TmuxResult>) => run(),
+        attachInputInspection: () => {},
+        checkInput: () => {
+          if (targetChanged) throw new DeliveryGuardError("guard_target_changed", "The managed target changed.");
+        },
+      } as unknown as SeatDeliveryGuard;
+      const result = await adapter.respawnPane("n1", "sh", {
+        seatEnvironment: { set: { OPENRIG_SEAT_ENV_KEYS: "" }, remove: ["OLD"] },
+      });
+
+      expect(result).toMatchObject({ ok: false, code: "guard_target_changed" });
+      expect(exec.mock.calls).toEqual([["tmux show-environment -g"]]);
+    });
+
+    it("retains ownership of new session values if the final seat environment marker write fails", async () => {
+      const exec = vi.fn<ExecFn>().mockResolvedValue("");
+      const adapter = adapterFor(exec);
+      const sessionEnv = new Map([["OPENRIG_SEAT_ENV_KEYS", "OLD"]]);
+      vi.spyOn(adapter, "setSessionEnv").mockImplementation(async (_target, key, value) => {
+        if (key === "OPENRIG_SEAT_ENV_KEYS" && value === "ADDED") throw new Error("marker write failed");
+        sessionEnv.set(key, value);
+      });
+
+      const result = await adapter.respawnPane("%3", "sh", {
+        seatEnvironment: {
+          pendingKeys: "OLD,ADDED",
+          set: { ADDED: "new", OPENRIG_SEAT_ENV_KEYS: "ADDED" },
+          remove: [],
+        },
+      });
+
+      expect(result).toMatchObject({ ok: true, warnings: [expect.stringContaining("OPENRIG_SEAT_ENV_KEYS")] });
+      expect(sessionEnv.get("ADDED")).toBe("new");
+      expect(sessionEnv.get("OPENRIG_SEAT_ENV_KEYS")).toBe("OLD,ADDED");
+      expect(exec.mock.calls.some(([command]) => command.includes("respawn-pane"))).toBe(true);
+    });
+
     it("respawns the pane in place WITHOUT -k (retiree already exited; -k would CLEAR scrollback)", async () => {
       // Empirically (tmux 3.6a): respawn-pane -k CLEARS the pane's scrollback, defeating the money-proof.
       // The cutover terminates the retiree FIRST (graceful exit + remain-on-exit), then respawns the
@@ -1682,6 +1837,53 @@ describe("TmuxAdapter", () => {
   });
 
   describe("signalPaneProcess", () => {
+    const witness = { target: { session: "worker@test", pane: "%3", nodeId: "a" }, identity: "$1|42|100|%3",
+      processes: { pid: 4242, startedAt: "fixture", group: 4300, rootGroup: 4242, members: new Map([[4300, "fixture"]]) } };
+    /** The real adapter's standby witness reads, with only the pane pid and foreground group controlled. */
+    const witnessExec = (calls: string[], identity = "$1|42|100|%3|0|worker@test|1|1") => vi.fn<ExecFn>(async cmd => {
+      calls.push(cmd);
+      if (cmd.includes("#{session_windows}")) return identity + "\n";
+      if (cmd.includes("show-environment")) return "OPENRIG_NODE_ID=a\n";
+      if (cmd.includes("#{pane_pid}")) return "4242\n";
+      return "";
+    });
+
+    it.each(["TERM", "KILL"] as const)("signals the runner's own process group with standby %s, then the pane pid", async signal => {
+      const calls: string[] = [];
+      const adapter = new TmuxAdapter(witnessExec(calls));
+      adapter.observeStandbyProcesses = async () => witness.processes;
+
+      const result = await adapter.signalPaneProcess("%3", signal, witness);
+
+      expect(result.ok).toBe(true);
+      const groupIndex = calls.indexOf(`kill -${signal} -4300`);
+      const pidIndex = calls.indexOf(`kill -${signal} 4242`);
+      expect(groupIndex).toBeGreaterThanOrEqual(0);
+      expect(groupIndex).toBeLessThan(pidIndex);
+    });
+
+    it("does not signal only the pane pid when the foreground group is unproven", async () => {
+      const calls: string[] = [];
+      const adapter = new TmuxAdapter(witnessExec(calls));
+      adapter.standbyProcessCensus = async () => ({ permissionHiddenPids: [], rows: [
+        { pid: 4242, ppid: 1, pgid: 4242, tpgid: -1, executableName: "sh", startedAt: "fixture", command: "sh" },
+      ] });
+
+      expect(await adapter.signalPaneProcess("%3", "TERM", witness)).toMatchObject({ ok: false, code: "standby_process_unconfirmed" });
+      expect(calls.some(cmd => cmd.startsWith("kill "))).toBe(false);
+    });
+
+    it.each(["TERM", "KILL"] as const)("refuses standby %s when the pane changed before the signal", async signal => {
+      const exec = witnessExec([], "$1|43|101|%3|0|worker@test|1|1");
+      const adapter = new TmuxAdapter(exec);
+      adapter.observeStandbyProcesses = async () => witness.processes;
+
+      const result = await adapter.signalPaneProcess("%3", signal, witness);
+
+      expect(result).toMatchObject({ ok: false, code: "guard_target_changed" });
+      expect(exec.mock.calls.some(([cmd]) => cmd.startsWith("kill "))).toBe(false);
+    });
+
     it("sends the given signal to the pane's foreground pid (graceful TERM / fallback KILL)", async () => {
       const calls: string[] = [];
       const exec = vi.fn<ExecFn>(async (cmd: string) => { calls.push(cmd); return cmd.includes("pane_pid") ? "4242\n" : ""; });
@@ -1719,5 +1921,49 @@ describe("TmuxAdapter pane-local options (in-place restart)", () => {
       "tmux set-option -p -u -t %1 remain-on-exit",
       "tmux set-option -p -t %1 remain-on-exit on",
     ]);
+  });
+});
+
+describe("staged files", () => {
+  // Every file the adapter stages (launch scripts, environment files, the scope marker, private configs, paste buffers)
+  // takes its name from tmpName.
+  it("are staged in the OpenRig home's runtime folder, created owner-only, and keep their mode and cleanup", async () => {
+    const home = mkdtempSync(join(tmpdir(), "tmux-staging-home-"));
+    vi.stubEnv("OPENRIG_HOME", home);
+    try {
+      const files = defaultTmuxFileOps();
+      const file = files.tmpName();
+      expect(dirname(file)).toBe(join(home, "run", "tmux-staging"));
+      expect(tmuxStagingDir()).toBe(dirname(file));
+      expect(isStagedSendScriptPath(file)).toBe(true);
+      // The folder is made by the write, inside the caller's error handling.
+      expect(existsSync(dirname(file))).toBe(false);
+      await files.writeFile(file, "exec true\n", { mode: 0o600, flag: "wx" });
+      expect(statSync(dirname(file)).mode & 0o777).toBe(0o700);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      await files.unlink(file);
+      expect(existsSync(file)).toBe(false);
+      expect(files.tmpName()).not.toBe(file);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("are staged at an absolute path when the OpenRig home is given relative, as run/seat-bin resolves it", async () => {
+    const home = mkdtempSync(join(tmpdir(), "tmux-staging-relative-"));
+    vi.stubEnv("OPENRIG_HOME", relative(process.cwd(), home));
+    try {
+      const files = defaultTmuxFileOps();
+      const file = files.tmpName();
+      expect(dirname(file)).toBe(resolve(home, "run", "tmux-staging"));
+      expect(isStagedSendScriptPath(file)).toBe(true);
+      await files.writeFile(file, "exec true\n", { mode: 0o600, flag: "wx" });
+      expect(existsSync(file)).toBe(true);
+      await files.unlink(file);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

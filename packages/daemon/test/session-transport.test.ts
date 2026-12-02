@@ -21,6 +21,7 @@ import { externalCliAttachmentSchema } from "../src/db/migrations/019_external_c
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { classifyPaneActivity, classifyStyledFrame, draftDeliveryAllows, readDraftDeliverySetting, hasExpectedStagedText, inspectStartupStagedText, probeSessionActivity, promptTextIsFaint, SessionTransport, writtenFact, type TransportReadinessChecker } from "../src/domain/session-transport.js";
+import { readSendOutcome } from "../src/domain/connection-contract.js";
 import { SeatDeliveryGuard, resolveGuardTarget, type GuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -200,6 +201,42 @@ describe("agent pane activity classifier", () => {
     }
   });
 
+  it("reads completed Working prose right above an empty prompt as idle (#3544)", () => {
+    const prose = "• Working tree is clean; ready for an assignment.";
+    for (const pane of [
+      [prose, "", ...CODEX_0158_FOOTER],
+      [prose, "", "› "],
+      ["• Working directory: /tmp/project", "", "› "],
+      ["• Working (as requested), I updated the tests.", "", "› "],
+      ["• Working... then I committed it.", "", "› "],
+      ["• Working… then I committed it.", "", "› "],
+      ["• Working tree is clean (2 files committed).", "", "› "],
+      ["• Working (2 files committed).", "", "› "],
+      ["• Working… (2 files committed).", "", "› "],
+      ["• Working on the tests (2s per test), I found the bottleneck.", "", "› "],
+      ["• Working (2s per test), I found the bottleneck.", "", "› "],
+      ["• Working on it (3s), then I committed.", "", "› "],
+    ]) {
+      const result = classifyPaneActivity(pane.join("\n"));
+
+      expect(result.state, pane[0]).toBe("agent_idle");
+      expect(result.reason, pane[0]).toBe("idle_prompt");
+    }
+  });
+
+  it("still reads a live Working row right above an empty prompt as active", () => {
+    for (const status of ["⠋ Working", "Working…", "• Working", "Working...", "◦ Working (3s • esc to interrupt)",
+      "✻ Working… (12s)", "• Working ( 3s", "• Working on the test fixtures (6m 12s",
+      "• Working on the test fixtures (3s", "• Working on the test fixtures (6m 12s • esc to interrupt)",
+      "• Working on the test fixtures (6m 1", "• Working (1h 2m 3s)", "• Working on the test fixtures (6",
+      "• Working (6"]) {
+      const result = classifyPaneActivity([status, "", "› "].join("\n"));
+
+      expect(result.state, status).toBe("agent_active");
+      expect(result.reason, status).toBe("mid_work_pattern");
+    }
+  });
+
   it("reads a far turn-status row with a reasoning-summary header as active", () => {
     const result = classifyPaneActivity([
       "• Exploring the test fixtures (2m 03s • esc to interrupt)",
@@ -258,6 +295,13 @@ describe("agent pane activity classifier", () => {
 
     const unknown = classifyPaneActivity(currentClaudeUpdateLayout("❯ ", "unrecognized output"), { runtime: "claude-code" });
     expect(unknown).toMatchObject({ state: "unknown", reason: "no_activity_signal" });
+  });
+
+  it.each(["/rc failed", "/rc connecting…", "/rc active", "/rc reconnecting"])("reads the empty prompt above Claude's %j indicator as idle, and nothing like it", indicator => {
+    expect(classifyPaneActivity(currentClaudeUpdateLayout("❯ ", indicator), { runtime: "claude-code" })).toMatchObject({ state: "agent_idle", reason: "idle_prompt" });
+    expect(classifyPaneActivity(currentClaudeUpdateLayout("❯ deploy the release", indicator), { runtime: "claude-code" }).state).not.toBe("agent_idle");
+    const selected = classifyPaneActivity(currentClaudeUpdateLayout("❯ ", `${indicator} · Enter to view`), { runtime: "claude-code" });
+    expect(selected).toMatchObject({ state: "unknown", reason: "no_activity_signal" });
   });
 
   it("classifies typed Claude prompt text above an idle footer as attention, not idle", () => {
@@ -632,6 +676,49 @@ describe("SessionTransport", () => {
     expect(queue.getById(item.qitemId)?.lastNudgeResult).toBe("verified");
   });
 
+  it.each(["typed", "native"])("%s input with a delivery ID keeps the outbox optional without a guard", async route => {
+    const { node } = seedCanonicalRig();
+    db.prepare("UPDATE nodes SET input_route = ? WHERE id = ?").run(route, node.id);
+    expect(db.prepare("PRAGMA table_info(outbox_entries)").all()).toEqual([]);
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const sendKeys = vi.fn(async () => ({ ok: true as const }));
+    const transport = createTransport(mockTmux({ sendText, sendKeys }), { sleep: async () => {} });
+
+    const result = await transport.send("dev-impl@my-rig", "optional history", { deliveryId: "optional-history" });
+
+    if (route === "typed") {
+      expect(result.ok).toBe(true);
+      expect(sendText).toHaveBeenCalledOnce();
+      expect(sendKeys).toHaveBeenCalledOnce();
+    } else {
+      expect(result).toMatchObject({ ok: false, sent: false, reason: "guard_unavailable" });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([true, false])("a native member with primary present=%s never falls back to unguarded typed input", async primaryPresent => {
+    migrate(db, ALL_MIGRATIONS);
+    const { node } = seedCanonicalRig();
+    const outbox = new OutboxHandler(db);
+    const input = { senderSession: "sender", destinationSession: "dev-impl@my-rig", body: "retained native" };
+    for (const outboxId of ["native-owner", "native-member"]) outbox.record({ ...input, outboxId });
+    outbox.admitRunner({ ...input, outboxId: "native-owner", nodeId: node.id, runId: "run-one", kind: "input",
+      inputRoute: "native", payload: { text: input.body }, memberIds: ["native-owner", "native-member"] });
+    if (!primaryPresent) db.prepare("DELETE FROM outbox_entries WHERE outbox_id = 'native-owner'").run();
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const sendKeys = vi.fn(async () => ({ ok: true as const }));
+    const transport = createTransport(mockTmux({ sendText, sendKeys }), { sleep: async () => {} });
+
+    const result = await transport.send(input.destinationSession, input.body, { deliveryId: "native-member", actorSession: input.senderSession });
+
+    expect(result).toMatchObject(primaryPresent
+      ? { ok: true, runnerReceipt: { requestId: "native-owner", stage: "pending" } }
+      : { ok: false, reason: "native_receipt_unavailable" });
+    expect(sendText).not.toHaveBeenCalled();
+    expect(sendKeys).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["a shell", "bash", "shell prompt", "target_runtime_unverified"],
     ["a numbered choice", "node", "› 1. Yes, continue\n  2. No, cancel\n\nPress enter to continue", "target_needs_input"],
@@ -647,6 +734,32 @@ describe("SessionTransport", () => {
     expect(result.sent).not.toBe(true);
     expect(sendText).not.toHaveBeenCalled();
     expect(sendKeys).not.toHaveBeenCalled();
+  });
+
+  // A preset's own hook script (`activity_hooks`) can post PreToolUse and then show a dialog it posts no Notification
+  // for; a fresh hook mustn't let a send type into that dialog.
+  it.each([
+    ["PreToolUse", "Bash", " Do you want to proceed?\n❯ 1. Yes\n  2. No, and tell the agent what to do differently", false],
+    ["Stop", "end_turn", "› 1. Yes, continue\n  2. No, cancel\n\nPress enter to continue", false],
+    ["PreToolUse", "Bash", "  · working 3/20\n❯ ", true],
+  ])("community contract: a fresh %s/%s hook from the preset's own script doesn't let a send type into a dialog (case %#)", async (hookEvent, subtype, screen, delivers) => {
+    const { session } = seedCanonicalRig("synth");
+    sessionRegistry.recordCommunityHarnessSelection(session.id, "synth", false, ["PostToolUse", "PreToolUse", "Stop"]);
+    const agentActivityStore = new AgentActivityStore({ db, eventBus: new EventBus(db) });
+    agentActivityStore.recordHookEvent({ runtime: "synth", sessionName: "dev-impl@my-rig", hookEvent, subtype });
+    const sendText = vi.fn(async () => ({ ok: true as const }));
+    const sendKeys = vi.fn(async () => ({ ok: true as const }));
+    const transport = createTransport(mockTmux({ getPaneCommand: async () => "node", capturePaneContent: async () => screen, sendText, sendKeys }),
+      { agentActivityStore, sleep: async () => {} });
+    const result = await transport.send("dev-impl@my-rig", "ordinary work");
+    if (delivers) {
+      expect(result.ok).toBe(true);
+      expect(sendText).toHaveBeenCalledOnce();
+    } else {
+      expect(result).toMatchObject({ ok: false, reason: "target_needs_input" });
+      expect(sendText).not.toHaveBeenCalled();
+      expect(sendKeys).not.toHaveBeenCalled();
+    }
   });
 
   function seedExternalCliRig() {
@@ -2785,6 +2898,38 @@ describe("SessionTransport", () => {
       expect(withEvidence.outcome).toBeUndefined();
       expect(fact).toMatchObject({ written: "submitted", terminalObserved: { outcome: null, verified: null } });
       expect(fact.messageId).toBe(fact.attemptId);
+      // In the shared words: the typed route took it, as OpenRig saw. Never that the member read it.
+      expect(fact.outcome).toEqual({ fact: "accepted", reporter: "openrig-observed", route: "typed" });
+    });
+
+    it("records a typed wake to a Codex seat with its own labelled outcome, on the typed route", async () => {
+      seedCanonicalRig("codex");
+      await createTransport(typing(), { eventBus: new EventBus(db) }).send("dev-impl@my-rig", "hello");
+      expect(evidence()).toEqual([expect.objectContaining({ sessionName: "dev-impl@my-rig",
+        outcome: { fact: "accepted", reporter: "openrig-observed", route: "typed" } })]);
+    });
+
+    it("reads each result shape's outcome in the shared words: unknown when the result doesn't establish one", () => {
+      const s = "dev-impl@my-rig";
+      expect([
+        { ok: true, sessionName: s },
+        { ok: true, sessionName: s, verified: true, outcome: "delivered" },
+        { ok: true, sessionName: s, verified: false, outcome: "rendered-unconfirmed" },
+        { ok: true, sessionName: s, outcome: "retained", sent: false, verified: false },
+        { ok: false, sessionName: s, outcome: "failed", inputPhase: "attempted" },
+        { ok: false, sessionName: s, sent: true, outcome: "failed", inputPhase: "written", reason: "submit_refused" },
+        { ok: false, sessionName: s, sent: false, inputPhase: "not_reached" },
+        { ok: false, sessionName: s, reason: "transport_unavailable" },
+        // A prompt answer typed without Enter: it succeeded, but whether the prompt took it isn't known.
+        { ok: true, sessionName: s, sent: true, verified: false, outcome: "rendered-unconfirmed", promptInteraction: "unverified" },
+        // Text written and Enter refused before it was pressed: the text may sit in the input box.
+        { ok: false, sessionName: s, sent: true, outcome: "failed", inputPhase: "written", reason: "draft_input_changed" },
+      ].map((result) => {
+        const outcome = readSendOutcome(result, writtenFact(result as Parameters<typeof writtenFact>[0]));
+        return outcome.fact === "accepted" && outcome.renderVerified ? "accepted, render verified" : outcome.fact;
+      }))
+        .toEqual(["accepted", "accepted, render verified", "accepted", "held", "failed-effect-unknown", "failed-effect-unknown",
+          "not-delivered", "unknown", "unknown", "failed-effect-unknown"]);
     });
 
     it("uses the caller's delivery id as the message, and gives each attempt its own id", async () => {
@@ -2795,6 +2940,18 @@ describe("SessionTransport", () => {
       const facts = evidence();
       expect(facts.map((fact) => fact.messageId)).toEqual(["msg-1", "msg-1"]);
       expect(new Set(facts.map((fact) => fact.attemptId)).size).toBe(2);
+    });
+
+    it.each([
+      ["pending", {}, "none"], ["offered", {}, "unknown"], ["accepted", {}, "unknown"],
+      ["rejected", {}, "none"], ["submitted", {}, "submitted"], ["completed", {}, "submitted"],
+      ["completed", { result: { completion: "failed" } }, "submitted"],
+      ["completed", { result: { submissionUnknown: true } }, "uncertain"],
+      ["accepted", { reconciliation: "receiver_state_lost" }, "uncertain"],
+      ["submitted", { reconciliation: "native_ownership_unknown" }, "uncertain"],
+      ["pending", { erasedAt: "2026-11-16" }, "unknown"],
+    ])("native written evidence follows %s and its uncertainty (%j)", (stage, extra, fact) => {
+      expect(writtenFact({ ok: true, sessionName: "native@r", runnerReceipt: { stage, ...extra as object } } as Parameters<typeof writtenFact>[0])).toBe(fact);
     });
 
     it("reads what was written from each result shape, and nothing the result doesn't show", () => {
@@ -3040,6 +3197,21 @@ describe("SessionTransport", () => {
       expect(text).toContain("status");
     }
   });
+
+  it("an issued conversation's broadcast offers its queue reply instead of a missing-session line", async () => {
+    migrate(db, ALL_MIGRATIONS);
+    seedCanonicalRig();
+    const sender = "conversation-0123456789ab@kernel";
+    const queue = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+    await queue.create({ sourceSession: "operator@kernel", destinationSession: "dev-impl@my-rig", body: "goal",
+      nudge: false, returnRoute: sender, returnRouteBasis: "issued-actor" });
+    const sent: string[] = [];
+    const transport = createTransport(mockTmux({ sendText: async (_t, text) => { sent.push(text); return { ok: true }; } }));
+    await transport.broadcast({ sessions: ["dev-impl@my-rig"] }, "status", { envelopeSender: sender });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.split("\n").at(-1)).toBe(`↩ Reply if needed (the person's conversation reads it when it next looks): rig queue create --destination ${sender} --summary "<one line>" --body "..." --verify`);
+  });
+
 
   it("#2895 (a): a fan-out from a sender with no session here ends with the plain note; a known sender keeps the rig send line", async () => {
     seedCanonicalRig(); // dev-impl@my-rig
@@ -4235,7 +4407,9 @@ describe("startup readiness reconciliation on session interaction (#7)", () => {
         checkReady: vi.fn(async () => readiness(panes[Math.min(reads++, panes.length - 1)]!)),
         launchHarness: vi.fn(async () => ({ ok: true })),
       };
-      const orchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: mockTmux(), sleep: async () => {} });
+      const tmux = mockTmux({ listPanes: async () => [{ id: "%1" }], getPaneCommand: async () => "claude" });
+      tmux.getPanePid = async () => 4242;
+      const orchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter: tmux, sleep: async () => {} });
       const result = await orchestrator.startNode({
         rigId: rig.id, nodeId: node.id, sessionId: session.id,
         binding: { id: "b1", nodeId: node.id, tmuxSession: "worker-1@test-rig", tmuxWindow: null, tmuxPane: null,
