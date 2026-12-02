@@ -2396,8 +2396,9 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               ? null
               : spec.cwdTemplate.replace(/\{(rig|slot)\}/g, (_, key: string) => (key === "rig" ? model.rigName : memberId));
             // A pool agent is never kept alive: a kept-alive agent would be relaunched against the pool's own stops. Leaving
-            // the key out is not enough, since the add then resolves it from the agent spec's profile or defaults.
-            const member = { id: memberId, ...inherited, cwd: folder ?? raw["cwd"], keep_alive: false };
+            // the key out is not enough, since the add then resolves it from the agent spec's profile or defaults. Nor is
+            // it cold-started, since the pool starts and stops its agents; left out, `cold_start` would come from the pod.
+            const member = { id: memberId, ...inherited, cwd: folder ?? raw["cwd"], keep_alive: false, cold_start: false };
 
             // The re-check just before the issue (recheckReservation): what cancels the reservation cancels it before any
             // operation row or call, and ends this cycle's adds.

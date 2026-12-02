@@ -1108,7 +1108,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `summary` | string | no | — | Pod description. |
 | `continuity_policy` | ContinuityPolicy | no | — | Pod-level continuity/restore policy, validated and stored with the pod (see "Continuity Policy"). |
 | `startup` | StartupBlock | no | — | Pod-level startup files and actions. Applied to all members in this pod via the startup layering model. |
-| `cold_start` | boolean | no | `false` | Pod-level default for member `cold_start` (queue-driven cold start). A member's own value, including an explicit `false`, wins. See [Queue-driven cold start](#queue-driven-cold-start). |
+| `cold_start` | boolean | no | `false` | Pod-level default for member `cold_start` (queue-driven cold start), also for a member added to the pod later (`rig add`, `rig grow`, `rig fork`). A member's own value, including an explicit `false`, wins. A seat pool's agents never cold-start. See [Queue-driven cold start](#queue-driven-cold-start). |
 | `members` | Member[] | yes | — | The pod's members. It must be an array; validation doesn't refuse an empty one. |
 | `edges` | PodLocalEdge[] | no | `[]` | Edges between members within this pod. Must use unqualified member IDs (not `pod.member`). |
 

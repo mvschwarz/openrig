@@ -92,7 +92,8 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
     `session_source`, `compaction_strategy`, `mechanic` and `cold_start`, and its launch additions are copied from the
     model; it starts without the model's conversation. Its member `startup` files resolve from the model's launch
     root, also when the rig export leaves them out because that root is not the rig's stored root;
-  - it is never kept alive, whatever the model or its agent spec says about `keep_alive`;
+  - it is never kept alive, whatever the model or its agent spec says about `keep_alive`, and never cold-started,
+    also in a pod with `cold_start: true`;
   - it works in the model's folder or, with `cwd_template`, in the template's folder with `{rig}` (the rig's name)
     and `{slot}` (the agent's member id, such as `impl-s1`) filled in; the daemon only creates that folder;
   - no agent is added, and the notes say why (`add refused: …`), while the model's stored `process_limits` or

@@ -1236,11 +1236,16 @@ export class PodRigInstantiator {
     // the new member runs the SAME validate + preflight the materialize front
     // does — without a whole-rig spec or a YAML round-trip. The member fragment
     // is embedded raw (spec snake_case shape, as expand's structured path emits);
-    // validate/normalize is the type gate.
+    // validate/normalize is the type gate. The pod's cold_start is its members' default and only its seats' launch
+    // recipes hold it, so the new seat's recipe takes the one value theirs state (a seat added before this states none).
+    const podColdStarts = new Set(rig.nodes.filter((node) => node.podId === pod.id)
+      .map((node) => this.deps.rigRepo.getNodeLaunchRecipe(node.id)?.rigSpec.pods.find((saved) => saved.id === podNamespace)?.coldStart)
+      .filter((coldStart) => coldStart !== undefined));
     const rawSpec: Record<string, unknown> = {
       version: "0.2",
       name: rig.rig.name,
-      pods: [{ id: podNamespace, label: pod.label, members: [memberFragment], edges: [] }],
+      pods: [{ id: podNamespace, label: pod.label, ...(podColdStarts.size === 1 ? { cold_start: [...podColdStarts][0] } : {}),
+        members: [memberFragment], edges: [] }],
       edges: [],
     };
 

@@ -1806,7 +1806,7 @@ edges: []
     }
   });
 
-  it("a pod's cold_start opt-in survives rig export for its seats, and a seat added later without it stays out", async () => {
+  it("a pod's cold_start opts in a seat added to it later, a member's own false still wins, and both survive rig export", async () => {
     const { db, rigRepo, sessionRegistry, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
     // A seat cold-starts on its recipe's member cold_start, else on its recipe's pod cold_start.
     const optedIn = (rigId: string) => Object.fromEntries(rigRepo.getRig(rigId)!.nodes.map((node) => {
@@ -1834,17 +1834,55 @@ edges: []
       const original = await inst.instantiate(yaml, RIG_ROOT);
       expect(original.ok, JSON.stringify(original)).toBe(true);
       if (!original.ok) return;
-      const added = await inst.addMemberToPod(original.result.rigId, "dev",
-        { id: "extra", agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
-      expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
-      expect(optedIn(original.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+      for (const member of [{ id: "extra" }, { id: "quiet", cold_start: false }]) {
+        const added = await inst.addMemberToPod(original.result.rigId, "dev",
+          { ...member, agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
+        expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
+      }
+      expect(optedIn(original.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": true, "dev.quiet": false });
 
       const { RigSpecExporter } = await import("../src/domain/rigspec-exporter.js");
       const exported = new RigSpecExporter({ rigRepo, sessionRegistry, podRepo: new PodRepository(db) }).exportRig(original.result.rigId) as RigSpec;
       const imported = await inst.instantiate(RigSpecCodec.serialize({ ...exported, name: "cold-rig-imported" }), RIG_ROOT);
       expect(imported.ok, JSON.stringify(imported)).toBe(true);
       if (!imported.ok) return;
-      expect(optedIn(imported.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": false });
+      expect(optedIn(imported.result.rigId)).toEqual({ "dev.impl": true, "dev.extra": true, "dev.quiet": false });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a seat added to a pod takes the cold_start its pod-mates' recipes state, past one that states none, and none when they disagree", async () => {
+    const { db, rigRepo, inst } = setup({ [`${RIG_ROOT}/agents/impl/agent.yaml`]: agentYaml("impl") });
+    const podColdStart = (nodeId: string) => rigRepo.getNodeLaunchRecipe(nodeId)?.rigSpec.pods.find((p) => p.id === "dev")?.coldStart;
+    const setPodColdStart = (nodeId: string, coldStart: boolean | undefined) => {
+      const recipe = rigRepo.getNodeLaunchRecipe(nodeId)!;
+      const pod = recipe.rigSpec.pods.find((p) => p.id === "dev")!;
+      if (coldStart === undefined) delete pod.coldStart;
+      else pod.coldStart = coldStart;
+      db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), nodeId);
+    };
+    const add = async (rigId: string, id: string) => {
+      const added = await inst.addMemberToPod(rigId, "dev",
+        { id, agent_ref: "local:agents/impl", profile: "default", runtime: "claude-code", cwd: "." }, RIG_ROOT);
+      expect(added, JSON.stringify(added)).toMatchObject({ ok: true });
+      return added.ok ? added.result.node.nodeId : "";
+    };
+    try {
+      const member = (id: string) => `      - id: ${id}\n        agent_ref: local:agents/impl\n        profile: default\n        runtime: claude-code\n        cwd: .`;
+      const yaml = `version: "0.2"\nname: cold-rig\npods:\n  - id: dev\n    label: Dev\n    cold_start: true\n    members:\n${member("impl")}\n${member("impl2")}\n    edges: []\nedges: []\n`;
+      const up = await inst.instantiate(yaml, RIG_ROOT);
+      expect(up.ok, JSON.stringify(up)).toBe(true);
+      if (!up.ok) return;
+      const node = (logicalId: string) => rigRepo.getRig(up.result.rigId)!.nodes.find((n) => n.logicalId === logicalId)!.id;
+
+      // A seat added before this change holds a pod without cold_start; it doesn't stop the next one taking the pod's.
+      setPodColdStart(await add(up.result.rigId, "old"), undefined);
+      expect(podColdStart(await add(up.result.rigId, "next"))).toBe(true);
+
+      // Recipes that state different values leave the new seat's pod without one, as before.
+      setPodColdStart(node("dev.impl2"), false);
+      expect(podColdStart(await add(up.result.rigId, "late"))).toBeUndefined();
     } finally {
       db.close();
     }
