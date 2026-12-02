@@ -155,6 +155,9 @@ interface SwitchRow {
   committed_at: string | null; outcome: string | null; attention: string | null; deadline_at: string; created_at: string;
 }
 
+/** #3870: a committed switch's interim outcome once the seat's session holds the successor's seat-folder values. */
+const SEAT_FOLDER_ENV_COPIED = "committed: the seat's tmux session holds the successor's seat-folder values";
+
 /** What to do about a seat with no pane to switch. */
 const NO_PANE = "it has no bound tmux pane";
 
@@ -736,11 +739,7 @@ export class SeatRuntimeSwitchService {
   private async finishCommitted(row: Pick<SwitchRow, "id" | "node_id" | "canonical_session" | "staging_session" | "to_runtime" | "from_runtime" | "successor_generation">): Promise<{ ok: true } | { ok: false; message: string }> {
     const { db, tmuxAdapter: tmux } = this.deps;
     const problems: string[] = [];
-    // #3870: before the staging session goes, so its values can still be read. When it's already gone (a recovery), the
-    // update can't be redone, so a failure an earlier attempt noted in the attention is carried, not cleared.
-    const folder = await this.recordSuccessorFolderEnv(row);
-    const folderWarning = folder.ran ? folder.warning : seatFolderEnvWarningIn(
-      (db.prepare("SELECT attention FROM seat_runtime_switches WHERE id = ?").get(row.id) as { attention: string | null } | undefined)?.attention);
+    const folderWarning = await this.successorFolderEnvNote(row);
     const retired = await this.retireStaging(row.staging_session, row.node_id, "Predecessor", row.from_runtime);
     if (!retired.ok) problems.push(`the ${row.from_runtime} predecessor couldn't be retired (${retired.message})`);
     const env = await tmux.setRuntimeSwitchEnvironment(row.canonical_session, row.to_runtime, row.successor_generation);
@@ -766,14 +765,33 @@ export class SeatRuntimeSwitchService {
     return { ok: false, message };
   }
 
-  /** #3870: the seat's session takes the successor's seat-folder values, so a later bare respawn (a Codex restart in place)
-   *  or a new pane there doesn't start from the predecessor's folder. The values are the ones the staging launch used,
-   *  read from the staging session, whose environment its launch set (it holds the predecessor's pane only after the
-   *  exchange). A name the successor didn't get is unset. Runs before the staging session is retired, so when it's gone
-   *  an earlier finish has normally done this; the exception is a predecessor that exited, taking the staging session with
-   *  it, before any finish ran (the daemon was down), and then the seat's session keeps its earlier values. Rare enough
-   *  not to record state for. A failure is a note on the outcome (or the attention), never a failed finish. `ran` is false
-   *  when the step was skipped, so the caller keeps a note an earlier attempt left. */
+  /** #3870: copy the successor's seat-folder values to the seat's session, and return the note the finish reports, if any.
+   *  Runs before the staging session is retired, so its values can still be read. A copy that worked is recorded in the
+   *  row's outcome until the finish replaces it, so a later finish that finds the staging session gone (a recovery) knows
+   *  it was done. When it's gone, the note is the failure an earlier attempt noted in the attention, nothing after a
+   *  recorded copy, and otherwise that the copy couldn't be confirmed: the predecessor may have exited, taking the staging
+   *  session with it, before any finish ran (the daemon was down). Never a refusal or a hold. */
+  private async successorFolderEnvNote(row: Pick<SwitchRow, "id" | "canonical_session" | "staging_session">): Promise<string | undefined> {
+    const db = this.deps.db;
+    const folder = await this.recordSuccessorFolderEnv(row);
+    if (folder.ran) {
+      db.prepare("UPDATE seat_runtime_switches SET outcome = ?, updated_at = ? WHERE id = ?")
+        .run(folder.warning ? null : SEAT_FOLDER_ENV_COPIED, this.now().toISOString(), row.id);
+      return folder.warning;
+    }
+    const earlier = db.prepare("SELECT attention, outcome FROM seat_runtime_switches WHERE id = ?").get(row.id) as
+      { attention: string | null; outcome: string | null } | undefined;
+    const noted = seatFolderEnvWarningIn(earlier?.attention);
+    if (noted) return noted;
+    if (earlier?.outcome === SEAT_FOLDER_ENV_COPIED) return undefined;
+    return `Could not confirm that tmux session "${row.canonical_session}" holds the successor's seat-folder values: the staging `
+      + "session was already gone. A later restart in place or a new pane in that session may start with an earlier launch's folder.";
+  }
+
+  /** The seat's session takes the successor's seat-folder values, so a later bare respawn (a Codex restart in place) or a
+   *  new pane there doesn't start from the predecessor's folder. The values are the ones the staging launch used, read
+   *  from the staging session, whose environment its launch set (it holds the predecessor's pane only after the
+   *  exchange). A name the successor didn't get is unset. `ran` is false when the staging session is gone. */
   private async recordSuccessorFolderEnv(row: Pick<SwitchRow, "canonical_session" | "staging_session">): Promise<{ ran: boolean; warning?: string }> {
     const tmux = this.deps.tmuxAdapter;
     const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));

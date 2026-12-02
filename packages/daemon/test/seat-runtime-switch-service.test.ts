@@ -504,7 +504,39 @@ profiles:
     expect(sessionEnvs.get(SEAT)).toMatchObject({ OPENRIG_SEAT_LAUNCH_DIR: "/project" });
     expect(sessionEnvs.get(SEAT)).not.toHaveProperty("OPENRIG_SEAT_PROJECT_DIR");
     expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
-    expect(openSwitch()!.outcome).not.toMatch(/Could not update/);
+    expect(openSwitch()!.outcome).not.toMatch(/Could not (update|confirm)/);
+  });
+
+  /** The activation message fails once, so the committed finish keeps attention and a recovery finishes it. */
+  const activationFailsOnce = () => {
+    const real = fakeTmux.sendText.getMockImplementation()!;
+    let failed = false;
+    fakeTmux.sendText.mockImplementation(async (target: string, text: string) => {
+      if (!failed && /You now hold/.test(text)) { failed = true; return { ok: false, message: "fixture activation failed" }; }
+      return real(target, text);
+    });
+  };
+
+  it("#3870: a failed folder write, then a retired predecessor and a failed activation, keeps its warning through a recovery with staging gone", async () => {
+    fakeTmux.setSessionEnv.mockRejectedValue(new Error("fixture write failed"));
+    activationFailsOnce();
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
+    expect(openSwitch()!.attention).toMatch(/activation message couldn't be delivered.*Could not update OPENRIG_SEAT_LAUNCH_DIR/);
+    expect(panes.has((openSwitch() as unknown as { staging_session: string }).staging_session)).toBe(false);
+    expect(await service().recover(nodeId)).toMatchObject({ ok: true });
+    expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+    expect(openSwitch()!.outcome).toMatch(/Could not update OPENRIG_SEAT_LAUNCH_DIR in tmux session "dev-impl@seat-rig"/);
+  });
+
+  it("#3870: a copy an earlier finish verified doesn't warn when the recovery finds staging gone", async () => {
+    activationFailsOnce();
+    const svc = service({ runtimeAdapters: { "claude-code": adapter("claude-code") } }); successorConfirms(svc);
+    await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Ordinary switch" });
+    expect(openSwitch()!.attention).toMatch(/activation message couldn't be delivered/);
+    expect(await service().recover(nodeId)).toMatchObject({ ok: true });
+    expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+    expect(openSwitch()!.outcome).not.toMatch(/Could not (update|confirm)/);
   });
 
   it("#3870: a session update that fails is a note on the switch's outcome, not a failed finish", async () => {
@@ -1325,6 +1357,15 @@ profiles:
       expect(panes.get(SEAT)).toBe("%5");
       expect(typed.at(-1)!.text).toMatch(/You now hold/);
       expect(openSwitch()).toMatchObject({ phase: "finished" });
+      expect(openSwitch()!.outcome).not.toMatch(/Could not (update|confirm)/);
+    });
+
+    it("#3870: stopped after commit with the staging session already gone and no recorded copy: the folder copy couldn't be confirmed", async () => {
+      record("committed");
+      panes.set(SEAT, "%5");
+      expect(await service().recover(nodeId)).toMatchObject({ ok: true });
+      expect(openSwitch()).toMatchObject({ phase: "finished", attention: null });
+      expect(openSwitch()!.outcome).toMatch(/Could not confirm that tmux session "dev-impl@seat-rig" holds the successor's seat-folder values/);
     });
 
     it.each(["preparing", "confirmed", "committed"] as const)("recovers a Pi account switch in phase %s from its durable decision", async phase => {
