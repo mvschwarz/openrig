@@ -118,9 +118,26 @@ describe("rig auth save --codex-home (#3628)", () => {
     expect(res.code).toBe(1);
     expect(res.err).toContain(`not_configured (no auth.json in ${keyring}, whose config.toml sets cli_auth_credentials_store = "keyring"`);
     expect(fs.existsSync(path.join(keyring, "auth-profiles"))).toBe(false);
-    // A file-store home with no login is the plain reason, as before.
+    // A file-store home with no login is the plain reason, as before: no config, or one that names the file store.
     const plain = await auth(["save", "codex-2", "--codex-home", path.join(home, "empty")]);
     expect(plain.err).toBe("rig auth: not_configured");
+    const fileStore = path.join(home, "file-home");
+    fs.mkdirSync(fileStore, { recursive: true });
+    fs.writeFileSync(path.join(fileStore, "config.toml"), 'cli_auth_credentials_store = "file"\n');
+    expect((await auth(["save", "codex-2", "--codex-home", fileStore])).err).toBe("rig auth: not_configured");
+  });
+
+  it("a relative home is printed and acted on as resolved, here or (over SSH) from the entry's login folder", async () => {
+    const cwd = process.cwd();
+    try {
+      process.chdir(home);
+      login(path.join(home, "rel-home"));
+      const res = await auth(["save", "codex-2", "--codex-home", "rel-home"]);
+      const resolved = path.join(fs.realpathSync(home), "rel-home");
+      expect(res.out).toContain(`codex_home: ${resolved}`);
+      expect(res.out).toContain(`profile_path: ${path.join(resolved, "auth-profiles", "codex-2.json")}`);
+      expect((await auth(["status", "--codex-home", "rel-home"])).out).toContain(`codex_home: ${resolved}`);
+    } finally { process.chdir(cwd); }
   });
 });
 
@@ -161,7 +178,7 @@ describe("rig auth --host", () => {
     const lost = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
     expect(lost.code).toBe(1);
     expect(lost.err).toContain("remote-outcome-unknown: the connection to host=box-ssh (box.local) failed or dropped, so whether rig auth save ran there is unknown");
-    expect(lost.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home /home/ubuntu/.codex");
+    expect(lost.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home /home/ubuntu/.codex (it shows the profile's name, not whether this save replaced one");
   });
 
   it("refuses a remote switch that doesn't name the home, and runs nothing", async () => {

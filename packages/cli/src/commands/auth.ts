@@ -4,6 +4,7 @@
 // non-secret result fields of the secret-safe lib — a token value can never reach stdout/stderr.
 import { Command } from "commander";
 import { userInfo } from "node:os";
+import nodePath from "node:path";
 import {
   resolveCodexHome,
   authStatus,
@@ -55,7 +56,9 @@ function ensureRuntime(runtime: string): boolean {
 
 export function authCommand(depsOverride?: AuthCommandDeps): Command {
   const env = depsOverride?.env ?? process.env;
-  const paths = (codexHome?: string): CodexAuthPaths => resolveCodexHome(codexHome ? { ...env, CODEX_HOME: codexHome } : env);
+  // A named home is resolved against this process's folder (over SSH, the entry's login folder), so the home printed is
+  // the one acted on.
+  const paths = (codexHome?: string): CodexAuthPaths => resolveCodexHome(codexHome ? { ...env, CODEX_HOME: nodePath.resolve(codexHome) } : env);
   const withRuntime = (c: Command): Command => c.option("--runtime <runtime>", "Runtime axis (MVP: codex)", "codex");
   // Slice 18: the commands that move a Codex home act on a named home, here or on another registered machine.
   const withHome = (c: Command): Command => c
@@ -70,7 +73,7 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
       origin,
       // A switch or a save changes that home; status and list only read.
       ...(verb === "switch" ? { changes: { check: `rig auth status --host ${opts.host} --codex-home ${opts.codexHome} (a switch copies the same saved profile again if repeated)` } } : {}),
-      ...(verb === "save" ? { changes: { check: `rig auth list --host ${opts.host} --codex-home ${opts.codexHome} (a save copies the home's active login again if repeated)` } } : {}),
+      ...(verb === "save" ? { changes: { check: `rig auth list --host ${opts.host} --codex-home ${opts.codexHome} (it shows the profile's name, not whether this save replaced one; repeating the save copies the home's active login again, so it's safe)` } } : {}),
     }, depsOverride?.host);
   };
 
