@@ -4,6 +4,7 @@ import type { SessionRegistry } from "../domain/session-registry.js";
 import { Hono, type Context } from "hono";
 import { classifierOccupant } from "../domain/classification-sources.js";
 import { OCCUPANT_GENERATION_HEADER, runtimeSwitchCustodyRefusal } from "./runtime-switch-custody.js";
+import { queueWriterRuntime, resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import type { ClassifierLeaseManager } from "../domain/classifier-lease-manager.js";
 import { streamSSE } from "hono/streaming";
 import type { EventBus } from "../domain/event-bus.js";
@@ -710,6 +711,7 @@ export function queueRoutes(): Hono {
       nudge?: boolean;
       /** How the sender's identity was established, recorded on the source close as a local handoff records it. */
       identityProvenance?: string | null;
+      writerRuntime?: string;
       humanAlert?: boolean;
     },
     createSuccessor: (forwardBody: Record<string, unknown>) => Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }> =
@@ -793,6 +795,7 @@ export function queueRoutes(): Hono {
         transitionNote: body.transitionNote,
         resolution: body.resolution,
         identityProvenance: body.identityProvenance ?? null,
+        writerRuntime: body.writerRuntime,
         claimedAtBeforeForward: source.claimedAt ?? null,
         successorQitemId: successorId,
       });
@@ -977,7 +980,7 @@ export function queueRoutes(): Hono {
     // branch is a no-op without hostId).
     const refusal = createInputRefusal(c, sourceSession, body);
     if (refusal) return refusal;
-    const recorded = resolveRecordedIdentity(c, identity);
+    const recorded = resolveQueueWriterIdentity(c, identity);
     const lateAnswerRecipient = body.lateAnswerRecipient;
     if (lateAnswerRecipient !== undefined && (recorded.identityPrincipal === null
       || typeof lateAnswerRecipient !== "string" || !/^[a-z0-9][a-z0-9._-]*@external$/.test(lateAnswerRecipient)
@@ -1288,7 +1291,7 @@ export function queueRoutes(): Hono {
     const destinationSession = identity.session;
     { const held = switchCustody(c, destinationSession); if (held) return held; }
     try {
-      const item = getRepo(c).claim({ qitemId, destinationSession, ...resolveRecordedIdentity(c, identity) });
+      const item = getRepo(c).claim({ qitemId, destinationSession, ...resolveQueueWriterIdentity(c, identity) });
       return c.json(item);
     } catch (err) {
       return errorResponse(c, err);
@@ -1305,8 +1308,8 @@ export function queueRoutes(): Hono {
     const destinationSession = identity.session;
     { const held = switchCustody(c, destinationSession); if (held) return held; }
     try {
-      const recorded = resolveRecordedIdentity(c, identity);
-      const item = getRepo(c).unclaim(qitemId, destinationSession, body.reason ?? "manual", recorded.identityProvenance, recorded.identityPrincipal);
+      const recorded = resolveQueueWriterIdentity(c, identity);
+      const item = getRepo(c).unclaim(qitemId, destinationSession, body.reason ?? "manual", recorded.identityProvenance, recorded.identityPrincipal, recorded.writerRuntime);
       return c.json(item);
     } catch (err) {
       return errorResponse(c, err);
@@ -1390,7 +1393,7 @@ export function queueRoutes(): Hono {
         summary: body.summary,
         evidenceRef: body.evidenceRef,
         evidenceRefRoots: evidenceRefRootsFrom(c),
-        ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
+        ...resolveQueueWriterIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
       const advisories = [body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
@@ -1434,7 +1437,7 @@ export function queueRoutes(): Hono {
     }
     try {
       // A conversation's key, from a caller it isn't kept from, adds nothing (and refuses nothing).
-      const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add as string[]), ...resolveRecordedIdentity(c, identity) });
+      const { item, added } = getRepo(c).addTags({ qitemId, actorSession, tags: keptConversationKeys(c, add as string[]), ...resolveQueueWriterIdentity(c, identity) });
       return c.json({ ...item, added });
     } catch (err) {
       return errorResponse(c, err);
@@ -1481,6 +1484,8 @@ export function queueRoutes(): Hono {
       if (!validation.ok) return c.json({ error: validation.error, message: validation.message, ...(validation.meta ?? {}) }, 400);
     }
 
+    const identityProvenance = resolveRecordedProvenance(c, identity);
+    const writerRuntime = queueWriterRuntime(c, fromSession, identityProvenance);
     const crossHostBody = {
       fromSession,
       toSession: body.toSession,
@@ -1494,8 +1499,9 @@ export function queueRoutes(): Hono {
       evidenceRef: body.evidenceRef,
       nudge: body.nudge,
       humanAlert: body.humanAlert,
-      // The source close is request-authored, so it carries the same stamp the local path records.
-      identityProvenance: resolveRecordedProvenance(c, identity),
+      // The source close is request-authored. These fields stay on this daemon.
+      identityProvenance,
+      writerRuntime,
     };
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
       return crossHostHandoff(c, qitemId, body.hostId, "handed-off", crossHostBody);
@@ -1522,7 +1528,8 @@ export function queueRoutes(): Hono {
         evidenceRefRoots: evidenceRefRootsFrom(c),
         nudge: (body as { nudge?: boolean }).nudge,
         humanAlert: body.humanAlert,
-        ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
+        ...resolveRecordedIdentity(c, identity),
+        writerRuntime,
       });
       const destination = destinationAdvisory(c, result.created.destinationSession);
       const scopeCheckRequested = c.req.header(CLI_HANDOFF_SCOPE_ADVISORY_HEADER) === "1";
@@ -1579,6 +1586,8 @@ export function queueRoutes(): Hono {
     }
 
     const resolution = typeof body.resolution === "string" ? body.resolution : undefined;
+    const identityProvenance = resolveRecordedProvenance(c, identity);
+    const writerRuntime = queueWriterRuntime(c, fromSession, identityProvenance);
     const crossHostBody = {
       resolution,
       fromSession,
@@ -1593,8 +1602,9 @@ export function queueRoutes(): Hono {
       evidenceRef: body.evidenceRef,
       nudge: body.nudge,
       humanAlert: body.humanAlert,
-      // The source close is request-authored, so it carries the same stamp the local path records.
-      identityProvenance: resolveRecordedProvenance(c, identity),
+      // The source close is request-authored. These fields stay on this daemon.
+      identityProvenance,
+      writerRuntime,
     };
     if (typeof body.hostId === "string" && !resolvesToLocalHost(body.hostId, getSelfHostId())) {
       return crossHostHandoff(c, qitemId, body.hostId, "done", crossHostBody);
@@ -1622,7 +1632,8 @@ export function queueRoutes(): Hono {
         evidenceRefRoots: evidenceRefRootsFrom(c),
         nudge: body.nudge,
         humanAlert: body.humanAlert,
-        identityProvenance: resolveRecordedProvenance(c, identity), // P21 §4 era-stamp: transport:v1 if the header named the actor here, else claimed:v1 (resolveRecordedProvenance degrades)
+        identityProvenance,
+        writerRuntime,
       });
       const destination = destinationAdvisory(c, result.created.destinationSession);
       const scopeCheckRequested = c.req.header(CLI_HANDOFF_SCOPE_ADVISORY_HEADER) === "1";
@@ -1653,9 +1664,11 @@ export function queueRoutes(): Hono {
     const identity = requireSenderIdentity(c, { verb: "relay an answer", bodyClaim: typeof actor === "string" ? actor : null });
     if (!identity.ok) return identity.response;
     { const held = switchCustody(c, identity.session); if (held) return held; }
+    const identityProvenance = resolveRecordedProvenance(c, identity);
     try {
       return c.json(getRepo(c).writeRelayedAnswer({ qitemId: c.req.param("qitemId"), actorSession: identity.session,
-        identityProvenance: resolveRecordedProvenance(c, identity),
+        identityProvenance,
+        writerRuntime: queueWriterRuntime(c, identity.session, identityProvenance),
         relay: { attributedTo, text, channel, questionId, optionId, answeredAt } }));
     } catch (err) {
       return errorResponse(c, err);
@@ -1684,6 +1697,7 @@ export function queueRoutes(): Hono {
     const result = repo.recordDelegatedDecision({
       qitemId,
       actorSession: identity.session,
+      writerRuntime: queueWriterRuntime(c, identity.session, resolveRecordedProvenance(c, identity)),
       expectedApplicationId: body.applicationId.trim(),
       // Read inside the recorder's transaction, so a mode ending meanwhile can't have a decision recorded under it.
       currentApplication: (entityId) => {

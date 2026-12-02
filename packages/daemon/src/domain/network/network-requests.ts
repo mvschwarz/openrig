@@ -283,7 +283,7 @@ function stopBeforeCreate(deps: NetworkRequestDeps, receipt: RequestRow, stop: C
 export async function originateNetworkRequest(deps: NetworkRequestDeps, binding: NetworkBinding,
   input: { peer?: unknown; requesterOf?: unknown; requestId: unknown; body: unknown; summary?: unknown;
     /** The route records the actual caller; direct/internal callers keep the binding seat as before. */
-    caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "returnRoute" | "returnRouteBasis" | "tags"> }): Promise<NetworkRequestResult> {
+    caller?: Pick<Parameters<QueueRepository["create"]>[0], "sourceSession" | "identityProvenance" | "identityPrincipal" | "writerRuntime" | "returnRoute" | "returnRouteBasis" | "tags"> }): Promise<NetworkRequestResult> {
   const now = deps.now ?? (() => new Date());
   if (input.requesterOf !== undefined && !text(input.requesterOf)) {
     throw new NetworkBindingError("invalid_request_route", "--requester-of needs a non-empty work id; it never falls back to a named peer.");
@@ -350,6 +350,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         sourceSession: input.caller?.sourceSession ?? session,
         identityProvenance: input.caller?.identityProvenance,
         identityPrincipal: input.caller?.identityPrincipal,
+        writerRuntime: input.caller?.writerRuntime,
         returnRoute: input.caller?.returnRoute,
         returnRouteBasis: input.caller?.returnRouteBasis,
         destinationSession: OPENRIG_SENDER,

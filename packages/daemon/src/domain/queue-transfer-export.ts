@@ -29,9 +29,9 @@ export const QUEUE_TRANSFER_COLUMNS = {
     // 196: the shared roots the evidence_ref's writer may read, which limit what the Slack connector attaches from it
     "evidence_ref_roots",
   ],
-  // 025:17–24, 067:15, 140:15, 076:11–12. Archive base and archived_at 054:38–46; additions 082:7, 140:16, 076:13–14.
+  // 025:17–24, 067:15, 140:15, 076:11–12, 205. Archive base and archived_at 054:38–46; additions 082:7, 140:16, 076:13–14, 205.
   queue_transitions: ["transition_id", "qitem_id", "ts", "state", "transition_note", "actor_session", "closure_reason",
-    "closure_target", "identity_provenance", "identity_principal", "owner_notification_kind", "owner_notification_level"],
+    "closure_target", "identity_provenance", "identity_principal", "owner_notification_kind", "owner_notification_level", "writer_runtime"],
   // 073:10–15
   queue_transition_wakes: ["transition_id", "qitem_id", "phase", "wake_kind", "wake_ref", "delivery_status"],
   // 037:59–71, 065:18
@@ -162,7 +162,15 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
           const table = String(transition.transfer_source);
           delete transition.transfer_source;
           return table;
-        }, scrubbed ? transition => { transition.transition_note = null; transition.identity_principal = null; scrubClosureTarget(transition); } : undefined);
+        }, transition => {
+          // Keep old v2 rows byte-equivalent when there is no runtime evidence.
+          if (transition.writer_runtime === null) delete transition.writer_runtime;
+          if (scrubbed) {
+            transition.transition_note = null;
+            transition.identity_principal = null;
+            scrubClosureTarget(transition);
+          }
+        });
       const wakeEvidence = collect(`SELECT ${projections.queue_transition_wakes} FROM queue_transition_wakes
         WHERE qitem_id = ? ORDER BY transition_id`, id, "queue_transition_wakes");
       const missionControlActions = collect(`SELECT ${projections.mission_control_actions} FROM mission_control_actions

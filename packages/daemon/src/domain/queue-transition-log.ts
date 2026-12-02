@@ -222,6 +222,8 @@ export interface QueueTransition {
   /** With `principal:v1`, the checked MCP caller (JSON: source, id and optional grant/version).
    *  With `gateway:slack:v1`, the registered person's entity id mapped from Slack. Otherwise null. */
   identityPrincipal: string | null;
+  /** The recorded writer's runtime at the time of the write, when known. */
+  writerRuntime?: string;
   ownerNotificationKind: string | null;
   ownerNotificationLevel: OwnerNotificationLevel;
 }
@@ -238,6 +240,7 @@ export interface QueueTransitionInput {
   identityProvenance?: string | null;
   /** The MCP principal (`principal:v1`) or registered person (`gateway:slack:v1`) that made this change. */
   identityPrincipal?: string | null;
+  writerRuntime?: string;
   ownerNotificationKind?: string | null;
   ownerNotificationLevel?: OwnerNotificationLevel | null;
 }
@@ -254,6 +257,7 @@ export interface RecentQueueTransition {
   qitemId: string;
   ts: string;
   actorSession: string;
+  writerRuntime?: string;
   change: string;
   /** The authored queue summary, trimmed; null when the row has none. Never filled with derived text. */
   summary: string | null;
@@ -279,6 +283,7 @@ interface QueueTransitionRow {
   closure_target: string | null;
   identity_provenance?: string | null;
   identity_principal?: string | null;
+  writer_runtime?: string | null;
   owner_notification_kind?: string | null;
   owner_notification_level?: string | null;
 }
@@ -289,6 +294,7 @@ interface RecentQueueTransitionRow {
   ts: string;
   state: string;
   actor_session: string;
+  writer_runtime: string | null;
   closure_reason: string | null;
   closure_target: string | null;
   tags: string | null;
@@ -379,11 +385,12 @@ export class QueueTransitionLog {
   private readonly hasIdentityProvenanceColumn: boolean;
   private readonly hasOwnerNotificationColumns: boolean;
   private readonly hasIdentityPrincipalColumn: boolean;
+  private readonly hasWriterRuntimeColumn: boolean;
   private readonly historySource: string;
   private readonly localHistorySource: string;
   private readonly hasTransferOrigins: boolean;
   /** The history tables this schema has: the live table, and the archive where it exists. */
-  private readonly historyTables: string[];
+  private readonly historyTables: { table: string; hasWriterRuntime: boolean }[];
 
   constructor(db: Database.Database) {
     this.db = db;
@@ -396,15 +403,17 @@ export class QueueTransitionLog {
     );
     this.hasOwnerNotificationColumns = columns.has("owner_notification_kind") && columns.has("owner_notification_level");
     this.hasIdentityPrincipalColumn = columns.has("identity_principal");
+    this.hasWriterRuntimeColumn = columns.has("writer_runtime");
     // One explicit projection for all history readers, including old nullable schemas.
     // SELECT * cannot union the archive's extra archived_at column with the live table.
     const fields = ["transition_id", "qitem_id", "ts", "state", "transition_note", "actor_session",
-      "closure_reason", "closure_target", "identity_provenance", "identity_principal", "owner_notification_kind", "owner_notification_level"];
+      "closure_reason", "closure_target", "identity_provenance", "identity_principal", "writer_runtime",
+      "owner_notification_kind", "owner_notification_level"];
     this.historyTables = [];
     const sources = ["queue_transitions", "queue_transitions_archive"].flatMap((table) => {
       const available = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
       if (available.size === 0) return [];
-      this.historyTables.push(table);
+      this.historyTables.push({ table, hasWriterRuntime: available.has("writer_runtime") });
       return [`SELECT ${fields.map((field) => available.has(field) ? field : `NULL AS ${field}`).join(", ")} FROM ${table}`];
     });
     this.historySource = `(${sources.join(" UNION ALL ")})`;
@@ -444,6 +453,10 @@ export class QueueTransitionLog {
     if (principal) {
       columns.push("identity_principal");
       values.push(principal);
+    }
+    if (this.hasWriterRuntimeColumn && input.writerRuntime !== undefined) {
+      columns.push("writer_runtime");
+      values.push(input.writerRuntime);
     }
     if (this.hasOwnerNotificationColumns) {
       columns.push("owner_notification_kind", "owner_notification_level");
@@ -578,6 +591,7 @@ export class QueueTransitionLog {
         qitemId: row.qitem_id,
         ts: row.ts,
         actorSession: row.actor_session,
+        ...(row.writer_runtime ? { writerRuntime: row.writer_runtime } : {}),
         change,
         summary: row.summary?.trim() || null,
         bodyPreview: row.body_head === null ? null : bodyPreview(row.body_head),
@@ -606,19 +620,20 @@ export class QueueTransitionLog {
         SELECT q.rowid FROM queue_items q WHERE ${matches("destination_session")}
         UNION ALL SELECT q.rowid FROM queue_items q WHERE ${matches("source_session")}
       ), scope_items(qitem_id) AS MATERIALIZED (SELECT q.qitem_id FROM queue_items q WHERE +q.rowid IN (SELECT rid FROM scope_rows))
-      ${this.historyTables.map((table) => `
-      SELECT t.transition_id, t.qitem_id, t.ts, t.state, t.actor_session, t.closure_reason, t.closure_target
+      ${this.historyTables.map(({ table, hasWriterRuntime }) => `
+      SELECT t.transition_id, t.qitem_id, t.ts, t.state, t.actor_session, t.closure_reason, t.closure_target,
+        ${hasWriterRuntime ? "t.writer_runtime" : "NULL AS writer_runtime"}
       FROM ${table} t
       WHERE +t.qitem_id IN (SELECT qitem_id FROM scope_items) AND ${this.localTransition("t.transition_id")}`).join(" UNION ALL ")}
       ORDER BY ts DESC, transition_id DESC`);
     // max() with a bare column reads the state from the row holding the max, one per table.
-    const predecessors = this.historyTables.map((table) => this.db.prepare(
+    const predecessors = this.historyTables.map(({ table }) => this.db.prepare(
       `SELECT MAX(transition_id) AS transition_id, state FROM ${table} WHERE qitem_id = ? AND transition_id < ? AND ${this.localTransition("transition_id")}`,
     ));
     const metadata = this.db.prepare(
       "SELECT tags, summary, destination_session, source_session, CASE WHEN summary IS NULL OR ltrim(summary, ?) = '' THEN substr(body, 1, ?) END AS body_head FROM queue_items WHERE qitem_id = ?",
     );
-    type WalkedRow = Pick<RecentQueueTransitionRow, "transition_id" | "qitem_id" | "ts" | "state" | "actor_session" | "closure_reason" | "closure_target">;
+    type WalkedRow = Pick<RecentQueueTransitionRow, "transition_id" | "qitem_id" | "ts" | "state" | "actor_session" | "closure_reason" | "closure_target" | "writer_runtime">;
     const previousState = (row: WalkedRow): string | null => {
       let found: { transition_id: number | null; state: string | null } = { transition_id: null, state: null };
       for (const predecessor of predecessors) {
@@ -877,6 +892,7 @@ export class QueueTransitionLog {
       closureTarget: row.closure_target,
       identityProvenance: row.identity_provenance ?? null,
       identityPrincipal: row.identity_principal ?? null,
+      ...(row.writer_runtime ? { writerRuntime: row.writer_runtime } : {}),
       ownerNotificationKind: row.owner_notification_kind ?? null,
       ownerNotificationLevel: OWNER_NOTIFICATION_LEVELS.includes(row.owner_notification_level as OwnerNotificationLevel)
         ? row.owner_notification_level as OwnerNotificationLevel

@@ -31,7 +31,7 @@ function store(old: boolean | number, change: (db: Database.Database) => void, c
     if (db.pragma("table_info(queue_erased_rigs)").length) db.exec("INSERT INTO queue_erased_rigs VALUES ('rig-demo', 'demo', 'digest', '1', '2')");
     // The attribution change may land before or after this exporter repair.
     // Seed real labels when its nullable columns exist; old stores lack them.
-    for (const [table, runtime] of [["queue_transitions", "codex"], ["queue_transitions_archive", "claude"]]) {
+    for (const [table, runtime] of [["queue_transitions", "codex"], ["queue_transitions_archive", "claude-code"]]) {
       if ((db.pragma(`table_info(${table})`) as { name: string }[]).some(c => c.name === "writer_runtime")) {
         db.prepare(`UPDATE ${table} SET writer_runtime = ?`).run(runtime);
       }
@@ -103,6 +103,7 @@ it("retains every current field, including real values and present nulls", () =>
     expect(row.evidenceRefRoots).toBe('["proof"]');
     expect(row.summary).toBeNull();
     expect(row.transitions.map((t: { identityPrincipal: string }) => t.identityPrincipal)).toEqual(["archive principal", "live principal"]);
+    expect(row.transitions.map((t: { writerRuntime: string }) => t.writerRuntime)).toEqual(["claude-code", "codex"]);
   });
 });
 
@@ -138,5 +139,32 @@ it("exports a pre-155 store with no erasure tables as empty receipts, read-only"
     expect(archive.rows[0].body).toBe("keep this body");
     expect(archive.rows[0].transitions.map((t: { transitionId: number }) => t.transitionId)).toEqual([1, 2]);
     expect(archive.origin.schemaMigration).toMatch(/^154_/);
+  });
+});
+
+it("exports a pre-205 store read-only without writer runtime fields", () => {
+  store(205, () => {}, (file, home) => {
+    const archive = exported(file, home);
+    expect(archive.rows[0].body).toBe("keep this body");
+    expect(archive.rows[0].transitions.map((t: { transitionId: number }) => t.transitionId)).toEqual([1, 2]);
+    for (const transition of archive.rows[0].transitions) expect(transition).not.toHaveProperty("writerRuntime");
+    expect(archive.origin.schemaMigration).toMatch(/^204_/);
+  });
+});
+
+it("keeps the merged writer runtime null-to-absent representation", () => {
+  store(false, db => db.exec("UPDATE queue_transitions SET writer_runtime = NULL; UPDATE queue_transitions_archive SET writer_runtime = NULL"), (file, home) => {
+    const archive = exported(file, home);
+    for (const transition of archive.rows[0].transitions) expect(transition).not.toHaveProperty("writerRuntime");
+    expect(archive.rows[0].summary).toBeNull();
+  });
+});
+
+it.each(["queue_transitions", "queue_transitions_archive"])("keeps writer runtime optional independently for %s", table => {
+  store(false, db => db.exec(`ALTER TABLE ${table} DROP COLUMN writer_runtime`), (file, home) => {
+    const transitions = exported(file, home).rows[0].transitions;
+    const missing = table === "queue_transitions" ? 1 : 0;
+    expect(transitions[missing]).not.toHaveProperty("writerRuntime");
+    expect(transitions[1 - missing].writerRuntime).toBe(missing === 1 ? "claude-code" : "codex");
   });
 });
