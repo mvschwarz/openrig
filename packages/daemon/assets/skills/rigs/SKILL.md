@@ -260,7 +260,7 @@ commands; if the two ever differ, this step is right.
     When it ends, claim each pending task at once (claiming isn't answering), handle it (below), then start the wait
     again. It ends on any pending task at your address, so one you leave pending ends the next wait at once: claim or
     close it rather than filter it out (`rig queue list --json` prints one line, so `grep -v` drops every task). Say a
-    wait is running only in a turn where you started it. Tell the person the team's results will come back here by
+    wait is running only on current evidence: you started it this turn, or you've checked it hasn't ended. Tell the person the team's results will come back here by
     themselves only while a wait is running in an app
     that wakes you when it ends, or while the plugin is active here (in Claude Code, for two hours after each turn; an
     older Codex, such as 0.162.1, holds them until the person's next message). Otherwise say what's true, such as that
