@@ -253,6 +253,19 @@ describe("#3385: no codex plugin add for a Codex home while a seat runs the inst
   });
 });
 
+describe("what a launch tells the person about openrig-core in the Codex config", () => {
+  it("a first launch names the install, the shared config and the trust it added; the next launch says nothing", async () => {
+    const w = world({ installed: false, seats: [{ nodeId: "fresh", session: "fresh@r", pane: "shell", selected: true }] });
+    const first = await w.launch("fresh");
+    expect(first.ok).toBe(true);
+    const config = path.join(w.daemonHome, "config.toml");
+    expect((first as { warnings?: string[] }).warnings).toEqual([`OpenRig's team plugin openrig-core@openrig was installed and enabled in the Codex config at ${config}, which every Codex session using that Codex home reads, and OpenRig trusted its 6 shipped hooks there, since no choice for them was recorded. It's the team's plugin, not the optional openrig plugin for the person's own conversation.`]);
+    const second = await w.launch("fresh");
+    expect(second.ok).toBe(true);
+    expect((second as { warnings?: string[] }).warnings ?? []).toEqual([]);
+  });
+});
+
 describe("#3385: what installs a waiting upgrade", () => {
   it("the last running seat's restart: its own Codex isn't counted, so the upgrade installs before its new Codex starts", async () => {
     const w = world({ seats: [{ nodeId: "a", session: "dev-a@r", pane: "codex" }] });
