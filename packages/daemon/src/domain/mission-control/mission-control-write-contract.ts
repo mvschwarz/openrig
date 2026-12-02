@@ -80,6 +80,7 @@ export interface MissionControlActionInput {
   /** P21 era-stamp: how actorSession was established. The route passes `transport:v1` (derived from
    *  the transport chokepoint); omitted/null ⇒ claimed-era, never re-labeled. Recorded on the audit row. */
   identityProvenance?: string | null;
+  writerRuntime?: string;
   /** Required for `route` and `handoff`. */
   destinationSession?: string;
   /** Body for the new packet on `route`/`handoff`; defaults to source body. */
@@ -280,6 +281,7 @@ export class MissionControlWriteContract {
         const closeResult = this.queueRepo.updateWithinTransaction({
           qitemId: input.qitemId,
           actorSession: input.actorSession,
+          writerRuntime: input.writerRuntime,
           state: closure.state,
           closureReason: closure.closureReason,
           closureTarget: closure.closureTarget ?? undefined,
@@ -298,6 +300,7 @@ export class MissionControlWriteContract {
           const questions = permission && this.queueRepo.isPersonAddress(input.destinationSession) ? this.queueRepo.permissionQuestionsFor(source) : null;
           const created = this.queueRepo.createWithinTransaction({
             sourceSession: input.actorSession,
+            writerRuntime: input.writerRuntime,
             destinationSession: input.destinationSession,
             body: input.body ?? source.body,
             priority: source.priority,
@@ -545,6 +548,7 @@ export class MissionControlWriteContract {
         const updateResult = this.queueRepo.updateWithinTransaction({
           qitemId: input.qitemId,
           actorSession: input.actorSession,
+          writerRuntime: input.writerRuntime,
           state: "in-progress",
           transitionNote: humanPark ? `${decision}${acting.note}` : `Blocker ${source.blockedOn} resolved: ${decision}`,
           ownerNotificationKind: humanPark ? "human-decision-resolved" : undefined,
@@ -990,7 +994,7 @@ export class MissionControlWriteContract {
     const note = !asked || asked === actor ? ""
       : actor === UNNAMED_PRIMARY_USER ? `; by someone at the terminal OpenRig can't name (${UNNAMED_PRIMARY_USER}), unattributed, on ${asked}'s ${row}`
       : `; by ${actor}, the primary user at the terminal, on ${asked}'s ${row}`;
-    return { input: { ...input, actorSession: actor, auditNotes }, note };
+    return { input: { ...input, actorSession: actor, writerRuntime: undefined, auditNotes }, note };
   }
 
   private requireMutableQitem(qitemId: string): QueueItem {

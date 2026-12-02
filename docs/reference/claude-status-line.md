@@ -1,14 +1,11 @@
 # Custom Claude status line
 
-OpenRig installs a silent context collector as `statusLine.command` in the seat
-working directory's `.claude/settings.local.json`. Claude's project-local setting
-overrides your user-level status line, so a renderer configured only in
-`~/.claude/settings.json` can disappear in that directory. Other Claude sessions
-using the same directory also read that setting.
-
-Since 0.6.5, OpenRig preserves a custom, nonempty project-local status line command,
-including a wrapper or a command composed with shell operators. It still refreshes
-its own collector script. If your command does not run the collector, context and
+OpenRig supplies its silent context collector in a managed Claude session's launch
+settings when your settings have no custom status line. When adopting an already-running
+session, OpenRig checks only the project's `.claude/settings.local.json` for a status line.
+If that file has none, OpenRig configures its collector there. To keep your own renderer
+and collect telemetry in an adopted session, configure the wrapper below in that file.
+If your command does not run the collector, context and
 provider usage stop updating, and Claude resume-token capture at adoption or
 handover loses its current session evidence. An earlier sidecar can remain and
 contain an older session ID; without one, context and capture report
@@ -32,20 +29,14 @@ printf '%s' "$input" |
 printf '%s' "$input" | my-statusline
 ```
 
-Derive the collector path and both directory arguments from the selected instance home (`OPENRIG_HOME`), not
-from that seat's `.claude/settings.local.json`: once a wrapper is installed, that file holds the wrapper command,
-so the generated paths are no longer in it. The collector is
-`<home>/state/claude-context-collector/context-collector.cjs`, the context directory
-`<home>/state/context-usage`, and the provider directory `<home>/state/provider-usage`. The leading `exec` on the
-generated command only lets the generated single command replace its shell, and a wrapper doesn't need it. Keep
-paths quoted, including paths with spaces. Each command needs the same status line JSON on stdin: simply running
-the collector and renderer in sequence against a single stdin lets the first
-consume the input.
+Use the selected instance's `OPENRIG_HOME` for the collector script and both directories, as in the example.
+Keep paths quoted. Save the status line input before running either command, since both need the same JSON.
 
-If you already have a wrapper, change its collector path to `<OpenRig home>/state/claude-context-collector/context-collector.cjs`.
-The old call fails quietly, so the context reading stops updating and goes stale.
+If you already have a wrapper, update its collector path to `<OpenRig home>/state/claude-context-collector/context-collector.cjs`.
+The old call fails quietly, so the context reading goes stale.
 
-In that same settings file, merge this field while preserving your other settings:
+For a managed launch, add this field in the Claude settings file that owns your renderer.
+For an adopted session, add it in the project's `.claude/settings.local.json`. Keep your other settings.
 
 ```json
 {
@@ -63,10 +54,17 @@ native Windows support.
 
 ## A throttled seat
 
-A seat with `statusline_throttle` (see the rig spec reference) keeps its throttled status line in its own launch
-settings, not in `.claude/settings.local.json`, so the generated command in that file is the same as for any other seat.
-A status line command of your own there, such as the wrapper above, wins over the throttle: the launch skips the
-throttle and says so.
+A seat with `statusline_throttle` (see the rig spec reference) applies the throttle to its launch's collector command.
+A status line command of your own, such as the wrapper above, keeps control of that status line.
+
+## Earlier project-local installations
+
+Earlier releases wrote the collector and relay hooks into `.claude/settings.local.json`. Updating the daemon leaves
+those entries in place until a managed launch or `rig down` cleans them up. A managed launch preserves the project
+collector and relay hooks while an adopted session or an older managed session in the same folder may still rely on them.
+Cleanup preserves unrelated settings and leaves malformed files
+for the owner. Until cleanup, an ordinary Claude session can read those project-local entries, and the old collector
+can take precedence over a status line configured at the user scope.
 
 ## Check after an upgrade or instance change
 

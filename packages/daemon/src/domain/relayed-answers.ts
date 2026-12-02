@@ -65,6 +65,7 @@ export type RelayAnswerWrite = {
   readonly actorSession: string;
   readonly identityProvenance?: string;
   readonly identityPrincipal?: string;
+  readonly writerRuntime?: string;
   readonly nudge?: boolean;
 } & ({ readonly relay: RelaySubmission } | {
   readonly direct: {

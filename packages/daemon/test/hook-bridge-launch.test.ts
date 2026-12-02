@@ -27,6 +27,15 @@ describe("the hook bridge's launch hooks (slice 13)", () => {
     expect(HOOK_BRIDGE_TIMEOUT_SECONDS).toBeGreaterThan(3600);
   });
 
+  // #4272: an API error ends Claude's turn with StopFailure instead of Stop; the same waiter runs there, so the bridge
+  // gets that boundary.
+  it("adds the same asyncRewake waiter at StopFailure, the boundary Claude Code sends instead of Stop on an API error", () => {
+    const { hooks } = settingsOf(operationalLaunchArgs("claude-code", { kernelAuthority: true, managedCompaction: false, hookBridge: true }));
+    expect(hooks?.StopFailure).toEqual([{ hooks: [expect.objectContaining({ type: "command", asyncRewake: true, timeout: HOOK_BRIDGE_TIMEOUT_SECONDS,
+      command: expect.stringMatching(/claude-hook-bridge\.cjs'? '?waiter'?$/) })] }]);
+    expect(hooks?.StopFailure).toEqual(hooks?.Stop);
+  });
+
   it("merges into an existing --settings value and appends to an event's hooks", () => {
     const base = ["--settings", JSON.stringify({ permissions: { allow: ["Read"] }, hooks: { Stop: [{ hooks: [{ type: "command", command: "x" }] }] } })];
     const merged = settingsOf(withHookBridge(base, true)) as { permissions?: unknown; hooks: Record<string, unknown[]> };

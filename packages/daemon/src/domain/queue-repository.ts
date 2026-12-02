@@ -645,6 +645,7 @@ export interface QueueCreateInput {
   identityProvenance?: string | null;
   /** With `principal:v1`: the caller the local MCP adapter named (resolveRecordedIdentity). */
   identityPrincipal?: string | null;
+  writerRuntime?: string;
   /** Explicit opt-in by the local authenticated adapter, bound to its grant's registered person. */
   lateAnswerRecipient?: string;
   /** The conversation a person chose to answer this goal from, already resolved by the create route (return-route.ts),
@@ -669,6 +670,7 @@ export interface QueueTagAddInput {
   tags: readonly string[];
   identityProvenance?: string | null;
   identityPrincipal?: string | null;
+  writerRuntime?: string;
 }
 
 export interface QueueUpdateInput {
@@ -744,6 +746,7 @@ export interface QueueUpdateInput {
   identityProvenance?: string | null;
   /** With `principal:v1`: the caller the local MCP adapter named (resolveRecordedIdentity). */
   identityPrincipal?: string | null;
+  writerRuntime?: string;
   /** System-owned ceremony kind. Never exposed as a free-form route field. */
   ownerNotificationKind?: "human-decision-resolved";
 }
@@ -777,6 +780,7 @@ export interface QueueHandoffInput {
   identityProvenance?: string | null;
   /** With `principal:v1`: the caller the local MCP adapter named (resolveRecordedIdentity). */
   identityPrincipal?: string | null;
+  writerRuntime?: string;
   /** As on create: a handoff to a person lands on Steering, and true also sends one Slack alert. */
   humanAlert?: boolean;
 }
@@ -800,6 +804,7 @@ export interface QueueClaimInput {
   identityProvenance?: string | null;
   /** With `principal:v1`: the caller the local MCP adapter named (resolveRecordedIdentity). */
   identityPrincipal?: string | null;
+  writerRuntime?: string;
 }
 
 /** A row as a handoff successor shows it (QueueRepository.handoffSuccessorReads). */
@@ -3227,7 +3232,7 @@ export class QueueRepository {
         ...(fenced ? { historyOnly: true } : disposition ? { [disposition]: true } : {}),
       });
       const at = new Date().toISOString();
-      const identity = { identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal };
+      const identity = { identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal, writerRuntime: input.writerRuntime };
       const deliver = (qitemId: string, summary: string, body: string, tag: string) => {
         if (fenced) return;
         const create = { qitemId, sourceSession: input.actorSession, destinationSession: ask.sourceSession, summary, body,
@@ -3418,6 +3423,7 @@ export class QueueRepository {
             transitionNote: "created blocked",
             identityProvenance: input.identityProvenance,
             identityPrincipal: input.identityPrincipal,
+            writerRuntime: input.writerRuntime,
           }).persistedEvents
         : [];
       const committedParkItem = startsBlocked ? this.getById(created.qitemId) : null;
@@ -3702,6 +3708,7 @@ export class QueueRepository {
       transitionNote: "created",
       identityProvenance: input.identityProvenance ?? null, // P21 §4 era-stamp
       identityPrincipal: input.identityPrincipal ?? null,
+      writerRuntime: input.writerRuntime,
       ownerNotificationKind: notification?.kind,
       ownerNotificationLevel: notification?.level,
     });
@@ -4140,6 +4147,7 @@ export class QueueRepository {
         closureTarget: input.toSession,
         identityProvenance: input.identityProvenance ?? null, // P21 §4 era-stamp
         identityPrincipal: input.identityPrincipal ?? null,
+        writerRuntime: input.writerRuntime,
       });
 
       // OPR.0.5.8.1 S1b — THE ROUTE THE FOUNDING SPECIMEN TOOK. Row b7a70333 went
@@ -4187,6 +4195,7 @@ export class QueueRepository {
         transitionNote: `handoff from ${source.qitemId}`,
         identityProvenance: input.identityProvenance ?? null, // P21 §4 era-stamp
         identityPrincipal: input.identityPrincipal ?? null,
+        writerRuntime: input.writerRuntime,
         ownerNotificationKind: successorNotification?.kind,
         ownerNotificationLevel: successorNotification?.level,
       });
@@ -4328,6 +4337,7 @@ export class QueueRepository {
         closureTarget: input.toSession,
         identityProvenance: input.identityProvenance ?? null, // P21 §4 era-stamp
         identityPrincipal: input.identityPrincipal ?? null,
+        writerRuntime: input.writerRuntime,
       });
 
       // OPR.0.5.8.1 S1b — same structural bypass as handoff(): own transaction,
@@ -4470,6 +4480,7 @@ export class QueueRepository {
     resolution?: string;
     /** The sender's recorded provenance, as the local handoff records it. Null only for an in-process caller. */
     identityProvenance?: string | null;
+    writerRuntime?: string;
     /** The source's claim as the caller read it before forwarding. A claim made since then is overridden by this close,
      *  which still closes, because the successor already exists, and records the override and wakes the claimer (#2631). */
     claimedAtBeforeForward?: string | null;
@@ -4532,6 +4543,7 @@ export class QueueRepository {
         closureReason: "handed_off_to",
         closureTarget: input.closureTarget,
         identityProvenance: input.identityProvenance ?? null,
+        writerRuntime: input.writerRuntime,
       });
       if (overriddenClaim && source.destinationSession !== input.fromSession) {
         const successor = input.successorQitemId ? ` as ${input.successorQitemId}` : "";
@@ -4724,6 +4736,7 @@ export class QueueRepository {
         closureTarget: qitem.state === "blocked" ? qitem.blockedOn ?? undefined : undefined,
         identityProvenance: input.identityProvenance ?? null, // P21 §4 era-stamp
         identityPrincipal: input.identityPrincipal ?? null,
+        writerRuntime: input.writerRuntime,
       });
 
       this.recordRelayPickup(qitem, input.destinationSession);
@@ -4751,7 +4764,7 @@ export class QueueRepository {
     return this.getByIdOrThrow(input.qitemId);
   }
 
-  unclaim(qitemId: string, destinationSession: string, reason: string, identityProvenance?: string | null, identityPrincipal?: string | null): QueueItem {
+  unclaim(qitemId: string, destinationSession: string, reason: string, identityProvenance?: string | null, identityPrincipal?: string | null, writerRuntime?: string): QueueItem {
     this.assertNotFenced(qitemId);
     const qitem = this.getById(qitemId);
     if (!qitem) {
@@ -4787,6 +4800,7 @@ export class QueueRepository {
         transitionNote: `unclaimed: ${reason}`,
         identityProvenance: identityProvenance ?? null, // P21 §4 era-stamp
         identityPrincipal: identityPrincipal ?? null,
+        writerRuntime,
       });
 
       return this.eventBus.persistWithinTransaction({
@@ -4886,6 +4900,7 @@ export class QueueRepository {
         closureTarget: qitem.state === "in-progress" ? this.retainedClaimBlocker(input.qitemId) : undefined,
         identityProvenance: input.identityProvenance ?? null,
         identityPrincipal: input.identityPrincipal ?? null,
+        writerRuntime: input.writerRuntime,
       });
       const persistedEvent = this.eventBus.persistWithinTransaction({
         type: "queue.updated",
@@ -5049,6 +5064,7 @@ export class QueueRepository {
           : qitem.state === "blocked" ? qitem.blockedOn ?? undefined : undefined,
         identityProvenance: input.identityProvenance ?? null,
         identityPrincipal: input.identityPrincipal ?? null,
+        writerRuntime: input.writerRuntime,
       });
       const persistedEvent = this.eventBus.persistWithinTransaction({
         type: "queue.updated",
@@ -5427,6 +5443,7 @@ export class QueueRepository {
       closureTarget: input.state === "blocked" ? nextBlockedOn ?? undefined : validation.closureTarget ?? undefined,
       identityProvenance: input.identityProvenance ?? null, // P21 §4 era-stamp
       identityPrincipal: input.identityPrincipal ?? null,
+      writerRuntime: input.writerRuntime,
       ownerNotificationKind: notification?.kind,
       ownerNotificationLevel: notification?.level,
     });
@@ -6531,6 +6548,7 @@ export class QueueRepository {
   recordDelegatedDecision(input: {
     qitemId: string;
     actorSession: string;
+    writerRuntime?: string;
     /** The application whose room the agent judged against (from reading the room); a different current one is refused. */
     expectedApplicationId: string;
     /** The person's active mode application, read inside this transaction (null: at desk). */
@@ -6598,6 +6616,7 @@ export class QueueRepository {
         actorSession: input.actorSession,
         state: "done",
         closureReason: "no-follow-on",
+        writerRuntime: input.writerRuntime,
         transitionNote: `delegated-decision application=${app.applicationId} mode=${app.modeName} reversible=${input.reversible} `
           + `chose ${chose}: decided on ${person.local}'s behalf by ${input.actorSession}, not answered by them`,
       });
@@ -6650,6 +6669,11 @@ export class QueueRepository {
       for (const r of rows) byId.set(r.qitem_id, shown(r));
     }
     return { bySource, byId };
+  }
+
+  /** Check recorded existence without projecting delivery, pickup or live owner activity. */
+  exists(qitemId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(qitemId) !== undefined;
   }
 
   /** opts.waiting: false skips the row's waiting view (the stuck sweep's own reads); the default builds it. Per call:

@@ -32,6 +32,7 @@ import {
 } from "../domain/mission-control/audit-browse.js";
 import type { MissionControlNotificationDispatcher } from "../domain/mission-control/notification-dispatcher.js";
 import { resolveActorWithDeferral, resolveRecordedProvenance } from "./require-sender-identity.js";
+import { queueWriterRuntime } from "./queue-writer-runtime.js";
 
 /**
  * Mission Control HTTP routes (PL-005 Phase A). Backs the integrated
@@ -430,6 +431,7 @@ export function missionControlRoutes(opts?: MissionControlRoutesOpts): Hono {
         // P21 era-stamp — the resolver is the SOLE source (rail 2), never hardcoded: transport:v1 (proven
         // here) | relay:v1 (one hop away) | claimed:v1 (UI deferral, or a degraded/legacy relay marker).
         identityProvenance: recordedProvenance,
+        writerRuntime: queueWriterRuntime(c, identity.session, recordedProvenance),
 
         destinationSession: body.destinationSession,
         body: body.body,
