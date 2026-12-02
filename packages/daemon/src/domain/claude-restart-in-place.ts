@@ -869,7 +869,11 @@ export class ClaudeInPlaceRestart {
         return !!rows && rows.some((row) => same(row, link));
       });
       if (kill.ok) killed.push(link.pid);
-      else if (kill.why === "signal_unknown") return { ok: false, signalled: true, failure: `Claude didn't exit within ${window} of TERM, and ${kill.message}` };
+      else if (kill.why === "signal_unknown") {
+        // As after a failed TERM: the KILL may have landed, so Claude gets the same window (a wait, no further signal).
+        await wait();
+        return { ok: false, signalled: true, failure: `Claude didn't exit within ${window} of TERM, and ${kill.message}` };
+      }
       else if (kill.why !== "process") return { ok: false, signalled: true, failure: `Claude didn't exit within ${window} of TERM, and KILL wasn't sent to pid ${link.pid}: ${kill.message}` };
     }
     const after = await wait();

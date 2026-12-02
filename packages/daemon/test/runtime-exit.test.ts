@@ -178,7 +178,7 @@ describe("signalChecked", () => {
   });
   it("our check held but the adapter's last guard check refused: nothing was attempted, so not signal_unknown", async () => {
     expect(await signalChecked(guard({ ok: true, guardRefuses: true }), "%1", 42, "TERM", undefined, async () => true))
-      .toMatchObject({ ok: false, why: "process", message: expect.stringContaining("no input written") });
+      .toMatchObject({ ok: false, why: "guard", message: expect.stringContaining("no input written") });
   });
   it("the check held and the signal went: ok", async () => {
     expect(await signalChecked(guard({ ok: true }), "%1", 42, "KILL", undefined, async () => true)).toEqual({ ok: true });

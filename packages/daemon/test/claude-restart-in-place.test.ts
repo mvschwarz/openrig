@@ -116,7 +116,7 @@ interface WorldOptions {
    *  launcher left, with `shim`), or the process table can't be read. */
   termFails?: "gone" | "partial" | "unreadable" | "whole" | "exitsInWindow";
   /** After a TERM Claude ignores (with `ignoresSignals`), the KILL's check holds and its command fails. */
-  killFails?: boolean;
+  killFails?: boolean | "exitsInWindow";
   /** The replacement's own file (CLAUDE) is replaced while its --version is read, after the restart's relaunch. */
   replacementChangedDuringRead?: boolean;
   /** Building the restart command throws (before anything is stopped). */
@@ -255,6 +255,7 @@ function world(options: WorldOptions = {}) {
       attempt?.();
       if (signal === "KILL" && options.killFails) {
         calls.push(`signal-failed ${pid} ${signal}`);
+        if (options.killFails === "exitsInWindow") { exitAtNextRead = claudePids(); readsBeforeExit = 1; }
         return { ok: false, code: "unknown", message: "injected kill failure" } as TmuxResult;
       }
       if (signal === "TERM" && options.termFails) {
@@ -1013,6 +1014,14 @@ describe("rig seat restart --keep-conversation, Claude: the stop", () => {
         message: expect.stringContaining(`KILL to pid ${w.top} was attempted after its check held, but it failed`) });
       expect(result.message, "a failed KILL isn't reported as one never sent").not.toContain("KILL wasn't sent");
       expect(w.calls.filter((call) => call.startsWith("signal"))).toEqual([`signal ${w.top} TERM`, `signal-failed ${w.top} KILL`]);
+    });
+
+    it(`${shape}: a failed KILL that did land: Claude exits within the window it's given, and is reported exited`, async () => {
+      const w = world({ shape, ignoresSignals: true, killFails: "exitsInWindow" });
+      const result = await planThenRun(w);
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: "incomplete", observedAfterStop: { process: "exited" } });
+      expect(w.calls.filter((call) => call.startsWith("signal"))).toEqual([`signal ${w.top} TERM`, `signal-failed ${w.top} KILL`]);
+      expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send "))).toBe(false);
     });
 
     it(`${shape}: the same failed TERM with the chain partly running, or unreadable: native_unknown, no recovery command, the pane kept held`, async () => {

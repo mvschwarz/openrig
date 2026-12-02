@@ -221,20 +221,22 @@ export async function exitPaneRuntime(tmux: RuntimeExitTmux, input: RuntimeExitI
  *  it failed, so whether it reached the process (or the process had already exited) is unknown. */
 export async function signalChecked(tmux: Pick<TmuxAdapter, "signalPaneRuntime">, inputTarget: string, pid: number, signal: "TERM" | "KILL",
   pin: TerminalPin | null | undefined, still: (pane: string) => Promise<boolean>): Promise<{ ok: true }
-    | { ok: false; why: "process" | "terminal_changed" | "terminal_unread" | "signal_unknown"; message: string }> {
+    | { ok: false; why: "process" | "terminal_changed" | "terminal_unread" | "guard" | "signal_unknown"; message: string }> {
   if (pin === null) return { ok: false, why: "terminal_unread", message: "the pane's terminal (its tmux session and server) couldn't be read" };
   // Set inside the adapter's callback: why its check didn't hold, or that it held (the signal is attempted after it).
   // `attempted`: the adapter reached the kill itself, past its own last guard check (which can still refuse after ours).
-  const refused: { why: CheckFailure; attempted: boolean } = { why: "process", attempted: false };
+  // `held`: our check passed, so a refusal without an attempt is the adapter's own last guard check (the seat's input guard).
+  const refused: { why: CheckFailure; held: boolean; attempted: boolean } = { why: "process", held: false, attempted: false };
   const result = await tmux.signalPaneRuntime(inputTarget, pid, signal, async (pane) => {
     const failure = await checkBeforeEffect(pane, still, pin);
-    if (failure) refused.why = failure;
+    if (failure) refused.why = failure; else refused.held = true;
     return failure === null;
   }, () => { refused.attempted = true; });
   if (result.ok) return { ok: true };
   if (refused.attempted) {
     return { ok: false, why: "signal_unknown", message: `${signal} to pid ${pid} was attempted after its check held, but it failed (${sentence(result.message)}), so whether it reached the process is unknown` };
   }
+  if (refused.held) return { ok: false, why: "guard", message: `the seat's input guard refused the ${signal} after its check held (${sentence(result.message)}); nothing was sent` };
   const why = refused.why;
   return { ok: false, why, message: why === "terminal_changed" ? "the pane is no longer in the tmux session and server it was first read in"
     : why === "terminal_unread" ? "the pane's terminal couldn't be read just before the signal" : sentence(result.message) };

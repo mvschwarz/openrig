@@ -5,6 +5,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { TmuxAdapter, defaultTmuxFileOps, escapeTmuxCommandSeparator, isStagedSendScriptPath, tmuxStagingDir } from "../src/adapters/tmux.js";
 import type { ExecFn, TmuxResult, TmuxFileOps, ArgvExecFn } from "../src/adapters/tmux.js";
 import { DeliveryGuardError, type SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
+import { signalChecked } from "../src/domain/runtime-exit.js";
 
 // These existing tests assert logical tmux commands. Model source-file consumption here;
 // tmux-credential-environment tests observe the raw process boundary and real tmux instead.
@@ -1965,5 +1966,64 @@ describe("staged files", () => {
       vi.unstubAllEnvs();
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+// #4258 (the maintainer's round 2, item 1): signalPaneRuntime says when it actually attempts the kill, past every check,
+// so a failed kill (which may have reached the process) is told apart from a refusal (nothing sent). signalChecked rests
+// on this; these run the real adapter, with only its exec and seat guard faked.
+describe("TmuxAdapter.signalPaneRuntime: when the signal is attempted", () => {
+  const TARGET = { nodeId: "n1", session: "dev@rig", occupant: "o1", pane: "%1" };
+  function guarded(opts: { killFails?: boolean; guardRefuses?: boolean }) {
+    const exec = vi.fn<ExecFn>(async (cmd: string) => {
+      if (cmd.startsWith("tmux list-panes")) return "%1|0|/w|80|24|1\n";
+      if (cmd.startsWith("kill ") && opts.killFails) throw new Error(`Command failed: ${cmd}\nkill: injected failure`);
+      return "";
+    });
+    const checkInput = vi.fn(() => { if (opts.guardRefuses) throw new DeliveryGuardError("guard_target_changed", "The seat's target changed; no input written."); });
+    const adapter = new TmuxAdapter(exec);
+    adapter.deliveryGuard = {
+      maybeTarget: () => TARGET, target: () => TARGET, ownsLifecycle: () => false, needsInputCheck: () => false, checkInput,
+      input: (_name: string, fn: () => Promise<unknown>) => fn(), attachInputInspection: () => {},
+    } as unknown as SeatDeliveryGuard;
+    const kills = () => exec.mock.calls.map(([cmd]) => cmd).filter((cmd) => cmd.startsWith("kill "));
+    return { adapter, checkInput, kills };
+  }
+
+  it("a kill that fails after every check was attempted: onAttempt fires, and signalChecked reports signal_unknown", async () => {
+    const g = guarded({ killFails: true });
+    const attempt = vi.fn();
+    expect((await g.adapter.signalPaneRuntime("dev@rig", 4242, "TERM", async () => true, attempt)).ok).toBe(false);
+    expect(attempt).toHaveBeenCalledTimes(1);
+    expect(g.kills()).toEqual(["kill -TERM 4242"]);
+    expect(await signalChecked(guarded({ killFails: true }).adapter, "dev@rig", 4242, "TERM", undefined, async () => true))
+      .toMatchObject({ ok: false, why: "signal_unknown", message: expect.stringContaining("was attempted after its check held") });
+  });
+
+  it("the guard's last check refusing after ours held sends nothing: onAttempt doesn't fire, and it's a refusal", async () => {
+    const g = guarded({ guardRefuses: true });
+    const attempt = vi.fn();
+    expect(await g.adapter.signalPaneRuntime("dev@rig", 4242, "TERM", async () => true, attempt)).toMatchObject({ ok: false, code: "guard_target_changed" });
+    expect(g.checkInput).toHaveBeenCalled();
+    expect(attempt).not.toHaveBeenCalled();
+    expect(g.kills()).toEqual([]);
+    const refused = await signalChecked(guarded({ guardRefuses: true }).adapter, "dev@rig", 4242, "TERM", undefined, async () => true);
+    expect(refused).toMatchObject({ ok: false, why: "guard", message: expect.stringContaining("nothing was sent") });
+  });
+
+  it("our own check refusing sends nothing and attempts nothing", async () => {
+    const g = guarded({});
+    const attempt = vi.fn();
+    expect(await g.adapter.signalPaneRuntime("dev@rig", 4242, "TERM", async () => false, attempt)).toMatchObject({ ok: false, code: "process_changed" });
+    expect(attempt).not.toHaveBeenCalled();
+    expect(g.kills()).toEqual([]);
+  });
+
+  it("a kill that goes: onAttempt fired once, before it", async () => {
+    const g = guarded({});
+    const attempt = vi.fn();
+    expect(await g.adapter.signalPaneRuntime("dev@rig", 4242, "KILL", async () => true, attempt)).toEqual({ ok: true });
+    expect(attempt).toHaveBeenCalledTimes(1);
+    expect(g.kills()).toEqual(["kill -KILL 4242"]);
   });
 });
