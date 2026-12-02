@@ -8,20 +8,24 @@
 //   fetch-verify  read the two archives from the private staging draft release by asset id, check every
 //                 identity the decision names, check the tag, and read this version's attempt ledger
 //   plan          read the public registry and the ledger; say what is left to do for each package
+//   reserve       before any npm identity exists, durably note on the draft that this run may upload
 //   run           the only step with npm publishing identity (OIDC): upload each package under a staging
-//                 dist-tag, prove it is served, then move `latest` (CLI first) and remove the staging tag
+//                 dist-tag, prove it is served, then move `latest` (CLI first) and remove the staging tag;
+//                 every event is written to disk before the next external call
 //   record        append this run's outcome to the ledger on the staging draft
 //
 // Rules the state machine keeps:
 // - ACP is uploaded only after the registry serves the approved CLI (version document, install metadata
 //   and a full tarball GET whose bytes hash to the approved value).
-// - An accepted or unknown upload followed by a 404 is "pending", never "absent". The run observes for a
-//   bounded time and stops with the unresolved state recorded; it never republishes on its own. A deliberate
-//   retry after an unknown response needs `retry_after_unknown=<cli|acp>` and is recorded as a retry.
+// - Only an absent version (version document 404) with no possibly-landed attempt in the ledger reaches npm
+//   publish. An accepted, unknown, reserved-but-unrecorded or intended-but-unrecorded upload is pending; so is
+//   a partly served version or an unreadable registry. The run observes for a bounded time and stops with the
+//   unresolved state recorded; it never republishes on its own. A deliberate retry after an unknown outcome
+//   needs `retry_after_unknown=<cli|acp>` and is recorded as a retry.
 // - Served bytes that differ from the approved bytes stop the release; nothing is overwritten.
 // - `latest` moves only from the expected previous version (or is already the target). A newer `latest`
 //   means an old replay and is refused. No other dist-tag is touched; the staging tag is removed only while
-//   it still points at this version.
+//   it still points at this version, and the run is complete only once a read-back shows it gone.
 // - Provenance is off on every publish: npm would otherwise sign a statement naming this runner as the
 //   builder of archives it did not build.
 
@@ -93,8 +97,8 @@ export function validateInputs(inputs) {
     && compareVersions(inputs.expectedPreviousLatest, inputs.version) < 0, "expected_previous_latest is older than version");
   need(DIGITS.test(inputs.stagingReleaseId), "staging_release_id is a number");
   need(["none", "cli", "acp"].includes(inputs.retryAfterUnknown), "retry_after_unknown is none, cli or acp");
-  need(Number.isInteger(inputs.observeMinutes) && inputs.observeMinutes >= 1 && inputs.observeMinutes <= 180,
-    "observe_minutes is 1-180");
+  need(Number.isInteger(inputs.observeMinutes) && inputs.observeMinutes >= 1 && inputs.observeMinutes <= MAX_OBSERVE_MINUTES,
+    `observe_minutes is 1-${MAX_OBSERVE_MINUTES}`);
   for (const { key } of PACKAGES) {
     const p = inputs.packages[key];
     need(HEX64.test(p.sha256), `${key}_sha256 is 64 hex`);
@@ -268,7 +272,7 @@ export async function fetchVerify({ inputs, api, outDir, log = () => {} }) {
 // ---------- registry ----------
 
 export function registryClient({ fetchImpl = fetch, registry = REGISTRY } = {}) {
-  const path = (name) => name.replace("/", "%2f");
+  const path = (name) => name.replaceAll("/", "%2f");
   const get = (url, accept = "application/json") =>
     fetchImpl(url, { headers: { accept, "cache-control": "no-cache" } });
   async function json(url, accept) {
@@ -290,17 +294,23 @@ export function registryClient({ fetchImpl = fetch, registry = REGISTRY } = {}) 
   };
 }
 
-// served: the version document, the install metadata and the full tarball all carry the approved bytes.
+// The registry states a package can be in, as far as one observation can tell:
+//   served    the version document, the install metadata and the full tarball all carry the approved bytes
+//   divergent something the registry serves for this version differs from the approved bytes
+//   partial   the version document carries the approved integrity but the rest is not served yet
+//   absent    the version document is 404 (which is also what a pending, still-scanning upload looks like)
+//   unknown   a read failed or returned something unreadable; nothing can be concluded
 export async function observePackage(registry, pkg, want, version) {
   const doc = await registry.versionDoc(pkg.name, version);
-  if (!doc) return { state: "not-served", detail: "version document 404" };
+  if (!doc) return { state: "absent", detail: "version document 404" };
   if (doc.dist?.integrity !== want.integrity) return { state: "divergent", detail: `version document integrity ${doc.dist?.integrity}` };
   const meta = await registry.installMeta(pkg.name);
   const entry = meta?.versions?.[version];
-  if (!entry) return { state: "not-served", detail: "install metadata does not list the version yet" };
+  if (!entry) return { state: "partial", detail: "install metadata does not list the version yet" };
   if (entry.dist?.integrity !== want.integrity) return { state: "divergent", detail: `install metadata integrity ${entry.dist?.integrity}` };
+  if (typeof doc.dist?.tarball !== "string") return { state: "unknown", detail: "version document names no tarball" };
   const buffer = await registry.tarball(doc.dist.tarball);
-  if (!buffer) return { state: "not-served", detail: "tarball 404" };
+  if (!buffer) return { state: "partial", detail: "tarball 404" };
   const got = digests(buffer);
   if (got.sha256 !== want.sha256 || got.size !== want.size) {
     return { state: "divergent", detail: `served tarball sha256 ${got.sha256}, ${got.size} bytes` };
@@ -308,27 +318,55 @@ export async function observePackage(registry, pkg, want, version) {
   return { state: "served", detail: `served tarball sha256 ${got.sha256}` };
 }
 
-async function observeSafely(registry, pkg, want, version) {
+export async function observeSafely(registry, pkg, want, version) {
   try { return await observePackage(registry, pkg, want, version); }
-  catch (error) { return { state: "not-served", detail: `registry read failed: ${error.message}` }; }
+  catch (error) { return { state: "unknown", detail: `registry read failed: ${error.message}` }; }
 }
 
 // ---------- ledger and plan ----------
 
+// The ledger is this version's durable record, kept as JSON assets on the staging draft. Per package it holds:
+//   reservation   written by the reserve job, before the publish job can start: this run may upload
+//   upload-intent written by the publish job just before it calls npm publish
+//   upload        the publish call's outcome: accepted, unknown, conflict or refused
+// Each run also has a `runs` entry; `events: "captured"` means the publish job's own event file was saved, so a
+// reservation with no upload-intent in that run really means no upload was started.
 export const emptyLedger = (version) => ({ version, packages: { cli: [], acp: [] }, runs: [] });
 
-const UPLOAD_OUTCOMES = new Set(["accepted", "unknown", "conflict", "refused"]);
-export const lastUpload = (ledger, key) => [...(ledger.packages[key] ?? [])].reverse()
-  .find((event) => event.kind === "upload" && UPLOAD_OUTCOMES.has(event.outcome));
+// The package's last upload attempt, reading every run in order. An intent or reservation whose outcome was
+// never recorded is "unknown": the upload may have happened. The current run's own reservation is not an
+// earlier attempt.
+export function uploadStatus(ledger, key, currentRun = null) {
+  const byRun = new Map();
+  for (const event of ledger.packages[key] ?? []) {
+    if (!["reservation", "upload-intent", "upload"].includes(event.kind)) continue;
+    if (event.kind === "reservation" && event.run === currentRun) continue;
+    const attempt = byRun.get(event.run) ?? {};
+    if (event.kind === "reservation") attempt.reserved = true;
+    if (event.kind === "upload-intent") attempt.intent = true;
+    if (event.kind === "upload") attempt.outcome = event.outcome;
+    byRun.set(event.run, attempt);
+  }
+  const captured = new Set((ledger.runs ?? []).filter((run) => run.events === "captured").map((run) => run.run));
+  let last = null;
+  for (const [run, attempt] of byRun) {
+    const status = attempt.outcome
+      ?? (attempt.intent ? "unknown" : attempt.reserved && !captured.has(run) ? "unknown" : null);
+    if (status) last = status;
+  }
+  return last;
+}
 
-export function planUpload({ key, observation, ledger, retryAfterUnknown }) {
+// Only an absent version with no possibly-landed attempt, or an explicitly selected retry, reaches npm publish.
+export function planUpload({ key, observation, ledger, retryAfterUnknown, currentRun = null }) {
   if (observation.state === "divergent") return { action: "stop", reason: "divergent", detail: observation.detail };
   if (observation.state === "served") return { action: "none" };
-  const last = lastUpload(ledger, key);
+  if (observation.state !== "absent") return { action: "observe", pendingFrom: observation.state };
+  const last = uploadStatus(ledger, key, currentRun);
   if (!last) return { action: "upload", attempt: "first" };
-  if (last.outcome === "refused") return { action: "upload", attempt: "after-refusal" };
-  if (last.outcome === "unknown" && retryAfterUnknown === key) return { action: "upload", attempt: "retry-after-unknown" };
-  return { action: "observe", pendingFrom: last.outcome };
+  if (last === "refused") return { action: "upload", attempt: "after-refusal" };
+  if (last === "unknown" && retryAfterUnknown === key) return { action: "upload", attempt: "retry-after-unknown" };
+  return { action: "observe", pendingFrom: last };
 }
 
 export async function planRelease({ inputs, registry, ledger }) {
@@ -357,20 +395,26 @@ export async function planRelease({ inputs, registry, ledger }) {
 
 // ---------- npm ----------
 
+// "refused" only for npm's own refusal codes, where the registry answered and wrote nothing. Anything ambiguous
+// (a lost connection, a timeout, an unrecognised failure) is "unknown": the upload may have landed.
 export function classifyPublish(result) {
   if (result.status === 0) return "accepted";
   const text = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
   if (/EPUBLISHCONFLICT|cannot publish over|previously published/i.test(text)) return "conflict";
-  if (/E401|E403|ENEEDAUTH|EOTP|E400|E404|E422|OIDC|not authorized|forbidden|unauthorized/i.test(text)) return "refused";
+  if (/npm (?:error|ERR!) code (?:E401|E403|ENEEDAUTH|EOTP|E400|E404|E422)\b/.test(text)) return "refused";
   return "unknown";
 }
+
+// Each npm call is capped so the publish job's timeout covers the worst path (see NPM_CALL_MINUTES in the workflow test).
+export const NPM_CALL_MINUTES = 10;
+export const MAX_OBSERVE_MINUTES = 60;
 
 export function npmRunner({ spawn = spawnSync, npmBin = "npm", env = process.env } = {}) {
   const run = (args) => {
     const result = spawn(npmBin, args, {
       encoding: "utf8",
       env: { ...env, NPM_CONFIG_PROVENANCE: "false" },
-      timeout: 20 * 60 * 1000,
+      timeout: NPM_CALL_MINUTES * 60 * 1000,
     });
     return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", error: result.error?.code ?? null };
   };
@@ -400,21 +444,33 @@ export function installCheck(npm, spec, expectVersion, { mkdtemp = () => mkdtemp
 // ---------- run ----------
 
 export async function runRelease({ inputs, registry, npm, ledger, archivesDir, sleep, now = () => new Date(),
-  pollSeconds = 30, log = () => {}, install = installCheck }) {
+  pollSeconds = 30, log = () => {}, install = installCheck, persist = () => {} }) {
   const events = [];
+  // Every event is persisted as soon as it is recorded, before the next external call, so a run that is killed
+  // part-way still leaves what it did (or was about to do) for the next dispatch to read.
+  const runEntry = () => {
+    let entry = ledger.runs.find((run) => run.run === inputs.run);
+    if (!entry) { entry = { run: inputs.run }; ledger.runs.push(entry); }
+    return entry;
+  };
   const record = (event) => {
     const entry = { at: now().toISOString(), run: inputs.run, ...event };
     events.push(entry);
     if (event.pkg) (ledger.packages[event.pkg] ??= []).push(entry);
+    persist(ledger);
     log(`${event.pkg ?? "release"} ${event.kind} ${event.outcome}${event.detail ? `: ${event.detail}` : ""}`);
   };
   const finish = (outcome, detail = "") => {
-    const summary = { run: inputs.run, at: now().toISOString(), outcome, detail };
-    ledger.runs.push(summary);
+    Object.assign(runEntry(), { at: now().toISOString(), outcome, detail, events: "captured" });
+    persist(ledger);
     return { outcome, detail, events, ledger };
   };
+
   const tagsBefore = {};
-  for (const pkg of PACKAGES) tagsBefore[pkg.key] = await registry.distTags(pkg.name);
+  for (const pkg of PACKAGES) {
+    try { tagsBefore[pkg.key] = await registry.distTags(pkg.name); }
+    catch (error) { return finish("unresolved", `${pkg.name} dist-tags unreadable before any upload: ${error.message}`); }
+  }
   // Refuse before any upload when latest could not be promoted: an old replay or an unexpected predecessor.
   for (const pkg of PACKAGES) {
     const latest = tagsBefore[pkg.key].latest;
@@ -426,41 +482,47 @@ export async function runRelease({ inputs, registry, npm, ledger, archivesDir, s
 
   for (const pkg of PACKAGES) {
     const want = inputs.packages[pkg.key];
+    const deadline = now().getTime() + inputs.observeMinutes * 60 * 1000;
+    // An unreadable registry tells us nothing: keep reading until the state is known or the budget ends.
     let observation = await observeSafely(registry, pkg, want, inputs.version);
-    const upload = planUpload({ key: pkg.key, observation, ledger, retryAfterUnknown: inputs.retryAfterUnknown });
-    if (upload.action === "stop") {
-      record({ pkg: pkg.key, kind: "observe", outcome: "divergent", detail: upload.detail });
-      return finish("stop-divergent", `${pkg.name}: ${upload.detail}`);
+    while (observation.state === "unknown" && now().getTime() < deadline) {
+      await sleep(pollSeconds * 1000);
+      observation = await observeSafely(registry, pkg, want, inputs.version);
     }
-    if (upload.action === "upload") {
+    const decision = planUpload({ key: pkg.key, observation, ledger, retryAfterUnknown: inputs.retryAfterUnknown, currentRun: inputs.run });
+    if (decision.action === "stop") {
+      record({ pkg: pkg.key, kind: "observe", outcome: "divergent", detail: decision.detail });
+      return finish("stop-divergent", `${pkg.name}: ${decision.detail}`);
+    }
+    if (observation.state === "unknown") {
+      record({ pkg: pkg.key, kind: "observe", outcome: "registry-unknown", detail: observation.detail });
+      return finish("unresolved", `${pkg.name} registry state unknown for ${inputs.observeMinutes} min; nothing uploaded`);
+    }
+    if (decision.action === "upload") {
       const file = join(archivesDir, pkg.file(inputs.version));
       const check = verifyArchive(pkg, readFileSync(file), inputs);
       if (!check.ok) return finish("stop-archive", `${pkg.name}: ${check.problems.join("; ")}`);
-      record({ pkg: pkg.key, kind: "upload-intent", outcome: "intent", attempt: upload.attempt, detail: stageTag(inputs.version) });
+      record({ pkg: pkg.key, kind: "upload-intent", outcome: "intent", attempt: decision.attempt, detail: stageTag(inputs.version) });
       const result = npm.publish(file, stageTag(inputs.version));
       const outcome = classifyPublish(result);
       const tail = `${result.stderr}`.trim().split("\n").slice(-3).join(" | ").slice(0, 400);
-      record({ pkg: pkg.key, kind: "upload", outcome, attempt: upload.attempt, detail: `exit ${result.status}${tail ? `: ${tail}` : ""}` });
+      record({ pkg: pkg.key, kind: "upload", outcome, attempt: decision.attempt, detail: `exit ${result.status}${tail ? `: ${tail}` : ""}` });
       if (outcome === "refused") return finish("stop-refused", `${pkg.name} upload refused; earlier packages keep their recorded state`);
     }
-    if (observation.state !== "served") {
-      const deadline = now().getTime() + inputs.observeMinutes * 60 * 1000;
-      for (;;) {
-        observation = await observeSafely(registry, pkg, want, inputs.version);
-        if (observation.state !== "not-served" || now().getTime() >= deadline) break;
-        await sleep(pollSeconds * 1000);
-      }
-      if (observation.state === "divergent") {
-        record({ pkg: pkg.key, kind: "observe", outcome: "divergent", detail: observation.detail });
-        return finish("stop-divergent", `${pkg.name}: ${observation.detail}`);
-      }
-      if (observation.state !== "served") {
-        const pending = lastUpload(ledger, pkg.key)?.outcome ?? "unknown";
-        record({ pkg: pkg.key, kind: "observe", outcome: `${pending}-not-served`, detail: observation.detail });
-        return finish("unresolved", `${pkg.name} ${pending} but not served after ${inputs.observeMinutes} min; no republish`);
-      }
-      record({ pkg: pkg.key, kind: "observe", outcome: "served", detail: observation.detail });
+    while (observation.state !== "served" && observation.state !== "divergent" && now().getTime() < deadline) {
+      await sleep(pollSeconds * 1000);
+      observation = await observeSafely(registry, pkg, want, inputs.version);
     }
+    if (observation.state === "divergent") {
+      record({ pkg: pkg.key, kind: "observe", outcome: "divergent", detail: observation.detail });
+      return finish("stop-divergent", `${pkg.name}: ${observation.detail}`);
+    }
+    if (observation.state !== "served") {
+      const pending = uploadStatus(ledger, pkg.key, inputs.run) ?? observation.state;
+      record({ pkg: pkg.key, kind: "observe", outcome: `${pending}-not-served`, detail: observation.detail });
+      return finish("unresolved", `${pkg.name} ${pending} but not served after ${inputs.observeMinutes} min; no republish`);
+    }
+    record({ pkg: pkg.key, kind: "observe", outcome: "served", detail: observation.detail });
     if (pkg.key === "acp") {
       const exact = install(npm, `@openrig/acp@${inputs.version}`, inputs.version);
       record({ pkg: "acp", kind: "install-check", outcome: exact.ok ? "ok" : "failed", detail: exact.detail });
@@ -469,8 +531,9 @@ export async function runRelease({ inputs, registry, npm, ledger, archivesDir, s
   }
 
   for (const pkg of PACKAGES) {
-    const tags = await registry.distTags(pkg.name);
-    const latest = tags.latest;
+    let latest;
+    try { latest = (await registry.distTags(pkg.name)).latest; }
+    catch (error) { return finish("unresolved", `${pkg.name} dist-tags unreadable before promotion: ${error.message}`); }
     if (latest === inputs.version) {
       record({ pkg: pkg.key, kind: "promote", outcome: "already-latest" });
       continue;
@@ -480,45 +543,89 @@ export async function runRelease({ inputs, registry, npm, ledger, archivesDir, s
       record({ pkg: pkg.key, kind: "promote", outcome: `refused-${reason}`, detail: `latest is ${latest}` });
       return finish(`stop-${reason}`, `${pkg.name} latest is ${latest}; expected ${inputs.expectedPreviousLatest} or ${inputs.version}`);
     }
+    record({ pkg: pkg.key, kind: "promote-intent", outcome: "intent" });
     const result = npm.distTagAdd(pkg.name, inputs.version, "latest");
-    const readBack = (await registry.distTags(pkg.name)).latest;
+    let readBack;
+    try { readBack = (await registry.distTags(pkg.name)).latest; } catch { readBack = undefined; }
     record({ pkg: pkg.key, kind: "promote", outcome: readBack === inputs.version ? "promoted" : "unconfirmed",
-      detail: `exit ${result.status}, latest now ${readBack}` });
-    if (readBack !== inputs.version) return finish("unresolved", `${pkg.name} latest move not confirmed (reads ${readBack})`);
+      detail: `exit ${result.status}, latest now ${readBack ?? "unreadable"}` });
+    if (readBack !== inputs.version) return finish("unresolved", `${pkg.name} latest move not confirmed (reads ${readBack ?? "unreadable"})`);
   }
 
   const latestInstall = install(npm, "@openrig/acp@latest", inputs.version);
   record({ pkg: "acp", kind: "install-check", outcome: latestInstall.ok ? "ok" : "failed", detail: latestInstall.detail });
   if (!latestInstall.ok) return finish("stop-install", latestInstall.detail);
 
+  // Remove only this release's staging pointer, and say what actually happened: removed, not removed or unknown.
+  const tag = stageTag(inputs.version);
+  const cleanupProblems = [];
   for (const pkg of PACKAGES) {
-    const tags = await registry.distTags(pkg.name);
-    const current = tags[stageTag(inputs.version)];
+    let current;
+    try { current = (await registry.distTags(pkg.name))[tag]; }
+    catch (error) { cleanupProblems.push(`${pkg.name} ${tag} unreadable: ${error.message}`); continue; }
     if (current === undefined) continue;
     if (current !== inputs.version) {
-      record({ pkg: pkg.key, kind: "cleanup", outcome: "left", detail: `${stageTag(inputs.version)} points at ${current}` });
+      record({ pkg: pkg.key, kind: "cleanup", outcome: "left", detail: `${tag} points at ${current}` });
       continue;
     }
-    const result = npm.distTagRm(pkg.name, stageTag(inputs.version));
-    record({ pkg: pkg.key, kind: "cleanup", outcome: result.status === 0 ? "removed" : "failed", detail: `exit ${result.status}` });
+    const result = npm.distTagRm(pkg.name, tag);
+    let after;
+    try { after = (await registry.distTags(pkg.name))[tag]; } catch { after = "unreadable"; }
+    const outcome = after === undefined ? "removed" : after === inputs.version ? "not-removed" : after === "unreadable" ? "unknown" : "left";
+    record({ pkg: pkg.key, kind: "cleanup", outcome, detail: `exit ${result.status}, ${tag} now ${after ?? "absent"}` });
+    if (outcome === "not-removed" || outcome === "unknown") cleanupProblems.push(`${pkg.name} ${tag} ${outcome}`);
   }
+  if (cleanupProblems.length) return finish("unresolved", `staging tag cleanup: ${cleanupProblems.join("; ")}`);
 
   const changed = [];
   for (const pkg of PACKAGES) {
-    const after = await registry.distTags(pkg.name);
-    const ignore = new Set(["latest", stageTag(inputs.version)]);
-    for (const tag of new Set([...Object.keys(tagsBefore[pkg.key]), ...Object.keys(after)])) {
-      if (!ignore.has(tag) && tagsBefore[pkg.key][tag] !== after[tag]) changed.push(`${pkg.name} ${tag}: ${tagsBefore[pkg.key][tag]} -> ${after[tag]}`);
+    let after;
+    try { after = await registry.distTags(pkg.name); }
+    catch (error) { return finish("unresolved", `${pkg.name} dist-tags unreadable after the release: ${error.message}`); }
+    const ignore = new Set(["latest", tag]);
+    for (const name of new Set([...Object.keys(tagsBefore[pkg.key]), ...Object.keys(after)])) {
+      if (!ignore.has(name) && tagsBefore[pkg.key][name] !== after[name]) changed.push(`${pkg.name} ${name}: ${tagsBefore[pkg.key][name]} -> ${after[name]}`);
     }
   }
   if (changed.length) return finish("unexpected-tag-change", changed.join("; "));
   return finish("complete");
 }
 
+// The reserve job: before the publish job can start, durably note that this run may upload each package the
+// plan would upload. If the publish job is then killed, or its own record is lost, the next dispatch still sees
+// a possible attempt (unknown) instead of an empty history.
+export function reserveRun({ ledger, plan, inputs, now = () => new Date() }) {
+  const at = now().toISOString();
+  const reserved = [];
+  for (const pkg of PACKAGES) {
+    if (plan.packages?.[pkg.key]?.upload?.action !== "upload") continue;
+    (ledger.packages[pkg.key] ??= []).push({ at, run: inputs.run, pkg: pkg.key, kind: "reservation", outcome: "reserved" });
+    reserved.push(pkg.key);
+  }
+  ledger.runs.push({ run: inputs.run, at, outcome: "reserved", reserved, events: "pending" });
+  return reserved;
+}
+
+// The record job: the publish job's event file is either present (captured, up to its last persisted event) or
+// missing (the job never ran, or its runner was lost). Mark which, so a reservation is read correctly later.
+export function recordRun({ base, reserved, published, plan, inputs, now = () => new Date() }) {
+  const ledger = published ?? reserved ?? base;
+  const entry = ledger.runs.find((run) => run.run === inputs.run);
+  if (entry) {
+    if (published) entry.events = "captured";
+    else if (entry.events === "pending") { entry.events = "missing"; entry.outcome = "publish-events-missing"; }
+  } else {
+    ledger.runs.push({ run: inputs.run, at: now().toISOString(), events: "none",
+      outcome: plan?.complete ? "already-complete" : plan?.stops?.length ? "plan-stop" : "no-publish-run",
+      detail: plan?.stops?.join("; ") ?? "" });
+  }
+  return ledger;
+}
+
 // ---------- command line ----------
 
 function summary(lines) {
-  const text = `${lines.join("\n")}\n`;
+  const text = `${lines.filter(Boolean).join("\n")}\n`;
   process.stdout.write(text);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
 }
@@ -528,22 +635,24 @@ function output(key, value) {
 }
 
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
+const readJsonIf = (file) => (existsSync(file) ? readJson(file) : null);
+const writeJson = (file, value) => writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const [command] = argv;
   const dir = env.NPM_EXACT_DIR || "npm-exact";
   const inputs = readInputs(env);
+  const api = () => githubApi({ token: env.GH_TOKEN, repository: inputs.repository });
   if (command === "fetch-verify") {
-    const api = githubApi({ token: env.GH_TOKEN, repository: inputs.repository });
     const lines = [];
-    await fetchVerify({ inputs, api, outDir: dir, log: (line) => lines.push(`- ${line}`) });
+    await fetchVerify({ inputs, api: api(), outDir: dir, log: (line) => lines.push(`- ${line}`) });
     summary([`### Verified approved archives for ${inputs.version}`, ...lines]);
     return 0;
   }
   if (command === "plan") {
     const ledger = readJson(join(dir, "ledger.json"));
     const plan = await planRelease({ inputs, registry: registryClient(), ledger });
-    writeFileSync(join(dir, "plan.json"), `${JSON.stringify(plan, null, 2)}\n`);
+    writeJson(join(dir, "plan.json"), plan);
     output("needs_run", String(plan.needsRun));
     summary([`### Plan for ${inputs.version}`,
       ...Object.entries(plan.packages).map(([key, p]) =>
@@ -552,32 +661,48 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       plan.stops.length ? `- STOP: ${plan.stops.join("; ")}` : ""]);
     return plan.stops.length ? 1 : 0;
   }
-  if (command === "run") {
+  if (command === "reserve") {
     const ledger = readJson(join(dir, "ledger.json"));
+    const plan = readJson(join(dir, "plan.json"));
+    const reserved = reserveRun({ ledger, plan, inputs });
+    const name = `${ledgerPrefix(inputs.version)}${inputs.run}-reserve.json`;
+    await api().uploadAsset(inputs.stagingReleaseId, name, Buffer.from(`${JSON.stringify(ledger, null, 2)}\n`));
+    writeJson(join(dir, "ledger.reserved.json"), ledger);
+    summary([`### Reserved ${reserved.join(", ") || "no uploads"} for run ${inputs.run}: ${name}`]);
+    return 0;
+  }
+  if (command === "run") {
+    const ledger = readJson(join(dir, "ledger.reserved.json"));
+    // A re-run of failed jobs reuses an earlier attempt's artifacts. Refuse before any npm call: dispatch again
+    // (or re-run all jobs) so fetch-verify reads the current ledger.
+    if (!ledger.runs.some((run) => run.run === inputs.run && run.outcome === "reserved")) {
+      throw new ReleaseStop("rerun", `no reservation for run ${inputs.run}; re-run all jobs or dispatch again`);
+    }
+    const outFile = join(dir, "ledger.out.json");
     const result = await runRelease({
       inputs, registry: registryClient(), npm: npmRunner({ env }), ledger, archivesDir: dir,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       log: (line) => process.stdout.write(`${line}\n`),
+      persist: (current) => writeJson(outFile, current),
     });
-    writeFileSync(join(dir, "ledger.out.json"), `${JSON.stringify(result.ledger, null, 2)}\n`);
     summary([`### Publish run ${inputs.run}: ${result.outcome}`, result.detail ? `- ${result.detail}` : "",
       ...result.events.map((e) => `- ${e.pkg ?? ""} ${e.kind} ${e.outcome}${e.attempt ? ` (${e.attempt})` : ""}${e.detail ? `: ${e.detail}` : ""}`)]);
     return result.outcome === "complete" ? 0 : 1;
   }
   if (command === "record") {
-    const updated = join(dir, "ledger.out.json");
-    const ledger = existsSync(updated) ? readJson(updated) : readJson(join(dir, "ledger.json"));
-    const planned = existsSync(join(dir, "plan.json")) ? readJson(join(dir, "plan.json")) : null;
-    if (!existsSync(updated)) ledger.runs.push({ run: inputs.run, at: new Date().toISOString(),
-      outcome: planned?.complete ? "already-complete" : planned?.stops?.length ? "plan-stop" : "no-publish-run",
-      detail: planned?.stops?.join("; ") ?? "" });
-    const api = githubApi({ token: env.GH_TOKEN, repository: inputs.repository });
+    const ledger = recordRun({
+      base: readJson(join(dir, "ledger.json")),
+      reserved: readJsonIf(join(dir, "ledger.reserved.json")),
+      published: readJsonIf(join(dir, "ledger.out.json")),
+      plan: readJsonIf(join(dir, "plan.json")),
+      inputs,
+    });
     const name = `${ledgerPrefix(inputs.version)}${inputs.run}.json`;
-    await api.uploadAsset(inputs.stagingReleaseId, name, Buffer.from(`${JSON.stringify(ledger, null, 2)}\n`));
+    await api().uploadAsset(inputs.stagingReleaseId, name, Buffer.from(`${JSON.stringify(ledger, null, 2)}\n`));
     summary([`### Ledger recorded: ${name}`]);
     return 0;
   }
-  throw new ReleaseStop("usage", "command is fetch-verify, plan, run or record");
+  throw new ReleaseStop("usage", "command is fetch-verify, plan, reserve, run or record");
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

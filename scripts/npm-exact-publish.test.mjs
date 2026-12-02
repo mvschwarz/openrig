@@ -13,6 +13,7 @@ import YAML from "yaml";
 import {
   PACKAGES, classifyPublish, compareVersions, digests, emptyLedger, planRelease, planUpload, readInputs,
   readTarEntries, runRelease, stageTag, validateInputs, verifyArchive, verifyTag, fetchVerify, ReleaseStop,
+  uploadStatus, reserveRun, recordRun, main, NPM_CALL_MINUTES, MAX_OBSERVE_MINUTES,
 } from "./npm-exact-publish.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -87,23 +88,29 @@ function world({ cli = cliArchive(), acp = acpArchive(), tags = {}, served = {},
     return entry;
   };
   const tarballUrl = (name) => `https://registry.example/${name}/-/${V}.tgz`;
+  // Faults: `fail[name]` = number of version-document reads that throw; an entry's `partial` = "meta" or
+  // "tarball" serves the version document but not the rest.
+  const fail = {};
   const client = {
     async versionDoc(name, version) {
       calls.push(["read", name, "doc"]);
+      if (fail[name] > 0) { fail[name]--; throw new Error("registry returned 503"); }
       const entry = version === V ? observe(name) : null;
       return entry ? { dist: { integrity: digests(entry.buf).integrity, tarball: tarballUrl(name) } } : null;
     },
     async installMeta(name) {
       const entry = registry[name].versions[V];
-      return { versions: entry && entry.pendingPolls === 0 ? { [V]: { dist: { integrity: digests(entry.buf).integrity } } } : {} };
+      const listed = entry && entry.pendingPolls === 0 && entry.partial !== "meta";
+      return { versions: listed ? { [V]: { dist: { integrity: digests(entry.buf).integrity } } } : {} };
     },
     async distTags(name) { return { ...registry[name].tags }; },
     async tarball(url) {
       const name = url.includes("@openrig/cli") ? "@openrig/cli" : "@openrig/acp";
-      return registry[name].versions[V]?.buf ?? null;
+      const entry = registry[name].versions[V];
+      return entry && entry.partial !== "tarball" ? entry.buf : null;
     },
   };
-  const behaviour = { publish: {} };
+  const behaviour = { publish: {}, rm: {} };
   const npm = {
     publish(file, tag) {
       const name = file.includes("openrig-cli") ? "@openrig/cli" : "@openrig/acp";
@@ -115,10 +122,17 @@ function world({ cli = cliArchive(), acp = acpArchive(), tags = {}, served = {},
       registry[name].tags[tag] = V;
       if (mode === "lost") return { status: null, stdout: "", stderr: "", error: "ETIMEDOUT" };
       if (mode === "accept-never-serve") { registry[name].versions[V].pendingPolls = 1e9; }
+      if (mode === "killed") { registry[name].versions[V].pendingPolls = 1e9; throw new Error("runner lost after npm accepted the upload"); }
       return { status: 0, stdout: `+ ${name}@${V}`, stderr: "" };
     },
     distTagAdd(name, version, tag) { calls.push(["dist-tag-add", name, tag]); registry[name].tags[tag] = version; return { status: 0, stderr: "" }; },
-    distTagRm(name, tag) { calls.push(["dist-tag-rm", name, tag]); delete registry[name].tags[tag]; return { status: 0, stderr: "" }; },
+    distTagRm(name, tag) {
+      calls.push(["dist-tag-rm", name, tag]);
+      const mode = behaviour.rm[name] ?? "ok";
+      if (mode === "fail") return { status: 1, stderr: "npm error code E500" };
+      delete registry[name].tags[tag];
+      return mode === "lost" ? { status: null, stderr: "", error: "ETIMEDOUT" } : { status: 0, stderr: "" };
+    },
   };
   const archivesDir = mkdtempSync(join(tmpdir(), "npm-exact-test-"));
   writeFileSync(join(archivesDir, `openrig-cli-${V}.tgz`), cli);
@@ -136,12 +150,12 @@ function world({ cli = cliArchive(), acp = acpArchive(), tags = {}, served = {},
     const ok = acpServed && cliServed && acpVersion === V && cliVersion === V;
     return { ok, detail: `${spec}: acp ${acpVersion}, cli ${cliVersion}` };
   };
-  return { registry, client, npm, calls, behaviour, archivesDir, now, sleep, install, cli, acp, bytes };
+  return { registry, client, npm, calls, behaviour, fail, archivesDir, now, sleep, install, cli, acp, bytes };
 }
 
-const run = (w, inputs, ledger = emptyLedger(V)) => runRelease({
+const run = (w, inputs, ledger = emptyLedger(V), persist = () => {}) => runRelease({
   inputs, registry: w.client, npm: w.npm, ledger, archivesDir: w.archivesDir, sleep: w.sleep, now: w.now,
-  pollSeconds: 30, install: w.install,
+  pollSeconds: 30, install: w.install, persist,
 });
 const kinds = (calls, kind) => calls.filter((c) => c[0] === kind);
 
@@ -320,14 +334,17 @@ test("a lost publish response is pending, not absent: observed, and republished 
 
 test("a publish conflict means the version already exists: it is observed, not treated as absent", () => {
   assert.equal(classifyPublish({ status: 1, stderr: "npm error code E403 You cannot publish over the previously published versions" }), "conflict");
-  assert.equal(classifyPublish({ status: 1, stderr: "npm error code E401 Unauthorized" }), "refused");
+  assert.equal(classifyPublish({ status: 1, stderr: "npm error code E401\nnpm error 401 Unauthorized" }), "refused");
   assert.equal(classifyPublish({ status: 1, stderr: "npm error code EOTP" }), "refused");
   assert.equal(classifyPublish({ status: null, stderr: "", error: "ETIMEDOUT" }), "unknown");
   assert.equal(classifyPublish({ status: 1, stderr: "npm error code ECONNRESET" }), "unknown");
   assert.equal(classifyPublish({ status: 0 }), "accepted");
+  // Free text that merely mentions auth is ambiguous: it may have landed, so it is unknown, not refused.
+  assert.equal(classifyPublish({ status: 1, stderr: "npm error OIDC token exchange failed: socket hang up" }), "unknown");
+  assert.equal(classifyPublish({ status: 1, stderr: "something forbidden happened" }), "unknown");
   const ledger = emptyLedger(V);
   ledger.packages.cli.push({ kind: "upload", outcome: "conflict" });
-  assert.equal(planUpload({ key: "cli", observation: { state: "not-served" }, ledger, retryAfterUnknown: "cli" }).action, "observe");
+  assert.equal(planUpload({ key: "cli", observation: { state: "absent" }, ledger, retryAfterUnknown: "cli" }).action, "observe");
 });
 
 test("CLI-only completion: a rerun skips CLI and finishes ACP", async () => {
@@ -407,6 +424,123 @@ test("the staging tag is removed only while it points at this version", async ()
   assert.equal(result.ledger.packages.cli.find((e) => e.kind === "cleanup").outcome, "left");
 });
 
+// ---------- review r0: durability across interruption (F1) ----------
+
+test("a run killed after npm accepted the upload leaves a persisted intent; the next dispatch observes, never uploads as first", async () => {
+  const w = world();
+  w.behaviour.publish["@openrig/cli"] = ["killed"];
+  let persisted = null;
+  const ledger = emptyLedger(V);
+  reserveRun({ ledger, plan: { packages: { cli: { upload: { action: "upload" } }, acp: { upload: { action: "upload" } } } },
+    inputs: { run: "100-1" } });
+  await assert.rejects(run(w, inputsFor(w.cli, w.acp), ledger, (current) => { persisted = structuredClone(current); }), /runner lost/);
+  assert.equal(persisted.packages.cli.at(-1).kind, "upload-intent", "the intent was on disk before npm was called");
+  // The record job finds the event file (captured up to the kill); the registry still returns 404.
+  const recorded = recordRun({ base: emptyLedger(V), reserved: ledger, published: persisted, plan: null, inputs: { run: "100-1" } });
+  assert.equal(uploadStatus(recorded, "cli"), "unknown");
+  const plan = await planRelease({ inputs: inputsFor(w.cli, w.acp, { run: "101-1" }), registry: w.client, ledger: recorded });
+  assert.equal(plan.packages.cli.upload.action, "observe");
+  // ACP was reserved, but the captured event file shows its upload never started: that reservation is released.
+  assert.equal(uploadStatus(recorded, "acp"), null);
+  const again = await run(w, inputsFor(w.cli, w.acp, { run: "101-1" }), recorded);
+  assert.equal(again.outcome, "unresolved");
+  assert.equal(kinds(w.calls, "publish").length, 1, "no second upload without the explicit retry");
+});
+
+test("a lost publish-job event file leaves the reservation standing as a possible attempt", async () => {
+  const w = world();
+  const ledger = emptyLedger(V);
+  reserveRun({ ledger, plan: { packages: { cli: { upload: { action: "upload" } }, acp: { upload: { action: "none" } } } },
+    inputs: { run: "100-1" } });
+  // The runner was lost: no event file reached the record job.
+  const recorded = recordRun({ base: emptyLedger(V), reserved: structuredClone(ledger), published: null, plan: null, inputs: { run: "100-1" } });
+  assert.equal(recorded.runs.at(-1).events, "missing");
+  assert.equal(uploadStatus(recorded, "cli"), "unknown");
+  assert.equal(uploadStatus(recorded, "acp"), null, "ACP was never reserved");
+  const plan = await planRelease({ inputs: inputsFor(w.cli, w.acp, { run: "101-1" }), registry: w.client, ledger: recorded });
+  assert.equal(plan.packages.cli.upload.action, "observe");
+  // Only the deliberate retry may upload again, and it is recorded as one.
+  const retried = await run(w, inputsFor(w.cli, w.acp, { run: "102-1", retryAfterUnknown: "cli" }), recorded);
+  assert.equal(retried.ledger.packages.cli.find((e) => e.kind === "upload").attempt, "retry-after-unknown");
+});
+
+test("a re-run of failed jobs refuses before npm: its artifacts carry no reservation for the new attempt", async () => {
+  const cli = cliArchive(); const acp = acpArchive(); const i = inputsFor(cli, acp);
+  const dir = mkdtempSync(join(tmpdir(), "npm-exact-rerun-"));
+  const ledger = emptyLedger(V);
+  reserveRun({ ledger, plan: { packages: { cli: { upload: { action: "upload" } } } }, inputs: { run: "900-1" } });
+  writeFileSync(join(dir, "ledger.reserved.json"), JSON.stringify(ledger));
+  const env = { NPM_EXACT_DIR: dir, GITHUB_REPOSITORY: REPO, GITHUB_RUN_ID: "900", GITHUB_RUN_ATTEMPT: "2",
+    INPUT_VERSION: V, INPUT_COMMIT: COMMIT, INPUT_TREE: TREE, INPUT_EXPECTED_PREVIOUS_LATEST: PREV, INPUT_STAGING_RELEASE_ID: "777",
+    INPUT_CLI_ASSET_ID: "11", INPUT_CLI_SIZE: String(i.packages.cli.size), INPUT_CLI_SHA256: i.packages.cli.sha256, INPUT_CLI_INTEGRITY: i.packages.cli.integrity,
+    INPUT_ACP_ASSET_ID: "12", INPUT_ACP_SIZE: String(i.packages.acp.size), INPUT_ACP_SHA256: i.packages.acp.sha256, INPUT_ACP_INTEGRITY: i.packages.acp.integrity };
+  await assert.rejects(main(["run"], env), /no reservation for run 900-2/);
+});
+
+// ---------- review r0: unknown or partial registry state is pending, never permission (F2) ----------
+
+test("an unreadable registry before upload uploads nothing and ends unresolved", async () => {
+  const w = world();
+  w.fail["@openrig/cli"] = 1e9;
+  const result = await run(w, inputsFor(w.cli, w.acp));
+  assert.equal(result.outcome, "unresolved");
+  assert.match(result.detail, /registry state unknown/);
+  assert.equal(kinds(w.calls, "publish").length, 0);
+});
+
+test("a transient registry failure is waited out, then the known state decides", async () => {
+  const w = world();
+  w.fail["@openrig/cli"] = 2;
+  const result = await run(w, inputsFor(w.cli, w.acp));
+  assert.equal(result.outcome, "complete", result.detail);
+  assert.equal(kinds(w.calls, "publish").filter((c) => c[1] === "@openrig/cli").length, 1);
+});
+
+for (const partial of ["meta", "tarball"]) {
+  test(`a version document present with the ${partial === "meta" ? "install metadata missing" : "tarball 404"} and an empty ledger is pending, not absent`, async () => {
+    const w = world();
+    w.registry["@openrig/cli"].versions[V] = { buf: w.cli, pendingPolls: 0, partial };
+    const plan = await planRelease({ inputs: inputsFor(w.cli, w.acp), registry: w.client, ledger: emptyLedger(V) });
+    assert.equal(plan.packages.cli.upload.action, "observe");
+    const result = await run(w, inputsFor(w.cli, w.acp));
+    assert.equal(result.outcome, "unresolved");
+    assert.equal(kinds(w.calls, "publish").length, 0);
+    // Serving catches up: the next dispatch continues without uploading CLI.
+    delete w.registry["@openrig/cli"].versions[V].partial;
+    const next = await run(w, inputsFor(w.cli, w.acp, { run: "101-1" }), result.ledger);
+    assert.equal(next.outcome, "complete", next.detail);
+    assert.deepEqual(kinds(w.calls, "publish"), [["publish", "@openrig/acp", stageTag(V)]]);
+  });
+}
+
+// ---------- review r0: cleanup reports its real outcome (F3) ----------
+
+test("a staging-tag removal that did not take leaves the run unresolved", async () => {
+  const w = world();
+  w.behaviour.rm["@openrig/acp"] = "fail";
+  const result = await run(w, inputsFor(w.cli, w.acp));
+  assert.equal(result.outcome, "unresolved");
+  assert.match(result.detail, /@openrig\/acp stage-0\.7\.28 not-removed/);
+  assert.equal(result.ledger.packages.acp.find((e) => e.kind === "cleanup").outcome, "not-removed");
+});
+
+test("a lost removal response whose effect is confirmed by read-back completes", async () => {
+  const w = world();
+  w.behaviour.rm["@openrig/cli"] = "lost";
+  const result = await run(w, inputsFor(w.cli, w.acp));
+  assert.equal(result.outcome, "complete", result.detail);
+  assert.equal(result.ledger.packages.cli.find((e) => e.kind === "cleanup").outcome, "removed");
+});
+
+test("registry reads escape every slash in a scoped name", async () => {
+  const { registryClient } = await import("./npm-exact-publish.mjs");
+  const urls = [];
+  const client = registryClient({ registry: "https://r.example", fetchImpl: async (url) => { urls.push(url); return { status: 404, ok: false }; } });
+  await client.versionDoc("@openrig/cli", V);
+  await client.distTags("@openrig/cli");
+  assert.deepEqual(urls, [`https://r.example/@openrig%2fcli/${V}`, "https://r.example/-/package/@openrig%2fcli/dist-tags"]);
+});
+
 test("versions compare numerically and a prerelease sorts below its release", () => {
   assert.ok(compareVersions("0.7.10", "0.7.9") > 0);
   assert.ok(compareVersions("0.6.4-rc.1", "0.6.4") < 0);
@@ -443,4 +577,21 @@ test("only the publish job has npm identity; it is bound to the npm-publish envi
     }
   }
   assert.deepEqual(doc.jobs.plan.permissions, {});
+  // The reserve job writes the draft before npm identity exists, and publish cannot start without it.
+  assert.deepEqual(doc.jobs.reserve.permissions, { contents: "write" });
+  assert.deepEqual(doc.jobs.publish.needs, ["plan", "reserve"]);
+  assert.ok(doc.jobs.record.needs.includes("reserve") && doc.jobs.record.needs.includes("publish"));
+  // The publish job's cap covers its worst path: two observations plus eight capped npm calls
+  // (two uploads, two installs, two promotions, two cleanups).
+  const worst = 2 * MAX_OBSERVE_MINUTES + 8 * NPM_CALL_MINUTES;
+  assert.ok(doc.jobs.publish["timeout-minutes"] > worst, `publish timeout ${doc.jobs.publish["timeout-minutes"]} exceeds ${worst}`);
+  assert.match(doc.on.workflow_dispatch.inputs.observe_minutes.description, new RegExp(`1-${MAX_OBSERVE_MINUTES}`));
+});
+
+test("the current run's own reservation is not an earlier attempt", () => {
+  const ledger = emptyLedger(V);
+  reserveRun({ ledger, plan: { packages: { cli: { upload: { action: "upload" } } } }, inputs: { run: "100-1" } });
+  assert.equal(uploadStatus(ledger, "cli", "100-1"), null);
+  assert.equal(uploadStatus(ledger, "cli", "101-1"), "unknown");
+  assert.equal(planUpload({ key: "cli", observation: { state: "absent" }, ledger, retryAfterUnknown: "none", currentRun: "100-1" }).attempt, "first");
 });
