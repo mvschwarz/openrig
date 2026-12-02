@@ -1,4 +1,4 @@
-// Slice 18 — `--codex-home` and `--host` on the commands that move a Codex home: `rig auth status|list|switch` and
+// Slice 18 — `--codex-home` and `--host` on the commands that move a Codex home: `rig auth status|list|save|switch` and
 // `rig seat restart`. `--host` runs the same rig command on another registered machine over its SSH entry, as the
 // calling seat; only that argv goes out, and the remote command's own output and status come back.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -84,6 +84,46 @@ describe("rig auth --codex-home", () => {
   });
 });
 
+describe("rig auth save --codex-home (#3628)", () => {
+  const login = (dir: string) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "auth.json"), JSON.stringify({ auth_mode: "chatgpt" }), { mode: 0o600 });
+  };
+
+  it("saves the named home's active login there, naming the home and the user, and whether it replaced a profile", async () => {
+    const other = path.join(home, "seat-home");
+    login(other);
+    const first = await auth(["save", "codex-2", "--codex-home", other]);
+    expect(first.code).toBeUndefined();
+    expect(first.out).toContain(`codex_home: ${other}`);
+    expect(first.out).toContain(`user: ${os.userInfo().username}`);
+    expect(first.out).toContain("saved_profile: codex-2");
+    expect(first.out).toContain("replaced_profile: no");
+    expect(fs.readFileSync(path.join(other, "auth-profiles", "codex-2.json"), "utf8")).toBe(JSON.stringify({ auth_mode: "chatgpt" }));
+    // The default home (CODEX_HOME) is untouched.
+    expect(fs.existsSync(path.join(home, "default"))).toBe(false);
+    // Today's save replaces a profile of the same name, and now says so.
+    fs.writeFileSync(path.join(other, "auth.json"), JSON.stringify({ auth_mode: "apikey" }), { mode: 0o600 });
+    const again = await auth(["save", "codex-2", "--codex-home", other]);
+    expect(again.out).toContain("replaced_profile: yes");
+    expect(fs.readFileSync(path.join(other, "auth-profiles", "codex-2.json"), "utf8")).toBe(JSON.stringify({ auth_mode: "apikey" }));
+    expect(ran).toEqual([]);
+  });
+
+  it("a home whose login is kept in the keyring is named as such, and nothing is saved", async () => {
+    const keyring = path.join(home, "keyring-home");
+    fs.mkdirSync(keyring, { recursive: true });
+    fs.writeFileSync(path.join(keyring, "config.toml"), 'model = "o3"\ncli_auth_credentials_store = "keyring"\n');
+    const res = await auth(["save", "codex-2", "--codex-home", keyring]);
+    expect(res.code).toBe(1);
+    expect(res.err).toContain(`not_configured (no auth.json in ${keyring}, whose config.toml sets cli_auth_credentials_store = "keyring"`);
+    expect(fs.existsSync(path.join(keyring, "auth-profiles"))).toBe(false);
+    // A file-store home with no login is the plain reason, as before.
+    const plain = await auth(["save", "codex-2", "--codex-home", path.join(home, "empty")]);
+    expect(plain.err).toBe("rig auth: not_configured");
+  });
+});
+
 describe("rig auth --host", () => {
   it("runs the same switch on that machine's SSH entry, as this seat, with the exact home, and passes its output on", async () => {
     const res = await auth(["switch", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
@@ -100,6 +140,28 @@ describe("rig auth --host", () => {
       ["rig", "auth", "status", "--runtime", "codex"],
       ["rig", "auth", "list", "--runtime", "codex", "--codex-home", "/srv/codex"],
     ]);
+  });
+
+  it("save runs on that machine with the exact home, and passes its lines on; it needs the home", async () => {
+    reply = { ok: true, failedStep: "none", stdout: "codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: no\n", stderr: "", remoteExitCode: 0 };
+    const res = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
+    expect(ran).toEqual([{ host: "box-ssh", origin: ORIGIN, argv: ["rig", "auth", "save", "codex-2", "--runtime", "codex", "--codex-home", "/home/ubuntu/.codex"] }]);
+    expect(res.out).toBe("codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: no");
+    expect(res.err).toBe("[via host=box-ssh (box.local)]");
+    expect(res.code).toBeUndefined();
+    ran = [];
+    const unnamed = await auth(["save", "codex-2", "--host", "box-ssh"]);
+    expect(unnamed.code).toBe(1);
+    expect(unnamed.err).toContain("save --host needs --codex-home");
+    expect(ran).toEqual([]);
+  });
+
+  it("a lost connection during a save is an unknown outcome, with the list to check", async () => {
+    reply = { ok: false, failedStep: "ssh-unreachable", sshStderr: "Connection to box.local closed by remote host." };
+    const lost = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
+    expect(lost.code).toBe(1);
+    expect(lost.err).toContain("remote-outcome-unknown: the connection to host=box-ssh (box.local) failed or dropped, so whether rig auth save ran there is unknown");
+    expect(lost.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home /home/ubuntu/.codex");
   });
 
   it("refuses a remote switch that doesn't name the home, and runs nothing", async () => {

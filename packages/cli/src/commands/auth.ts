@@ -3,6 +3,7 @@
 // per conventions/cli-read-command-grammar. Every line printed here is built ONLY from the structured,
 // non-secret result fields of the secret-safe lib — a token value can never reach stdout/stderr.
 import { Command } from "commander";
+import { userInfo } from "node:os";
 import {
   resolveCodexHome,
   authStatus,
@@ -30,6 +31,11 @@ export interface AuthCommandDeps {
   now?: () => string;
   /** `--host`: the host registry and the SSH runner (tests inject both). */
   host?: RunOnHostDeps;
+}
+
+/** The OS account this command runs as: with --host, the host entry's user on that machine. */
+function accountName(): string {
+  try { return userInfo().username; } catch { return "unknown"; }
 }
 
 function fail(reason: string): void {
@@ -62,8 +68,9 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
     const home = opts.codexHome ? ["--codex-home", opts.codexHome] : [];
     await runOnSshHost(opts.host!, `auth ${verb}`, ["auth", verb, ...args, "--runtime", opts.runtime, ...home], {
       origin,
-      // A switch changes that home; status and list only read.
+      // A switch or a save changes that home; status and list only read.
       ...(verb === "switch" ? { changes: { check: `rig auth status --host ${opts.host} --codex-home ${opts.codexHome} (a switch copies the same saved profile again if repeated)` } } : {}),
+      ...(verb === "save" ? { changes: { check: `rig auth list --host ${opts.host} --codex-home ${opts.codexHome} (a save copies the home's active login again if repeated)` } } : {}),
     }, depsOverride?.host);
   };
 
@@ -94,13 +101,31 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
       for (const name of authList(paths(opts.codexHome))) console.log(name);
     });
 
-  withRuntime(auth.command("save <profile>"))
+  withHome(withRuntime(auth.command("save <profile>")))
     .description("Snapshot the active auth state into a named profile (file copy; contents never echoed).")
-    .action((profile: string, opts: { runtime: string }) => {
+    .addHelpText("after", `
+It copies the home's active login (auth.json) as it is now. It replaces a profile of the same name, and says so
+(replaced_profile). It starts no sign-in, activates nothing and restarts no seat: rig auth switch activates a profile.
+A home whose config.toml keeps the login in the OS keyring (cli_auth_credentials_store) has no auth.json to save.
+
+With --host, the save runs on that machine, over its SSH entry, as the entry's user, and saves that machine's login there;
+name the home with --codex-home (rig auth status --host <id> shows the home it would use). Only the command and its
+output cross the connection; the login stays on that machine.`)
+    .action(async (profile: string, opts: HomeOpts) => {
       if (!ensureRuntime(opts.runtime)) return;
-      const r = authSave(paths(), profile);
-      if (!r.ok) return fail(r.reason);
+      if (opts.host && !opts.codexHome) {
+        return fail(`save --host needs --codex-home: name the home on ${opts.host} (rig auth status --host ${opts.host} shows the home it would use)`);
+      }
+      if (opts.host) return onHost("save", [profile], opts);
+      const home = paths(opts.codexHome);
+      const r = authSave(home, profile);
+      if (!r.ok) {
+        return fail(r.store ? `${r.reason} (no auth.json in ${home.codexHome}, whose config.toml sets cli_auth_credentials_store = "${r.store}": Codex may keep this login in the OS keyring, which rig auth doesn't read)` : r.reason);
+      }
+      console.log(`codex_home: ${home.codexHome}`);
+      console.log(`user: ${accountName()}`);
       console.log(`saved_profile: ${r.name}`);
+      console.log(`replaced_profile: ${r.replaced ? "yes" : "no"}`);
       console.log(`profile_path: ${r.path}`);
       console.log(`profile_mode: ${r.mode}`);
     });
