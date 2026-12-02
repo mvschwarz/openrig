@@ -145,12 +145,8 @@ export async function exitPaneRuntime(tmux: RuntimeExitTmux, input: RuntimeExitI
   const pin = input.pin;
   // Why the check before an agent effect didn't hold: its process (another one now, or unreadable), its terminal
   // positively another (which also sets `pin.changed`), or its terminal unreadable. The effect goes only on none.
-  const check = async (pane: string): Promise<CheckFailure | null> => {
-    if (!await stillThatProcess(tmux, read, runtime, observed, pane)) return "process";
-    if (!pin) return null;
-    const reading = await pin.read(pane);
-    return reading === "same" ? null : reading === "changed" ? "terminal_changed" : "terminal_unread";
-  };
+  const check = (pane: string): Promise<CheckFailure | null> =>
+    checkBeforeEffect(pane, (at) => stillThatProcess(tmux, read, runtime, observed, at), pin);
   // The last signal's check, read through a call: it is set inside the adapter's callback.
   let failure: CheckFailure | null = null;
   const lastFailure = (): CheckFailure | null => failure;
@@ -224,14 +220,11 @@ export async function signalChecked(tmux: Pick<TmuxAdapter, "signalPaneRuntime">
   pin: TerminalPin | null | undefined, still: (pane: string) => Promise<boolean>): Promise<{ ok: true } | { ok: false; why: "process" | "terminal_changed" | "terminal_unread"; message: string }> {
   if (pin === null) return { ok: false, why: "terminal_unread", message: "the pane's terminal (its tmux session and server) couldn't be read" };
   // Set inside the adapter's callback: why its check didn't hold.
-  const refused: { why: "process" | "terminal_changed" | "terminal_unread" } = { why: "process" };
+  const refused: { why: CheckFailure } = { why: "process" };
   const result = await tmux.signalPaneRuntime(inputTarget, pid, signal, async (pane) => {
-    if (!await still(pane)) { refused.why = "process"; return false; }
-    if (!pin) return true;
-    const reading = await pin.read(pane);
-    if (reading === "same") return true;
-    refused.why = reading === "changed" ? "terminal_changed" : "terminal_unread";
-    return false;
+    const failure = await checkBeforeEffect(pane, still, pin);
+    if (failure) refused.why = failure;
+    return failure === null;
   });
   if (result.ok) return { ok: true };
   const why = refused.why;
@@ -241,6 +234,16 @@ export async function signalChecked(tmux: Pick<TmuxAdapter, "signalPaneRuntime">
 
 /** Why the check before an agent effect didn't hold. */
 type CheckFailure = "process" | "terminal_changed" | "terminal_unread";
+
+/** The check before an agent effect, shared by exitPaneRuntime and signalChecked: its process first (another one now,
+ *  or unreadable), then its terminal against the pin (positively another, which also sets `pin.changed`, or unreadable).
+ *  No pin checks the process alone. Null: the effect may go. */
+async function checkBeforeEffect(pane: string, stillProcess: (pane: string) => Promise<boolean>, pin: TerminalPin | undefined): Promise<CheckFailure | null> {
+  if (!await stillProcess(pane)) return "process";
+  if (!pin) return null;
+  const reading = await pin.read(pane);
+  return reading === "same" ? null : reading === "changed" ? "terminal_changed" : "terminal_unread";
+}
 
 /** A message as a clause: without its closing full stop. */
 function sentence(message: string): string {
