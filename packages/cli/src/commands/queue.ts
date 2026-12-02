@@ -781,7 +781,8 @@ interface QueueHostTarget {
   /** #3269: the selected daemon's host id, the sender that daemon relays creates as: a remote answers or refuses a by-id
    *  request for this sender's own item that it keeps under another id. */
   sender?: string;
-  /** #3269: the selected daemon reports no host id: the remote refuses a write to an id that items arrived under. */
+  /** #3269: the selected daemon reports no host id, or it can't be read: the remote writes the row under the id and
+   *  names the other items that arrived under it. */
   senderUnknown?: true;
 }
 
@@ -810,12 +811,6 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
     return { error: "unknown_host", message: `--host ${remote}: no such host in this CLI's host registry (see rig host list).${unused ? ` ${unused}` : ""}` };
   }
   if (match.host.transport !== "http") return { error: "host_not_http", message: `--host ${remote}: its registry entry is SSH, not a daemon URL; queue verbs need an http host.` };
-  // #3269: a write names its sender, so the remote refuses it when this sender's item with that id is another row there.
-  // Without the selected daemon's host id that check can't run, and the write could change another sender's row: it is
-  // not sent. (A daemon that reports no host id relays no sender, so nothing there is keyed by it.)
-  if (write && sender === undefined) {
-    return { error: "sender_unreadable", message: `--host ${remote}: this CLI couldn't read the selected daemon's host id, so ${remote} can't check whether this sender's item with this ID is another row there. Nothing was sent; retry once the daemon answers.` };
-  }
   const bearer = resolveRemoteBearer(match.host);
   if (!bearer.ok) return { error: "host_bearer_unavailable", message: `--host ${remote}: ${bearer.error}` };
   const client = remoteDaemonClient(deps.clientFactory, match.host.url, await resolveOriginSelfHostId(deps.lifecycleDeps));
@@ -825,10 +820,32 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
     options: { ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
     remote,
     entry: match.host.id,
-    // A client that marks its origin unknown, or names no seat, sends creates whose sender the remote couldn't record:
-    // its writes say so too, so the remote never takes one of its rows as proven.
-    ...(typeof sender === "string" && sender && !unprovenClient ? { sender } : sender === null || unprovenClient ? { senderUnknown: true as const } : {}),
+    // #3269: a by-id request names its sender, so the remote finds this sender's item when it holds it under another id.
+    // A client that marks its origin unknown, or names no seat, sends creates whose sender the remote couldn't record, and
+    // a daemon whose host id is missing or can't be read (a busy daemon's status read can time out) names none: these
+    // say the sender is unknown, so the remote decides on the items it has and never takes one of its rows as proven.
+    ...(typeof sender === "string" && sender && !unprovenClient ? { sender } : { senderUnknown: true as const }),
   };
+}
+
+/** The row a by-id write reached (#3269): the id sent, unless the write named its sender and the answer says it went to
+ *  that sender's item under another id there (its `senderQitemId` is the id sent). Any other answer keeps the id sent. */
+function writtenQitemId(target: QueueHostTarget, data: unknown, qitemId: string): string {
+  const answer = data as { qitemId?: unknown; senderQitemId?: unknown } | null;
+  return target.sender !== undefined && answer?.senderQitemId === qitemId && typeof answer.qitemId === "string" && answer.qitemId
+    ? answer.qitemId : qitemId;
+}
+
+/** #3269: a by-id write's answer says on stderr when it went to this sender's item under another id, or when other items
+ *  arrived under the id it wrote. */
+function emitByIdWriteNotes(data: unknown): void {
+  const advisories = (data as { advisories?: unknown } | null)?.advisories;
+  if (!Array.isArray(advisories)) return;
+  for (const advisory of advisories as Array<{ code?: unknown; message?: unknown }>) {
+    if ((advisory?.code === "qitem_id_reassigned" || advisory?.code === "other_items_under_id") && typeof advisory.message === "string") {
+      console.error(`Note: ${advisory.message}`);
+    }
+  }
 }
 
 /** The ` --host <id>` a printed follow-up command needs to reach the same row again. */
@@ -1067,10 +1084,12 @@ async function readQueueTransitionCursor(
   client: Pick<DaemonClient, "get">,
   qitemId: string,
   options: { headers?: Record<string, string>; timeoutMs?: number },
+  /** #3269: the sender query of a --host write, so the cursor is read from the item that write reaches. */
+  query = "",
 ): Promise<{ ok: true; latestTransitionId: number } | { ok: false; detail: string }> {
   let response: DaemonResponse<unknown>;
   try {
-    response = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/transitions`, options);
+    response = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/transitions${query}`, options);
   } catch (error) {
     return { ok: false, detail: `canonical transition preflight did not answer: ${(error as Error).message}` };
   }
@@ -2234,16 +2253,19 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
         let floorUnknown: string | undefined;
         if (typeof requested.transitionNote === "string" && requested.transitionNote.trim().length > 0) {
           // The cursor proves the note is new afterwards. Without it the write still goes; the receipt says what's unproven.
-          const cursor = await readQueueTransitionCursor(target.client, qitemId, target.options);
+          const cursor = await readQueueTransitionCursor(target.client, qitemId, target.options, senderQuery(target));
           if (cursor.ok) transitionFloor = cursor.latestTransitionId;
           else floorUnknown = cursor.detail;
         }
         const res = await target.client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/update${senderQuery(target)}`, requested, target.options);
         if (res.status < 400) {
+          // #3269: this sender's item can be under another id on that host; the write answers with the row it reached.
+          const writtenId = writtenQitemId(target, res.data, qitemId);
+          emitByIdWriteNotes(res.data);
           const actors = await updateActors(target.client, requested.actorSession);
-          const verified = await readBackQueueUpdate(target.client, qitemId, requested, target.options, transitionFloor, floorUnknown, actors);
+          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors);
           if (!verified.ok) {
-            emitQueueUpdateReadBackFailure(qitemId, verified.detail, opts.json ?? false, verified.noteUnproven);
+            emitQueueUpdateReadBackFailure(writtenId, verified.detail, opts.json ?? false, verified.noteUnproven);
             return;
           }
           // The canonical row's fields win; the write's own advisories (a park with no wake) come only with its response.
@@ -2251,8 +2273,9 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // naming the registry entry, which send --host and create --host resolve as this update did (a learned self-id
           // routes queue verbs only; send reads the registry alone).
           const advisories = (res.data as { advisories?: unknown } | null)?.advisories;
-          const row = Array.isArray(advisories) ? noteAdvisoriesForHost({ ...verified.row, advisories }, target.entry ?? target.remote) : verified.row;
-          await printQueueItemResult(target.client, qitemId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
+          const sentAs = writtenId !== qitemId ? { senderQitemId: qitemId } : {};
+          const row = Array.isArray(advisories) ? noteAdvisoriesForHost({ ...verified.row, ...sentAs, advisories }, target.entry ?? target.remote) : { ...verified.row, ...sentAs };
+          await printQueueItemResult(target.client, writtenId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           return;
         }
         await printQueueItemResult(target.client, qitemId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
@@ -2368,7 +2391,18 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           wakeAfterSeconds: opts.wakeAfter,
           transitionNote,
         }, target.options);
-        await printQueueItemResult(target.client, qitemId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "block" }), target.remote);
+        let writtenId = qitemId;
+        if (res.status < 400) {
+          writtenId = writtenQitemId(target, res.data, qitemId);
+          // #3269: an answer naming another row, not shown to be this sender's item there, doesn't confirm this block.
+          const answered = (res.data as { qitemId?: unknown } | null)?.qitemId;
+          if (typeof answered === "string" && answered !== writtenId) {
+            emitQueueUpdateReadBackFailure(qitemId, `the answer names row ${answered}, not ${qitemId}, and doesn't show that it is this sender's item`, opts.json ?? false);
+            return;
+          }
+          emitByIdWriteNotes(res.data);
+        }
+        await printQueueItemResult(target.client, writtenId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "block" }), target.remote);
       }, remoteHostOf(opts.host) !== undefined, remoteHostOf(opts.host));
     });
 
@@ -2786,7 +2820,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         const client = target.client;
-        const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/transitions`, target.options);
+        // #3269: with --host, this sender's item, under another id there when it was moved (the item update --host writes).
+        const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/transitions${senderQuery(target)}`, target.options);
         // Slice 15 P3: with output.compact on, the recent story; the notice goes to stderr so it stays
         // visible when the array is piped through jq.
         if (!opts.full && res.status < 400 && Array.isArray(res.data) && compactOutputEnabled()) {

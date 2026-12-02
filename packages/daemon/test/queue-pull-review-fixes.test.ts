@@ -39,8 +39,7 @@ const LAPTOP_REGISTRY: HostRegistry = {
 
 interface Side { db: Database.Database; repo: QueueRepository; app: Hono; fetchSpy: ReturnType<typeof vi.fn> }
 
-function makeSide(registry: HostRegistry, bindings: Record<string, { hostId: string; observedUrl?: string }> = {}): Side {
-  const db = new Database(":memory:");
+function makeSide(registry: HostRegistry, bindings: Record<string, { hostId: string; observedUrl?: string }> = {}, db = new Database(":memory:")): Side {
   migrate(db, ALL_MIGRATIONS);
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
@@ -684,7 +683,8 @@ describe("one item across push and pull: identity is the sending daemon and its 
         expect((await get("/api/queue/by-sender/qitem-rb-1")).status).toBe(400);
       });
 
-      it("show with the sender names its own item; update with the sender is refused and names it, nothing changed", async () => {
+      // Maintainer review 7331158220, item 4: a proven sender whose item moved reaches it, and the answer names the id used.
+      it("show with the sender names its own item; update with the sender writes that item and names the id used", async () => {
         const second = await reassigned("qitem-rb-2");
         const shown = await (await get("/api/queue/qitem-rb-2?sender=host-elsewhere")).json() as { qitemId: string; senderLocalQitemId?: string; advisories?: Array<{ code: string }> };
         expect(shown).toMatchObject({ qitemId: "qitem-rb-2", senderLocalQitemId: second });
@@ -692,17 +692,35 @@ describe("one item across push and pull: identity is the sending daemon and its 
         const before = laptop.repo.getById("qitem-rb-2");
         const update = await as("host-laptop", () => laptop.app.request("/api/queue/qitem-rb-2/update?sender=host-elsewhere", {
           method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
-          body: JSON.stringify({ actorSession: "dev@rig-b", state: "done", closureReason: "no-follow-on" }),
+          body: JSON.stringify({ actorSession: "dev@rig-b", state: "done", closureReason: "no-follow-on", transitionNote: "done by its sender" }),
         }, LOCAL));
-        expect(update.status).toBe(409);
-        expect(await update.json()).toMatchObject({ error: "qitem_id_reassigned", localQitemId: second });
+        expect(update.status).toBe(200);
+        expect(await update.json()).toMatchObject({ qitemId: second, senderQitemId: "qitem-rb-2", state: "done",
+          advisories: [expect.objectContaining({ code: "qitem_id_reassigned", localQitemId: second })] });
         expect(laptop.repo.getById("qitem-rb-2")).toEqual(before);
+        // Its transitions, read with the sender, are that item's.
+        const transitions = await (await get("/api/queue/qitem-rb-2/transitions?sender=host-elsewhere")).json() as Array<{ qitemId: string; transitionNote: string | null }>;
+        expect(transitions.every((t) => t.qitemId === second)).toBe(true);
+        expect(transitions.map((t) => t.transitionNote)).toContain("done by its sender");
         // The first sender's own row takes its update.
         const own = await as("host-laptop", () => laptop.app.request("/api/queue/qitem-rb-2/update?sender=host-sender", {
           method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
           body: JSON.stringify({ actorSession: "dev@rig-b", transitionNote: "seen" }),
         }, LOCAL));
         expect(own.status).toBe(200);
+      });
+
+      it("a sender whose moved item is gone here: its write is not found, naming that item; the row under the id is unchanged", async () => {
+        const second = await reassigned("qitem-rb-6");
+        await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: second, action: "delete" }] } });
+        const before = laptop.repo.getById("qitem-rb-6");
+        const update = await as("host-laptop", () => laptop.app.request("/api/queue/qitem-rb-6/update?sender=host-elsewhere", {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
+          body: JSON.stringify({ actorSession: "dev@rig-b", state: "done", closureReason: "no-follow-on" }),
+        }, LOCAL));
+        expect(update.status).toBe(404);
+        expect(await update.json()).toMatchObject({ error: "qitem_not_found", localQitemId: second });
+        expect(laptop.repo.getById("qitem-rb-6")).toEqual(before);
       });
 
       it("a lineage id from that sender maps to its own item; a reply to its item erased here is delivered without the link, named", async () => {
@@ -743,7 +761,8 @@ describe("one item across push and pull: identity is the sending daemon and its 
         await arrivedBeside(await push("qitem-rb-5", {}, "host-elsewhere"), "qitem-rb-5", "qitem_id_reassigned");
         const unknown = await push("qitem-rb-5", {}, null);
         expect(unknown.status).toBe(409);
-        expect(await unknown.json()).toMatchObject({ error: "qitem_erased", message: expect.stringContaining("erased id, unknown origin") });
+        // The origin is known; only this create's sender isn't (maintainer review 7331158220, optional text fix).
+        expect(await unknown.json()).toMatchObject({ error: "qitem_erased", message: expect.stringContaining("(erased work from host-sender); this create's sender is unknown") });
         expect(rows()).toBe(1);
       });
     });
@@ -797,18 +816,26 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(laptop.repo.getById("qitem-amb-1")).toEqual(before);
     });
 
-    it("an update from a caller whose sender reports no host id is refused when items arrived under that id elsewhere", async () => {
+    // Maintainer review 7331158220, item 4: an unproven caller writes the row under the id, as main does, and is told of
+    // the other items that arrived under it.
+    it("an update from a caller whose sender reports no host id writes the row under the id and names the other items", async () => {
       expect((await push("qitem-su-1")).status).toBe(201);
       const moved = ((await (await push("qitem-su-1", {}, null)).json()) as { qitemId: string }).qitemId;
       const update = (id: string) => as("host-laptop", () => laptop.app.request(`/api/queue/${id}/update?senderUnknown=1`, {
         method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
         body: JSON.stringify({ actorSession: "dev@rig-b", transitionNote: "seen" }),
       }, LOCAL));
-      const refused = await update("qitem-su-1");
-      expect(refused.status).toBe(409);
-      expect(await refused.json()).toMatchObject({ error: "qitem_id_ambiguous", localQitemIds: ["qitem-su-1", moved] });
-      // An id no item arrived under elsewhere is unambiguous.
-      expect((await update(moved)).status).toBe(200);
+      const written = await update("qitem-su-1");
+      expect(written.status).toBe(200);
+      const json = await written.json() as { qitemId: string; senderQitemId?: string; advisories?: Array<{ code: string; localQitemIds?: string[] }> };
+      expect(json.qitemId).toBe("qitem-su-1");
+      expect(json.senderQitemId).toBeUndefined();
+      expect(json.advisories).toContainEqual(expect.objectContaining({ code: "other_items_under_id", localQitemIds: [moved] }));
+      expect(laptop.repo.listTransitions("qitem-su-1").map((t) => t.transitionNote)).toContain("seen");
+      // An id no item arrived under elsewhere names nothing else.
+      const plain = await update(moved);
+      expect(plain.status).toBe(200);
+      expect(((await plain.json()) as { advisories?: unknown[] }).advisories ?? []).toEqual([]);
     });
 
     it("a create over a loopback tunnel whose session names another host is never this host's own create", async () => {
@@ -820,9 +847,9 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(rows()).toBe(2);
     });
 
-    // #3269 (advisor-lead, round 4): a by-id write goes to an item only on proof that it is the caller's own, with no
-    // other candidate: an item of unknown origin under the id may be the caller's own create, sent without a sender.
-    it("a by-id write is refused, naming every candidate, while an item of unknown origin arrived under the id; even its holder's", async () => {
+    // Maintainer review 7331158220, item 4: an item of unknown origin under the id refuses no write. The holder writes its
+    // own row; any other caller writes the row under the id, as main does; each answer names the other item.
+    it("a by-id write goes ahead while an item of unknown origin arrived under the id, naming it; the holder's included", async () => {
       expect((await push("qitem-wb-1")).status).toBe(201);
       // The same host's later create under the id, marked origin-unknown: moved, with no sender recorded.
       const moved = ((await (await push("qitem-wb-1", { body: "later work" }, null)).json()) as { qitemId: string }).qitemId;
@@ -830,13 +857,25 @@ describe("one item across push and pull: identity is the sending daemon and its 
         method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
         body: JSON.stringify({ actorSession: "dev@rig-b", state: "done", closureReason: "no-follow-on" }),
       }, LOCAL));
-      const before = laptop.repo.getById("qitem-wb-1");
-      for (const query of ["sender=host-elsewhere", "sender=host-sender", "senderUnknown=1"]) {
-        const refused = await update(query);
-        expect(refused.status).toBe(409);
-        expect(((await refused.json()) as { localQitemIds: string[] }).localQitemIds.sort()).toEqual(["qitem-wb-1", moved].sort());
+      const holder = await update("sender=host-sender");
+      expect(holder.status).toBe(200);
+      expect(await holder.json()).toMatchObject({ qitemId: "qitem-wb-1", state: "done",
+        advisories: [expect.objectContaining({ code: "other_items_under_id", localQitemIds: [moved], message: expect.stringContaining("host-sender's own") })] });
+      for (const query of ["sender=host-elsewhere", "senderUnknown=1"]) {
+        const res = await as("host-laptop", () => laptop.app.request(`/api/queue/qitem-wb-1/update?${query}`, {
+          method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": "dev@rig-b" },
+          body: JSON.stringify({ actorSession: "dev@rig-b", transitionNote: `seen by ${query}` }),
+        }, LOCAL));
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ qitemId: "qitem-wb-1",
+          advisories: [expect.objectContaining({ code: "other_items_under_id", localQitemIds: [moved] })] });
       }
-      expect(laptop.repo.getById("qitem-wb-1")).toEqual(before);
+      // Each note is on the row under the id, and the other item is untouched.
+      const notes = (id: string) => laptop.repo.listTransitions(id).map((t) => t.transitionNote);
+      expect(notes("qitem-wb-1")).toEqual(expect.arrayContaining(["seen by sender=host-elsewhere", "seen by senderUnknown=1"]));
+      expect(notes(moved)).not.toContain("seen by sender=host-elsewhere");
+      expect(notes(moved)).not.toContain("seen by senderUnknown=1");
+      expect(laptop.repo.getById(moved)?.state).toBe("pending");
     });
 
     it("a by-id write from a sender with no item under the id goes ahead when nothing arrived under it, as on main", async () => {
@@ -1547,6 +1586,87 @@ describe("an erased-id marker's origin", () => {
     }
   });
 
+  // Maintainer review 7331158220, item 1: a selected row that another erasure deletes before its batch.
+  describe("a row deleted by another erasure after selection, before its batch", () => {
+    const pullFrom = (side: Side, remoteId: string, senderHostId: string) => {
+      const payload = payloadFor({ ...BASE, sourceSession: `orch@rig-a@${senderHostId}`, qitemId: remoteId });
+      return as("host-laptop", () => side.app.request("/api/queue/pull/accept", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ entry: "dell", senderHostId, item: { qitemId: remoteId, digest: pullPayloadDigest(payload), payload } }),
+      }, LOCAL));
+    };
+    // The run yields after each events window (an unrelated event makes one); with a window of 1, this lands after
+    // selection and before the batches.
+    const runWithGoneRow = async (id: string, keptMarker: { origin: string | null } | null, ledgerPath: string) => {
+      laptop.db.prepare("INSERT INTO events (type, payload) VALUES ('test.unrelated', '{}')").run();
+      const run = as("host-laptop", () => eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), ledgerPath, eventsWindow: 1,
+        scope: { kind: "ids", entries: [{ qitemId: id, action: "delete" as const }] } }));
+      await new Promise((resolve) => setImmediate(resolve));
+      laptop.db.prepare("DELETE FROM queue_transitions WHERE qitem_id = ?").run(id);
+      laptop.db.prepare("DELETE FROM queue_items WHERE qitem_id = ?").run(id);
+      laptop.db.prepare("DELETE FROM queue_item_origins WHERE qitem_id = ?").run(id);
+      if (keptMarker) laptop.db.prepare("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id) VALUES (?, '2026-12-01T00:00:00Z', 'other erasure', ?)").run(id, keptMarker.origin);
+      return run;
+    };
+    const ledgerLines = (ledgerPath: string) => readFileSync(ledgerPath, "utf-8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    const replay = async (db: Database.Database, lines: Array<Record<string, unknown>>) => {
+      const entries = lines.filter((l) => typeof l.qitemId === "string").map((l) => ({ qitemId: l.qitemId as string, action: "delete" as const,
+        batch: l.batch as string, record: "queue-row" as const, ...("originHostId" in l ? { originHostId: l.originHostId as string | null } : {}) }));
+      const commits = lines.filter((l) => l.qitemId === undefined).map((l) => ({ batch: l.batch as string, committed: l.committed as boolean }));
+      return as("host-laptop", () => eraseQueue(db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries, commits } }));
+    };
+
+    it("its ledger line records the origin of the marker kept, so after a replay another known sender's pull still arrives", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "origin-gone-"));
+      try {
+        const ledgerPath = join(dir, "ledger.jsonl");
+        await row("qitem-g1");
+        recordItemOrigin(laptop.db, "qitem-g1", "host-a", null);
+        const backup = laptop.db.serialize();
+        const report = await runWithGoneRow("qitem-g1", { origin: "host-a" }, ledgerPath);
+        expect(report.error).toBeUndefined();
+        expect(report.alreadyAbsent).toEqual(["qitem-g1"]);
+        expect(origin(laptop.db, "qitem-g1")).toBe("host-a");
+        const lines = ledgerLines(ledgerPath);
+        expect(lines.filter((l) => l.qitemId === "qitem-g1").map((l) => l.originHostId)).toEqual([origin(laptop.db, "qitem-g1")]);
+        const restored = makeSide(LAPTOP_REGISTRY, {}, new Database(backup));
+        try {
+          expect((await replay(restored.db, lines)).error).toBeUndefined();
+          expect(origin(restored.db, "qitem-g1")).toBe("host-a");
+          // Sender B's item with this id is its own work and arrives; sender A's is held.
+          const other = await pullFrom(restored, "qitem-g1", "host-b");
+          expect(other.status).toBeLessThan(300);
+          expect((await pullFrom(restored, "qitem-g1", "host-a")).status).toBe(409);
+        } finally {
+          restored.db.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("with no marker kept, the line records the origin of the marker it writes; a kept marker with no origin stays NULL", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "origin-gone-"));
+      try {
+        await row("qitem-g2");
+        recordItemOrigin(laptop.db, "qitem-g2", "host-a", null);
+        const none = join(dir, "none.jsonl");
+        await runWithGoneRow("qitem-g2", null, none);
+        // The row's origin went with it, so the marker written for the id has none, and so does its line.
+        expect(origin(laptop.db, "qitem-g2")).toBeNull();
+        expect(ledgerLines(none).filter((l) => l.qitemId === "qitem-g2").map((l) => l.originHostId)).toEqual([null]);
+        await row("qitem-g3");
+        recordItemOrigin(laptop.db, "qitem-g3", "host-a", null);
+        const unknown = join(dir, "unknown.jsonl");
+        await runWithGoneRow("qitem-g3", { origin: null }, unknown);
+        expect(origin(laptop.db, "qitem-g3")).toBeNull();
+        expect(ledgerLines(unknown).filter((l) => l.qitemId === "qitem-g3").map((l) => l.originHostId)).toEqual([null]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("goes in the ledger line, so a replay after a restore writes the same marker; a line from before origins reads as NULL", async () => {
     const dir = mkdtempSync(join(tmpdir(), "origin-ledger-"));
     try {
@@ -1616,7 +1736,7 @@ describe("an erased-id marker's origin", () => {
       expect((await pull("qitem-p2", "host-a")).status).toBe(409);
       const unknown = await pull("qitem-p2", null);
       expect(unknown.status).toBe(409);
-      expect(await unknown.json()).toMatchObject({ message: expect.stringContaining("erased id, unknown origin") });
+      expect(await unknown.json()).toMatchObject({ message: expect.stringContaining("(erased work from host-a); this item's sender is unknown") });
       const other = await pull("qitem-p2", "host-b");
       expect(other.status).toBe(200);
       expect(await other.json()).toMatchObject({ outcome: "accepted" });

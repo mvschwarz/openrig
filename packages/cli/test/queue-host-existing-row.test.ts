@@ -181,31 +181,101 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(localQueueCalls()).toEqual([]);
   });
 
-  it("update --host on an id the remote keeps this sender's item under another id: refused there, naming that id", async () => {
+  // Maintainer review 7331158220, item 4: the remote writes this sender's own item, kept there under another id, and
+  // answers with it; the CLI reads back and prints that row, and says which id was used.
+  it("update --host on an id the remote keeps this sender's item under another id: that item is written and named", async () => {
     const answer = remoteAnswer;
-    remoteAnswer = (req) => req.method === "POST" && req.path.endsWith("/update") && req.query === "?sender=vm-a"
-      ? { status: 409, data: { error: "qitem_id_reassigned", localQitemId: "qitem-moved-1",
-        message: "vm-a's item qitem-remote-1 is qitem-moved-1 on this host; qitem-remote-1 here is other work. Nothing was changed. Use qitem-moved-1." } }
-      : answer(req);
-    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
-    expect(process.exitCode).toBe(1);
-    expect(JSON.parse(out.join("\n"))).toMatchObject({ error: "qitem_id_reassigned", localQitemId: "qitem-moved-1" });
+    let moved: Record<string, unknown> = { ...ROW, qitemId: "qitem-moved-1" };
+    const movedTransitions: Array<Record<string, unknown>> = [{ transitionId: 7, qitemId: "qitem-moved-1", state: "pending", transitionNote: null }];
+    remoteAnswer = (req) => {
+      if (req.method === "GET" && req.path === "/api/queue/qitem-remote-1/transitions" && req.query === "?sender=vm-a") return { status: 200, data: movedTransitions };
+      if (req.method === "GET" && req.path === "/api/queue/qitem-moved-1/transitions") return { status: 200, data: movedTransitions };
+      if (req.method === "GET" && req.path === "/api/queue/qitem-moved-1") return { status: 200, data: moved };
+      if (req.method === "POST" && req.path.endsWith("/update") && req.query === "?sender=vm-a") {
+        const body = req.body as Record<string, unknown>;
+        moved = { ...moved, ...body };
+        if (typeof body.transitionNote === "string") {
+          movedTransitions.push({ transitionId: 8, qitemId: "qitem-moved-1", state: String(moved.state), transitionNote: body.transitionNote, actorSession: "dev@fabrica@vm-a" });
+        }
+        return { status: 200, data: { ...moved, senderQitemId: "qitem-remote-1", advisories: [{ code: "qitem_id_reassigned", localQitemId: "qitem-moved-1",
+          message: "vm-a's item qitem-remote-1 is qitem-moved-1 on this host; the write went to qitem-moved-1. qitem-remote-1 here is other work." }] } };
+      }
+      return answer(req);
+    };
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--note", "settled", "--json");
+    expect(process.exitCode).not.toBe(1);
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ qitemId: "qitem-moved-1", senderQitemId: "qitem-remote-1", state: "done" });
+    expect(err.join("\n")).toContain("Note: vm-a's item qitem-remote-1 is qitem-moved-1 on this host");
     expect(remoteRow.state).not.toBe("done");
+    // The note's cursor was read from the item the write reached.
+    expect(remoteQueueCalls().filter((c) => c.method === "GET" && c.path.endsWith("/transitions")).map((c) => `${c.path}${c.query}`))
+      .toEqual(["/api/queue/qitem-remote-1/transitions?sender=vm-a", "/api/queue/qitem-moved-1/transitions"]);
   });
 
-  it("update --host is not sent when this CLI can't read the selected daemon's host id: the remote couldn't check the sender", async () => {
+  it("block --host whose answer names another row, not shown to be this sender's item, isn't confirmed", async () => {
+    const answer = remoteAnswer;
+    remoteAnswer = (req) => req.method === "POST" && req.path.endsWith("/update")
+      ? { status: 200, data: { ...ROW, qitemId: "qitem-unrelated", state: "blocked" } }
+      : answer(req);
+    await run("block", "qitem-remote-1", "--host", "devbox", "--on", "external:ci", "--json");
+    expect(process.exitCode).toBe(1);
+    expect(out.join("\n")).not.toContain("qitem-unrelated\"");
+    expect(err.join("\n")).toContain("queue_update_readback_failed");
+  });
+
+  it("transitions --host names its sender, so the remote reads the item update --host would reach", async () => {
+    await run("transitions", "qitem-remote-1", "--host", "devbox", "--json");
+    const call = remoteQueueCalls().find((entry) => entry.path.endsWith("/transitions"));
+    expect(call).toMatchObject({ method: "GET", path: "/api/queue/qitem-remote-1/transitions", query: "?sender=vm-a" });
+  });
+
+  it("block --host names the item it reached when this sender's item is under another id there", async () => {
+    const answer = remoteAnswer;
+    remoteAnswer = (req) => req.method === "POST" && req.path.endsWith("/update") && req.query === "?sender=vm-a"
+      ? { status: 200, data: { ...ROW, qitemId: "qitem-moved-2", state: "blocked", senderQitemId: "qitem-remote-1",
+        advisories: [{ code: "qitem_id_reassigned", localQitemId: "qitem-moved-2", message: "the write went to qitem-moved-2." }] } }
+      : answer(req);
+    await run("block", "qitem-remote-1", "--host", "devbox", "--on", "external:ci", "--json");
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ qitemId: "qitem-moved-2", state: "blocked" });
+    expect(err.join("\n")).toContain("Note: the write went to qitem-moved-2.");
+  });
+
+  // Maintainer review 7331158220, item 2: a host id that can't be read (a busy daemon's status read failing or timing
+  // out) is treated as a missing one, and the remote decides on the items it has.
+  it("update --host when this CLI can't read the selected daemon's host id: sent with senderUnknown, and the row is written", async () => {
     local.close();
     local = await serve((req) => req.path === "/healthz"
       ? { status: 503, data: { error: "busy" } }
       : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
     localPort = Number(new URL(local.url).port);
     await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
-    expect(process.exitCode).toBe(1);
-    expect(JSON.parse(out.join("\n"))).toMatchObject({ error: "sender_unreadable" });
-    expect(remoteQueueCalls().filter((c) => c.method === "POST")).toEqual([]);
+    expect(process.exitCode).not.toBe(1);
+    const call = remoteQueueCalls().find((entry) => entry.method === "POST");
+    expect(call).toMatchObject({ path: "/api/queue/qitem-remote-1/update", query: "?senderUnknown=1" });
+    expect(remoteRow.state).toBe("done");
   });
 
-  it("update --host from a daemon that reports no host id says so to the remote, which refuses an ambiguous id", async () => {
+  it("update --host whose host id can't be read, on an id other items arrived under: the row is written and the others are named", async () => {
+    local.close();
+    local = await serve((req) => req.path === "/healthz"
+      ? { status: 503, data: { error: "busy" } }
+      : { status: 500, data: { error: "the selected daemon must not be asked for the row" } });
+    localPort = Number(new URL(local.url).port);
+    const answer = remoteAnswer;
+    remoteAnswer = (req) => {
+      const res = answer(req);
+      return req.method === "POST" && req.path.endsWith("/update") && req.query === "?senderUnknown=1"
+        ? { status: 200, data: { ...(res.data as Record<string, unknown>), advisories: [{ code: "other_items_under_id", localQitemIds: ["qitem-other-1"],
+          message: "Other items sent with qitem-remote-1 are here as qitem-other-1; this write went to the row qitem-remote-1." }] } }
+        : res;
+    };
+    await run("update", "qitem-remote-1", "--host", "devbox", "--state", "done", "--closure-reason", "no-follow-on", "--json");
+    expect(process.exitCode).not.toBe(1);
+    expect(remoteRow.state).toBe("done");
+    expect(err.join("\n")).toContain("Note: Other items sent with qitem-remote-1 are here as qitem-other-1");
+  });
+
+  it("update --host from a daemon that reports no host id says so to the remote", async () => {
     local.close();
     local = await serve((req) => req.path === "/healthz"
       ? { status: 200, data: { healthy: true } }

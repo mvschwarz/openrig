@@ -481,7 +481,10 @@ function priorUse(repo: QueueRepository, input: AcceptInput): PriorUse {
   if (marker && (sender === null || marker.origin === null || marker.origin === sender)) {
     return { answer: { outcome: "conflict", message: marker.origin !== null && marker.origin === sender
       ? `a row with id ${id} from this sender was erased on this host, and erased work isn't created again; ${stays}`
-      : `id ${id} was erased on this host (erased id, unknown origin): that doesn't show this item is the erased work, but it can't be shown to be other work either, so it isn't delivered; ${stays}` } };
+      : marker.origin !== null
+        // The origin is known; only this item's sender isn't.
+        ? `id ${id} was erased on this host (erased work from ${marker.origin}); this item's sender is unknown, so it can't be shown to be other work, and it isn't delivered; ${stays}`
+        : `id ${id} was erased on this host (erased id, unknown origin): that doesn't show this item is the erased work, but it can't be shown to be other work either, so it isn't delivered; ${stays}` } };
   }
   const possible: string[] = [];
   const row = repo.db.prepare(`SELECT qitem_id FROM queue_items WHERE qitem_id = ?`).get(id) as { qitem_id: string } | undefined;
@@ -592,7 +595,12 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
     }
     return { kind: "refuse", code: "qitem_erased", message: marker.origin !== null && marker.origin === S
       ? `qitem ${qitemId} from ${S} was erased on this host; erased work isn't created again, and this write was not saved`
-      : `qitem ${qitemId} was erased on this host (erased id, unknown origin): this create can't be shown to be other work, so it was not saved` };
+      : marker.origin === null
+        ? `qitem ${qitemId} was erased on this host (erased id, unknown origin): this create can't be shown to be other work, so it was not saved`
+        : S === null
+          // The origin is known; only this create's sender isn't.
+          ? `qitem ${qitemId} was erased on this host (erased work from ${marker.origin}); this create's sender is unknown, so it can't be shown to be other work, and it was not saved`
+          : `qitem ${qitemId} was erased on this host (erased work from ${marker.origin}); this create must keep its id, so it was not saved` };
   }
   if (!rowHere) return { kind: "as-is", possibleDuplicateOf: pulled.possibleDuplicateOf };
   const holder = holderHere;
@@ -633,51 +641,54 @@ export function senderLocalItem(db: Database.Database, qitemId: string, senderHo
   return receipt ? { localQitemId: receipt.localQitemId, present: has(receipt.localQitemId) } : null;
 }
 
+/** The advisory a by-id write answers with (#3269): the id it wrote when that isn't the id asked for, or the other items
+ *  that arrived under the id asked for. */
+export interface ByIdWriteAdvisory { code: "qitem_id_reassigned" | "other_items_under_id"; message: string; localQitemId?: string; localQitemIds?: string[] }
+
 /**
- * Whether a by-id write from another host is refused here (#3269). It is refused on a proven conflict or an item of
- * unknown origin under the id, naming the candidates; otherwise it goes ahead, as on main.
- * - `sender` a host id: the caller's sender. Its item under another id here is a conflict (`qitem_id_reassigned`); two
- *   of its items under the id, or an item whose sender is unknown arrived under the id (the caller's own create may
- *   have been that one), make the id ambiguous. A caller with no item under the id writes the row there when nothing
- *   else arrived under the id: an ordinary update of another host's row.
- * - `sender` null: the caller can't name its sender; any item that arrived under this id as another local id makes the
- *   id ambiguous.
- * - `sender` undefined: an older caller, unchecked as before.
- * A refusal names the candidates; a person acts on one by its id here, on this host.
+ * Where a by-id write from another host goes here (#3269), following main: a write reaches the row under the id, except
+ * that a proven sender's write reaches its own item. It is never refused because of another sender's items.
+ * - `sender` a host id: the caller's sender. Its own item is written: the row under the id when that is its, or the item
+ *   it was moved to, answered with the id used (`qitem_id_reassigned`). Its own item recorded here but gone is not
+ *   found: the row under the id is another sender's. Two items of its own under the id stay a refusal
+ *   (`sender_item_ambiguous`): neither can be shown to be the one meant. A caller with no item under the id writes the
+ *   row there.
+ * - `sender` null: the caller can't name its sender. It writes the row under the id.
+ * - `sender` undefined: an older caller, as before.
+ * A write to the row under the id names the other items that arrived under it (`other_items_under_id`), so the agent can
+ * see a possible mix-up.
  */
-export function byIdWriteRefusal(db: Database.Database, qitemId: string, sender: string | null | undefined):
-  { error: "sender_item_ambiguous" | "qitem_id_reassigned" | "qitem_id_ambiguous"; localQitemIds: string[]; message: string } | null {
-  if (sender === undefined) return null;
-  const received = receiptsUnderId(db, qitemId);
-  const unknownOrigin = received.filter((r) => r.senderHostId === null).map((r) => r.localQitemId);
+export function byIdWriteTarget(db: Database.Database, qitemId: string, sender: string | null | undefined):
+  | { qitemId: string; advisory?: ByIdWriteAdvisory }
+  | { error: "sender_item_ambiguous" | "qitem_not_found"; status: 409 | 404; message: string; localQitemId?: string; localQitemIds?: string[] } {
+  if (sender === undefined) return { qitemId };
   const ids = (list: string[]) => [...new Set(list)];
-  if (sender === null) {
-    const moved = received.map((r) => r.localQitemId).filter((id) => id !== qitemId);
-    return moved.length === 0 ? null : { error: "qitem_id_ambiguous", localQitemIds: ids([qitemId, ...moved]),
-      message: `Items sent with ${qitemId} are here under ${moved.join(", ")} as well as ${qitemId}, and this caller's sender reports no host id, so none can be shown to be its own. Nothing was changed. Act on one by its id here, on this host.` };
-  }
-  const own = senderLocalItem(db, qitemId, sender);
-  if (own?.ambiguousWith) {
-    return { error: "sender_item_ambiguous", localQitemIds: ids([own.localQitemId, own.ambiguousWith, ...unknownOrigin]),
-      message: `${sender} has more than one item under ${qitemId} here: ${ids([own.localQitemId, own.ambiguousWith, ...unknownOrigin]).join(", ")}. Nothing was changed. Act on one by its id here, on this host.` };
-  }
-  if (own && unknownOrigin.length > 0) {
-    const candidates = ids([own.localQitemId, ...unknownOrigin]);
-    return { error: "qitem_id_ambiguous", localQitemIds: candidates,
-      message: `Items sent with ${qitemId} are here as ${candidates.join(", ")}; ${own.localQitemId} is ${sender}'s, but the others' senders are unknown, and this caller's own create may have been one of them. Nothing was changed. Act on one by its id here, on this host.` };
-  }
-  if (own && own.localQitemId !== qitemId) {
-    return { error: "qitem_id_reassigned", localQitemIds: [own.localQitemId],
-      message: `${sender}'s item ${qitemId} is ${own.localQitemId} on this host; ${qitemId} here is other work. Nothing was changed. Use ${own.localQitemId}.` };
-  }
-  if (!own) {
-    const moved = received.map((r) => r.localQitemId).filter((id) => id !== qitemId);
-    if (moved.length > 0) {
-      return { error: "qitem_id_ambiguous", localQitemIds: ids([qitemId, ...moved]),
-        message: `Items sent with ${qitemId} are here under ${moved.join(", ")} as well as ${qitemId}, and none can be shown to be ${sender}'s. Nothing was changed. Act on one by its id here, on this host.` };
+  let holder = false;
+  if (sender !== null) {
+    const own = senderLocalItem(db, qitemId, sender);
+    holder = !!own;
+    if (own?.ambiguousWith) {
+      const candidates = ids([own.localQitemId, own.ambiguousWith]);
+      return { error: "sender_item_ambiguous", status: 409, localQitemIds: candidates,
+        message: `${sender} has more than one item under ${qitemId} here: ${candidates.join(", ")}. Nothing was changed. Act on one by its id here, on this host.` };
+    }
+    if (own && !own.present) {
+      return { error: "qitem_not_found", status: 404, ...(own.localQitemId !== qitemId ? { localQitemId: own.localQitemId } : {}),
+        message: own.localQitemId !== qitemId
+          ? `${sender}'s item ${qitemId} arrived here as ${own.localQitemId}, which is no longer on this host; ${qitemId} here is other work. Nothing was changed.`
+          : `${sender}'s item ${qitemId} is no longer on this host. Nothing was changed.` };
+    }
+    if (own && own.localQitemId !== qitemId) {
+      return { qitemId: own.localQitemId, advisory: { code: "qitem_id_reassigned", localQitemId: own.localQitemId,
+        message: `${sender}'s item ${qitemId} is ${own.localQitemId} on this host; the write went to ${own.localQitemId}. ${qitemId} here is other work.` } };
     }
   }
-  return null;
+  // The other items that arrived under the id, still here: reported, never refused.
+  const present = (id: string) => !!db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ?`).get(id);
+  const others = ids(receiptsUnderId(db, qitemId).map((r) => r.localQitemId)).filter((id) => id !== qitemId && present(id));
+  if (others.length === 0) return { qitemId };
+  return { qitemId, advisory: { code: "other_items_under_id", localQitemIds: others,
+    message: `Other items sent with ${qitemId} are here as ${others.join(", ")}; this write went to the row ${qitemId}${holder ? `, ${sender}'s own` : sender ? `, which can't be shown to be ${sender}'s` : ""}. If you meant one of them, act on it by its id here, on this host.` } };
 }
 
 function receiptsUnderId(db: Database.Database, qitemId: string): Array<{ localQitemId: string; senderHostId: string | null }> {

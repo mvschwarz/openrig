@@ -12,11 +12,11 @@ import type {
   QueuePriority,
   QueueState,
 } from "../domain/queue-repository.js";
-import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
+import { QueueRepositoryError, newQitemId, deriveCrossHostSuccessorId, CROSS_HOST_SUCCESSOR_ID, stampSelfHostSuffix, classifyNudgeFailure, isTypedGateBlocker, isTerminalState, DEFAULT_RECENT_TRANSITIONS_LIMIT } from "../domain/queue-repository.js";
 import type { QueueItem, QueueCreateInput } from "../domain/queue-repository.js";
 import { NO_TIMED_BACKSTOP } from "../domain/queue-waiting.js";
 import { parseSessionName, isHumanSeatSessionRef } from "../domain/session-name.js";
-import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
+import { requireSenderIdentity, resolveRecordedProvenance, resolveRecordedIdentity, ORIGIN_UNKNOWN_HEADER, SENDER_IDENTITY_HEADER, RELAY_HEADER, MINTED_BY_HEADER, IDENTITY_PROVENANCE_HEADER, transportSenderSession, canonicalSenderSession, evidenceRefRootsFrom, fromLocalClient, fromLocalCaller } from "./require-sender-identity.js";
 import { conversationIssuedAddress, inheritedReturnRoute, isConversationKeyTag, issuedReturnAddress, isRouteAddress, ownAddressRouteMessage, RETURN_ROUTE_BASES, RETURN_ROUTE_NOT_CARRIED, RETURN_ROUTE_NOT_CARRIED_TAG, RETURN_ROUTE_NOTE_PREFIX,
   RETURN_ROUTE_OWN_ADDRESS, routeIsPersonMessage, routeNotCarriedMessage, splitRoute, type ReturnRouteBasis } from "../domain/return-route.js";
 import { hostname as osHostname } from "node:os";
@@ -28,7 +28,7 @@ import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
 import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
-import { ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, getStagedPull, itemOrigin, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteRefusal, recordItemOrigin, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, getStagedPull, itemOrigin, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -127,8 +127,8 @@ function rowConfirmsPark(row: Record<string, unknown>, blockedOn: string | null,
 // shipped registry has no canonical own-alias reader, and D-4 frames this name
 // as free-text best-effort by design.
 export const CROSS_HOST_TAG = "cross-host";
-/** #3269: the source note a cross-host handoff writes before a forward that carries no proven sender. */
-const HANDOFF_FORWARD_UNPROVEN_NOTE = "cross-host handoff forwarded without a proven sender, answer lost: ";
+/** #3269: the source note a re-driven cross-host handoff writes when the target delivered it as a second successor. */
+const SECOND_SUCCESSOR_NOTE_PREFIX = "cross-host handoff re-drive delivered as a second successor: ";
 /** #3269: a pushed reply whose parent arrived here as an item that is no longer here: delivered without the link. */
 export const REPLY_TO_UNRESOLVED_TAG = "reply-to-unresolved:";
 
@@ -653,6 +653,8 @@ export function queueRoutes(): Hono {
     forwardBody: Record<string, unknown>,
     /** #3018: relay this daemon's resolved sender to the host that keeps the record (create only). */
     relayIdentity = false,
+    /** Headers this write adds (a handoff's successor names the daemon that minted its id). */
+    extraHeaders: Record<string, string> = {},
   ): Promise<
     | { ok: true; payload: unknown; status: number }
     | { ok: false; response: Response }
@@ -699,6 +701,7 @@ export function queueRoutes(): Hono {
       headers: {
         ...(c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? { [ORIGIN_UNKNOWN_HEADER]: "true" } : {}),
         ...(relay ?? {}),
+        ...extraHeaders,
       },
     });
     if (res.ok) {
@@ -791,10 +794,14 @@ export function queueRoutes(): Hono {
       identityProvenance?: string | null;
       humanAlert?: boolean;
     },
-    // #3269: the successor create relays this daemon's resolved sender, so the target knows whose item it is and a re-drive
-    // is the same sender's retry there, never a second item.
+    // #3269: the successor create relays this daemon's resolved sender, and names this daemon as the one that minted the
+    // successor's id, so the target records this daemon as its sender whether or not the caller was proven: a re-drive is
+    // the same sender's retry there, never a second item. Without this host's id neither is sent.
     createSuccessor: (forwardBody: Record<string, unknown>) => Promise<{ ok: true; payload: unknown } | { ok: false; response: Response }> =
-      (forwardBody) => forwardQueueWrite(c, hostId, "/api/queue/create", forwardBody, true),
+      (forwardBody) => {
+        const selfId = getSelfHostId();
+        return forwardQueueWrite(c, hostId, "/api/queue/create", forwardBody, true, selfId ? { [MINTED_BY_HEADER]: selfId } : {});
+      },
     delivery: "forwarded" | "in-process" = "forwarded",
   ): Promise<Response> {
     const repo = getRepo(c);
@@ -832,15 +839,6 @@ export function queueRoutes(): Hono {
       );
     }
 
-    // A re-drive is the same sender's retry on the target only when the target can tell who sent it. Without a proven
-    // sender to relay, the target can't match it to the successor already there and would make a second one, so it is
-    // refused before anything is sent. (A first handoff goes ahead; the in-process path has no target to tell.)
-    const relayed = relayedSenderHeaders(c);
-    const provenRelay = !!relayed && relayed[IDENTITY_PROVENANCE_HEADER] === "transport:v1";
-    if (sourceTerminal && delivery === "forwarded" && !provenRelay) {
-      return c.json({ error: "cross_host_redrive_unproven", message: `qitem ${qitemId} is already handed off toward ${source.closureTarget}; this re-drive has no proven sender to relay, so the target couldn't match it to that successor and might make a second one. Nothing was sent; check the successor by its id on ${hostId}.` }, 409);
-    }
-
     // (2) The deterministic successor identity + forwarded body. The goal's return route goes with the work, naming the host
     // it's on. Without this host's id it can't say where the conversation is, so the work goes without it, and the response,
     // the source row and the successor say so; the route is never sent as a bare address the other host would read as its own.
@@ -871,79 +869,79 @@ export function queueRoutes(): Hono {
       ...(carriedRoute ? { returnRoute: carriedRoute, returnRouteBasis: source.returnRouteBasis ?? "named" } : {}),
     };
 
-    // A forward with no proven sender that reached the target with an unknown outcome is recorded on the source: the target
-    // can't match a repeat to that successor (it has no recorded sender there), so every later forward of this handoff,
-    // with or without a proven sender, is refused before it sends, never a second successor.
-    const attempted = `${HANDOFF_FORWARD_UNPROVEN_NOTE}${closureTarget}`;
-    const unproven = delivery === "forwarded" && !provenRelay;
-    if (delivery === "forwarded" && repo.listTransitions(source.qitemId).some((t) => t.transitionNote === attempted)) {
-      return c.json({ error: "cross_host_redrive_unproven", message: `qitem ${qitemId} was forwarded toward ${closureTarget} without a proven sender, and its answer was lost; the target can't match a repeat to that successor, so it might make a second one. Nothing was sent. Look for the successor on ${hostId} (its chain of record names ${qitemId}): if it is there, close this row toward it with rig queue update ${qitemId} --state done --closure-reason handed_off_to --closure-target <its id>@${hostId}; if it isn't, create the successor there with rig queue create --host ${hostId}, then close this row toward it the same way.` }, 409);
-    }
-    const recordUnknownOutcome = () => {
-      if (unproven) repo.transitionLog.append({ qitemId: source.qitemId, state: source.state, actorSession: body.fromSession, transitionNote: attempted });
-    };
-
     // (3) Successor-create FIRST — origin-owns-the-record; failure leaves the
     // source untouched (never-drop).
     const fwd = await createSuccessor(forwardBody);
-    if (!fwd.ok) {
-      // Only a forward that may have committed (sent, its answer lost or late) is recorded. A refusal, a failure before
-      // sending (credentials, the registry) or a connection that was never made (refused, no such host) isn't.
-      const answer = await fwd.response.clone().json().catch(() => null) as { outcome?: unknown; failureClass?: unknown; detail?: unknown } | null;
-      const neverConnected = typeof answer?.detail === "string" && /ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH/.test(answer.detail);
-      if (answer?.outcome === "indeterminate" || (answer?.failureClass === "unreachable" && !neverConnected)) recordUnknownOutcome();
-      return fwd.response;
-    }
+    if (!fwd.ok) return fwd.response;
     // #3269: the successor is the item the target answered with, which can be under its own id there. An answer that
     // doesn't name it can't close the source toward anything: the source stays open, and the outcome is unknown.
     if (!(isObjectRecord(fwd.payload) && typeof fwd.payload.qitemId === "string" && fwd.payload.qitemId)) {
-      recordUnknownOutcome();
       return c.json({ error: "cross_host_successor_unconfirmed", outcome: "indeterminate",
         message: `${hostId} accepted the successor create but its answer doesn't name the successor, so qitem ${qitemId} stays open. Check the successor on ${hostId} by its chain of record, then close this row toward it.` }, 502);
     }
     const answeredId = fwd.payload.qitemId;
     const answeredTarget = closeTarget === legacyClosureTarget ? closeTarget : `${answeredId}@${hostId}`;
-    if (sourceTerminal && answeredTarget !== closeTarget) {
-      return c.json({ error: "cross_host_close_conflict",
-        message: `qitem ${qitemId} is already closed toward ${closeTarget}, but ${hostId} answered this re-drive with ${answeredId}; surfacing the conflict, never overwriting. Check ${answeredId} on ${hostId}: it may be a second successor.`,
-        existingClosureTarget: closeTarget, attemptedClosureTarget: answeredTarget }, 409);
-    }
 
-    // A successor kept under the target's own id is confirmed by the target's answer: recorded before the close (once), so
-    // the custody checks, which derive the successor id, don't call the close dangling.
-    const custodyNote = `${CUSTODY_VERIFIED_PREFIX} ${answeredTarget} (the successor ${hostId} answered with, under its own id there)`;
-    if (answeredId !== successorId && !repo.listTransitions(source.qitemId).some((t) => t.transitionNote === custodyNote)) {
-      repo.transitionLog.append({ qitemId: source.qitemId, state: source.state, actorSession: body.fromSession, transitionNote: custodyNote });
-    }
-
-    // #3269: the target's report that this successor may duplicate another (a forward with no proven sender that it
-    // couldn't match) goes into the handoff's own answer, a conflict included, so a second successor is never silent.
-    const createdAdvisories = isObjectRecord(fwd.payload) && Array.isArray(fwd.payload.advisories) ? fwd.payload.advisories as Array<{ code?: unknown; message?: unknown }> : [];
+    // #3269: the target's report that this successor may duplicate another (a forward it couldn't match to an earlier one)
+    // goes into the handoff's own answer, so a second successor is never silent.
+    const createdAdvisories = Array.isArray(fwd.payload.advisories) ? fwd.payload.advisories as Array<{ code?: unknown; message?: unknown }> : [];
     const duplicate = createdAdvisories.find((a) => a?.code === "possible_duplicate" && typeof a.message === "string");
-    const duplicateAdvisory = duplicate ? { code: "successor_possible_duplicate", message: `${hostId} reports that the successor ${answeredId} may duplicate other work there: ${String(duplicate.message)} Check ${hostId} for an earlier successor of ${qitemId}.` } : null;
+    let duplicateAdvisory: { code: string; message: string } | null = duplicate ? { code: "successor_possible_duplicate", message: `${hostId} reports that the successor ${answeredId} may duplicate other work there: ${String(duplicate.message)} Check ${hostId} for an earlier successor of ${qitemId}.` } : null;
 
-    // (4) Source-close SECOND (idempotent absorb / structured conflict).
+    // (4) Source-close SECOND, as on main: the repository close absorbs a close toward this answer's target, refuses a close
+    // toward another (409), and otherwise closes, so a change made to the source while the forward was out is overwritten,
+    // as on main (a design that keeps such changes is a follow-up). The read and the close run with nothing awaited between
+    // them; the close commits in its own transaction, with the custody note, and publishes its events after that commit.
     let closed: { item: QueueItem; absorbed: boolean };
+    let earlierTarget: string | null = null;
     try {
-      closed = repo.closeCrossHostHandoffSource({
-        qitemId: source.qitemId,
-        fromSession: body.fromSession,
-        toSession: body.toSession,
-        closureTarget: answeredTarget,
-        terminalState,
-        transitionNote: body.transitionNote,
-        resolution: body.resolution,
-        identityProvenance: body.identityProvenance ?? null,
-        claimedAtBeforeForward: source.claimedAt ?? null,
-        successorQitemId: answeredId,
-      });
+      const now = repo.getById(source.qitemId);
+      // Still this handoff's close: done or handed off, by a handoff to this destination, toward the earlier successor (a row
+      // reopened or closed another way keeps its old closure target, but isn't that close).
+      const stillThisClose = !!now && (now.state === "done" || now.state === "handed-off") && now.closureReason === "handed_off_to"
+        && now.closureTarget === closeTarget && (now.handedOffTo === body.toSession || now.handedOffTo == null);
+      if (sourceTerminal && stillThisClose && answeredTarget !== closeTarget) {
+        // #3269: a re-drive of this handoff's close that the target delivered as a second successor (it couldn't match it
+        // to the first: an older target, or a successor from before senders were recorded) is delivered and reported, as
+        // round 3's rule has it; the source, still closed toward the earlier successor, isn't changed.
+        earlierTarget = closeTarget;
+        // Recorded on the source (once), so the second successor is named here even if this answer is lost.
+        const secondNote = `${SECOND_SUCCESSOR_NOTE_PREFIX}${answeredTarget}; this row stays closed toward ${earlierTarget}`;
+        if (!repo.listTransitions(source.qitemId).some((t) => t.transitionNote === secondNote)) {
+          repo.transitionLog.append({ qitemId: source.qitemId, state: now!.state, actorSession: body.fromSession, transitionNote: secondNote });
+        }
+        closed = { item: repo.getById(source.qitemId)!, absorbed: true };
+      } else {
+        // A successor kept under the target's own id is confirmed by the target's answer: recorded with the close, in its
+        // transaction (once), so the custody checks, which derive the successor id, don't call the close dangling.
+        const custodyNote = `${CUSTODY_VERIFIED_PREFIX} ${answeredTarget} (the successor ${hostId} answered with, under its own id there)`;
+        const needsCustodyNote = answeredId !== successorId && !repo.listTransitions(source.qitemId).some((t) => t.transitionNote === custodyNote);
+        closed = repo.closeCrossHostHandoffSource({
+          ...(needsCustodyNote ? { preCloseNote: custodyNote } : {}),
+          qitemId: source.qitemId,
+          fromSession: body.fromSession,
+          toSession: body.toSession,
+          closureTarget: answeredTarget,
+          terminalState,
+          transitionNote: body.transitionNote,
+          resolution: body.resolution,
+          identityProvenance: body.identityProvenance ?? null,
+          claimedAtBeforeForward: source.claimedAt ?? null,
+          successorQitemId: answeredId,
+        });
+      }
     } catch (err) {
       // The successor was made before the close was refused (another attempt closed this row first): name it.
       if (err instanceof QueueRepositoryError && err.code === "cross_host_close_conflict") {
         return c.json({ error: err.code, message: `${err.message}. This attempt's successor on ${hostId} is ${answeredId}, which this row doesn't record; check it there.`,
+          existingClosureTarget: err.meta?.existingClosureTarget ?? null, attemptedClosureTarget: answeredTarget,
           created: fwd.payload, ...(duplicateAdvisory ? { advisories: [duplicateAdvisory] } : {}) }, 409);
       }
       return errorResponse(c, err);
+    }
+    if (earlierTarget !== null) {
+      duplicateAdvisory = { code: "successor_possible_duplicate",
+        message: `${hostId} delivered this re-drive of ${qitemId} as a second successor, ${answeredId}; this row stays closed toward the earlier one, ${earlierTarget.slice(0, -(hostId.length + 1))}. The two may be the same work: check both on ${hostId}.${duplicate ? ` ${hostId} reports: ${String(duplicate.message)}` : ""}` };
     }
     const notCarriedNote = routeNotCarried ? `${RETURN_ROUTE_NOTE_PREFIX}not-carried: ${routeNotCarried}` : null;
     if (notCarriedNote && !repo.listTransitions(source.qitemId).some(t => t.transitionNote === notCarriedNote)) {
@@ -1288,10 +1286,20 @@ export function queueRoutes(): Hono {
       // A relay that carries origin-unknown provenance without the flag, or claimed provenance (a relay of a relay, where
       // the relay names only the last hop), has no known sender either.
       const carriedProvenance = c.req.header(IDENTITY_PROVENANCE_HEADER)?.trim();
-      const createSender = c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? null
+      // A cross-host handoff's successor names the daemon that minted its id. That daemon is its sender whether or not the
+      // caller's identity was proven (origin-unknown included), so a re-drive is the same sender's retry here and finds the
+      // one successor. Only for a successor-shaped create from another host: the id the source derives, the cross-host tag
+      // and a chain of record; never this host's own id, or a relay that names another daemon. Only the sender changes:
+      // the source and provenance stay as sent. As with a relay, it also maps the create's reply and lineage ids.
+      const mintedBy = c.req.header(MINTED_BY_HEADER)?.trim();
+      const mintedSender = mintedBy && mintedBy !== getSelfHostId() && (!relayedBy || relayedBy === mintedBy) && forwarded
+        && typeof body.qitemId === "string" && CROSS_HOST_SUCCESSOR_ID.test(body.qitemId)
+        && Array.isArray(body.chainOfRecord) && body.chainOfRecord.some((id) => typeof id === "string" && id.trim().length > 0)
+        ? mintedBy : null;
+      const createSender = (c.req.header(ORIGIN_UNKNOWN_HEADER) === "true" ? null
         : relayedBy ? (carriedProvenance === "origin-unknown:v1" || carriedProvenance === "claimed:v1" ? null : relayedBy)
         : provenLocal ? getSelfHostId()
-        : null;
+        : null) ?? mintedSender;
       // #3269: the digest a pull of the same staged item carries (the create body as received and its carried
       // provenance), so a push and a pull of one item from one sender match only when they're identical.
       const pushDigest = pullPayloadDigest({ create: JSON.parse(receivedBody) as Record<string, unknown>, carriedProvenance: carriedProvenance || null });
@@ -1385,7 +1393,7 @@ export function queueRoutes(): Hono {
             if (decided!.kind === "reassign") {
               recordPushReceipt(getRepo(c).db, finalId!, createId, createSender, pushDigest);
             } else if (decided!.kind === "as-is" && createSender !== null) {
-              recordItemOrigin(getRepo(c).db, createId, createSender, relayedBy && createSender === relayedBy ? pushDigest : null);
+              recordItemOrigin(getRepo(c).db, createId, createSender, (relayedBy && createSender === relayedBy) || createSender === mintedSender ? pushDigest : null);
             }
           } : undefined, (value) => { created = value; });
           break;
@@ -1859,8 +1867,8 @@ export function queueRoutes(): Hono {
   // distinct "accepted" state is deferred to release-0.3.3.)
   app.post("/:qitemId/update", async (c) => {
     const qitemId = c.req.param("qitemId");
-    // #3269: a caller that names its sender (update or block --host) never changes another sender's row by mistake: when its
-    // own item with this id is another row here, the write is refused and names that row. Nothing is translated.
+    // #3269: a caller that names its sender (update or block --host) writes its own item, under another id here when it was
+    // moved; one that can't writes the row under the id, as before, and the answer names the other items under it.
     const updateSender = c.req.query("sender")?.trim();
     const body = await c.req.json<{
       actorSession?: string;
@@ -1891,16 +1899,16 @@ export function queueRoutes(): Hono {
     try {
       const fence = classificationRefusal(c, actorSession, body.classificationBinding);
       if (fence) return fence;
-      // #3269: a write from another host that names its sender (or says it has none) is refused on a proven conflict or
-      // an item of unknown origin under the id, naming the candidates. Checked right before the write, with nothing
-      // awaited between, so no create can add a candidate in between.
-      const refusedWrite = byIdWriteRefusal(getRepo(c).db, qitemId,
+      // #3269: where a write from another host that names its sender (or says it has none) goes. Resolved right before the
+      // write, with nothing awaited between, so no create can add an item under the id in between.
+      const target = byIdWriteTarget(getRepo(c).db, qitemId,
         updateSender ? updateSender : c.req.query("senderUnknown") === "1" ? null : undefined);
-      if (refusedWrite) {
-        return c.json({ ...refusedWrite, ...(refusedWrite.error === "qitem_id_reassigned" ? { localQitemId: refusedWrite.localQitemIds[0] } : {}) }, 409);
+      if ("error" in target) {
+        const { status, ...refusal } = target;
+        return c.json(refusal, status);
       }
       const item = getRepo(c).update({
-        qitemId,
+        qitemId: target.qitemId,
         actorSession,
         state: body.state,
         // Optional compare-and-set: the repository checks it inside the update's transaction.
@@ -1923,11 +1931,13 @@ export function queueRoutes(): Hono {
         ...resolveRecordedIdentity(c, identity), // P21 §4 era-stamp, plus the MCP adapter's caller on a direct attributed request (principal:v1)
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
-      const advisories = [body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
+      const advisories = [target.advisory ?? null, body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
         noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item)]
         .filter((advisory) => advisory !== null);
       const lateAnswer = getRepo(c).lateAnswerStatus(item);
-      return c.json({ ...item, ...(lateAnswer ? { lateAnswer } : {}), ...(advisories.length > 0 ? { advisories } : {}) });
+      // The id the caller sent, when its item is under another id here (as create and by-sender answer).
+      return c.json({ ...item, ...(target.qitemId !== qitemId ? { senderQitemId: qitemId } : {}), ...(lateAnswer ? { lateAnswer } : {}),
+        ...(advisories.length > 0 ? { advisories } : {}) });
     } catch (err) {
       return errorResponse(c, err);
     }
@@ -2723,8 +2733,16 @@ export function queueRoutes(): Hono {
   // GET /:qitemId/transitions — registered before /:qitemId so the literal
   // suffix wins over the bare param route.
   app.get("/:qitemId/transitions", (c) => {
-    const qitemId = c.req.param("qitemId");
     const repo = getRepo(c);
+    // #3269: a caller that names its sender (?sender=, as update and block --host do) reads the item its write reaches:
+    // its own, under another id here when it was moved.
+    const sender = c.req.query("sender")?.trim();
+    const target = byIdWriteTarget(repo.db, c.req.param("qitemId"), sender ? sender : c.req.query("senderUnknown") === "1" ? null : undefined);
+    if ("error" in target) {
+      const { status, ...refusal } = target;
+      return c.json(refusal, status);
+    }
+    const qitemId = target.qitemId;
     if (!repo.getById(qitemId, { waiting: false })) return c.json({ error: "qitem_not_found" }, 404);
     return c.json(repo.listTransitions(qitemId));
   });

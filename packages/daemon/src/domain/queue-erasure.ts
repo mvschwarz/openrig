@@ -309,7 +309,12 @@ function markErased(st: Statements, marks: ReadonlyArray<{ qitemId: string; orig
 
 /** The origin of the marker already kept for an id (#3269), or null when there is none or it has none. */
 function existingMarkerOrigin(st: Statements, qitemId: string): string | null {
-  return (st.get("SELECT origin_host_id AS origin FROM queue_erased_ids WHERE qitem_id = ?").get(qitemId) as { origin: string | null } | undefined)?.origin ?? null;
+  return keptMarkerOrigin(st, qitemId) ?? null;
+}
+
+/** The origin of the marker already kept for an id (#3269): null when it has none, undefined when there is no marker. */
+function keptMarkerOrigin(st: Statements, qitemId: string): string | null | undefined {
+  return (st.get("SELECT origin_host_id AS origin FROM queue_erased_ids WHERE qitem_id = ?").get(qitemId) as { origin: string | null } | undefined)?.origin;
 }
 
 /** The sender recorded with each row (#3269), for the ids that have one. */
@@ -1026,7 +1031,14 @@ export async function eraseQueue(db: Database.Database, opts: EraseOptions): Pro
         stagedWithRows = scope.kind === "ids" ? awaitingStagedPulls(db, plainOnly([...planned.rows.map((row) => row.qitemId), ...planned.absent])) : [];
         if (!opts.apply) return planned;
         const rowAction = new Map(planned.rows.map((row) => [row.qitemId, row.action]));
-        const originOf = rowOrigin(recordedOrigins(st, [...planned.rows.map((row) => row.qitemId), ...planned.absent]));
+        const recordedOrigin = rowOrigin(recordedOrigins(st, [...planned.rows.map((row) => row.qitemId), ...planned.absent]));
+        // A row gone before its batch (another erasure deleted it) keeps the marker already there, as deleteRows does: its
+        // ledger line records that marker's origin, as an id absent at selection does, so a replay writes the same record.
+        const goneBeforeBatch = new Set(planned.absent);
+        const originOf = (qitemId: string): string | null => {
+          const kept = goneBeforeBatch.has(qitemId) && !carried.has(qitemId) ? keptMarkerOrigin(st, qitemId) : undefined;
+          return kept !== undefined ? kept : recordedOrigin(qitemId);
+        };
         ledger(stagedWithRows.map((qitemId) => ({ qitemId, action: rowAction.get(qitemId) ?? "delete", record: STAGED_PULL_STATE, origin: stagedOrigin(qitemId) })), batch);
         removeAwaitingStagedPulls(db, stagedWithRows);
         ledger([...planned.rows, ...planned.absent.map((qitemId) => ({ qitemId, action: "delete" as const }))]

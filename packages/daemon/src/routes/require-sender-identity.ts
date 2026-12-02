@@ -184,6 +184,9 @@ export function resolveActorWithDeferral(
 export const IDENTITY_PROVENANCE_HEADER = "x-openrig-provenance";
 /** Set by a forwarding daemon to mark "this arrived via a relay hop" (the actor was derived elsewhere). */
 export const RELAY_HEADER = "x-openrig-relay";
+/** #3269: set by a daemon that forwards a cross-host handoff's successor, to its own host id: it minted the successor's
+ *  id, so the target records it as that item's sender whether or not the caller's identity was proven. */
+export const MINTED_BY_HEADER = "x-openrig-minted-by";
 
 /**
  * P21 §4 — the SOLE decider of the provenance RECORDED on a row (rail 2: exactly one place can ever say

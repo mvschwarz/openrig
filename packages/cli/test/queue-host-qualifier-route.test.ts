@@ -273,7 +273,7 @@ describe.skipIf(!fs.existsSync(cliEntry))("#1642: cross-host queue writes throug
     }, 30_000);
 
     for (const [verb, closed] of [["handoff", "handed-off"], ["handoff-and-complete", "done"]] as const) {
-      it(`${verb}: one successor on the receiver, the source closed toward it, and a re-run with no proven sender is refused before anything is sent`, async () => {
+      it(`${verb}: one successor on the receiver, the source closed toward it, and a re-run with no proven sender from a daemon with no host id is delivered and reported`, async () => {
         const daemonHome = daemonHomeWith(`eligible-${verb}`, receiver.url, eligible(receiver.url));
         const source = await sender.repo.create({ sourceSession: SENDER, destinationSession: SENDER, body: "source work", nudge: false });
         const transitions = () => (sender.db.prepare("SELECT COUNT(*) c FROM queue_transitions WHERE qitem_id = ?").get(source.qitemId) as { c: number }).c;
@@ -287,15 +287,18 @@ describe.skipIf(!fs.existsSync(cliEntry))("#1642: cross-host queue writes throug
         const successorId = closedRow.closureTarget!.slice(0, -(SELF_ID.length + 1));
         expect(receiver.repo.getById(successorId)).toMatchObject({ destinationSession: REMOTE_SEAT, chainOfRecord: [source.qitemId] });
         // The same command again. #3269: this CLI reaches the sender daemon by URL with no origin id of its own, so the
-        // re-drive has no proven sender to relay; the receiver couldn't match it to the successor already there, so it is
-        // refused before anything is sent, and the closed source is unchanged.
+        // re-drive has no proven sender to relay, and this sender daemon has no host id, so it can't name itself as the
+        // daemon that minted the successor's id. The receiver can't match the re-drive to the successor already there: it is
+        // delivered as a second successor and reported (round 3's rule), and the closed source still names the first.
         const again = await run(`${verb} eligible re-run`, [verb, source.qitemId, "--to", `${REMOTE_SEAT}@${SELF_ID}`], { daemonHome });
-        expect(again.exit).toBe(1);
-        expect(JSON.parse(again.stdout)).toMatchObject({ error: "cross_host_redrive_unproven" });
-        expect(again.receiverRequests).toEqual([]);
-        expect(again.receiverRows).toBe(0);
-        expect(sender.repo.getById(source.qitemId)).toEqual(closedRow);
-        expect(transitions()).toBe(before + 1);
+        expect(again.exit).toBe(0);
+        expect(again.receiverRows).toBe(1);
+        const answer = JSON.parse(again.stdout) as { advisories?: Array<{ code: string; message: string }> };
+        expect(answer.advisories?.find((a) => a.code === "successor_possible_duplicate")?.message).toContain(successorId);
+        expect(again.stderr).toContain("Warning:");
+        expect(sender.repo.getById(source.qitemId)!.closureTarget).toBe(closedRow.closureTarget);
+        // One note names the second successor on the source.
+        expect(transitions()).toBe(before + 2);
       }, 30_000);
     }
 
