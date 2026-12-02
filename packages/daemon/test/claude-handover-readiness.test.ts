@@ -2,7 +2,8 @@
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { verifyClaudePaneProcess } from "../src/domain/native-process-lineage.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 const observations: unknown[] = [];
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
@@ -15,7 +16,10 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ReadinessResult, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
-import { observeCodexSandbox } from "../src/domain/permission-drift.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission, observeCodexSandbox } from "../src/domain/permission-drift.js";
+import { ensureSeatSkillPlugin, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { reconcileSkillLoadout, resolvePluginSkills } from "../src/domain/skill-catalog.js";
 import { type OccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -139,6 +143,185 @@ describe("Claude fresh in-place handover readiness", () => {
     return { rig, node, sessionId };
   }
 
+  it.each(["idle", "unknown", "unreadable", "one-turn", "retirement-fails", "cleanup-untouched", "commit-fails", "interrupted-exchange", "unaccounted-stage", "transcript-moved"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
+    const { rig, node, sessionId } = seedSeat({ runtime: "claude-code" });
+    const seat = "dev-impl@seat-rig";
+    const a = "11111111-1111-4111-8111-111111111111";
+    const b = "22222222-2222-4222-8222-222222222222";
+    const c = "33333333-3333-4333-8333-333333333333";
+    if (!sessionId) throw new Error("No fixture session");
+    sessionRegistry.updateResumeToken(sessionId, "claude_id", a, "scrape");
+    const root = mkdtempSync(join(tmpdir(), "openrig-claude-fork-"));
+    const projects = join(root, "projects", "fixture-project");
+    if (mode !== "unknown") mkdirSync(projects, { recursive: true });
+    if (mode === "unreadable") symlinkSync(`${b}.jsonl`, join(projects, `${b}.jsonl`));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", root);
+    let paneCounter = 0;
+    const panes = new Map([[seat, "%0"]]);
+    const stageEnv = new Map<string, string>();
+    const retired: string[] = [];
+    const target = tmux();
+    target.listSessions = async () => [...panes.keys()].map(name => ({ name, windows: 1, created: "", attached: false }));
+    target.probeSession = async (name) => ({ state: panes.has(name) ? "present" : "absent" });
+    target.createSession = async (name, _cwd, env) => {
+      expect(panes.has(name)).toBe(false);
+      panes.set(name, `%${++paneCounter}`);
+      stageEnv.clear();
+      for (const [key, value] of Object.entries(env ?? {})) if (value !== undefined) stageEnv.set(key, value);
+      return { ok: true };
+    };
+    target.listPanes = async (name) => {
+      const id = panes.get(name);
+      if (mode === "cleanup-untouched" && paneCounter > 1 && name !== seat && id === "%1") return [];
+      return !id ? [] : [{ id, index: 0, cwd: "/project", width: 80, height: 24, active: true }];
+    };
+    target.setSessionEnv = async (_name, key, value) => { stageEnv.set(key, value); };
+    target.getSessionEnv = async (_name, key) => stageEnv.get(key);
+    target.adoptRuntimeSwitchStaging = async ({ stagingSession, pane }) => panes.get(stagingSession) === pane
+      ? { ok: true } : { ok: false, message: "fixture staging pane changed" };
+    target.swapRuntimeSwitchPanes = async ({ canonicalSession, stagingSession, canonicalPane, stagedPane }) => {
+      expect(panes.get(canonicalSession)).toBe(canonicalPane);
+      expect(panes.get(stagingSession)).toBe(stagedPane);
+      panes.set(canonicalSession, stagedPane);
+      panes.set(stagingSession, canonicalPane);
+      return { ok: true };
+    };
+    target.killSession = async (name) => {
+      expect(name).not.toBe(seat);
+      const pane = panes.get(name);
+      retired.push(pane ?? "missing");
+      if (mode === "retirement-fails" && pane === "%1") return { ok: false, message: "fixture cleanup failure" };
+      panes.delete(name);
+      return { ok: true };
+    };
+    target.finishLaunchBinding = () => {};
+    const committed = mode === "one-turn" || mode === "retirement-fails" || mode === "cleanup-untouched" || mode === "transcript-moved";
+    let bWritten = false;
+    let missing = false;
+    const native: Pick<RuntimeAdapter, "runtime" | "launchHarness" | "checkReady"> = {
+      runtime: "claude-code",
+      async launchHarness(binding, opts) {
+        expect(binding.tmuxSession).not.toBe(seat);
+        expect(opts.name).toBe(seat);
+        expect(opts.forkSource?.value).toBe(paneCounter === 1 ? a : b);
+        missing = paneCounter > 1 && !bWritten;
+        if (paneCounter > 1 && committed) {
+          writeFileSync(join(projects, `${c}.jsonl`), JSON.stringify({ type: "user", sessionId: c }) + "\n");
+        }
+        if (paneCounter > 1 && mode === "transcript-moved") {
+          writeFileSync(join(projects, `${b}.jsonl`), '{"type":"user","message":"new input"}\n', { flag: "a" });
+        }
+        return { ok: true, resumeType: "claude_id", resumeToken: paneCounter === 1 ? b : c };
+      },
+      async checkReady() { return missing ? { ready: false, reason: "Claude could not reopen the source conversation" } : { ready: true }; },
+    };
+    const handover = new SeatHandoverService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
+      tmuxAdapter: target, runtimeAdapters: { "claude-code": native as RuntimeAdapter },
+      readinessTimeoutMs: 1, sleep: async () => {} });
+    try {
+      const observationStore = new AppliedLaunchObservationStore(db);
+      const permission = observeClaudePermission("acceptEdits");
+      const oldGeneration = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      expect(observationStore.recordGeneration(oldGeneration, permission)).toBe(true);
+
+      let skillCopy: { file: string; bytes: string; manifest: string; manifestBytes: string } | undefined;
+      if (mode === "idle") {
+        vi.stubEnv("OPENRIG_HOME", root);
+        const core = join(root, "plugins", "openrig-core");
+        mkdirSync(join(core, ".claude-plugin"), { recursive: true });
+        writeFileSync(join(core, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "openrig-core", version: "0.7.9" }));
+        mkdirSync(join(core, "skills", "alpha"), { recursive: true });
+        const bytes = "---\nname: alpha\ndescription: The alpha skill.\n---\n\nUse it.\n";
+        writeFileSync(join(core, "skills", "alpha", "SKILL.md"), bytes);
+        db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')")
+          .run(node.id, JSON.stringify([{ category: "plugin", absolutePath: core }]));
+        const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "claude-code" });
+        ensureSeatSkillPlugin(paths);
+        const loadout = reconcileSkillLoadout({
+          loadout: { catalogRoot: root, catalogRevision: null, catalogDigest: null, projectSelectionDeclared: false, projectSelection: [],
+            entries: resolvePluginSkills({ pluginId: "openrig-core", pluginRoot: core, runtime: "claude-code" }).entries },
+          runtime: "claude-code", cwd: paths.root, apply: true, topologyOwner: seat, location: seatSkillLocation(paths),
+        });
+        expect(loadout.errors).toEqual([]);
+        skillCopy = { file: join(paths.skillsRoot, "alpha", "SKILL.md"), bytes, manifest: paths.manifestPath,
+          manifestBytes: readFileSync(paths.manifestPath, "utf8") };
+      }
+
+      const first = await handover.handover({ seatRef: seat, source: `fork:${seat}`, reason: "fork A to B" });
+      expect(first).toMatchObject({ ok: true, result: { sourceOutcome: {
+        claudeFork: { source: "reopened", successor: mode === "unknown" || mode === "unreadable" ? "unknown" : "interactive_only" },
+      } } });
+      expect(retired).toEqual(["%0"]);
+      expect(panes.get(seat)).toBe("%1");
+      expect(observationStore.recordGeneration(oldGeneration, permission)).toBe(false);
+      const incumbentGeneration = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      expect(observationStore.recordGeneration(incumbentGeneration, permission)).toBe(true);
+      const deferred = expect.stringContaining("OpenRig kept its openrig-core skill copies during the staged fork");
+      if (skillCopy) {
+        expect(first).toMatchObject({ result: { warnings: expect.arrayContaining([deferred]) } });
+        expect(readFileSync(skillCopy.file, "utf8")).toBe(skillCopy.bytes);
+        expect(readFileSync(skillCopy.manifest, "utf8")).toBe(skillCopy.manifestBytes);
+      }
+      if (committed || mode === "commit-fails") {
+        writeFileSync(join(projects, `${b}.jsonl`), JSON.stringify({ type: "user", sessionId: b }) + "\n");
+        bWritten = true;
+      }
+      if (mode === "commit-fails") {
+        vi.spyOn(sessionRegistry, "registerClaimedSession").mockImplementationOnce(() => { throw new Error("fixture commit failure"); });
+      }
+      if (mode === "interrupted-exchange") {
+        const recorded = sessionRegistry.findResumeContextByName(seat);
+        if (!recorded) throw new Error("No committed fixture fork");
+        panes.set(seat, "%2");
+        panes.set(`openrig-fork-${node.id.toLowerCase()}`, "%1");
+        paneCounter = 2;
+        stageEnv.set("OPENRIG_HANDOVER_FORK_STAGE", JSON.stringify({
+          canonical: seat, predecessorSessionId: recorded.sessionId, predecessorPane: "%1", generation: "fixture-reserved",
+        }));
+        stageEnv.set("OPENRIG_HANDOVER_FORK_PANE", "%2");
+      }
+      const oldStage = `openrig-fork-${node.id.toLowerCase()}`;
+      if (mode === "unaccounted-stage") {
+        panes.set(oldStage, "%99");
+        stageEnv.clear();
+      }
+      const second = await handover.handover({ seatRef: seat, source: `fork:${seat}`, reason: "fork B to C" });
+      expect(second.ok).toBe(committed);
+      if (committed) expect(second).toMatchObject({ result: { sourceOutcome: { claudeFork: { successor: "stored" } } } });
+      if (mode === "retirement-fails") expect(second).toMatchObject({ result: {
+        sideEffects: { departingProcess: "ended-graceful",
+          stagingCleanup: { state: "leftover", detail: "fixture cleanup failure" } },
+        warnings: expect.arrayContaining([expect.stringContaining("fixture cleanup failure")]),
+      } });
+      if (mode === "cleanup-untouched") expect(second).toMatchObject({ result: { sideEffects: {
+        departingProcess: "not-touched", stagingCleanup: { state: "leftover", detail: expect.stringContaining("changed before cleanup") },
+      } } });
+      if (mode === "unaccounted-stage") {
+        expect(panes.get(oldStage)).toBe("%99");
+        expect(second).toMatchObject({ ok: false, message: expect.stringContaining("reopen"),
+          warnings: expect.arrayContaining([expect.stringContaining(`"${oldStage}" (panes: %99)`)]) });
+      }
+      if (mode === "transcript-moved") expect(second).toMatchObject({ result: {
+        warnings: expect.arrayContaining([expect.stringContaining(join(projects, `${b}.jsonl`))]),
+      } });
+      expect(observationStore.recordGeneration(incumbentGeneration, permission)).toBe(!committed);
+      if (skillCopy) {
+        expect(second).toMatchObject({ ok: false, warnings: expect.arrayContaining([deferred]) });
+        expect(readFileSync(skillCopy.file, "utf8")).toBe(skillCopy.bytes);
+        expect(readFileSync(skillCopy.manifest, "utf8")).toBe(skillCopy.manifestBytes);
+      }
+      expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe(committed ? "%2" : "%1");
+      expect(panes.get(seat)).toBe(committed ? "%2" : "%1");
+      expect(retired).toEqual(mode === "interrupted-exchange" ? ["%0", "%2", "%3"]
+        : mode === "cleanup-untouched" ? ["%0"] : ["%0", committed ? "%1" : "%2"]);
+      expect(sendText).not.toHaveBeenCalled();
+      expect(respawnPane).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 
   it.each(["classic-predecessor-history", "screen-without-predecessor-history", "new-runtime-already-ready", "running-before-claude-draws", "retained-header-before-claude-draws", "retained-frame-before-claude-draws", "stale-wrapper-screen-unavailable", "working-wrapper-screen-unavailable", "staged-packet-screen-unavailable", "complete-staged-packet", "same-sized-different-paste", "unverifiable-packet-screen-unavailable", "working-headerless-auto-proof", "working-headerless-auto-unavailable", "working-headerless-accept-edits-unavailable", "working-headerless-bypass-unavailable",
     "fork-missing-conversation", "fork-resumes", "fork-staged-resumes",
@@ -250,6 +433,25 @@ describe("Claude fresh in-place handover readiness", () => {
       return sendText(session, text);
     };
     const target = { ...tmux(), capturePaneContent, getPanePid: vi.fn(async () => 100), sendShellCommand } as unknown as TmuxAdapter;
+    if (fork) {
+      const paneAt = new Map<string, string>([["dev-impl@seat-rig", "%0"]]);
+      target.probeSession = async (session) => ({ state: paneAt.has(session) ? "present" : "absent" });
+      target.createSession = vi.fn(async (session) => { paneAt.set(session, "%1"); return { ok: true }; });
+      target.listPanes = vi.fn(async (session) => {
+        const id = paneAt.get(session);
+        return id ? [{ id, index: 0, cwd: "/project", width: 80, height: 24, active: true }] : [];
+      });
+      target.swapRuntimeSwitchPanes = vi.fn(async ({ canonicalSession, stagingSession, canonicalPane, stagedPane }) => {
+        expect(paneAt.get(canonicalSession)).toBe(canonicalPane);
+        expect(paneAt.get(stagingSession)).toBe(stagedPane);
+        paneAt.set(canonicalSession, stagedPane);
+        paneAt.set(stagingSession, canonicalPane);
+        return { ok: true };
+      });
+      target.killSession = vi.fn(async (session) => { paneAt.delete(session); return { ok: true }; });
+      target.finishLaunchBinding = vi.fn();
+      target.setSessionEnv = vi.fn(async () => {});
+    }
     const fsError = () => { throw new Error("unexpected filesystem access"); };
     const listProcesses = vi.fn(() => {
       // A transient process-read failure can recover once the new runtime starts.
@@ -334,14 +536,19 @@ describe("Claude fresh in-place handover readiness", () => {
       expect(reads[0]).toMatchObject({ successorRuntimeStarted: true, result: { ready: false } });
       if (missingConversation) {
         expect(reads).not.toContainEqual(expect.objectContaining({ result: expect.objectContaining({ ready: true }) }));
-        expect(result).toMatchObject({ ok: false, code: "successor_create_failed", message: expect.stringMatching(/requested session no longer exists/i) });
+        expect(result).toMatchObject({ ok: false, code: "successor_create_failed", message: expect.stringMatching(/requested session no longer exists/i),
+          guidance: expect.stringContaining("current conversation and seat binding were kept") });
         expect(sessions).toEqual([expect.objectContaining({ status: "running", resume_token: parentToken })]);
+        expect(target.swapRuntimeSwitchPanes).not.toHaveBeenCalled();
+        expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe("%0");
       } else {
         expect(reads.at(-1)).toMatchObject({ result: { ready: true } });
         expect(reads.at(-1)?.elapsed).toBeGreaterThanOrEqual(drawnAt);
         expect(result).toMatchObject({ ok: true, result: { currentStatus: { continuityOutcome: "forked", handoverResult: "complete" } } });
+        expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe("%1");
         expect(sessions).toContainEqual(expect.objectContaining({ status: "running", resume_token: successorToken }));
       }
+      expect(respawnPane).not.toHaveBeenCalled();
       return;
     }
     if (unavailable || (headerless && mode.endsWith("-unavailable"))) {

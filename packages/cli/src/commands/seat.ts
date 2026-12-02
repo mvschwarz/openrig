@@ -200,7 +200,8 @@ interface SeatHandoverMutationResult {
   warnings?: string[];
   /** OPR.0.5.5.5 — per-source execution record (wire mirror of the daemon shape). */
   sourceOutcome?:
-    | { mode: "fork"; forkedFrom: string; forkId?: "captured" | "pending" | "none"; limit?: string }
+    | { mode: "fork"; forkedFrom: string; forkId?: "captured" | "pending" | "none"; limit?: string;
+        claudeFork?: { source: "reopened"; successor: "interactive_only" | "stored" | "unknown" } }
     | { mode: "rebuild"; primedArtifacts: Array<{ address: string; label: string }>; gaps: string[]; emptyChainReason?: string; permissions?: { state: string; detail: string };
         model?: { requested: string | null; predecessorCompared: false } };
   /** A packet passed at launch or typed afterward, with its submission still unconfirmed. */
@@ -212,7 +213,8 @@ interface SeatHandoverMutationResult {
   sideEffects: {
     departingSessionKilled: false;
     /** Absent from an older daemon, whose receipt reported both side effects as a fixed false. */
-    departingProcess?: "ended-graceful" | "ended-forced" | "not-touched";
+    departingProcess?: "ended-graceful" | "ended-forced" | "not-touched" | "unknown";
+    stagingCleanup?: { state: "leftover"; session: string; detail: string };
     /** #3901: what happened to the previous occupant, in a sentence (absent from older daemons). */
     departingProcessDetail?: string;
     startupContextDelivered: boolean;
@@ -224,6 +226,14 @@ const DEPARTING_PROCESS_LINES = {
   "ended-graceful": "The previous occupant wasn't forced to stop: it exited through its own shutdown, or had already exited. Its tmux session was kept, and the successor runs in the same pane.",
   "ended-forced": "The previous occupant was stopped by a signal: it didn't exit through its own shutdown, or that couldn't be confirmed. Its tmux session was kept, and the successor runs in the same pane.",
   "not-touched": "The previous occupant's process wasn't touched: the successor was an existing session.",
+  "unknown": "The previous occupant's process outcome is unknown.",
+} as const;
+
+const STAGED_DEPARTING_PROCESS_LINES = {
+  "ended-graceful": "The previous occupant's process exited without a forced stop, or had already exited.",
+  "ended-forced": "The previous occupant's process was stopped by a signal.",
+  "not-touched": "The previous occupant's process was left untouched.",
+  "unknown": DEPARTING_PROCESS_LINES.unknown,
 } as const;
 
 interface SeatSwitchClientResponse {
@@ -486,7 +496,9 @@ function printHumanHandoverResult(result: SeatHandoverMutationResult): void {
     console.log(result.sideEffects.provenanceRecordWritten
       ? "The handover's lineage record (occupant tenure) was written."
       : "The handover's lineage record (occupant tenure) was NOT written; check the daemon log, which names the first such failure since the daemon started. The seat is already bound to the successor, so don't run the handover again.");
-    console.log(DEPARTING_PROCESS_LINES[result.sideEffects.departingProcess]);
+    const stagedFork = result.sourceOutcome?.mode === "fork" && result.sourceOutcome.claudeFork;
+    if (stagedFork) console.log("The canonical seat now holds the verified successor pane.");
+    console.log((stagedFork ? STAGED_DEPARTING_PROCESS_LINES : DEPARTING_PROCESS_LINES)[result.sideEffects.departingProcess]);
     if (result.sideEffects.departingProcessDetail) console.log(result.sideEffects.departingProcessDetail);
   }
   // OPR.0.5.5.5 — the per-source execution record: what actually carried context.
@@ -499,6 +511,13 @@ function printHumanHandoverResult(result: SeatHandoverMutationResult): void {
       if (result.sourceOutcome.forkId === "pending") console.log(`Fork id: PENDING. ${result.sourceOutcome.limit ?? ""}`.trim());
       // #3044: a recovered fork whose parent couldn't be checked says so.
       else if (result.sourceOutcome.limit) console.log(result.sourceOutcome.limit);
+      if (result.sourceOutcome.claudeFork) {
+        const status = result.sourceOutcome.claudeFork.successor;
+        const evidence = status === "stored" ? "A conversation file is present. Reopening this new fork has not been tested."
+          : status === "interactive_only" ? "No saved conversation file was found for this new fork."
+          : "Storage for this new fork could not be verified.";
+        console.log(`Claude reopened the source and the fork reached its prompt. ${evidence}`);
+      }
     }
   } else if (result.sourceOutcome?.mode === "rebuild") {
     const outcome = result.sourceOutcome;

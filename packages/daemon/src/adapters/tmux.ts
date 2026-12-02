@@ -2111,7 +2111,8 @@ export class TmuxAdapter {
    *  pane, so the seat's session keeps its name and the staging session holds the predecessor. Both memberships are
    *  checked by tmux at the write, and the same exchange undoes an uncommitted one. Requires the seat's lifecycle lease
    *  and the staging session this lease created. */
-  async swapRuntimeSwitchPanes(input: { nodeId: string; stagingSession: string; canonicalSession: string; canonicalPane: string; stagedPane: string }): Promise<TmuxResult> {
+  async swapRuntimeSwitchPanes(input: { nodeId: string; stagingSession: string; canonicalSession: string; canonicalPane: string; stagedPane: string;
+    allowOtherCanonicalPanes?: true }): Promise<TmuxResult> {
     try {
       const created = this.freshManaged.get(input.stagingSession);
       if (this.deliveryGuard?.maybeTarget(input.stagingSession)) throw new Error("The staging session is now another seat's; nothing was exchanged.");
@@ -2121,7 +2122,9 @@ export class TmuxAdapter {
       if (!/^%\d+$/.test(input.canonicalPane) || !/^%\d+$/.test(input.stagedPane)) throw new Error("Exact pane ids are required.");
       const canonical = await this.listPanes(input.canonicalSession);
       const staged = await this.listPanes(input.stagingSession);
-      if (canonical.length !== 1 || canonical[0]!.id !== input.canonicalPane || staged.length !== 1 || staged[0]!.id !== input.stagedPane) {
+      const active = canonical.find(pane => pane.active) ?? canonical[0];
+      if ((!input.allowOtherCanonicalPanes && canonical.length !== 1) || active?.id !== input.canonicalPane
+        || staged.length !== 1 || staged[0]?.id !== input.stagedPane) {
         throw new Error("The seat's or the staging session's pane changed; nothing was exchanged.");
       }
       const sessionId = async (pane: string) => {
