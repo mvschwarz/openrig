@@ -23,8 +23,8 @@ type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault
 
 /** Slice 13: an opted-in Claude seat's hook bridge, merged into the session's one --settings value beside any hooks
  *  already there. SessionStart and Stop run the waiter as `asyncRewake` command hooks (Claude Code 2.1.322's schema:
- *  "runs in background and wakes the model on exit code 2"), with a timeout past an hour idle; UserPromptSubmit runs the
- *  quick turn marker. Each command is this daemon's node and the bundled script, quoted for the shell. */
+ *  "runs in background and wakes the model on exit code 2"), with a timeout past an hour idle, and so does StopFailure,
+ *  which Claude Code sends instead of Stop when an API error ends the turn; UserPromptSubmit runs the quick turn marker. Each command is this daemon's node and the bundled script, quoted for the shell. */
 export function withHookBridge(args: string[], on: boolean, script = fileURLToPath(new URL("../../assets/claude-hook-bridge.cjs", import.meta.url))): string[] {
   if (!on || !existsSync(script)) return args;
   const command = (mode: string) => [process.execPath, script, mode].map(shellQuote).join(" ");
@@ -32,6 +32,7 @@ export function withHookBridge(args: string[], on: boolean, script = fileURLToPa
   const bridge: Record<string, unknown[]> = {
     SessionStart: [{ hooks: [waiter] }],
     Stop: [{ hooks: [waiter] }],
+    StopFailure: [{ hooks: [waiter] }],
     UserPromptSubmit: [{ hooks: [{ type: "command", command: command("turn"), timeout: 5 }] }],
   };
   const at = args.indexOf("--settings");

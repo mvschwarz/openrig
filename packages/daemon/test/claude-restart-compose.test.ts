@@ -1,10 +1,11 @@
-// #3766 — composing a Claude seat's in-place restart: the running launch is kept, and only OpenRig's own settings
-// entries (the hook bridge's hooks, the throttled status line) are set or cleared to what OpenRig selects now.
+// #3766 — composing a Claude seat's in-place restart: the running launch is kept, and only the hook bridge's hooks are
+// set or cleared to what OpenRig selects now. OpenRig's status line is the launch telemetry step's (after #3916), so a
+// status line in the running settings is left as it runs here.
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { composeClaudeRestartArguments, isHookBridgeHook, isThrottledStatusLineCommand, type OwnedSettingSelection } from "../src/domain/claude-restart-compose.js";
+import { composeClaudeRestartArguments, isHookBridgeHook, type OwnedSettingSelection } from "../src/domain/claude-restart-compose.js";
 import { continuationArguments } from "../src/domain/claude-continuation-launch.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 
@@ -21,17 +22,17 @@ const bridgeHooks = { SessionStart: [{ hooks: [waiter] }], Stop: [{ hooks: [wait
 const throttled = { type: "command", command: `f=/state/ctx/seat; p=$(cat); printf '%s' "$p" | node /seat/.openrig/context-collector.cjs /state/ctx /state/usage` };
 const custom = { SessionStart: [{ hooks: [{ type: "command", command: "my-own-hook" }] }] };
 
-const off: OwnedSettingSelection = { hookBridge: { on: false }, statusLine: { value: null } };
-const bridgeOnly: OwnedSettingSelection = { hookBridge: { on: true }, statusLine: { value: null } };
+const off: OwnedSettingSelection = { hookBridge: { on: false } };
+const bridgeOnly: OwnedSettingSelection = { hookBridge: { on: true } };
 const settingsOf = (args: string[]) => JSON.parse(args[args.indexOf("--settings") + 1]!) as Record<string, any>;
 const outcome = (composed: ReturnType<typeof composeClaudeRestartArguments>, name: string) => composed.settings.find((s) => s.name === name)!;
 
 describe("composing a Claude restart", () => {
   it("keeps every running option, in its order and with its exact bytes, when nothing OpenRig owns changes", () => {
-    const captured = ["--permission-mode", "auto", "--settings", JSON.stringify({ permissions: { allow: ["Read"] }, hooks: custom }), "--model", "opus", "--effort", "high", "--add-dir", "/a b", "--name", "dev-impl@rig"];
+    const captured = ["--permission-mode", "auto", "--settings", JSON.stringify({ permissions: { allow: ["Read"] }, hooks: custom, statusLine: throttled }), "--model", "opus", "--effort", "high", "--add-dir", "/a b", "--name", "dev-impl@rig"];
     const composed = composeClaudeRestartArguments(captured, off, undefined, script);
     expect(composed.args).toEqual(captured);
-    expect(composed.settings.map((s) => s.result)).toEqual(["kept", "kept"]);
+    expect(composed.settings.map((s) => s.result)).toEqual(["kept"]);
   });
 
   it("the regression: captured arguments without the bridge don't discard a newly selected bridge", () => {
@@ -42,25 +43,24 @@ describe("composing a Claude restart", () => {
     expect(outcome(composed, "hook_bridge")).toMatchObject({ running: "off", selected: "on", composed: "on", result: "set" });
   });
 
-  it("sets both owned settings into a launch that had no --settings at all", () => {
-    const composed = composeClaudeRestartArguments(["--model", "opus"], { hookBridge: { on: true }, statusLine: { value: throttled } }, undefined, script);
+  it("sets the bridge into a launch that had no --settings at all", () => {
+    const composed = composeClaudeRestartArguments(["--model", "opus"], bridgeOnly, undefined, script);
     expect(composed.args.slice(0, 2)).toEqual(["--model", "opus"]);
-    expect(settingsOf(composed.args)).toEqual({ hooks: bridgeHooks, statusLine: throttled });
-    expect(composed.settings.map((s) => s.result)).toEqual(["set", "set"]);
+    expect(settingsOf(composed.args)).toEqual({ hooks: bridgeHooks });
+    expect(composed.settings.map((s) => s.result)).toEqual(["set"]);
   });
 
-  it("clears the bridge and status line OpenRig no longer selects, keeping custom hooks and other keys in place", () => {
+  it("clears the bridge OpenRig no longer selects, keeping custom hooks, the status line and other keys in place", () => {
     const running = { permissions: { allow: ["Read"] }, hooks: { SessionStart: [{ hooks: [{ type: "command", command: "my-own-hook" }, waiter] }], Stop: [{ hooks: [waiter] }], UserPromptSubmit: [{ hooks: [turn] }] }, statusLine: throttled, idleCompaction: false };
-    const composed = composeClaudeRestartArguments(["--settings", JSON.stringify(running)], { hookBridge: { on: false, why: "the seat's hook bridge is off" }, statusLine: { value: null } }, undefined, script);
-    expect(settingsOf(composed.args)).toEqual({ permissions: { allow: ["Read"] }, hooks: custom, idleCompaction: false });
+    const composed = composeClaudeRestartArguments(["--settings", JSON.stringify(running)], { hookBridge: { on: false, why: "the seat's hook bridge is off" } }, undefined, script);
+    expect(settingsOf(composed.args)).toEqual({ permissions: { allow: ["Read"] }, hooks: custom, statusLine: throttled, idleCompaction: false });
     expect(outcome(composed, "hook_bridge")).toMatchObject({ running: "on", composed: "off", result: "cleared" });
     expect(outcome(composed, "hook_bridge").detail).toContain("the seat's hook bridge is off");
-    expect(outcome(composed, "status_line")).toMatchObject({ running: "on", composed: "off", result: "cleared" });
   });
 
   it("an unsupported bridge version clears the bridge, with why, and isn't a refusal", () => {
     const composed = composeClaudeRestartArguments(["--settings", JSON.stringify({ hooks: bridgeHooks })],
-      { hookBridge: { on: false, why: "the target Claude 2.1.200 is older than the bridge's 2.1.287; delivery stays typed" }, statusLine: { value: null } }, undefined, script);
+      { hookBridge: { on: false, why: "the target Claude 2.1.200 is older than the bridge's 2.1.287; delivery stays typed" } }, undefined, script);
     expect(composed.args).toEqual(["--settings", "{}"]);
     expect(outcome(composed, "hook_bridge").detail).toContain("delivery stays typed");
   });
@@ -72,35 +72,27 @@ describe("composing a Claude restart", () => {
     expect(outcome(composed, "hook_bridge")).toMatchObject({ running: "on", composed: "on", result: "set" });
   });
 
-  it("an opaque settings file is sent as it is, and each selection is named not applied, never kept", () => {
+  it("an opaque settings file is sent as it is, and the bridge is named not applied, never kept", () => {
     const captured = ["--settings", "/home/me/my rules.json", "--model", "opus"];
-    const composed = composeClaudeRestartArguments(captured, { hookBridge: { on: true }, statusLine: { value: throttled } }, undefined, script);
+    const composed = composeClaudeRestartArguments(captured, bridgeOnly, undefined, script);
     expect(composed.args).toEqual(captured);
-    expect(composed.settings.map((s) => [s.running, s.composed, s.result])).toEqual([["unknown", "unknown", "not_applied"], ["unknown", "unknown", "not_applied"]]);
+    expect(composed.settings.map((s) => [s.running, s.composed, s.result])).toEqual([["unknown", "unknown", "not_applied"]]);
   });
 
-  it("a custom status line in the running settings wins over the throttle, which is named not applied", () => {
-    const mine = { type: "command", command: "my-status" };
-    const composed = composeClaudeRestartArguments(["--settings", JSON.stringify({ statusLine: mine })], { hookBridge: { on: false }, statusLine: { value: throttled } }, undefined, script);
-    expect(settingsOf(composed.args)).toEqual({ statusLine: mine });
-    expect(outcome(composed, "status_line")).toMatchObject({ result: "not_applied", composed: "on" });
-  });
-
-  // The maintainer's item 7: a plain collector an earlier launch sent, from any install's path, is OpenRig's, not the person's.
-  it("a plain OpenRig collector as the status line is OpenRig's: replaced with the one selected now, or cleared", () => {
-    const plain = { type: "command", command: "node /old/install/.openrig/context-collector.cjs /state/ctx /state/usage" };
-    const captured = ["--settings", JSON.stringify({ permissions: { allow: ["Read"] }, statusLine: plain })];
-    const on = composeClaudeRestartArguments(captured, { hookBridge: { on: false }, statusLine: { value: throttled } }, undefined, script);
-    expect(settingsOf(on.args)).toEqual({ permissions: { allow: ["Read"] }, statusLine: throttled });
-    expect(outcome(on, "status_line")).toMatchObject({ running: "on", composed: "on", result: "set" });
-    const cleared = composeClaudeRestartArguments(captured, off, undefined, script);
-    expect(settingsOf(cleared.args)).toEqual({ permissions: { allow: ["Read"] } });
-    expect(outcome(cleared, "status_line")).toMatchObject({ composed: "off", result: "cleared" });
+  // After #3916 every launch composes OpenRig's status line in its telemetry step, which the restart's command runs; the
+  // composer leaves a running status line, OpenRig's or the person's, as it is.
+  it("leaves a status line as it runs, OpenRig's collector or the person's own, for the launch's own step", () => {
+    for (const line of [throttled, { type: "command", command: "node /old/install/.openrig/context-collector.cjs /state/ctx /state/usage" }, { type: "command", command: "my-status" }]) {
+      const captured = ["--settings", JSON.stringify({ permissions: { allow: ["Read"] }, statusLine: line })];
+      const composed = composeClaudeRestartArguments(captured, off, undefined, script);
+      expect(composed.args).toEqual(captured);
+      expect(composed.settings.map((s) => s.name)).toEqual(["hook_bridge"]);
+    }
   });
 
   it("an inline --settings= value keeps its form, and earlier values only lose OpenRig's entries", () => {
     const captured = [`--settings=${JSON.stringify({ hooks: bridgeHooks, model: "x" })}`, "--settings", JSON.stringify({ permissions: {} })];
-    const composed = composeClaudeRestartArguments(captured, { hookBridge: { on: true }, statusLine: { value: null } }, undefined, script);
+    const composed = composeClaudeRestartArguments(captured, bridgeOnly, undefined, script);
     expect(composed.args[0]).toBe(`--settings=${JSON.stringify({ model: "x" })}`);
     expect(JSON.parse(composed.args[2]!)).toEqual({ permissions: {}, hooks: bridgeHooks });
   });
@@ -123,8 +115,5 @@ describe("composing a Claude restart", () => {
     expect(isHookBridgeHook(waiter)).toBe(true);
     expect(isHookBridgeHook({ type: "command", command: `${node} ${script} waiter --extra` })).toBe(false);
     expect(isHookBridgeHook({ type: "command", command: `echo claude-hook-bridge.cjs waiter` })).toBe(false);
-    expect(isThrottledStatusLineCommand(throttled.command)).toBe(true);
-    expect(isThrottledStatusLineCommand(`f=x; printf '%s' "$p" | my-collector`)).toBe(false);
-    expect(isThrottledStatusLineCommand("node /seat/.openrig/context-collector.cjs /a /b")).toBe(false);
   });
 });

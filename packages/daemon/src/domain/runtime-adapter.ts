@@ -16,6 +16,8 @@ export interface NodeBinding extends Binding {
    *  running Claude: its launch record, or a reconstruction from its command line and PATH. */
   claudeLauncher?: { path: string; how: string; reconstructed: boolean };
   claudeLaunch?: import("./claude-continuation-launch.js").ClaudeContinuationLaunch;
+  /** Resolved startup selection for the launch, when it can differ from the saved seat. */
+  claudeActivitySelected?: boolean;
   model?: string;
   effort?: string;
   /** Claude-only, session-scoped Advisor model. */

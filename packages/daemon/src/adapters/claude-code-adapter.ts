@@ -1,7 +1,8 @@
-import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, rewriteLegacyCollectorSettings, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
+import { composedSeatPermissionPolicy, continuationChoiceNotes, CONTINUATION_RULES_NOT_APPLIED, resumedClaudeArguments, sendsSeatPermissionPolicy, sentClaudeAutoMode } from "../domain/claude-continuation-launch.js";
 import { compactionPacketLaunchEnv, managedRestoreReadRules, withManagedRestoreReads, type RestoreReadPolicy } from "../domain/managed-restore-read-access.js";
 import { operationalLaunchArgs } from "./kernel-authority.js";
-import { transportClaudeSettings } from "./claude-settings-transport.js";
+import { readSettingsFile, transportClaudeSettings } from "./claude-settings-transport.js";
+import type { ClaudeLaunchTelemetry } from "./claude-launch-telemetry.js";
 import { claudeMcpArgs } from "../domain/claude-mcp.js";
 import { claudeSeatTokenFallbackNotice } from "../domain/claude-seat-token.js";
 import nodePath from "node:path";
@@ -29,7 +30,6 @@ import { shellQuote, shellWord } from "./shell-quote.js";
 import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
 import { isOwnedCollectorCommand, removeOwnedClaudeSettings, removeRepointedLegacyCollector, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
 import { type ClaudeJsonFragmentType } from "../domain/types.js";
-import { throttledStatusLineForLaunch } from "../domain/claude-statusline-throttle.js";
 import { insideMissingFolder, isFilesystemRoot } from "../domain/cwd-resolution.js";
 import { claudeStrictTrustRoot } from "../domain/claude-git-trust-root.js";
 import { observeClaudePermission } from "../domain/permission-drift.js";
@@ -135,6 +135,8 @@ function claudeWrappedLookupReason(line: string): string {
     + "OpenRig's panes start, then relaunch this seat.";
 }
 
+export type SharedLegacyCollectorCheck = (cwd: string, path: string, nodeId?: string, projectLaunch?: { paneSession?: string }) => boolean;
+
 /**
  * Claude Code runtime adapter. Projects resources to .claude/ targets
  * and delivers startup files via guidance merge, skill install, or tmux send-text.
@@ -149,9 +151,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private stateDir: string | null;
   private restoreReadPolicy: (() => RestoreReadPolicy | null) | null;
   private hookBridgeLaunch: ((nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>) | null;
-  private statuslineThrottleLaunch: ((nodeId: string) => number | null | Promise<number | null>) | null;
+  private launchTelemetry?: ClaudeLaunchTelemetry;
   private collectorAssetPath: string | null;
-  private isSharedLegacyCollector: (cwd: string, path: string, nodeId?: string) => boolean;
+  private isSharedLegacyCollector: SharedLegacyCollectorCheck;
   private nodeExecutable: string;
   private autoDriveProviderPrompts: boolean;
   private listProcesses?: NativeProcessLister;
@@ -180,11 +182,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     /** Slice 13: whether this launch adds a seat's hook bridge (opted in, on a Claude with asyncRewake), read at each
      *  launch; absent, no launch adds it. */
     hookBridgeLaunch?: (nodeId: string, executable?: string, opts?: { preview?: boolean }) => boolean | Promise<boolean>;
-    /** #3416 (3): the seat's status line throttle in seconds, or null when it has none; read at each launch. */
-    statuslineThrottleLaunch?: (nodeId: string) => number | null | Promise<number | null>;
+    launchTelemetry?: ClaudeLaunchTelemetry;
     collectorAssetPath?: string;
     /** Whether another Claude seat's cwd still reaches this legacy file; startup supplies the seat inventory. */
-    isSharedLegacyCollector?: (cwd: string, path: string, nodeId?: string) => boolean;
+    isSharedLegacyCollector?: SharedLegacyCollectorCheck;
     /** Interpreter used to write generated Claude commands; defaults to this daemon runtime. */
     nodeExecutable?: string;
     autoDriveProviderPrompts?: boolean;
@@ -213,7 +214,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.stateDir = deps.stateDir ?? null;
     this.restoreReadPolicy = deps.restoreReadPolicy ?? null;
     this.hookBridgeLaunch = deps.hookBridgeLaunch ?? null;
-    this.statuslineThrottleLaunch = deps.statuslineThrottleLaunch ?? null;
+    this.launchTelemetry = deps.launchTelemetry;
     this.collectorAssetPath = deps.collectorAssetPath ?? null;
     this.isSharedLegacyCollector = deps.isSharedLegacyCollector ?? (() => false);
     this.nodeExecutable = deps.nodeExecutable ?? process.execPath;
@@ -273,7 +274,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     );
     let activityOutcome: ActivityHookOutcome = { changed: false, delivered: false, sourceMissing: false, manifestUnavailable: false, settingsUnparseable: false };
     try {
-      activityOutcome = this.reconcileClaudeActivityHooks(binding.cwd, activityEntries.length > 0);
+      if (this.launchTelemetry) {
+        if (activityEntries.length > 0) {
+          const delivery = validateClaudeActivityHookDelivery(this.fs, this.activityRelayPath, this.claudeHooksManifestPath);
+          if (delivery.deliverable) this.stageActivityRelay(claudeActivityRelayPath(this.stateDir ?? undefined));
+          activityOutcome.delivered = delivery.deliverable;
+        }
+      } else activityOutcome = this.reconcileClaudeActivityHooks(binding.cwd, activityEntries.length > 0);
     } catch (err) {
       // #226: delivery at '/' is still attempted (it works where '/' is writable); when it fails there, say why.
       // A binding without a cwd (startup bootstraps the stored node's selection) gets the plain warning.
@@ -381,7 +388,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
 
     // Best-effort: provision context collector for managed Claude sessions
-    try { this.ensureContextCollector(binding); } catch (err) {
+    try { if (!this.launchTelemetry) this.ensureContextCollector(binding); } catch (err) {
       // Log but don't fail — collector provisioning is best-effort
       console.error(`[openrig] context collector provisioning warning: ${(err as Error).message}`);
     }
@@ -552,12 +559,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ({ ...observeClaudePermission(posture), claudeAutoMode });
     const appliedLaunch = appliedWith(autoMode.block ?? null);
     const hookBridge = (await this.hookBridgeLaunch?.(binding.nodeId, binding.claudeExecutable ?? undefined)) === true;
-    const statusLine = await this.throttledStatusLine(binding.nodeId, binding.cwd, opts.name, tokenWarnings);
     const settingsSeat = { openrigHome: this.stateDir, session: opts.name };
+    const transportSettings = async (args: string[]) => transportClaudeSettings(await this.launchTelemetry?.({
+      args, nodeId: binding.nodeId, cwd: binding.cwd, session: opts.name, paneSession: binding.tmuxSession!,
+      configDir: managed?.configDir ?? binding.claudeLaunch?.configDir ?? undefined,
+      executable: managed?.executable ?? binding.claudeExecutable, activitySelected: binding.claudeActivitySelected, warnings: tokenWarnings,
+    }) ?? args, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
     const restoreContext = (nativeSessionId: string) => ({
       openrigHome: this.stateDir, session: opts.name, cwd: binding.cwd, nativeSessionId, ...(this.restoreReadPolicy?.() ?? {}),
     });
-    const permissionArgs = (nativeSessionId: string) => withManagedRestoreReads(operationalLaunchArgs(this.runtime, { ...binding, hookBridge, ...(statusLine ? { statusLine } : {}) }),
+    const permissionArgs = (nativeSessionId: string) => withManagedRestoreReads(operationalLaunchArgs(this.runtime, { ...binding, hookBridge }),
       restoreContext(nativeSessionId));
     const permissionArg = (args: string[]) => posture + args.map(arg => ` ${shellQuote(arg)}`).join("");
     // OPR.0.5.3.1: classic-renderer env prefix (default on) → native scrollback for every
@@ -600,7 +611,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       const forkSessionId = this.sessionIdFactory();
       const forkArgs = permissionArgs(forkSessionId);
       const packetEnv = compactionPacketLaunchEnv(forkArgs, { openrigHome: this.stateDir, nativeSessionId: forkSessionId });
-      const launchArgs = transportClaudeSettings(forkArgs, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
+      const launchArgs = await transportSettings(forkArgs);
       const permissionMode = permissionArg(launchArgs);
       const cmd = managed ? managed.command(["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
         "--resume", parentId, "--fork-session", "--session-id", forkSessionId, "--name", opts.name], packetEnv)
@@ -640,18 +651,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     let nativeArgs = resumedClaudeArguments(continuation, ["--permission-mode", binding.permissionMode!, ...launchArgs, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []), ...(advisor ? ["--advisor", advisor] : []), ...mcpArgs, ...additionArgs,
       ...(opts.resumeToken ? ["--resume", opts.resumeToken] : ["--session-id", generatedSessionId!]), "--name", opts.name], opts.resumeToken ?? generatedSessionId!, effort, posture, autoMode.block ?? null, settingsSeat, seatPolicy,
       continuation?.args ? managedRestoreReadRules(restoreContext(opts.resumeToken!)) : []);
-    if (opts.resumeToken && binding.claudeLaunch?.args && this.stateDir && binding.cwd) {
-      // A seat launched before the collector moved still carries the cwd script in its captured launch settings;
-      // rewrite it to the instance copy so a native resume stops running the legacy file (#3893 review).
-      nativeArgs = rewriteLegacyCollectorSettings(nativeArgs, { cwd: binding.cwd, stateDir: this.stateDir }, settingsSeat);
-    }
     const sentNative = !!managed || !!(opts.resumeToken && binding.claudeLaunch?.args && binding.claudeExecutable);
     if (seatPolicy && continuation?.args && sentNative && !sendsSeatPermissionPolicy(nativeArgs, seatPolicy, settingsSeat)) tokenWarnings.push(CONTINUATION_RULES_NOT_APPLIED);
     // The packet variable follows the grant this launch sends: a continuation sends the running Claude's arguments.
     const packetEnv = compactionPacketLaunchEnv(sentNative ? nativeArgs : launchArgs,
       { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken ?? generatedSessionId! });
-    if (sentNative) nativeArgs = transportClaudeSettings(nativeArgs, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
-    else launchArgs = transportClaudeSettings(launchArgs, settingsSeat, tokenWarnings, binding.claudeLaunch?.args);
+    if (sentNative) nativeArgs = await transportSettings(nativeArgs);
+    else launchArgs = await transportSettings(launchArgs);
     const permissionMode = permissionArg(launchArgs);
     const cmd = managed ? managed.command(nativeArgs, { ...(opts.resumeToken ? claudeResumeLaunchEnv(opts.resumeToken) : {}), ...packetEnv }) : opts.resumeToken
       ? `${claudeResumeLaunchPrefix(opts.resumeToken)}${commandEnvPrefix(packetEnv)}${rendererPrefix}${claudeCommand} ${permissionMode}${modelArg}${effortArg}${advisorArg}${mcpArg}${additionArg} --resume ${shellQuote(opts.resumeToken)} --name ${shellWord(opts.name)}`
@@ -703,16 +709,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     return { ok: true, resumeToken: generatedSessionId!, resumeType: "claude_id", appliedLaunch: launchApplied, ...launchedExecutable, ...launchNotes() };
   }
 
-  /** #3766: what OpenRig selects for its own settings entries in a launch of this seat by `executable` now: the hook
-   *  bridge (the seat's opt-in and that Claude's version, read by the bridge's bounded reader) and the throttled status
-   *  line. Read-only, for the in-place restart's plan. */
-  async restartSelections(nodeId: string, executable: string, cwd: string, sessionName: string, opts: { preview?: boolean } = {}): Promise<OwnedSettingSelection> {
+  /** #3766: whether a launch of this seat by `executable` adds the hook bridge now (the seat's opt-in and that Claude's
+   *  version, read by the bridge's bounded reader). Read-only, for the in-place restart's plan. OpenRig's status line and
+   *  activity hooks are the launch telemetry step's, which the restart's command runs as a launch does. */
+  async restartSelections(nodeId: string, executable: string, opts: { preview?: boolean } = {}): Promise<OwnedSettingSelection> {
     const hookBridge = (await this.hookBridgeLaunch?.(nodeId, executable, opts.preview ? { preview: true } : undefined)) === true;
-    const notes: string[] = [];
-    const statusLine = await this.throttledStatusLine(nodeId, cwd, sessionName, notes) ?? null;
     return {
       hookBridge: hookBridge ? { on: true } : { on: false, why: "this seat's hook bridge isn't selected for this Claude (the seat hasn't opted in, or the Claude's version is unsupported or couldn't be read); delivery stays typed" },
-      statusLine: statusLine ? { value: statusLine } : { value: null, ...(notes[0] ? { why: notes[0] } : {}) },
     };
   }
 
@@ -725,11 +728,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound; nothing was built." };
     const warnings: string[] = [];
     const settingsSeat = { openrigHome: this.stateDir, session: binding.tmuxSession };
-    let composed = [...opts.args, "--resume", opts.resumeToken];
-    // The same step a native resume runs on captured arguments: a collector a launch sent from the seat's folder (before it
-    // moved to instance state) is rewritten to this install's copy.
-    if (this.stateDir && binding.cwd) composed = rewriteLegacyCollectorSettings(composed, { cwd: binding.cwd, stateDir: this.stateDir }, settingsSeat);
+    let composed: string[] = [...opts.args, "--resume", opts.resumeToken];
     const packetEnv = compactionPacketLaunchEnv(composed, { openrigHome: this.stateDir, nativeSessionId: opts.resumeToken });
+    // The step every launch runs on its settings: OpenRig's status line (the collector, throttled as the seat selects now)
+    // and activity hooks are composed into this launch's own settings, and an earlier launch's are replaced. The project's
+    // shared settings aren't cleaned here: the running Claude may still read them, and the stop can still be refused.
+    if (this.launchTelemetry && binding.cwd) {
+      composed = await this.launchTelemetry({ args: composed, nodeId: binding.nodeId, cwd: binding.cwd, session: binding.tmuxSession,
+        paneSession: binding.tmuxSession, ...(opts.configDir ? { configDir: opts.configDir } : {}), executable: opts.executable,
+        warnings, keepProjectSettings: true });
+    }
     const nativeArgs = transportClaudeSettings(composed, settingsSeat, warnings, opts.args);
     if (binding.permissionMode !== undefined) {
       if (!this.claudeManagedLaunch) return { ok: false, error: "The managed Claude launch is unavailable in this daemon; nothing was built." };
@@ -850,6 +858,26 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   /** Best-effort public seam for tmux-bound Claude sessions adopted outside the launch path. */
   ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void {
     this.provisionContextCollector(binding);
+  }
+
+  /** Called after launch settings were composed successfully. A live sibling may still read the project collector and relay hooks. */
+  removeLegacyLaunchSettings(cwd: string, nodeId: string, warnings: string[], paneSession?: string): void {
+    const settingsPath = nodePath.join(cwd, ".claude", "settings.local.json");
+    if (!this.fs.exists(settingsPath)) return;
+    try {
+      if (!fs.lstatSync(nodePath.dirname(settingsPath)).isDirectory()) return;
+      const previous = readSettingsFile(settingsPath);
+      const parsed: unknown = JSON.parse(previous);
+      if (!isPlainObject(parsed)) return;
+      if (this.isSharedLegacyCollector(cwd, settingsPath, nodeId, { paneSession })) return;
+      const oldCommand = isPlainObject(parsed.statusLine) ? parsed.statusLine.command : undefined;
+      if (removeOwnedClaudeSettings(parsed)) {
+        replaceClaudeFragment(settingsPath, JSON.stringify(parsed, null, 2), previous, cwd);
+        removeRepointedLegacyCollector(cwd, oldCommand, path => this.isSharedLegacyCollector(cwd, path, nodeId));
+      }
+    } catch {
+      warnings.push("OpenRig left the prior Claude project settings in place because their ownership or contents could not be verified.");
+    }
   }
 
   /** Best-effort public seam for user-scope Claude bootstrap used by managed sessions. */
@@ -1620,48 +1648,15 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
    *   cache for that seat is retained.
    * The read-modify-write below is not safe against a concurrent writer of the same file.
    */
-  /** #3416 (3): the throttled status line for this launch's --settings, when the seat opted in and its folder's own
-   *  status line is OpenRig's collector or absent; otherwise undefined, with a note when the folder's settings win. */
-  private async throttledStatusLine(nodeId: string, cwd: string | null | undefined, sessionName: string,
-    notes: string[]): Promise<Record<string, unknown> | undefined> {
-    const seconds = await this.statuslineThrottleLaunch?.(nodeId) ?? null;
-    if (seconds === null || !this.stateDir || !cwd) return undefined;
-    const result = throttledStatusLineForLaunch({ readFile: (p: string) => this.fs.readFile(p), exists: (p: string) => this.fs.exists(p), cwd,
-      stateDir: this.stateDir, nodeExecutable: this.nodeExecutable, sessionName, seconds });
-    if ("note" in result) { notes.push(result.note); return undefined; }
-    return result.statusLine;
-  }
-
   private provisionContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void {
     if (!this.stateDir || !this.collectorAssetPath || !binding.cwd) return;
     // A seat folder this machine doesn't have isn't recreated to hold the collector (insideMissingFolder); this runs on
     // every context poll, so it says nothing: the restore names the missing folder once.
     if (insideMissingFolder(binding.cwd, binding.cwd, this.folderPresent)) return;
+    const collectorDest = this.stageContextCollector();
+    if (!collectorDest) return;
     const contextDir = contextUsageDirectory(this.stateDir);
     const providerUsageDir = providerUsageDirectory(this.stateDir);
-    this.fs.mkdirp(contextDir);
-    this.fs.mkdirp(providerUsageDir);
-
-    // 1. Keep one collector in instance state. When lstat is available, read only a regular file of the shipped size;
-    // replace everything else unread, including links, devices and FIFOs (#4170). Otherwise compare bytes directly.
-    const collectorDest = contextCollectorPath(this.stateDir);
-    let shipped: string;
-    try { shipped = this.fs.readFile(this.collectorAssetPath); } catch { return; }
-    const shippedSize = Buffer.byteLength(shipped);
-    const holdsShippedBytes = (): boolean => {
-      try {
-        return (!this.fs.regularFileSize || this.fs.regularFileSize(collectorDest) === shippedSize)
-          && this.fs.readFile(collectorDest) === shipped;
-      } catch { return false; }
-    };
-    if (!holdsShippedBytes()) {
-      try {
-        this.fs.mkdirp(nodePath.dirname(collectorDest));
-        this.fs.copyFile(this.collectorAssetPath, collectorDest, { atomicOnly: true });
-      } catch { return; } // A staging failure leaves the shared copy and legacy settings alone; the next poll retries.
-      // Migrate settings and clean up the legacy copy only after verifying the staged bytes with the same read guard.
-      if (!holdsShippedBytes()) return;
-    }
 
     // 2. Merge status line config into .claude/settings.local.json
     const settingsPath = nodePath.join(binding.cwd, ".claude", "settings.local.json");
@@ -1697,6 +1692,46 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
     this.fs.writeFile(settingsPath, JSON.stringify(existing, null, 2));
     removeRepointedLegacyCollector(binding.cwd, current, (path) => this.isSharedLegacyCollector(binding.cwd!, path, binding.nodeId));
+  }
+
+  stageContextCollector(): string | undefined {
+    if (!this.stateDir || !this.collectorAssetPath) return undefined;
+    const dest = contextCollectorPath(this.stateDir);
+    try {
+      const shipped = this.fs.readFile(this.collectorAssetPath);
+      const matches = () => {
+        try {
+          return (!this.fs.regularFileSize || this.fs.regularFileSize(dest) === Buffer.byteLength(shipped))
+            && this.fs.readFile(dest) === shipped;
+        } catch { return false; }
+      };
+      this.fs.mkdirp(contextUsageDirectory(this.stateDir));
+      this.fs.mkdirp(providerUsageDirectory(this.stateDir));
+      if (!matches()) {
+        this.fs.mkdirp(nodePath.dirname(dest));
+        this.fs.copyFile(this.collectorAssetPath, dest, { atomicOnly: true });
+        if (!matches()) return undefined;
+      }
+      return dest;
+    } catch { return undefined; }
+  }
+
+  private stageActivityRelay(relayDest: string): void {
+    this.fs.mkdirp(nodePath.dirname(relayDest));
+    // Sibling seats share this relay. Do not truncate identical bytes while a hook reads it.
+    if (!this.fs.exists(relayDest) || this.fs.readFile(relayDest) !== this.fs.readFile(this.activityRelayPath!)) {
+      this.fs.copyFile(this.activityRelayPath!, relayDest);
+    }
+    this.preserveMode(this.activityRelayPath!, relayDest);
+    const descriptorSource = nodePath.join(nodePath.dirname(this.activityRelayPath!), "permission-stop-descriptor.cjs");
+    const descriptorDest = nodePath.join(nodePath.dirname(relayDest), "permission-stop-descriptor.cjs");
+    try {
+      if (this.fs.exists(descriptorSource)
+        && (!this.fs.exists(descriptorDest) || this.fs.readFile(descriptorDest) !== this.fs.readFile(descriptorSource))) {
+        this.fs.copyFile(descriptorSource, descriptorDest);
+        this.preserveMode(descriptorSource, descriptorDest);
+      }
+    } catch { /* Formatter unavailable: the relay withholds details; existing hooks remain deliverable. */ }
   }
 
   /**
@@ -1761,23 +1796,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // 2. Deliverable enable: copy the relay asset + upsert the owned entry for each
     //    PREVALIDATED relay event (derived from the canonical manifest above).
     if (deliverable) {
-      this.fs.mkdirp(nodePath.dirname(relayDest));
-      // Sibling seats share this relay. Do not truncate identical bytes while a hook reads it.
-      if (!this.fs.exists(relayDest) || this.fs.readFile(relayDest) !== this.fs.readFile(this.activityRelayPath!)) {
-        this.fs.copyFile(this.activityRelayPath!, relayDest);
-      }
-      this.preserveMode(this.activityRelayPath!, relayDest);
-      // The relay can run without its diagnostic formatter (it withholds details), but a managed
-      // copy needs the sibling asset too. Missing assets do not suppress existing activity hooks.
-      const descriptorSource = nodePath.join(nodePath.dirname(this.activityRelayPath!), "permission-stop-descriptor.cjs");
-      const descriptorDest = nodePath.join(nodePath.dirname(relayDest), "permission-stop-descriptor.cjs");
-      try {
-        if (this.fs.exists(descriptorSource)
-          && (!this.fs.exists(descriptorDest) || this.fs.readFile(descriptorDest) !== this.fs.readFile(descriptorSource))) {
-          this.fs.copyFile(descriptorSource, descriptorDest);
-          this.preserveMode(descriptorSource, descriptorDest);
-        }
-      } catch { /* Formatter unavailable: the relay withholds details; existing hooks remain deliverable. */ }
+      this.stageActivityRelay(relayDest);
       for (const { event, timeout } of derivedEvents) {
         const groups = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : [];
         const hook: Record<string, unknown> = { type: "command", command: ownedCmd };

@@ -271,7 +271,7 @@ function world(options: WorldOptions = {}) {
     runtime: "claude-code",
     async restartSelections(): Promise<OwnedSettingSelection> {
       calls.push("restartSelections");
-      return options.selection ?? { hookBridge: { on: false }, statusLine: { value: null } };
+      return options.selection ?? { hookBridge: { on: false } };
     },
     async buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[]; configDir: string | null | undefined }) {
       if (options.changesBeforeStop === "process") {
@@ -483,9 +483,9 @@ describe("rig seat restart --keep-conversation, Claude: nothing to change", () =
   });
 
   it("an owned setting to set is a reason to restart even when the version is conclusive", async () => {
-    const w = world({ launchRecord: {}, selection: { hookBridge: { on: false }, statusLine: { value: { type: "command", command: "x" } } } });
+    const w = world({ launchRecord: {}, selection: { hookBridge: { on: true } } });
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true }))
-      .toMatchObject({ change: { applies: true, reasons: [expect.stringContaining("status_line")] } });
+      .toMatchObject({ change: { applies: true, reasons: [expect.stringContaining("hook_bridge")] } });
   });
 });
 

@@ -1096,7 +1096,9 @@ describe("RestoreCheckService", () => {
     }));
     const hook = service.check({}).checks.find(entry => entry.check === "seat.dev-impl@test-rig.hooks");
     expect(hook?.status).toBe("yellow");
-    expect(hook?.evidence).toContain("missing relay entries for: Stop");
+    expect(hook?.evidence).toContain("Stop");
+    expect(hook?.evidence).toContain("launch settings");
+    expect(hook?.remediation).toBe("");
   });
 
   it("treats deliberately unselected Claude activity hooks as not applicable", () => {

@@ -15,7 +15,8 @@ import { createFullTestDb } from "./helpers/test-app.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
-import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
+import { contextCollectorPath, contextUsageDirectory, providerUsageDirectory } from "../src/domain/telemetry-state-paths.js";
+import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
 
 const TOKEN = "11111111-1111-4111-8111-111111111111";
 const CLAUDE = "/usr/local/bin/claude";
@@ -121,19 +122,32 @@ describe("buildRestartCommand, managed launch (a seat with a permission mode)", 
     expect(resumes(built.command)).toBe(1);
   });
 
-  // The maintainer's item 7: the restart runs captured arguments through the same step a native resume does.
-  it("a collector a launch sent from the seat's folder is rewritten to this install's copy, as a resume does", async () => {
+  // The maintainer's item 7, after #3916: the restart runs its arguments through the step every launch runs on its settings
+  // (main's withClaudeLaunchTelemetry here), so a collector an earlier launch sent from the seat's folder becomes this
+  // install's, and the project's shared settings aren't cleaned while the running Claude may still read them.
+  it("the restart's arguments go through the launch's telemetry step, which replaces an earlier launch's collector, and keeps the project's settings", async () => {
     let sent: readonly string[] = [];
     const prepare = vi.fn(async () => ({ warnings: [], command: (args: readonly string[]) => { sent = args; return "MANAGED"; } }));
     const stateDir = tmpdir();
-    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir, sleep: async () => {},
+    const cwd = tmpdir();
+    const collector = contextCollectorPath(stateDir);
+    const inputs: Array<Parameters<ClaudeLaunchTelemetry>[0]> = [];
+    const launchTelemetry: ClaudeLaunchTelemetry = async (input) => {
+      inputs.push(input);
+      return withClaudeLaunchTelemetry(input.args, { openrigHome: stateDir, session: input.session, cwd: input.cwd, configDir: tmpdir(),
+        collector, relay: nodePath.join(stateDir, "relay.cjs"), events: [], throttleSeconds: null }, input.warnings);
+    };
+    const adapter = new ClaudeCodeAdapter({ tmux: mockTmux(), fsOps: fsOps(), stateDir, sleep: async () => {}, launchTelemetry,
       claudeManagedLaunch: { prepare } as unknown as ClaudeManagedLaunch });
-    const legacy = managedClaudeNodeCommand("node", "/work/sub/.openrig/context-collector.cjs", "/s/ctx", "/s/usage");
+    const legacy = managedClaudeNodeCommand("node", nodePath.join(cwd, ".openrig", "context-collector.cjs"), "/s/ctx", "/s/usage");
     const settings = JSON.stringify({ permissions: { allow: ["Read"] }, statusLine: { type: "command", command: legacy } });
-    expect(await adapter.buildRestartCommand(binding({ permissionMode: "auto", cwd: "/work/sub" }),
+    expect(await adapter.buildRestartCommand(binding({ permissionMode: "auto", cwd }),
       { resumeToken: TOKEN, executable: CLAUDE, args: ["--settings", settings], configDir: null })).toMatchObject({ ok: true });
-    const statusLine = JSON.parse(sent[sent.indexOf("--settings") + 1]!).statusLine;
-    expect(statusLine.command).toBe(managedClaudeNodeCommand("node", contextCollectorPath(stateDir), "/s/ctx", "/s/usage"));
+    expect(inputs).toEqual([expect.objectContaining({ nodeId: "n1", cwd, executable: CLAUDE, keepProjectSettings: true })]);
+    const composed = JSON.parse(sent[sent.indexOf("--settings") + 1]!);
+    expect(composed.permissions).toEqual({ allow: ["Read"] });
+    expect(composed.statusLine.command).toBe(managedClaudeNodeCommand(process.execPath, collector,
+      contextUsageDirectory(stateDir), providerUsageDirectory(stateDir)));
   });
 
   it("the real managed launch takes the seat's recorded folder as recorded, and refuses the OS's resolved spelling of it", async () => {

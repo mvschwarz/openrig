@@ -293,11 +293,7 @@ describe("ContextMonitor", () => {
     const usage = store.getForNode(node.id, sessionName);
     expect(usage.availability).toBe("known");
     expect(usage.usedPercentage).toBe(67);
-    expect(ensureContextCollectorSpy).toHaveBeenCalledWith({
-      nodeId: node.id,
-      cwd: undefined,
-      tmuxSession: sessionName,
-    });
+    expect(ensureContextCollectorSpy).not.toHaveBeenCalled();
   });
 
   // T2: pollOnce discovers running Codex sessions and persists usage from token_count events
@@ -468,6 +464,9 @@ describe("ContextMonitor", () => {
     const usage = store.getForNode(node.id, "adopted-session");
     expect(usage.availability).toBe("known");
     expect(usage.usedPercentage).toBe(67);
+    expect(ensureContextCollectorSpy).toHaveBeenCalledWith({
+      nodeId: node.id, cwd: undefined, tmuxSession: "adopted-session",
+    });
   });
 
   it("external_cli Claude sessions are not polled", async () => {

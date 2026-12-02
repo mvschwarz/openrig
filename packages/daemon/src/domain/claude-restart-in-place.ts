@@ -45,7 +45,7 @@ import {
 
 /** The Claude launch surface this restart reuses (ClaudeCodeAdapter). */
 export interface InPlaceClaudeLauncher {
-  restartSelections(nodeId: string, executable: string, cwd: string, sessionName: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
+  restartSelections(nodeId: string, executable: string, opts?: { preview?: boolean }): Promise<OwnedSettingSelection>;
   buildRestartCommand(binding: NodeBinding, opts: { resumeToken: string; executable: string; args: readonly string[];
     configDir: string | null | undefined; launchShell?: string }): Promise<{ ok: true; command: string; core: string; posix: boolean; warnings: string[] } | { ok: false; error: string }>;
   sendRestartCommand(binding: NodeBinding, built: { command: string; posix: boolean }, launch: { resumeToken: string; executable: string }): Promise<HarnessLaunchResult>;
@@ -632,7 +632,7 @@ export class ClaudeInPlaceRestart {
       relaunchCwd = seatCwd;
     }
 
-    const selection = await this.deps.claude.restartSelections(seat.nodeId, launcher.target, cwd, sessionName, { preview: seenStartedSeq === null });
+    const selection = await this.deps.claude.restartSelections(seat.nodeId, launcher.target, { preview: seenStartedSeq === null });
     const composed = composeClaudeRestartArguments(captured.args, selection, { session: sessionName });
     // The target file's identity, taken before its version is read: the relaunch's record credits that version only when
     // the file it launches still has it.
@@ -1081,13 +1081,12 @@ function isClaudeLauncher(row: NativeProcessRow): boolean {
   return /^claude/i.test(name) || (name === "node" && processArgv(row.command).some((arg) => /claude/i.test(arg)));
 }
 
-/** Whether the replacement's arguments carry an OpenRig setting: its hook bridge hooks, its throttled status line. Null
- *  when a --settings value is a file (a large or unchanged settings value goes by file): its contents aren't in argv. */
+/** Whether the replacement's arguments carry an OpenRig setting: its hook bridge hooks. Null when a --settings value is a
+ *  file (a large or unchanged settings value goes by file): its contents aren't in argv. */
 function emittedSetting(argv: string[], name: string): boolean | null {
   const values = argv.flatMap((arg, at) => arg === "--settings" ? [argv[at + 1] ?? ""] : arg.startsWith("--settings=") ? [arg.slice("--settings=".length)] : []);
   if (values.some((value) => !value.trimStart().startsWith("{"))) return null;
-  const text = argv.join("\n");
-  return name === "hook_bridge" ? text.includes("claude-hook-bridge.cjs") : text.includes("context-collector.cjs") && text.includes("\"statusLine\"");
+  return name === "hook_bridge" ? argv.join("\n").includes("claude-hook-bridge.cjs") : null;
 }
 
 export function defaultClaudeRestartIo(db: BetterSqlite3.Database): ClaudeRestartIo {

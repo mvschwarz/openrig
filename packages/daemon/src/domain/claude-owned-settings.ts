@@ -5,8 +5,9 @@
 
 import fs from "node:fs";
 import nodePath from "node:path";
-import { CLAUDE_ACTIVITY_RELAY_RELATIVE_PATH, parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
-import { CONTEXT_COLLECTOR_RELATIVE_PATH } from "./telemetry-state-paths.js";
+import { CLAUDE_ACTIVITY_RELAY_RELATIVE_PATH, managedClaudeNodeCommand, parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
+import { CONTEXT_COLLECTOR_RELATIVE_PATH, contextUsageDirectory, providerUsageDirectory } from "./telemetry-state-paths.js";
+import { storedStatuslineThrottle, throttledCollectorCommand } from "./claude-statusline-throttle.js";
 
 // OpenRig-owned relay path suffix. Ownership is the generated Node command whose single
 // argument ends with this path — a changed prefix still matches (replace, not duplicate); a
@@ -69,6 +70,31 @@ function lastUnquotedPipe(command: string): number {
     else if (char === "|" && command[i + 1] === " ") last = i;
   }
   return last;
+}
+
+/** Recognise the previous launch-local collector even after its installation or Node interpreter has moved.
+ * The shipped asset had exactly the two instance output directories. A user's pipeline, including one that
+ * ends in that asset, is theirs unless the whole string is the wrapper OpenRig generated for this seat. */
+export function isLaunchCollectorCommand(command: string, session: string, current: string | undefined): boolean {
+  if (isOwnedCollectorCommand(command)) return true;
+  const pipe = lastUnquotedPipe(command);
+  const tail = pipe < 0 ? command : command.slice(pipe + 2);
+  const parsed = parseManagedClaudeNodeCommand(tail);
+  if (!parsed) return false;
+  const [script, contextDir, providerDir] = parsed.args;
+  if (!script || !contextDir) return false;
+  if (tail !== current && !isOwnedCollectorCommand(tail)) {
+    const home = nodePath.dirname(nodePath.dirname(contextDir));
+    if (!nodePath.isAbsolute(script) || !script.endsWith("/daemon/assets/claude-statusline-context.cjs")
+      || !nodePath.isAbsolute(contextDir) || parsed.args.length !== 3 || contextDir !== contextUsageDirectory(home)
+      || providerDir !== providerUsageDirectory(home)) return false;
+    const generated = managedClaudeNodeCommand(parsed.executable, ...parsed.args);
+    // A nonstandard process.execPath caused the older writer to fall back to an unquoted PATH lookup of node.
+    if (tail !== generated && !(parsed.executable === "node" && tail === generated.replace(/^exec 'node' /, "exec node "))) return false;
+  }
+  if (pipe < 0) return true;
+  const seconds = storedStatuslineThrottle(Number(/ -lt (\d+) \]; then exit 0; fi;;/.exec(command)?.[1]));
+  return seconds !== null && command === throttledCollectorCommand({ collectorCommand: tail, contextDir, sessionName: session, seconds });
 }
 
 /** The collector script a status line command runs, for OpenRig's own plain or throttled commands; null otherwise.
