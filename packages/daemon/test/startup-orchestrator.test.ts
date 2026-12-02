@@ -1,3 +1,4 @@
+import * as codexConfig from "../src/domain/codex-network-default.js";
 import { ActivityGrantStore } from "../src/domain/activity-grants.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
@@ -539,6 +540,9 @@ describe("StartupOrchestrator", () => {
   ] as const)("through the real %s adapter: a start writes exactly the text setup previews into %s guidance file", async (runtime, kind) => {
     const existing = kind === "an existing" ? "# Personal instructions\nPreserve these exact bytes.\n" : null;
     const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "line-exact-"));
+    const read = vi.spyOn(codexConfig, "readCodexConfiguration").mockResolvedValue({
+      ok: true, configRead: { config: { project_doc_max_bytes: 1 } }, requirementsRead: { requirements: null },
+    });
     try {
       const footprint = describeSkillRouterFootprint([]);
       const asset = nodePath.join(import.meta.dirname, "../assets/guidance/openrig-seat-skills.md");
@@ -564,8 +568,12 @@ describe("StartupOrchestrator", () => {
         resolvedStartupFiles: [{ path: "openrig-seat-skills.md", absolutePath: asset, ownerRoot: nodePath.dirname(asset), deliveryHint: "guidance_merge", required: false, appliesOn: ["fresh_start", "restore"] }],
       }));
       expect(result).toMatchObject({ ok: true, routerLine: { files: [{ outcome: "delivered" }] } });
-      expect(nodeFs.readFileSync(guidance, "utf8")).toBe(existing === null ? footprint.written : `${existing}${footprint.appended}`);
+      const written = nodeFs.readFileSync(guidance, "utf8");
+      expect(written).toBe(existing === null ? footprint.written : `${existing}${footprint.appended}`);
+      expect(result.warnings?.filter(note => note.includes("project_doc_max_bytes")) ?? []).toEqual(
+        runtime === "codex" ? [expect.stringContaining(`${Buffer.byteLength(written)} bytes`)] : []);
     } finally {
+      read.mockRestore();
       nodeFs.rmSync(root, { recursive: true, force: true });
     }
   });

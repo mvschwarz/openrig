@@ -21,7 +21,7 @@ import type {
   InstalledResource, ProjectionResult, StartupDeliveryResult, ReadinessResult, ReadinessOptions,
   HarnessLaunchResult,
 } from "../domain/runtime-adapter.js";
-import type { GuidanceChoice } from "../domain/runtime-adapter.js";
+import type { GuidanceBudgetBinding, GuidanceChoice } from "../domain/runtime-adapter.js";
 // Type-only — keeps the profile-preflight module's dynamic import lazy for
 // production (no runtime import cost from this line).
 import type { CodexProfileProbeResult } from "../domain/codex-profile-preflight.js";
@@ -38,9 +38,9 @@ import {
 } from "../domain/codex-thread-id.js";
 import { assessNativeResumeProbe, buildCodexResumeCore, codexNonLoginShellArg, hasCodexUpdateHeader, type NativeResumeProbeResult } from "../domain/native-resume-probe.js";
 import { unknownDaemonSupportMessage, type CodexDaemonSupportDetector } from "../domain/codex-daemon-support.js";
-import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultArg, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
+import { CODEX_NETWORK_DEFAULT_OVERRIDE, codexNetworkDefaultArg, readCodexConfiguration, type CodexNetworkDefaultReader } from "../domain/codex-network-default.js";
 import { resolveCodexGitAddDirs, type CodexGitAddDirResolver } from "../domain/codex-git-add-dirs.js";
-import { isPerSeatRoleGuidance, managedBlockText, perSeatRoleSkipWarning } from "../domain/managed-blocks.js";
+import { isPerSeatRoleGuidance, managedBlockText, perSeatRoleSkipWarning, trackGuidanceWrites, type ManagedBlockMergeFsOps } from "../domain/managed-blocks.js";
 import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/managed-block-records.js";
 import { excludeNewGeneratedFiles } from "../domain/generated-file-hygiene.js";
 import { codexQueueStateRoot, codexTeamWorkspaceArg, type PrepareCodexSeatFolder, type PrepareCodexTeamWorkspace } from "../domain/codex-team-workspace.js";
@@ -1036,6 +1036,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       this.launchInstructions.set(binding.tmuxSession, new Map());
       this.sentLaunchGuidance.delete(binding.tmuxSession);
     }
+    const guidance = trackGuidanceWrites(this.fs);
     const projected: string[] = [];
     const warnings: string[] = [];
     const skipped: string[] = [];
@@ -1051,7 +1052,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
           skipped.push(entry.effectiveId);
           continue;
         }
-        const didProject = this.projectEntry(entry, binding.cwd, warnings, binding.seatSkillsRoot, binding.seatSkillsRefused, this.homeFor(binding), binding);
+        const didProject = this.projectEntry(entry, binding, warnings, guidance.files);
         if (didProject) {
           projected.push(entry.effectiveId);
         } else {
@@ -1062,6 +1063,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       }
     }
 
+    // An empty batch has no guidance write to assess (including contained restore projection).
+    const warning = guidance.bytes === undefined ? undefined : await this.guidanceBudgetWarning(binding, guidance.bytes);
+    if (warning) warnings.push(warning);
     return { projected, skipped, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
@@ -1070,6 +1074,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       console.error(`[openrig] codex bootstrap warning: ${(err as Error).message}`);
     }
 
+    const guidance = trackGuidanceWrites(this.fs);
     const warnings: string[] = [];
     let delivered = 0;
     const failed: Array<{ path: string; error: string }> = [];
@@ -1081,7 +1086,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
         switch (hint) {
           case "guidance_merge": {
-            const merged = this.placeGuidance(binding.cwd, binding, file.path, content, warnings);
+            const merged = this.placeGuidance(guidance.files, binding, file.path, content, warnings);
             if (!merged) continue; // rig-role skip: do not count as delivered
             break;
           }
@@ -1116,6 +1121,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       }
     }
 
+    // An empty batch has no guidance write to assess (including contained restore projection).
+    const warning = guidance.bytes === undefined ? undefined : await this.guidanceBudgetWarning(binding, guidance.bytes);
+    if (warning) warnings.push(warning);
     return { delivered, failed, ...(warnings.length ? { warnings } : {}) };
   }
 
@@ -1710,15 +1718,15 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   private readonly folderPresent = (path: string): boolean => this.fs.folderPresent?.(path) ?? true;
 
   /** Copy one selected resource, preserving source modes and recording owned seat-skill files after writing. */
-  private projectEntry(entry: ProjectionEntry, cwd: string, warnings: string[], seatSkillsRoot?: string, seatSkillsRefused?: string,
-    home?: string, binding?: NodeBinding): boolean {
-    if (entry.category === "runtime_resource" && this.applyRuntimeResource(entry, home)) {
+  private projectEntry(entry: ProjectionEntry, binding: NodeBinding, warnings: string[], guidanceFiles: ManagedBlockMergeFsOps): boolean {
+    const { cwd, seatSkillsRoot, seatSkillsRefused } = binding;
+    if (entry.category === "runtime_resource" && this.applyRuntimeResource(entry, this.homeFor(binding))) {
       return true;
     }
 
     if (entry.category === "guidance" && entry.mergeStrategy === "managed_block") {
       const content = this.fs.readFile(entry.absolutePath);
-      return this.placeGuidance(cwd, binding, entry.effectiveId, content, warnings, entry.absolutePath);
+      return this.placeGuidance(guidanceFiles, binding, entry.effectiveId, content, warnings, entry.absolutePath);
     }
 
     // HG-1.3 plugin runtime applicability filter (per DESIGN.md §5.1):
@@ -1875,6 +1883,31 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     return true;
   }
 
+  async guidanceBudgetWarning(binding: GuidanceBudgetBinding, bytes: number | undefined): Promise<string | undefined> {
+    if (bytes === undefined) return;
+    const size = `AGENTS.md for Codex agent ${binding.tmuxSession ?? binding.nodeId} is ${bytes} bytes`;
+    const unknown = (reason: string) => `${size}. OpenRig could not check project_doc_max_bytes (${reason}).`;
+    if (binding.launchWrapper?.length) return unknown("the launch wrapper can change the effective configuration");
+    // app-server config/read does not accept a named CLI profile. A bypass launch without an envelope drops -p.
+    const profile = binding.codexConfigProfile?.trim();
+    if (profile && (binding.codexPermissions || binding.codexRebuildPermissions
+      || codexPostureArg(profile, process.env, binding.launchPosture) === profile)) {
+      return unknown(`Codex cannot report the configuration for profile ${profile} through config/read`);
+    }
+    try {
+      const read = await readCodexConfiguration({ cwd: binding.cwd, codexHome: this.homeFor(binding),
+        home: this.fs.homedir, launchPath: this.launchPath, args: ["-c", "features.plugins=false", "-c", "features.apps=false"] });
+      if (!read.ok) return unknown(read.reason);
+      const response = read.configRead;
+      const config = response && typeof response === "object" && "config" in response ? response.config : undefined;
+      const limit = config && typeof config === "object" && "project_doc_max_bytes" in config ? config.project_doc_max_bytes : undefined;
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 0) return unknown("Codex returned no valid limit");
+      if (bytes > limit) return `${size}, above the ${limit}-byte project_doc_max_bytes limit. Codex may truncate this guidance.`;
+    } catch {
+      return unknown("the native configuration reader failed");
+    }
+  }
+
   /**
    * Merge a managed block into the target guidance file. Returns `true` when
    * the merge happened, `false` when intentionally skipped (rig-role). Callers
@@ -1884,9 +1917,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   /** #875: a block goes in with the launch's developer instructions when this fresh launch chose them (guidanceFileFor),
    *  else into the repository AGENTS.md as before. A seat's role is skipped either way, and the seat-skills line keeps its
    *  AGENTS.md merge: the person's yes was for that file. */
-  private placeGuidance(cwd: string, binding: NodeBinding | undefined, blockId: string, content: string, warnings: string[], sourcePath?: string): boolean {
+  private placeGuidance(files: ManagedBlockMergeFsOps, binding: NodeBinding, blockId: string, content: string, warnings: string[], sourcePath?: string): boolean {
+    const cwd = binding.cwd;
     const targetPath = nodePath.join(cwd, "AGENTS.md");
-    const queued = binding?.guidanceLaunchInstructions && binding.tmuxSession ? this.launchInstructions.get(binding.tmuxSession) : undefined;
+    const queued = binding.guidanceLaunchInstructions && binding.tmuxSession ? this.launchInstructions.get(binding.tmuxSession) : undefined;
     if (!queued || blockId === SEAT_SKILLS_BOOTSTRAP_BLOCK_ID || isPerSeatRoleGuidance(blockId, sourcePath)) {
       // A seat folder this machine doesn't have isn't recreated to hold it (insideMissingFolder). Guidance queued for the
       // launch below still goes with it.
@@ -1894,13 +1928,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
         warnings.push(`${blockId}: not written, because ${cwd} doesn't exist on this machine`);
         return false;
       }
-      return this.mergeGuidance(targetPath, blockId, content, warnings, sourcePath);
+      return this.mergeGuidance(files, targetPath, blockId, content, warnings, sourcePath);
     }
     if (blockId === "openrig-start.md") queued.delete("using-openrig.md");
     queued.set(blockId, content);
     // #2456: a block an earlier handover or resume left in AGENTS.md is refreshed by the same rule (the launch text asks
     // Codex to follow AGENTS.md where the two differ); nothing new is written there.
-    writeManagedGuidanceBlock(this.fs, targetPath, blockId, content, { records: this.managedBlockRecords, onlyIfPresent: true, sourcePath, warnings });
+    writeManagedGuidanceBlock(files, targetPath, blockId, content, { records: this.managedBlockRecords, onlyIfPresent: true, sourcePath, warnings });
     return true;
   }
 
@@ -1967,7 +2001,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     return null;
   }
 
-  private mergeGuidance(targetPath: string, blockId: string, content: string, warnings: string[], sourcePath?: string): boolean {
+  private mergeGuidance(files: ManagedBlockMergeFsOps, targetPath: string, blockId: string, content: string, warnings: string[], sourcePath?: string): boolean {
     // Mirrors Claude Code adapter: the `rig-role` managed block collides across
     // pod-mates because the regenerator pairs (target-file × spec) without
     // seat correlation. Per-seat role content is delivered through `send_text`
@@ -1982,7 +2016,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       return false;
     }
     // #2456: a block a person edited since OpenRig wrote it is kept and named, not counted as merged.
-    return writeManagedGuidanceBlock(this.fs, targetPath, blockId, content, {
+    return writeManagedGuidanceBlock(files, targetPath, blockId, content, {
       records: this.managedBlockRecords, sourcePath, warnings,
       replaceBlockIds: blockId === "openrig-start.md" ? ["using-openrig.md"] : [],
     });
