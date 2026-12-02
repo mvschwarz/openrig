@@ -1123,7 +1123,8 @@ to set or clear) and what is `unknown`.
 **What is kept.** The relaunch resumes the exact conversation ID, never `--continue`, a fork or a fresh start. Claude's
 own rotation of the ID is accepted only when the replacement's own first hook recorded it. The running options are
 kept in order, with the config directory, the folder Claude runs in and a launch wrapper. The hook bridge's hooks
-are replaced with this daemon's, at each event a launch puts them (`SessionStart`, `Stop` and `UserPromptSubmit`). OpenRig's status line and activity hooks go through the step every launch runs on its settings: an
+are replaced with this daemon's, at each event a launch puts them (`SessionStart`, `Stop`, `StopFailure` and
+`UserPromptSubmit`). OpenRig's status line and activity hooks go through the step every launch runs on its settings: an
 earlier launch's collector (throttled or plain, from any install's path) is replaced with this install's, throttled as
 the seat selects now, and a status line of the person's own is kept. A changed throttle alone isn't a reason to
 restart; it applies at the seat's next launch, or with `--restart-anyway`. Unlike a fresh launch, the restart leaves the project's shared

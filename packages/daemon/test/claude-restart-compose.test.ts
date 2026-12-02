@@ -18,7 +18,7 @@ const node = process.execPath;
 const quoted = (mode: string) => [node, script, mode].map(shellQuote).join(" ");
 const waiter = { type: "command", command: quoted("waiter"), asyncRewake: true, timeout: 7200 };
 const turn = { type: "command", command: quoted("turn"), timeout: 5 };
-const bridgeHooks = { SessionStart: [{ hooks: [waiter] }], Stop: [{ hooks: [waiter] }], UserPromptSubmit: [{ hooks: [turn] }] };
+const bridgeHooks = { SessionStart: [{ hooks: [waiter] }], Stop: [{ hooks: [waiter] }], StopFailure: [{ hooks: [waiter] }], UserPromptSubmit: [{ hooks: [turn] }] };
 const throttled = { type: "command", command: `f=/state/ctx/seat; p=$(cat); printf '%s' "$p" | node /seat/.openrig/context-collector.cjs /state/ctx /state/usage` };
 const custom = { SessionStart: [{ hooks: [{ type: "command", command: "my-own-hook" }] }] };
 
@@ -48,6 +48,18 @@ describe("composing a Claude restart", () => {
     expect(composed.args.slice(0, 2)).toEqual(["--model", "opus"]);
     expect(settingsOf(composed.args)).toEqual({ hooks: bridgeHooks });
     expect(composed.settings.map((s) => s.result)).toEqual(["set"]);
+  });
+
+  // #4275: an API error ends Claude's turn with StopFailure, where a launch puts the same waiter as at Stop. A seat
+  // restarted in place keeps that boundary.
+  it("a restarted seat keeps the bridge's StopFailure waiter: kept as it runs, and added to a bridge launched without it", () => {
+    const running = composeClaudeRestartArguments(["--settings", JSON.stringify({ hooks: bridgeHooks })], bridgeOnly, undefined, script);
+    expect(settingsOf(running.args).hooks.StopFailure).toEqual([{ hooks: [waiter] }]);
+    expect(outcome(running, "hook_bridge")).toMatchObject({ running: "on", composed: "on", result: "kept" });
+    const { StopFailure: _none, ...before4275 } = bridgeHooks;
+    const added = composeClaudeRestartArguments(["--settings", JSON.stringify({ hooks: before4275 })], bridgeOnly, undefined, script);
+    expect(settingsOf(added.args).hooks.StopFailure).toEqual(settingsOf(added.args).hooks.Stop);
+    expect(outcome(added, "hook_bridge")).toMatchObject({ running: "on", composed: "on", result: "set" });
   });
 
   it("clears the bridge OpenRig no longer selects, keeping custom hooks, the status line and other keys in place", () => {

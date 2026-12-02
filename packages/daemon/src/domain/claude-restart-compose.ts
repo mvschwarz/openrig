@@ -43,7 +43,9 @@ type Settings = Record<string, unknown>;
 type Entry = { at: number; inline: boolean; value?: Settings };
 
 const BRIDGE_SCRIPT = "claude-hook-bridge.cjs";
-const BRIDGE_EVENTS = ["SessionStart", "Stop", "UserPromptSubmit"] as const;
+// The events a launch puts the bridge at (kernel-authority.ts withHookBridge): StopFailure is the turn end Claude Code sends
+// instead of Stop when an API error ends the turn (#4275).
+const BRIDGE_EVENTS = ["SessionStart", "Stop", "StopFailure", "UserPromptSubmit"] as const;
 const isObject = (value: unknown): value is Settings => !!value && typeof value === "object" && !Array.isArray(value);
 
 /** OpenRig's hook bridge hook as withHookBridge writes it: `<node> <…/claude-hook-bridge.cjs> waiter|turn`. */
