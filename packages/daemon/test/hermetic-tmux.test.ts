@@ -311,18 +311,31 @@ setInterval(() => {}, 1000);
       env: scaffold.env as NodeJS.ProcessEnv,
     });
 
-    await tmux("new-session", "-d", "-s", "empty-cleanup", "sleep 600");
-    await tmux("set-option", "-g", "exit-empty", "off");
-    await tmux("kill-session", "-t", "empty-cleanup");
-    const { stdout } = await tmux("display-message", "-p", "#{pid}");
+    const { stdout } = await tmux("new-session", "-d", "-P", "-F", "#{pid}", "-s", "empty-cleanup", "sleep 600");
     const serverPid = Number(stdout.trim());
+    expect(Number.isInteger(serverPid)).toBe(true);
     expect(serverPid).toBeGreaterThan(1);
-    expect(process.kill(serverPid, 0)).toBe(true);
+    const expectServerExited = () =>
+      expect(() => process.kill(serverPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    let serverExited = false;
+    try {
+      await tmux("set-option", "-g", "exit-empty", "off");
+      await tmux("kill-session", "-t", "empty-cleanup");
+      expect(process.kill(serverPid, 0)).toBe(true);
 
-    scaffold.cleanup();
+      scaffold.cleanup();
 
-    expect(() => process.kill(serverPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
-    expect(existsSync(scaffold.root)).toBe(false);
+      expectServerExited();
+      serverExited = true;
+      expect(existsSync(scaffold.root)).toBe(false);
+    } finally {
+      // The original bug removes the socket while this fixture's server is alive.
+      if (!serverExited) {
+        try { process.kill(serverPid, "SIGTERM"); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+        await vi.waitFor(expectServerExited, { timeout: 2_000, interval: 10 });
+      }
+    }
   });
 });
 
