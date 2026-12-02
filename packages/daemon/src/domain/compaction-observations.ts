@@ -22,9 +22,10 @@ export const AFTER_BASIS_PI = "first_assistant_turn_prompt_tokens_after_compacti
 export interface CompactionObservation {
   observedAt: string;
   source: CompactionSource;
-  /** Decided when the report was recorded. "own": confirmed as the seat's own (counted). "foreign": from another Claude
-   *  session run inside the seat, a helper (listed, never counted). "unresolved": it could not be told (no stamp, or
-   *  the session couldn't be matched); listed, never counted. Pi entries are the seat's own. */
+  /** Decided when the report was recorded, from the session id the seat has stored. "own": the id is one of the seat's own
+   *  sessions (counted). "foreign": the id is another seat's recorded session (listed, never counted). "unresolved": it
+   *  could not be told (no stamp, or an id that matches no recorded session); listed, never counted. Pi entries are the
+   *  seat's own once completed. */
   provenance: "own" | "foreign" | "unresolved";
   /** Each of tokensBefore, tokensAfter and windowTokens is unknown (null) on its own, never 0. */
   tokensBefore: number | null;
@@ -45,7 +46,7 @@ export interface OccupantCompactions {
   count: number;
   /** Reports that could not be told apart (no stamp, or an unmatched session): listed, never in `count`. */
   unresolvedCount: number;
-  /** Reports from another Claude session run inside the seat (a helper): listed, never in `count`. */
+  /** Reports whose session id is another seat's recorded session: listed, never in `count`. */
   foreignCount: number;
   observations: CompactionObservation[];
 }

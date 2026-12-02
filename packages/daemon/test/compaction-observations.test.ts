@@ -51,6 +51,11 @@ describe("observed compactions (#4219)", () => {
   });
   const hook = (hookEvent: string, subtype: string | null, occurredAt: string, generation: string | null = "g1", sessionId: string | null = "own-session") =>
     store.recordHookEvent({ runtime: "claude-code", sessionName, hookEvent, subtype, occurredAt, generation: generation ?? undefined, sessionId: sessionId ?? undefined });
+  // Another seat's recorded Claude sessions: the only evidence that a report came from a session that isn't this seat's.
+  const otherSeat = (...ids: string[]) => {
+    const other = new RigRepository(db).addNode(new RigRepository(db).createRig(`other-rig-${ids[0]}`).id, "dev.other", { runtime: "claude-code" });
+    ids.forEach((id, i) => db.prepare("INSERT INTO sessions (node_id, session_name, status, resume_type, resume_token) VALUES (?, ?, 'running', 'claude_id', ?)").run(other.id, `other${i}@r`, id));
+  };
   const read = () => readObservedCompactions(db, nodeId, "claude-code") as any;
   const afters = () => read().occupants.flatMap((o: any) => o.observations).map((o: any) => o.tokensAfter);
   const tenures = (rows: Array<[string, string]>) => {
@@ -152,6 +157,7 @@ describe("observed compactions (#4219)", () => {
 
   it("counts the seat's own report; a helper's and an id-less one are listed apart (foreign, unresolved), never counted", () => {
     db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'own-session' WHERE node_id = ?").run(nodeId);
+    otherSeat("helper-session");
     hook("SessionStart", "compact", T0, "g1", "helper-session");
     hook("SessionStart", "compact", "2026-04-24T12:10:00.000Z", "g1", "own-session");
     hook("SessionStart", "compact", "2026-04-24T12:20:00.000Z", "g1", null); // no id on the hook
@@ -165,6 +171,7 @@ describe("observed compactions (#4219)", () => {
   });
 
   it("reports from different sessions at the same generation and time stay apart, in either arrival order; an identical replay counts once", () => {
+    otherSeat("helper", "helper-2");
     for (const order of [["helper", "own-session"], ["own-session", "helper"]]) {
       db.prepare("DELETE FROM events WHERE node_id = ?").run(nodeId);
       db.prepare("DELETE FROM compaction_readings WHERE node_id = ?").run(nodeId);
@@ -190,6 +197,7 @@ describe("observed compactions (#4219)", () => {
 
   it("the enforcer's read skips a helper's report and accepts an unstamped one: one rule for both", () => {
     db.prepare("UPDATE sessions SET resume_type = 'claude_id', resume_token = 'own-session' WHERE node_id = ?").run(nodeId);
+    otherSeat("helper-session");
     hook("SessionStart", "compact", T0, "g1", "helper-session");
     const since = Date.parse("2026-04-24T11:59:00.000Z");
     expect(store.findCompactSessionStart({ sessionName, sinceMs: since, generation: "g1" })).toBeNull();
@@ -197,19 +205,31 @@ describe("observed compactions (#4219)", () => {
     expect(store.findCompactSessionStart({ sessionName, sinceMs: since, generation: "g1" })).toMatchObject({ observedAt: Date.parse("2026-04-24T12:20:00.000Z") });
   });
 
-  it("a late predecessor report is judged against every session the seat has had; a foreign id is only foreign from the live occupant", () => {
+  it("a late predecessor report is judged against every session the seat has had; an id no session of the seat holds is unresolved, foreign only when it is another seat's", () => {
     // handover: G1/S1 becomes G2/S2, the sessions row really moves to S2 (a new row; S1's is kept)
     tenures([["g1", "initial"], ["g2", "handover"]]);
+    otherSeat("helper");
     db.prepare("UPDATE sessions SET resume_token = 'S1' WHERE node_id = ?").run(nodeId);
     db.prepare("INSERT INTO sessions (node_id, session_name, status, resume_type, resume_token) VALUES (?, ?, 'running', 'claude_id', 'S2')").run(nodeId, "dev-impl@test-rig");
     hook("SessionStart", "compact", "2026-04-24T12:30:00.000Z", "g1", "S1"); // the predecessor's own session, reporting late
     hook("SessionStart", "compact", "2026-04-24T12:31:00.000Z", "g1", "nobody"); // a non-live generation, matches no row
-    hook("SessionStart", "compact", "2026-04-24T12:32:00.000Z", "g2", "nobody"); // the live generation, matches no row
+    hook("SessionStart", "compact", "2026-04-24T12:32:00.000Z", "g2", "nobody"); // the live generation, matches no row: unresolved
+    hook("SessionStart", "compact", "2026-04-24T12:32:30.000Z", "g2", "helper"); // another seat's session
     hook("SessionStart", "compact", "2026-04-24T12:33:00.000Z", "g2", "S2");
     const by = Object.fromEntries(read().occupants.map((o: any) => [o.occupantGeneration, o]));
     expect(by.g1).toMatchObject({ count: 1, unresolvedCount: 1, foreignCount: 0 });
     expect(by.g1.observations.map((o: any) => o.provenance)).toEqual(["own", "unresolved"]);
-    expect(by.g2).toMatchObject({ count: 1, foreignCount: 1, unresolvedCount: 0 });
+    expect(by.g2).toMatchObject({ count: 1, foreignCount: 1, unresolvedCount: 1 });
+  });
+
+  it("the seat's own session replaced in place (same generation): a late report from the old id reads unresolved, the count is unchanged, the enforcer still accepts it", () => {
+    hook("SessionStart", "compact", "2026-04-24T12:10:00.000Z", "g1", "own-session");
+    const sessionId = (db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(nodeId) as { id: string }).id;
+    expect(new SessionRegistry(db).updateResumeToken(sessionId, "claude_id", "S2", "hook")).toBe(true);
+    hook("SessionStart", "compact", "2026-04-24T12:20:00.000Z", "g1", "own-session"); // the replaced id, late
+    expect(read().occupants[0]).toMatchObject({ count: 1, unresolvedCount: 1, foreignCount: 0 });
+    expect(store.findCompactSessionStart({ sessionName, sinceMs: Date.parse("2026-04-24T12:15:00.000Z"), generation: "g1" }))
+      .toMatchObject({ observedAt: Date.parse("2026-04-24T12:20:00.000Z") });
   });
 
   it("the pairing lookups use the (node, source, time) index, not a scan of the readings", () => {
