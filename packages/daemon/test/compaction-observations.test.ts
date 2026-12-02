@@ -242,14 +242,31 @@ describe("observed compactions (#4219)", () => {
       .toMatchObject({ observedAt: Date.parse("2026-04-24T12:10:00.000Z") }); // the foreign one is skipped, the unresolved one accepted
   });
 
-  it("an own report is not dropped because an unresolved one from another session came first at the same moment; an identical replay still makes one reading", () => {
-    ctx.persist(nodeId, sample(90000, "2026-04-24T11:59:00.000Z"));
-    hook("SessionStart", "compact", T0, "g1", "unmatched"); // unresolved, first
-    hook("SessionStart", "compact", T0, "g1", "own-session");
-    const own = read().occupants[0].observations.find((o: any) => o.provenance === "own");
-    expect(own.tokensBefore).toBe(90000);
-    hook("SessionStart", "compact", T0, "g1", "own-session"); // a replay
+  it("a seat with no session token of its own: a report with no id at all is unresolved and accepted by the enforcer's read", () => {
+    db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE node_id = ?").run(nodeId);
+    otherSeat("theirs");
+    hook("SessionStart", "compact", T0, "g1", null);
+    expect(read().occupants[0]).toMatchObject({ count: 0, unresolvedCount: 1, foreignCount: 0 });
+    expect(read().occupants[0].observations[0].provenance).toBe("unresolved");
+    expect(store.findCompactSessionStart({ sessionName, sinceMs: Date.parse("2026-04-24T11:59:00.000Z"), generation: "g1" }))
+      .toMatchObject({ observedAt: Date.parse(T0) });
+  });
+
+  it("reports from different sessions at the same moment each keep their own reading, in either arrival order; an identical replay still makes one reading", () => {
+    for (const order of [["unmatched", "own-session"], ["own-session", "unmatched"]]) {
+      db.prepare("DELETE FROM events WHERE node_id = ?").run(nodeId);
+      db.prepare("DELETE FROM compaction_readings WHERE node_id = ?").run(nodeId);
+      ctx.persist(nodeId, sample(90000, "2026-04-24T11:59:00.000Z")); // a before-reading, with a 200000 window
+      for (const sid of order) hook("SessionStart", "compact", T0, "g1", sid);
+      const g = read().occupants[0];
+      expect(g).toMatchObject({ count: 1, unresolvedCount: 1, foreignCount: 0 });
+      for (const o of g.observations) expect(o).toMatchObject({ tokensBefore: 90000, windowTokens: 200000 });
+      expect(g.observations.map((o: any) => o.provenance).sort()).toEqual(["own", "unresolved"]);
+    }
+    hook("SessionStart", "compact", T0, "g1", "own-session"); // an identical replay
+    hook("SessionStart", "compact", T0, "g1", "unmatched");
     expect(db.prepare("SELECT COUNT(*) AS n FROM compaction_readings WHERE node_id = ?").get(nodeId)).toEqual({ n: 2 });
+    expect(read().occupants[0]).toMatchObject({ count: 1, unresolvedCount: 1 });
   });
 
   it("the pairing lookups use the (node, source, time) index, not a scan of the readings", () => {
