@@ -18,7 +18,7 @@ import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { HarnessLaunchResult, NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { InPlaceRestartIo, ProcessFacts } from "../src/domain/seat-restart-in-place.js";
-import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, parseEffectiveSettings, procCmdlineArgv, shellWords } from "../src/domain/seat-restart-in-place.js";
+import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, observeAfterStop, parseEffectiveSettings, procCmdlineArgv, shellWords } from "../src/domain/seat-restart-in-place.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { CodexThreadIdResolver, type CodexThreadEvidence } from "../src/domain/codex-thread-id.js";
@@ -2453,5 +2453,28 @@ describe("rig provider assign's plan over a Codex seat", () => {
     expect(result).toMatchObject({ seat: SEAT, kind: "failed_before_effect" });
     expect(result!.detail).toBe(`seat_name_shared: "dev-codex@r" now names the seat in rig r (${takenBy}), not the one this restart was for; nothing was restarted.`);
     expect(result!.recovery).toBeUndefined();
+  });
+});
+
+// #3766, the maintainer's round 3: the observer both restarters use after a stop that didn't complete. A link read in
+// state Z (exited, not yet reaped) doesn't run; a row with no state read still counts; an empty read stays unknown.
+describe("observeAfterStop (shared by the Claude and Codex restarts): zombies", () => {
+  const tmux = { listPanes: async () => [{ id: "%1" }] } as never;
+  const links = [{ pid: 10, startedAt: "s10" }, { pid: 11, startedAt: "s11" }];
+  const row = (pid: number, state?: string) => ({ pid, ppid: 1, pgid: pid, executableName: "claude", command: "claude", startedAt: `s${pid}`, ...(state ? { state } : {}) });
+  const observe = (rows: Array<Record<string, unknown>>) => observeAfterStop(tmux, () => rows as never, "dev@rig", "%1", links);
+  it("every link a zombie, same pids and start times: exited", async () => {
+    expect(await observe([row(10, "Z"), row(11, "Z")])).toEqual({ pane: "present", process: "exited", alive: [] });
+  });
+  it("a live link and a zombie: partial, naming only the live one", async () => {
+    expect(await observe([row(10, "S"), row(11, "Z")])).toEqual({ pane: "present", process: "partial", alive: [10] });
+  });
+  it("live links, with or without a state read: running", async () => {
+    expect(await observe([row(10, "R"), row(11, "S")])).toMatchObject({ process: "running", alive: [10, 11] });
+    expect(await observe([row(10), row(11)])).toMatchObject({ process: "running", alive: [10, 11] });
+  });
+  it("an unreadable enumeration stays unknown", async () => {
+    expect(await observe([])).toEqual({ pane: "present", process: "unknown", alive: [] });
+    expect(await observeAfterStop(tmux, () => { throw new Error("ps failed"); }, "dev@rig", "%1", links)).toMatchObject({ process: "unknown" });
   });
 });

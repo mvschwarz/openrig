@@ -1377,7 +1377,9 @@ export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenS
 
 /** #3766, shared by both in-place restarters: the seat after a stop that didn't complete. The pane by id; the process
  *  chain by pid and start time: running while every link still runs, exited once none does, partial between (a launcher
- *  can exit and leave the runtime it started). An empty or failed process read is unknown. */
+ *  can exit and leave the runtime it started). A link read in state `Z` (exited, not yet reaped) doesn't run, as in the
+ *  restart's own wait and native lineage; a row with no state read keeps counting. An empty or failed process read is
+ *  unknown. */
 export async function observeAfterStop(tmux: Pick<InPlaceRestartTmux, "listPanes">, listProcesses: () => NativeProcessRow[] | Promise<NativeProcessRow[]>,
   sessionName: string, pane: string, links: Array<{ pid: number; startedAt?: string | null }>):
   Promise<{ pane: "present" | "gone" | "unknown"; process: "running" | "partial" | "exited" | "unknown"; alive: number[] }> {
@@ -1388,7 +1390,8 @@ export async function observeAfterStop(tmux: Pick<InPlaceRestartTmux, "listPanes
     paneState = /can't find|not found|no such/i.test((error as Error).message) ? "gone" : "unknown";
   }
   const rows = await Promise.resolve().then(() => listProcesses()).catch(() => [] as NativeProcessRow[]);
-  const alive = links.filter((link) => rows.some((row) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null))).map((link) => link.pid);
+  const alive = links.filter((link) => rows.some((row) => row.pid === link.pid && (row.startedAt ?? null) === (link.startedAt ?? null)
+    && row.state !== "Z")).map((link) => link.pid);
   const processState = rows.length === 0 ? "unknown" : alive.length === links.length ? "running" : alive.length === 0 ? "exited" : "partial";
   return { pane: paneState, process: processState, alive: rows.length === 0 ? [] : alive };
 }

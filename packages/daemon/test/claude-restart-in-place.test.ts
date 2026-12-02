@@ -114,7 +114,7 @@ interface WorldOptions {
   processPath?: string;
   /** The TERM's check holds, then the signal command itself fails: afterwards the chain is gone, partly running (a shim's
    *  launcher left, with `shim`), or the process table can't be read. */
-  termFails?: "gone" | "partial" | "unreadable" | "whole" | "exitsInWindow";
+  termFails?: "gone" | "partial" | "unreadable" | "whole" | "exitsInWindow" | "zombie" | "zombieMix";
   /** After a TERM Claude ignores (with `ignoresSignals`), the KILL's check holds and its command fails. */
   killFails?: boolean | "exitsInWindow";
   /** The replacement's own file (CLAUDE) is replaced while its --version is read, after the restart's relaunch. */
@@ -265,6 +265,11 @@ function world(options: WorldOptions = {}) {
         if (options.termFails === "unreadable") tableUnreadable = true;
         else if (options.termFails === "exitsInWindow") { exitAtNextRead = claudePids(); readsBeforeExit = 1; }
         else if (options.termFails === "whole") { /* it didn't reach Claude: the chain runs on */ }
+        else if (options.termFails === "zombie" || options.termFails === "zombieMix") {
+          // Exited but not yet reaped: the same pids and start times, in state Z; the pane is still there (held).
+          const zombies = options.termFails === "zombie" ? claudePids() : [pid];
+          rows = rows.map((row) => zombies.includes(row.pid) ? { ...row, state: "Z" } : row);
+        }
         else {
           const chainPids = options.termFails === "gone" ? claudePids() : [pid];
           rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => !chainPids.includes(row.pid) && row.pid !== 900)];
@@ -1038,6 +1043,25 @@ describe("rig seat restart --keep-conversation, Claude: the stop", () => {
           expect(w.calls.some((call) => call.startsWith("restore remain-on-exit")), after).toBe(false);
         }
       }
+    });
+
+    // The maintainer's round 3: a zombie (state Z, its pid and start time unchanged) has exited, in the shared observer
+    // as in the stop's own wait.
+    it(`${shape}: a failed TERM, then the whole chain zombies with the pane present: exited, incomplete with the recovery command, nothing more sent`, async () => {
+      const w = world({ shape, shim: true, termFails: "zombie" });
+      const result = await planThenRun(w);
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: "incomplete", observedAfterStop: { pane: "present", process: "exited" }, recoveryCommand: RECOVERY });
+      expect(w.calls.filter((call) => call.startsWith("signal"))).toEqual([`signal-failed ${w.top} TERM`]);
+      expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send "))).toBe(false);
+    });
+
+    it(`${shape}: a failed TERM, then a mix of live and zombie links: partial, native_unknown, no recovery command`, async () => {
+      const w = world({ shape, shim: true, termFails: "zombieMix" });
+      const result = await planThenRun(w);
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: "native_unknown", observedAfterStop: { process: "partial" } });
+      expect(result).not.toHaveProperty("recoveryCommand");
+      expect(w.calls.filter((call) => call.startsWith("signal"))).toEqual([`signal-failed ${w.top} TERM`]);
+      expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send "))).toBe(false);
     });
 
     it(`${shape}: a pane whose terminal can't be read is left alone`, async () => {
