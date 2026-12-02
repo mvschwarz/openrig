@@ -13,7 +13,7 @@ beforeEach(() => {
   writeFileSync(rig, `#!/bin/sh
 printf '%s\\n' "$*" >> "$CALLS"
 if [ "$1 $2" = "queue whoami" ]; then printf '%s' "$ANSWER"; exit "\${ROLE_STATUS:-0}"; fi
-if [ "$1 $2" = "context get" ]; then printf 'CUSTOM REF CONTENT'; exit 0; fi
+if [ "$1 $2" = "context get" ]; then printf 'CUSTOM REF CONTENT'; exit "\${CONTEXT_STATUS:-0}"; fi
 exit 1
 `);
   chmodSync(rig, 0o755);
@@ -90,6 +90,52 @@ fs.writeFileSync = (file, ...args) => {
   expect(state.firedAt).toEqual(expect.any(String));
   expect(state.contextOutput).toMatchObject({ status: "shortened", fullPath: null });
   expect(state.contextOutput.omittedBytes).toBeGreaterThan(0);
+});
+const WORLD_POINTER = "POST-COMPACTION CONTEXT: re-enter your declared operating context";
+const count = (text: string, part: string) => text.split(part).length - 1;
+it.each([
+  ["the default content", {}],
+  ["a custom content ref", { OPENRIG_REFOCUS_CONTENT_REF: "custom/ref" }],
+  ["a failed content ref", { OPENRIG_REFOCUS_CONTENT_REF: "custom/ref", CONTEXT_STATUS: "1" }],
+  ["shortened output", { OPENRIG_REFOCUS_CONTENT_FILE: "LONG" }],
+])("Codex post-compaction refocus points once at the declared world profiles with %s", (_label, overrides: NodeJS.ProcessEnv) => {
+  if (overrides.OPENRIG_REFOCUS_CONTENT_FILE) {
+    overrides = { OPENRIG_REFOCUS_CONTENT_FILE: join(root, "standing.md") };
+    writeFileSync(overrides.OPENRIG_REFOCUS_CONTENT_FILE!, "x".repeat(25_000));
+  }
+  run("codex", "PostCompact");
+  const text = context(run("codex", "UserPromptSubmit", overrides));
+  expect(count(text, WORLD_POINTER)).toBe(1);
+  expect(text).toContain("`rig context work-install`");
+  expect(text).toContain("--situation post-compaction --runtime codex");
+  if (overrides.CONTEXT_STATUS) expect(text).toContain("REFOCUS CONTENT REF FAILED");
+  if (overrides.OPENRIG_REFOCUS_CONTENT_FILE) expect(text).toContain("REFOCUS SHORTENED");
+  // The pointer adds no lookup of its own.
+  expect(calls().filter(x => x.startsWith("context ") && x !== "context get custom/ref")).toEqual([]);
+});
+it("Codex keeps the pointer on a post-compaction retry without a new compaction obligation", () => {
+  run("codex", "PostCompact");
+  const revision = JSON.parse(readFileSync(refocusStatePath(), "utf8")).pendingRevision;
+  expect(revision).toEqual(expect.any(String));
+  expect(count(context(run("codex", "UserPromptSubmit", { PYTHON_STATUS: "1" })), WORLD_POINTER)).toBe(1);
+  const failed = JSON.parse(readFileSync(refocusStatePath(), "utf8"));
+  expect(failed).toMatchObject({ pendingOn: "PostCompact", pendingRevision: revision });
+  expect(failed.pendingFailure).toContain("trace gap");
+  const retry = context(run("codex", "UserPromptSubmit"));
+  expect(retry).toContain("retrying the post-compaction refocus");
+  expect(count(retry, WORLD_POINTER)).toBe(1);
+  const state = JSON.parse(readFileSync(refocusStatePath(), "utf8"));
+  expect(state.pendingOn).toBeUndefined();
+  expect(state.pendingRevision).toBeUndefined();
+  expect(run("codex", "UserPromptSubmit").stdout).toBe("");
+});
+it.each([
+  ["Codex on-demand refocus", "codex", false],
+  ["Claude post-compaction refocus", "claude", true],
+])("%s carries no world pointer", (_label, runtime, compact) => {
+  if (compact) run(runtime, "PostCompact");
+  const text = context(run(runtime, "UserPromptSubmit", compact ? {} : { OPENRIG_REFOCUS_NOW: "1" }));
+  expect(text).not.toContain(WORLD_POINTER);
 });
 it.each(["claude", "codex"])("%s carries only A's role after PostCompact and reuses the work response", (runtime) => {
   expect(run(runtime, "PostCompact").stdout).toBe("");
