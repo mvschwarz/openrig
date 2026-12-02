@@ -6,7 +6,7 @@
 // or edits an archive. It runs in four steps of .github/workflows/publish-npm.yml:
 //
 //   fetch-verify  read the two archives from the private staging draft release by asset id, check every
-//                 identity the decision names, check the tag, and read this version's attempt ledger
+//                 identity the decision names, check the tag, and merge every ledger file on the draft
 //   plan          read the public registry and the ledger; say what is left to do for each package
 //   reserve       before any npm identity exists, durably note on the draft that this run may upload
 //   run           the only step with npm publishing identity (OIDC): upload each package under a staging
@@ -258,12 +258,19 @@ export async function fetchVerify({ inputs, api, outDir, log = () => {} }) {
   }
   const tag = await verifyTag(api, inputs);
   log(`${tag.tag}: annotated ${tag.tagObject}, peels to ${inputs.commit}, tree ${inputs.tree}`);
+  // Read every ledger file on the draft and merge them: a later, staler file can never hide an earlier
+  // reservation or attempt.
   const ledgerAssets = (release.assets ?? [])
     .filter((entry) => entry.name.startsWith(ledgerPrefix(inputs.version)))
     .sort((a, b) => a.id - b.id);
-  const latest = ledgerAssets.at(-1);
-  const ledger = latest ? JSON.parse((await api.asset(latest.id)).toString("utf8")) : emptyLedger(inputs.version);
-  if (ledger.version !== inputs.version) throw new ReleaseStop("ledger", `ledger ${latest?.name} is for ${ledger.version}`);
+  const ledgers = [];
+  for (const entry of ledgerAssets) {
+    let parsed;
+    try { parsed = JSON.parse((await api.asset(entry.id)).toString("utf8")); }
+    catch (error) { throw new ReleaseStop("ledger", `ledger ${entry.name} is unreadable: ${error.message}`); }
+    ledgers.push(parsed);
+  }
+  const ledger = mergeLedgers(inputs.version, ledgers);
   writeFileSync(join(outDir, "ledger.json"), `${JSON.stringify(ledger, null, 2)}\n`);
   writeFileSync(join(outDir, "verified.json"), `${JSON.stringify({ inputs, verified, tag }, null, 2)}\n`);
   return { verified, tag, ledger };
@@ -332,6 +339,35 @@ export async function observeSafely(registry, pkg, want, version) {
 // Each run also has a `runs` entry; `events: "captured"` means the publish job's own event file was saved, so a
 // reservation with no upload-intent in that run really means no upload was started.
 export const emptyLedger = (version) => ({ version, packages: { cli: [], acp: [] }, runs: [] });
+
+// Merge ledger files into one history: every distinct event from every file, in time order, and for each run the
+// strongest knowledge of its publish events (captured > missing > pending > none).
+const EVENTS_RANK = { none: 0, pending: 1, missing: 2, captured: 3 };
+export function mergeLedgers(version, ledgers) {
+  const merged = emptyLedger(version);
+  const seen = new Set();
+  for (const ledger of ledgers) {
+    if (ledger?.version !== version) throw new ReleaseStop("ledger", `a ledger file is for ${ledger?.version}, not ${version}`);
+    for (const [key, events] of Object.entries(ledger.packages ?? {})) {
+      for (const event of events ?? []) {
+        const id = `${key} ${JSON.stringify(event)}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        (merged.packages[key] ??= []).push(event);
+      }
+    }
+    for (const run of ledger.runs ?? []) {
+      const existing = merged.runs.find((entry) => entry.run === run.run);
+      if (!existing) { merged.runs.push({ ...run }); continue; }
+      const keep = (EVENTS_RANK[existing.events] ?? 0) >= (EVENTS_RANK[run.events] ?? 0) ? existing.events : run.events;
+      Object.assign(existing, run, { events: keep });
+    }
+  }
+  for (const events of Object.values(merged.packages)) {
+    events.sort((a, b) => String(a.at ?? "").localeCompare(String(b.at ?? "")));
+  }
+  return merged;
+}
 
 // The package's last upload attempt, reading every run in order. An intent or reservation whose outcome was
 // never recorded is "unknown": the upload may have happened. The current run's own reservation is not an
@@ -499,6 +535,12 @@ export async function runRelease({ inputs, registry, npm, ledger, archivesDir, s
       return finish("unresolved", `${pkg.name} registry state unknown for ${inputs.observeMinutes} min; nothing uploaded`);
     }
     if (decision.action === "upload") {
+      const reservedHere = (ledger.packages[pkg.key] ?? [])
+        .some((event) => event.kind === "reservation" && event.run === inputs.run);
+      if (!reservedHere) {
+        record({ pkg: pkg.key, kind: "observe", outcome: "unreserved", detail: observation.detail });
+        return finish("unresolved", `${pkg.name} needs an upload this run did not reserve; dispatch again so the plan reserves it`);
+      }
       const file = join(archivesDir, pkg.file(inputs.version));
       const check = verifyArchive(pkg, readFileSync(file), inputs);
       if (!check.ok) return finish("stop-archive", `${pkg.name}: ${check.problems.join("; ")}`);
@@ -591,14 +633,15 @@ export async function runRelease({ inputs, registry, npm, ledger, archivesDir, s
   return finish("complete");
 }
 
-// The reserve job: before the publish job can start, durably note that this run may upload each package the
-// plan would upload. If the publish job is then killed, or its own record is lost, the next dispatch still sees
-// a possible attempt (unknown) instead of an empty history.
+// The reserve job: before the publish job can start, durably note that this run may upload each package that is
+// not already served (the plan's upload or observe choices: the registry can change between plan and run). If the
+// publish job is then killed, or its own record is lost, the next dispatch still sees a possible attempt
+// (unknown) instead of an empty history. The run refuses to upload any package this note does not cover.
 export function reserveRun({ ledger, plan, inputs, now = () => new Date() }) {
   const at = now().toISOString();
   const reserved = [];
   for (const pkg of PACKAGES) {
-    if (plan.packages?.[pkg.key]?.upload?.action !== "upload") continue;
+    if (!["upload", "observe"].includes(plan.packages?.[pkg.key]?.upload?.action)) continue;
     (ledger.packages[pkg.key] ??= []).push({ at, run: inputs.run, pkg: pkg.key, kind: "reservation", outcome: "reserved" });
     reserved.push(pkg.key);
   }
@@ -608,7 +651,12 @@ export function reserveRun({ ledger, plan, inputs, now = () => new Date() }) {
 
 // The record job: the publish job's event file is either present (captured, up to its last persisted event) or
 // missing (the job never ran, or its runner was lost). Mark which, so a reservation is read correctly later.
-export function recordRun({ base, reserved, published, plan, inputs, now = () => new Date() }) {
+export function recordRun({ base, reserved, published, plan, inputs, reserveRan = false, now = () => new Date() }) {
+  // If the reserve job wrote a reservation but neither its ledger nor the publish job's events can be read here,
+  // writing anything would be a guess. The draft's reservation stays the authority; record nothing.
+  if (reserveRan && !reserved && !published) {
+    throw new ReleaseStop("ledger", `run ${inputs.run} reserved uploads but its ledger artifacts are unavailable; nothing recorded, the draft's reservation stands`);
+  }
   const ledger = published ?? reserved ?? base;
   const entry = ledger.runs.find((run) => run.run === inputs.run);
   if (entry) {
@@ -696,6 +744,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       published: readJsonIf(join(dir, "ledger.out.json")),
       plan: readJsonIf(join(dir, "plan.json")),
       inputs,
+      reserveRan: env.RESERVE_RESULT === "success",
     });
     const name = `${ledgerPrefix(inputs.version)}${inputs.run}.json`;
     await api().uploadAsset(inputs.stagingReleaseId, name, Buffer.from(`${JSON.stringify(ledger, null, 2)}\n`));

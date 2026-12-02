@@ -13,7 +13,7 @@ import YAML from "yaml";
 import {
   PACKAGES, classifyPublish, compareVersions, digests, emptyLedger, planRelease, planUpload, readInputs,
   readTarEntries, runRelease, stageTag, validateInputs, verifyArchive, verifyTag, fetchVerify, ReleaseStop,
-  uploadStatus, reserveRun, recordRun, main, NPM_CALL_MINUTES, MAX_OBSERVE_MINUTES,
+  uploadStatus, reserveRun, recordRun, main, NPM_CALL_MINUTES, MAX_OBSERVE_MINUTES, mergeLedgers,
 } from "./npm-exact-publish.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -153,10 +153,16 @@ function world({ cli = cliArchive(), acp = acpArchive(), tags = {}, served = {},
   return { registry, client, npm, calls, behaviour, fail, archivesDir, now, sleep, install, cli, acp, bytes };
 }
 
-const run = (w, inputs, ledger = emptyLedger(V), persist = () => {}) => runRelease({
-  inputs, registry: w.client, npm: w.npm, ledger, archivesDir: w.archivesDir, sleep: w.sleep, now: w.now,
-  pollSeconds: 30, install: w.install, persist,
-});
+// Like the workflow, a run starts with this run's reservation of both packages (the reserve job's job).
+const reserveBoth = (ledger, runId) => reserveRun({ ledger, inputs: { run: runId },
+  plan: { packages: { cli: { upload: { action: "upload" } }, acp: { upload: { action: "upload" } } } } });
+const run = (w, inputs, ledger = emptyLedger(V), persist = () => {}, { reserve = true } = {}) => {
+  if (reserve && !ledger.runs.some((entry) => entry.run === inputs.run)) reserveBoth(ledger, inputs.run);
+  return runRelease({
+    inputs, registry: w.client, npm: w.npm, ledger, archivesDir: w.archivesDir, sleep: w.sleep, now: w.now,
+    pollSeconds: 30, install: w.install, persist,
+  });
+};
 const kinds = (calls, kind) => calls.filter((c) => c[0] === kind);
 
 // ---------- inputs and archives ----------
@@ -475,6 +481,68 @@ test("a re-run of failed jobs refuses before npm: its artifacts carry no reserva
     INPUT_CLI_ASSET_ID: "11", INPUT_CLI_SIZE: String(i.packages.cli.size), INPUT_CLI_SHA256: i.packages.cli.sha256, INPUT_CLI_INTEGRITY: i.packages.cli.integrity,
     INPUT_ACP_ASSET_ID: "12", INPUT_ACP_SIZE: String(i.packages.acp.size), INPUT_ACP_SHA256: i.packages.acp.sha256, INPUT_ACP_INTEGRITY: i.packages.acp.integrity };
   await assert.rejects(main(["run"], env), /no reservation for run 900-2/);
+});
+
+// ---------- review r1: the durable reservation cannot be hidden or bypassed ----------
+
+test("a stale newer ledger file on the draft cannot hide an earlier reservation (fetch-verify merges every file)", async () => {
+  const w = world();
+  const reserved = emptyLedger(V);
+  reserveBoth(reserved, "100-1");
+  // The record job lost both artifacts and (before this fix) uploaded the stale base ledger as a newer asset.
+  const stale = recordRun({ base: emptyLedger(V), reserved: null, published: null, plan: null, inputs: { run: "100-1" } });
+  const files = { 20: reserved, 21: stale };
+  const api = {
+    async json(path) {
+      if (path === "/releases/777") return { draft: true, assets: [
+        { id: 11, name: `openrig-cli-${V}.tgz` }, { id: 12, name: `openrig-acp-${V}.tgz` },
+        { id: 20, name: `npm-publish-ledger-${V}-100-1-reserve.json` }, { id: 21, name: `npm-publish-ledger-${V}-100-1.json` }] };
+      if (path === `/git/ref/tags/v${V}`) return { object: { type: "tag", sha: "t".repeat(40) } };
+      if (path.startsWith("/git/tags/")) return { object: { type: "commit", sha: COMMIT } };
+      if (path === `/git/commits/${COMMIT}`) return { tree: { sha: TREE } };
+      throw new Error(path);
+    },
+    async asset(id) {
+      if (files[id]) return Buffer.from(JSON.stringify(files[id]));
+      return id === "11" ? w.cli : w.acp;
+    },
+  };
+  const { ledger } = await fetchVerify({ inputs: inputsFor(w.cli, w.acp, { run: "101-1" }), api, outDir: mkdtempSync(join(tmpdir(), "npm-exact-merge-")) });
+  assert.equal(uploadStatus(ledger, "cli", "101-1"), "unknown");
+  assert.equal(uploadStatus(ledger, "acp", "101-1"), "unknown");
+  const plan = await planRelease({ inputs: inputsFor(w.cli, w.acp, { run: "101-1" }), registry: w.client, ledger });
+  assert.equal(plan.packages.cli.upload.action, "observe");
+  const next = await run(w, inputsFor(w.cli, w.acp, { run: "101-1" }), ledger);
+  assert.equal(next.outcome, "unresolved");
+  assert.equal(kinds(w.calls, "publish").length, 0, "no automatic upload without the selected retry");
+});
+
+test("record refuses to write when the reserve job ran but its ledger cannot be read", () => {
+  assert.throws(() => recordRun({ base: emptyLedger(V), reserved: null, published: null, plan: null,
+    inputs: { run: "100-1" }, reserveRan: true }), /nothing recorded, the draft's reservation stands/);
+});
+
+test("merging keeps the strongest knowledge of a run's events", () => {
+  const a = emptyLedger(V); a.runs.push({ run: "100-1", events: "captured", outcome: "complete" });
+  const b = emptyLedger(V); b.runs.push({ run: "100-1", events: "none", outcome: "no-publish-run" });
+  assert.equal(mergeLedgers(V, [a, b]).runs[0].events, "captured");
+  assert.equal(mergeLedgers(V, [b, a]).runs[0].events, "captured");
+  assert.throws(() => mergeLedgers(V, [{ ...a, version: "0.7.27" }]), /not 0\.7\.28/);
+});
+
+test("the reservation covers every package not already served, and the run never uploads an unreserved one", async () => {
+  // The plan saw CLI partly served (observe) and ACP absent (upload): both are reserved.
+  const ledger = emptyLedger(V);
+  assert.deepEqual(reserveRun({ ledger, inputs: { run: "100-1" },
+    plan: { packages: { cli: { upload: { action: "observe" } }, acp: { upload: { action: "upload" } } } } }), ["cli", "acp"]);
+  // A run whose reservation somehow lacks CLI refuses CLI's upload instead of making it.
+  const w = world();
+  const partial = emptyLedger(V);
+  reserveRun({ ledger: partial, inputs: { run: "100-1" }, plan: { packages: { acp: { upload: { action: "upload" } } } } });
+  const result = await run(w, inputsFor(w.cli, w.acp), partial, () => {}, { reserve: false });
+  assert.equal(result.outcome, "unresolved");
+  assert.match(result.detail, /did not reserve/);
+  assert.equal(kinds(w.calls, "publish").length, 0);
 });
 
 // ---------- review r0: unknown or partial registry state is pending, never permission (F2) ----------

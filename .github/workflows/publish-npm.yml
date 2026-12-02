@@ -240,4 +240,5 @@ jobs:
       - name: Append this run to the ledger on the staging draft
         env:
           GH_TOKEN: ${{ github.token }}
+          RESERVE_RESULT: ${{ needs.reserve.result }}
         run: node scripts/npm-exact-publish.mjs record
