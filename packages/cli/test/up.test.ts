@@ -1130,6 +1130,9 @@ describe("Up CLI", () => {
     expect(text.exitCode).toBe(1);
     expect(text.logs.join("\n")).toContain("A preview doesn't start one");
     expect(text.logs.join("\n")).toContain("rig daemon start --no-kernel");
+    // An installing agent took --no-kernel as an equal choice and lost the operator; installation keeps the kernel.
+    expect(text.logs.join("\n")).toContain("Start it with rig daemon start, as installation does");
+    expect(text.logs.join("\n")).toContain("rig daemon start --no-kernel starts it with no agents, for automation or when the person asks for that");
     const json = await run(["--json"]);
     expect(JSON.parse(json.logs.at(-1)!)).toMatchObject({ ok: false, code: "daemon_not_running", plan: true, changed: false });
     expect(spawn).not.toHaveBeenCalled(); // no daemon, so no kernel and no agent turns

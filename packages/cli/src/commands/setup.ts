@@ -903,6 +903,7 @@ export function goldenPathNextSteps(): string[] {
 export function installingAgentReminderLines(): string[] {
   return [
     "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one; after step 5's handover and wait, offer the plugin.",
+    "  Step 5's handover: find operator.agent's canonicalSessionName with rig ps --nodes --rig kernel --json, then rig queue create --destination <it> --return-route auto --summary \"<the goal in a sentence>\" --body-file <file> --verify",
     "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }

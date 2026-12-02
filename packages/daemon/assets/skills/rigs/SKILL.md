@@ -37,7 +37,9 @@ if the person asks. Give what they want built to OpenRig's operator (step 2) ins
    once their answers to the operator's first questions are relayed, and it doesn't hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it active. In Codex,
    ask the offer in your reply and end your turn: not with a question tool, and not as the approval of an install
    command.
-6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3).
+6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3). Bring the team's
+   prompts here for the person to answer: never send them to attach to a seat's terminal, and never type raw tmux keys
+   into a seat (principle 4).
 
 ## The principles
 
