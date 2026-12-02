@@ -269,6 +269,22 @@ describe("observed compactions (#4219)", () => {
     expect(read().occupants[0]).toMatchObject({ count: 1, unresolvedCount: 1 });
   });
 
+  it("a later sample settles tokens after on every report made at the same moment, in either arrival order", () => {
+    for (const order of [["unmatched", "own-session"], ["own-session", "unmatched"]]) {
+      db.prepare("DELETE FROM events WHERE node_id = ?").run(nodeId);
+      db.prepare("DELETE FROM compaction_readings WHERE node_id = ?").run(nodeId);
+      ctx.persist(nodeId, sample(90000, "2026-04-24T11:59:00.000Z"));
+      for (const sid of order) hook("SessionStart", "compact", T0, "g1", sid);
+      ctx.persist(nodeId, sample(40000, "2026-04-24T12:01:00.000Z"));
+      const g = read().occupants[0];
+      expect(g.observations).toHaveLength(2);
+      for (const o of g.observations) {
+        expect(o.tokensAfter).toBe(40000);
+        expect(o.afterBasis).toContain("may_include_restore_work");
+      }
+    }
+  });
+
   it("the pairing lookups use the (node, source, time) index, not a scan of the readings", () => {
     const plan = (sql: string, ...args: unknown[]) => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
     const settle = plan(`SELECT id, generation, tokens_after FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'

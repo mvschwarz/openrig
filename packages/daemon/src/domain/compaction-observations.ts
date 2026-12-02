@@ -126,14 +126,16 @@ export function settleClaudeCompactionAfter(db: Database, nodeId: string, sample
   try {
     const tokens = claudeContextTokens(sample.currentUsage);
     if (tokens === null || !sample.sampledAt || Number.isNaN(Date.parse(sample.sampledAt)) || !sample.occupantGeneration || !hasTable(db)) return;
-    const newest = db.prepare(`SELECT id, generation, tokens_after FROM compaction_readings
+    const newest = db.prepare(`SELECT id, generation, observed_at, tokens_after FROM compaction_readings
       WHERE node_id = ? AND source = 'claude_session_start_compact' AND julianday(observed_at) <= julianday(?)
         AND julianday(?) - julianday(observed_at) <= 0.25
       ORDER BY julianday(observed_at) DESC, id DESC LIMIT 1`).get(nodeId, sample.sampledAt, sample.sampledAt) as
-      { id: number; generation: string | null; tokens_after: number | null } | undefined;
+      { id: number; generation: string | null; observed_at: string; tokens_after: number | null } | undefined;
     if (!newest || newest.tokens_after !== null || newest.generation !== sample.occupantGeneration) return;
-    db.prepare("UPDATE compaction_readings SET tokens_after = ?, after_at = ?, after_basis = ? WHERE id = ? AND tokens_after IS NULL")
-      .run(tokens, sample.sampledAt, AFTER_BASIS_CLAUDE, newest.id);
+    // Every report made at that same moment (another session's, say) belongs to the same interval and settles with it.
+    db.prepare(`UPDATE compaction_readings SET tokens_after = ?, after_at = ?, after_basis = ?
+      WHERE node_id = ? AND source = 'claude_session_start_compact' AND generation IS ? AND observed_at = ? AND tokens_after IS NULL`)
+      .run(tokens, sample.sampledAt, AFTER_BASIS_CLAUDE, nodeId, newest.generation, newest.observed_at);
   } catch { /* the record is secondary */ }
 }
 
