@@ -14,6 +14,7 @@ import {
   PACKAGES, classifyPublish, compareVersions, digests, emptyLedger, planRelease, planUpload, readInputs,
   readTarEntries, runRelease, stageTag, validateInputs, verifyArchive, verifyTag, fetchVerify, ReleaseStop,
   uploadStatus, reserveRun, recordRun, main, NPM_CALL_MINUTES, MAX_OBSERVE_MINUTES, mergeLedgers,
+  validateLedger, observeSafely, registryClient, npmRunner,
 } from "./npm-exact-publish.mjs";
 
 const COMMIT = "a".repeat(40);
@@ -24,7 +25,7 @@ const REPO = "mvschwarz/openrig";
 
 // ---------- archive fixtures (a minimal ustar writer) ----------
 
-function tarEntry(name, text) {
+function tarEntry(name, text, type = "0") {
   const data = Buffer.from(text);
   const header = Buffer.alloc(512);
   header.write(name, 0, 100, "utf8");
@@ -34,7 +35,7 @@ function tarEntry(name, text) {
   header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124);
   header.write("00000000000\0", 136);
   header.write("        ", 148);
-  header[156] = 48;
+  header.write(type, 156, 1, "latin1");
   header.write("ustar\0", 257);
   header.write("00", 263);
   let sum = 0;
@@ -107,7 +108,9 @@ function world({ cli = cliArchive(), acp = acpArchive(), tags = {}, served = {},
     async tarball(url) {
       const name = url.includes("@openrig/cli") ? "@openrig/cli" : "@openrig/acp";
       const entry = registry[name].versions[V];
-      return entry && entry.partial !== "tarball" ? entry.buf : null;
+      if (!entry || entry.partial === "tarball") return null;
+      calls.push(["tarball-served", name]);
+      return entry.buf;
     },
   };
   const behaviour = { publish: {}, rm: {} };
@@ -140,17 +143,21 @@ function world({ cli = cliArchive(), acp = acpArchive(), tags = {}, served = {},
   let clock = Date.parse("2026-12-03T00:00:00Z");
   const now = () => new Date(clock);
   const sleep = async (ms) => { clock += ms; };
+  // An install resolves ACP by the spec and then the CLI ACP pins exactly (the CLI's own latest tag plays no part).
+  const servedEntry = (name, version) => {
+    const entry = registry[name].versions[version];
+    return entry && entry.pendingPolls === 0 && !entry.partial ? entry : null;
+  };
+  const behaviourInstall = { fail: new Set() };
   const install = (_npm, spec) => {
     calls.push(["install", spec]);
-    const acpServed = registry["@openrig/acp"].versions[V]?.pendingPolls === 0;
-    const cliServed = registry["@openrig/cli"].versions[V]?.pendingPolls === 0;
-    const wantLatest = spec.endsWith("@latest");
-    const acpVersion = wantLatest ? registry["@openrig/acp"].tags.latest : V;
-    const cliVersion = wantLatest ? registry["@openrig/cli"].tags.latest : V;
-    const ok = acpServed && cliServed && acpVersion === V && cliVersion === V;
+    const acpVersion = spec.endsWith("@latest") ? registry["@openrig/acp"].tags.latest : spec.split("@").at(-1);
+    const cliVersion = servedEntry("@openrig/acp", acpVersion) ? acpVersion : null;
+    const ok = !behaviourInstall.fail.has(spec) && Boolean(cliVersion && servedEntry("@openrig/cli", cliVersion)) && acpVersion === V;
     return { ok, detail: `${spec}: acp ${acpVersion}, cli ${cliVersion}` };
   };
-  return { registry, client, npm, calls, behaviour, fail, archivesDir, now, sleep, install, cli, acp, bytes };
+  const verifyLatest = () => install(null, "@openrig/acp@latest");
+  return { registry, client, npm, calls, behaviour, behaviourInstall, fail, archivesDir, now, sleep, install, verifyLatest, cli, acp, bytes };
 }
 
 // Like the workflow, a run starts with this run's reservation of both packages (the reserve job's job).
@@ -206,12 +213,23 @@ test("an approved archive passes; every identity mismatch is named", () => {
   check(acpArchive({ pin: "0.7.27" }), acpPkg, /expected exactly/);
 });
 
-test("the tar reader finds entries behind long-name and pax headers", () => {
+// A PAX record is "<length> path=<value>\n", where <length> counts the whole record including its own digits.
+function paxRecord(key, value) {
+  const body = ` ${key}=${value}\n`;
+  let length = body.length + 1;
+  while (String(length).length + body.length !== length) length = String(length).length + body.length;
+  return `${length}${body}`;
+}
+
+test("the tar reader finds entries behind a PAX path header and a GNU long-name header", () => {
   const long = `package/${"d/".repeat(60)}x.json`;
-  const pax = tarEntry("PaxHeader", `${String(18 + long.length).padStart(3, "0")} path=${long}\n`);
-  pax[156] = 120;
-  const archive = gzipSync(Buffer.concat([pax, tarEntry("ignored-short-name", "{}"), Buffer.alloc(1024)]));
-  assert.deepEqual(Object.keys(readTarEntries(archive, [long])), [long]);
+  assert.ok(long.length > 100, "the name does not fit a ustar name field");
+  const record = paxRecord("path", long);
+  assert.equal(Number(record.split(" ")[0]), Buffer.byteLength(record));
+  const pax = gzipSync(Buffer.concat([tarEntry("PaxHeader/x", record, "x"), tarEntry("short-pax", "{}"), Buffer.alloc(1024)]));
+  assert.deepEqual(Object.keys(readTarEntries(pax, [long])), [long]);
+  const gnu = gzipSync(Buffer.concat([tarEntry("././@LongLink", `${long}\0`, "L"), tarEntry("short-gnu", "{}"), Buffer.alloc(1024)]));
+  assert.deepEqual(Object.keys(readTarEntries(gnu, [long])), [long]);
 });
 
 test("the tag must be annotated, peel to the approved commit, and carry the approved tree", async () => {
@@ -259,9 +277,10 @@ test("already published with the approved bytes and latest (the 0.7.27 rehearsal
   const w = world({ tags: { cli: { latest: V }, acp: { latest: V } } });
   w.registry["@openrig/cli"].versions[V] = { buf: w.cli, pendingPolls: 0 };
   w.registry["@openrig/acp"].versions[V] = { buf: w.acp, pendingPolls: 0 };
-  const plan = await planRelease({ inputs: inputsFor(w.cli, w.acp), registry: w.client, ledger: emptyLedger(V) });
+  const plan = await planRelease({ inputs: inputsFor(w.cli, w.acp), registry: w.client, ledger: emptyLedger(V), verifyLatest: w.verifyLatest });
   assert.equal(plan.complete, true);
   assert.equal(plan.needsRun, false);
+  assert.equal(plan.latestInstall.ok, true);
   const result = await run(w, inputsFor(w.cli, w.acp));
   assert.equal(result.outcome, "complete");
   assert.equal(kinds(w.calls, "publish").length + kinds(w.calls, "dist-tag-add").length + kinds(w.calls, "dist-tag-rm").length, 0);
@@ -282,9 +301,10 @@ test("a fresh release uploads CLI to the staging tag, waits until it is served, 
     ["dist-tag-rm", "@openrig/cli", stageTag(V)],
     ["dist-tag-rm", "@openrig/acp", stageTag(V)],
   ]);
+  // The CLI's approved tarball was fetched and verified (served) before ACP was submitted.
   const acpUpload = w.calls.findIndex((c) => c[0] === "publish" && c[1] === "@openrig/acp");
-  const lastCliRead = w.calls.findLastIndex((c, i) => i < acpUpload && c[0] === "read" && c[1] === "@openrig/cli");
-  assert.ok(lastCliRead > 0 && w.registry["@openrig/cli"].versions[V].pendingPolls === 0, "CLI was served before ACP upload");
+  const cliServed = w.calls.findIndex((c) => c[0] === "tarball-served" && c[1] === "@openrig/cli");
+  assert.ok(cliServed >= 0 && cliServed < acpUpload, "CLI served before ACP upload");
   assert.equal(w.registry["@openrig/cli"].tags.rc, "0.6.4-rc.1", "rc is untouched");
   assert.equal(w.registry["@openrig/cli"].tags[stageTag(V)], undefined);
 });
@@ -543,6 +563,139 @@ test("the reservation covers every package not already served, and the run never
   assert.equal(result.outcome, "unresolved");
   assert.match(result.detail, /did not reserve/);
   assert.equal(kinds(w.calls, "publish").length, 0);
+});
+
+// ---------- review r3 (CodeRabbit dispositions) ----------
+
+test("CR-F1: a failed or interrupted @latest proof stays unfinished and is re-proved without republishing", async () => {
+  // Promoted both, then the @latest install failed: the run is not complete.
+  const w = world();
+  w.behaviourInstall.fail.add("@openrig/acp@latest");
+  const first = await run(w, inputsFor(w.cli, w.acp));
+  assert.equal(first.outcome, "stop-install");
+  assert.equal(first.ledger.packages.acp.find((e) => e.kind === "install-exact").outcome, "ok");
+  assert.equal(first.ledger.packages.acp.find((e) => e.kind === "install-latest").outcome, "failed");
+  // Redispatch with both served and latest, stage tags still present from the cut-off run: the plan still has work.
+  const plan = await planRelease({ inputs: inputsFor(w.cli, w.acp, { run: "101-1" }), registry: w.client, ledger: first.ledger, verifyLatest: w.verifyLatest });
+  assert.equal(plan.complete, false);
+  // With the stage tags gone (as after an interruption between promotion and proof), the plan itself re-proves.
+  delete w.registry["@openrig/cli"].tags[stageTag(V)];
+  delete w.registry["@openrig/acp"].tags[stageTag(V)];
+  const failing = await planRelease({ inputs: inputsFor(w.cli, w.acp, { run: "102-1" }), registry: w.client, ledger: first.ledger, verifyLatest: w.verifyLatest });
+  assert.equal(failing.complete, false);
+  assert.equal(failing.needsRun, false);
+  assert.match(failing.unfinished.join(), /@latest install proof failed/);
+  const recorded = recordRun({ base: first.ledger, reserved: null, published: null, plan: failing, inputs: { run: "102-1" } });
+  assert.equal(recorded.packages.acp.at(-1).kind, "install-latest");
+  assert.equal(recorded.runs.at(-1).outcome, "latest-proof-unfinished");
+  w.behaviourInstall.fail.delete("@openrig/acp@latest");
+  const proved = await planRelease({ inputs: inputsFor(w.cli, w.acp, { run: "103-1" }), registry: w.client, ledger: recorded, verifyLatest: w.verifyLatest });
+  assert.equal(proved.complete, true);
+  assert.equal(kinds(w.calls, "publish").length, 2, "no republish while re-proving");
+  // Without a proof function the plan never claims completion.
+  const unproved = await planRelease({ inputs: inputsFor(w.cli, w.acp, { run: "104-1" }), registry: w.client, ledger: recorded });
+  assert.equal(unproved.complete, false);
+});
+
+test("CR-F2: the publish call disables npm's transport retries; reads and installs keep theirs", () => {
+  const seen = [];
+  const npm = npmRunner({ spawn: (bin, args) => { seen.push(args); return { status: 0, stdout: "", stderr: "" }; }, env: {} });
+  npm.publish("/x/openrig-cli-0.7.28.tgz", stageTag(V));
+  npm.distTagAdd("@openrig/cli", V, "latest");
+  npm.install("/tmp/x", `@openrig/acp@${V}`);
+  assert.ok(seen[0].includes("--fetch-retries=0"));
+  assert.ok(!seen[1].includes("--fetch-retries=0"));
+  assert.ok(!seen[2].includes("--fetch-retries=0"));
+});
+
+test("CR-F3: only a real 404 reads as absent; a successful but malformed reply is unknown", async () => {
+  const [cliPkg] = PACKAGES;
+  const want = inputsFor(cliArchive(), acpArchive()).packages.cli;
+  const reply = (status, body) => async () => ({ status, ok: status >= 200 && status < 300, json: async () => body });
+  for (const body of [null, false, 0, [], {}, { dist: {} }, { dist: { integrity: 5 } }]) {
+    const observation = await observeSafely(registryClient({ fetchImpl: reply(200, body) }), cliPkg, want, V);
+    assert.equal(observation.state, "unknown", JSON.stringify(body));
+    assert.equal(planUpload({ key: "cli", observation, ledger: emptyLedger(V), retryAfterUnknown: "none" }).action, "observe");
+  }
+  const unreadable = async () => ({ status: 200, ok: true, json: async () => { throw new SyntaxError("bad json"); } });
+  assert.equal((await observeSafely(registryClient({ fetchImpl: unreadable }), cliPkg, want, V)).state, "unknown");
+  const absent = await observeSafely(registryClient({ fetchImpl: reply(404, null) }), cliPkg, want, V);
+  assert.equal(absent.state, "absent");
+  assert.equal(planUpload({ key: "cli", observation: absent, ledger: emptyLedger(V), retryAfterUnknown: "none" }).attempt, "first");
+  // Install metadata without versions is unknown too, not "partial".
+  let call = 0;
+  const docThenBadMeta = async () => (++call === 1
+    ? { status: 200, ok: true, json: async () => ({ dist: { integrity: want.integrity, tarball: "https://r/x.tgz" } }) }
+    : { status: 200, ok: true, json: async () => ({}) });
+  assert.equal((await observeSafely(registryClient({ fetchImpl: docThenBadMeta }), cliPkg, want, V)).state, "unknown");
+  // Every request carries a deadline.
+  const signals = [];
+  await registryClient({ fetchImpl: async (url, options) => { signals.push(options.signal); return { status: 404, ok: false }; } }).versionDoc("@openrig/cli", V);
+  assert.ok(signals[0] instanceof AbortSignal);
+});
+
+test("CR-F4: a later refusal does not launder an earlier possibly-landed upload", () => {
+  const ledger = emptyLedger(V);
+  ledger.packages.cli.push({ run: "A", kind: "upload-intent", outcome: "intent" }, { run: "A", kind: "upload", outcome: "unknown" });
+  ledger.packages.cli.push({ run: "B", kind: "upload-intent", outcome: "intent" }, { run: "B", kind: "upload", outcome: "refused" });
+  assert.equal(uploadStatus(ledger, "cli"), "unknown");
+  const absent = { state: "absent" };
+  assert.equal(planUpload({ key: "cli", observation: absent, ledger, retryAfterUnknown: "none" }).action, "observe");
+  assert.equal(planUpload({ key: "cli", observation: absent, ledger, retryAfterUnknown: "cli" }).attempt, "retry-after-unknown");
+  // A missing-event reservation is uncertain too, and a later refusal does not clear it.
+  const reserved = emptyLedger(V);
+  reserveRun({ ledger: reserved, plan: { packages: { cli: { upload: { action: "upload" } } } }, inputs: { run: "A" } });
+  reserved.packages.cli.push({ run: "B", kind: "upload", outcome: "refused" });
+  assert.equal(uploadStatus(reserved, "cli"), "unknown");
+  // Refusals alone remain eligible for the ordinary retry.
+  const refusedOnly = emptyLedger(V);
+  refusedOnly.packages.cli.push({ run: "A", kind: "upload", outcome: "refused" }, { run: "B", kind: "upload", outcome: "refused" });
+  assert.equal(planUpload({ key: "cli", observation: absent, ledger: refusedOnly, retryAfterUnknown: "none" }).attempt, "after-refusal");
+  // Served exact bytes resolve everything: nothing to upload.
+  assert.equal(planUpload({ key: "cli", observation: { state: "served" }, ledger, retryAfterUnknown: "none" }).action, "none");
+});
+
+test("CR-F5: a ledger file missing required history stops the release, naming the file", async () => {
+  const good = emptyLedger(V);
+  validateLedger(good, V);
+  const broken = [
+    [{ version: V, runs: [] }, /has no packages/],
+    [{ version: V, packages: { cli: [] }, runs: [] }, /has no acp history/],
+    [{ version: V, packages: { cli: [], acp: [] } }, /has no runs/],
+    [{ version: V, packages: { cli: [{ kind: "upload" }], acp: [] }, runs: [] }, /malformed cli event/],
+    [{ version: V, packages: { cli: [{ kind: "upload", outcome: "unknown" }], acp: [] }, runs: [] }, /upload event with no run/],
+    [{ version: V, packages: { cli: [], acp: [] }, runs: [{}] }, /malformed run entry/],
+  ];
+  for (const [ledger, pattern] of broken) assert.throws(() => validateLedger(ledger, V, "ledger x.json"), pattern);
+  const cli = cliArchive(); const acp = acpArchive();
+  const api = (assets, files) => ({
+    async json(path) {
+      if (path === "/releases/777") return { draft: true, assets: [
+        { id: 11, name: `openrig-cli-${V}.tgz`, state: "uploaded" }, { id: 12, name: `openrig-acp-${V}.tgz`, state: "uploaded" }, ...assets] };
+      if (path === `/git/ref/tags/v${V}`) return { object: { type: "tag", sha: "t".repeat(40) } };
+      if (path.startsWith("/git/tags/")) return { object: { type: "commit", sha: COMMIT } };
+      if (path === `/git/commits/${COMMIT}`) return { tree: { sha: TREE } };
+      throw new Error(path);
+    },
+    async asset(id) { return files[id] ?? (String(id) === "11" ? cli : acp); },
+  });
+  const out = () => mkdtempSync(join(tmpdir(), "npm-exact-cr5-"));
+  await assert.rejects(fetchVerify({ inputs: inputsFor(cli, acp), outDir: out(),
+    api: api([{ id: 30, name: `npm-publish-ledger-${V}-1-1.json`, state: "uploaded" }], { 30: Buffer.from(JSON.stringify({ version: V, runs: [] })) }) }),
+  /npm-publish-ledger-0\.7\.28-1-1\.json has no packages/);
+  // N5: an empty starter asset from a failed upload is skipped, not a permanent stop.
+  const skipped = await fetchVerify({ inputs: inputsFor(cli, acp), outDir: out(),
+    api: api([{ id: 31, name: `npm-publish-ledger-${V}-2-1.json`, state: "starter" }], { 31: Buffer.alloc(0) }) });
+  assert.deepEqual(skipped.ledger, emptyLedger(V));
+});
+
+test("N6: a transient failed read during planning is waited out later, not a crash", async () => {
+  const w = world();
+  w.fail["@openrig/cli"] = 1;
+  const plan = await planRelease({ inputs: inputsFor(w.cli, w.acp), registry: w.client, ledger: emptyLedger(V) });
+  assert.equal(plan.packages.cli.observation.state, "unknown");
+  assert.equal(plan.packages.cli.upload.action, "observe");
+  assert.equal(plan.needsRun, true);
 });
 
 // ---------- review r0: unknown or partial registry state is pending, never permission (F2) ----------

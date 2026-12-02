@@ -7,7 +7,8 @@
 #
 # Jobs, with their permissions kept apart:
 #   fetch-verify  contents: write only because draft releases are visible only to push access; no npm identity
-#   plan          no permissions; reads the public registry and says what is left
+#   plan          no permissions; reads the public registry and says what is left; when nothing is, re-proves
+#                 an anonymous `npm install @openrig/acp@latest` before calling the release complete
 #   reserve       contents: write; before npm identity exists, durably records on the draft that this run may upload
 #   publish       the only job with id-token: write, in the npm-publish environment; skipped when nothing is left
 #   record        contents: write; appends this run's outcome to the ledger asset on the staging draft
@@ -99,7 +100,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs: fetch-verify
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions: {}
     outputs:
       needs_run: ${{ steps.plan.outputs.needs_run }}
