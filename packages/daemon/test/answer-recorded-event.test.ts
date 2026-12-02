@@ -1,6 +1,6 @@
 // Route-level: the real Mission Control route and write contract, the real /api/events stream and a migrated SQLite.
 // A click on an ask with questions, from Steering or from Slack, is one queue.answer_recorded event that says how much
-// of the set is answered; a typed reply, which settles the ask, is not one.
+// of the set is answered; a typed reply that closes the whole ask is not one.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
@@ -47,7 +47,7 @@ async function fixture() {
   const ask = async () => (await repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "Two questions", summary: "Ship and when",
     humanIntent: "decision", humanQuestions: questions, evidenceRef: "/fixture/decision", nudge: false })).qitemId;
   // The person at the terminal, as the TUI sends it: no seat header, the primary user's authority.
-  const steering = async (body: Record<string, string>) => {
+  const steering = async (body: Record<string, unknown>) => {
     const response = await app.request("/api/mission-control/action", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ verb: "answer", actorSession: PERSON, authority: "primary-user", ...body }) });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
@@ -100,12 +100,12 @@ describe("queue.answer_recorded: a person's click on an ask with questions", () 
     expect(await f.recorded(watermark)).toEqual([expect.objectContaining({ qitemId, questionId: "when", answered: 2, questions: 2, complete: true })]);
   });
 
-  it("a typed reply settles the ask through its own transitions and records no click event (the control)", async () => {
+  it("a typed reply that closes the whole ask settles it through its own transitions and records no click event (the control)", async () => {
     const f = await fixture();
     const qitemId = await f.ask();
 
     const watermark = f.bus.maxSeq();
-    const typed = await f.steering({ qitemId, decision: "Ship it on Monday" });
+    const typed = await f.steering({ qitemId, decision: "Ship it on Monday", closeAsk: true });
     expect(typed.status).toBe(200);
     expect(f.repo.getById(qitemId)?.state).toBe("done");
     const events = await f.eventsAfter(watermark);

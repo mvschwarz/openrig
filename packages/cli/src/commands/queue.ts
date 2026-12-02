@@ -9,8 +9,9 @@ import { realDeps } from "./daemon.js";
 import { enumArg, positiveIntArg } from "../cli-error.js";
 import type { StatusDeps } from "./status.js";
 import { resolveContextRef } from "../context-resolve.js";
-import { shellQuote } from "../cross-host-executor.js";
-import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolveRemoteBearer } from "../host-registry.js";
+import { runCrossHostCommand, shellQuote } from "../cross-host-executor.js";
+import { filePullCursorStore, formatQueuePullReport, runQueuePull, type PullCursorStore, type QueuePullDeps } from "../queue-pull.js";
+import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolvePullReceiver, resolveRemoteBearer } from "../host-registry.js";
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
@@ -57,6 +58,14 @@ export interface QueueDeps extends StatusDeps {
   hostRegistryLoader?: () => ReturnType<typeof loadHostRegistry>;
   /** The key of the conversation this command runs in (`@openrig/daemon/conversation-key`); tests give their own. */
   conversationKey?: () => string | null;
+  /** `rig queue pull` runs `rig` on each sender over its SSH entry; tests give their own. */
+  crossHostRun?: QueuePullDeps["crossHostRun"];
+  /** Where each entry's last `rig queue pull` stopped (default: queue-pull-cursors.json in this home); tests give their own. */
+  pullCursorStore?: PullCursorStore;
+  /** This host's id for `rig queue pull`; tests give their own. */
+  selfHostId?: () => Promise<string | undefined>;
+  /** stdin for `rig queue staged-ack`; tests give their own. */
+  readStdin?: () => Promise<string>;
 }
 
 interface DeliveryResultBase {
@@ -458,6 +467,18 @@ function queueListPage(headers: Headers | undefined): { limit: number; truncated
   return { limit: Number(limit), truncated: truncated === "1" };
 }
 
+/** #3269: `rig queue staged` and `staged-ack` act for this account's own daemon only. A login profile or OPENRIG_URL that
+ *  selects another instance on this machine would list and clear that instance's rows for a receiver that pulled from
+ *  this account, so both refuse before any request when the daemon isn't this home's own. True when refused. */
+async function pullSenderNotLocal(client: DaemonClient, json: boolean): Promise<boolean> {
+  if (await client.isLocalInstance().catch(() => false)) return false;
+  printResult(json, {
+    error: "pull_sender_not_local",
+    message: "The daemon this command reached isn't confirmed as this home's own daemon: it answered as another instance, or didn't answer /healthz within 1 s. It lists and clears nothing. Check OPENRIG_URL and this home's daemon, then pull again.",
+  }, 409);
+  return true;
+}
+
 function printResult(json: boolean, body: unknown, status: number): void {
   if (isIndeterminateRemoteWrite(status, body)) {
     console.error("The write outcome is INDETERMINATE if the request may have reached a daemon — reconcile by ID before any retry.");
@@ -652,7 +673,30 @@ const CREATE_READ_BACK_TIMEOUT_MS = 10_000;
 
 /** What a create sent, for telling its row from another with the same ID. `claimedSource` is the body's source, which the
  *  daemon records only when the request carries no sender; `remoteHost` is the host it was sent to with `--host`. */
-interface SentCreate { destinationSession: string; claimedSource: string | undefined; body: string; remoteHost: string | undefined }
+interface SentCreate {
+  destinationSession: string; claimedSource: string | undefined; body: string; remoteHost: string | undefined;
+  /** #3269: every other field this create's request sent that the receiving daemon stores unchanged, compared on a
+   *  read-back (derived from the request by readBackFieldsOf, never listed by hand). */
+  fields: Record<string, unknown>;
+  /** #3269: fields this request sent that the daemon stores in another form: a create that sent one can't be compared. */
+  uncomparable: string[];
+}
+
+/** #3269: how a lost create's read-back treats the fields of its request. Compared on their own: the destination, the body
+ *  and the source. Not stored as sent, so not compared: the id, tags (the relay adds its own), the park, the wake, the
+ *  return route (host-qualified on the way), the host envelope and the alert (kept as a tag). Stored in another form, so a
+ *  create that sent them can't be compared: the reply link (mapped through receipts) and the questions (normalized).
+ *  Every other field the request sends is compared, so a field added to the request is compared too. */
+export const CREATE_FIELDS_COMPARED_ON_THEIR_OWN = ["destinationSession", "body", "sourceSession"] as const;
+export const CREATE_FIELDS_NOT_STORED_AS_SENT = ["qitemId", "tags", "blockedOn", "wakeAfterSeconds", "nudge", "returnRoute", "hostId", "humanAlert"] as const;
+export const CREATE_FIELDS_STORED_IN_ANOTHER_FORM = ["replyTo", "humanQuestions"] as const;
+
+export function readBackFieldsOf(request: Record<string, unknown>): { fields: Record<string, unknown>; uncomparable: string[] } {
+  const skipped = new Set<string>([...CREATE_FIELDS_COMPARED_ON_THEIR_OWN, ...CREATE_FIELDS_NOT_STORED_AS_SENT, ...CREATE_FIELDS_STORED_IN_ANOTHER_FORM]);
+  const fields = Object.fromEntries(Object.entries(request).filter(([k, v]) => !skipped.has(k) && v !== undefined));
+  const uncomparable = CREATE_FIELDS_STORED_IN_ANOTHER_FORM.filter((k) => request[k] !== undefined);
+  return { fields, uncomparable };
+}
 
 /** The daemon's host id: null when it reports none, undefined when it can't be read. */
 async function daemonSelfHostId(client: DaemonClient): Promise<string | null | undefined> {
@@ -688,10 +732,14 @@ async function storedSourceOf(client: DaemonClient, sent: SentCreate): Promise<s
 /** Which field shows a stored row isn't this create, by the rule the daemon applies to a create whose ID already exists
  *  (the same destination and source, compared exactly), plus the body, which that rule reports as not saved. "unread" when
  *  the source this create would have can't be established. Null when the row is this create. */
-function notThisCreate(row: Record<string, unknown>, sent: SentCreate, storedSource: string | undefined): "destination" | "unread" | "source" | "body" | null {
+function notThisCreate(row: Record<string, unknown>, sent: SentCreate, storedSource: string | undefined, namedBySender = false): "destination" | "unread" | "source" | "body" | null {
   if (row.destinationSession !== sent.destinationSession) return "destination";
   if (storedSource === undefined) return "unread";
-  if (row.sourceSession !== storedSource) return "source";
+  // #3269: a pulled row's source names the receiver's entry it was pulled from, not the sender's host. Only a row the
+  // daemon named as this sender's item (by-sender, or the receipt of a create that answered) is compared by seat and rig.
+  const pulled = namedBySender && Array.isArray(row.tags) && row.tags.some((t) => typeof t === "string" && t.startsWith("pulled-from:"));
+  const seatRig = (value: unknown) => typeof value === "string" ? value.split("@").slice(0, 2).join("@") : value;
+  if (pulled ? seatRig(row.sourceSession) !== seatRig(storedSource) : row.sourceSession !== storedSource) return "source";
   if (row.body !== sent.body) return "body";
   return null;
 }
@@ -718,7 +766,7 @@ async function queueReadTarget(deps: QueueDeps, client: DaemonClient, hostId: st
     reader = deps.clientFactory(match.host.url);
     if (bearer.token) options = { ...options, headers: { Authorization: `Bearer ${bearer.token}` } };
   }
-  return { reader, options, remote, remoteConfirmed };
+  return { reader, options, remote, remoteConfirmed, selfHostId };
 }
 
 /** Where a verb that names an existing row (show, transitions, list, claim, update, block) sends its request with
@@ -730,13 +778,28 @@ interface QueueHostTarget {
   client: DaemonClient; options: { headers?: Record<string, string>; timeoutMs?: number }; remote?: string;
   /** The registry entry `remote` resolved to: its own id, which every `--host` resolves, where `remote` may be a learned self-id. */
   entry?: string;
+  /** #3269: the selected daemon's host id, the sender that daemon relays creates as: a remote answers or refuses a by-id
+   *  request for this sender's own item that it keeps under another id. */
+  sender?: string;
+  /** #3269: the selected daemon reports no host id, or it can't be read: the remote writes the row under the id and
+   *  names the other items that arrived under it. */
+  senderUnknown?: true;
+}
+
+/** The `?sender=` a by-id request to a remote host carries (#3269), `?senderUnknown=1` without a host id, or nothing. */
+function senderQuery(target: QueueHostTarget): string {
+  if (!target.remote) return "";
+  return target.sender ? `?sender=${encodeURIComponent(target.sender)}` : target.senderUnknown ? "?senderUnknown=1" : "";
 }
 
 async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: string | undefined, write: boolean): Promise<QueueHostTarget | { error: string; message: string }> {
   const remote = remoteHostOf(hostId);
   if (!remote) return { client: local, options: {} };
   // A --host naming the selected daemon's own id stays local, as create's does (the daemon's resolvesToLocalHost).
-  if (await daemonSelfHostId(local) === remote) return { client: local, options: {} };
+  const sender = await daemonSelfHostId(local);
+  if (sender === remote) return { client: local, options: {} };
+  const identity = typeof local.senderIdentity === "function" ? await local.senderIdentity().catch(() => null) : null;
+  const unprovenClient = !!identity && (identity.originUnknown || identity.session === undefined);
   const registry = (deps.hostRegistryLoader ?? loadHostRegistry)();
   if (!registry.ok) return { error: "host_registry_unreadable", message: `--host ${remote}: this CLI's host registry can't be read (${registry.error}).` };
   // The queue forwarder's rule for learned bindings (one policy): a self-id resolves only through a binding learned at
@@ -757,7 +820,32 @@ async function queueHostTarget(deps: QueueDeps, local: DaemonClient, hostId: str
     options: { ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(write ? { timeoutMs: CROSS_HOST_QUEUE_WRITE_TIMEOUT_MS } : {}) },
     remote,
     entry: match.host.id,
+    // #3269: a by-id request names its sender, so the remote finds this sender's item when it holds it under another id.
+    // A client that marks its origin unknown, or names no seat, sends creates whose sender the remote couldn't record, and
+    // a daemon whose host id is missing or can't be read (a busy daemon's status read can time out) names none: these
+    // say the sender is unknown, so the remote decides on the items it has and never takes one of its rows as proven.
+    ...(typeof sender === "string" && sender && !unprovenClient ? { sender } : { senderUnknown: true as const }),
   };
+}
+
+/** The row a by-id write reached (#3269): the id sent, unless the write named its sender and the answer says it went to
+ *  that sender's item under another id there (its `senderQitemId` is the id sent). Any other answer keeps the id sent. */
+function writtenQitemId(target: QueueHostTarget, data: unknown, qitemId: string): string {
+  const answer = data as { qitemId?: unknown; senderQitemId?: unknown } | null;
+  return target.sender !== undefined && answer?.senderQitemId === qitemId && typeof answer.qitemId === "string" && answer.qitemId
+    ? answer.qitemId : qitemId;
+}
+
+/** #3269: a by-id write's answer says on stderr when it went to this sender's item under another id, or when other items
+ *  arrived under the id it wrote. */
+function emitByIdWriteNotes(data: unknown): void {
+  const advisories = (data as { advisories?: unknown } | null)?.advisories;
+  if (!Array.isArray(advisories)) return;
+  for (const advisory of advisories as Array<{ code?: unknown; message?: unknown }>) {
+    if ((advisory?.code === "qitem_id_reassigned" || advisory?.code === "other_items_under_id") && typeof advisory.message === "string") {
+      console.error(`Note: ${advisory.message}`);
+    }
+  }
 }
 
 /** The ` --host <id>` a printed follow-up command needs to reach the same row again. */
@@ -777,7 +865,7 @@ function createReceiptReader(deps: QueueDeps, client: DaemonClient, hostId: stri
       const response = await selected.reader.get<T>(path, selected.options);
       const row = response.data as Record<string, unknown> | undefined;
       if (response.status === 200 && (!row || row.qitemId !== qitemId
-        || notThisCreate(row, sent, await (source ??= storedSourceOf(client, sent))) !== null)) {
+        || notThisCreate(row, sent, await (source ??= storedSourceOf(client, sent)), true) !== null)) {
         throw new Error("receipt row does not match the created qitem");
       }
       return response;
@@ -785,31 +873,114 @@ function createReceiptReader(deps: QueueDeps, client: DaemonClient, hostId: stri
   };
 }
 
-/** A create whose answer didn't arrive, or arrived unreadable, may still have committed. Read the row back once by the ID it
- *  was sent with, from the daemon that holds it. Only this create's row counts; it never sends the create again. */
+/** A create whose answer didn't arrive, or arrived unreadable, may still have committed. It is read back once, and is
+ *  reported as committed only on positive proof for this exact write (#3269): the daemon that holds it names it as the
+ *  item of the sender it recorded for this write, and every create field it stores unchanged equals what this create
+ *  sent. Anything else leaves the outcome unknown, with the retry by the same id; this never sends the create again. */
 async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: string | undefined, qitemId: string, sent: SentCreate): Promise<{ row: Record<string, unknown> | null; note: string; remoteConfirmed?: boolean }> {
   const remote = remoteHostOf(hostId);
   const where = remote ? ` on host '${remote}'` : "";
+  let mayDeliverAgain = false;
+  const unknown = (why: string) => ({ row: null, note: `${why} The outcome is still unknown. ${mayDeliverAgain
+    ? `The receiving daemon can't match a retry to this create, so a retry may deliver it again: check that host first, then retry with the same --id ${shellQuote(qitemId)} only if it isn't there.`
+    : `Retry with the same --id ${shellQuote(qitemId)}.`}` });
   const target = await queueReadTarget(deps, client, hostId);
-  if ("error" in target) return { row: null, note: `This CLI couldn't read the row back ${target.error}.` };
+  if ("error" in target) return unknown(`This CLI couldn't read the row back ${target.error}.`);
   try {
-    const res = await target.reader.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}`, target.options);
-    if (res.status === 200 && res.data?.qitemId === qitemId) {
-      const differs = notThisCreate(res.data, sent, await storedSourceOf(client, sent));
-      if (differs === "unread") {
-        return { row: null, note: `Row ${qitemId}${where} exists, but this CLI couldn't read this daemon's host id to tell whether its source is this create's, so the outcome is still unknown.` };
+    // The sender that daemon recorded for this write: the daemon this CLI reached (it relays a forwarded create, and is
+    // a proven local create's own host), when the create named its seat, wasn't marked origin-unknown, and that daemon's
+    // host id could be read. A session naming another host than the daemon reached is a create sent straight to it
+    // (OPENRIG_URL), which that daemon didn't relay and recorded no sender for.
+    const { session, originUnknown } = await client.senderIdentity();
+    // null: the daemon reports no host id; undefined: its host id couldn't be read (read once more for a create with a seat).
+    let hostIdRead: string | null | undefined = target.selfHostId;
+    if (session !== undefined && hostIdRead === undefined) hostIdRead = await daemonSelfHostId(client);
+    const sender = hostIdRead ?? undefined;
+    const sessionHost = session?.trim().split("@")[2];
+    const direct = !target.remote && !!sessionHost && sender !== undefined && sessionHost !== sender;
+    // No sender the receiving daemon could record: a retry isn't matched to this create there, except a local caller's.
+    mayDeliverAgain = originUnknown || direct || (session === undefined && !!target.remote);
+    const noRecordedSender = originUnknown ? "This create's sender is marked unknown, so the daemon that holds it recorded no sender for it."
+      : session === undefined ? "This create named no sender seat, so the daemon that holds it recorded no sender for it."
+      : sender === undefined ? (hostIdRead === null ? "This daemon reports no host id, so no sender was recorded for this create."
+        : "This CLI couldn't read this daemon's host id, so it can't name this create's sender.")
+      : direct ? "This create was sent straight to another host's daemon, which recorded no sender for it."
+      : null;
+    let own: { status: number; data?: Record<string, unknown> };
+    try {
+      own = await target.reader.get<Record<string, unknown>>(`/api/queue/by-sender/${encodeURIComponent(qitemId)}?sender=${encodeURIComponent(noRecordedSender === null ? sender! : sessionHost ?? sender ?? "unknown")}`, target.options);
+    } catch (err) {
+      if (!(err instanceof DaemonResponseError)) throw err;
+      // Only the plain-text 404 a daemon from before the route answers says the route is missing. An unreadable answer
+      // (a lost or damaged body) says nothing.
+      if (err.status === 404 && /^\s*404 Not Found\s*$/.test(err.bodySnippet)) return legacyReadBack(target, qitemId, where, sent, client, unknown);
+      return unknown(`Reading this sender's row for ${qitemId}${where} back gave an unreadable answer (HTTP ${err.status}).`);
+    }
+    const answer = own.data as { error?: unknown; rowUnderId?: unknown; localQitemId?: unknown; qitemId?: unknown; senderQitemId?: unknown } | undefined;
+    const fromRoute = own.status === 200 || own.status === 409 || (own.status === 404 && answer?.error === "qitem_not_found"
+      && (typeof answer.rowUnderId === "string" || typeof answer.localQitemId === "string"));
+    if (!fromRoute) return unknown(`Reading this sender's row for ${qitemId}${where} back answered ${own.status}.`);
+    if (noRecordedSender !== null) return unknown(`${noRecordedSender} Its row${where} can't be told from another sender's with this ID.`);
+    if (own.status === 409) return unknown(`This sender has more than one item under ${qitemId}${where}.`);
+    if (own.status === 200) {
+      if (answer?.senderQitemId !== qitemId || typeof answer.qitemId !== "string") {
+        return unknown(`Reading this sender's row for ${qitemId}${where} back gave an answer that doesn't name it.`);
       }
+      const row = own.data!;
+      const localId = String(row.qitemId);
+      // A pulled item arrived from this sender's staged copy, whose fields this CLI can't compare with this write.
+      if (Array.isArray(row.tags) && row.tags.some((t) => typeof t === "string" && t.startsWith("pulled-from:"))) {
+        return unknown(`This sender's item for ${qitemId}${where} arrived by pull as ${localId}; that can't be shown to be this write.`);
+      }
+      // A field the daemon stores in another form (the reply link, the questions) can't be compared with what was sent.
+      if (sent.uncomparable.length > 0) return unknown(`This sender's row for ${qitemId}${where} is ${localId}, but this create's ${sent.uncomparable.join(" and ")} ${sent.uncomparable.length > 1 ? "are" : "is"} stored in another form there, so it can't be compared.`);
+      const differs = notThisCreate(row, sent, await storedSourceOf(client, sent), true) ?? differingField(row, sent);
+      if (differs === "unread") return unknown(`This sender's row for ${qitemId}${where} is ${localId}, but this CLI couldn't read this daemon's host id to tell whether its source is this create's.`);
       if (differs) {
-        return { row: null, note: `Row ${qitemId}${where} exists but isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.` };
+        return { row: null, note: `This sender's row for ${qitemId}${where} is ${localId}, but it isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.` };
       }
-      return { row: res.data, note: `The create committed after all: row ${qitemId}${where} (read back by its ID).`,
+      // As a create's own answer: the sender's id is named only when the item is under another id there.
+      const { senderQitemId: _sentAs, ...unmoved } = row;
+      return { row: localId === qitemId ? unmoved : row, note: `An equal create from this sender is there: row ${localId}${where}${localId !== qitemId ? ` (this create was sent as ${qitemId})` : ""}, read back by its sender.`,
         remoteConfirmed: target.remoteConfirmed };
     }
-    if (res.status === 404) return { row: null, note: `No row ${qitemId}${where} yet (read back once by its ID); it may still commit.` };
-    return { row: null, note: `Reading row ${qitemId}${where} back answered ${res.status}, so the outcome is still unknown.` };
+    if (typeof answer?.localQitemId === "string") {
+      return { row: null, note: `This sender's item ${qitemId} arrived${where} as ${answer.localQitemId}, which is no longer there (erased or moved); nothing was made again. Don't retry it as new work.` };
+    }
+    const heldBy = answer?.rowUnderId;
+    if (heldBy === "none") return unknown(`No row for ${qitemId} from this sender${where} yet (read back once); it may still commit.`);
+    return unknown(`No row for ${qitemId} from this sender${where} can be shown: a row with this ID there is ${heldBy === "another-sender" ? "another sender's work" : "work whose sender wasn't recorded"}, not shown to be this create. Don't reuse this ID for other work.`);
   } catch (err) {
-    return { row: null, note: `Reading row ${qitemId}${where} back didn't answer (${(err as Error).message}), so the outcome is still unknown.` };
+    return unknown(`Reading row ${qitemId}${where} back didn't answer (${(err as Error).message}).`);
   }
+}
+
+/** A daemon from before the by-sender route (#3269): its read by id can't show which sender a row is from, so it never
+ *  confirms the create. A row that matches is named, for a person to check; the outcome stays unknown. */
+async function legacyReadBack(target: { reader: Pick<DaemonClient, "get">; options: { timeoutMs: number; headers?: Record<string, string> } },
+  qitemId: string, where: string, sent: SentCreate, client: DaemonClient, unknown: (why: string) => { row: null; note: string }): Promise<{ row: null; note: string }> {
+  const res = await target.reader.get<Record<string, unknown>>(`/api/queue/${encodeURIComponent(qitemId)}`, target.options);
+  const prefix = `The daemon${where} is from before this version, so a row can't be read back as this sender's.`;
+  if (res.status === 200 && res.data?.qitemId === qitemId) {
+    const differs = notThisCreate(res.data, sent, await storedSourceOf(client, sent));
+    if (differs === "unread") return unknown(`${prefix} Row ${qitemId} exists; this CLI couldn't read this daemon's host id to compare its source.`);
+    if (differs) return { row: null, note: `${prefix} Row ${qitemId} exists but isn't this create (its ${differs} differs), so the outcome is still unknown. Don't reuse this ID for other work.` };
+    return unknown(`${prefix} Row ${qitemId} there matches this create's destination, source and body; check it before retrying.`);
+  }
+  if (res.status === 404) return unknown(`${prefix} No row ${qitemId} yet (read back once by its ID); it may still commit.`);
+  return unknown(`${prefix} Reading row ${qitemId} back answered ${res.status}.`);
+}
+
+/** The first create field this write sent that the daemon stores unchanged and that differs on the row (#3269), or null.
+ *  A field this create didn't send is the daemon's default and isn't compared. */
+function differingField(row: Record<string, unknown>, sent: SentCreate): string | null {
+  for (const [field, value] of Object.entries(sent.fields)) {
+    if (value === undefined) continue;
+    const stored = row[field];
+    const same = typeof value === "object" ? JSON.stringify(stored) === JSON.stringify(value) : stored === value;
+    if (!same) return field;
+  }
+  return null;
 }
 
 async function printWriteResult(client: DaemonClient, json: boolean, body: unknown, status: number, receipt: ReceiptContext | null, hostUsed = false): Promise<void> {
@@ -916,10 +1087,12 @@ async function readQueueTransitionCursor(
   client: Pick<DaemonClient, "get">,
   qitemId: string,
   options: { headers?: Record<string, string>; timeoutMs?: number },
+  /** #3269: the sender query of a --host write, so the cursor is read from the item that write reaches. */
+  query = "",
 ): Promise<{ ok: true; latestTransitionId: number } | { ok: false; detail: string }> {
   let response: DaemonResponse<unknown>;
   try {
-    response = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/transitions`, options);
+    response = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/transitions${query}`, options);
   } catch (error) {
     return { ok: false, detail: `canonical transition preflight did not answer: ${(error as Error).message}` };
   }
@@ -1033,7 +1206,15 @@ const HANDOFF_SCOPE_ADVISORY_CODES = new Set([
 
 /** Handoff diagnostics and the opt-in acknowledgement stay out of stdout projections. */
 function emitHandoffScopeAdvisories(status: number, body: unknown): unknown {
-  if (status >= 400) return body;
+  if (status >= 400) {
+    // #3269: a close refused after the target made this attempt's successor still reports a possible duplicate there.
+    const advisories = body && typeof body === "object" && Array.isArray((body as { advisories?: unknown }).advisories)
+      ? (body as { advisories: Array<{ code?: unknown; message?: unknown }> }).advisories : [];
+    for (const advisory of advisories) {
+      if (advisory?.code === "successor_possible_duplicate" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
+    }
+    return body;
+  }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     console.error("Warning: this daemon didn't report a scope check; it may be older than this CLI");
     return body;
@@ -1053,6 +1234,8 @@ function emitHandoffScopeAdvisories(status: number, body: unknown): unknown {
       continue;
     }
     const advisory = value as { code?: unknown; message?: unknown };
+    // #3269: the target reports that the successor may duplicate other work there: never silent.
+    if (advisory.code === "successor_possible_duplicate" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
     if (!HANDOFF_SCOPE_ADVISORY_CODES.has(String(advisory.code)) || typeof advisory.message !== "string") {
       retained.push(value);
       continue;
@@ -1705,10 +1888,23 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         // accidental collision is not mistaken for an intentional retry.
         const qitemId = opts.id ?? `qitem-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(8).toString("hex")}`;
         const show = `rig queue show ${shellQuote(qitemId)} --full --json`;
-        const reconcile = hostResolved.hostId && hostResolved.hostId !== "local"
-          ? `For destination host ${shellQuote(hostResolved.hostId)}, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
+        // #3269: a create for a host that receives by pull is staged on the daemon this command reached, never sent there.
+        // This CLI's registry is the hint's only evidence; an unreadable registry keeps the ordinary text.
+        const remoteToken = hostResolved.hostId && hostResolved.hostId !== "local" ? hostResolved.hostId : undefined;
+        const pullRegistry = remoteToken ? (deps.hostRegistryLoader ?? loadHostRegistry)() : undefined;
+        const pullReceiver = remoteToken && pullRegistry?.ok ? resolvePullReceiver(pullRegistry.registry, remoteToken) : null;
+        // The daemon this command reached decides by its own registry; this CLI's says only what it would do. Both read paths
+        // are named, and a listing longer than one page is followed to its end.
+        const reconcile = pullReceiver
+          ? `This CLI's host registry says destination host ${shellQuote(remoteToken!)} receives by pull. If the daemon this command reached does too, this create is staged there, not sent: at the same endpoint and OPENRIG_HOME, run rig queue staged --state all --json, and while ${shellQuote(qitemId)} isn't listed and the answer names a nextAfter, run it again with --after <nextAfter>. If that daemon pushes to ${shellQuote(remoteToken!)} instead, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
+          : remoteToken
+          ? `For destination host ${shellQuote(remoteToken)}, replace <destination-daemon-url> with its registered daemon URL and run: OPENRIG_URL='<destination-daemon-url>' ${show}.`
           : `At the same endpoint and OPENRIG_HOME, run: ${show}.`;
-        const recovery = `${reconcile} If retrying, repeat the same create with --id ${shellQuote(qitemId)} and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.`;
+        // #3269: a receiving daemon that can't identify this create's sender can't match a retry to it, and delivers each
+        // one as its own item.
+        const unknownSender = typeof client.senderIdentity === "function" && (await client.senderIdentity().catch(() => ({ originUnknown: false }))).originUnknown;
+        const recovery = `${reconcile} If retrying, repeat the same create with --id ${shellQuote(qitemId)} and unchanged source, destination, body and options. A missing row does not rule out a pending commit; retrying without this ID creates new work.` +
+          (unknownSender ? " This create's sender is marked unknown, so the receiving daemon can't match a retry to it and may deliver it again: check before you retry." : "");
         // stderr survives an interrupted wait without adding a second JSON
         // document to stdout. This is a request identity, NOT a commit receipt.
         console.error(`Queue create request ID: ${qitemId} (not proof of persistence). ${recovery}`);
@@ -1718,14 +1914,15 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
         const receipt = writeReceipt(opts.full, {
           verb: "create", nudgeSuppressed: opts.nudge === false, parked: parkRequested, idGiven: opts.id !== undefined, remoteHost: remoteHostOf(hostResolved.hostId),
         });
-        const res: DaemonResponse<Record<string, unknown>> | Error = await client.post<Record<string, unknown>>("/api/queue/create", {
+        const humanDetail = opts.humanDetailFile ? await resolveQueueBody({ bodyFile: opts.humanDetailFile }) : undefined;
+        const createRequest: Record<string, unknown> = {
           ...(managedSource === undefined ? { sourceSession: source } : {}),
           qitemId,
           destinationSession: hostResolved.destination,
           body: resolvedBody,
           humanIntent: opts.humanIntent,
           ...(opts.alert ? { humanAlert: true } : {}),
-          humanDetail: opts.humanDetailFile ? await resolveQueueBody({ bodyFile: opts.humanDetailFile }) : undefined,
+          humanDetail,
           replyTo: opts.replyTo,
           humanQuestions,
           summary: opts.summary,
@@ -1742,9 +1939,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           // OPR.0.4.6.MH3 FR-1: the out-of-band host envelope (omitted for
           // plain local writes — the local path stays byte-identical).
           ...(hostResolved.hostId !== undefined ? { hostId: hostResolved.hostId } : {}),
-        }, crossHostWriteOptions(hostResolved.hostId)).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
+        };
+        const res: DaemonResponse<Record<string, unknown>> | Error = await client.post<Record<string, unknown>>("/api/queue/create", createRequest,
+          crossHostWriteOptions(hostResolved.hostId)).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
         const sent: SentCreate = { destinationSession: hostResolved.destination, claimedSource: managedSource === undefined ? source : undefined, body: resolvedBody,
-          remoteHost: remoteHostOf(hostResolved.hostId) };
+          remoteHost: remoteHostOf(hostResolved.hostId), ...readBackFieldsOf(createRequest) };
         const emitScopeAdvisories = (created: Record<string, unknown>) => {
           const advisories = Array.isArray(created?.advisories) ? created.advisories : [];
           for (const value of advisories) {
@@ -1839,13 +2038,33 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           const advisories = Array.isArray(created?.advisories) ? created.advisories as Array<{ code?: unknown; message?: unknown }> : [];
           for (const advisory of advisories) {
             if (status < 400 && advisory.code === "shared_channel_correspondence" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
+            // #3269: the item is held under another id than this create's on the receiving daemon, or may duplicate other work.
+            if (status < 400 && (advisory.code === "qitem_id_reassigned" || advisory.code === "possible_duplicate") && typeof advisory.message === "string") {
+              console.error(`Note: ${advisory.message}`);
+            }
             // Last, after the route's own lines: a seat that named itself reads whose route this isn't.
             if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") console.error(`Note: ${advisory.message}`);
+          }
+          // #3269: a host that receives by pull isn't called; the row waits on this host until that host pulls it.
+          // A same-id retry after the receiver accepted it returns the stage as accepted: say that, not the wait.
+          if (status < 400 && created?.staged === true) {
+            if (created.state === "accepted") {
+              const local = typeof created.acceptedLocalQitemId === "string" ? created.acceptedLocalQitemId : "a row whose id the sender did not record";
+              console.error(`Already accepted: ${String(created.qitemId)} was staged for pull, and ${String(created.receiver)} already accepted it ` +
+                `as ${local}. Nothing new was staged.` + (opts.verify ? " --verify can't read delivery on that host from here." : ""));
+            } else {
+              console.error(`Staged for pull: ${String(created.qitemId)} waits on this host, awaiting ${String(created.receiver)}. It is not delivered ` +
+                `until that host runs 'rig queue pull' and accepts it; 'rig queue staged' lists what is waiting.` +
+                (opts.verify ? " --verify has no delivery to wait for yet." : ""));
+            }
+            // No write receipt: a staged answer is not a queue row, and a compact receipt would show it as a row on the receiver.
+            await printWriteResult(client, opts.json ?? false, created, status, null);
+            return;
           }
           if (opts.verify && status < 400) {
             const createdId = typeof created.qitemId === "string" ? created.qitemId : null;
             const delivery = createdId
-              ? await waitForDeliveryOutcome(createReceiptReader(deps, client, hostResolved.hostId, qitemId, sent), createdId, deps.deliveryVerify, { destinationSession: hostResolved.destination,
+              ? await waitForDeliveryOutcome(createReceiptReader(deps, client, hostResolved.hostId, createdId, sent), createdId, deps.deliveryVerify, { destinationSession: hostResolved.destination,
                 nudge: requestNudge, parked: parkRequested, existingRow: parkRequested && isAbsorbedParkedRetry(created), recovered: recovered !== undefined,
                 ...(recovered !== undefined ? { recoveredRow: created } : {}) })
               : unreadableDeliveryResult(null, hostResolved.destination, {}, "create response did not include a qitem id; delivery cannot be correlated");
@@ -2044,16 +2263,19 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
         let floorUnknown: string | undefined;
         if (typeof requested.transitionNote === "string" && requested.transitionNote.trim().length > 0) {
           // The cursor proves the note is new afterwards. Without it the write still goes; the receipt says what's unproven.
-          const cursor = await readQueueTransitionCursor(target.client, qitemId, target.options);
+          const cursor = await readQueueTransitionCursor(target.client, qitemId, target.options, senderQuery(target));
           if (cursor.ok) transitionFloor = cursor.latestTransitionId;
           else floorUnknown = cursor.detail;
         }
-        const res = await target.client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/update`, requested, target.options);
+        const res = await target.client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/update${senderQuery(target)}`, requested, target.options);
         if (res.status < 400) {
+          // #3269: this sender's item can be under another id on that host; the write answers with the row it reached.
+          const writtenId = writtenQitemId(target, res.data, qitemId);
+          emitByIdWriteNotes(res.data);
           const actors = await updateActors(target.client, requested.actorSession);
-          const verified = await readBackQueueUpdate(target.client, qitemId, requested, target.options, transitionFloor, floorUnknown, actors);
+          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors);
           if (!verified.ok) {
-            emitQueueUpdateReadBackFailure(qitemId, verified.detail, opts.json ?? false, verified.noteUnproven);
+            emitQueueUpdateReadBackFailure(writtenId, verified.detail, opts.json ?? false, verified.noteUnproven);
             return;
           }
           // The canonical row's fields win; the write's own advisories (a park with no wake) come only with its response.
@@ -2061,8 +2283,9 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // naming the registry entry, which send --host and create --host resolve as this update did (a learned self-id
           // routes queue verbs only; send reads the registry alone).
           const advisories = (res.data as { advisories?: unknown } | null)?.advisories;
-          const row = Array.isArray(advisories) ? noteAdvisoriesForHost({ ...verified.row, advisories }, target.entry ?? target.remote) : verified.row;
-          await printQueueItemResult(target.client, qitemId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
+          const sentAs = writtenId !== qitemId ? { senderQitemId: qitemId } : {};
+          const row = Array.isArray(advisories) ? noteAdvisoriesForHost({ ...verified.row, ...sentAs, advisories }, target.entry ?? target.remote) : { ...verified.row, ...sentAs };
+          await printQueueItemResult(target.client, writtenId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           return;
         }
         await printQueueItemResult(target.client, qitemId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
@@ -2169,7 +2392,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         const transitionNote = opts.continuation?.trim()
           ? [`continuation: ${opts.continuation}`, opts.note].filter(Boolean).join("\n\n")
           : (opts.note ?? `parked on ${opts.on}`);
-        const res = await target.client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/update`, {
+        const res = await target.client.post<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/update${senderQuery(target)}`, {
           state: "blocked",
           blockedOn: opts.on,
           summary: opts.summary,
@@ -2178,7 +2401,18 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
           wakeAfterSeconds: opts.wakeAfter,
           transitionNote,
         }, target.options);
-        await printQueueItemResult(target.client, qitemId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "block" }), target.remote);
+        let writtenId = qitemId;
+        if (res.status < 400) {
+          writtenId = writtenQitemId(target, res.data, qitemId);
+          // #3269: an answer naming another row, not shown to be this sender's item there, doesn't confirm this block.
+          const answered = (res.data as { qitemId?: unknown } | null)?.qitemId;
+          if (typeof answered === "string" && answered !== writtenId) {
+            emitQueueUpdateReadBackFailure(qitemId, `the answer names row ${answered}, not ${qitemId}, and doesn't show that it is this sender's item`, opts.json ?? false);
+            return;
+          }
+          emitByIdWriteNotes(res.data);
+        }
+        await printQueueItemResult(target.client, writtenId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "block" }), target.remote);
       }, remoteHostOf(opts.host) !== undefined, remoteHostOf(opts.host));
     });
 
@@ -2494,16 +2728,20 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         const client = target.client;
-        const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}`, target.options);
+        const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}${senderQuery(target)}`, target.options);
         const json = opts.json ?? false;
         let item = res.data;
         // The daemon's command is local to that daemon. Preserve the host used for this read.
         if (target.remote && res.status < 400 && isRecordWithStringBody(item)) {
           const notes = item.notesSinceClaim;
           if (notes && typeof notes === "object" && "transitionsCommand" in notes) {
+            // #3269: when this sender's own item under the id is another row there, `transitions --host` reads that item,
+            // not the row shown, so no command is given for this row's history.
+            const { transitionsCommand: _forThisRow, ...rest } = notes as Record<string, unknown>;
+            const senderItemElsewhere = "senderLocalQitemId" in item || "senderLocalQitemIds" in item;
             item = {
               ...item,
-              notesSinceClaim: {
+              notesSinceClaim: senderItemElsewhere ? rest : {
                 ...notes, transitionsCommand: `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full`,
               },
             };
@@ -2596,7 +2834,8 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         const target = await queueHostTarget(deps, local, opts.host, false);
         if ("error" in target) return emitHostResolutionError(target, opts.json ?? false);
         const client = target.client;
-        const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/transitions`, target.options);
+        // #3269: with --host, this sender's item, under another id there when it was moved (the item update --host writes).
+        const res = await client.get<unknown>(`/api/queue/${encodeURIComponent(qitemId)}/transitions${senderQuery(target)}`, target.options);
         // Slice 15 P3: with output.compact on, the recent story; the notice goes to stderr so it stays
         // visible when the array is piped through jq.
         if (!opts.full && res.status < 400 && Array.isArray(res.data) && compactOutputEnabled()) {
@@ -2827,6 +3066,126 @@ Examples:
       if (opts.limit) params.set("limit", String(opts.limit));
       await withClient(deps, async (client) => {
         const res = await client.get<unknown>(`/api/queue/undelivered?${params.toString()}`);
+        printResult(opts.json ?? false, res.data, res.status);
+      });
+    });
+
+  // #3269 — queue delivery pulled over SSH (docs/reference/queue-pull.md).
+  cmd
+    .command("pull")
+    .description("Collect the queue rows that registered SSH senders staged for this host, accept them here, and acknowledge them")
+    .option("--host <id>", "Pull only this entry (repeatable); default: every ssh entry with queue_pull: true", (v: string, prev: string[] = []) => [...prev, v])
+    .option("--json", "JSON output for agents")
+    .addHelpText("after", [
+      "",
+      "This host opens every connection, over each entry's own SSH access; a sender never reaches back. Entries are pulled",
+      "at the same time, so an unreachable or older sender is reported and the others go on. An item is acknowledged only",
+      "after its row is committed here; a lost acknowledgement is acknowledged again on the next pull, with no second row.",
+      "There is no periodic pull yet: run this from your own scheduler (cron, launchd, a systemd timer).",
+      "Exit 1 when any entry or item needs attention.",
+    ].join("\n"))
+    .action(async (opts: { host?: string[]; json?: boolean }) => {
+      const deps = getDeps();
+      await withClient(deps, async (client) => {
+        const report = await runQueuePull({
+          loadRegistry: deps.hostRegistryLoader ?? loadHostRegistry,
+          crossHostRun: deps.crossHostRun ?? runCrossHostCommand,
+          selfHostId: deps.selfHostId ?? (() => resolveOriginSelfHostId(deps.lifecycleDeps)),
+          accept: (body) => client.post("/api/queue/pull/accept", body),
+          isLocalDaemon: () => client.isLocalInstance(),
+          daemonUrl: client.baseUrl,
+          cursorStore: deps.pullCursorStore ?? filePullCursorStore(),
+        }, { hosts: opts.host });
+        if (!("entries" in report)) {
+          if (opts.json) console.log(JSON.stringify(report));
+          else console.error(report.error);
+          process.exitCode = 1;
+          return;
+        }
+        console.log(opts.json ? JSON.stringify(report) : formatQueuePullReport(report));
+        if (!report.ok) process.exitCode = 1;
+      });
+    });
+
+  cmd
+    .command("staged")
+    .description("List the rows this host staged for hosts that receive by pull (queue_delivery: pull), awaiting their pull")
+    .option("--for <host>", "Only rows for this receiver (its registry id or hostId); with --json, includes each row's payload for the receiver")
+    .option("--state <state>", "awaiting-pull (default), accepted or all", enumArg(["awaiting-pull", "accepted", "all"]))
+    .option("--limit <n>", "Result limit", positiveIntArg, 200)
+    .option("--after <qitemId>", "Only rows staged after this one: the previous page's nextAfter")
+    .option("--json", "JSON output for agents")
+    .addHelpText("after", "\nA staged row waits here until its receiver runs `rig queue pull`; awaiting-pull is that expected wait, not a delivery failure. accepted means the receiver committed it to its own queue, not that anyone claimed or finished it.")
+    .action(async (opts: { for?: string; state?: string; limit?: number; after?: string; json?: boolean }) => {
+      const deps = getDeps();
+      const params = new URLSearchParams();
+      if (opts.for) params.set("for", opts.for);
+      if (opts.state) params.set("state", opts.state);
+      if (opts.limit) params.set("limit", String(opts.limit));
+      if (opts.after) params.set("after", opts.after);
+      await withClient(deps, async (client) => {
+        if (await pullSenderNotLocal(client, opts.json ?? false)) return;
+        const res = await client.get<Record<string, unknown>>(`/api/queue/pull/staged?${params.toString()}`);
+        const data = (res.data ?? {}) as { error?: unknown; items?: unknown; nextAfter?: unknown };
+        if (res.status === 404 && data.error !== "pull_receiver_unknown") {
+          printResult(opts.json ?? false, { error: "pull_staging_unsupported", message: "This host's daemon does not support pull staging (it predates #3269)." }, 404);
+          return;
+        }
+        if (opts.json || res.status >= 400 || !Array.isArray(data.items)) {
+          printResult(opts.json ?? false, res.data, res.status);
+          return;
+        }
+        const items = data.items as Array<{ qitemId: string; receiver: string; destinationSession: string; state: string; stagedAt: string; acceptedLocalQitemId?: string | null; summary?: string | null }>;
+        if (items.length === 0) {
+          console.log("Nothing staged.");
+          return;
+        }
+        for (const i of items) {
+          const state = i.state === "accepted" ? `accepted as ${i.acceptedLocalQitemId ?? "?"}` : `awaiting pull by ${i.receiver} since ${i.stagedAt}`;
+          console.log(`${i.qitemId}  ${i.destinationSession}@${i.receiver}  ${state}${i.summary ? `  ${i.summary}` : ""}`);
+        }
+        if (typeof data.nextAfter === "string") console.log(`More rows may follow: add --after ${shellQuote(data.nextAfter)}`);
+      });
+    });
+
+  cmd
+    .command("staged-ack")
+    .description("Clear staged rows a pull receiver accepted (run by `rig queue pull` over SSH; reads {acks} JSON on stdin)")
+    .requiredOption("--for <host>", "The receiver (its registry id or hostId)")
+    // Required, and unknown to an OpenRig whose acknowledgement doesn't check it: such a sender refuses the whole command.
+    .requiredOption("--sender <hostId>", "The host id the listing reported: nothing is cleared unless this daemon still reports it")
+    .option("--json", "JSON output for agents")
+    .action(async (opts: { for: string; sender: string; json?: boolean }) => {
+      const deps = getDeps();
+      const raw = await (deps.readStdin ?? (async () => {
+        // Whole buffers, decoded once: a multi-byte character split across two chunks stays one character.
+        const chunks: Buffer[] = [];
+        for await (const chunk of process.stdin) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk as Buffer);
+        return Buffer.concat(chunks).toString("utf8");
+      }))();
+      let parsed: { acks?: unknown } | undefined;
+      try {
+        parsed = JSON.parse(raw) as { acks?: unknown };
+      } catch {
+        parsed = undefined;
+      }
+      if (!parsed || !Array.isArray(parsed.acks)) {
+        printResult(opts.json ?? false, { error: "stdin must be JSON {\"acks\": [{\"qitemId\", \"digest\", \"localQitemId\"}]}" }, 400);
+        return;
+      }
+      if (!opts.sender.trim()) {
+        printResult(opts.json ?? false, { error: "--sender is the host id the listing reported" }, 400);
+        return;
+      }
+      await withClient(deps, async (client) => {
+        if (await pullSenderNotLocal(client, opts.json ?? false)) return;
+        // The v2 route: a daemon whose acknowledgement doesn't check the sender has no such route and answers 404.
+        const res = await client.post<Record<string, unknown>>("/api/queue/pull/v2/ack", { for: opts.for, acks: parsed!.acks, expectedSenderHostId: opts.sender.trim() });
+        const data = (res.data ?? {}) as { error?: unknown };
+        if (res.status === 404 && data.error !== "pull_receiver_unknown") {
+          printResult(opts.json ?? false, { error: "pull_staging_unsupported", message: "This host's daemon has no sender-checked acknowledgement (openrig.queue-pull/v2); nothing was cleared." }, 404);
+          return;
+        }
         printResult(opts.json ?? false, res.data, res.status);
       });
     });

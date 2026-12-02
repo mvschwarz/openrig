@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
@@ -8,10 +8,13 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { deriveCrossHostSuccessorId, matchesRecordedHandoffTarget, QueueRepository } from "../src/domain/queue-repository.js";
 import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 
 describe("recorded legacy cross-host custody", () => {
   const databases: ReturnType<typeof createDb>[] = [];
-  afterEach(() => { for (const db of databases.splice(0)) db.close(); });
+  // #3269: two hosts, each with its own id while it runs, so a re-drive relays a sender the remote can match.
+  beforeEach(() => setSelfHostId("host-local"));
+  afterEach(() => { setSelfHostId(null); for (const db of databases.splice(0)) db.close(); });
 
   function harness(remote?: Hono) {
     const db = createDb();
@@ -28,7 +31,14 @@ describe("recorded legacy cross-host custody", () => {
       set("hostRegistryLoader", () => ({ ok: true, registry: {
         hosts: [{ id: "remote", transport: "http", url: "http://remote.invalid" }],
       } }));
-      if (remote) set("remoteFetchImpl", (url: string, init: RequestInit) => remote.request(new URL(url).pathname, init));
+      if (remote) set("remoteFetchImpl", async (url: string, init: RequestInit) => {
+        setSelfHostId("host-remote");
+        try {
+          return await remote.request(new URL(url).pathname, init);
+        } finally {
+          setSelfHostId("host-local");
+        }
+      });
       await next();
     });
     app.route("/api/queue", queueRoutes());

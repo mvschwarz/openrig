@@ -37,10 +37,22 @@ export const QUEUE_TRANSFER_COLUMNS = {
   // 037:59–71, 065:18
   mission_control_actions: ["action_id", "action_verb", "qitem_id", "actor_session", "acted_at", "before_state_json",
     "after_state_json", "reason", "annotation", "notify_attempted", "notify_result", "audit_notes_json", "identity_provenance"],
-  // 155:17–19,22–26
-  queue_erased_ids: ["qitem_id", "erased_at", "reason"],
+  // 155:17–19,22–26; 207 (#3269): an archive from before it reads as a NULL origin
+  queue_erased_ids: ["qitem_id", "erased_at", "reason", "origin_host_id"],
   queue_erased_rigs: ["rig_id", "rig_name", "members_digest", "verified_at", "completed_at"],
 } as const;
+
+// Required by v2 identities/types or the importer's INSERT constraints.
+// Absent fields are inserted as NULL, so NOT NULL columns cannot be omitted.
+const requiredColumns: Readonly<Record<string, readonly string[]>> = {
+  queue_items: ["qitem_id", "ts_created", "ts_updated", "source_session", "destination_session", "state", "priority", "body"],
+  queue_transitions: ["transition_id", "qitem_id", "ts", "state", "actor_session"],
+  queue_transitions_archive: ["transition_id", "qitem_id", "ts", "state", "actor_session", "archived_at"],
+  queue_transition_wakes: ["transition_id", "qitem_id", "phase", "wake_kind", "wake_ref"],
+  mission_control_actions: ["action_id", "action_verb", "qitem_id", "actor_session", "acted_at", "notify_attempted"],
+  queue_erased_ids: ["qitem_id", "erased_at", "reason"],
+  queue_erased_rigs: ["rig_id", "rig_name", "members_digest", "verified_at"],
+};
 
 type SqlRow = Record<string, string | number | null>;
 type ExportRow = QueueTransferObject & {
@@ -84,28 +96,47 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
     }[selection.kind];
     const params = { names: JSON.stringify(selected), host: host.hostId };
     const statement = (sql: string) => db.prepare<unknown[], SqlRow>(sql);
+    const migration = statement("SELECT name FROM schema_migrations ORDER BY name DESC LIMIT 1").get();
+    // QueueTransitionLog uses the same per-table inspection for old history.
+    // NULL placeholders align UNION/selection; remove absent keys on the wire.
+    const missingColumns = new Map<string, readonly string[]>();
+    const projection = (table: string, fields: readonly string[]) => {
+      const available = new Set((db.pragma(`table_info(${table})`) as { name: string }[]).map(column => column.name));
+      if (!available.size && (table === "queue_erased_ids" || table === "queue_erased_rigs")) return null;
+      const missing = fields.filter(field => !available.has(field));
+      const required = missing.filter(field => requiredColumns[table]?.includes(field));
+      if (required.length) throw new QueueTransferError("selection_invalid",
+        `source store at migration ${migration?.name ?? "unknown"} lacks required columns: ${required.map(field => `${table}.${field}`).join(", ")}. ` +
+        "Run this version's daemon on the source store once to update it, then export again; export never migrates it.");
+      missingColumns.set(table, missing);
+      return fields.map(field => available.has(field) ? field : `NULL AS ${field}`).join(",");
+    };
+    const columns = QUEUE_TRANSFER_COLUMNS;
+    const projections = Object.fromEntries(Object.entries({ ...columns,
+      queue_transitions_archive: [...columns.queue_transitions, "archived_at"],
+    }).map(([table, fields]) => [table, projection(table, fields)]));
     let bytes = 0;
-    const read = (row: SqlRow) => {
+    const read = (row: SqlRow, table: string) => {
+      for (const field of missingColumns.get(table) ?? []) delete row[field];
       const value = wireRow(row);
       bytes += Buffer.byteLength(canonicalQueueJson(value)) + 1;
       checkQueueTransferSize(bytes, maxBytes);
       return value;
     };
-    const collect = (sql: string, bind: unknown, scrub?: (row: SqlRow) => void) => {
+    const collect = (sql: string, bind: unknown, table: string | ((row: SqlRow) => string), scrub?: (row: SqlRow) => void) => {
       const rows: QueueTransferObject[] = [];
       for (const row of statement(sql).iterate(bind)) {
+        const source = typeof table === "string" ? table : table(row);
         scrub?.(row);
-        rows.push(read(row));
+        rows.push(read(row, source));
       }
       return rows;
     };
-    const columns = QUEUE_TRANSFER_COLUMNS;
-    const transitions = columns.queue_transitions.join(",");
     const rows: ExportRow[] = [];
     const selectedIds = new Set<string>();
     const selectedRigs = new Set<string>();
     const tagScope = selection.kind === "mission" || selection.kind === "slice";
-    for (const item of statement(`SELECT ${columns.queue_items.join(",")} FROM queue_items WHERE ${predicate} ORDER BY qitem_id`).iterate(params)) {
+    for (const item of statement(`SELECT * FROM (SELECT ${projections.queue_items} FROM queue_items) WHERE ${predicate} ORDER BY qitem_id`).iterate(params)) {
       const id = item.qitem_id;
       if (typeof id !== "string") throw new QueueTransferError("selection_invalid", "source row has no qitem id");
       selectedIds.add(id);
@@ -123,35 +154,40 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
           "human_questions", "human_answers", "delegated_decision", "last_nudge_input_box"]) item[key] = null;
         scrubClosureTarget(item);
       }
-      const row = read(item);
-      const history = collect(`SELECT ${transitions}, NULL AS archived_at FROM queue_transitions WHERE qitem_id = @id
-        UNION ALL SELECT ${transitions}, archived_at FROM queue_transitions_archive WHERE qitem_id = @id ORDER BY ts, transition_id`, { id },
-      transition => {
-        // Keep old v2 rows byte-equivalent when there is no runtime evidence.
-        if (transition.writer_runtime === null) delete transition.writer_runtime;
-        if (scrubbed) {
-          transition.transition_note = null;
-          transition.identity_principal = null;
-          scrubClosureTarget(transition);
-        }
-      });
-      const wakeEvidence = collect(`SELECT ${columns.queue_transition_wakes.join(",")} FROM queue_transition_wakes
-        WHERE qitem_id = ? ORDER BY transition_id`, id);
-      const missionControlActions = collect(`SELECT ${columns.mission_control_actions.join(",")} FROM mission_control_actions
-        WHERE qitem_id = ? ORDER BY acted_at, action_id`, id, scrubbed ? action => {
+      const row = read(item, "queue_items");
+      const history = collect(`SELECT ${projections.queue_transitions}, NULL AS archived_at, 'queue_transitions' AS transfer_source
+        FROM queue_transitions WHERE qitem_id = @id
+        UNION ALL SELECT ${projections.queue_transitions_archive}, 'queue_transitions_archive' AS transfer_source
+        FROM queue_transitions_archive WHERE qitem_id = @id ORDER BY ts, transition_id`, { id }, transition => {
+          const table = String(transition.transfer_source);
+          delete transition.transfer_source;
+          return table;
+        }, transition => {
+          // Keep old v2 rows byte-equivalent when there is no runtime evidence.
+          if (transition.writer_runtime === null) delete transition.writer_runtime;
+          if (scrubbed) {
+            transition.transition_note = null;
+            transition.identity_principal = null;
+            scrubClosureTarget(transition);
+          }
+        });
+      const wakeEvidence = collect(`SELECT ${projections.queue_transition_wakes} FROM queue_transition_wakes
+        WHERE qitem_id = ? ORDER BY transition_id`, id, "queue_transition_wakes");
+      const missionControlActions = collect(`SELECT ${projections.mission_control_actions} FROM mission_control_actions
+        WHERE qitem_id = ? ORDER BY acted_at, action_id`, id, "mission_control_actions", scrubbed ? action => {
         for (const key of ["before_state_json", "after_state_json", "reason", "annotation", "notify_result", "audit_notes_json"]) action[key] = null;
       } : undefined);
       rows.push({ ...row, qitemId: id, transitions: history, wakeEvidence, missionControlActions });
     }
     const wholeHost = selection.kind === "host";
-    const erasedIds = collect(`SELECT ${columns.queue_erased_ids.join(",")} FROM queue_erased_ids
+    const erasedIds = projections.queue_erased_ids === null ? [] : collect(`SELECT ${projections.queue_erased_ids} FROM queue_erased_ids
       WHERE ${wholeHost ? "1" : `qitem_id IN ${scopeValues}`} ORDER BY qitem_id`,
-    { names: JSON.stringify(selection.kind === "qitems" ? names : [...selectedIds]) });
+    { names: JSON.stringify(selection.kind === "qitems" ? names : [...selectedIds]) }, "queue_erased_ids");
     const erasedRigPredicate = selection.kind === "rig" ? `rig_id IN ${scopeValues} OR rig_name IN ${scopeValues}`
       : `rig_name IN ${scopeValues}`;
-    const erasedRigs = collect(`SELECT ${columns.queue_erased_rigs.join(",")} FROM queue_erased_rigs
+    const erasedRigs = projections.queue_erased_rigs === null ? [] : collect(`SELECT ${projections.queue_erased_rigs} FROM queue_erased_rigs
       WHERE ${wholeHost ? "1" : erasedRigPredicate} ORDER BY rig_id`,
-    { names: JSON.stringify(selection.kind === "rig" ? selected : [...selectedRigs]) });
+    { names: JSON.stringify(selection.kind === "rig" ? selected : [...selectedRigs]) }, "queue_erased_rigs");
     for (const receipt of erasedIds) selectedIds.add(String(receipt.qitemId));
     if (selection.kind === "qitems" && selectedIds.size > 0) {
       const missing = names.filter(name => !selectedIds.has(name));
@@ -160,7 +196,6 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
     const scope = { kind: selection.kind, rigs: selection.kind === "rig" ? names : [],
       missions: selection.kind === "mission" ? names : [], slices: selection.kind === "slice" ? names : [],
       qitemIds: [...selectedIds].sort(), includeClosed: true, selectionShownAt: createdAt };
-    const migration = statement("SELECT name FROM schema_migrations ORDER BY name DESC LIMIT 1").get();
     return { format: QUEUE_TRANSFER_FORMAT, transferId: `xfer-${randomUUID()}`, createdAt,
       origin: { hostId: host.hostId, mintedAt: host.mintedAt, openrigVersion: getDaemonVersion(), schemaMigration: migration?.name ?? null },
       scope, rows, erasedIds, erasedRigs };
