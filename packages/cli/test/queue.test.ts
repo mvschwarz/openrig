@@ -56,6 +56,19 @@ function makeDeps(opts?: {
           calls.push({ method: "GET", path });
           const route = routes[`GET ${path}`];
           if (route) return Array.isArray(route) ? route.shift() : route;
+          // #3269: a current daemon answers the by-sender read with this sender's row: the row this stub holds under the
+          // id, with the create fields the stub received (a daemon stores them unchanged), or the route's own 404.
+          // A daemon reports its host id unless a test says otherwise.
+          if (path === "/healthz") return { status: 200, data: { selfHostId: "h1" } };
+          const bySender = /^\/api\/queue\/by-sender\/([^?]+)\?/.exec(path);
+          if (bySender) {
+            const held = routes[`GET /api/queue/${bySender[1]}`];
+            const row = Array.isArray(held) ? held[0] : held;
+            if (!row || row instanceof Error || row.status !== 200) return { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
+            const created = [...calls].reverse().find((call) => call.method === "POST" && call.path === "/api/queue/create")?.body as Record<string, unknown> | undefined;
+            const stored = Object.fromEntries(["summary", "priority", "tier", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "evidenceRef", "targetRepo"].flatMap((k) => created && created[k] !== undefined ? [[k, created[k]]] : []));
+            return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!) } };
+          }
           const transitionMatch = /^\/api\/queue\/([^/]+)\/transitions$/.exec(path);
           if (transitionMatch) {
             const qitemId = decodeURIComponent(transitionMatch[1]!);
@@ -1181,7 +1194,8 @@ describe("rig queue CLI", () => {
       const id = "qitem-create-lost-reply";
       const { deps, calls } = makeDeps({
         postError: { path: "/api/queue/create", error: new DaemonConnectionError("connection dropped", "ECONNRESET") },
-        routes: { [`GET /api/queue/${id}`]: { status: 200, data: {
+        // #3269: the read-back names this daemon as the sender, so it reads its host id first.
+        routes: { "GET /healthz": { status: 200, data: { selfHostId: "h1" } }, [`GET /api/queue/${id}`]: { status: 200, data: {
           qitemId: id,
           sourceSession: STUB_SENDER,
           destinationSession: "bob@rig",
@@ -1207,7 +1221,8 @@ describe("rig queue CLI", () => {
       expect(result).not.toHaveProperty("parkWarning");
       expect(result).not.toHaveProperty("parkReceipt");
       expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
-      expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+      // #3269: read back once, as this sender's item by its id.
+      expect(calls.filter((call) => call.method === "GET" && call.path.startsWith(`/api/queue/by-sender/${id}?`))).toHaveLength(1);
     });
 
     it("keeps the prior forwarder's park warning unchanged", async () => {
@@ -1620,14 +1635,16 @@ describe("rig queue CLI", () => {
       });
       expect(result).not.toHaveProperty("parkWarning");
       expect(calls.filter((call) => call.method === "POST" && call.path === "/api/queue/create")).toHaveLength(1);
-      expect(calls.filter((call) => call.method === "GET" && call.path === "/api/queue/" + id)).toHaveLength(1);
+      // #3269: read back once, as this sender's item by its id.
+      expect(calls.filter((call) => call.method === "GET" && call.path.startsWith(`/api/queue/by-sender/${id}?`))).toHaveLength(1);
     });
 
     it("does not confirm a park from a matching recovery GET", async () => {
       const id = "qitem-readback-positive-park-row";
       const { deps, calls } = makeDeps({
         postError: { path: "/api/queue/create", error: new DaemonConnectionError("connection dropped", "ECONNRESET") },
-        routes: { [`GET /api/queue/${id}`]: { status: 200, data: {
+        // #3269: the read-back names this daemon as the sender, so it reads its host id first.
+        routes: { "GET /healthz": { status: 200, data: { selfHostId: "h1" } }, [`GET /api/queue/${id}`]: { status: 200, data: {
           qitemId: id,
           sourceSession: STUB_SENDER,
           destinationSession: "bob@rig",
@@ -1644,7 +1661,8 @@ describe("rig queue CLI", () => {
       expect(result).not.toHaveProperty("parkWarning");
       expect(result).not.toHaveProperty("persisted");
       expect(process.exitCode).toBeUndefined();
-      expect(calls.filter((call) => call.method === "GET" && call.path === `/api/queue/${id}`)).toHaveLength(1);
+      // #3269: read back once, as this sender's item by its id.
+      expect(calls.filter((call) => call.method === "GET" && call.path.startsWith(`/api/queue/by-sender/${id}?`))).toHaveLength(1);
     });
 
     it("create with both --body and --body-file errors with exit 1 + 3-part error + does NOT contact the daemon", async () => {

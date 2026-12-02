@@ -24,27 +24,30 @@ import { existsSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 import {
+  allRegistryEntries,
   defaultHostRegistryPath,
+  isPullReceiverEntry,
   loadHostRegistry,
   validateHostRegistry,
-  type HostEntry,
+  type RegistryEntry,
 } from "./hosts-registry-reader.js";
 
 export type AddHostResult =
-  | { ok: true; path: string; entry: HostEntry }
+  | { ok: true; path: string; entry: RegistryEntry }
   | { ok: false; error: string };
 
 export function addHostEntry(rawEntry: Record<string, unknown>, path: string = defaultHostRegistryPath()): AddHostResult {
   // Load what exists; a MISSING file is a valid starting point for `add`
   // (the verb exists so operators never hand-create the YAML), but a present-
   // but-invalid file is a loud error — never silently clobber operator state.
-  let existing: HostEntry[] = [];
+  // #3269: pull receivers ride along with every rewrite; dropping them on an unrelated add would lose them.
+  let existing: RegistryEntry[] = [];
   if (existsSync(path)) {
     const loaded = loadHostRegistry(path);
     if (!loaded.ok) {
       return { ok: false, error: `refusing to modify an invalid registry: ${loaded.error}` };
     }
-    existing = loaded.registry.hosts;
+    existing = allRegistryEntries(loaded.registry);
   }
 
   const candidate = { hosts: [...existing, rawEntry] };
@@ -52,12 +55,13 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
   if (!validated.ok) {
     return { ok: false, error: validated.error };
   }
-  const entry = validated.registry.hosts[validated.registry.hosts.length - 1]!;
+  // Ids are unique across both lists, and the validator refused a non-string id, so this finds the new entry.
+  const entry = allRegistryEntries(validated.registry).find((e) => e.id === rawEntry["id"])!;
 
   try {
     mkdirSync(dirname(path), { recursive: true });
     const tmp = join(dirname(path), `.hosts.yaml.tmp-${process.pid}`);
-    writeFileSync(tmp, stringifyYaml({ hosts: validated.registry.hosts }), { mode: 0o600 });
+    writeFileSync(tmp, stringifyYaml({ hosts: allRegistryEntries(validated.registry) }), { mode: 0o600 });
     renameSync(tmp, path);
   } catch (err) {
     return { ok: false, error: `failed to write host registry at ${path}: ${(err as Error).message}` };
@@ -75,38 +79,41 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 //
 // Boundary pinned here: an edit keeps the host's id and transport FIXED;
 // unknown fields fail loud with the allowed set; an empty string clears an
-// OPTIONAL field (user, notes) while required fields (target, url) keep the
-// validator's non-empty rule; remove deletes ONLY the registry entry.
+// OPTIONAL field (user, notes, and the #3269 queue_delivery / queue_pull /
+// queue_pull_as) while required fields (target, url) keep the validator's
+// non-empty rule; remove deletes ONLY the registry entry. A pull receiver
+// (#3269) edits its notes only, and every rewrite keeps the pull receivers.
 // ---------------------------------------------------------------------------
 
-/** Fields an edit may touch, per transport. id/transport never appear here. */
-const EDITABLE_FIELDS: Record<"ssh" | "http", readonly string[]> = {
-  ssh: ["target", "user", "notes"],
-  http: ["url", "notes"],
+/** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
+const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull", readonly string[]> = {
+  ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
+  http: ["url", "notes", "queue_delivery"],
+  pull: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes"]);
+const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"]);
 
 export type UpdateHostResult =
-  | { ok: true; path: string; entry: HostEntry; previous: HostEntry }
+  | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }
   | { ok: false; error: string };
 
 export type RemoveHostResult =
-  | { ok: true; path: string; entry: HostEntry }
+  | { ok: true; path: string; entry: RegistryEntry }
   | { ok: false; error: string };
 
 /** The write-path load: MISSING is an error here (nothing to edit/remove) with
  *  the loader's canonical message; INVALID is a loud refusal, never clobbered. */
-function loadExistingForWrite(path: string): { ok: true; existing: HostEntry[] } | { ok: false; error: string } {
+function loadExistingForWrite(path: string): { ok: true; existing: RegistryEntry[] } | { ok: false; error: string } {
   const loaded = loadHostRegistry(path);
-  if (loaded.ok) return { ok: true, existing: loaded.registry.hosts };
+  if (loaded.ok) return { ok: true, existing: allRegistryEntries(loaded.registry) };
   const prefix = existsSync(path) ? "refusing to modify an invalid registry: " : "";
   return { ok: false, error: prefix + loaded.error };
 }
 
 /** Unknown-id error for a WRITE: names the id, lists known ids (resolveHost's shape). */
-function unknownHostIdError(existing: HostEntry[], id: string): string {
+function unknownHostIdError(existing: RegistryEntry[], id: string): string {
   const knownIds = existing.map(h => h.id).slice(0, 10);
   const hint = knownIds.length > 0
     ? ` Known host ids: ${knownIds.join(", ")}${existing.length > knownIds.length ? ` (+${existing.length - knownIds.length} more)` : ""}.`
@@ -115,7 +122,7 @@ function unknownHostIdError(existing: HostEntry[], id: string): string {
 }
 
 /** The atomic registry write the write contract shares (tmp+rename, 0600). */
-function writeRegistryFile(path: string, hosts: HostEntry[]): string | null {
+function writeRegistryFile(path: string, hosts: RegistryEntry[]): string | null {
   try {
     mkdirSync(dirname(path), { recursive: true });
     const tmp = join(dirname(path), `.hosts.yaml.tmp-${process.pid}`);
@@ -139,15 +146,16 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
   if (changes["id"] !== undefined && changes["id"] !== id) {
     return { ok: false, error: `an edit keeps the host's id fixed — '${id}' cannot become '${String(changes["id"])}'` };
   }
+  const kind = isPullReceiverEntry(previous) ? "pull" : previous.transport;
   if (changes["transport"] !== undefined) {
-    return { ok: false, error: `an edit keeps the host's transport fixed — '${id}' stays '${previous.transport}'` };
+    return { ok: false, error: `an edit keeps the host's transport fixed — '${id}' stays '${kind}'` };
   }
-  const allowed = EDITABLE_FIELDS[previous.transport];
+  const allowed = EDITABLE_FIELDS[kind];
   const effective: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(changes)) {
     if (key === "id") continue; // an id echo naming the same host is a no-op
     if (!allowed.includes(key)) {
-      return { ok: false, error: `field '${key}' is not editable on an ${previous.transport} host (editable fields: ${allowed.join(", ")})` };
+      return { ok: false, error: `field '${key}' is not editable on ${kind === "pull" ? "a pull receiver" : `an ${kind} host`} (editable fields: ${allowed.join(", ")})` };
     }
     effective[key] = value;
   }
@@ -160,12 +168,12 @@ export function updateHostEntry(id: string, changes: Record<string, unknown>, pa
     if (CLEARABLE_FIELDS.has(key) && value === "") delete updated[key];
     else updated[key] = value;
   }
-  const candidate = loaded.existing.map((h, i) => (i === idx ? updated as unknown as HostEntry : h));
+  const candidate = loaded.existing.map((h, i) => (i === idx ? updated : h));
   const validated = validateHostRegistry({ hosts: candidate }, path);
   if (!validated.ok) return { ok: false, error: validated.error };
-  const entry = validated.registry.hosts.find(h => h.id === id);
+  const entry = allRegistryEntries(validated.registry).find(h => h.id === id);
   if (!entry) return { ok: false, error: `host '${id}' did not survive validation` };
-  const writeError = writeRegistryFile(path, validated.registry.hosts);
+  const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry, previous };
 }
@@ -180,7 +188,7 @@ export function removeHostEntry(id: string, path: string = defaultHostRegistryPa
   const remaining = loaded.existing.filter((_, i) => i !== idx);
   const validated = validateHostRegistry({ hosts: remaining }, path);
   if (!validated.ok) return { ok: false, error: validated.error };
-  const writeError = writeRegistryFile(path, validated.registry.hosts);
+  const writeError = writeRegistryFile(path, allRegistryEntries(validated.registry));
   if (writeError) return { ok: false, error: writeError };
   return { ok: true, path, entry };
 }

@@ -962,6 +962,9 @@ export function isQitemPrimaryKeyConflict(err: unknown): boolean {
  * tags keep such an orphan visible/traceable; the source-close conflict check
  * surfaces the disagreement rather than overwriting it.
  */
+/** The shape of every id deriveCrossHostSuccessorId gives (#3269). */
+export const CROSS_HOST_SUCCESSOR_ID = /^qitem-xh-[0-9a-f]{16}$/;
+
 export function deriveCrossHostSuccessorId(
   sourceQitemId: string,
   destinationSession: string,
@@ -4578,6 +4581,9 @@ export class QueueRepository {
     claimedAtBeforeForward?: string | null;
     /** The successor the forward created, for that wake: its plain id, never the host-qualified key (BR-1). */
     successorQitemId?: string;
+    /** #3269: a note recorded on the source with the close, before it, in the same transaction (the custody confirmation
+     *  for a successor the target kept under its own id). */
+    preCloseNote?: string;
   }): { item: QueueItem; absorbed: boolean } {
     const source = this.getById(input.qitemId);
     if (!source) {
@@ -4588,6 +4594,10 @@ export class QueueRepository {
     }
     if (isTerminalState(source.state)) {
       if (source.closureTarget === input.closureTarget) {
+        if (input.preCloseNote) {
+          this.transitionLog.append({ qitemId: input.qitemId, state: source.state, actorSession: input.fromSession, transitionNote: input.preCloseNote });
+          return { item: this.getByIdOrThrow(input.qitemId), absorbed: true };
+        }
         return { item: source, absorbed: true };
       }
       throw new QueueRepositoryError(
@@ -4608,6 +4618,9 @@ export class QueueRepository {
     let overrideWake: string | null = null;
 
     const txn = this.db.transaction(() => {
+      if (input.preCloseNote) {
+        this.transitionLog.append({ qitemId: input.qitemId, state: source.state, actorSession: input.fromSession, transitionNote: input.preCloseNote });
+      }
       this.db
         .prepare(
           `UPDATE queue_items
@@ -8426,6 +8439,17 @@ export class QueueRepository {
       return undefined;
     }
     const foreignTarget = /^qitem-[^@]+@[^@]+$/.test(target);
+    // #3269: a successor the target answered with under its own id is recorded as custody-verified on the source.
+    let verified = false;
+    try {
+      const pattern = `custody-verified: ${target.replace(/[\\%_]/g, (m) => `\\${m}`)} %`;
+      verified = foreignTarget && !!this.db.prepare(`SELECT 1 FROM queue_transitions WHERE qitem_id = ? AND transition_note LIKE ? ESCAPE '\\'
+        UNION ALL SELECT 1 FROM queue_transitions_archive WHERE qitem_id = ? AND transition_note LIKE ? ESCAPE '\\' LIMIT 1`)
+        .get(row.qitem_id, pattern, row.qitem_id, pattern);
+    } catch {
+      // An unreadable confirmation proves nothing: the advisory stands.
+    }
+    if (verified) return undefined;
     return {
       status: "unverified",
       target,

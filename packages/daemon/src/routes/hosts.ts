@@ -53,7 +53,7 @@ import { connect } from "node:net";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 import { addHostEntry, updateHostEntry, removeHostEntry } from "../domain/hosts/hosts-registry-writer.js";
-import { defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry } from "../domain/hosts/hosts-registry-reader.js";
+import { allRegistryEntries, defaultHostRegistryPath, loadHostRegistry, validateHostRegistry, type HostEntry, type RegistryEntry } from "../domain/hosts/hosts-registry-reader.js";
 import type { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { UNATTRIBUTED_ACTOR, type QueueItem, type QueueRepository } from "../domain/queue-repository.js";
 import { askBackRoute } from "../domain/receiver-context.js";
@@ -728,13 +728,15 @@ export function hostsRoutes(opts?: { bearerToken?: string | null; humanRegistry?
     const tokenPath = join(getOpenRigHome(), "secrets", `host-${hostId}.token`);
     {
       const registryPath = defaultHostRegistryPath();
-      let existing: HostEntry[] = [];
+      // #3269: every entry, pull receivers too, so a pair id that a pull receiver already holds is refused here,
+      // before any approval or token exists.
+      let existing: RegistryEntry[] = [];
       if (existsSync(registryPath)) {
         const loaded = loadHostRegistry(registryPath);
         if (!loaded.ok) {
           return c.json({ error: "invalid_registry", message: loaded.error }, 400);
         }
-        existing = loaded.registry.hosts;
+        existing = allRegistryEntries(loaded.registry);
       }
       const preflight = validateHostRegistry(
         { hosts: [...existing, { id: hostId, transport: "http", url: targetBase, bearer_file: tokenPath }] },

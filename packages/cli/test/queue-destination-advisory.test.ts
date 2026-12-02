@@ -16,6 +16,9 @@ import { queueCommand, type QueueDeps } from "../src/commands/queue.js";
 import { DaemonClient, DaemonResponseError } from "../src/client.js";
 import { createMcpServer } from "../src/mcp-server.js";
 
+// #3269: a lost create is read back as this sender's item by the id it was sent with.
+const BY_SENDER_READ = /^\/api\/queue\/by-sender\/qitem-create-contract\?sender=/;
+
 describe("queue destination advisory through CLI and route", () => {
   it("prints the accepted typo unchanged for create and both handoffs", async () => {
     const saved = { noKernel: process.env.OPENRIG_NO_KERNEL, session: process.env.OPENRIG_SESSION_NAME };
@@ -618,6 +621,9 @@ describe("queue create scope advisories preserve admission and output", () => {
       nudge: false,
       identityProvenance: "claimed:v1",
     });
+    // #3269: a successor this daemon forwarded keeps it as its recorded sender, so the re-drive is its own retry there.
+    receiver.daemon.deps.queueRepo.db.prepare("INSERT INTO queue_item_origins (qitem_id, sender_host_id, digest, recorded_at) VALUES (?, ?, NULL, ?)")
+      .run(successorId, source.hostId, new Date().toISOString());
     expect(accepted.sourceSession).toBe(stampSelfHostSuffix("writer@scope"));
     const { app } = forwardingApp(receiver);
     setSelfHostId(selfHostId);
@@ -658,6 +664,9 @@ describe("queue create scope advisories preserve admission and output", () => {
       identityProvenance: "claimed:v1",
       // Omit tags to model the repository's native response for an untagged row.
     });
+    // #3269: a successor this daemon forwarded keeps it as its recorded sender, so the re-drive is its own retry there.
+    receiver.daemon.deps.queueRepo.db.prepare("INSERT INTO queue_item_origins (qitem_id, sender_host_id, digest, recorded_at) VALUES (?, ?, NULL, ?)")
+      .run(successorId, source.hostId, new Date().toISOString());
     expect(accepted.tags).toBeNull();
     expect(accepted.sourceSession).toBe(stampSelfHostSuffix("writer@scope"));
 
@@ -1167,8 +1176,11 @@ describe("queue create scope advisories preserve admission and output", () => {
         const previous = getSelfHostId();
         setSelfHostId(receiver.hostId);
         try {
+          // #3269: the forward's relay headers name the sending daemon, as they reach a real receiver.
+          const sent = new Headers(init.headers);
+          const relay = Object.fromEntries(["X-OpenRig-Relay", "X-OpenRig-Provenance", "via"].flatMap((name) => sent.has(name) ? [[name, sent.get(name)!]] : []));
           const originResponse = remoteResponse ? null : await receiver.app.request("/api/queue/create", { ...init,
-            headers: { "Content-Type": "application/json", "X-OpenRig-Session": body.sourceSession } });
+            headers: { "Content-Type": "application/json", "X-OpenRig-Session": body.sourceSession, ...relay } });
           let response = remoteResponse ? remoteResponse() : originResponse!;
           observation.committedStatuses.push(response.status);
           if (originResponse && originResponse.status < 400) observation.receiverPayloads.push(await originResponse.clone().json() as Record<string, unknown>);
@@ -1221,6 +1233,12 @@ describe("queue create scope advisories preserve admission and output", () => {
           }
         }
         calls.readbacks.push({ base, url });
+        // #3269: the by-sender read answers this sender's item as a current daemon stores it, or the route's own 404.
+        const bySender = /^\/api\/queue\/by-sender\/([^?]+)\?/.exec(url);
+        if (bySender) {
+          const own = target.daemon.deps.queueRepo.getById(decodeURIComponent(bySender[1]!));
+          return own ? { status: 200, data: { ...own, senderQitemId: decodeURIComponent(bySender[1]!) } } : { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
+        }
         const row = target.daemon.deps.queueRepo.getById(decodeURIComponent(url.slice("/api/queue/".length)));
         return row ? { status: 200, data: row } : { status: 404, data: { error: "not_found" } };
       },
@@ -1307,8 +1325,8 @@ describe("queue create scope advisories preserve admission and output", () => {
     committed(source, "qitem-create-contract", tagged ? ["mission:missing-mission", "project:alpha"] : null);
     expect(calls.posts).toEqual(["/api/queue/create"]);
     expect(calls.postStatuses).toEqual([201]);
-    expect(calls.readbacks.map(call => call.url)).toEqual(["/api/queue/qitem-create-contract"]);
-    expect(stderr.join("\n")).toContain("committed after all: row qitem-create-contract");
+    expect(calls.readbacks.map(call => call.url)).toEqual([expect.stringMatching(BY_SENDER_READ)]);
+    expect(stderr.join("\n")).toContain("An equal create from this sender is there: row qitem-create-contract");
     unchanged();
     if (tagged) {
       expect.soft(scopeLines()).toContain("mission:missing-mission");
@@ -1344,8 +1362,8 @@ describe("queue create scope advisories preserve admission and output", () => {
       destinationSession: "worker@scope", qitemId: "qitem-create-contract", tags })]);
     expect(calls.committedBeforeLoss).toEqual([stored]);
     expect(calls.healthReads).toBeGreaterThan(0);
-    expect(calls.readbacks.map(call => call.url)).toEqual(["/api/queue/qitem-create-contract"]);
-    expect(stderr.join("\n")).toContain("committed after all: row qitem-create-contract");
+    expect(calls.readbacks.map(call => call.url)).toEqual([expect.stringMatching(BY_SENDER_READ)]);
+    expect(stderr.join("\n")).toContain("An equal create from this sender is there: row qitem-create-contract");
     unchanged();
     return calls;
   }
@@ -1373,12 +1391,10 @@ describe("queue create scope advisories preserve admission and output", () => {
         return source.hostId;
       });
 
-      expect(calls.healthResults).toEqual(["unreadable", source.hostId]);
-      expect(calls.healthReads).toBe(2);
-      expect(calls.readbacks).toEqual([{
-        base: registryUrl,
-        url: "/api/queue/qitem-create-contract",
-      }]);
+      // #3269: the read-back reads the host id again for this sender's item, after the first read failed.
+      expect(calls.healthResults).toEqual(["unreadable", source.hostId, source.hostId]);
+      expect(calls.healthReads).toBe(3);
+      expect(calls.readbacks).toEqual([{ base: registryUrl, url: expect.stringMatching(BY_SENDER_READ) }]);
       expect(scopeLines()).toContain("mission:missing-mission");
       expect(scopeLines()).toMatch(/scope check outcome unavailable after response recovery/i);
       expect(scopeLines()).not.toMatch(/\bskipped\b|cross-host|\bforwarded\b/i);
@@ -1430,7 +1446,7 @@ describe("queue create scope advisories preserve admission and output", () => {
       expect(calls.committedBeforeLoss).toEqual([stored]);
       expect(calls.posts).toEqual(["/api/queue/create"]);
       expect(calls.postStatuses).toEqual([201]);
-      expect(calls.readbacks.map(call => call.url)).toEqual(["/api/queue/qitem-create-contract"]);
+      expect(calls.readbacks.map(call => call.url)).toEqual([expect.stringMatching(BY_SENDER_READ)]);
       expect(stdout).toEqual([]);
       expect(stderr.join("\n")).toContain("couldn't read this daemon's host id to tell whether its source is this create's");
       expect(stderr.join("\n")).toContain("outcome is still unknown");
@@ -1461,8 +1477,9 @@ describe("queue create scope advisories preserve admission and output", () => {
     expect(calls.postStatuses).toEqual([502]);
     expect(observation.forwards).toBe(1);
     expect(observation.committedStatuses).toEqual([201]);
-    expect(calls.readbacks).toEqual([{ base: "http://remote-fixture.invalid:39001", url: "/api/queue/qitem-create-contract" }]);
-    expect(stderr.join("\n")).toContain("committed after all: row qitem-create-contract on host 'remote-fixture'");
+    // #3269: read back once, as this sender's item by its id.
+    expect(calls.readbacks).toEqual([{ base: "http://remote-fixture.invalid:39001", url: expect.stringMatching(BY_SENDER_READ) }]);
+    expect(stderr.join("\n")).toContain("An equal create from this sender is there: row qitem-create-contract on host 'remote-fixture'");
     expect(senderReads).toEqual([]);
     sourceUnchanged();
     receiverUnchanged();

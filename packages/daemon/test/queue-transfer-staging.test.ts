@@ -171,7 +171,7 @@ it("accepts a sealed v2 extension but refuses a digest-valid archive whose selec
 
 it.each([
   ["qitem_id_collision", work],
-  ["qitem_erased_at_destination", "INSERT INTO queue_erased_ids VALUES ('qitem-a','1','delete')"],
+  ["qitem_erased_at_destination", "INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-a','1','delete')"],
 ])("refuses %s without changing destination work", (code, seed) => {
   db.exec(seed);
   const store = new QueueTransferStaging(db);
