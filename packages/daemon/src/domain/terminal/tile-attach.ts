@@ -51,14 +51,17 @@ export function earlierTileAttachment(kept: readonly string[], current: readonly
  * help, since tmux sizes a window from ignore-size clients when no other client does. So before each attach (the first one,
  * and every re-attach to a replacement session or after a Herdr restart), the tile:
  * - pins a window that isn't `manual` at its size then: `window-size manual`, the size in @openrig-pin-width/-height. A `manual`
- *   window without that record is someone else's fixed size and is left alone, hooks included;
+ *   window without that record is someone else's fixed size and is left alone, hooks included. A window no client has
+ *   ever sized, in a session created without a size of its own (as OpenRig creates seats), is still at tmux's default
+ *   creation size, which nobody chose: it is pinned at the tile's own size instead, less the seat's status lines;
  * - sets the seat session's hooks at index 93: `client-focus-in` fits the window to the focused client, `client-focus-out`
  *   and `client-detached` give the recorded size back. The focused client is the hook's own (`#{hook_client}`, tmux 3.3 and
  *   later), whose size the hook reads back: a client format there can name another client, such as another seat's tile.
  *   Without it (an older tmux, or a read that fails) the fit uses that format, as before. Each acts only while the window is still `manual` with the record,
  *   so unsetting `window-size` is a whole unpin until the next tile attach, and not while a temporary window pin (a web
  *   terminal's or a readable capture's, `window-pin.ts`) holds the window after an unpin. The resize runs in run-shell, since a hook's
- *   own arguments aren't format-expanded; the hooks use formats only, never a shell variable;
+ *   own arguments aren't format-expanded; the hooks use formats only, never a shell variable. A hook whose guard is false
+ *   still succeeds, since run-shell shows a failed command in view mode over the seat's pane;
  * - gives the recorded size back itself, under the hooks' guard, whenever its attach ends and on a hangup or TERM (`giveback`).
  *   A client that exits gracefully, as on a hangup, leaves its session before tmux runs `client-detached`, so that hook
  *   runs in another session's context and the seat's own hook isn't read. The hook stays for a client killed outright.
@@ -73,7 +76,7 @@ export function pinnedTileAttachArgv(
   const w = SEAT_PIN_WIDTH_OPTION;
   const h = SEAT_PIN_HEIGHT_OPTION;
   const hook = (name: string, x: string, y: string) =>
-    String.raw`"$@" set-hook -t "$sid" "${name}[${SEAT_PIN_HOOK_INDEX}]" "run-shell -b $q$g$r -x \"${x}\" -y \"${y}\"$q" 2>/dev/null;`;
+    String.raw`"$@" set-hook -t "$sid" "${name}[${SEAT_PIN_HOOK_INDEX}]" "run-shell -b $q$g$r -x \"${x}\" -y \"${y}\" || true$q" 2>/dev/null;`;
   const own = (format: string) => `#{${format}}`;
   // The hook's own client's value, read back for that client (l: leaves the format for display-message to expand; ##
   // would break the conditional's braces); where tmux sets no hook_client (before 3.3), the plain format as before. The
@@ -85,9 +88,15 @@ export function pinnedTileAttachArgv(
   const script = [
     'target=$1; shift;',
     // pin <window target> <tmux and server args...>: read the seat's window, pin it if it isn't manual, set its hooks.
-    String.raw`pin() { s=$1; shift; "$@" display-message -p -t "$s" "#{session_id} #{window_id} #{window_width} #{window_height} #{window-size} #{${w}}" 2>/dev/null | {`,
-    'read -r sid wid ww wh ws pw || exit 0;',
-    `case "$ws" in manual) [ -n "$pw" ] || exit 0;; *) "$@" set-option -w -t "$wid" ${w} "$ww" 2>/dev/null && "$@" set-option -w -t "$wid" ${h} "$wh" 2>/dev/null && "$@" set-option -w -t "$wid" window-size manual 2>/dev/null || exit 0;; esac;`,
+    // The tile's own size (rows, then columns) is read from its terminal here, before the pipe below takes stdin.
+    String.raw`pin() { s=$1; shift; tsz=$(stty size 2>/dev/null) || tsz=; "$@" display-message -p -t "$s" "#{session_id} #{window_id} #{window_width} #{window_height} #{window-size} #{status} a#{session_last_attached} #{${w}}" 2>/dev/null | {`,
+    'read -r sid wid ww wh ws st la pw || exit 0;',
+    'case "$ws" in manual) [ -n "$pw" ] || exit 0;; *)',
+    // Never sized: no client has attached and the session was created without a size, so the window is still at tmux's
+    // default creation size, which nobody chose. It takes the tile's size, less the seat's status lines.
+    `if [ "$la" = a ] && [ -z "$("$@" show-options -qv -t "$sid" default-size 2>/dev/null)" ]; then case "$tsz" in [1-9]*" "[1-9]*) case "$st" in off) sl=0;; on) sl=1;; *) sl=$st;; esac; th=$((\${tsz% *} - sl)); [ "$th" -gt 0 ] && ww=\${tsz#* } && wh=$th;; esac; fi;`,
+    // `manual` alone sizes a window from its creation size or last resize-window, not its current size: resize it too.
+    `"$@" set-option -w -t "$wid" ${w} "$ww" 2>/dev/null && "$@" set-option -w -t "$wid" ${h} "$wh" 2>/dev/null && "$@" set-option -w -t "$wid" window-size manual 2>/dev/null && "$@" resize-window -t "$wid" -x "$ww" -y "$wh" 2>/dev/null || exit 0;; esac;`,
     String.raw`q=$(printf "\047"); r="\"$1\" -S \"#{socket_path}\" resize-window -t \"#{window_id}\""; g="[ -n \"#{${w}}\" ] && [ \"#{window-size}\" = manual ] && [ -z \"#{${WINDOW_SIZE_PRIOR_OPTION}}\" ] && ";`,
     hook("client-focus-in", focused("client_width"), focused("client_height")),
     hook("client-focus-out", own(w), own(h)),
