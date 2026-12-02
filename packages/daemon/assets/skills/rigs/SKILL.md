@@ -17,7 +17,10 @@ read the rest in parts (`sed -n '1,150p' SKILL.md`, then `'151,$p'`).
 that was already running: Claude Code doesn't list a skills folder created after the session started until the person
 types `/reload-skills` (Claude Code 2.1.152 or later) or starts a new session, and only they can type that. Reading this
 file is loading it. Follow it from here, not the install notes that sent you, and don't tell the person OpenRig is set
-up until step 2's handover is done. The same goes if `/rigs` or your skill tool said this skill doesn't exist.
+up until step 2's handover is done. The same goes if `/rigs` or your skill tool said this skill doesn't exist. In Codex,
+`rig daemon start` also puts this skill in `~/.agents/skills/rigs`, which Codex lists among your skills from your next
+turn: from then on it's your listed `rigs` skill, so follow its steps, the plugin offer included, as you would any skill
+you use.
 
 **The goal is a team doing the person's work, not just an install.** Go through the steps in order and stop early only
 if the person asks. Give what they want built to OpenRig's operator (step 2) instead of building it yourself or with a
@@ -41,8 +44,10 @@ subagent, even while an install step waits on their answer.
    you've passed that reply on: never right after the handover, and never as an item in a list of what's left. It
    doesn't hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it
    active; they can type it while you work. After a yes, until it's installed or they say not now, end each message to
-   them with that command, relays included, so the team's prompts don't push it off their screen. In Codex, ask the
-   offer in your reply and end your turn: not with a question tool, and not as the approval of an install command.
+   them with that command, relays included, so the team's prompts don't push it off their screen. In Codex, make it as
+   the fact it answers: nothing wakes you between turns, so a question the team sends while they're away waits until
+   they next write, and the plugin brings it here by itself. Ask it in your reply and end your turn: not with a question
+   tool, and not as the approval of an install command.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3). Bring the team's
    prompts here for the person to answer: never send them to attach to a seat's terminal, and never type raw tmux keys
    into a seat (principle 4).
@@ -258,7 +263,9 @@ commands; if the two ever differ, this step is right.
     If another question to the person is open at that point, ask or relay it, wait for the reply, and offer the plugin
     in your next message. Make the offer in a message of its own with no other choice in it. Never
     make it an item in a list of things to approve: in a list it reads as one more approval, and the person can't weigh
-    what it adds. In Codex, ask it as a plain question in your reply and end your turn, not with a question tool or as
+    what it adds. In Codex, make it as the fact it answers: nothing wakes you between turns, so a question the team
+    sends while they're away waits until they next write, and the plugin brings it here by itself. Ask it as a plain
+    question in your reply and end your turn, not with a question tool or as
     the approval of an install command. Their answer doesn't hold up the work: the goal is already with the team, and
     the wait keeps running either way. If they chose the operator's pane or to talk later, nothing was handed over
     here: make this offer when they first hand work over through you, not with a task made up to reach it. Tell the
