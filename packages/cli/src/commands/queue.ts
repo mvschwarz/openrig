@@ -892,15 +892,18 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
     // host id could be read. A session naming another host than the daemon reached is a create sent straight to it
     // (OPENRIG_URL), which that daemon didn't relay and recorded no sender for.
     const { session, originUnknown } = await client.senderIdentity();
-    let sender = typeof target.selfHostId === "string" && target.selfHostId ? target.selfHostId : undefined;
-    if (session !== undefined && sender === undefined) sender = (await daemonSelfHostId(client)) ?? undefined;
+    // null: the daemon reports no host id; undefined: its host id couldn't be read (read once more for a create with a seat).
+    let hostIdRead: string | null | undefined = target.selfHostId;
+    if (session !== undefined && hostIdRead === undefined) hostIdRead = await daemonSelfHostId(client);
+    const sender = hostIdRead ?? undefined;
     const sessionHost = session?.trim().split("@")[2];
     const direct = !target.remote && !!sessionHost && sender !== undefined && sessionHost !== sender;
     // No sender the receiving daemon could record: a retry isn't matched to this create there, except a local caller's.
     mayDeliverAgain = originUnknown || direct || (session === undefined && !!target.remote);
     const noRecordedSender = originUnknown ? "This create's sender is marked unknown, so the daemon that holds it recorded no sender for it."
       : session === undefined ? "This create named no sender seat, so the daemon that holds it recorded no sender for it."
-      : sender === undefined ? "This CLI couldn't read this daemon's host id, so it can't name this create's sender."
+      : sender === undefined ? (hostIdRead === null ? "This daemon reports no host id, so no sender was recorded for this create."
+        : "This CLI couldn't read this daemon's host id, so it can't name this create's sender.")
       : direct ? "This create was sent straight to another host's daemon, which recorded no sender for it."
       : null;
     let own: { status: number; data?: Record<string, unknown> };
@@ -2725,9 +2728,13 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
         if (target.remote && res.status < 400 && isRecordWithStringBody(item)) {
           const notes = item.notesSinceClaim;
           if (notes && typeof notes === "object" && "transitionsCommand" in notes) {
+            // #3269: when this sender's own item under the id is another row there, `transitions --host` reads that item,
+            // not the row shown, so no command is given for this row's history.
+            const { transitionsCommand: _forThisRow, ...rest } = notes as Record<string, unknown>;
+            const senderItemElsewhere = "senderLocalQitemId" in item || "senderLocalQitemIds" in item;
             item = {
               ...item,
-              notesSinceClaim: {
+              notesSinceClaim: senderItemElsewhere ? rest : {
                 ...notes, transitionsCommand: `rig queue transitions ${shellQuote(qitemId)}${hostFlag(target)} --full`,
               },
             };

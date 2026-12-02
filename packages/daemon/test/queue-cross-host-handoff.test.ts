@@ -1177,6 +1177,27 @@ describe("cross-host source close records the sender's provenance", () => {
         expect(secondNotes(origin)).toEqual([]);
       });
 
+      // Maintainer review 7338519382, item 1: a legacy close toward the seat's address keeps that target; no note is
+      // written on the source, and only the target's report names the second successor.
+      it("a legacy close toward the seat's address: the target is kept, no note on the source, the target's report only", async () => {
+        const { remote, origin } = hosts();
+        await seedSource(origin.repo);
+        expect((await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false })).status).toBe(201);
+        // As an older version closed it (toward the seat's address) and left the successor with no sender recorded.
+        origin.db.prepare("UPDATE queue_items SET closure_target = ? WHERE qitem_id = 'qitem-source-1'").run(`${HANDOFF.toSession}@vps-b`);
+        remote.db.prepare("DELETE FROM queue_item_origins WHERE qitem_id = ?").run(successorId());
+        const notesBefore = origin.repo.listTransitions("qitem-source-1").length;
+        const again = await send(origin.app, "/api/queue/qitem-source-1/handoff", { ...HANDOFF, hostId: "vps-b", nudge: false });
+        expect(again.status).toBe(201);
+        const out = await again.json() as { created: { qitemId: string }; closed: { closureTarget: string }; advisories: Array<{ code: string; message: string }> };
+        expect(out.created.qitemId).not.toBe(successorId());
+        expect(out.closed.closureTarget).toBe(`${HANDOFF.toSession}@vps-b`);
+        expect(out.advisories.filter((a) => a.code === "successor_possible_duplicate")).toEqual([
+          expect.objectContaining({ message: expect.stringContaining(`vps-b reports that the successor ${out.created.qitemId} may duplicate other work there`) })]);
+        expect(origin.repo.listTransitions("qitem-source-1")).toHaveLength(notesBefore);
+        expect(remoteRowCount(remote)).toBe(2);
+      });
+
       it("a successor made before senders were recorded: the re-drive is delivered beside it and reported", async () => {
         const { remote, origin } = hosts();
         await seedSource(origin.repo);

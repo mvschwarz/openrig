@@ -127,8 +127,8 @@ export function awaitingStagedPulls(db: Database.Database, qitemIds: readonly st
 }
 
 /**
- * Staged rows still awaiting their receiver's pull that an account's seats sent: the stored source is a member, as
- * stored or with this host's id (the forward's stamp) taken off. `addressedOnly` lists the ones whose destination alone
+ * Staged rows still awaiting their receiver's pull that an account's seats sent: the stored source is a member, with
+ * this host's id (the forward's stamp) taken off both. `addressedOnly` lists the ones whose destination alone
  * names a member: a destination is a seat on the receiving host, so they aren't the account's to remove. A database
  * without the table has none.
  */
@@ -147,10 +147,13 @@ export function awaitingStagedPullsOf(db: Database.Database, members: ReadonlySe
     const parts = session.split("@");
     return parts.length === 3 && selfHostId !== null && parts[2] === selfHostId ? `${parts[0]}@${parts[1]}` : session;
   };
-  const sentBy = (row: { source_session: string }) => members.has(row.source_session) || members.has(seat(row.source_session));
+  // A member may be named bare or with this host's id: both spellings are one seat here. Another host's members stay
+  // as named.
+  const seats = new Set([...members].map(seat));
+  const sentBy = (row: { source_session: string }) => seats.has(seat(row.source_session));
   return {
     sent: rows.filter(sentBy).map((row) => row.qitem_id),
-    addressedOnly: rows.filter((row) => !sentBy(row) && members.has(row.destination_session)).map((row) => row.qitem_id),
+    addressedOnly: rows.filter((row) => !sentBy(row) && seats.has(seat(row.destination_session))).map((row) => row.qitem_id),
   };
 }
 
@@ -557,11 +560,15 @@ export function decidePush(db: Database.Database, qitemId: string, sender: PushS
   const pulled = pulledUnderId(db, qitemId, S);
   const rowHere = !!db.prepare(`SELECT 1 FROM queue_items WHERE qitem_id = ?`).get(qitemId);
   if (S === null && sender.localCaller) {
-    // Today's rules for a local caller whose sender isn't proven: a row with a recorded sender keeps its id; one without
-    // takes the ordinary retry rule.
+    // Today's rules for a local caller whose sender isn't proven: a row with another recorded sender keeps its id; one
+    // without, or one a seat created here (this host's id with the local-create digest, and no cross-host tag), takes the
+    // ordinary retry rule, as on main.
     if (pulled.erasedDuplicate !== null) return erasedDuplicateRefusal(qitemId, pulled.erasedDuplicate);
-    if (rowHere && itemOrigin(db, qitemId) !== null) {
-      return { kind: "refuse", code: "qitem_id_held", message: `qitem ${qitemId} is already a row here from ${itemOrigin(db, qitemId)!.senderHostId}; this create from a caller whose sender isn't proven can't be shown to be the same work, so it was not saved and the existing row is unchanged` };
+    const origin = rowHere ? itemOrigin(db, qitemId) : null;
+    const createdHere = origin !== null && sender.selfHostId !== null && origin.senderHostId === sender.selfHostId
+      && origin.digest === LOCAL_CREATE_ORIGIN_DIGEST && !rowCameFromAnotherHost(db, qitemId);
+    if (origin !== null && !createdHere) {
+      return { kind: "refuse", code: "qitem_id_held", message: `qitem ${qitemId} is already a row here from ${origin.senderHostId}; this create from a caller whose sender isn't proven can't be shown to be the same work, so it was not saved and the existing row is unchanged` };
     }
     return { kind: "as-is", possibleDuplicateOf: pulled.possibleDuplicateOf };
   }
@@ -704,6 +711,11 @@ function receiptsUnderId(db: Database.Database, qitemId: string): Array<{ localQ
 
 /** The receipt entry a pushed item moved to a new local id is recorded under (a registry entry id is never empty). */
 export const PUSH_RECEIPT_ENTRY = "";
+
+/** The digest recorded with the origin of a row a seat created on this host (a proven local create). It is never a
+ *  payload digest, so a pull never matches it; it tells this host's own creates from origins recorded without a digest
+ *  (an unpublished build's, carried over by migration 206), whose history isn't known. */
+export const LOCAL_CREATE_ORIGIN_DIGEST = "local-create";
 
 /** A receipt for (sender, id); a database without the table (an older fixture) has none. */
 function receiptIfTable(db: Database.Database, senderHostId: string | null, qitemId: string): PullReceipt | null {

@@ -335,6 +335,22 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(all).not.toContain("committed after all");
   });
 
+  // Maintainer review 7338519382 (optional): a daemon with no host id is named as such, apart from an id that couldn't be
+  // read.
+  it.each([
+    ["a local create", "dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)], false],
+    ["a forwarded create", "dev@rig-b@vps-b", [FORWARD_UNKNOWN], true],
+  ] as const)("%s whose daemon reports no host id says so, not that its host id couldn't be read", async (_label, destination, replies, forwarded) => {
+    if (forwarded) fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`);
+    await run(destination, [...replies], {
+      [`${LOCAL}/healthz`]: { status: 200, data: {} },
+      ...(forwarded ? { [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW } } : {}),
+    });
+    const all = stderr.join("\n");
+    expect(all).toContain("This daemon reports no host id, so no sender was recorded for this create.");
+    expect(all).not.toContain("couldn't read this daemon's host id");
+  });
+
   // #3269 (advisor-lead, round 4): one rule. A lost create is reported as there only on positive proof for this exact
   // write: the by-sender route names this sender's item, and every field this create sent that the daemon stores
   // unchanged is equal. Every other answer leaves the outcome unknown, with the retry by the same id.

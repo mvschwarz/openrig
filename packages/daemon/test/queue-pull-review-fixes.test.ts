@@ -18,7 +18,7 @@ import { RETURN_ROUTE_NOT_CARRIED_TAG } from "../src/domain/return-route.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import {
-  ackStagedPulls, listStagedPulls, pullPayloadDigest, recordItemOrigin, resolvePulledReference, stagePull, stagedPullGroups, type StagedPullPayload,
+  LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, listStagedPulls, pullPayloadDigest, recordItemOrigin, resolvePulledReference, stagePull, stagedPullGroups, type StagedPullPayload,
 } from "../src/domain/queue-pull.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -667,6 +667,41 @@ describe("one item across push and pull: identity is the sending daemon and its 
       expect(rows()).toBe(1);
     });
 
+    // Maintainer review 7338519382, item 3: a seat's create records this host as the row's sender; a local retry of it
+    // without a proven sender reaches main's retry rule, not qitem_id_held.
+    it("a local caller with no seat header retrying a seat's create here gets main's retry rule", async () => {
+      expect((await localCreate("qitem-held-4", { "X-OpenRig-Session": "orch@rig-a" })).status).toBe(201);
+      expect(laptop.db.prepare("SELECT sender_host_id, digest FROM queue_item_origins WHERE qitem_id = 'qitem-held-4'").get())
+        .toEqual({ sender_host_id: "host-laptop", digest: LOCAL_CREATE_ORIGIN_DIGEST });
+      const retry = await localCreate("qitem-held-4", {});
+      expect(retry.status).toBe(201);
+      expect(retry.headers.get("X-OpenRig-Queue-Created")).toBe("0");
+      expect(await retry.json()).toMatchObject({ qitemId: "qitem-held-4", sourceSession: "orch@rig-a", body: "local work" });
+      const moved = await localCreate("qitem-held-4", {}, { destinationSession: "lead@rig-b" });
+      expect(moved.status).toBe(409);
+      expect(await moved.json()).toMatchObject({ error: "qitem_id_reuse" });
+      expect(rows()).toBe(1);
+    });
+
+    // Only a seat's create here is this host's own work: a row relayed under this host's id (tagged or not), or an origin
+    // recorded without a digest (an unpublished build's, carried over by migration 206), keeps today's refusal.
+    it.each([
+      ["a row relayed under this host's own id", () => push("qitem-held-5", { sourceSession: "orch@rig-a" }, "host-laptop")],
+      ["an untagged row relayed under this host's own id", () => push("qitem-held-5", { sourceSession: "orch@rig-a", tags: [] }, "host-laptop")],
+      ["a seat's create whose origin was migrated without a digest", async () => {
+        const res = await localCreate("qitem-held-5", { "X-OpenRig-Session": "orch@rig-a" });
+        laptop.db.prepare("UPDATE queue_item_origins SET digest = NULL WHERE qitem_id = 'qitem-held-5'").run();
+        return res;
+      }],
+    ])("a local caller with no seat header still gets qitem_id_held for %s", async (_label, first) => {
+      expect((await first()).status).toBe(201);
+      expect(laptop.db.prepare("SELECT sender_host_id FROM queue_item_origins WHERE qitem_id = 'qitem-held-5'").get()).toEqual({ sender_host_id: "host-laptop" });
+      const res = await localCreate("qitem-held-5", {});
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ error: "qitem_id_held" });
+      expect(rows()).toBe(1);
+    });
+
     describe("a sender's item moved to its own id here: read-back, by-id paths and links", () => {
       const reassigned = async (id: string) => {
         expect((await push(id)).status).toBe(201);
@@ -681,6 +716,37 @@ describe("one item across push and pull: identity is the sending daemon and its 
         expect(await (await get("/api/queue/by-sender/qitem-rb-1?sender=host-sender")).json()).toMatchObject({ qitemId: "qitem-rb-1", senderQitemId: "qitem-rb-1" });
         expect((await get("/api/queue/by-sender/qitem-rb-1?sender=host-third")).status).toBe(404);
         expect((await get("/api/queue/by-sender/qitem-rb-1")).status).toBe(400);
+      });
+
+      // Maintainer review 7338519382, item 4: the sender's moved item, since deleted, is named as gone, with its id kept.
+      it("show with the sender says the sender's moved item is no longer on this host once it is gone", async () => {
+        const second = await reassigned("qitem-rb-gone");
+        const report = await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: second, action: "delete" }] } });
+        expect(report.error).toBeUndefined();
+        const shown = await get("/api/queue/qitem-rb-gone?sender=host-elsewhere");
+        expect(shown.status).toBe(200);
+        const body = await shown.json() as { qitemId: string; senderLocalQitemId?: string; advisories?: Array<{ code: string; message: string }> };
+        expect(body).toMatchObject({ qitemId: "qitem-rb-gone", senderLocalQitemId: second });
+        expect(body.advisories).toEqual([{ code: "qitem_id_reassigned",
+          message: `This row is other work here. host-elsewhere's item qitem-rb-gone was ${second} here and is no longer on this host.` }]);
+        await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: "qitem-rb-gone", action: "delete" }] } });
+        const missing = await get("/api/queue/qitem-rb-gone?sender=host-elsewhere");
+        expect(missing.status).toBe(404);
+        expect(await missing.json()).toEqual({ error: "qitem_not_found", localQitemId: second,
+          message: `host-elsewhere's item qitem-rb-gone was ${second} here and is no longer on this host` });
+      });
+
+      // A waiting show reads the sender's item after the wait: one erased while the read waits is named as gone.
+      it("a waiting show with the sender names the sender's moved item as gone when it is erased during the wait", async () => {
+        const second = await reassigned("qitem-rb-wait");
+        const reading = get("/api/queue/qitem-rb-wait?sender=host-elsewhere&waitSeconds=1");
+        // The read is parked on the pending row under the id before the erasure.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await eraseQueue(laptop.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "ids", entries: [{ qitemId: second, action: "delete" }] } });
+        const shown = await (await reading).json() as { waited?: { outcome: string }; advisories?: Array<{ code: string; message: string }> };
+        expect(shown.waited).toMatchObject({ outcome: "timeout" });
+        expect(shown.advisories).toEqual([{ code: "qitem_id_reassigned",
+          message: `This row is other work here. host-elsewhere's item qitem-rb-wait was ${second} here and is no longer on this host.` }]);
       });
 
       // Maintainer review 7331158220, item 4: a proven sender whose item moved reaches it, and the answer names the id used.
@@ -1353,6 +1419,23 @@ describe("erasure of a staged pull item", () => {
     expect(report.qitems.filter((q) => q.state === "staged-pull").map((q) => q.qitemId)).toEqual(["qitem-y6"]);
     expect(stagedCount("qitem-y6")).toBe(0);
     expect(stagedCount("qitem-y7") + stagedCount("qitem-y8")).toBe(2);
+  });
+
+  // Maintainer review 7338519382, item 2: a member named bare or with this host's id is one seat here; a member on
+  // another host is another seat.
+  it.each([
+    ["a self-qualified member erases a stage stored bare", "orch@rig-a", "orch@rig-a@host-sender"],
+    ["a bare member erases a stage stored self-qualified", "orch@rig-a@host-sender", "orch@rig-a"],
+  ])("account deletion: %s", async (_label, storedSource, member) => {
+    const stageFrom = (id: string, source: string) =>
+      stagePull(sender.db, { qitemId: id, receiver: "laptop", payload: payloadFor({ ...BASE, qitemId: id, sourceSession: source, body: "staged words" }) });
+    stageFrom("qitem-sp-1", storedSource);
+    stageFrom("qitem-sp-2", "orch@rig-a@host-other");
+    const report = await as("host-sender", () => eraseQueue(sender.db, { apply: true, nowIso: new Date().toISOString(), scope: { kind: "members", members: [member] } }));
+    expect(report.error).toBeUndefined();
+    expect(report.qitems.filter((q) => q.state === "staged-pull").map((q) => q.qitemId)).toEqual(["qitem-sp-1"]);
+    expect(stagedCount("qitem-sp-1")).toBe(0);
+    expect(stagedCount("qitem-sp-2")).toBe(1);
   });
 
   it("account deletion finds this host's id in the database when the daemon's own isn't set", async () => {

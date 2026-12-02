@@ -148,6 +148,22 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     });
   });
 
+  // Maintainer review 7338519382 (optional): transitions --host names this sender, so it reads this sender's own item;
+  // when that item is another row there, the shown row's notes give no command for its history.
+  it.each([
+    ["moved", { senderLocalQitemId: "qitem-moved-1" }],
+    ["ambiguous", { senderLocalQitemIds: ["qitem-remote-1", "qitem-moved-1"] }],
+  ])("show --host gives no transitions command when this sender's item under the id is another row (%s)", async (_label, sender) => {
+    const notes = {
+      count: 1,
+      latest: { actorSession: "sender@foo", ts: "2026-11-19T12:59:00.000Z", excerpt: "extra context" },
+      transitionsCommand: "rig queue transitions 'qitem-remote-1' --full",
+    };
+    remoteRow = { ...remoteRow, state: "in-progress", notesSinceClaim: notes, ...sender };
+    await run("show", "qitem-remote-1", "--host", "devbox", "--json", "--full");
+    expect(JSON.parse(out.join("\n")).notesSinceClaim).toEqual({ count: notes.count, latest: notes.latest });
+  });
+
   it("transitions --host reads the remote log", async () => {
     await run("transitions", "qitem-remote-1", "--host", "devbox", "--json", "--full");
     expect(remoteQueueCalls().map((c) => c.path)).toEqual(["/api/queue/qitem-remote-1/transitions"]);
