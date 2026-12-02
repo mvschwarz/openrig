@@ -94,7 +94,7 @@ export function pinnedTileAttachArgv(
     'case "$ws" in manual) [ -n "$pw" ] || exit 0;; *)',
     // Never sized: no client has attached and the session was created without a size, so the window is still at tmux's
     // default creation size, which nobody chose. It takes the tile's size, less the seat's status lines.
-    `if [ "$la" = a ] && [ -z "$("$@" show-options -qv -t "$sid" default-size 2>/dev/null)" ]; then case "$tsz" in [1-9]*" "[1-9]*) case "$st" in off) sl=0;; on) sl=1;; *) sl=$st;; esac; th=$((\${tsz% *} - sl)); [ "$th" -gt 0 ] && ww=\${tsz#* } && wh=$th;; esac; fi;`,
+    'if [ "$la" = a ] && [ -z "$("$@" show-options -qv -t "$sid" default-size 2>/dev/null)" ]; then case "$tsz" in [1-9]*" "[1-9]*) case "$st" in off) sl=0;; on) sl=1;; *) sl=$st;; esac; th=$((${tsz% *} - sl)); [ "$th" -gt 0 ] && ww=${tsz#* } && wh=$th;; esac; fi;',
     // `manual` alone sizes a window from its creation size or last resize-window, not its current size: resize it too.
     `"$@" set-option -w -t "$wid" ${w} "$ww" 2>/dev/null && "$@" set-option -w -t "$wid" ${h} "$wh" 2>/dev/null && "$@" set-option -w -t "$wid" window-size manual 2>/dev/null && "$@" resize-window -t "$wid" -x "$ww" -y "$wh" 2>/dev/null || exit 0;; esac;`,
     String.raw`q=$(printf "\047"); r="\"$1\" -S \"#{socket_path}\" resize-window -t \"#{window_id}\""; g="[ -n \"#{${w}}\" ] && [ \"#{window-size}\" = manual ] && [ -z \"#{${WINDOW_SIZE_PRIOR_OPTION}}\" ] && ";`,
