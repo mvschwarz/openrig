@@ -47,12 +47,13 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
-async function runCli(args: string[]): Promise<{ out: string; err: string; exit: number | undefined }> {
+async function runCli(args: string[]): Promise<{ out: string; err: string; exit: number | undefined; order: string[] }> {
   const out: string[] = [];
   const err: string[] = [];
+  const order: string[] = [];
   const ol = console.log, oe = console.error;
-  console.log = (...a: unknown[]) => { out.push(a.join(" ")); };
-  console.error = (...a: unknown[]) => { err.push(a.join(" ")); };
+  console.log = (...a: unknown[]) => { out.push(a.join(" ")); order.push(`out ${a.join(" ")}`); };
+  console.error = (...a: unknown[]) => { err.push(a.join(" ")); order.push(`err ${a.join(" ")}`); };
   process.exitCode = undefined;
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -70,7 +71,7 @@ async function runCli(args: string[]): Promise<{ out: string; err: string; exit:
   }
   const exit = process.exitCode;
   process.exitCode = undefined;
-  return { out: out.join("\n"), err: err.join("\n"), exit };
+  return { out: out.join("\n"), err: err.join("\n"), exit, order };
 }
 
 async function claimedRow(): Promise<string> {
@@ -140,6 +141,15 @@ describe("a conversation's close of a question prints the plugin offer's cue fir
       expect(err.split("\n")).toContain(CUE);
       expect(out).not.toContain("openrig plugin");
     }
+  });
+
+  it("prints the cue last, after the receipt, so a tail of the merged output keeps it", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    const { order, exit, err } = await runCli(close(id));
+    expect(exit, err).toBeFalsy();
+    expect(order.some((line) => line.startsWith("out "))).toBe(true);
+    expect(order.at(-1)).toBe(`err ${CUE}`);
   });
 
   it("with --json: on stderr, and kept in the receipt's advisories", async () => {

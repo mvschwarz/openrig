@@ -235,6 +235,17 @@ describe("queue create --return-route", () => {
     expect(stderr.some(l => l.startsWith("Return route:"))).toBe(false);
   });
 
+  it("prints the route's lines after the receipt, so a tail of the merged output keeps them", async () => {
+    const order: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { order.push(`out ${a.join(" ")}`); });
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { order.push(`err ${a.join(" ")}`); });
+    await create(deps("conversation-3f2a9c1b7e44@team"), ["--return-route", "auto"]);
+    const lastOut = order.map((line) => line.startsWith("out ")).lastIndexOf(true);
+    expect(lastOut).toBeGreaterThanOrEqual(0);
+    expect(order.findIndex((line) => line.startsWith("err Return route: conversation-3f2a9c1b7e44@team."))).toBeGreaterThan(lastOut);
+    expect(order.at(-1)).toBe(`err ${answerLine}`);
+  });
+
   it("a route carried from the routed work you hold prints its own line and no answer advice", async () => {
     const d: QueueDeps = { ...deps(null), clientFactory: () => ({
       post: async (_url: string, body: Record<string, unknown>) => {
