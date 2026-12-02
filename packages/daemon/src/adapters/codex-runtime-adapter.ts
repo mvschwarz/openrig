@@ -983,7 +983,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       }
     }
 
-    const warning = await this.guidanceBudgetWarning(binding, guidance.bytes);
+    // An empty batch has no guidance write to assess (including contained restore projection).
+    const warning = guidance.bytes === undefined ? undefined : await this.guidanceBudgetWarning(binding, guidance.bytes);
     if (warning) warnings.push(warning);
     return { projected, skipped, failed, ...(warnings.length ? { warnings } : {}) };
   }
@@ -1040,7 +1041,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       }
     }
 
-    const warning = await this.guidanceBudgetWarning(binding, guidance.bytes);
+    // An empty batch has no guidance write to assess (including contained restore projection).
+    const warning = guidance.bytes === undefined ? undefined : await this.guidanceBudgetWarning(binding, guidance.bytes);
     if (warning) warnings.push(warning);
     return { delivered, failed, ...(warnings.length ? { warnings } : {}) };
   }
