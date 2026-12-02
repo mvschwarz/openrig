@@ -586,6 +586,33 @@ describe("For You — answering an ask's structured questions (#2407 / #2612)", 
     expect(calls[0]).toMatchObject({ decision: "Beta, quietly", questionId: "changelog", expectedRevision: "rev-2" });
   });
 
+  it("lets Send and close through when the draft's question was answered meanwhile: it names no question (#3556)", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const three = { humanQuestions: [...TWO_QUESTIONS, { id: "notes", question: "Write release notes?", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }] };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+        if (String(url).includes("/api/queue/q-ask-1")) return jsonResponse(makeQueueItem(three));
+        calls.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({ error: "answer_not_recorded", message: "fixture" }, 400);
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const view = renderWithQuery(<FeedCard card={makeQuestionCard(undefined, three)} queueItem={makeQueueItem(three)} />, qc);
+    fireEvent.click(view.getByTestId("feed-card-own-words-toggle-queue-attention-q-ask-1"));
+    fireEvent.change(view.getByTestId("feed-card-own-words-input-queue-attention-q-ask-1"), { target: { value: "Hold everything" } });
+    view.rerender(
+      <QueryClientProvider client={qc}>
+        <FeedCard card={makeQuestionCard(undefined, three)} queueItem={makeQueueItem({ ...three, decisionRevision: "rev-2", humanAnswers: { channel: "stable" } })} />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(view.getByTestId("feed-card-own-words-send-close-queue-attention-q-ask-1"));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]).toMatchObject({ decision: "Hold everything", closeAsk: true, expectedRevision: "rev-2" });
+    expect(calls[0]).not.toHaveProperty("questionId");
+    expect(view.queryByTestId("feed-card-own-words-moved-queue-attention-q-ask-1")).toBeNull();
+  });
+
   it("refreshes and offers to send the recorded answers when typed words complete the set but their return fails (#3556)", async () => {
     vi.stubGlobal(
       "fetch",

@@ -331,6 +331,9 @@ export const UNATTRIBUTED_ACTOR = "human@host";
 export const ANSWER_NOT_RETURNED_PREFIX = "human-answer not returned:";
 /** The second line of that note: who gave the kept answer. Their words follow it. */
 const KEPT_ANSWER_FROM = "answered by: ";
+/** Recorded on an ask whose unplaced words are kept on it because its source's rig isn't known here (returnUnplacedReply).
+ *  Not an answer: it never completes the set or stands in for one, as ANSWER_NOT_RETURNED_PREFIX's kept answer does. */
+export const UNPLACED_REPLY_KEPT_PREFIX = "human-reply-unplaced kept:";
 
 /**
  * #165: a claim is the destination acting on the row, which is stronger evidence than
@@ -3408,13 +3411,17 @@ export class QueueRepository {
     nudge?: boolean; identityProvenance?: string; identityPrincipal?: string }, envelope?: {
     readonly register: NotifyRegister;
     readonly afterCommit: (wake: () => void) => void;
-  }): { qitemId: string; created: boolean } {
+  }): { qitemId: string; created: boolean; kept?: true } {
     const events: PersistedEvent[] = [];
     const wakes: QueueCreateInput[] = [];
-    const result = this.db.transaction(() => {
+    const result = this.db.transaction((): { qitemId: string; created: boolean; kept?: true } => {
       const ask = this.getByIdOrThrow(input.qitemId);
       const qitemId = humanAnswerId(ask.qitemId, `unplaced:${JSON.stringify([input.actorSession, input.questionId, input.text])}`);
       if (this.getById(qitemId)) return { qitemId, created: false };
+      // Only the daemon's own note counts, with the trust rule answerNotReturned uses.
+      const keptNote = `${UNPLACED_REPLY_KEPT_PREFIX} ${qitemId}`;
+      if (this.transitionLog.listForQitem(ask.qitemId).some(t => t.actorSession === "daemon@system" && t.identityProvenance === null
+        && t.transitionNote?.startsWith(`${keptNote}:`))) return { qitemId, created: false, kept: true };
       const open = ask.state === "pending" ? unansweredQuestions(ask.humanQuestions ?? [], ask.humanAnswers ?? {}) : [];
       const identity = { identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal };
       const create = { qitemId, sourceSession: input.actorSession, destinationSession: ask.sourceSession,
@@ -3424,7 +3431,21 @@ export class QueueRepository {
           + `\nOpen questions: ${open.map(q => `${q.id}: ${q.question}`).join("; ") || "none"}\n\n${input.text}`,
         tags: ["human-reply-unplaced", ...(ask.tags ?? []).filter(t => /^(project|mission|slice):/.test(t))],
         inboundReplyTo: ask.qitemId, nudge: input.nudge, ...identity };
-      events.push(this.createWithinTransaction(create).persistedEvent);
+      let created: ReturnType<QueueRepository["createWithinTransaction"]>;
+      try {
+        // It refuses an unknown destination before writing anything, so nothing needs undoing here.
+        created = this.createWithinTransaction(create);
+      } catch (error) {
+        if (!(error instanceof QueueRepositoryError) || error.code !== "unknown_destination_rig") throw error;
+        // The asker's rig isn't known here, so nothing can go back to it. The words are kept on the ask, written once, with
+        // who sent them, the named question and the ask's context, as createHumanAnswer keeps a returned answer. They aren't
+        // that kept answer: they don't complete the set, and later answers aren't held back by them.
+        this.transitionLog.append({ qitemId: ask.qitemId, state: ask.state, actorSession: "daemon@system",
+          transitionNote: `${keptNote}: ${ask.sourceSession} references an unknown rig, so these words are kept on ${ask.qitemId}, not delivered`
+            + `\nfrom: ${input.actorSession}\n${create.body}` });
+        return { qitemId, created: false, kept: true };
+      }
+      events.push(created.persistedEvent);
       if (this.outbox) this.stageHandoffWake(qitemId, create.sourceSession, create.destinationSession, sideEffectProvenance(input.identityProvenance), input.nudge);
       wakes.push(create);
       events.push(...this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, ...identity,

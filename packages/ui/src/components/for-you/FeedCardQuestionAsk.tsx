@@ -374,9 +374,9 @@ export function FeedCardQuestionAsk({
     if (!trimmed) return;
     const firstOpen = questions.find((q) => ownAnswer(mergedAnswers, q.id) === undefined);
     // Words go to the question they were typed for. If that one was answered meanwhile (here or elsewhere), send nothing
-    // and say so; the next Send goes to the question now first open.
+    // and say so; the next Send goes to the question now first open. Send and close names no question, so it goes through.
     const boundTo = draftFor ?? firstOpen?.id ?? null;
-    if (questions.length > 1 && firstOpen && boundTo !== firstOpen.id) {
+    if (!closeAsk && questions.length > 1 && firstOpen && boundTo !== firstOpen.id) {
       const was = questions.find((q) => q.id === boundTo)?.question ?? "The question you were answering";
       setDraftFor(firstOpen.id);
       setDraftNotice(`“${was}” was answered while you were typing, so nothing was sent. Check your words: Send now answers “${firstOpen.question}”.`);

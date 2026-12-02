@@ -138,7 +138,9 @@ export interface MissionControlActionResult {
   auditedAt: string;
   /** For `answer`: recorded with questions still open, or answered (returned to the asker, and the ask closed). */
   /** unplaced: the person's words went back to the asker without going under a question, and no answer changed (#3556). */
-  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true };
+  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true;
+    /** kept: the asker's rig isn't known here, so the unplaced words are kept on the ask, not delivered. */
+    kept?: true };
   /** With expectedRevision only: the decision's revision as saved. */
   decisionRevision?: string;
   /** With expectedRevision only: this retry is the caller's own committed operation, answered from its record. */
@@ -925,9 +927,12 @@ export class MissionControlWriteContract {
     return this.recordAnswer(input, before, words, {
       outcome: "recorded",
       unplaced: true,
+      ...(returned.kept ? { kept: true as const } : {}),
       unanswered: after?.state === "pending" ? unansweredQuestions(after.humanQuestions ?? [], after.humanAnswers ?? {}).map(q => q.question) : [],
-      message: `Not placed on a question: ${why} Your words went to ${ask.sourceSession} as ${returned.qitemId} without changing any answer.`,
-    }, returned.qitemId, undefined, register);
+      message: returned.kept
+        ? `Not placed on a question: ${why} ${ask.sourceSession} names a rig this daemon doesn't know, so your words weren't delivered; they're kept on ${ask.qitemId}, and no answer changed.`
+        : `Not placed on a question: ${why} Your words went to ${ask.sourceSession} as ${returned.qitemId} without changing any answer.`,
+    }, returned.kept ? null : returned.qitemId, undefined, register);
   }
 
   /** Close a pending ask (when requested) and record its audit row and event in one atomic transaction. */
