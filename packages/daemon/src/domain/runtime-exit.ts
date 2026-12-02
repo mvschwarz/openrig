@@ -215,18 +215,26 @@ export async function exitPaneRuntime(tmux: RuntimeExitTmux, input: RuntimeExitI
 
 /** #3766: one signal to a process observed earlier, through the delivery guard (`signalPaneRuntime`): sent only while
  *  `still(pane)` holds, re-read at the signal for the pane the guard resolved, and the pane's terminal is still the pinned
- *  one. A pin that couldn't be read (null) sends nothing; no pin (undefined) checks the process alone. */
+ *  one. A pin that couldn't be read (null) sends nothing; no pin (undefined) checks the process alone.
+ *  A refusal names why nothing was sent: the check didn't hold (`process`, `terminal_changed`, `terminal_unread`), or the
+ *  guard refused before its check. `signal_unknown` is apart from those: the check held and the signal was attempted, but
+ *  it failed, so whether it reached the process (or the process had already exited) is unknown. */
 export async function signalChecked(tmux: Pick<TmuxAdapter, "signalPaneRuntime">, inputTarget: string, pid: number, signal: "TERM" | "KILL",
-  pin: TerminalPin | null | undefined, still: (pane: string) => Promise<boolean>): Promise<{ ok: true } | { ok: false; why: "process" | "terminal_changed" | "terminal_unread"; message: string }> {
+  pin: TerminalPin | null | undefined, still: (pane: string) => Promise<boolean>): Promise<{ ok: true }
+    | { ok: false; why: "process" | "terminal_changed" | "terminal_unread" | "signal_unknown"; message: string }> {
   if (pin === null) return { ok: false, why: "terminal_unread", message: "the pane's terminal (its tmux session and server) couldn't be read" };
-  // Set inside the adapter's callback: why its check didn't hold.
-  const refused: { why: CheckFailure } = { why: "process" };
+  // Set inside the adapter's callback: why its check didn't hold, or that it held (the signal is attempted after it).
+  const refused: { why: CheckFailure; passed: boolean } = { why: "process", passed: false };
   const result = await tmux.signalPaneRuntime(inputTarget, pid, signal, async (pane) => {
     const failure = await checkBeforeEffect(pane, still, pin);
     if (failure) refused.why = failure;
+    refused.passed = failure === null;
     return failure === null;
   });
   if (result.ok) return { ok: true };
+  if (refused.passed) {
+    return { ok: false, why: "signal_unknown", message: `${signal} to pid ${pid} was attempted after its check held, but it failed (${sentence(result.message)}), so whether it reached the process is unknown` };
+  }
   const why = refused.why;
   return { ok: false, why, message: why === "terminal_changed" ? "the pane is no longer in the tmux session and server it was first read in"
     : why === "terminal_unread" ? "the pane's terminal couldn't be read just before the signal" : sentence(result.message) };

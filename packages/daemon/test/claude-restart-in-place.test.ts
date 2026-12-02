@@ -112,6 +112,11 @@ interface WorldOptions {
   realLauncher?: boolean;
   /** The running Claude's own PATH (its environment as the OS reads it), for the real launcher resolver. */
   processPath?: string;
+  /** The TERM's check holds, then the signal command itself fails: afterwards the chain is gone, partly running (a shim's
+   *  launcher left, with `shim`), or the process table can't be read. */
+  termFails?: "gone" | "partial" | "unreadable";
+  /** The replacement's own file (CLAUDE) is replaced while its --version is read, after the restart's relaunch. */
+  replacementChangedDuringRead?: boolean;
   /** Building the restart command throws (before anything is stopped). */
   buildThrows?: boolean;
 }
@@ -219,6 +224,7 @@ function world(options: WorldOptions = {}) {
   };
 
   let panePidFails = false;
+  let tableUnreadable = false;
   let terminal = { sessionName: SEAT, sessionId: "$1", server: { pid: "4242", start: "1760000000" } };
   const tmux = {
     probeSession: async () => ({ state: "present" as const }),
@@ -240,6 +246,18 @@ function world(options: WorldOptions = {}) {
         if (shape === "shell_backed") paneCommand = "bash"; else if (pid === 100) dead = true;
       }
       if (!await still("%1")) { calls.push(`refused ${pid} ${signal}`); return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane %1; nothing was signalled.` } as TmuxResult; }
+      if (signal === "TERM" && options.termFails) {
+        // The check held; the kill command fails, while the process may have got the signal (or had already exited).
+        calls.push(`signal-failed ${pid} ${signal}`);
+        stopped = true;
+        if (options.termFails === "unreadable") tableUnreadable = true;
+        else {
+          const chainPids = options.termFails === "gone" ? claudePids() : [pid];
+          rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => !chainPids.includes(row.pid) && row.pid !== 900)];
+          if (shape === "shell_backed") paneCommand = "bash"; else if (chainPids.includes(100)) dead = true;
+        }
+        return { ok: false, code: "unknown", message: "injected kill failure" } as TmuxResult;
+      }
       calls.push(`signal ${pid} ${signal}`);
       stopped = true;
       // A shim's Claude (101) that ignores signals, or a Claude that ignores them all.
@@ -303,6 +321,7 @@ function world(options: WorldOptions = {}) {
   };
 
   let versionReads = 0;
+  let replacementSwapped = false;
   const versionAsks: Array<{ executable: string; env: boolean; cwd: string | null }> = [];
   const realTarget = (path: string | null) => { const target = path ? launcherTarget(path) : null; return target ? { target, customScript: isCustomLauncherScript(target) } : null; };
   const launcherInputs: Array<{ typed?: string | null; lookedUpBy?: string }> = [];
@@ -321,19 +340,20 @@ function world(options: WorldOptions = {}) {
     },
     launcherTarget: (launcher) => (options.realLauncher ? realTarget(launcher)
       : options.launcherNow && launcher in options.launcherNow ? options.launcherNow[launcher]! : { target: launcher, customScript: false }),
-    readVersion: async (executable, env, cwd) => (versionReads++, versionAsks.push({ executable, env: !!env, cwd: cwd ?? null }), options.versionUnreadable ? null
+    readVersion: async (executable, env, cwd) => (versionReads++, (options.replacementChangedDuringRead && relaunched && executable === CLAUDE ? replacementSwapped = true : false), versionAsks.push({ executable, env: !!env, cwd: cwd ?? null }), options.versionUnreadable ? null
       : env && options.versionsInSeatEnv && executable in options.versionsInSeatEnv ? options.versionsInSeatEnv[executable]!
       : options.versions && executable in options.versions ? options.versions[executable]! : "2.1.300"),
     readEnvironment: async () => (options.seatEnv === null ? null : options.seatEnv ?? {}),
-    statFile: () => options.targetCtimeMs === null ? null
-      : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: (options.targetReplacedAtLaunch && relaunched) || (options.targetReplacedDuringRunRead && versionReads >= 2) ? 8 : 7, size: 100 },
+    statFile: (path) => options.targetCtimeMs === null ? null
+      : { ctimeMs: options.targetCtimeMs ?? Date.parse(LSTART) - 60_000, ino: replacementSwapped && path === CLAUDE ? 9
+        : (options.targetReplacedAtLaunch && relaunched) || (options.targetReplacedDuringRunRead && versionReads >= 2) ? 8 : 7, size: 100 },
     authReference: () => ({ label: authLabel, kind: "subscription_token", tokenFile: authFile }),
   };
 
   const service = new SeatLifecycleService({
     db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux,
     runtimeAdapters: { "claude-code": claude as never },
-    listProcesses: () => ((options.unreadableAfterStop || (options.unreadableUntilPaneCheck && !paneChecked)) && stopped && !relaunched ? [] : rows),
+    listProcesses: () => tableUnreadable ? [] : ((options.unreadableAfterStop || (options.unreadableUntilPaneCheck && !paneChecked)) && stopped && !relaunched ? [] : rows),
     activityOracle: { declareOccupantSwap: () => {}, getSeatState: () => null },
     claudeRestartIo: io,
     inPlaceRestartTiming: { pollMs: 1, timeoutMs: 2, sleep: async () => {} },
@@ -610,6 +630,16 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { executable: CLAUDE, value: null,
       detail: expect.stringContaining("changed after the process started") } } });
     expect(w.launchRecord()).toMatchObject({ pid: 300, version: null, versionNote: expect.stringContaining("changed after the process started") });
+  });
+
+  it("a wrapper's replacement whose file is replaced during its version read: the version read isn't credited, and stays unknown", async () => {
+    // The maintainer's round 2, item 2. The wrapper is unchanged; the Claude it selected is replaced while --version runs.
+    const WRAPPER = "/home/u/bin/claude";
+    const w = world({ launchRecord: { launcher: WRAPPER, executable: WRAPPER, version: "2.1.299" }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      versions: { [WRAPPER]: "2.1.300", [CLAUDE]: "2.1.301" }, replacementChangedDuringRead: true });
+    expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { executable: CLAUDE, value: null,
+      detail: expect.stringContaining("changed while its --version was read") } } });
+    expect(w.launchRecord()).toMatchObject({ pid: 300, version: null, versionNote: expect.stringContaining("changed while its --version was read") });
   });
 
   it("a wrapper that chooses by environment is asked in the seat's; with the seat's environment unread, its answer can't justify nothing to change", async () => {
@@ -912,6 +942,38 @@ describe("rig seat restart --keep-conversation, Claude: the stop", () => {
         expect(w.calls.filter((call) => call.startsWith("signal ")), change).toEqual([]);
         expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send ")), change).toBe(false);
         if (shape === "direct_native") expect(w.calls, change).toContain("restore remain-on-exit null");
+      }
+    });
+
+    // The maintainer's round 2, item 1: the check held and the TERM was attempted, but the command failed, so it may have
+    // reached Claude. That is never "not started" unread: the chain is read with the shared observer, the direct pane
+    // stays held until its state is known, and nothing more is sent or resumed.
+    it(`${shape}: a TERM that fails after its check, with the chain then gone: incomplete as observed, the pane kept held, nothing more sent`, async () => {
+      const w = world({ shape, termFails: "gone" });
+      const result = await planThenRun(w);
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: "incomplete", observedAfterStop: { process: "exited" },
+        message: expect.stringContaining("whether it reached the process is unknown"), recoveryCommand: RECOVERY });
+      expect(w.calls.filter((call) => call.startsWith("signal")), "one attempt, then nothing").toEqual([`signal-failed ${w.top} TERM`]);
+      expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send ")), "no resume").toBe(false);
+      if (shape === "direct_native") {
+        expect(result).toMatchObject({ paneHeld: { option: "remain-on-exit", value: "on" } });
+        expect(w.calls.some((call) => call.startsWith("restore remain-on-exit"))).toBe(false);
+      }
+    });
+
+    it(`${shape}: the same failed TERM with the chain partly running, or unreadable: native_unknown, no recovery command, the pane kept held`, async () => {
+      for (const after of ["partial", "unreadable"] as const) {
+        const w = world({ shape, shim: true, termFails: after });
+        const result = await planThenRun(w);
+        expect(result, `${after}: ${JSON.stringify(result)}`).toMatchObject({ outcome: "native_unknown",
+          observedAfterStop: { process: after === "partial" ? "partial" : "unknown" } });
+        expect(result, after).not.toHaveProperty("recoveryCommand");
+        expect(w.calls.filter((call) => call.startsWith("signal")), after).toHaveLength(1);
+        expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send ")), after).toBe(false);
+        if (shape === "direct_native") {
+          expect(result, after).toMatchObject({ paneHeld: { option: "remain-on-exit", value: "on" } });
+          expect(w.calls.some((call) => call.startsWith("restore remain-on-exit")), after).toBe(false);
+        }
       }
     });
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { exitPaneRuntime, pinTerminal, runtimeExitStep } from "../src/domain/runtime-exit.js";
+import { exitPaneRuntime, pinTerminal, runtimeExitStep, signalChecked } from "../src/domain/runtime-exit.js";
 import { codexTwoRowComposer } from "./fixtures/codex-two-row-composer.js";
 import { T, bash, claude, claudePane, codex, codexPane, timing, type Pane } from "./fixtures/runtime-exit-pane.js";
 
@@ -154,5 +154,26 @@ describe("an effect held to the pane's terminal (#3901)", () => {
     const outcome = await exitPaneRuntime(pane.tmux(), { pane: "%1", inputTarget: "%1", runtime: "claude-code", pin: null }, timing, pane.list);
     expect(pane.effects).toEqual([]);
     expect(outcome).toEqual({ state: "not_identified", detail: "Claude Code's terminal (its tmux session and server) couldn't be read, so it wasn't sent its own exit." });
+  });
+});
+
+// #3766, the maintainer's round 2, item 1: a check that refused (nothing sent) is kept apart from a signal attempted after
+// its check held, whose command failed (it may have reached the process).
+describe("signalChecked", () => {
+  const guard = (result: { ok: boolean; message?: string }) => ({
+    signalPaneRuntime: async (_target: string, _pid: number, _signal: "TERM" | "KILL", still: (pane: string) => Promise<boolean>) => {
+      if (!await still("%1")) return { ok: false, code: "process_changed", message: "nothing was signalled." } as never;
+      return (result.ok ? { ok: true } : { ok: false, code: "unknown", message: result.message }) as never;
+    },
+  });
+  it("the check refused: nothing was sent (process)", async () => {
+    expect(await signalChecked(guard({ ok: true }), "%1", 42, "TERM", undefined, async () => false)).toMatchObject({ ok: false, why: "process" });
+  });
+  it("the check held and the kill command failed: signal_unknown, with the command's message", async () => {
+    expect(await signalChecked(guard({ ok: false, message: "kill: (42): Operation not permitted." }), "%1", 42, "TERM", undefined, async () => true))
+      .toMatchObject({ ok: false, why: "signal_unknown", message: expect.stringContaining("Operation not permitted") });
+  });
+  it("the check held and the signal went: ok", async () => {
+    expect(await signalChecked(guard({ ok: true }), "%1", 42, "KILL", undefined, async () => true)).toEqual({ ok: true });
   });
 });

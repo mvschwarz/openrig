@@ -837,6 +837,9 @@ export class ClaudeInPlaceRestart {
       const rows = await read();
       return !!rows && running(rows).length === observed.chain.length;
     });
+    // A TERM attempted after its check held, then failed, may have reached Claude (or Claude had already exited): the
+    // chain is read as for any stop that didn't complete, with the pane still held, and nothing more is sent.
+    if (!term.ok && term.why === "signal_unknown") return { ok: false, signalled: true, failure: term.message };
     if (!term.ok) return { ok: false, signalled: false, failure: term.why === "process"
       ? "the pane's Claude, or the pane's own process, isn't the one the plan observed now (pid and start time, re-read at the signal)"
       : term.message };
@@ -862,6 +865,7 @@ export class ClaudeInPlaceRestart {
         return !!rows && rows.some((row) => same(row, link));
       });
       if (kill.ok) killed.push(link.pid);
+      else if (kill.why === "signal_unknown") return { ok: false, signalled: true, failure: `Claude didn't exit within ${window} of TERM, and ${kill.message}` };
       else if (kill.why !== "process") return { ok: false, signalled: true, failure: `Claude didn't exit within ${window} of TERM, and KILL wasn't sent to pid ${link.pid}: ${kill.message}` };
     }
     const after = await wait();
@@ -952,12 +956,20 @@ export class ClaudeInPlaceRestart {
       }
       let observedNote: string | null = null;
       if (launchRecord.customScript) {
-        // The Claude the script selected, as the OS names the replacement's file, unchanged since the replacement started.
+        // The Claude the script selected, as the OS names the replacement's file, unchanged since the replacement started
+        // and across its version read (the maintainer's round 2, item 2): its identity is taken once before the read, checked
+        // against the start, and again after the read. An update landing in between leaves the version unknown.
+        const before = exe && !underRuntime ? this.io.statFile(exe) : null;
         const runs = underRuntime ? "the replacement runs under its script runtime, so the OS doesn't name its Claude's file"
-          : exe ? runsUnchangedFile(exe, { executablePath: exe, startedAt: launched.startedAt }, (path) => this.io.statFile(path))
+          : exe ? runsUnchangedFile(exe, { executablePath: exe, startedAt: launched.startedAt }, () => before)
           : "the OS didn't name the replacement's file";
-        const version = runs === true ? await this.io.readVersion(exe!) : null;
-        observedNote = runs === true ? (version ? null : `${exe} --version couldn't be read`) : runs;
+        const read = runs === true ? await this.io.readVersion(exe!) : null;
+        const after = runs === true ? this.io.statFile(exe!) : null;
+        const same = !!before && !!after && before.ino === after.ino && before.size === after.size && before.ctimeMs === after.ctimeMs;
+        const version = same ? read : null;
+        observedNote = runs !== true ? runs
+          : !same ? `${exe} changed while its --version was read (an update landing then), so that version isn't credited to the replacement`
+          : read ? null : `${exe} --version couldn't be read`;
         recordLaunch(launched, observedNote ?? undefined, version);
       }
       return {

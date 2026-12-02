@@ -1150,7 +1150,9 @@ are left for the person.
 **Outcomes.** `restarted` and `nothing_to_change` exit 0. The others exit 1 and are never retried. Each gives a
 recovery command where one applies:
 - `not_started`: nothing was stopped and the original still runs, so there's no recovery command: running one beside it
-  would put a second Claude on the conversation.
+  would put a second Claude on the conversation. A signal whose check held but whose command then failed may have reached
+  Claude, so it isn't read as nothing stopped: the chain is read as after any stop that didn't complete, the pane stays
+  held, and nothing more is sent or resumed.
 - A stop that ended only part of the chain (a launcher gone, the Claude it started still running), or after which the
   chain still runs while the pane reads gone or can't be read, is `native_unknown`, with no recovery command:
   `remainingStep` names the processes still running, to stop before resuming.
