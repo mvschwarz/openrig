@@ -1,3 +1,4 @@
+import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 // #3385: an openrig-core upgrade waits while a Codex seat runs in that Codex home. Codex 0.169.0 checks a plugin hook
 // against the approvals its session started with, and a running session points its hooks at a newly installed version,
 // so `codex plugin add` under it turns its refocus and compaction hooks off until it restarts.
@@ -358,7 +359,7 @@ describe("#3385: a daemon start", () => {
     first.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'codex')")
       .run("node-1", JSON.stringify([{ category: "plugin", absolutePath: path.join(f.instance, "plugins", "openrig-core") }]));
     first.db.prepare("INSERT INTO bindings (id, node_id, tmux_session) VALUES ('binding-1', 'node-1', 'dev-impl@r')").run();
-    first.db.close();
+    await closeComposedDaemon(first);
     installed(f.codexHome, path.join(f.instance, "plugins"));
 
     // The seat's pane: a shell running the seat's Codex.
@@ -373,7 +374,7 @@ describe("#3385: a daemon start", () => {
       const waits = log.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("[openrig] codex core plugin deferred: "));
       expect(waits).toHaveLength(1);
       expect(waits[0]).toContain("Codex seats running there: dev-impl@r.");
-    } finally { second.db.close(); }
+    } finally { await closeComposedDaemon(second); }
 
     // The seat's Codex has exited and its pane is back at a shell.
     pane.kill("SIGKILL");
@@ -382,7 +383,7 @@ describe("#3385: a daemon start", () => {
     const third = await startDaemon(f, () => shell.pid!);
     try {
       expect(f.codexCalls().filter((args) => args[0] === "plugin").map((args) => args.slice(0, 2))).toEqual([["plugin", "add"]]);
-    } finally { third.db.close(); }
+    } finally { await closeComposedDaemon(third); }
   }, 120_000);
 
   it("a next-launch home change does not release the upgrade under a Codex still running in its original home", async () => {
@@ -405,13 +406,13 @@ describe("#3385: a daemon start", () => {
     await new Promise<void>((resolve, reject) => { pane.once("spawn", resolve); pane.once("error", reject); });
     expect((await readNativeProcessLaunch(pane.pid!))?.env.CODEX_HOME).toBe(f.codexHome);
     first.db.prepare("UPDATE nodes SET env_json = ? WHERE id = 'node-1'").run(JSON.stringify({ CODEX_HOME: nextHome }));
-    first.db.close();
+    await closeComposedDaemon(first);
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const second = await startDaemon(f, () => pane.pid!);
     try {
       expect(f.codexCalls().filter((args) => args[0] === "plugin")).toEqual([]);
       expect(cached(f.codexHome)).toEqual([OLDER]);
       expect(log.mock.calls.some((call) => String(call[0]).includes("Codex seats running there: dev-impl@r."))).toBe(true);
-    } finally { second.db.close(); }
+    } finally { await closeComposedDaemon(second); }
   }, 120_000);
 });
