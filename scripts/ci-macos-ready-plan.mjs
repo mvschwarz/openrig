@@ -20,7 +20,7 @@
 // Eligible reviews queue by PR and head without replacing pending runs. The live planner discards stale events,
 // reuses a completed pair of real suites, and cancels only older review runs for this PR's obsolete heads.
 
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, realpathSync } from "node:fs";
 
 export const MACOS_ENTRIES = [
   { package: "daemon", os: "macos-latest", check: "package-tests (daemon)" },
@@ -251,7 +251,7 @@ export function githubApi(repository, token, apiUrl = "https://api.github.com", 
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.filename === realpathSync(process.argv[1])) {
   const eventName = process.env.GITHUB_EVENT_NAME ?? "";
   const event = process.env.GITHUB_EVENT_PATH ? JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")) : {};
   const initial = planMacosPackageTests(eventName, event);

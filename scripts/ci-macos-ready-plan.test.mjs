@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { tempDir } from "./owned-test-fixtures.mjs";
 import path from "node:path";
@@ -106,12 +106,14 @@ test("eligible approvals queue by PR and head without replacing pending coverage
 
 test("the plan script writes the matrix and head for the workflow", (t) => {
   const dir = tempDir(t, "ci-macos-ready-plan-");
+  const planner = path.join(dir, "macOS ready plan.mjs");
+  copyFileSync(path.join(ROOT, "scripts", "ci-macos-ready-plan.mjs"), planner);
   const eventPath = path.join(dir, "event.json");
   const outputPath = path.join(dir, "output");
   for (const [event, eligible, head] of [[approval({ review: { state: "commented" } }), "false", ""], [approval({ review: { commit_id: OLDER } }), "false", ""]]) {
     writeFileSync(eventPath, JSON.stringify(event));
     writeFileSync(outputPath, "");
-    execFileSync(process.execPath, [path.join(ROOT, "scripts", "ci-macos-ready-plan.mjs")], {
+    execFileSync(process.execPath, [planner], {
       env: { PATH: process.env.PATH, GITHUB_EVENT_NAME: "pull_request_review", GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: outputPath },
       stdio: "pipe",
     });
