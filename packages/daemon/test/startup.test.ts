@@ -716,6 +716,63 @@ console.log(JSON.stringify({home:process.env.CLAUDE_CONFIG_DIR??null}));
     }
   }, 30000);
 
+  // #3766: an in-place restart runs the launch's telemetry step while the seat's Claude still runs and the stop can still be
+  // refused, so it leaves the project's shared settings and an old collector alone. An ordinary launch then cleans them.
+  it("a restart's command leaves the project's settings and old collector alone; a launch afterwards cleans them", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-restart-keeps-settings-"));
+    try {
+      const cwd = path.join(root, "repo");
+      const legacy = path.join(cwd, ".openrig", "context-collector.cjs");
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.mkdirSync(path.join(cwd, ".claude"));
+      fs.copyFileSync(path.join(import.meta.dirname, "../assets/claude-statusline-context.cjs"), legacy);
+      const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+      const original = JSON.stringify({ statusLine: { type: "command", command: managedClaudeNodeCommand("node", legacy, "/context") }, env: { KEEP: "yes" } });
+      fs.writeFileSync(settingsPath, original);
+      const rig = deps.rigRepo.createRig("restart-keeps-settings");
+      const node = deps.rigRepo.addNode(rig.id, "solo", { runtime: "claude-code", cwd });
+      const session = `solo@${rig.name}`;
+      const adapter = deps.runtimeAdapters?.["claude-code"];
+      if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+      const binding = { id: "restart-binding", nodeId: node.id, cwd, tmuxSession: session, updatedAt: "",
+        tmuxPane: null, tmuxWindow: null, cmuxWorkspace: null, cmuxSurface: null };
+      const built = await adapter.buildRestartCommand(binding, { resumeToken: "11111111-1111-4111-8111-111111111111",
+        executable: "claude", args: ["--model", "opus"], configDir: path.join(root, "account") });
+      expect(built).toMatchObject({ ok: true });
+      expect(fs.readFileSync(settingsPath, "utf8")).toBe(original);
+      expect(fs.existsSync(legacy)).toBe(true);
+
+      await expectManagedCollectorLaunch(deps, cwd, node.id, session);
+      expect(JSON.parse(fs.readFileSync(settingsPath, "utf8"))).toEqual({ env: { KEEP: "yes" } });
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  // #3766: a restart's plan reads the hook bridge selection as a preview, so it doesn't change the launch note the seat's
+  // last launch recorded; the restart's own selection does.
+  it("the restart's plan reads the hook bridge selection without changing the seat's launch note", async () => {
+    const daemon = await createDaemon({ tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
+    const { db, deps } = daemon;
+    try {
+      const rig = deps.rigRepo.createRig("restart-preview-note");
+      const node = deps.rigRepo.addNode(rig.id, "solo", { runtime: "claude-code", cwd: os.tmpdir() });
+      deps.hookBridge!.setPreference(node.id, true, null, "fixture");
+      const adapter = deps.runtimeAdapters?.["claude-code"];
+      if (!(adapter instanceof ClaudeCodeAdapter)) throw new Error("Missing Claude runtime adapter");
+      const unreadable = path.join(os.tmpdir(), `no-claude-${ulid()}`);
+      expect(await adapter.restartSelections(node.id, unreadable, { preview: true })).toMatchObject({ hookBridge: { on: false } });
+      expect(deps.hookBridge!.status(node.id, null)).not.toHaveProperty("launch");
+      await adapter.restartSelections(node.id, unreadable);
+      expect(deps.hookBridge!.status(node.id, null).launch).toContain("couldn't be read");
+    } finally {
+      daemon.eventLoopMonitor.stop(); daemon.contextMonitor.stop(); deps.seatActivityService?.stop(); db.close();
+    }
+  }, 30000);
+
   it("does not route the reduced model census through native process lineage checks", async () => {
     const cmuxFactory: CmuxTransportFactory = async () => {
       throw Object.assign(new Error("no socket"), { code: "ENOENT" });
