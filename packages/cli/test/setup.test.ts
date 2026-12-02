@@ -382,7 +382,7 @@ describe("rig setup", () => {
     expect.soft(pluginIdx).toBeGreaterThan(waitIdx);
     expect.soft(out.indexOf("offer this app's openrig plugin")).toBe(-1);
     expect.soft(out).not.toMatch(/plugin offer is the exception/);
-    expect.soft(installingAgentReminderLines().join(" ")).toMatch(/step 5 ends with the plugin offer/);
+    expect.soft(installingAgentReminderLines().join(" ")).toMatch(/after step 5's handover and wait, offer the plugin/);
   });
 
   it("ends on the installing agent's path, not the manual one, since an agent can read only setup's end (0.7.26 re-walk)", () => {

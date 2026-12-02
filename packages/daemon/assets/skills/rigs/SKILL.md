@@ -245,16 +245,18 @@ commands; if the two ever differ, this step is right.
     - **Without it:** the team's questions reach you only when I check for them, when you next message me or while I'm
       waiting in the background. With it, they arrive here on their own, even when I'm not checking (in Claude Code, for
       two hours after each turn here; an older Codex, such as 0.162.1, holds them until your next message).
-    - **It's your choice.** It's added for every session of this app on this computer, with a skill for working with the
-      team (and in Claude Code, OpenRig's MCP tools); a session that hands the team no work gives the hooks nothing to
-      read.
+    - **It's your choice.** It comes with a skill for working with the team (and in Claude Code, OpenRig's MCP tools),
+      for every session of this app on this computer, or in Claude Code wherever they choose to install it; a session
+      that hands the team no work gives the hooks nothing to read.
 
     On a yes, in their own words, help them make it active here. In Claude Code 2.1.275 or later, that's one command
-    they type in this conversation: `/plugin install openrig --marketplace <the plugin's folder>`, written out in full.
+    they type in this conversation: `/plugin install openrig --marketplace <the plugin's folder>`, written out in full,
+    from the OpenRig whose `rig` you're using (the reference says how to find it; not from `npm root -g`).
     Claude Code's own screens ask them to confirm it and where to install it, and its last line says whether it's
     active or what to do next, such as typing `/reload-plugins`. Ask them to send any message after it, then check what
-    loaded: an active plugin isn't yet a question from the team arriving. In an older Claude Code, with a space in the
-    folder's path or in an app without `/plugin`, you install it from your shell, and it's active only after they type
+    loaded: an active plugin isn't yet a question from the team arriving. In an older Claude Code, when you can't tell
+    its version, after that command answers with an error, with a space in the folder's path or in an app without
+    `/plugin`, you install it from your shell (say which way you're using), and it's active only after they type
     `/reload-plugins`, so ask for that as its own short request. In Codex, its hooks run here only after the person
     exits, resumes this conversation (`codex resume <its id>`), trusts them when Codex asks and sends any message. When
     the hooks can't find this install's `rig` or its home by themselves (OpenRig inside the project with its own home

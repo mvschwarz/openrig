@@ -18,8 +18,10 @@ before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#w
 **Asked first, or kept inside: two different answers.** "Ask before you touch anything outside my project" is an
 approval rule: ask for each write outside it, the user-prefix install included ([install-and-plugin.md](install-and-plugin.md)),
 and go on as they answer. Keeping OpenRig itself inside the project is a choice only they make, once you've said what
-it costs: Codex seats can report `rig: command not found`, and the plugin's hooks find that `rig` only through the full
-resume command. Offer the install every session finds first; if they still choose the project, install it there.
+it costs: Codex seats can report `rig: command not found`, and the plugin's hooks find that `rig` by themselves only in
+the project's own `node_modules` or as OpenRig's home records it; anywhere else (its own folder and home inside the
+project, say), the person needs the full resume command. Offer the install every session finds first; if they still
+choose the project, install it there.
 
 **If they want changes kept inside their project:** before setup or the first daemon/kernel start, name the selected
 Codex config path (`CODEX_HOME/config.toml`, default `~/.codex/config.toml`) and explain the independent writes.
@@ -35,7 +37,7 @@ or project `.codex/config.toml` doesn't redirect these writes.
 OpenRig adds nothing to it. The seat still has to run `rig` and reach the OpenRig home (`~/.openrig`, or their
 `OPENRIG_HOME`): without them it reports `rig: command not found` and can't read its task, ask a question, bring up a
 prompt or close its work. Say so before they choose, and include read access to the OpenRig home, the rig install
-(`@openrig/cli` under `npm root -g`) and the folder node runs from (`command -v node`). Keep network access on for the
+(the `@openrig/cli` package their `rig` comes from, usually under `npm root -g`) and the folder node runs from (`command -v node`). Keep network access on for the
 seat as well (the read-only sandbox never has it): `rig` talks to the OpenRig daemon on this computer, and a Codex
 sandbox without network can't reach it (seen on Linux), even with every folder listed. `rig up` and `rig up --plan`
 warn, naming what's missing, when a seat's permissions miss any of these, and the team still starts as written. After

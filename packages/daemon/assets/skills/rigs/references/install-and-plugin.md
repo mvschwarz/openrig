@@ -1,11 +1,11 @@
 # Installing OpenRig and offering the openrig plugin: the cases
 
-SKILL.md step 1 has the short version. This file has the install details and the plugin offer, app by app.
+SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. This file has the details, app by app.
 
 <!-- Moved verbatim from SKILL.md (main 261ff94a, lines 126-145, 146-217) when the skill was distilled into principles. "Step N" means SKILL.md's step N; "above" and "below" mean the same section as it stood there. -->
 
 - **Check first:** `rig --version`. If it prints a version, run `rig doctor`; when its `rig_login_shell` row warns, give
-  the person its Fix. Then go to the openrig plugin below.
+  the person its Fix. Then go on to SKILL.md step 2; the plugin is offered after its handover (below).
 - **What it needs:** macOS or Linux, Node.js 22 or 24, tmux, and Claude Code or Codex signed in. Check only what's
   missing: `node --version`, `tmux -V`, `claude auth status` or `codex login status`.
 - **A check that needs the network** (`gh auth status`, a registry or other fetch) can fail falsely in a sandbox without
@@ -45,7 +45,7 @@ SKILL.md step 1 has the short version. This file has the install details and the
   tab, finds `rig` through a login shell, which is the lookup that row checks (setup's end lists it when it warns); when
   it warns, give the person its Fix before the offer.
   Bundled, it reads as skippable, and the person can't tell what they'd lose. Before running anything, tell the person in
-  plain words what it adds, what it doesn't do, what happens without it, and that it's their choice: the skill's step 1
+  plain words what it adds, what it doesn't do, what happens without it, and that it's their choice: the skill's step 2
   ([SKILL.md](../SKILL.md)) has the words.
 
   On their yes, use the commands from "Install" in the plugin's README (`daemon/assets/plugins/openrig/README.md` in the
@@ -55,23 +55,35 @@ SKILL.md step 1 has the short version. This file has the install details and the
   say the plugin would have brought it here by itself (in Claude Code, within two hours of a turn here; in an older
   Codex, such as 0.162.1, at their next message), and that the choice is still theirs. After a second no, don't offer
   it again.
+  - **First find the plugins folder of the OpenRig you're using:** the `daemon/assets/plugins` folder of the
+    `@openrig/cli` package that supplies the `rig` you run, wherever it was installed (globally, under another prefix
+    or inside the project). Not `npm root -g`: that's npm's global folder now, which needn't hold this install. Usually:
+    `node -p 'require("path").resolve(require("fs").realpathSync(process.argv[1]), "../../daemon/assets/plugins")' "$(command -v rig)"`
+    For a `rig` that isn't on `PATH`, such as one inside the project, put its path in place of `$(command -v rig)`.
+    Check that the folder it prints has `openrig/.claude-plugin/marketplace.json`. If it doesn't, your `rig` is a
+    wrapper script or a version manager's shim: find the `@openrig/cli/dist/bin-wrapper.js` it runs (a wrapper script
+    names it) and use that path instead. Write the folder out in full where the commands below say `<plugins>`, and
+    don't install another copy to fit the path.
   - **Claude Code 2.1.275 or later** (`claude --version`): on their yes, give them one command to type in this
-    conversation, with the plugin's folder written out in full (what
-    `echo "$(npm root -g)/@openrig/cli/daemon/assets/plugins/openrig"` prints):
-    `/plugin install openrig --marketplace <that folder>`. You can't run it for them. Say what its screens ask, and
-    leave each choice to them:
+    conversation, with the folder written out in full: `/plugin install openrig --marketplace <plugins>/openrig`. You
+    can't run it for them. Say what its screens ask, and leave each choice to them:
     - it shows the folder and asks to add it as a marketplace (`y` adds it);
-    - it shows the plugin and asks where to install it: "Install for you" adds it to every session of this app, and
-      the project and local choices add it for this repository only;
+    - it shows the plugin and asks where to install it: "Install for you" adds it to every session of this app on
+      this computer, project adds it for everyone who works in this repository (through its shared settings), and
+      local adds it for them in this repository only;
     - it may show the plugin's "OpenRig seat" option: that's the seat for its MCP tools, which this route leaves
       empty, so they can choose Save as it is.
 
     Its last line is the result, such as "Installed openrig. Plugin is now active.", or what to do next: if it says to
     run `/reload-plugins`, ask for that as its own short request. A no or a cancel installs nothing. The command doesn't
     start a turn for you, so ask them to send any message once it's done, such as "done", then check (below).
-  - **An older Claude Code, a space in the folder's path, or an app without `/plugin`** (in a session the command
-    can't take a path with spaces, and quoting doesn't change that): on their yes, run the two commands yourself:
-    `claude plugin marketplace add "$(npm root -g)/@openrig/cli/daemon/assets/plugins/openrig"`, then
+    If you can't tell the version (`claude --version` reports the `claude` on your `PATH`, which needn't be the app
+    you're in), or the command's result is an error rather than a result (an older Claude Code that doesn't know
+    `--marketplace`, say), use the shell install below, and tell the person which way you're using.
+  - **An older Claude Code, a version you can't tell, a native command that answered with an error, a space in the
+    folder's path, or an app without `/plugin`** (in a session the command can't take a path with spaces, and quoting
+    doesn't change that): on their yes, run the two commands yourself:
+    `claude plugin marketplace add "<plugins>/openrig"`, then
     `claude plugin install openrig@openrig-app`. If your app refuses that run (Claude Code's auto mode can refuse a
     plugin install), tell them what it refused, and ask them to type the same two commands with `!` in front. It
     reports one option not yet set: that's the seat for the MCP tools,
@@ -86,11 +98,13 @@ SKILL.md step 1 has the short version. This file has the install details and the
     there, tell the person it's on.
   - **If they aren't there:** when your tool search says the `plugin:openrig:openrig` server failed to connect, the
     plugin did load, so don't ask again: say its tools didn't start, and check that `rig` resolves (above). Otherwise
-    say plainly that the plugin isn't active yet, so the team's questions won't come in by themselves, and ask once more
-    for the missing step, the same way. If it's still not active after that, say so and check at each turn (step 2).
+    say plainly that the plugin isn't active yet, so the team's questions won't come in by themselves. If what's missing
+    is the reload or their message, ask for it once more, the same way; after a native command that answered with an
+    error, use the shell install instead of asking for the command again. If it's still not active after that, say so
+    and check at each turn (SKILL.md step 2).
   - **Active means the plugin loaded,** not that a question from the team has arrived: keep the wait running while
     work is open (SKILL.md step 2).
-  - **Codex:** `codex plugin marketplace add "$(npm root -g)/@openrig/cli/daemon/assets/plugins/openrig-codex"`, then
+  - **Codex:** `codex plugin marketplace add "<plugins>/openrig-codex"`, then
     `codex plugin add openrig@openrig-app`. If Codex says `openrig-app` is already added from a different source (an
     earlier install from the `openrig` folder), run `codex plugin marketplace remove openrig-app`, then both again.
     Codex runs hooks outside its sandbox, so it asks the person to trust the plugin's two hooks (session start and end)

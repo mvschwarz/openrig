@@ -901,7 +901,7 @@ export function goldenPathNextSteps(): string[] {
  * line and the permission menu, because an agent may read only the end of setup's output (`rig setup | tail -40`). */
 export function installingAgentReminderLines(): string[] {
   return [
-    "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one; step 5 ends with the plugin offer.",
+    "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one; after step 5's handover and wait, offer the plugin.",
     "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }
