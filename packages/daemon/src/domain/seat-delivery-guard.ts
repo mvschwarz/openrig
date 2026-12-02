@@ -559,11 +559,13 @@ export class SeatDeliveryGuard {
     let input = await read();
     // A pane left in a tmux mode (copy mode, after a person scrolled back) shows no input to read, and that's no sign of a
     // draft. deliver() leaves every mode before it types (#331); leave it here first, the same way, so the input is read
-    // as it is (#4272). Not while a writable client is active: the person may still be scrolling, and the paste boundary
-    // would hold on that same activity, so leaving would only lose their place. A mode that can't be left still reads
+    // as it is (#4272). Before a paste, not while a writable client is active: the person may still be scrolling, and the
+    // paste boundary would hold on that same activity, so leaving would only lose their place. At the Enter step for this
+    // lease's own paste, leaving completes the delivery, and the Enter still needs the input to hold exactly that text, so
+    // the mode is left there regardless; otherwise the paste would be stranded. A mode that can't be left still reads
     // unknown and holds, as before.
     if (input?.state === "unknown" && input.unknownReason === "pane_in_mode" && this.leaveMode) {
-      await this.assertClientsQuiet(target);
+      if (!(submit && lease.staged)) await this.assertClientsQuiet(target);
       await this.leaveMode(target).catch(() => undefined);
       input = await read();
     }

@@ -1721,6 +1721,23 @@ describe("#4272: a pane left in tmux copy mode", () => {
     expect(f.submissions).toEqual([]);
   });
 
+  // A person scrolling into copy mode between OpenRig's paste and its Enter: leaving the mode completes that delivery,
+  // so it's left whatever the activity reads, and the paste is submitted once rather than stranded as a "draft".
+  it.each([
+    ["recent", async () => Date.now() - 1000],
+    ["unreadable", async (): Promise<number | null> => { throw new Error("PRIVATE_DETAIL command timed out"); }],
+  ] as const)("submits OpenRig's own paste when copy mode starts between its paste and Enter (activity %s)", async (_label, activity) => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
+    await f.enable();
+    const mode = inCopyMode(f);
+    mode.inMode = false;
+    vi.spyOn(f.tmux, "lastClientActivity").mockImplementation(async () => Date.now() - 120_000);
+    f.hooks.paste = async () => { mode.inMode = true; vi.mocked(f.tmux.lastClientActivity).mockImplementation(activity); };
+    expect(await f.send("copy-after-paste", "Wake timer fired.", { openrigNotice: true, verify: false })).toMatchObject({ ok: true });
+    expect(mode).toEqual({ inMode: false, left: 1 });
+    expect(f.submissions).toEqual(["Wake timer fired."]);
+  });
+
   it("keeps copy mode when the clients' activity can't be read: held as unreadable, as at the paste", async () => {
     const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
     await f.enable();
