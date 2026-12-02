@@ -10,6 +10,7 @@ import { entryListenEndpoints, listenerPortHeld, listenerTally, ownPidNamespace,
 import { readOpenRigEnv, OPENRIG_HOME } from "./openrig-compat.js";
 import { makeOperatorDeliveryEngine } from "./domain/gateway/operator-delivery-engine.js";
 import { resolveDaemonDbPath } from "./daemon-db-path.js";
+import { daemonEntryArguments } from "./daemon-entry-arguments.js";
 import { createGuestActivityApp } from "./server.js";
 import { createDaemon } from "./startup.js";
 import { removeParentSessionEnv } from "./domain/parent-session-env.js";
@@ -609,7 +610,15 @@ const isDirectRun =
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
-if (isDirectRun) {
+// The entry takes no arguments: a help or version request is answered, and any other argument refused, before the
+// daemon starts or its database opens.
+const entryAnswer = isDirectRun ? daemonEntryArguments(process.argv.slice(2)) : null;
+
+if (entryAnswer) {
+  if (entryAnswer.stdout) process.stdout.write(entryAnswer.stdout);
+  if (entryAnswer.stderr) process.stderr.write(entryAnswer.stderr);
+  process.exitCode = entryAnswer.exitCode;
+} else if (isDirectRun) {
   // Before anything spawns: the tmux server this daemon starts passes its
   // environment to every seat, so drop the launching session's identity.
   const removed = removeParentSessionEnv(process.env);
