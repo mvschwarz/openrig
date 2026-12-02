@@ -18,8 +18,8 @@ before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#w
 **Asked first, or kept inside: two different answers.** "Ask before you touch anything outside my project" is an
 approval rule: ask for each write outside it, the user-prefix install included ([install-and-plugin.md](install-and-plugin.md)),
 and go on as they answer. Keeping OpenRig itself inside the project is a choice only they make, once you've said what
-it costs: Codex seats can report `rig: command not found`, and the plugin's hooks find that `rig` by themselves only in
-the project's own `node_modules` or as OpenRig's home records it; anywhere else (its own folder and home inside the
+it costs: Codex seats can report `rig: command not found`, and the plugin's hooks find that `rig` by themselves only on
+the app's or its login shell's `PATH`, in the project's own `node_modules` or as OpenRig's home records it; anywhere else (its own folder and home inside the
 project, say), the person needs the full resume command. Offer the install every session finds first; if they still
 choose the project, install it there.
 

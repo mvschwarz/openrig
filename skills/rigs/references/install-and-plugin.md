@@ -48,22 +48,19 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   plain words what it adds, what it doesn't do, what happens without it, and that it's their choice: the skill's step 2
   ([SKILL.md](../SKILL.md)) has the words.
 
-  On their yes, use the commands from "Install" in the plugin's README (`daemon/assets/plugins/openrig/README.md` in the
-  installed `@openrig/cli` package), which has the details. This route uses the `rig` CLI, so leave out the README's
+  On their yes, use the commands below, with `<plugins>` from this install. The plugin's README
+  (`<plugins>/openrig/README.md`) has more detail, but its `$(npm root -g)` path fits only an npm global install. This route uses the `rig` CLI, so leave out the README's
   seat setting and `codex mcp add`: they're for the plugin's MCP tools. On no, install nothing. Offer it once more,
   only when the team's first question reaches the person through your own check, once their answer to it is recorded:
   say the plugin would have brought it here by itself (in Claude Code, within two hours of a turn here; in an older
   Codex, such as 0.162.1, at their next message), and that the choice is still theirs. After a second no, don't offer
   it again.
-  - **First find the plugins folder of the OpenRig you're using:** the `daemon/assets/plugins` folder of the
-    `@openrig/cli` package that supplies the `rig` you run, wherever it was installed (globally, under another prefix
-    or inside the project). Not `npm root -g`: that's npm's global folder now, which needn't hold this install. Usually:
-    `node -p 'require("path").resolve(require("fs").realpathSync(process.argv[1]), "../../daemon/assets/plugins")' "$(command -v rig)"`
-    For a `rig` that isn't on `PATH`, such as one inside the project, put its path in place of `$(command -v rig)`.
-    Check that the folder it prints has `openrig/.claude-plugin/marketplace.json`. If it doesn't, your `rig` is a
-    wrapper script or a version manager's shim: find the `@openrig/cli/dist/bin-wrapper.js` it runs (a wrapper script
-    names it) and use that path instead. Write the folder out in full where the commands below say `<plugins>`, and
-    don't install another copy to fit the path.
+  - **First find the plugins folder of the OpenRig you're using:** the `rig doctor` you ran in step 1 names it. Its
+    `daemon_dist` row says "Daemon dist found at `<folder>`", and the plugins folder is `<folder>/assets/plugins`: the
+    package behind the `rig` that ran it, wherever it was installed (for a project's own `rig`, run `doctor` through
+    that `rig`). Not `npm root -g`: that's npm's global folder now, which needn't hold this install. Check that the
+    folder has `openrig/.claude-plugin/marketplace.json`, write it out in full where the commands below say
+    `<plugins>`, and don't install another copy to fit the path.
   - **Claude Code 2.1.275 or later** (`claude --version`): on their yes, give them one command to type in this
     conversation, with the folder written out in full: `/plugin install openrig --marketplace <plugins>/openrig`. You
     can't run it for them. Say what its screens ask, and leave each choice to them:

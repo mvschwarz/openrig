@@ -251,7 +251,7 @@ commands; if the two ever differ, this step is right.
 
     On a yes, in their own words, help them make it active here. In Claude Code 2.1.275 or later, that's one command
     they type in this conversation: `/plugin install openrig --marketplace <the plugin's folder>`, written out in full,
-    from the OpenRig whose `rig` you're using (the reference says how to find it; not from `npm root -g`).
+    from the OpenRig whose `rig` you're using (its `rig doctor` names it; not `npm root -g`).
     Claude Code's own screens ask them to confirm it and where to install it, and its last line says whether it's
     active or what to do next, such as typing `/reload-plugins`. Ask them to send any message after it, then check what
     loaded: an active plugin isn't yet a question from the team arriving. In an older Claude Code, when you can't tell
