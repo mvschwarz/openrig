@@ -248,6 +248,13 @@ describe("box opacity is a CLASS invariant, not a draw-order artifact (pm kickba
     };
   }
 
+  it("keeps a delegating root ahead of its collaborators in the pod", async () => {
+    const { layoutGraph } = await import("../src/topology/layout.js");
+    const graph = crossingGraph();
+    graph.edges.push({ id: "e4", source: "nC", target: "nA", label: "collaborates_with" });
+    expect(layoutGraph(graph, 140).placed.map(({ node }) => node.id)).toEqual(["nA", "nB", "nC"]);
+  });
+
   it("an edge corridor crossing an intermediate box never paints inside it — hatchet AND braille", async () => {
     const { renderGraphStyle } = await import("../src/topology/render-graph.js");
     for (const style of ["hatchet", "braille", "braille-fallback"] as const) {
