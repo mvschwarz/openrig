@@ -255,7 +255,8 @@ commands; if the two ever differ, this step is right.
     older Codex, such as 0.162.1, holds them until the person's next message). Otherwise say what's true, such as that
     you'll check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
   - **Then offer the openrig plugin, as its own question,** unless this app already has it (`openrig@openrig-app`; the
-    team plugin `openrig-core` that a Codex team adds to their Codex config isn't it), at one point: once you've
+    team plugin `openrig-core` that a Codex team adds to their Codex config isn't it; a setup they limited isn't a no to
+    hearing about it: [references/writes-and-scope.md](references/writes-and-scope.md)), at one point: once you've
     relayed the person's answers to the operator's first questions (they arrive soon after the handover: the team, its
     launch, a commit author), or, if its first reply asks them nothing, once you've passed that reply on and told
     them what happens next. Not before: right after the handover, don't mention the plugin, even as an item in a list

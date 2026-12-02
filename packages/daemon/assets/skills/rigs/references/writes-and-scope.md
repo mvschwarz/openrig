@@ -36,6 +36,23 @@ these writes; an explicit project-only request doesn't cover them. If they decli
 remove the writes afterwards as a substitute for consent. Explain that setup has no project-only mode. A git worktree
 or project `.codex/config.toml` doesn't redirect these writes.
 
+**The optional conversation plugin after a setup they limited:** a limited setup they approved (a Codex config diff with
+no plugin or hook entries, say) is neither a yes to the optional openrig plugin for this conversation nor a no to hearing
+about it. At the offer's point (SKILL.md step 2), make it once, as its own choice, and say:
+- when the team's questions reach them without it: while your wait runs, or when you read the queue in a turn. In Codex
+  nothing wakes you between turns, so a question the team sends while they're away waits until they next write;
+- what it would write, in the actual file. In Codex, `CODEX_HOME/config.toml` (default `~/.codex/config.toml`) gains the
+  `openrig-app` marketplace and the `openrig@openrig-app` entry, and Codex asks them to trust its two hooks. In Claude
+  Code, its install adds it at the scope they pick on Claude Code's screen. It isn't the team's `openrig-core` plugin
+  (above), and turning the team's hooks off doesn't stop these writes.
+
+A yes that already covered these same writes counts. An explicit no to this plugin or these writes stays a no: say once
+what it means for delivery, and don't ask again. If they keep their setup, read the queue in your turns and keep the
+wait, and say that nothing wakes this conversation between turns; don't enable the plugin, change the team's hooks
+setting, their home or their login, or answer Codex's hook trust for them. If they choose it, use the install and resume
+steps in [install-and-plugin.md](install-and-plugin.md), and report it active separately from a question actually
+arriving through it.
+
 **A seat limited to the project still needs OpenRig:** if the person wants the team's own access limited (for Codex, a
 `filesystem` list in place of the default, not `:minimal` alone), each seat sees only what that list names, and
 OpenRig adds nothing to it. The seat still has to run `rig` and reach the OpenRig home (`~/.openrig`, or their
