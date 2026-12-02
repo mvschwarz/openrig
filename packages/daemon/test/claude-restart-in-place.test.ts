@@ -1053,6 +1053,10 @@ describe("rig seat restart --keep-conversation, Claude: the stop", () => {
       expect(result, JSON.stringify(result)).toMatchObject({ outcome: "incomplete", observedAfterStop: { pane: "present", process: "exited" }, recoveryCommand: RECOVERY });
       expect(w.calls.filter((call) => call.startsWith("signal"))).toEqual([`signal-failed ${w.top} TERM`]);
       expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send "))).toBe(false);
+      if (shape === "direct_native") {
+        expect(result).toMatchObject({ paneHeld: { option: "remain-on-exit", value: "on" } });
+        expect(w.calls.some((call) => call.startsWith("restore remain-on-exit"))).toBe(false);
+      }
     });
 
     it(`${shape}: a failed TERM, then a mix of live and zombie links: partial, native_unknown, no recovery command`, async () => {

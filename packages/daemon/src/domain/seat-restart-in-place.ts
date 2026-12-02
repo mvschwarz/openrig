@@ -1378,8 +1378,8 @@ export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenS
 /** #3766, shared by both in-place restarters: the seat after a stop that didn't complete. The pane by id; the process
  *  chain by pid and start time: running while every link still runs, exited once none does, partial between (a launcher
  *  can exit and leave the runtime it started). A link read in state `Z` (exited, not yet reaped) doesn't run, as in the
- *  restart's own wait and native lineage; a row with no state read keeps counting. An empty or failed process read is
- *  unknown. */
+ *  restart's own wait and native lineage; a row with no state read (macOS's ps read carries none; Linux /proc does) keeps
+ *  counting. An empty or failed process read is unknown. */
 export async function observeAfterStop(tmux: Pick<InPlaceRestartTmux, "listPanes">, listProcesses: () => NativeProcessRow[] | Promise<NativeProcessRow[]>,
   sessionName: string, pane: string, links: Array<{ pid: number; startedAt?: string | null }>):
   Promise<{ pane: "present" | "gone" | "unknown"; process: "running" | "partial" | "exited" | "unknown"; alive: number[] }> {
