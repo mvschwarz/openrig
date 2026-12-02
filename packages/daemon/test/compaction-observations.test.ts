@@ -232,6 +232,26 @@ describe("observed compactions (#4219)", () => {
       .toMatchObject({ observedAt: Date.parse("2026-04-24T12:20:00.000Z") });
   });
 
+  it("a seat with no session token of its own: another seat's id is still foreign, an unmatched id unresolved", () => {
+    db.prepare("UPDATE sessions SET resume_type = NULL, resume_token = NULL WHERE node_id = ?").run(nodeId);
+    otherSeat("theirs");
+    hook("SessionStart", "compact", T0, "g1", "theirs");
+    hook("SessionStart", "compact", "2026-04-24T12:10:00.000Z", "g1", "nobody");
+    expect(read().occupants[0]).toMatchObject({ count: 0, foreignCount: 1, unresolvedCount: 1 });
+    expect(store.findCompactSessionStart({ sessionName, sinceMs: Date.parse("2026-04-24T11:59:00.000Z"), generation: "g1" }))
+      .toMatchObject({ observedAt: Date.parse("2026-04-24T12:10:00.000Z") }); // the foreign one is skipped, the unresolved one accepted
+  });
+
+  it("an own report is not dropped because an unresolved one from another session came first at the same moment; an identical replay still makes one reading", () => {
+    ctx.persist(nodeId, sample(90000, "2026-04-24T11:59:00.000Z"));
+    hook("SessionStart", "compact", T0, "g1", "unmatched"); // unresolved, first
+    hook("SessionStart", "compact", T0, "g1", "own-session");
+    const own = read().occupants[0].observations.find((o: any) => o.provenance === "own");
+    expect(own.tokensBefore).toBe(90000);
+    hook("SessionStart", "compact", T0, "g1", "own-session"); // a replay
+    expect(db.prepare("SELECT COUNT(*) AS n FROM compaction_readings WHERE node_id = ?").get(nodeId)).toEqual({ n: 2 });
+  });
+
   it("the pairing lookups use the (node, source, time) index, not a scan of the readings", () => {
     const plan = (sql: string, ...args: unknown[]) => (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args) as Array<{ detail: string }>).map((r) => r.detail).join(" | ");
     const settle = plan(`SELECT id, generation, tokens_after FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'

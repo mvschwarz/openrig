@@ -184,15 +184,14 @@ export class AgentActivityStore {
 
   /** #4219: who a SessionStart(compact) report came from, by the session id the seat has stored. "own": the id is one of the
    *  seat's own Claude sessions (any row, so a late predecessor report still matches). "foreign": the id is another seat's
-   *  recorded session, positive evidence of another session. An id that matches no row of this seat is "unknown": the seat's
+   *  recorded session, positive evidence of another session (checked even when this seat has no token yet). An id that matches no row of this seat is "unknown": the seat's
    *  own session may have been replaced in place, and a helper in the same directory can overwrite the stored id (a
-   *  separate defect), so nothing is inferred. No id, or no session rows: "unknown". */
+   *  separate defect), so nothing is inferred. No id: "unknown". */
   private compactReportOwnership(nodeId: string, hookSessionId: string | null | undefined): "own" | "foreign" | "unknown" {
     const hook = typeof hookSessionId === "string" ? hookSessionId.trim() : "";
     if (!hook) return "unknown";
     const rows = this.db.prepare("SELECT resume_token FROM sessions WHERE node_id = ? AND resume_type = 'claude_id' AND resume_token IS NOT NULL AND resume_token <> ''")
       .all(nodeId) as Array<{ resume_token: string }>;
-    if (!rows.length) return "unknown";
     if (rows.some((r) => r.resume_token.trim() === hook)) return "own";
     return this.db.prepare("SELECT 1 FROM sessions WHERE node_id <> ? AND resume_type = 'claude_id' AND resume_token = ? LIMIT 1").get(nodeId, hook) ? "foreign" : "unknown";
   }
@@ -272,7 +271,7 @@ export class AgentActivityStore {
     // #4219: the readings around a compaction the seat's session reported (the event is the record; the count is derived).
     // A report from a session known to be another seat's is not this seat's compaction.
     if (compactReport && ownership !== "foreign") {
-      recordClaudeCompactionReading(this.db, { nodeId: session.node_id, eventSeq: event.seq, generation, observedAt: eventAt }, sampledAt);
+      recordClaudeCompactionReading(this.db, { nodeId: session.node_id, eventSeq: event.seq, generation, observedAt: eventAt, hookSessionId: activity.hookSessionId }, sampledAt);
     }
 
     return { ok: true, activity, event };

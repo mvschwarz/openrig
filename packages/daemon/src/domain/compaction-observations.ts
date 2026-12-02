@@ -86,13 +86,17 @@ const safeCount = (n: unknown): number | null => (typeof n === "number" && Numbe
 /** Claude: the readings for one accepted SessionStart(compact) event, keyed to its `seq`. `tokensBefore` is the last
  *  context reading the daemon held from before the report and after the node's previous compaction, and only from the same known occupant: a reading with no
  *  generation, or a report with none, is not shown to be the same occupant, so the reading stays unknown. A replay of
- *  the same report (same generation and time) keeps the first one's readings. Never throws: the readings are secondary
+ *  the same report (same generation, time and session) keeps the first one's readings. Never throws: the readings are secondary
  *  to the hook they ride on. */
-export function recordClaudeCompactionReading(db: Database, input: { nodeId: string; eventSeq: number; generation: string | null; observedAt: string }, recordedAt: string): void {
+export function recordClaudeCompactionReading(db: Database, input: { nodeId: string; eventSeq: number; generation: string | null; observedAt: string; hookSessionId?: string | null }, recordedAt: string): void {
   try {
     if (!hasTable(db) || !Number.isSafeInteger(input.eventSeq)) return;
-    if (db.prepare("SELECT 1 FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact' AND generation IS ? AND observed_at = ?")
-      .get(input.nodeId, input.generation, input.observedAt)) return;
+    // A replay is the same generation, time and session id (the key the observations use); a report from another session at
+    // that moment keeps its own reading. Reports with no id share the empty id.
+    if (db.prepare(`SELECT 1 FROM compaction_readings r JOIN events e ON e.seq = r.event_seq
+      WHERE r.node_id = ? AND r.source = 'claude_session_start_compact' AND r.generation IS ? AND r.observed_at = ?
+        AND COALESCE(json_extract(e.payload, '$.activity.hookSessionId'), '') = ?`)
+      .get(input.nodeId, input.generation, input.observedAt, input.hookSessionId ?? "")) return;
     let before: number | null = null, windowTokens: number | null = null;
     const row = db.prepare("SELECT availability, current_usage, sampled_at, occupant_generation, context_window_size FROM context_usage WHERE node_id = ?")
       .get(input.nodeId) as { availability: string; current_usage: string | null; sampled_at: string | null; occupant_generation: string | null; context_window_size: number | null } | undefined;
