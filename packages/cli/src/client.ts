@@ -26,7 +26,7 @@ export function operatorAuthHeaders(bearer?: string): Record<string, string> {
 /** The header carrying the caller's seat identity, derived ONCE at the transport chokepoint. */
 export const SENDER_IDENTITY_HEADER = "X-OpenRig-Session";
 
-/** The caller's occupant generation (its seat env), read only by a runtime switch's own checks. */
+/** The caller's occupant generation from its managed seat environment. */
 export const OCCUPANT_GENERATION_HEADER = "X-OpenRig-Occupant-Generation";
 
 /**
