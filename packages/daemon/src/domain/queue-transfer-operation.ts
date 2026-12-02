@@ -7,6 +7,7 @@ export type TransferActor = {
   readonly actorSession: string;
   readonly identityProvenance?: string | null;
   readonly identityPrincipal?: string | null;
+  readonly writerRuntime?: string;
 };
 
 export class QueueTransferOperationError extends Error {

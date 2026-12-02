@@ -112,6 +112,21 @@ it("shows imported actions and transitions as history but not as local receipts 
   expect(actions.findOperation("qitem-a", "source-op")).toBeNull();
 });
 
+it("preserves optional writer runtimes in both live and archived v2 history", () => {
+  const input = stage("done", false, `
+    INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session, writer_runtime)
+    VALUES (50, 'qitem-a', '2', 'done', 'a@old', 'codex');
+    INSERT INTO queue_transitions_archive (transition_id, qitem_id, ts, state, actor_session, archived_at, writer_runtime)
+    VALUES (48, 'qitem-a', '1a', 'pending', 'a@old', '3', NULL),
+           (49, 'qitem-a', '1b', 'in-progress', 'a@old', '3', 'claude-code');
+  `);
+  service.activate(input);
+  const imported = new QueueTransitionLog(db).listForQitem("qitem-a").filter(row => row.importedFrom);
+  expect(imported.map(row => row.writerRuntime)).toEqual([undefined, "claude-code", "codex"]);
+  expect(imported[0]).not.toHaveProperty("writerRuntime");
+  expect(imported.every(row => row.actorSession === "a@old")).toBe(true);
+});
+
 it.each([false, true])("keeps source timer evidence as history without a local timer (fired=%s)", fired => {
   const input = stage("blocked", false, `INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session)
     VALUES (50, 'qitem-a', '1', 'blocked', 'a@old'), (51, 'qitem-a', '2', 'blocked', 'a@old');
