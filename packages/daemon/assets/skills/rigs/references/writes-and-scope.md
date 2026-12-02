@@ -15,6 +15,12 @@ seats run with an operational default: Codex with `-s danger-full-access -a neve
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
 before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)).
 
+**Asked first, or kept inside: two different answers.** "Ask before you touch anything outside my project" is an
+approval rule: ask for each write outside it, the user-prefix install included ([install-and-plugin.md](install-and-plugin.md)),
+and go on as they answer. Keeping OpenRig itself inside the project is a choice only they make, once you've said what
+it costs: Codex seats can report `rig: command not found`, and the plugin's hooks find that `rig` only through the full
+resume command. Offer the install every session finds first; if they still choose the project, install it there.
+
 **If they want changes kept inside their project:** before setup or the first daemon/kernel start, name the selected
 Codex config path (`CODEX_HOME/config.toml`, default `~/.codex/config.toml`) and explain the independent writes.
 Setup adds `~/.tmux.conf`; Codex seat startup adds workspace trust and any declared config fragments, including MCP,
