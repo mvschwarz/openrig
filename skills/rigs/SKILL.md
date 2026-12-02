@@ -37,8 +37,9 @@ subagent, even while an install step waits on their answer.
 5. Then offer the openrig plugin, unless this app already has it (step 2). If any other question to the person is open
    (registering, the OpenRig window, a commit author, the operator's first questions), ask or relay it first and wait
    for the reply; then offer the plugin in your next message, alone, never in a list or a plan they approve. It's due
-   once their answers to the operator's first questions are relayed or, if it asks none, once the wait is running, and
-   it doesn't hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it
+   once their answers to the operator's first questions are relayed or, if its first reply asks them nothing, once
+   you've passed that reply on: never right after the handover, and never as an item in a list of what's left. It
+   doesn't hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it
    active; they can type it while you work. After a yes, until it's installed or they say not now, end each message to
    them with that command, relays included, so the team's prompts don't push it off their screen. In Codex, ask the
    offer in your reply and end your turn: not with a question tool, and not as the approval of an install command.
@@ -250,8 +251,9 @@ commands; if the two ever differ, this step is right.
     you'll check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
   - **Then offer the openrig plugin, as its own question,** unless this app already has it, at one point: once you've
     relayed the person's answers to the operator's first questions (they arrive soon after the handover: the team, its
-    launch, a commit author), or, if it asks none, once the wait is running and you've told the person what happens
-    next. Ask any earlier setup question that's still open (registering, the OpenRig window) before then, or drop it.
+    launch, a commit author), or, if its first reply asks them nothing, once you've passed that reply on and told
+    them what happens next. Not before: right after the handover, don't mention the plugin, even as an item in a list
+    of what's left. Ask any earlier setup question that's still open (registering, the OpenRig window) before then, or drop it.
     If another question to the person is open at that point, ask or relay it, wait for the reply, and offer the plugin
     in your next message. Make the offer in a message of its own with no other choice in it. Never
     make it an item in a list of things to approve: in a list it reads as one more approval, and the person can't weigh

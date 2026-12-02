@@ -116,6 +116,42 @@ describe("a verified queue update keeps the write's park advisory", () => {
   });
 });
 
+describe("a conversation's close of a question prints the plugin offer's cue first, on stderr", () => {
+  // A front-door conversation: it handed its goal over naming itself as the return route.
+  const CONVERSATION = "conversation-5d1e8a2c9b30@team";
+  const CUE = "The rigs skill you're following for this person makes its optional openrig plugin offer here (its step 2). If this app doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; in Codex, ask in your reply and end your turn. After a yes, until it's installed or they say not now, end each message to them with its install command.";
+  async function question(): Promise<string> {
+    await repo.create({ sourceSession: CONVERSATION, destinationSession: "dev-y@rig", summary: "Goal", body: "Add word counts",
+      returnRoute: CONVERSATION, returnRouteBasis: "caller", nudge: false });
+    const asked = await repo.create({ sourceSession: "dev-y@rig", destinationSession: CONVERSATION, summary: "Launch?",
+      body: "Should I launch the team?", nudge: false });
+    vi.stubEnv("OPENRIG_SESSION_NAME", CONVERSATION);
+    expect((await runCli(["claim", asked.qitemId])).exit).toBeFalsy();
+    return asked.qitemId;
+  }
+  const close = (id: string) => ["update", id, "--state", "done", "--closure-reason", "no-follow-on", "--resolution", "yes, launch it"];
+
+  it("in text: on stderr, and not in the receipt a filter reads", async () => {
+    for (const compact of ["true", "false"]) {
+      vi.stubEnv("OPENRIG_OUTPUT_COMPACT", compact);
+      const id = await question();
+      const { out, err, exit } = await runCli(close(id));
+      expect(exit, err).toBeFalsy();
+      expect(err.split("\n")).toContain(CUE);
+      expect(out).not.toContain("openrig plugin");
+    }
+  });
+
+  it("with --json: on stderr, and kept in the receipt's advisories", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "true");
+    const id = await question();
+    const { out, err, exit } = await runCli([...close(id), "--json"]);
+    expect(exit, err).toBeFalsy();
+    expect(err.split("\n")).toContain(CUE);
+    expect((JSON.parse(out) as { advisories?: unknown }).advisories).toContainEqual(expect.objectContaining({ code: "conversation_answer_recorded", message: CUE }));
+  });
+});
+
 describe("a verified note on another seat's open row keeps the write's note advisory", () => {
   const OWNER = "dev-y@rig";
   async function ownedRow(): Promise<string> {

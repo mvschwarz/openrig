@@ -825,6 +825,12 @@ async function printWriteResult(client: DaemonClient, json: boolean, body: unkno
 }
 
 // Recovery belongs to the selected daemon's reply; never infer a host from an ID.
+/** The daemon's plugin-offer cue on a conversation's close of a question (`conversation_answer_recorded`). */
+function isPluginOfferCue(value: unknown): value is { code: string; message: string } {
+  return typeof value === "object" && value !== null && (value as { code?: unknown }).code === "conversation_answer_recorded"
+    && typeof (value as { message?: unknown }).message === "string";
+}
+
 async function printQueueItemResult(
   client: DaemonClient,
   qitemId: string,
@@ -2061,7 +2067,12 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // naming the registry entry, which send --host and create --host resolve as this update did (a learned self-id
           // routes queue verbs only; send reads the registry alone).
           const advisories = (res.data as { advisories?: unknown } | null)?.advisories;
-          const row = Array.isArray(advisories) ? noteAdvisoriesForHost({ ...verified.row, advisories }, target.entry ?? target.remote) : verified.row;
+          // The plugin offer's cue prints first, on stderr, where a filtered read of the receipt (grep, head or tail on its
+          // stdout) still shows it. Only --json keeps it in the receipt's advisories as well.
+          const cue = Array.isArray(advisories) ? advisories.find(isPluginOfferCue) : undefined;
+          if (cue) console.error(cue.message);
+          const kept = cue && !opts.json ? (advisories as unknown[]).filter((advisory) => advisory !== cue) : advisories;
+          const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...verified.row, advisories: kept }, target.entry ?? target.remote) : verified.row;
           await printQueueItemResult(target.client, qitemId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
           return;
         }
