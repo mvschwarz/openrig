@@ -377,6 +377,19 @@ export function queueRoutes(): Hono {
   /** A summary or evidence ref the update asked for but the stored row doesn't carry (a blank one, which isn't stored
    *  because it would erase what the row has, or one the repository couldn't write): read from the stored row, so the
    *  caller is told whatever the reason. */
+  /** A person's own conversation closed a question addressed to it with their words: the point where the rigs skill
+   *  makes the openrig plugin offer, if it hasn't been made. Agents reliably read this output, and setup's printed
+   *  reminder may never have been shown. */
+  function conversationAnswerAdvisory(repo: QueueRepository, item: QueueItem, actorSession: string, resolution: unknown) {
+    if (item.state !== "done" || typeof resolution !== "string" || !resolution.trim() || item.destinationSession !== actorSession
+      || item.sourceSession === actorSession || !(repo.isIssuedConversation(actorSession) || repo.isSelfRoutedConversation(actorSession))) return null;
+    return {
+      code: "conversation_answer_recorded",
+      qitemId: item.qitemId,
+      message: "If you haven't offered the openrig plugin in this conversation yet, offer it now, in a message of its own, "
+        + "before relaying anything new.",
+    };
+  }
   function unstoredAdvisories(body: { summary?: unknown; evidenceRef?: unknown }, item: QueueItem) {
     return ([["summary", "summary", "summary_not_stored"], ["evidenceRef", "evidence ref", "evidence_ref_not_stored"]] as const)
       .flatMap(([field, name, code]) => {
@@ -1394,7 +1407,8 @@ export function queueRoutes(): Hono {
       });
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
       const advisories = [body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
-        noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item)]
+        noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item),
+        conversationAnswerAdvisory(getRepo(c), item, actorSession, body.resolution)]
         .filter((advisory) => advisory !== null);
       const lateAnswer = getRepo(c).lateAnswerStatus(item);
       return c.json({ ...item, ...(lateAnswer ? { lateAnswer } : {}), ...(advisories.length > 0 ? { advisories } : {}) });
