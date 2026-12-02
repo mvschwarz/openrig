@@ -202,6 +202,20 @@ describe("typed answers on an ask with several questions (#3556)", () => {
     });
   }
 
+  it("words with no question named on a complete set close it as a whole reply that carries the recorded answers", async () => {
+    const f = fixture();
+    const qitemId = await f.ask();
+    f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes" });
+    f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "today" });
+    expect((await f.answer({ qitemId, decision: "Actually Monday" })).status).toBe(200);
+    expect(f.repo.getById(qitemId)).toMatchObject({ state: "done", humanAnswers: { ship: "yes", when: "today" } });
+    const [reply] = f.replies(qitemId);
+    expect(reply?.body).toContain("Actually Monday");
+    expect(reply?.body).toContain("Earlier answers: ");
+    // No question was left to hold the words, so the reply doesn't say one does.
+    expect(reply?.body).not.toContain("holds these words");
+  });
+
   it("two different messages from the same person for the same unknown question each go back (#3556)", async () => {
     const f = fixture();
     const qitemId = await f.ask();

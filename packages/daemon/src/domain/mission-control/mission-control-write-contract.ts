@@ -801,7 +801,7 @@ export class MissionControlWriteContract {
           "verb=answer needs a choice (questionId and optionId) or the person's words (decision)", { verb: input.verb });
       }
       const earlier = formatHumanAnswers(questions, ask.humanAnswers ?? {});
-      reply = `${words}\n\n---\n${earlier.length ? `Earlier answers: ${earlier.join("; ")}\n` : ""}In reply to: ${input.qitemId}${questions.length ? " (its humanAnswers field holds these words under its first unanswered question)" : ""}`;
+      reply = `${words}\n\n---\n${earlier.length ? `Earlier answers: ${earlier.join("; ")}\n` : ""}In reply to: ${input.qitemId}${unansweredQuestions(questions, ask.humanAnswers ?? {}).length ? " (its humanAnswers field holds these words under its first unanswered question)" : ""}`;
     }
     // The asker reads who answered, and whose ask it was: never the asked person when someone else answered.
     const forAsked = ask.destinationSession !== input.actorSession ? ask.destinationSession : null;

@@ -213,6 +213,22 @@ it("closes with Send and close even after the same words went back unplaced with
   expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done", closureReason: "relayed-answer" });
 });
 
+it("sends a Send and close that comes too late back unplaced once, however often it's retried (#3556)", async () => {
+  const f = await fixture(true, true);
+  expect((await f.relay({ questionId: "first" })).status).toBe(200);
+  expect((await f.correct({ decision: "Drop it.", closeAsk: true })).status).toBe(200);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done" });
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  const late = await f.correct({ decision: "Actually, ship the first part.", closeAsk: true });
+  expect(await late.json()).toMatchObject({ answer: { outcome: "recorded", unplaced: true } });
+  vi.setSystemTime(new Date("2026-02-03T04:05:08Z"));
+  const retry = await f.correct({ decision: "Actually, ship the first part.", closeAsk: true });
+  expect(await retry.json()).toMatchObject({ answer: { outcome: "recorded", unplaced: true } });
+  const unplaced = f.history().filter(answer => "kind" in answer && answer.kind === "unplaced-reply");
+  expect(unplaced).toEqual([expect.objectContaining({ text: "Actually, ship the first part." })]);
+  expect(f.repo.list({ limit: 50 }).filter(item => item.replyTo === f.ask.qitemId)).toHaveLength(2);
+});
+
 it("shows an unplaced direct reply receipt as ambiguous on a claimed ask", async () => {
   const f = await fixture(true);
   const { qitemId } = f.ask;
