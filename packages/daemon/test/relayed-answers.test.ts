@@ -208,6 +208,20 @@ it("keeps the actual person's earlier click in the history when the first relay 
   ]);
 });
 
+it("keeps the person's earlier typed answer, with its last words, in the history when the first relay is written (#3556)", async () => {
+  const f = await fixture(true);
+  const by = "another-reader@external";
+  f.repo.recordHumanAnswer({ qitemId: f.ask.qitemId, actorSession: by, primaryUser: true, questionId: "first", optionId: "", text: "Maybe" });
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  f.repo.recordHumanAnswer({ qitemId: f.ask.qitemId, actorSession: by, primaryUser: true, questionId: "first", optionId: "", text: "Yes, after review" });
+  vi.setSystemTime(new Date("2026-02-03T04:05:08Z"));
+  expect((await f.relay({ questionId: "second" })).status).toBe(200);
+  expect(f.history()).toEqual([
+    expect.objectContaining({ kind: "direct-answer", questionId: "first", text: "Yes, after review", by, at: "2026-02-03T04:05:07.000Z" }),
+    expect.objectContaining({ kind: "relayed-answer", questionId: "second", recordedBy: relaySeat }),
+  ]);
+});
+
 it("replays the final direct answer without accepting a different closed submission", async () => {
   const f = await fixture(true);
   expect((await f.relay({ questionId: "first" })).status).toBe(200);

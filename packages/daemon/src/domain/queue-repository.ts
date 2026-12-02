@@ -3249,9 +3249,20 @@ export class QueueRepository {
             `human-answer-recorded: ${JSON.stringify({ questionId: q.id, optionId: o.id })}`,
             { kind: "direct-answer" as const, questionId: q.id, optionId: o.id, text: o.label },
           ] as const)));
-          journal = { ...journal, directAnswers: this.transitionLog.listForQitem(ask.qitemId).flatMap(transition => {
-            const choice = choices.get(transition.transitionNote ?? "");
-            return choice ? [{ ...choice, by: transition.actorSession, at: transition.ts }] : [];
+          // Typed partial answers (#3556) keep their words on the ask, and their transition says who typed them and when.
+          // Only a question's last typed transition matches the words the ask still holds.
+          const typedNote = (questionId: string) => `human-answer-recorded: ${JSON.stringify({ questionId, typed: true })}`;
+          const typedAnswers = new Map<string, Omit<DirectAnswer, "by" | "at">>(questions.flatMap(q => {
+            const answer = direct[q.id];
+            return answer && typeof answer === "object"
+              ? [[typedNote(q.id), { kind: "direct-answer" as const, questionId: q.id, text: answer.text, placement: answer.placement }] as const] : [];
+          }));
+          const transitions = this.transitionLog.listForQitem(ask.qitemId);
+          journal = { ...journal, directAnswers: transitions.flatMap((transition, index) => {
+            const note = transition.transitionNote ?? "";
+            const answer = choices.get(note)
+              ?? (transitions.slice(index + 1).some(later => later.transitionNote === note) ? undefined : typedAnswers.get(note));
+            return answer ? [{ ...answer, by: transition.actorSession, at: transition.ts }] : [];
           }) };
         }
         journal = { ...journal, relays: [...journal.relays, { kind: "relayed-answer", by: relay.attributedTo, at,

@@ -1,7 +1,7 @@
 // Route-level (#3556): the real Mission Control route and write contract on a migrated SQLite. A person's typed words on an
 // ask with several questions answer one question, the one they name or else the first unanswered one, and the ask stays
 // open until every question has an answer, or until the person closes the whole ask. A one-question ask is as before.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
 import { migrate } from "../src/db/migrate.js";
@@ -30,7 +30,8 @@ function fixture() {
   const bus = new EventBus(db);
   const repo = new QueueRepository(db, bus, { validateRig: () => true, loadHumanRegistry: () => registry,
     transport: { send: async () => ({ ok: true, verified: true, sent: true }) } });
-  const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: new MissionControlActionLog(db) });
+  const log = new MissionControlActionLog(db);
+  const contract = new MissionControlWriteContract({ db, eventBus: bus, queueRepo: repo, actionLog: log });
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("queueRepo" as never, repo as never); c.set("eventBus" as never, bus as never);
@@ -47,7 +48,7 @@ function fixture() {
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   };
   const replies = (qitemId: string) => repo.list({ limit: 50 }).filter((item) => item.replyTo === qitemId);
-  return { repo, bus, ask, answer, replies };
+  return { repo, bus, log, ask, answer, replies };
 }
 
 describe("typed answers on an ask with several questions (#3556)", () => {
@@ -173,5 +174,21 @@ describe("typed answers on an ask with several questions (#3556)", () => {
     expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending" });
     expect(f.repo.getById(qitemId)?.humanAnswers ?? {}).toEqual({});
     expect(f.replies(qitemId)).toEqual([]);
+  });
+
+  it("typed words whose audit fails are not kept, so a retry answers the same question, not the next", async () => {
+    const f = fixture();
+    const qitemId = await f.ask();
+    const expectedRevision = f.repo.decisionRevision(f.repo.getById(qitemId)!);
+    const original = f.log.record.bind(f.log);
+    vi.spyOn(f.log, "record").mockImplementationOnce(() => { throw new Error("fixture audit failure"); }).mockImplementation(original);
+    const body = { qitemId, decision: "Yes, but quietly", expectedRevision, auditNotes: { operationId: "op-typed-audit" } };
+    expect((await f.answer(body)).status).toBeGreaterThanOrEqual(500);
+    expect(f.repo.getById(qitemId)?.humanAnswers ?? {}).toEqual({});
+    const retry = await f.answer(body);
+    expect(retry.status).toBe(200);
+    expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending",
+      humanAnswers: { ship: { kind: "typed-reply", text: "Yes, but quietly", placement: "explicit" } } });
+    expect(f.repo.getById(qitemId)?.humanAnswers).not.toHaveProperty("when");
   });
 });

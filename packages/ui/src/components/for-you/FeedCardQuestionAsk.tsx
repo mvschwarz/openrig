@@ -217,6 +217,9 @@ export function FeedCardQuestionAsk({
   );
   const [ownWordsOpen, setOwnWordsOpen] = useState(false);
   const [ownWordsText, setOwnWordsText] = useState("");
+  // The question the draft was started for (#3556), and the notice shown when it was answered while the person typed.
+  const [draftFor, setDraftFor] = useState<string | null>(null);
+  const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [lastOutcome, setLastOutcome] = useState<SavedOutcome | null>(() => cached?.lastOutcome ?? null);
   const [actionError, setActionError] = useState<ActionErrorSummary | null>(() => cached?.settled?.error ?? null);
   const [revisionLoadFailed, setRevisionLoadFailed] = useState(false);
@@ -369,6 +372,16 @@ export function FeedCardQuestionAsk({
     const trimmed = ownWordsText.trim();
     if (!trimmed) return;
     const firstOpen = questions.find((q) => ownAnswer(mergedAnswers, q.id) === undefined);
+    // Words go to the question they were typed for. If that one was answered meanwhile (here or elsewhere), send nothing
+    // and say so; the next Send goes to the question now first open.
+    const boundTo = draftFor ?? firstOpen?.id ?? null;
+    if (questions.length > 1 && firstOpen && boundTo !== firstOpen.id) {
+      const was = questions.find((q) => q.id === boundTo)?.question ?? "The question you were answering";
+      setDraftFor(firstOpen.id);
+      setDraftNotice(`“${was}” was answered while you were typing, so nothing was sent. Check your words: Send now answers “${firstOpen.question}”.`);
+      return;
+    }
+    setDraftNotice(null);
     submitAnswer(
       "words",
       `${closeAsk ? "close" : "words"}:${firstOpen?.id ?? ""}:${trimmed}:${effectiveRevision ?? "none"}`,
@@ -379,6 +392,7 @@ export function FeedCardQuestionAsk({
       () => {
         setOwnWordsOpen(false);
         setOwnWordsText("");
+        setDraftFor(null);
       },
     );
   }
@@ -510,7 +524,9 @@ export function FeedCardQuestionAsk({
           const unknown = !code || (typeof typedErr.status === "number" && typedErr.status >= 500);
           const errSummary: ActionErrorSummary = { code, message: typedErr.message, source, unknown };
           setActionError(errSummary);
-          if (code === "qitem_already_terminal" || code === "decision_revision_changed" || (code === "answer_not_closed" && source !== "words")) {
+          // answer_not_closed refreshes whatever was sent: typed words that completed the set are recorded on the row (#3556),
+          // and words that would have closed the whole ask aren't, which the server's row shows either way.
+          if (code === "qitem_already_terminal" || code === "decision_revision_changed" || code === "answer_not_closed") {
             void refreshQueueRow({ code, details, errSummary });
           }
         },
@@ -630,9 +646,11 @@ export function FeedCardQuestionAsk({
     ? "Outcome unknown — couldn't confirm whether your answer went through."
     : actionError?.code === "answer_not_closed" && actionError?.source !== "words"
       ? "Your choices are recorded."
-      : actionError?.source === "words"
-        ? "Not recorded or sent. Your text is still here."
-        : "Answer not recorded.";
+      : actionError?.code === "answer_not_closed" && allAnswered
+        ? "Your answers are recorded."
+        : actionError?.source === "words"
+          ? "Not recorded or sent. Your text is still here."
+          : "Answer not recorded.";
 
   return (
     <div data-testid={`feed-card-questions-${cardId}`} className="w-full space-y-3">
@@ -739,7 +757,11 @@ export function FeedCardQuestionAsk({
               rows={3}
               value={ownWordsText}
               disabled={controlsDisabled}
-              onChange={(e) => setOwnWordsText(e.target.value)}
+              onChange={(e) => {
+                setOwnWordsText(e.target.value);
+                if (!e.target.value.trim()) setDraftFor(null);
+                else if (draftFor === null) setDraftFor(openQuestions[0]?.id ?? null);
+              }}
               placeholder="Answer in your own words..."
               className="w-full px-2 py-1.5 bg-surface-container-lowest border border-outline font-body text-[12px] text-on-surface focus:outline-none focus:border-primary disabled:opacity-50"
             />
@@ -748,6 +770,11 @@ export function FeedCardQuestionAsk({
                 ? `Send answers “${openQuestions[0]?.question}” only; this request stays open until every question has an answer. Send and close answers it and closes the request now, with ${openQuestions.length - 1} question${openQuestions.length === 2 ? "" : "s"} unanswered.`
                 : "Sends now and closes this request."}
             </p>
+            {draftNotice ? (
+              <p data-testid={`feed-card-own-words-moved-${cardId}`} role="status" className="font-body text-[11px] leading-relaxed text-on-surface break-words">
+                {draftNotice}
+              </p>
+            ) : null}
             <div className="flex flex-col min-[360px]:flex-row min-[360px]:justify-end gap-1.5">
               <button
                 type="button"

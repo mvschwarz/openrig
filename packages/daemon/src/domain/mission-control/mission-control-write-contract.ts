@@ -742,14 +742,18 @@ export class MissionControlWriteContract {
       if (keptBefore.actorSession !== input.actorSession) this.keptByAnother(input, keptBefore.actorSession, primaryUser);
       reply = keptBefore.words;
     } else if (chose) {
-      // A partial app choice has no asynchronous return seam: choice + immutable receipt + audit + events commit
-      // under the same envelope. An injected audit failure rolls back the choice too.
+      // A partial app choice, or partial typed words, has no asynchronous return seam: the answer + immutable receipt + audit
+      // + events commit under the same envelope. An injected audit failure rolls back the answer too, so a retry of typed
+      // words with no question named can't land them on the next question.
       const target = typed && input.questionId === undefined ? unansweredQuestions(questions, ask.humanAnswers ?? {})[0]?.id ?? "" : input.questionId ?? "";
-      if (input.appSubmission && unansweredQuestions(questions, { ...(ask.humanAnswers ?? {}), [target]: input.optionId ?? "" }).length > 0) {
+      if ((input.appSubmission || typed) && unansweredQuestions(questions, { ...(ask.humanAnswers ?? {}), [target]: input.optionId ?? "" }).length > 0) {
         return this.eventBus.withNotifyEnvelope(register => {
-          input.appSubmission!.verify();
+          input.appSubmission?.verify();
           const recorded = this.queueRepo.recordHumanAnswer(pick);
-          if (recorded.status !== "recorded") throw new MissionControlWriteContractError("answer_not_recorded", `The answer wasn't recorded: ${recorded.reason}.`);
+          if (recorded.status !== "recorded") {
+            throw new MissionControlWriteContractError("answer_not_recorded", `The answer wasn't recorded: ${recorded.reason}.`,
+              { qitemId: input.qitemId, reason: recorded.reason });
+          }
           const [just] = formatHumanAnswers(recorded.questions.filter(q => q.id === recorded.questionId), recorded.answers);
           return this.recordAnswer(input, before, just ?? `answered ${recorded.questionId}`, {
             outcome: "recorded", unanswered: unansweredQuestions(recorded.questions, recorded.answers).map(q => q.question),
@@ -757,7 +761,7 @@ export class MissionControlWriteContract {
         });
       }
       // Only an app submission verifies, checkpoints and commits under one transaction and envelope; the ordinary
-      // path records directly, so the queue notifies after its own commit, as before.
+      // path (a click, or words that complete the set) records directly, so the queue notifies after its own commit, as before.
       const recorded = input.appSubmission
         ? this.eventBus.withNotifyEnvelope(this.db.transaction(() => {
           input.appSubmission!.verify();
