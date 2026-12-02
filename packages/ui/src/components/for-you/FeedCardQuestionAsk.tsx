@@ -460,10 +460,12 @@ export function FeedCardQuestionAsk({
             );
           }
           let updatedAnswers = mergedAnswers;
+          // Words that went back to the asker unplaced (a reply row, nothing recorded) changed no answer (#3556).
+          const wentBackUnplaced = result.answer?.outcome === "recorded" && typeof result.createdQitemId === "string";
           if (closed?.humanAnswers) {
             updatedAnswers = normalizeHumanAnswers(closed.humanAnswers);
             setLocalAnswers(updatedAnswers);
-          } else {
+          } else if (!wentBackUnplaced) {
             updatedAnswers = applyOptimistic();
           }
           if (result.answer?.outcome !== "answered" && closedState && TERMINAL_STATES.has(closedState)) {

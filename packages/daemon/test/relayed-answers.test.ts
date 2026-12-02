@@ -173,6 +173,44 @@ it("returns an unplaced app reply verbatim without settling an ambiguous questio
   for (const question of ["first: first", "second: second", "third: third"]) expect(body).toContain(question);
 });
 
+it("closes an ask that has a relay with Send and close, keeping the relay and its attribution, and a retry sends nothing twice (#3556)", async () => {
+  const f = await fixture(true, true);
+  expect((await f.relay({ questionId: "first" })).status).toBe(200);
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  const words = "Drop it; we're not shipping this quarter.";
+  const res = await f.correct({ decision: words, closeAsk: true });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ answer: { outcome: "answered", unanswered: [] } });
+  const ask = f.repo.getById(f.ask.qitemId);
+  expect(ask).toMatchObject({ state: "done", closureReason: "relayed-answer" });
+  const returns = () => f.repo.list({ limit: 50 }).filter(item => item.replyTo === f.ask.qitemId);
+  expect(returns()).toHaveLength(1);
+  const body = returns()[0]?.body ?? "";
+  expect(body).toContain(`Whole reply from ${person}, closing the ask with 2 questions unanswered (second, third):\n${words}`);
+  expect(body).toContain(`RELAYED answer attributed to ${person}; recorded by ${relaySeat}`);
+  expect(f.history()).toEqual([
+    expect.objectContaining({ kind: "relayed-answer", questionId: "first", by: person, recordedBy: relaySeat }),
+    expect.objectContaining({ kind: "direct-answer", questionId: null, text: words, by: person }),
+  ]);
+  // The same close again: the ask stays closed, and nothing more goes back.
+  const retry = await f.correct({ decision: words, closeAsk: true });
+  expect(retry.status).toBe(200);
+  expect(returns()).toHaveLength(1);
+  expect(f.history()).toHaveLength(2);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done", closureReason: "relayed-answer" });
+});
+
+it("closes with Send and close even after the same words went back unplaced without closing (#3556)", async () => {
+  const f = await fixture(true, true);
+  expect((await f.relay({ questionId: "first" })).status).toBe(200);
+  const words = "None of these; let's talk.";
+  expect((await f.correct({ decision: words })).status).toBe(200);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "pending" });
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  expect((await f.correct({ decision: words, closeAsk: true })).status).toBe(200);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done", closureReason: "relayed-answer" });
+});
+
 it("shows an unplaced direct reply receipt as ambiguous on a claimed ask", async () => {
   const f = await fixture(true);
   const { qitemId } = f.ask;

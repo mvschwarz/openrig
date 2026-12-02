@@ -612,6 +612,29 @@ describe("For You — answering an ask's structured questions (#2407 / #2612)", 
     });
   });
 
+  it("shows words that went back unplaced without putting them under a question (#3556)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: RequestInfo | URL) => {
+        if (String(url).includes("/api/queue/q-ask-1")) return jsonResponse(makeQueueItem());
+        return jsonResponse({
+          actionId: "a-unplaced", verb: "answer", qitemId: "q-ask-1", decisionRevision: "rev-2",
+          closedQitem: { qitemId: "q-ask-1", state: "pending", humanAnswers: null },
+          createdQitemId: "q-unplaced-1", notifyAttempted: false, notifyResult: null, auditedAt: "2026-11-06T00:03:00Z",
+          answer: { outcome: "recorded", unanswered: TWO_QUESTIONS.map((q) => q.question),
+            message: "Not placed on a question: The ask has no question \"channel\". Your words went to lead@demo as q-unplaced-1 without changing any answer." },
+        });
+      }),
+    );
+    const view = renderWithQuery(<FeedCard card={makeQuestionCard()} queueItem={makeQueueItem()} />);
+    fireEvent.click(view.getByTestId("feed-card-own-words-toggle-queue-attention-q-ask-1"));
+    fireEvent.change(view.getByTestId("feed-card-own-words-input-queue-attention-q-ask-1"), { target: { value: "Ship whatever is ready" } });
+    fireEvent.click(view.getByTestId("feed-card-own-words-send-queue-attention-q-ask-1"));
+    await waitFor(() => expect(view.getByTestId("feed-card-questions-queue-attention-q-ask-1").textContent).toContain("Not placed on a question"));
+    expect(view.getByTestId("feed-card-option-channel-stable").getAttribute("data-selected")).not.toBe("true");
+    expect(view.getByTestId("feed-card-questions-queue-attention-q-ask-1").textContent).not.toContain("Ship whatever is ready");
+  });
+
   it("refreshes the queue row on qitem_already_terminal and shows actual non-answered state (e.g. dropped) without offering to resend", async () => {
     let mode: "withState" | "noStateFailedRefetch" = "withState";
     vi.stubGlobal(

@@ -151,30 +151,56 @@ describe("typed answers on an ask with several questions (#3556)", () => {
     expect(events[0]).toMatchObject({ qitemId, questionId: "when", answered: 2, questions: 2, complete: true });
   });
 
-  it("words for a question of a set that is already complete change nothing", () => {
-    const f = fixture();
-    return f.ask().then((qitemId) => {
-      // Recorded straight on the queue, so the complete set is still pending (as after a return that didn't finish).
-      f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes" });
-      f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "today" });
-      const seq = f.bus.maxSeq();
-      const result = f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "", text: "Actually Monday" });
-      expect(result).toMatchObject({ status: "recorded", complete: true, answers: { ship: "yes", when: "today" } });
-      expect(f.repo.getById(qitemId)?.humanAnswers).toEqual({ ship: "yes", when: "today" });
-      expect(f.bus.maxSeq()).toBe(seq);
-    });
-  });
-
-  it("words for a question the ask doesn't have are refused, and nothing is recorded or sent", async () => {
+  it("different words for a question of a complete set go back unplaced, and the same words again are a retry (#3556)", async () => {
     const f = fixture();
     const qitemId = await f.ask();
-    const res = await f.answer({ qitemId, questionId: "budget", decision: "Ten thousand" });
-    expect(res.status).toBeGreaterThanOrEqual(400);
-    expect(JSON.stringify(res.body)).toContain("unknown-question");
-    expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending" });
-    expect(f.repo.getById(qitemId)?.humanAnswers ?? {}).toEqual({});
-    expect(f.replies(qitemId)).toEqual([]);
+    // Recorded straight on the queue, so the complete set is still pending (as after a return that didn't finish).
+    f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes" });
+    f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "", text: "Today" });
+    expect(f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "", text: "Actually Monday" }))
+      .toEqual({ status: "not-applicable", reason: "set-complete" });
+    // The same words for the same question are the person's own retry: the recorded set, as before.
+    expect(f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "", text: "Today" }))
+      .toMatchObject({ status: "recorded", complete: true });
+
+    const res = await f.answer({ qitemId, questionId: "when", decision: "Actually Monday" });
+    expect(res.status).toBe(200);
+    expect(JSON.stringify(res.body)).toContain("Not placed on a question");
+    expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending",
+      humanAnswers: { ship: "yes", when: { kind: "typed-reply", text: "Today" } } });
+    const sent = f.replies(qitemId);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ destinationSession: ASKER, tags: expect.arrayContaining(["human-reply-unplaced"]) });
+    expect(sent[0]?.body).toContain("Selected question: when.");
+    expect(sent[0]?.body).toMatch(/Actually Monday$/);
+    // Sent again unchanged: no second delivery.
+    expect((await f.answer({ qitemId, questionId: "when", decision: "Actually Monday" })).status).toBe(200);
+    expect(f.replies(qitemId)).toHaveLength(1);
   });
+
+  for (const words of ["Ten thousand", "no", "Yes, if legal signs off by Friday"]) {
+    it(`words naming a question the ask doesn't have go back whole and unplaced, changing no answer: ${JSON.stringify(words)} (#3556)`, async () => {
+      const f = fixture();
+      const qitemId = await f.ask();
+      const res = await f.answer({ qitemId, questionId: "budget", decision: words });
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ answer: { outcome: "recorded", unanswered: ["Ship it?", "When?"],
+        message: expect.stringContaining("Not placed on a question: The ask has no question \"budget\".") } });
+      expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending" });
+      expect(f.repo.getById(qitemId)?.humanAnswers ?? {}).toEqual({});
+      const sent = f.replies(qitemId);
+      expect(sent).toHaveLength(1);
+      // From whoever the answer is recorded as (here the person at the terminal), as the ask's return would be.
+      expect(sent[0]).toMatchObject({ destinationSession: ASKER, summary: "Direct reply (not placed): Ship and when" });
+      expect(sent[0]?.body).toContain(`Direct reply from ${sent[0]?.sourceSession} on ${qitemId}; no answer was changed.`);
+      expect(sent[0]?.body).toContain("Selected question: budget.");
+      expect(sent[0]?.body).toContain("Open questions: ship: Ship it?; when: When?");
+      expect(sent[0]?.body.endsWith(`\n\n${words}`)).toBe(true);
+      // An identical retry, even as a new operation, sends nothing twice.
+      expect((await f.answer({ qitemId, questionId: "budget", decision: words })).status).toBe(200);
+      expect(f.replies(qitemId)).toHaveLength(1);
+    });
+  }
 
   it("typed words whose audit fails are not kept, so a retry answers the same question, not the next", async () => {
     const f = fixture();

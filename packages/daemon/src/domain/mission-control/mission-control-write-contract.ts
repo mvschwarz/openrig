@@ -154,6 +154,9 @@ interface WriteContractDeps {
   now?: () => Date;
 }
 
+/** Why typed words couldn't go under a question; such words go back to the asker unplaced (#3556). */
+const UNPLACED_WORDS = new Set(["unknown-question", "no-unanswered-question", "set-complete"]);
+
 export class MissionControlWriteContract {
   private readonly db: Database.Database;
   private readonly eventBus: EventBus;
@@ -653,7 +656,8 @@ export class MissionControlWriteContract {
           input.appSubmission?.verify();
           const receipt = this.queueRepo.writeRelayedAnswer({ qitemId: ask.qitemId, actorSession: input.actorSession,
             identityProvenance: input.identityProvenance ?? undefined, nudge: input.notify,
-            direct: { questionId: input.questionId, optionId: input.optionId, text: input.decision, primaryUser } },
+            direct: { questionId: input.questionId, optionId: input.optionId, text: input.decision, primaryUser,
+              ...(input.closeAsk ? { closeAsk: true } : {}) } },
           { register, afterCommit: wake => { afterCommit.push(wake); } });
           input.appSubmission?.checkpoint(receipt.item);
           return this.recordAnswer(input, before, input.decision ?? input.optionId ?? "", {
@@ -747,10 +751,11 @@ export class MissionControlWriteContract {
       // words with no question named can't land them on the next question.
       const target = typed && input.questionId === undefined ? unansweredQuestions(questions, ask.humanAnswers ?? {})[0]?.id ?? "" : input.questionId ?? "";
       if ((input.appSubmission || typed) && unansweredQuestions(questions, { ...(ask.humanAnswers ?? {}), [target]: input.optionId ?? "" }).length > 0) {
-        return this.eventBus.withNotifyEnvelope(register => {
+        return this.withWakesAfterCommit((register, afterCommit) => {
           input.appSubmission?.verify();
           const recorded = this.queueRepo.recordHumanAnswer(pick);
           if (recorded.status !== "recorded") {
+            if (typed && UNPLACED_WORDS.has(recorded.reason)) return this.returnUnplacedWords(input, before, ask, words, recorded.reason, register, afterCommit);
             throw new MissionControlWriteContractError("answer_not_recorded", `The answer wasn't recorded: ${recorded.reason}.`,
               { qitemId: input.qitemId, reason: recorded.reason });
           }
@@ -770,6 +775,10 @@ export class MissionControlWriteContract {
           return result;
         }))
         : this.queueRepo.recordHumanAnswer(pick);
+      if (recorded.status !== "recorded" && typed && UNPLACED_WORDS.has(recorded.reason)) {
+        const reason = recorded.reason;
+        return this.withWakesAfterCommit((register, afterCommit) => this.returnUnplacedWords(input, before, ask, words, reason, register, afterCommit));
+      }
       if (recorded.status !== "recorded") {
         throw new MissionControlWriteContractError("answer_not_recorded", `The answer wasn't recorded: ${recorded.reason}.`,
           { qitemId: input.qitemId, reason: recorded.reason });
@@ -887,6 +896,34 @@ export class MissionControlWriteContract {
     throw new MissionControlWriteContractError("qitem_already_terminal",
       `${other.sourceSession} already answered qitem ${input.qitemId}; their answer went to ${other.destinationSession} as ${other.qitemId}. ${input.actorSession}'s answer wasn't recorded or sent.`,
       { qitemId: input.qitemId, answeredBy: other.sourceSession, replyQitemId: other.qitemId });
+  }
+
+  /** Run a write under one notify envelope, then the wakes it staged for after the commit. */
+  private withWakesAfterCommit<T>(write: (register: NotifyRegister, afterCommit: (wake: () => void) => void) => T): T {
+    const wakes: Array<() => void> = [];
+    const result = this.eventBus.withNotifyEnvelope(register => write(register, wake => { wakes.push(wake); }));
+    for (const wake of wakes) wake();
+    return result;
+  }
+
+  /**
+   * Typed words no question of the ask can take (#3556) go back to the asker whole, as an unplaced reply that changes no
+   * answer, with the audit under the same envelope. The person is told they weren't placed, and why.
+   */
+  private returnUnplacedWords(input: MissionControlActionInput, before: Record<string, unknown>, ask: QueueItem, words: string,
+    reason: string, register: NotifyRegister, afterCommit: (wake: () => void) => void): MissionControlActionResult {
+    const why = reason === "unknown-question" ? `The ask has no question ${JSON.stringify(input.questionId)}.`
+      : reason === "set-complete" ? "Every question already has an answer, not yet returned, and these words differ from it."
+      : "No question was left unanswered to take them.";
+    const returned = this.queueRepo.returnUnplacedReply({ qitemId: input.qitemId, actorSession: input.actorSession,
+      questionId: input.questionId ?? null, text: words, why, nudge: input.notify,
+      identityProvenance: input.identityProvenance ?? undefined }, { register, afterCommit });
+    const after = this.queueRepo.getById(input.qitemId);
+    return this.recordAnswer(input, before, words, {
+      outcome: "recorded",
+      unanswered: after?.state === "pending" ? unansweredQuestions(after.humanQuestions ?? [], after.humanAnswers ?? {}).map(q => q.question) : [],
+      message: `Not placed on a question: ${why} Your words went to ${ask.sourceSession} as ${returned.qitemId} without changing any answer.`,
+    }, returned.qitemId, undefined, register);
   }
 
   /** Close a pending ask (when requested) and record its audit row and event in one atomic transaction. */

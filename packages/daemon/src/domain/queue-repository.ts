@@ -3207,8 +3207,10 @@ export class QueueRepository {
       const relayedQuestions = () => questions.filter(q => journal.relays.some(answer => answer.questionId === q.id));
       const openQuestions = () => unansweredQuestions(questions.filter(q => !journal.relays.some(r => r.questionId === q.id)), direct);
       const unanswered = () => ask.state === "pending" ? openQuestions().map(q => q.id) : [];
+      // Send and close (#3556): the person's own words close the whole ask, whatever is still open. The relays stay in history.
+      let closedByWords: { text: string; open: string[] } | null = null;
       const receipt = (replyQitemId = journal.returnId, disposition?: "corrected" | "unplaced"): RelayedAnswerReceipt => ({
-        item: this.getByIdOrThrow(input.qitemId), replyQitemId: fenced ? null : replyQitemId, unanswered: unanswered(),
+        item: this.getByIdOrThrow(input.qitemId), replyQitemId: fenced ? null : replyQitemId, unanswered: closedByWords ? [] : unanswered(),
         ...(fenced ? { historyOnly: true } : disposition ? { [disposition]: true } : {}),
       });
       const at = new Date().toISOString();
@@ -3273,13 +3275,15 @@ export class QueueRepository {
           || (!input.direct.primaryUser && !this.answersAsk(ask, input.actorSession))) refuse("Only a direct human answer can correct a relay.");
         const text = input.direct.text ?? option?.label ?? "";
         if (!text.trim()) refuse("Supply the direct answer's words or option.");
-        const { eventId, optionId, attachments, recovering } = input.direct;
+        const { eventId, optionId, attachments, recovering, closeAsk } = input.direct;
+        const closing = closeAsk === true && optionId === undefined && !recovering && questions.length > 0;
         const history = [...journal.corrections, ...(journal.directAnswers ?? []), ...(journal.unplacedReplies ?? [])];
+        // A close's retry matches only the words that closed the ask: a direct answer under no question.
         const replay = eventId ? history.find(answer => answer.eventId === eventId)
-          : history.filter(answer => named ? answer.questionId === named.id
+          : history.filter(answer => closing ? answer.kind === "direct-answer" && answer.questionId === null : named ? answer.questionId === named.id
             : answer.questionId === null || (submission.questionId === undefined && "placement" in answer && answer.placement === "first-unanswered"))
             .sort((a, b) => a.at.localeCompare(b.at)).at(-1);
-        if (replay && (!named || replay.questionId === named.id || (eventId && replay.kind === "unplaced-reply"))
+        if (replay && (closing || !named || replay.questionId === named.id || (eventId && replay.kind === "unplaced-reply"))
           && replay.by === input.actorSession && replay.text === text && replay.optionId === optionId) {
           if (replay.kind === "direct-correction") return receipt(replay.qitemId, "corrected");
           if (replay.kind === "unplaced-reply") return receipt(replay.qitemId, "unplaced");
@@ -3289,11 +3293,13 @@ export class QueueRepository {
         const waiting = ask.state === "pending" && !ask.blockedOn;
         const closedByRelay = ask.state === "done" && ask.closureReason === "relayed-answer";
         const candidates = waiting ? openQuestions() : closedByRelay ? unansweredQuestions(relayedQuestions(), direct) : [];
-        const question = named ?? (!recovering && submission.questionId === undefined && candidates.length === 1 ? candidates[0] : undefined);
+        const question = closing ? undefined
+          : named ?? (!recovering && submission.questionId === undefined && candidates.length === 1 ? candidates[0] : undefined);
         const questionId = question?.id ?? null;
         const prior = journal.relays.find(answer => answer.questionId === questionId);
-        const canPlace = (waiting || (closedByRelay && prior !== undefined))
-          && (question !== undefined || (questions.length === 0 && submission.questionId === undefined));
+        if (closing && waiting) closedByWords = { text, open: openQuestions().map(q => q.id) };
+        const canPlace = closedByWords !== null || ((waiting || (closedByRelay && prior !== undefined))
+          && (question !== undefined || (questions.length === 0 && submission.questionId === undefined)));
         if (!canPlace && optionId !== undefined && !recovering) {
           refuse("This ask is not waiting for an answer or a correction to that question.");
         }
@@ -3325,7 +3331,9 @@ export class QueueRepository {
             attachments.body, attachments.tag);
         }
       }
-      const completed = !fenced && !unplacedId && ask.state === "pending" && unanswered().length === 0;
+      const completed = !fenced && !unplacedId && ask.state === "pending" && (unanswered().length === 0 || closedByWords !== null);
+      const closingWords = closedByWords === null ? "" : `Whole reply from ${input.actorSession}, closing the ask${closedByWords.open.length
+        ? ` with ${closedByWords.open.length} question${closedByWords.open.length === 1 ? "" : "s"} unanswered (${closedByWords.open.join(", ")})` : ""}:\n${closedByWords.text}\n\n`;
       if (completed) {
         if (!journal.returnId) {
           // First completion only. After a deliberate reopen, the journal still names the
@@ -3333,7 +3341,7 @@ export class QueueRepository {
           // correction and its linked reply on a duplicate primary key, so reuse that row.
           const returnId = humanAnswerId(ask.qitemId, "relayed-answer");
           deliver(returnId, `Answers recorded with a RELAY: ${ask.summary ?? ask.qitemId}`,
-            `${renderRelayedAnswers(journal, questions, direct)}\n\nIn reply to: ${ask.qitemId} (see its answer history).`, "relayed-answer");
+            `${closingWords}${renderRelayedAnswers(journal, questions, direct)}\n\nIn reply to: ${ask.qitemId} (see its answer history).`, "relayed-answer");
           journal = { ...journal, returnId };
         } else if ((journal.directAnswers?.length ?? 0) > directAnswersAtEntry) {
           // A reopened ask whose direct answer changed: the stored return keeps its first
@@ -3353,10 +3361,19 @@ export class QueueRepository {
       events.push(...this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, ...identity,
         transitionNote: fenced ? `Late ${"relay" in input ? `relay attributed to ${input.relay.attributedTo}` : "direct answer"}${named ? ` (${named.id})` : ""}: ${submission.text ?? option?.label ?? ""}`
           : completed ? "RELAYED answer set returned to the asking seat" : correctionId ? "Direct correction to a RELAYED answer" : unplacedId ? "Direct reply returned without placing it" : "relay" in input ? "RELAYED answer recorded" : "Direct answer recorded",
-        ...(completed ? { state: "done", closureReason: "relayed-answer", resolution: renderRelayedAnswers(journal, questions, direct) } : {}),
+        ...(completed ? { state: "done", closureReason: "relayed-answer", resolution: `${closingWords}${renderRelayedAnswers(journal, questions, direct)}` } : {}),
       }, completed ? "complete" : "record").persistedEvents);
       return unplacedId ? receipt(unplacedId, "unplaced") : correctionId ? receipt(correctionId, "corrected") : receipt();
     })();
+    this.announceAnswerRows(events, wakes, envelope);
+    return result;
+  }
+
+  /** After an answer write commits: its events (under the caller's envelope when it has one), then each row's wake. */
+  private announceAnswerRows(events: readonly PersistedEvent[], wakes: readonly QueueCreateInput[], envelope?: {
+    readonly register: NotifyRegister;
+    readonly afterCommit: (wake: () => void) => void;
+  }): void {
     const deliverWakes = () => {
       for (const wake of wakes) {
         if (wake.nudge === false || !wake.qitemId) continue;
@@ -3372,6 +3389,42 @@ export class QueueRepository {
       for (const event of events) this.eventBus.notifySubscribers(event);
       deliverWakes();
     }
+  }
+
+  /**
+   * A person's typed words that can't go under a question of the ask (#3556): it has no question by the id they named, or
+   * none is left to take them, or every question already has an answer and the words differ from it. They go back to the
+   * asker verbatim as an unplaced reply, in the shape a relayed ask's unplaced reply has, and no answer changes. The same
+   * words from the same person for the same question are one reply: a retry returns the first, and nothing is sent twice.
+   */
+  returnUnplacedReply(input: { qitemId: string; actorSession: string; questionId: string | null; text: string; why: string;
+    nudge?: boolean; identityProvenance?: string; identityPrincipal?: string }, envelope?: {
+    readonly register: NotifyRegister;
+    readonly afterCommit: (wake: () => void) => void;
+  }): { qitemId: string; created: boolean } {
+    const events: PersistedEvent[] = [];
+    const wakes: QueueCreateInput[] = [];
+    const result = this.db.transaction(() => {
+      const ask = this.getByIdOrThrow(input.qitemId);
+      const qitemId = humanAnswerId(ask.qitemId, `unplaced:${JSON.stringify([input.actorSession, input.questionId, input.text])}`);
+      if (this.getById(qitemId)) return { qitemId, created: false };
+      const open = ask.state === "pending" ? unansweredQuestions(ask.humanQuestions ?? [], ask.humanAnswers ?? {}) : [];
+      const identity = { identityProvenance: input.identityProvenance, identityPrincipal: input.identityPrincipal };
+      const create = { qitemId, sourceSession: input.actorSession, destinationSession: ask.sourceSession,
+        summary: `Direct reply (not placed): ${ask.summary ?? ask.qitemId}`,
+        body: `Direct reply from ${input.actorSession} on ${ask.qitemId}; no answer was changed. ${input.why}`
+          + `${input.questionId ? ` Selected question: ${input.questionId}.` : ""}`
+          + `\nOpen questions: ${open.map(q => `${q.id}: ${q.question}`).join("; ") || "none"}\n\n${input.text}`,
+        tags: ["human-reply-unplaced", ...(ask.tags ?? []).filter(t => /^(project|mission|slice):/.test(t))],
+        inboundReplyTo: ask.qitemId, nudge: input.nudge, ...identity };
+      events.push(this.createWithinTransaction(create).persistedEvent);
+      if (this.outbox) this.stageHandoffWake(qitemId, create.sourceSession, create.destinationSession, sideEffectProvenance(input.identityProvenance), input.nudge);
+      wakes.push(create);
+      events.push(...this.updateInTransactionalContext({ qitemId: ask.qitemId, actorSession: input.actorSession, ...identity,
+        transitionNote: `Typed reply returned without placing it, as ${qitemId}` }).persistedEvents);
+      return { qitemId, created: true };
+    })();
+    this.announceAnswerRows(events, wakes, envelope);
     return result;
   }
 
@@ -6320,6 +6373,10 @@ export class QueueRepository {
       // on the re-park records over it.
       if (unansweredQuestions(item.humanQuestions, recorded).length === 0
         && (item.state === "pending" || this.currentEpisodeAnswer(item.qitemId, input.actorSession))) {
+        // Different words would change an answer the set's return hasn't carried yet: they aren't placed, and the caller
+        // returns them unplaced. The same words for the same question are the person's own retry (#3556).
+        const held = recorded[questionId];
+        if (typed && !(typeof held === "object" && held.text === input.text)) return { status: "not-applicable" as const, reason: "set-complete" };
         return { status: "recorded" as const, answers: recorded, complete: true, questions: item.humanQuestions, questionId };
       }
       const others = unansweredQuestions(item.humanQuestions, recorded).filter((q) => q.id !== questionId).length;
