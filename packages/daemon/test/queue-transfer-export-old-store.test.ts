@@ -16,7 +16,7 @@ function store(old: boolean | number, change: (db: Database.Database) => void, c
   try {
     const cutoff = typeof old === "number" ? old : old ? 196 : Infinity;
     migrate(db, ALL_MIGRATIONS.filter(m => Number.parseInt(m.name, 10) < cutoff));
-    db.exec(`INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled');
+    db.exec(`INSERT INTO self_host_identity (singleton, host_id, minted_at, reconciled_at) VALUES (1, 'origin', 'minted', 'reconciled');
       INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body)
         VALUES ('qitem-a', '1', '1', 'a@demo', 'b@demo', 'pending', 'routine', 'keep this body');
       INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session, transition_note, identity_principal, owner_notification_level)
@@ -27,8 +27,8 @@ function store(old: boolean | number, change: (db: Database.Database) => void, c
         VALUES (1, 'qitem-a', 'armed', 'timer', 'timer-a');
       INSERT INTO mission_control_actions (action_id, action_verb, qitem_id, actor_session, acted_at, notify_attempted, audit_notes_json)
         VALUES ('action-a', 'note', 'qitem-a', 'a@demo', '2', 0, '["audit"]');`);
-    if (db.pragma("table_info(queue_erased_ids)").length) db.exec("INSERT INTO queue_erased_ids VALUES ('qitem-erased', '2', 'delete')");
-    if (db.pragma("table_info(queue_erased_rigs)").length) db.exec("INSERT INTO queue_erased_rigs VALUES ('rig-demo', 'demo', 'digest', '1', '2')");
+    if (db.pragma("table_info(queue_erased_ids)").length) db.exec("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-erased', '2', 'delete')");
+    if (db.pragma("table_info(queue_erased_rigs)").length) db.exec("INSERT INTO queue_erased_rigs (rig_id, rig_name, members_digest, verified_at, completed_at) VALUES ('rig-demo', 'demo', 'digest', '1', '2')");
     // The attribution change may land before or after this exporter repair.
     // Seed real labels when its nullable columns exist; old stores lack them.
     for (const [table, runtime] of [["queue_transitions", "codex"], ["queue_transitions_archive", "claude-code"]]) {
