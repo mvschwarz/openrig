@@ -7,8 +7,11 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
+import { collectorCommandScriptPath } from "../src/domain/claude-owned-settings.js";
+import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
+import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
 import {
-  STATUSLINE_THROTTLE_MAX_SECONDS, storedStatuslineThrottle, throttledCollectorCommand, throttledStatusLineForLaunch,
+  STATUSLINE_THROTTLE_MAX_SECONDS, storedStatuslineThrottle, throttledCollectorCommand,
   validateSpecStatuslineThrottle, validateStatuslineThrottle,
 } from "../src/domain/claude-statusline-throttle.js";
 import { operationalLaunchArgs } from "../src/adapters/kernel-authority.js";
@@ -246,6 +249,13 @@ describe("the throttled status line check (#3416 item 3)", () => {
 });
 
 describe("the throttled status line in a launch (#3416 item 3)", () => {
+  function compose(cwd: string, state: string) {
+    const warnings: string[] = [];
+    const args = withClaudeLaunchTelemetry([], { cwd, openrigHome: state, configDir: path.join(state, "user"),
+      session: "dev-impl@team", collector: contextCollectorPath(state), relay: "", events: [], throttleSeconds: 30 }, warnings);
+    const settings = JSON.parse(args[args.indexOf("--settings") + 1] ?? "{}");
+    return { ...settings, warnings };
+  }
   function folder(settings?: unknown) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "statusline-launch-")); roots.push(root);
     const cwd = path.join(root, "seat"), state = path.join(root, "home");
@@ -253,29 +263,58 @@ describe("the throttled status line in a launch (#3416 item 3)", () => {
       fs.mkdirSync(path.join(cwd, ".claude"), { recursive: true });
       fs.writeFileSync(path.join(cwd, ".claude", "settings.local.json"), typeof settings === "string" ? settings : JSON.stringify(settings));
     }
-    return throttledStatusLineForLaunch({ readFile: p => fs.readFileSync(p, "utf8"), exists: fs.existsSync, cwd, stateDir: state,
-      nodeExecutable: process.execPath, sessionName: "dev-impl@team", seconds: 30 });
+    return compose(cwd, state);
   }
 
   it("throttles OpenRig's own collector, keeping the folder's other status line fields", () => {
     const owned = managedClaudeNodeCommand(process.execPath, "/x/.openrig/context-collector.cjs", "/h/state/context-usage", "/h/state/provider-usage");
-    for (const settings of [undefined, {}, "", { statusLine: { type: "command", command: owned, padding: 2 } },
+    const instanceOwned = managedClaudeNodeCommand(process.execPath, "/h/state/claude-context-collector/context-collector.cjs", "/h/state/context-usage", "/h/state/provider-usage");
+    for (const settings of [undefined, {}, "", { statusLine: { type: "command", command: instanceOwned, padding: 2 } }, { statusLine: { type: "command", command: owned, padding: 2 } },
       { statusLine: { type: "command", command: owned.replace(/^exec /, ""), padding: 2 } }]) {
       const result = folder(settings);
       expect(result).toHaveProperty("statusLine");
       const statusLine = (result as { statusLine: Record<string, unknown> }).statusLine;
       expect(statusLine["type"]).toBe("command");
       expect(statusLine["command"]).toMatch(/^f=.*context-usage\/dev-impl@team'; p=\$\(cat\); /);
-      expect(statusLine["command"]).toMatch(/\[ "\$a" -lt 30 \]; then exit 0; fi;; esac; fi;; esac;; esac; fi; .* \| exec '[^']+' '[^']+\/seat\/\.openrig\/context-collector\.cjs'/);
+      expect(statusLine["command"]).toMatch(/\[ "\$a" -lt 30 \]; then exit 0; fi;; esac; fi;; esac;; esac; fi; .* \| exec '[^']+' '[^']+\/home\/state\/claude-context-collector\/context-collector\.cjs'/);
       if (typeof settings === "object" && settings && "statusLine" in settings) expect(statusLine["padding"]).toBe(2);
     }
   });
 
   it("leaves a status line command of the person's own in place, and says why", () => {
     expect(folder({ statusLine: { type: "command", command: "sh ~/my-status-line.sh" } }))
-      .toEqual({ note: expect.stringContaining("sets its own status line command, which wins") });
-    expect(folder("{ not json")).toEqual({ note: expect.stringContaining("couldn't be read as settings") });
-    expect(folder("[]")).toEqual({ note: expect.stringContaining("isn't a settings object") });
+      .toEqual({ warnings: [expect.stringContaining("kept the configured Claude status line")] });
+    expect(folder("{ not json")).toEqual({ warnings: [expect.stringContaining("could not inspect")] });
+    expect(folder("[]")).toEqual({ warnings: [expect.stringContaining("could not inspect")] });
+  });
+
+  it.each(["owned legacy", "user wrapper"])("composes the owned command while leaving the project files to launch cleanup: %s", (kind) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "statusline-migration-")); roots.push(cwd);
+    const stateDir = path.join(cwd, "instance");
+    const legacyDir = path.join(cwd, ".openrig");
+    const legacy = path.join(legacyDir, "context-collector.cjs");
+    fs.mkdirSync(legacyDir);
+    fs.writeFileSync(legacy, "// older collector\n");
+    const command = kind === "owned legacy" ? managedClaudeNodeCommand("node", legacy, "/context", "/provider")
+      : `sh './my-wrapper.sh' '${legacy}'`;
+    const settingsPath = path.join(cwd, ".claude", "settings.local.json");
+    fs.mkdirSync(path.dirname(settingsPath));
+    const settings = JSON.stringify({ statusLine: { type: "command", command, padding: 2 } });
+    fs.writeFileSync(settingsPath, settings);
+
+    const result = compose(cwd, stateDir);
+
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe(settings); // The throttle only writes launch settings.
+    if (kind === "owned legacy") {
+      expect(result).toHaveProperty("statusLine.padding", 2);
+      expect(collectorCommandScriptPath((result as { statusLine: { command: string } }).statusLine.command)).toBe(contextCollectorPath(stateDir));
+      expect(fs.readFileSync(legacy, "utf8")).toBe("// older collector\n");
+      expect(fs.existsSync(legacyDir)).toBe(true);
+    } else {
+      expect(result).not.toHaveProperty("statusLine");
+      expect(result.warnings).toEqual([expect.stringContaining("kept the configured Claude status line")]);
+      expect(fs.readFileSync(legacy, "utf8")).toBe("// older collector\n");
+    }
   });
 
   it("puts the throttled status line into the launch's one --settings value, and leaves an unthrottled launch as it was", () => {

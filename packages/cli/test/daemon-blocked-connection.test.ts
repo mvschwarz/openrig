@@ -118,7 +118,9 @@ describe("transport render: blocked is not down", () => {
     const { err } = render(await connectionError("EPERM"));
     expect(err).toMatch(/Codex sandbox/);
     expect(err).toMatch(/#275/);
-    expect(err).toMatch(/cannot change its own sandbox/);
+    expect(err).toMatch(/This session can't lift its own sandbox; only the user can, for one command or for the session/);
+    expect(err).toMatch(/Tell the user this session cannot reach OpenRig/);
+    expect(err).not.toMatch(/The seat cannot|this seat cannot/);
     expect(err).toContain("The agent is waiting for permission or can't reach the daemon");
     expect(err).toMatch(/docs\/reference\/help\.md/);
     expect(err).not.toMatch(DOWN_ADVICE);
@@ -219,12 +221,14 @@ describe("status probe keeps the cause; the precheck guard agrees with the trans
     }
   });
 
-  it("the guard and the transport render give the same blocked guidance (both entry points agree)", async () => {
+  it("both entry points share blocked guidance, while a transport failure keeps the outcome unknown", async () => {
     vi.stubEnv("CODEX_SANDBOX_NETWORK_DISABLED", "1");
     const guard = statusGuardMessage({ state: "unverified", probeErrorCode: "EPERM" } as DaemonStatus);
     const transport = JSON.parse(render(await connectionError("EPERM"), true).out).error;
-    expect(guard.action).toBe(transport.action);
-    const shared = transport.consequence.replace(/^The command was not delivered\. /, "");
+    // No write annotated its outcome, so there's no recovery ID to reconcile: the effect is checked instead.
+    expect(transport.action).toBe(`${guard.action} Then check the command's effect before repeating it; a read is safe to repeat.`);
+    expect(transport.outcome).toBe("unknown");
+    const shared = transport.consequence.replace(/^The command's outcome is UNKNOWN — the connection was lost before a usable response, so the request may have reached the daemon\. /, "");
     expect(guard.consequence.endsWith(shared)).toBe(true);
     expect(guard.action).toMatch(/#275|help\.md/);
   });

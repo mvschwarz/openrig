@@ -1567,7 +1567,10 @@ describe("stuck sweep: create-once unreachable notices (#514)", () => {
       return origGetById(id, opts);
     }) as typeof queue.getById);
 
-    const resBound = await sweep({ now });
+    // This cell exercises row-count yields; elapsed-time yields can consume its mutations before the close scan.
+    // The separate elapsed-yield suite covers the clock budget.
+    const elapsedClock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const resBound = await sweep({ now }).finally(() => elapsedClock.mockRestore());
     if (pendingImmediate !== null) clearImmediate(pendingImmediate);
     spy.mockRestore();
 

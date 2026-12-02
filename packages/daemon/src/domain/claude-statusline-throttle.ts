@@ -17,9 +17,7 @@
 
 import nodePath from "node:path";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { contextUsageDirectory, providerUsageDirectory, telemetrySidecarFilename } from "./telemetry-state-paths.js";
-import { managedClaudeNodeCommand } from "./claude-activity-hooks.js";
-import { isOwnedCollectorCommand } from "./claude-owned-settings.js";
+import { telemetrySidecarFilename } from "./telemetry-state-paths.js";
 
 /** The shortest interval worth a check: one second, the resolution of `date +%s`. */
 export const STATUSLINE_THROTTLE_MIN_SECONDS = 1;
@@ -111,50 +109,4 @@ export function throttledCollectorCommand(input: ThrottledCollectorInput): strin
     "[ -d \"$f.throttle\" ] || { printf '%s s=%s u=%s\\n' \"$(date +%s)\" \"$s\" \"$u\" > \"$f.throttle.$$\" && mv -f \"$f.throttle.$$\" \"$f.throttle\"; }",
     "printf '%s' \"$p\" | " + input.collectorCommand,
   ].join("; ");
-}
-
-export interface ThrottledStatusLineInput {
-  readFile(path: string): string;
-  exists(path: string): boolean;
-  /** The seat's working folder, where the collector and its settings live. */
-  cwd: string;
-  /** The OpenRig home the collector writes its sidecars under. */
-  stateDir: string;
-  nodeExecutable: string;
-  sessionName: string;
-  seconds: number;
-}
-
-/**
- * The status line a throttled seat's launch puts into its --settings value, or why it doesn't. The folder's own status
- * line wins, as it does for the collector install: a status line command in `.claude/settings.local.json` that isn't
- * OpenRig's collector, or settings that can't be read, keep the launch unthrottled, with a note. The other fields of
- * the folder's status line (padding, for example) are kept.
- */
-export function throttledStatusLineForLaunch(input: ThrottledStatusLineInput): { statusLine: Record<string, unknown> } | { note: string } {
-  const settingsPath = nodePath.join(input.cwd, ".claude", "settings.local.json");
-  let current: Record<string, unknown> = {};
-  if (input.exists(settingsPath)) {
-    let parsed: unknown;
-    try {
-      const text = input.readFile(settingsPath);
-      parsed = text.trim() === "" ? {} : JSON.parse(text);
-    } catch {
-      return { note: `The status line throttle wasn't applied: ${settingsPath} couldn't be read as settings.` };
-    }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return { note: `The status line throttle wasn't applied: ${settingsPath} isn't a settings object.` };
-    }
-    const statusLine = (parsed as Record<string, unknown>)["statusLine"];
-    if (typeof statusLine === "object" && statusLine !== null && !Array.isArray(statusLine)) current = statusLine as Record<string, unknown>;
-  }
-  const own = current["command"];
-  if (typeof own === "string" && own.trim() !== "" && !isOwnedCollectorCommand(own)) {
-    return { note: `The status line throttle wasn't applied: ${settingsPath} sets its own status line command, which wins.` };
-  }
-  const contextDir = contextUsageDirectory(input.stateDir);
-  const collector = managedClaudeNodeCommand(input.nodeExecutable, nodePath.join(input.cwd, ".openrig", "context-collector.cjs"),
-    contextDir, providerUsageDirectory(input.stateDir));
-  return { statusLine: { ...current, type: "command",
-    command: throttledCollectorCommand({ collectorCommand: collector, contextDir, sessionName: input.sessionName, seconds: input.seconds }) } };
 }

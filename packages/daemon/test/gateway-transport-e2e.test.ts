@@ -76,8 +76,12 @@ function waitFor(pred: () => boolean, ms = 3000): Promise<void> {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const iv = setInterval(() => {
-      if (pred()) { clearInterval(iv); resolve(); }
-      else if (Date.now() - start > ms) { clearInterval(iv); reject(new Error("waitFor timeout")); }
+      try {
+        if (pred()) resolve();
+        else if (Date.now() - start > ms) reject(new Error("waitFor timeout"));
+        else return;
+      } catch (error) { reject(error); }
+      clearInterval(iv);
     }, 10);
   });
 }

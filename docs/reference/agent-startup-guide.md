@@ -35,10 +35,17 @@ command. `rig ps --nodes` shows it under "Startup details (<seat>)", and
 
 During a fresh team build, a seat can see `rosterState: "building"` in
 `rig whoami`. Once all declared seats and edges are recorded, OpenRig queues a
-roster-ready notice for each agent that started, prompting it to check again.
-The queue records the notice even when a wake cannot reach the seat; an
-unconfirmed notice appears as a launch warning. If an edge could not be recorded,
-the launch warning names it and no roster-ready notice is sent. Terminal-only seats are excluded.
+roster-ready notice for each agent that started. The notice is information only:
+`rig whoami` now shows the current peers and routes, and the row needs no claim,
+file or follow-up. The agent can close it or leave it, and the stuck sweep files
+no finding about it, pending or claimed. It does not wake the agent or send text
+to its terminal. It waits in the seat's queue (`rig queue list`; refocus lists it
+as an OpenRig notice), and `rig whoami` is current whenever the agent next reads
+it. The notice does not count as assigned work in `rig ps` or as an obligation
+for the parked-owner check.
+If the notice cannot be recorded, an unconfirmed notice appears as a launch
+warning. If an edge could not be recorded, the launch warning names it and no
+roster-ready notice is sent. Terminal-only seats are excluded.
 
 The attention codes that stop startup this way are `trust_gate`,
 `hook_trust_gate`, `update_gate`, `login_required`, `mcp_gate`,
@@ -388,6 +395,13 @@ not where the running process is.
 **What it writes:** it creates the folder if it's missing, and writes nothing else there. The seat's next fresh launch or
 rebuild handover writes its startup files there, as launch does today.
 
+**Guarding against a stale inspection:** pass `--expected-node-id <id>` and/or `--expected-cwd <directory>` (from an
+earlier `rig ps --nodes --full --json` or `rig seat status` read; `expectedNodeId` and `expectedCwd` on the route) to
+require that the seat was not recreated or moved since you inspected it. If an expectation no longer matches, `set-cwd`
+refuses with `cwd_baseline_changed` (HTTP 409) before creating the destination folder or saving anything, reporting the
+expected and current values; a malformed expectation is rejected with `invalid_expectation` (HTTP 400). Calls without
+either option behave as before. An older daemon that does not know these fields ignores them.
+
 **`set-cwd`'s preflight policy:** before saving, it reads, without writing, the enumerated resource copies (including
 nested plugin files) and startup skills that launch would place in the new directory, at their actual destinations,
 as they are at that moment. It's a point-in-time check, not a global overwrite guarantee or protection against later
@@ -398,7 +412,7 @@ not the destination's file contents.)
   overwrites an unrecorded differing file with a warning; the refusal is deliberate, while the occupant still runs.
 - **What to do:** use a clean destination, or move or merge those files, then retry.
 - **Not checked:** managed guidance blocks and native configuration merges keep the adapter's policy at launch, and
-  launch-owned files such as `.openrig/context-collector.cjs` are written by launch as always.
+  launch-owned files are written by launch as always.
 - **A community harness** takes no startup files, so none are checked for it.
 
 **The running occupant keeps its current directory.** Adopt the new one with:
@@ -423,8 +437,10 @@ preservation. The result reports what was emitted, not native successor equivale
 **Adopt it promptly.** The saved directory doesn't move the running process, but background work can use it before
 adoption. Saved configuration isn't the live process's directory, and these examples aren't the only consumers. For a
 running Claude seat:
-- **Collector provisioning** writes `.openrig/context-collector.cjs` and merges `.claude/settings.local.json` in the
-  saved directory, under its existing preservation rules.
+- **Claude context collection** stays with a managed session's launch settings while polling reads the samples it
+  produces. For an adopted session, OpenRig configures the collector in the saved directory's
+  `.claude/settings.local.json` and preserves a custom status line. Both use the instance's
+  `$OPENRIG_HOME/state/claude-context-collector/context-collector.cjs`.
 - **Managed compaction,** manual (`POST /api/compaction/trigger`) or automatic, asks the seat to write its restore map
   under it. That may be outside the seat's current workspace, so a seat without bypass permissions may meet a write
   prompt.
@@ -520,6 +536,24 @@ Per harness: Claude Code's and Codex's permission choices are in the setup refer
 
 ---
 
+### Replace saved application startup text
+
+Prefer a startup file for guidance that changes regularly: adapters read its current contents when the file is eligible for delivery. An existing seat can also have application-authored `send_text` embedded in its saved startup context and its launch recipe. To replace one such action without starting the seat, first inspect its selectable positions:
+
+```bash
+rig seat set-startup-text dev-impl@my-rig --inspect
+rig seat set-startup-text dev-impl@my-rig --layer member --recipe-index 0 --context-index 2 --text-file ./replacement.txt
+rig seat set-startup-text dev-impl@my-rig --layer member --recipe-index 0 --context-index 2 --text-file ./replacement.txt --expected-revision <revision-from-preview>
+```
+
+The second command previews the old and replacement text. The last applies only if the saved context, recipe and shared rig layer still match the preview revision, then reads back the saved text. It changes only the selected seat's saved context and recipe; it does not relaunch, send to its current conversation, or change identity and queue work. An action's `applies_on` and idempotence still govern delivery. Snapshots already captured retain their own startup text; a later snapshot captures the updated context.
+
+`--inspect` lists application actions from the seat's saved context and the rig, pod and member layers of its own recipe. It omits generated identity and other platform actions. A unique action supplied by an agent/profile source or inherited shared rig layer appears as layer `context` with recipe index `0`. Its replacement is recorded for this seat; the shared source remains unchanged. At a future fresh start OpenRig matches the override against the startup actions. Recipe-resolved starts use the current source; `rig seat launch --fresh` uses the seat's saved startup context. If the override no longer matches uniquely, OpenRig keeps the replacement, uses that input text and warns. Inspection reports an override as stale when the current source cannot be matched, or as source-unverified when source resolution is unavailable. An overlapping edit is allowed and reported in preview; ambiguous overrides are skipped at start. Identical duplicate saved actions cannot be selected this way. For recipe layers, the two indexes must identify the same action. A stale revision requires a fresh preview. Inspect the saved text before retrying if the outcome of an apply is unknown.
+
+To remove a seat-only source override after its source changes, inspect its `overrideIndex`, preview `rig seat set-startup-text <seat> --clear-override --override-index <index>`, then repeat with `--expected-revision` from that preview. The earlier `--context-index` selector remains available when the saved action still identifies the override. Clearing leaves the saved context unchanged; a fresh launch resolved from the recipe uses the current source.
+
+Rig export cannot express seat-specific substitutions to shared rig, pod or source actions. Export names the affected seats as not carried; inspect those actions before importing the exported spec.
+
 ## Deterministic Configuration
 
 The AgentSpec and RigSpec allow declaring deterministic environment configuration:
@@ -599,7 +633,8 @@ OpenRig performs best-effort deterministic runtime configuration for managed ses
   `<CLAUDE_CONFIG_DIR>/.claude.json` when that variable is set. Classic startup
   retains the daemon-home path.
 - Claude project-local config: `.claude/settings.local.json`
-  Purpose: apply context collector/activity hooks and selected `claude_settings_fragment` resources inside the project without committing them to git.
+  Purpose: apply selected `claude_settings_fragment` resources and configure context collection for adopted sessions.
+  Managed sessions receive the collector through launch settings. Their selected plugin or launch settings provide activity hooks.
 - Claude project-local MCP config: `.mcp.json`
   Purpose: apply selected `claude_mcp_fragment` resources for Claude in that project.
 - Codex global config: `$CODEX_HOME/config.toml`, or `~/.codex/config.toml` when unset
@@ -926,8 +961,8 @@ relative to that directory.
 | Path | When OpenRig writes it | What `rig down` does |
 | --- | --- | --- |
 | Managed blocks in `CLAUDE.md` (or the rig's `managed_blocks` file, such as `CLAUDE.local.md`) or `AGENTS.md` | Each launch merges the seat's guidance blocks. A fresh Codex launch that takes developer instructions puts them in its launch text instead: in `AGENTS.md` it adds only the seat-skills line, after your yes, and refreshes blocks already there. A fresh Pi seat writes its own agent-directory `AGENTS.md` outside the project, except when that folder or file is a link: then its guidance stays in the repository `AGENTS.md`. | Removes OpenRig's blocks, current or legacy, and keeps everything else. When nothing else is left, it deletes the file if the file began with an OpenRig block, or held only blocks in an older format. A block-only file isn't proof that OpenRig created it. The seat-skills line is kept if you edited it. |
-| `.openrig/context-collector.cjs` | Claude seats, at launch. | Removes it while its bytes are still the shipped collector's; otherwise keeps it and says so. |
-| `.claude/settings.local.json` | Claude seats, at launch: OpenRig's status line and its activity hooks are merged in, separately. Your own status line is never replaced, but the activity hooks are still merged beside it. A file that doesn't parse gets neither. | Removes OpenRig's status line and hooks and keeps the file, even if `{}` is all that's left. |
+| Legacy `.openrig/context-collector.cjs` | Earlier releases installed the Claude collector here. An adopted session's collector setup removes the legacy file when repointing an owned command. | Removes it while its bytes match the shipped collector's; otherwise keeps it and says so. |
+| `.claude/settings.local.json` | Earlier managed Claude launches stored telemetry here. Managed launches now supply the collector through launch settings. Their selected plugin or launch settings provide activity hooks. Collector setup for adopted sessions still uses this file and preserves a custom status line. | Removes OpenRig's status line and hooks after other seats sharing the directory have stopped. Keeps the file and its other settings. |
 | `.claude/settings.local.json` fragments and `.mcp.json` | When a profile or spec declares `claude_settings_fragment` or `claude_mcp_fragment`. | Leaves the merged content in place. |
 | `.claude/agents/`, `.claude/plugins/<id>/`, `.claude/extensions/<id>/`; `.agents/<id>.yaml`, `.codex/plugins/<id>/`, `.agents/extensions/<id>/` | When the seat's projection includes subagents, plugins or runtime resources (Claude, then Codex). | Leaves them in place. |
 | `.claude/skills/<id>/`, `.agents/skills/<id>/` | Only for a seat without seat storage. New Claude and Codex seats keep their skills under `$OPENRIG_HOME/state/seats/`, outside the project. | Leaves them in place. |

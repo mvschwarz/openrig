@@ -89,8 +89,26 @@ For a tarball or manual Node install on Linux, put its bin directory on PATH in
 in an interactive `~/.bashrc`. Bash reads the first of `~/.bash_profile`,
 `~/.bash_login` and `~/.profile`; if one of the first two exists, source `~/.profile`
 there. Other shells use their own login file (for example, zsh's `~/.zprofile`).
-Check `bash -lc 'command -v node rig'`: both paths must appear in the output.
-Use Codex's tool shell for this check if it differs from Bash.
+Check `env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -lc 'command -v node rig'`: both
+paths must appear in the output. It starts from the PATH an app starts with on Linux, so only your login file can add
+to it; a login shell started from this terminal would also find what this terminal's PATH already has. Use Codex's tool
+shell for this check if it differs from Bash. For `rig`, `rig doctor`'s `rig_login_shell` row below is the same check.
+`rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
+an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. When none of `OPENRIG_RIG_BIN`, the
+app's PATH, the project's own install and a login shell finds it, the openrig plugin runs the `rig` OpenRig's daemon
+recorded in OpenRig's home (the one the app uses) when it last started, so starting the daemon
+with the `rig` you installed (`rig daemon start`, after `rig daemon stop` if one is already running) is enough. The app
+reads that home from the environment it starts with (`OPENRIG_HOME`, else `~/.openrig`): if your terminal sets
+`OPENRIG_HOME` and the app doesn't, set the same `OPENRIG_HOME` in the environment the app starts with, so the app and
+the daemon use one home. An install from before this record doesn't write it however often its daemon restarts: update
+that same install where it is, then stop and start its daemon, or use `OPENRIG_RIG_BIN`. For an npm global install (its
+`rig` in a `bin` folder whose parent holds `lib/node_modules/@openrig/cli`), run
+`npm install -g --prefix <that parent folder> @openrig/cli`, so the update replaces that copy instead of adding one
+(`npm prefix -g` prints where npm installs now, which needn't be that folder). For an install in a project's
+`node_modules`, update that project's dependency with its own package manager; for any other install, use its own way
+of updating. A warning there gives the daemon step, the line for your
+shell and the `OPENRIG_RIG_BIN` alternative. Then reconnect the plugin's server where the app has `/mcp` (openrig,
+Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
@@ -193,15 +211,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.23/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.23/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.23/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.23` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.26` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -215,6 +233,11 @@ A Claude Code session that was already running doesn't see a skills folder creat
 project's `.claude/skills` that this command adds nor the `~/.claude/skills` the daemon fills on its first start. In
 that session, type `/reload-skills` (Claude Code 2.1.152 or later), or start a new one, before `/rigs`.
 
+**Agents: if you ran that command yourself, in the session that's running now,** your skill tool may not list the
+skill yet, and `/reload-skills` is the person's to type. Read the `SKILL.md` the command just wrote (it prints the
+folder, such as `~/project/.claude/skills/rigs`) with your file-read tool now, and follow it from there. It carries the
+install, the OpenRig view and the handoff to the operator, so adding it isn't the last setup step: it's the first.
+
 The Claude Code and Codex lines are the pinned, per-agent forms used on the [rigs pages](https://openrig.dev/rigs).
 You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 
@@ -222,11 +245,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.23/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.26/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.23/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.26/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -269,10 +292,16 @@ Setup also prints the one line OpenRig can add to each seat's `CLAUDE.md` or
 `AGENTS.md`, plus OpenRig's markers around it so it can be removed cleanly: the
 exact text it writes, which files it goes in, and what a no gives up. Show the person,
 ask, and save their answer with `rig setup --router-line yes` or
-`rig setup --router-line no`. No answer isn't a yes: with nothing saved and
+`rig setup --router-line no`. On its own, that saves only the answer and says so; no
+other setup step runs again. No answer isn't a yes: with nothing saved and
 nothing set in the environment, the line isn't added. The answer covers only
 that line, and so does what setup says a no gives up; setup's "OpenRig may
 modify" list names the other writes.
+
+When Tailscale is active on the machine and no daemon address is set, setup also
+says that the daemon's default bind adds this machine's Tailscale address, so your
+other OpenRig machines and the web UI can reach it, and how to keep it on this
+machine only: `rig config set daemon.host 127.0.0.1`. The default itself doesn't change.
 
 The block keeps `terminal.history_limit` rows of scrollback per pane (default
 10000). To keep more, run `rig config set terminal.history_limit 50000`, then
@@ -1139,15 +1168,131 @@ same). **r** reads actual state again; **d** expands details.
 
 ## Run the daemon under a supervisor
 
-A supervisor such as launchd or systemd keeps the daemon running. These are the
-facts it needs.
+A supervisor such as systemd or launchd keeps the daemon running. It runs the
+daemon entry itself, in the foreground, as in the samples below. Both expect the
+process they start to keep running, while `rig daemon start` returns once the
+daemon is ready and leaves it detached. These are the facts a supervisor needs.
 
-- **Start it through the CLI** (`rig daemon start`), not by running the daemon
-  entry directly: the start reservation, the port checks and the readiness check
-  of the child run only in the CLI's start. `rig daemon start` returns once the
-  daemon is ready and leaves it running detached, so watch the daemon's PID or
-  `rig status --json`, not the exit of that command.
-- **Give the start time.** `rig daemon start` waits up to
+- **The daemon records itself.** Run as the entry with no `rig daemon start`
+  around it, the daemon checks the port of every listener it opens (the Tailscale
+  and guest activity listeners too) before it opens its database. Once every
+  listener is up, it writes `daemon.json`, as `rig daemon start` does for the
+  daemon it starts. So `rig status`, `rig daemon stop` and `rig crash-cart` read a
+  supervised daemon as they read any other. After a clean stop, it removes that
+  record if it still matches its own publication. After a failed shutdown the
+  record stays, as `rig daemon stop` keeps it, so `rig status` still reads it.
+- **Don't also run `rig daemon start` against a supervised daemon.** While the
+  supervised daemon runs, `rig daemon start` stops with `Daemon already running`.
+  A daemon it starts while the supervised one is down holds the port, so the
+  supervisor's next start exits 69 (below). Restart through the supervisor:
+  `systemctl --user restart openrig-daemon`, or
+  `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`. A daemon started
+  any other way (`rig daemon start` in a terminal, or `rig up`, `rig start` or
+  `rig context` starting one) gets that shell's environment, bearer tokens
+  included, not the unit's. `rig daemon status` says which bearer checks the
+  running daemon started with.
+- **Give the daemon its environment in the unit.** As the entry, it reads
+  `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
+  `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
+  `db.path` from the config file, so set them when yours differ. Set
+  `OPENRIG_AUTH_BEARER_TOKEN` and `OPENRIG_TERMINAL_BEARER_TOKEN` there too when
+  you use them ([Bearer tokens](daemon-http-clients.md#bearer-tokens)), for
+  example in a file the unit's `EnvironmentFile=` names, or in the launchd job's
+  `EnvironmentVariables`. systemd reads an environment file at each start, so a
+  restart picks up an edit to it. A change to the unit itself, such as a new
+  `EnvironmentFile=` line, needs `systemctl --user daemon-reload` before the
+  restart. launchd reads the plist only when it loads the job, and
+  `launchctl kickstart -k` restarts the job it already loaded, so after editing
+  the plist reload the job instead:
+  `launchctl bootout gui/$(id -u)/local.openrig.daemon`, then
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`
+  (the sample's `RunAtLoad` starts it). A supervisor
+  starts it with a minimal `PATH`. Give it one with `node`, `tmux`, `rig` and
+  your agents' CLIs, since seats start from the daemon's environment and `rig`
+  runs with the `node` it finds there. For a global npm install, `rig` is in
+  `$(npm prefix -g)/bin`.
+- **Keep seats running across a daemon restart.** The daemon's own stop leaves
+  the tmux server and its seats running. systemd's default,
+  `KillMode=control-group`, kills every process the unit started when the unit
+  stops or its daemon crashes, seats included. So the sample sets
+  `KillMode=process`. systemd calls that "not recommended", because what it leaves
+  running is outside its management: end seats with `rig down` before you stop the
+  unit, when you mean to end them. The launchd sample sets `AbandonProcessGroup`
+  for the same reason.
+- **Restart on a failure, not on exit 69 or a clean stop.** A daemon whose port
+  another process holds, on any of its listeners, writes one
+  `OPENRIG_LISTEN_FAILED <errno> <host:port> <guidance>` line and exits 69,
+  before it opens its database. One whose listener
+  can't bind for another reason writes the same line and exits 69 too. That needs
+  a look before another start, so the systemd sample sets
+  `RestartPreventExitStatus=69`. `rig daemon stop` or a
+  SIGTERM ends with a clean exit 0, which `Restart=on-failure` doesn't restart.
+  launchd has no exit-status exception: with `KeepAlive` → `SuccessfulExit` false,
+  it starts a daemon that exited 69 again after `ThrottleInterval` (10 seconds by
+  default). Each try on a held port stops at that check, before the database
+  opens. Unload the job
+  (`launchctl bootout gui/$(id -u)/local.openrig.daemon`) while you find what
+  holds the port.
+
+A systemd user unit, `~/.config/systemd/user/openrig-daemon.service`. `ExecStart`
+names your `node` (`command -v node`) and the daemon entry inside the installed
+CLI, `$(npm root -g)/@openrig/cli/daemon/dist/index.js` for a global npm install.
+
+```ini
+[Unit]
+Description=OpenRig daemon
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/node /usr/lib/node_modules/@openrig/cli/daemon/dist/index.js
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartPreventExitStatus=69
+KillMode=process
+StandardOutput=append:%h/.openrig/daemon.log
+StandardError=append:%h/.openrig/daemon.log
+
+[Install]
+WantedBy=default.target
+```
+
+Enable it with `systemctl --user enable --now openrig-daemon`. Run
+`loginctl enable-linger "$USER"` once, so it keeps running while you aren't
+logged in. The log's folder must exist first (`mkdir -p ~/.openrig`): systemd
+can't open a file in a missing folder, so the start fails with status 209 and
+`Restart=on-failure` repeats it. `Type=exec` reports the unit started once the
+daemon process runs, not once it answers: `rig status --json` says when it's up.
+
+A launchd agent, `~/Library/LaunchAgents/local.openrig.daemon.plist`, loaded with
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`.
+launchd doesn't expand `~`, so write the paths out:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.openrig.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/opt/homebrew/lib/node_modules/@openrig/cli/daemon/dist/index.js</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>/Users/you/.openrig/daemon.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.openrig/daemon.log</string>
+</dict>
+</plist>
+```
+
+For anything that watches the daemon, and for a script that starts it with
+`rig daemon start`:
+
+- **Give `rig daemon start` time.** It waits up to
   `daemon.start_readiness_wait_seconds` (default 180) for its child. Allow the
   supervisor's own timeout for that command at least that wait plus 19 seconds.
   When the wait runs out and the child is still alive, the start ends pending: the
@@ -1162,6 +1307,27 @@ facts it needs.
   `rig daemon start` then refuses with `Daemon startup is already reserved`, which
   is that start, not a failure to retry. Don't use a short `/healthz` timeout of
   your own as a death check: a busy daemon can take longer to answer.
+- **A `--json` command that got no usable answer says which failure it was.** It
+  exits 1 and prints `{"ok":false,"error":{"code":…,"outcome":…,"message":…}}` in
+  place of its result. When it sent its request and no usable answer came back:
+  - `daemon_timeout`: no answer in time, outcome `unknown`;
+  - `daemon_unreachable`: the connection was refused, outcome `not_delivered`;
+  - `daemon_connection_lost` or `daemon_bad_response`: outcome `unknown`;
+  - `daemon_connection_blocked`: this machine blocked the connection, outcome
+    `unknown`.
+
+  When the daemon is already known not to answer, the command stops before it
+  sends anything. `rig ps --json`, and the commands that already report that as
+  JSON (such as `rig archive --json`), print the same shape with outcome
+  `not_delivered`:
+  - `daemon_not_running`: stopped, or its record is stale;
+  - `daemon_starting`: a start is in progress and nothing listens yet;
+  - `daemon_connection_blocked`: this machine blocked the health check;
+  - `daemon_unreachable`: no connection.
+
+  Other commands print that check's message on stderr and exit 1, with nothing on
+  stdout. Branch on `code`, and on the exit status: a missing result is not an empty
+  fleet, and a timeout isn't proof the daemon is down.
 - **Restart after the process has exited.** After `rig daemon stop` or a SIGTERM,
   wait until the PID is gone and the port refuses connections, not for a fixed
   delay. The shutdown budget is 10 seconds, and `rig daemon stop` waits 12.
@@ -1178,8 +1344,10 @@ facts it needs.
 - **Don't let the supervisor clear `daemon-start.lock`.** A reservation from an
   earlier boot is archived by the next start, and so is one whose recorded launcher
   and child are both gone in the same pid namespace, unless `rig daemon stop`
-  retained it. Any other reservation stays; a person reads the start error, which
-  says what to inspect and when the reservation can be archived.
+  retained it. A start whose child became ready after its wait is finished by the
+  next `rig daemon start`, which retires that reservation itself. Any other
+  reservation stays; a person reads the start error, which says what to inspect and
+  when the reservation can be archived.
 
 ## Kernel framing (what `rig setup` does and does not do)
 
@@ -1540,6 +1708,16 @@ Separate instances should use separate databases; the check is a startup observa
 not a lock against later concurrent starts. Changing the setting applies on the next
 daemon start.
 
+A second `OPENRIG_HOME` on the same user account isn't an isolated test environment.
+Unless its `HOME` and `CODEX_HOME` also point inside it, its daemon still refreshes
+OpenRig's own skills in that account's `~/.claude/skills` and `~/.agents/skills`. With
+Codex hooks enabled, its managed setup can also update `~/.codex/config.toml` and, when
+present, `~/.codex/hooks.json` with OpenRig's activity hooks. That setup runs at daemon
+start and at later Codex launches, so a Codex home that several daemons use follows
+whichever set it up most recently. The startup "home isolation advisory" names which of
+these apply. For a test that needs its own OpenRig, use another machine, such as a VM
+or VPS.
+
 ## Daemon start wait
 
 `rig daemon start` waits up to 180 seconds for the child it started to answer on its
@@ -1552,6 +1730,24 @@ TUI's start, which allows its own call that wait plus the probe, cleanup and a m
 A running daemon isn't affected.
 When the wait runs out and the child is still alive, the start ends pending as before:
 the child is left running and the start reservation is kept, so inspect before retrying.
+Once that child is ready, run `rig daemon start` again: it finishes the pending start
+instead of starting another daemon. It checks that the reservation still names the child
+(the same boot and pid namespace, the start gone, the same process) and that the child
+passes the usual startup readiness, publishes `daemon.json` for it (or keeps a
+`daemon.json` that already describes it in full), and retires that start's reservation as
+`daemon-start.lock.finished-<inode>`. A `daemon.json` left by an earlier daemon that is no
+longer running (after a crash, for example) is replaced, as an ordinary start replaces it.
+The child keeps the settings it was launched with: this `rig daemon start` doesn't
+reconfigure its port, host or database.
+Readiness alone isn't always enough. A reservation written by an OpenRig before this
+change doesn't record the child's database, so the finish publishes only the database a
+`daemon.json` already names, or this start's own (`--db` or the configured path), and only
+while the child has that file open. On an OS that gives no boot ID (Windows), the
+reservation can't be matched to this boot, so the finish doesn't apply there.
+Its output reports the publication, the reservation and the readiness on separate lines.
+When publication succeeds but the reservation can't be archived, the output says
+`Reservation: kept` and why, the start doesn't fail, and the next `rig daemon start`
+retires it. When any check fails, it changes nothing and the start error says why.
 A wait shorter than the host needs only makes the start end pending sooner; it doesn't
 stop the child.
 Set the wait to what the host and its supervisor expect. A longer wait doesn't make a slow

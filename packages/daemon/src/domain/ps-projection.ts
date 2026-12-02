@@ -16,6 +16,7 @@ import {
 } from "./node-inventory.js";
 import { archiveWhereClause, type RigArchiveFilter } from "./rig-repository.js";
 import { runningNonArchivedRigIds } from "./periodic-snapshot-scheduler.js";
+import { withEachAddressResolvedOnce } from "./session-registry.js";
 import type { SeatActivityService } from "./seat-activity-service.js";
 import type { SeatStructuralActivityService } from "./seat-structural-activity-service.js";
 import type { AgentActivityStore } from "./agent-activity-store.js";
@@ -50,8 +51,7 @@ export interface PsEntry {
    */
   hasWorkCount: number;
   status: "running" | "partial" | "stopped";
-  /** Folded from members not explicitly stopped. Empty rigs and rigs whose
-   * members are all intentionally stopped derive `stopped`. */
+  /** Folded from members not explicitly stopped or in standby. An empty fold derives `stopped`. */
   lifecycleState: RigLifecycleState;
   uptime: string | null;
   latestSnapshot: string | null;
@@ -92,6 +92,9 @@ export { seatNeedsAttention, arbitratedNeedsInputSignal } from "./node-inventory
  *   - all nodes non-running, none recoverable → stopped.
  *   - mixed running + non-running          → degraded.
  *   - empty rig (no nodes)                 → stopped.
+ *   - a seat attached from an outside program (`unknown`: rig attach, an external CLI) counts with the running ones, as
+ *     it did while its record read running: OpenRig has nothing to start there and it hasn't been released, so attaching
+ *     one never makes a team read degraded or stopped. Its own row says its liveness is unknown.
  *
  * `recoverable` at rig level depends on per-node recoverability, which already accounts
  * for whether the rig's latest usable snapshot has a resume token for that node.
@@ -100,7 +103,7 @@ export function deriveRigLifecycleState(nodeStates: NodeLifecycleState[]): RigLi
   if (nodeStates.length === 0) return "stopped";
   if (nodeStates.some((s) => s === "attention_required")) return "attention_required";
 
-  const runningCount = nodeStates.filter((s) => s === "running").length;
+  const runningCount = nodeStates.filter((s) => s === "running" || s === "unknown").length;
   const totalCount = nodeStates.length;
 
   if (runningCount === totalCount) return "running";
@@ -112,14 +115,14 @@ export function deriveRigLifecycleState(nodeStates: NodeLifecycleState[]): RigLi
 }
 
 /** Shared display rollup for ps and the rig summaries consumed by the TUI.
- * Intentionally stopped seats remain in process counts and node diagnostics. */
+ * Explicitly stopped and standby seats remain visible in node diagnostics and totals. */
 export function deriveRigLifecycleFromInventory(
   inventory: readonly NodeInventoryEntry[],
   assignedWorkCount: (entry: NodeInventoryEntry) => number,
 ): RigLifecycleState {
   return deriveRigLifecycleState(
     inventory.filter((entry) => {
-      if (entry.intentionallyStopped) return false;
+      if (entry.intentionallyStopped || entry.standbyStopped) return false;
       const work = assignedWorkCount(entry);
       return !(isUnlaunchedHeldWithoutWork(entry, work) && !seatNeedsAttention(entry, null, null, work));
     }).map((entry) => entry.lifecycleState),
@@ -146,6 +149,9 @@ export function deriveRigLifecycleFromInventory(
  * reads the verdict; it NEVER mutates `sessions.status`.
  */
 export function isEffectivelyRunning(node: NodeInventoryEntry): boolean {
+  // A seat attached from an outside program (rig attach) counts as it did while its record read running: OpenRig can't
+  // see its process, and it hasn't been released, so attaching one never makes a team read partial.
+  if (node.sessionStatus === "attached") return true;
   if (node.sessionStatus !== "running") return false;
   // Positive evidence that no harness started: restore left the pane as a bare shell (its own marker). Other attention
   // keeps the existing running count; that count alone doesn't establish a useful harness when runtime evidence is unknown.
@@ -186,6 +192,12 @@ export class PsProjectionService {
   }
 
   getEntries(filter?: RigArchiveFilter, opts?: { seats?: boolean }): PsEntry[] {
+    // Each seat's address is asked for several times below (its hooks, its provider-failure record, its queue rows):
+    // the pass resolves each once.
+    return withEachAddressResolvedOnce(this.db, () => this.readEntries(filter, opts));
+  }
+
+  private readEntries(filter?: RigArchiveFilter, opts?: { seats?: boolean }): PsEntry[] {
     // OPR.0.3.3.19 - default excludes archived rigs at the projection layer
     // (NOT client-side). Explicit includeArchived/archivedOnly opt in.
     const cond = archiveWhereClause("r.archived_at", filter);

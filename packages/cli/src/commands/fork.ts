@@ -33,6 +33,7 @@ interface ForkResponse {
   launchAdditions?: "carried" | "partial" | "not_carried";
   launchAdditionsNote?: string;
   claudeAutoModeNote?: string;
+  processLimitsNote?: string;
 }
 
 export function forkCommand(depsOverride?: StatusDeps): Command {
@@ -121,6 +122,7 @@ Examples:
         if (data.launchAdditions === "partial") console.log("  Launch additions: partly carried from the source seat");
         if (data.launchAdditionsNote) console.log(`  Warning: ${data.launchAdditionsNote}`);
         if (data.claudeAutoModeNote) console.log(`  Warning: ${data.claudeAutoModeNote}`);
+        if (data.processLimitsNote) console.log(`  Warning: ${data.processLimitsNote}`);
         if (data.image) {
           console.log(`  Kept image: ${data.image.name} v${data.image.version} (pinned, protected from prune)`);
         } else {

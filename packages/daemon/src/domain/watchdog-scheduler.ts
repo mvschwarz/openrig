@@ -1,6 +1,10 @@
 import type { WatchdogJob, WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
-import type { ReminderPass, WatchdogPolicyEngine } from "./watchdog-policy-engine.js";
+import { watchdogSpecProblem, type ReminderPass, type WatchdogPolicyEngine } from "./watchdog-policy-engine.js";
 import { nextDueAt } from "./watchdog-due.js";
+import { watchdogSpecRepair } from "./watchdog-job-update.js";
+
+/** One turn of the event loop (setImmediate), not a microtask: queued I/O and timers run before the pass goes on. */
+export const yieldToLoop = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
 
 /**
  * Watchdog scheduler (PL-004 Phase C; daemon-native supervision tree
@@ -24,6 +28,8 @@ import { nextDueAt } from "./watchdog-due.js";
  *     next tick is delayed; we don't queue overlapping ticks.
  *   - Within a tick, jobs are evaluated sequentially. This bounds
  *     resource use and matches the POC's single-loop behavior.
+ *   - Between due jobs a tick takes one event-loop turn (setImmediate).
+ *     A test that fakes setImmediate must advance it, or fake only Date.
  *
  * Shutdown:
  *   - stop() sets shuttingDown=true, clears the timer, and awaits the
@@ -135,18 +141,43 @@ export class WatchdogScheduler {
     const active = this.jobsRepo.listActive();
     // Parked-row reminders due in this pass are held and sent at its end, one message per seat.
     const pass: ReminderPass = { held: [] };
+    let evaluated = false;
     for (const job of active) {
       if (this.shuttingDown) return;
       if (!isDue(job, nowMs)) continue;
+      // Let the event loop take a turn between jobs (the #2649 pattern): an evaluate that does its work without real I/O
+      // resolves at once, and awaiting it only runs microtasks, so without this one pass over every due job held the
+      // loop, and no request was answered until it ended. A job stopped meanwhile isn't evaluated; order is unchanged.
+      if (evaluated) {
+        await yieldToLoop();
+        if (this.shuttingDown) return;
+        if (this.jobsRepo.getById(job.jobId)?.state !== "active") continue;
+      }
+      evaluated = true;
       try {
         await this.policyEngine.evaluate(job, passStartedAt.toISOString(), pass);
       } catch (err) {
-        this.onTickError(err);
+        // A stored spec the daemon can't read or use fails the same way on every pass. It's reported once for that spec
+        // and shown in `rig watchdog list` and `status`; the job is retried as before, and the other jobs keep running.
+        const noted = this.policyEngine.noteInvalidSpec(job, err);
+        if (noted !== "known") this.onTickError(noted === "new" ? invalidSpecReport(job, err) : err);
       }
     }
     if (this.shuttingDown) return;
     await this.policyEngine.deliverHeldReminders(pass, (err) => this.onTickError(err), () => this.shuttingDown);
   }
+}
+
+/** The one report for a job whose stored spec can't be used: what's wrong, that it won't repeat, and the repair that
+ *  job supports. */
+function invalidSpecReport(job: WatchdogJob, err: unknown): Error {
+  const problem = watchdogSpecProblem(err)!;
+  return Object.assign(new Error(
+    `watchdog job ${job.jobId} (${job.policy}) can't be used: ${problem.code}${problem.field ? ` (${problem.field})` : ""}: ` +
+    `${problem.message}. This is reported once for this spec, and rig watchdog list and status show it; the other jobs ` +
+    `keep running. ${watchdogSpecRepair(job)}.`,
+    { cause: err },
+  ), { code: problem.code, jobId: job.jobId });
 }
 
 /**
