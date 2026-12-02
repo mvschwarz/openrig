@@ -5,9 +5,7 @@ import type { createDaemon } from "../../src/startup.js";
 export async function closeComposedDaemon(daemon: Awaited<ReturnType<typeof createDaemon>>): Promise<void> {
   try {
     // This worker can create instance/logs even after the main SQLite handle closes.
-    // Keep fixtures that select OPENRIG_HOME before importing startup isolated.
-    const { drainSlowOpRecorderOnShutdown } = await import("../../src/index.js");
-    await drainSlowOpRecorderOnShutdown(daemon.deps.slowOpRecorder);
+    await daemon.deps.slowOpRecorder?.close?.();
   } finally {
     try {
       await daemon.walCheckpointer?.stop();
