@@ -7,6 +7,7 @@ import { SessionRegistry } from "../src/domain/session-registry.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
+import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
@@ -44,6 +45,71 @@ const seats: string[] = [];
 afterAll(async () => {
   for (const s of seats) await tmux(`kill-session -t ${q(s)}`).catch(() => {}); // BY NAME, never kill-server
 });
+
+it.runIf(tmuxAvailableSync())("keeps the exact interactive Claude fork process when the next fork fails in real tmux", async () => {
+  const sessions = await tmux("list-sessions -F '#{session_name}'").catch(() => "");
+  expect(sessions).not.toMatch(/dev-guard@|dev-planner@|orch-|review-/);
+
+  const seat = "dev-impl@fork-cutover-rig";
+  seats.push(seat);
+  await tmux(`new-session -d -s ${q(seat)} -x 110 -y 24`);
+  const active = async () => (await tmux(`display-message -p -t ${q(seat)} '#{pane_id}:#{pane_pid}'`)).trim();
+  const incumbent = await active();
+  const db = createDb();
+  db.pragma("foreign_keys = ON");
+  migrate(db, ALL_MIGRATIONS);
+  try {
+    const rigRepo = new RigRepository(db);
+    const sessionRegistry = new SessionRegistry(db);
+    const discoveryRepo = new DiscoveryRepository(db);
+    const eventBus = new EventBus(db);
+    const rig = rigRepo.createRig("fork-cutover-rig");
+    const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", cwd: process.cwd() });
+    const stage = `openrig-fork-${node.id.toLowerCase()}`;
+    seats.push(stage);
+    const seatSession = sessionRegistry.registerSession(node.id, seat);
+    sessionRegistry.updateStatus(seatSession.id, "running");
+    sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: incumbent.split(":")[0] });
+    const parent = "11111111-1111-4111-8111-111111111111";
+    const child = "22222222-2222-4222-8222-222222222222";
+    sessionRegistry.updateResumeToken(seatSession.id, "claude_id", parent, "scrape");
+    let requested: string | undefined;
+    const provider: Pick<RuntimeAdapter, "runtime" | "launchHarness" | "checkReady"> = {
+      runtime: "claude-code",
+      async launchHarness(binding, opts) {
+        expect(binding.tmuxSession).toBe(stage);
+        requested = opts.forkSource?.value;
+        if (requested === parent) {
+          await tmux(`send-keys -t ${q(stage)} -l -- ${q("printf '\\nFIXTURE_FORK_B_READY\\n'; stty -echo; cat")}`);
+          await tmux(`send-keys -t ${q(stage)} Enter`);
+        }
+        return { ok: true, resumeToken: child, resumeType: "claude_id" };
+      },
+      async checkReady() {
+        if (requested === child) return { ready: false, reason: "No conversation found", code: "no_conversation_found" };
+        const content = await tmux(`capture-pane -p -t ${q(stage)}`);
+        return content.split("\n").includes("FIXTURE_FORK_B_READY") ? { ready: true } : { ready: false };
+      },
+    };
+    const service = new SeatHandoverService({ db, rigRepo, sessionRegistry, discoveryRepo, eventBus,
+      tmuxAdapter: new TmuxAdapter(exec), runtimeAdapters: { "claude-code": provider as RuntimeAdapter },
+      readinessTimeoutMs: 3000, sleep });
+    const first = await service.handover({ seatRef: seat, reason: "fork A to B", source: `fork:${seat}` });
+    expect(first).toMatchObject({ ok: true, result: { sourceOutcome: { mode: "fork" } } });
+    const interactive = await active();
+    expect(interactive).not.toBe(incumbent);
+    expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe(interactive.split(":")[0]);
+    const second = await service.handover({ seatRef: seat, reason: "fork B to C", source: `fork:${seat}` });
+    expect(requested).toBe(child);
+    expect(second).toMatchObject({ ok: false, message: expect.stringContaining("No conversation found") });
+    expect(await active()).toBe(interactive);
+    expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe(interactive.split(":")[0]);
+    expect(await tmux(`capture-pane -p -t ${q(seat)}`)).toContain("FIXTURE_FORK_B_READY");
+    expect(await tmux("list-sessions -F '#{session_name}'")).not.toContain(stage);
+  } finally {
+    db.close();
+  }
+}, 30_000);
 
 describe("seat-handover cutover money-proof (isolated tmux, both retiree-exit paths)", () => {
   it.runIf(tmuxAvailableSync())(

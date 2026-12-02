@@ -27,7 +27,7 @@ import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { activityRoutes } from "../src/routes/activity.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
-import { abandonOpenHandoverAttempt, openHandoverAttempt } from "../src/domain/seat-handover-attempts.js";
+import { abandonOpenHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt } from "../src/domain/seat-handover-attempts.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { SessionAddressConflict } from "../src/domain/session-registry.js";
 import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
@@ -711,7 +711,7 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
         node: db.prepare("SELECT tmux_session, tmux_pane FROM bindings WHERE node_id = ?").get(parentNodeId),
         tenure: sessionRegistry.currentOccupantTenure(parentNodeId),
       });
-      /** A fork handover that fails after its successor is ready (a live owner's claim on the pane, as in #2861 item
+      /** An older daemon's in-place fork handover that failed after its successor was ready (as in #2861 item
        *  2), whose owner then goes, so the attempt is left to recover. The pane's Claude then carries a fork's argv, as the
        *  adapter launches it: `--resume <forkedFrom> --fork-session` (default: the parent's conversation at launch; null:
        *  a wrapper that left no parent in the argv; `equals`: the `--resume=<id>` form). */
@@ -726,9 +726,19 @@ describe("#2985 recover: adopt the running successor of a failed handover", () =
         sessionRegistry.updateStatus(ownerSession.id, "running");
         const row = discoveryRepo.upsertDiscoveredSession({ tmuxSession: SEAT, tmuxPane: "%9", runtimeHint: "claude-code", confidence: "high" });
         discoveryRepo.markClaimed(row.id, owner.id);
-        const result = await service().handover({ seatRef: SEAT, source, reason: "context-wall" });
-        expect(result).toMatchObject({ ok: false, code: "discovered_not_active" });
-        expect(openHandoverAttempt(db, nodeId)).toMatchObject({ failedStep: "finalize", sourceOutcome: { mode: "fork", forkId: "captured" } });
+        const successorGeneration = sessionRegistry.reserveOccupantGeneration();
+        if (!successorGeneration) throw new Error("No reserved fixture generation");
+        recordFailedHandoverAttempt(db, {
+          nodeId, canonicalSession: SEAT, pane: "%9", runtime: "claude-code", successorGeneration,
+          predecessorGeneration: sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid ?? null,
+          predecessorSessionId: sessionId, sourceRaw: source, reason: "context-wall", operator: null,
+          resumeType: "claude_id", resumeToken: successorToken, contextDelivery: "not_sent",
+          departingProcess: "ended-graceful", launchAdditionNotes: [], startedWithoutRequired: [],
+          appliedLaunch: null, executable: null, executableIsScript: false, failedStep: "finalize",
+          failureCode: "discovered_not_active",
+          sourceOutcome: { mode: "fork", forkedFrom: source.slice("fork:".length), forkId: "captured" },
+        });
+        requested = true;
         sessionRegistry.updateStatus(ownerSession.id, "exited");
         rigRepo.archiveRig(otherRig.id);
         if (parentAtLaunch) {

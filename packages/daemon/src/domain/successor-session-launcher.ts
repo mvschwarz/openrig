@@ -459,7 +459,8 @@ export class SuccessorSessionLauncher {
    * seat's current occupant, which keeps the seat. It carries the seat's canonical session name and a reserved
    * generation; no session, binding or tenure is registered, so it has no authority until the switch commits. Its
    * target materials are prepared first, then it is launched fresh (no native history crosses runtimes) and waited
-   * on until ready. The caller retires the staging session on any failure.
+   * on until ready. A staged Claude fork uses the same launch boundary with a native parent.
+   * The caller retires the staging session on any failure.
    */
   async stageSuccessor(input: {
     node: SuccessorNode;
@@ -468,7 +469,11 @@ export class SuccessorSessionLauncher {
     occupantGeneration: string;
     onPaneCreated: (pane: string) => void;
     staged: Omit<StagedLaunch, "canonicalSession">;
+    forkSource?: ForkSource;
+    stagingEnv?: Record<string, string>;
   }): Promise<{ ok: true; activityGrantId?: string; tmuxPane: string; resumeToken?: string; resumeType?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[];
+      resumeProvenance?: "launcher" | "passed";
+      recheckReady?: () => Promise<ReadinessResult>;
       /** #3253: the staged successor started without the seat's requested process limit (the request stays stored). */
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
     | { ok: false; code: string; message: string;
@@ -485,6 +490,7 @@ export class SuccessorSessionLauncher {
       ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: process.execPath } : {}),
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration,
+      ...input.stagingEnv,
     });
     // #3253: the staging launch's own warning (a limit it went ahead without) reaches the switch's result, also when
     // the successor then fails, a later step throwing included.
@@ -504,13 +510,37 @@ export class SuccessorSessionLauncher {
       if (!blank.ok) {
         return { ok: false, code: "successor_pane_not_blank", message: `The staging pane is running ${blank.observed ?? "an unknown command"}, not a blank shell; the target runtime wasn't started.`, ...limitsNotice };
       }
+      const adapter = this.adapterFor(input.node.runtime);
+      const binding = successorBinding(input.node, input.stagingSession, pane, input.node.cwd ?? undefined,
+        input.occupantGeneration, input.staged.binding);
       const started = await this.startAgent(input.node, input.stagingSession, pane, input.node.cwd ?? undefined,
-        undefined, input.occupantGeneration, { ...input.staged, canonicalSession: input.canonicalSession });
+        input.forkSource, input.occupantGeneration, { ...input.staged, canonicalSession: input.canonicalSession }, binding, adapter);
       if (!started.ok) return { ...started, ...limitsNotice };
       const notes = [...(started.notes ?? []), ...(created.warnings ?? [])];
-      return { ...started, tmuxPane: pane, ...(notes.length ? { notes } : {}), ...limitsNotice };
+      return { ...started, tmuxPane: pane, ...(notes.length ? { notes } : {}), ...limitsNotice,
+        ...(input.forkSource && adapter ? { recheckReady: () => adapter.checkReady(binding) } : {}) };
     } catch (err) {
       return { ok: false, code: "successor_launch_failed", message: (err as Error).message, ...limitsNotice };
+    }
+  }
+
+  /** Retire only the pane this staging operation owns. The canonical seat is never the cleanup target. */
+  async retireStagedClaudePane(session: string, pane: string): Promise<PaneTerminationResult> {
+    try {
+      const panes = await this.tmuxAdapter.listPanes(session);
+      if (panes.length !== 1 || panes[0]?.id !== pane) {
+        return { ok: false, message: "The staging pane changed before cleanup." };
+      }
+      const terminal = await this.tmuxAdapter.paneTerminal?.(pane);
+      if (terminal && terminal.sessionName !== session) return { ok: false, message: "The staging pane moved before cleanup." };
+      const terminated = await this.terminateRetiree(pane, session, "claude-code", terminal);
+      if (!terminated.ok) return terminated;
+      const removed = await this.tmuxAdapter.killSession(session);
+      if (!removed.ok) return { ok: false, message: removed.message ?? "The staging session could not be removed." };
+      this.tmuxAdapter.finishLaunchBinding(session);
+      return terminated;
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) };
     }
   }
 
@@ -558,10 +588,12 @@ export class SuccessorSessionLauncher {
 
     let launch: Awaited<ReturnType<RuntimeAdapter["launchHarness"]>>;
     try {
-      launch = await adapter.launchHarness(binding, staged
-        ? { name: staged.canonicalSession }
-        : { name: tmuxSession, inPlace: true, ...(forkSource ? { forkSource } : {
-          ...(adapter instanceof CommunityHarnessRuntimeAdapter && adapter.firstInput() && firstInputText !== undefined ? { firstInputText } : {}) }) });
+      launch = await adapter.launchHarness(binding, {
+        name: staged?.canonicalSession ?? tmuxSession,
+        ...(!staged || forkSource ? { inPlace: true } : {}),
+        ...(forkSource ? { forkSource } : {
+          ...(!staged && adapter instanceof CommunityHarnessRuntimeAdapter && adapter.firstInput() && firstInputText !== undefined ? { firstInputText } : {}) }),
+      });
     } catch (err) {
       return { ok: false, code: "successor_launch_failed", message: `Successor harness launch threw: ${err instanceof Error ? err.message : String(err)}` };
     }

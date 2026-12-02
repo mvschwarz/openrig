@@ -1259,6 +1259,18 @@ describe("rig seat status", () => {
       expect(output).toContain("It was not checked.");
     });
     it.each([
+      ["interactive_only", "No saved conversation file was found"],
+      ["stored", "A conversation file is present"],
+      ["unknown", "Storage for this new fork could not be verified"],
+    ])("a staged Claude fork reports %s storage separately from the prompt", async (successor, evidence) => {
+      const output = await run({ source: { mode: "fork", ref: "dev-parent@seat-rig", raw: "fork:dev-parent@seat-rig" },
+        sourceOutcome: { mode: "fork", forkedFrom: "dev-parent@seat-rig", forkId: "captured",
+          claudeFork: { source: "reopened", successor } } }, "fork:dev-parent@seat-rig");
+      expect(output).toContain("Claude reopened the source and the fork reached its prompt.");
+      expect(output).toContain(evidence);
+      expect(output).not.toContain("successor runs in the same pane");
+    });
+    it.each([
       ["delivered", { startupContextDelivered: true }, undefined],
       ["unconfirmed", { startupContextDelivered: false }, { status: "unconfirmed", reason: "the prompt still looked staged in the input box" }],
     ])("a resumed rebuild (%s packet) doesn't say it started a new or fresh conversation", async (_name, side, restorePacket) => {
