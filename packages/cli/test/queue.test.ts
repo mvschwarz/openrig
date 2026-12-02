@@ -2533,7 +2533,7 @@ describe("rig queue CLI", () => {
     expect(process.exitCode).toBeUndefined();
   });
 
-  it.each(["", " ", "yesterday"])("list --updated-since rejects %j before a daemon read", async (time) => {
+  it.each(["", " ", "yesterday", "2026-12-01T05:00:00", "2026-12-01", "December 1 2026 05:00 GMT"])("list --updated-since rejects %j before a daemon read", async (time) => {
     const { deps, calls } = makeDeps();
     const program = createProgram({ queueDeps: deps });
     program.exitOverride();

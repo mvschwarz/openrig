@@ -2656,7 +2656,7 @@ Use --state <states> to select specific states explicitly.
 Use repeated --tag <tag> values to require every exact, case-sensitive tag; commas are literal. --mission <id> and --slice <id> add mission:<id> and slice:<id> filters. Exact duplicates collapse and blank values are refused. A returned row that lacks a requested tag reveals an older daemon that ignored the filter; an empty list cannot prove it applied it.
 
 --updated-since <time> combines with the other filters before the page limit.
-Use an ISO-8601 time with an explicit offset to avoid local timezone ambiguity.
+Use an ISO-8601 date and time ending in Z or an explicit numeric offset.
 A row claimed in the window and updated later still matches. Read 'rig queue transitions' for claim times.
 A capped or timed-out read is still partial. Differences between host clocks can affect which rows match.
 A clean or empty page cannot confirm that the daemon applied the time filter.
@@ -2703,13 +2703,17 @@ Examples:
         emitQueueListFilterError({ error: "tag_invalid", message: "tag filters cannot be blank" }, useJson);
         return;
       }
-      const updatedSinceMs = opts.updatedSince === undefined ? undefined : Date.parse(opts.updatedSince);
-      if (Number.isNaN(updatedSinceMs)) {
-        emitQueueListFilterError({
-          error: "updated_since_invalid",
-          message: "--updated-since requires a valid time, such as 2026-12-01T00:00:00Z",
-        }, useJson);
-        return;
+      let updatedSinceMs: number | undefined;
+      if (opts.updatedSince !== undefined) {
+        const withExplicitOffset = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+        updatedSinceMs = withExplicitOffset.test(opts.updatedSince) ? Date.parse(opts.updatedSince) : NaN;
+        if (Number.isNaN(updatedSinceMs)) {
+          emitQueueListFilterError({
+            error: "updated_since_invalid",
+            message: "--updated-since requires an ISO-8601 time with Z or a numeric offset, such as 2026-12-01T00:00:00Z",
+          }, useJson);
+          return;
+        }
       }
       // Normalize once so this host and a daemon in another timezone compare against the same instant.
       const updatedSince = updatedSinceMs === undefined ? undefined : new Date(updatedSinceMs).toISOString();
