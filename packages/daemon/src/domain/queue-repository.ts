@@ -117,6 +117,7 @@ import { isEpisodeRelay, isIssuedConversationAddress, RELAY_CLAIMED_PREFIX, RELA
 import { isSelfRoutedAddress } from "./issued-conversation-address.js";
 import { nativeAskPastWindow, nativePermissionHook, nativeWindowEndedNote, plainYesOrNo, runnerPermissionOrigin } from "./runner-permissions.js";
 import { isHostPairingAsk } from "./hosts/pairing-ask.js";
+import { shellQuote } from "../adapters/shell-quote.js";
 import { renderRelayedAnswers, type DirectAnswer, type RelayJournal, type RelayAnswerWrite, type RelayedAnswerReceipt, type ReturnedRelayAnswer } from "./relayed-answers.js";
 import { parseReplyToChoice, parseArrivalThread, parseReplyToThreadMissing, formatReplyToChoice, describeReplyToFallback, REPLY_TO_CHOICE_ACTOR, type ReplyToChoice } from "./reply-to-choice.js";
 import { classifyDestination, recordsNoWakeRoute, type DestinationClass } from "./gateway/destination-resolver.js";
@@ -3192,10 +3193,24 @@ export class QueueRepository {
     const result = this.db.transaction(() => {
       const ask = this.getByIdOrThrow(input.qitemId);
       const refuse = (message: string): never => { throw new QueueRepositoryError("relayed_answer_refused", message); };
-      if (!this.isPersonAddress(ask.destinationSession) || this.isPersonAddress(ask.sourceSession)
+      if (this.isPersonAddress(ask.sourceSession)
         || ask.humanIntent === "update" || ask.delegatedDecision || runnerPermissionOrigin(ask)
         || isHostPairingAsk(ask) || ask.tags?.includes("runner-permission") || ask.tags?.includes(PROMPT_ALERT_TAG)) {
         refuse("Only ordinary asks to a person take relayed answers, not permission requests or host pairing.");
+      }
+      // An ordinary ask to an address that isn't a registered person takes no relayed answer. At a conversation's address
+      // (the ones returnConversationClose returns a close from), that conversation's agent closes it with the person's
+      // words, so the refusal names that close, last and unpunctuated so a copy keeps their words exact. The kinds above
+      // keep their own message first: a permission ask there is decided, not closed.
+      if (!this.isPersonAddress(ask.destinationSession)) {
+        const at = ask.destinationSession;
+        const refusal = `This ask is addressed to ${at}, not to a registered person, so it takes no relayed answer.`;
+        if (this.isIssuedConversation(at) || this.isSelfRoutedConversation(at)) {
+          refuse(`${refusal} If you aren't the agent at that address, give the person's words to that agent. If you are, record `
+            + `their answer by closing it: OPENRIG_SESSION_NAME=${shellQuote(at)} rig queue update ${shellQuote(ask.qitemId)} `
+            + `--state done --closure-reason no-follow-on --resolution '<their words>'`);
+        }
+        refuse(refusal);
       }
       const fenced = !!this.transferFence(ask.qitemId);
       const questions = ask.humanQuestions ?? [];

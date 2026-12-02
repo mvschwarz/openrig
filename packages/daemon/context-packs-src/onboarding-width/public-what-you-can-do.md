@@ -476,9 +476,12 @@ your context, your compaction and your replacement — and it is the only thing 
   interval until an attempt is delivered or fails, and a shared one-shot timer attached with
   `--wake-watchdog` retires when its last attachment is consumed.
 - **`rig queue relay-answer <qitemId> --attributed-to <person> --channel <where> --text "<their
-  words>"`** — a person answered you somewhere else, but the question is another agent's ask: pass
-  their exact words back to it. It's always shown as relayed, never as the person's own answer or
-  as your decision. A structured ask needs `--question-id`, plus `--option-id` when they chose an
+  words>"`** — a person answered you somewhere else, but the question is another agent's ask
+  addressed to that person: pass their exact words back to it. An ordinary question addressed to your
+  own address (a conversation's return route, say) isn't relayed: record their answer by closing it with
+  `OPENRIG_SESSION_NAME=<your address> rig queue update <qitemId> --state done --closure-reason no-follow-on
+  --resolution '<their words>'`. A seat's permission ask there is decided with `rig seat decide-permission` instead.
+  A relay is always shown as relayed, never as the person's own answer or as your decision. A structured ask needs `--question-id`, plus `--option-id` when they chose an
   option; add `--answered-at` only when you know it. A fully answered ask closes and returns to the
   agent that asked, and unanswered parts stay open. A later direct answer from the person corrects
   an identifiable question; an unplaceable reply is forwarded without changing an answer.
