@@ -7,6 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { gzipSync } from "node:zlib";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import YAML from "yaml";
@@ -687,6 +688,87 @@ test("CR-F5: a ledger file missing required history stops the release, naming th
   const skipped = await fetchVerify({ inputs: inputsFor(cli, acp), outDir: out(),
     api: api([{ id: 31, name: `npm-publish-ledger-${V}-2-1.json`, state: "starter" }], { 31: Buffer.alloc(0) }) });
   assert.deepEqual(skipped.ledger, emptyLedger(V));
+  // R3-C-F1: only "starter" is skipped. A file in any other state is read: its uncertain history survives.
+  const uncertain = emptyLedger(V);
+  reserveBoth(uncertain, "50-1");
+  for (const state of ["open", "uploading-something-new", null, 42]) {
+    const read = await fetchVerify({ inputs: inputsFor(cli, acp, { run: "51-1" }), outDir: out(),
+      api: api([{ id: 32, name: `npm-publish-ledger-${V}-50-1-reserve.json`, state }], { 32: Buffer.from(JSON.stringify(uncertain)) }) });
+    assert.equal(uploadStatus(read.ledger, "cli", "51-1"), "unknown", `state ${state}`);
+    assert.equal(planUpload({ key: "cli", observation: { state: "absent" }, ledger: read.ledger, retryAfterUnknown: "none" }).action, "observe");
+  }
+  // ...and a malformed body in an odd state is validated, stopping with the file named.
+  await assert.rejects(fetchVerify({ inputs: inputsFor(cli, acp), outDir: out(),
+    api: api([{ id: 33, name: `npm-publish-ledger-${V}-3-1.json`, state: "weird" }], { 33: Buffer.from("{}") }) }),
+  /npm-publish-ledger-0\.7\.28-3-1\.json is for undefined/);
+  // An uploaded valid file is preserved, and no ledger assets at all is still a usable first release.
+  const preserved = await fetchVerify({ inputs: inputsFor(cli, acp, { run: "51-1" }), outDir: out(),
+    api: api([{ id: 34, name: `npm-publish-ledger-${V}-50-1-reserve.json`, state: "uploaded" }], { 34: Buffer.from(JSON.stringify(uncertain)) }) });
+  assert.equal(uploadStatus(preserved.ledger, "acp", "51-1"), "unknown");
+  assert.deepEqual((await fetchVerify({ inputs: inputsFor(cli, acp), outDir: out(), api: api([], {}) })).ledger, emptyLedger(V));
+});
+
+test("CR-F3: correctly served metadata reads as served through the real registry client", async () => {
+  const [cliPkg] = PACKAGES;
+  const archive = cliArchive();
+  const want = inputsFor(archive, acpArchive()).packages.cli;
+  const tarballUrl = "https://r.example/@openrig/cli/-/cli-0.7.28.tgz";
+  const routes = {
+    [`https://r.example/@openrig%2fcli/${V}`]: { json: { name: "@openrig/cli", version: V, dist: { integrity: want.integrity, tarball: tarballUrl } } },
+    "https://r.example/@openrig%2fcli": { json: { name: "@openrig/cli", versions: { [V]: { dist: { integrity: want.integrity, tarball: tarballUrl } } } } },
+    "https://r.example/-/package/@openrig%2fcli/dist-tags": { json: { latest: V, rc: "0.6.4-rc.1" } },
+    [tarballUrl]: { bytes: archive },
+  };
+  const fetchImpl = async (url) => {
+    const route = routes[url];
+    if (!route) return { status: 404, ok: false };
+    return { status: 200, ok: true, json: async () => route.json, arrayBuffer: async () => route.bytes };
+  };
+  const client = registryClient({ registry: "https://r.example", fetchImpl });
+  const observation = await observeSafely(client, cliPkg, want, V);
+  assert.equal(observation.state, "served", observation.detail);
+  assert.deepEqual(await client.distTags("@openrig/cli"), { latest: V, rc: "0.6.4-rc.1" });
+  assert.equal(planUpload({ key: "cli", observation, ledger: emptyLedger(V), retryAfterUnknown: "none" }).action, "none");
+});
+
+test("CR-F2: a real npm publish against a failing registry submits exactly one PUT (npm's default would retry)", async (t) => {
+  const npmCheck = spawnSync("npm", ["--version"], { encoding: "utf8" });
+  if (npmCheck.status !== 0) { t.skip("npm is not on PATH"); return; }
+  const work = mkdtempSync(join(tmpdir(), "npm-exact-put-"));
+  const putLog = join(work, "puts.log");
+  // The fake registry runs in its own process: npmRunner blocks this one while npm runs.
+  const server = spawn(process.execPath, ["-e", `
+    const http = require("node:http"); const fs = require("node:fs");
+    const server = http.createServer((req, res) => {
+      if (req.method === "PUT") fs.appendFileSync(${JSON.stringify(putLog)}, req.url + "\\n");
+      req.resume();
+      req.on("end", () => { res.writeHead(503, { "content-type": "application/json" }); res.end('{"error":"unavailable"}'); });
+    });
+    server.listen(0, "127.0.0.1", () => process.stdout.write(String(server.address().port) + "\\n"));
+  `], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => server.kill());
+  const port = await new Promise((resolve, reject) => {
+    server.stdout.once("data", (chunk) => resolve(String(chunk).trim()));
+    server.once("exit", (code) => reject(new Error(`fake registry exited ${code}`)));
+  });
+  const registry = `http://127.0.0.1:${port}/`;
+  const file = join(work, `openrig-cli-${V}.tgz`);
+  writeFileSync(file, cliArchive());
+  const userconfig = join(work, "npmrc");
+  writeFileSync(userconfig, `//127.0.0.1:${port}/:_authToken=test-only-token\n`);
+  const env = { ...process.env, npm_config_userconfig: userconfig, npm_config_cache: join(work, "cache"),
+    npm_config_update_notifier: "false", npm_config_fetch_retry_mintimeout: "10", npm_config_fetch_retry_maxtimeout: "50" };
+  for (const key of Object.keys(env)) if (/^(ACTIONS_ID_TOKEN|NODE_AUTH_TOKEN|NPM_TOKEN)/.test(key)) delete env[key];
+  const ours = npmRunner({ env, registry }).publish(file, stageTag(V));
+  assert.notEqual(ours.status, 0);
+  const oursPuts = readFileSync(putLog, "utf8").trim().split("\n").length;
+  assert.equal(oursPuts, 1, `npmRunner.publish submitted ${oursPuts} PUTs`);
+  // The same publish without --fetch-retries=0 re-submits: the control can tell the difference.
+  writeFileSync(putLog, "");
+  spawnSync("npm", ["publish", file, "--access", "public", "--tag", stageTag(V), "--ignore-scripts", "--provenance=false",
+    "--registry", registry], { encoding: "utf8", env: { ...env, NPM_CONFIG_PROVENANCE: "false" }, timeout: 120000 });
+  const defaultPuts = readFileSync(putLog, "utf8").trim().split("\n").filter(Boolean).length;
+  assert.ok(defaultPuts > 1, `npm's default submitted ${defaultPuts} PUT(s)`);
 });
 
 test("N6: a transient failed read during planning is waited out later, not a crash", async () => {

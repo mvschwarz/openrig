@@ -265,9 +265,10 @@ export async function fetchVerify({ inputs, api, outDir, log = () => {} }) {
     .sort((a, b) => a.id - b.id);
   const ledgers = [];
   for (const entry of ledgerAssets) {
-    // GitHub leaves an empty "starter" asset when an upload fails part-way; it never held history.
-    if (entry.state !== undefined && entry.state !== "uploaded") {
-      log(`skipped ledger ${entry.name}: upload state ${entry.state}`);
+    // GitHub leaves an empty "starter" asset when an upload fails part-way; that known state never held history
+    // and is the only one skipped. Every other state is read and validated, so nothing is dropped unread.
+    if (entry.state === "starter") {
+      log(`skipped ledger ${entry.name}: incomplete upload (state starter)`);
       continue;
     }
     let parsed;
@@ -513,7 +514,7 @@ export function classifyPublish(result) {
 export const NPM_CALL_MINUTES = 10;
 export const MAX_OBSERVE_MINUTES = 60;
 
-export function npmRunner({ spawn = spawnSync, npmBin = "npm", env = process.env } = {}) {
+export function npmRunner({ spawn = spawnSync, npmBin = "npm", env = process.env, registry = REGISTRY } = {}) {
   const run = (args) => {
     const result = spawn(npmBin, args, {
       encoding: "utf8",
@@ -526,11 +527,11 @@ export function npmRunner({ spawn = spawnSync, npmBin = "npm", env = process.env
     // --fetch-retries=0: npm's transport would otherwise re-send the publish PUT on 408/429/5xx, so one recorded
     // attempt could be several writes. Recovery belongs to observation and the explicit retry input instead.
     publish: (file, tag) => run(["publish", file, "--access", "public", "--tag", tag, "--ignore-scripts",
-      "--provenance=false", "--fetch-retries=0", "--registry", REGISTRY]),
-    distTagAdd: (name, version, tag) => run(["dist-tag", "add", `${name}@${version}`, tag, "--registry", REGISTRY]),
-    distTagRm: (name, tag) => run(["dist-tag", "rm", name, tag, "--registry", REGISTRY]),
+      "--provenance=false", "--fetch-retries=0", "--registry", registry]),
+    distTagAdd: (name, version, tag) => run(["dist-tag", "add", `${name}@${version}`, tag, "--registry", registry]),
+    distTagRm: (name, tag) => run(["dist-tag", "rm", name, tag, "--registry", registry]),
     install: (prefix, spec) => run(["install", "--prefix", prefix, "--no-save", "--ignore-scripts", "--no-audit",
-      "--no-fund", "--cache", join(prefix, ".npm-cache"), "--registry", REGISTRY, spec]),
+      "--no-fund", "--cache", join(prefix, ".npm-cache"), "--registry", registry, spec]),
   };
 }
 
