@@ -39,6 +39,16 @@ describe("Claude windows: the seats' status-line samples", () => {
     expect(row!.source).toEqual({ kind: "claude_statusline_samples", host: "local" });
   });
 
+  it("prefers a usable seat when another sample time is unreadable or too far in the future", () => {
+    for (const badTime of ["invalid", at(120)]) {
+      const samples = [sample("a@rig", "five_hour", 90, badTime), sample("b@rig", "five_hour", 25, at(-1))];
+      const [row] = windowsWith(() => samples).project(NOW);
+      expect(row!.windows[0]).toMatchObject({ seatSession: "b@rig", usedPercent: 25, freshness: "fresh" });
+    }
+    const [unavailable] = windowsWith(() => [sample("a@rig", "five_hour", 90, at(120))]).project(NOW);
+    expect(unavailable!.windows[0]!.freshness).toBe("unavailable");
+  });
+
   it("an idle seat stops advancing, so its windows age to stale", () => {
     const [row] = windowsWith(() => [sample("a@rig", "weekly", 40, at(-20))]).project(NOW);
     expect(row!.windows[0]).toMatchObject({ freshness: "stale", freshnessReason: "observed 20 min ago (fresh for 15 min)" });
