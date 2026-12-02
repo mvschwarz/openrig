@@ -2071,7 +2071,7 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
 
   cmd
     .command("relay-answer <qitemId>")
-    .description("Record a person's verbatim answer given elsewhere, on an ask addressed to that person, and return it when the ask is fully answered (a question addressed to the person's own conversation is closed there with rig queue update --resolution instead)")
+    .description("Record a person's verbatim answer given elsewhere, on an ask addressed to that person, and return it when the ask is fully answered (an ordinary question addressed to the person's own conversation is closed there with rig queue update --resolution instead; a seat's permission ask there is decided with rig seat decide-permission)")
     .requiredOption("--attributed-to <person>", "The person who actually answered (a human seat or @external address), e.g. reader@external")
     .requiredOption("--channel <channel>", "Where the person gave the answer")
     .requiredOption("--text <text>", "The person's verbatim words")

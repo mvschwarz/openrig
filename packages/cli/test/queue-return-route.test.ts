@@ -248,8 +248,8 @@ describe("queue create --return-route", () => {
       + "and its seats' prompts (not choice dialogs) go to that conversation as tasks."]);
   });
 
-  it("relay-answer's help sends a question addressed to the person's own conversation to its close", () => {
+  it("relay-answer's help sends an ordinary question at the person's own conversation to its close, and a permission ask to its decision", () => {
     const relay = queueCommand(deps(null)).commands.find((c) => c.name() === "relay-answer")!;
-    expect(relay.description()).toContain("(a question addressed to the person's own conversation is closed there with rig queue update --resolution instead)");
+    expect(relay.description()).toContain("(an ordinary question addressed to the person's own conversation is closed there with rig queue update --resolution instead; a seat's permission ask there is decided with rig seat decide-permission)");
   });
 });
