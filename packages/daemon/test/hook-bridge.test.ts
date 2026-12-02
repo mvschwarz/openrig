@@ -94,6 +94,26 @@ describe("the hook bridge (slice 13)", () => {
     expect(bridge.poll(nodeId, next.armId)).toMatchObject({ action: "deliver" });
   });
 
+  // #4272: Claude Code sends StopFailure, not Stop, when an API error ends the turn. Its waiter arms a boundary like Stop's,
+  // so the messages queued during the failed turn are delivered there, not held until the turn bound and then typed.
+  it("counts a StopFailure as a turn boundary: the woken turn that ends on an API error re-arms idle and delivers what's queued", () => {
+    optIn();
+    const first = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });
+    queue("wakes the seat", "m1");
+    const polled = bridge.poll(nodeId, first.armId) as { batchId: string };
+    bridge.ack(nodeId, session, occupant, first.armId, polled.batchId);
+    bridge.turnStarted(nodeId); // the woken input's own prompt
+    queue("during the turn that fails", "m2");
+    now += 2_000;
+    const failed = bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "StopFailure" });
+    expect(bridge.live(nodeId)).toBe(true);
+    expect(bridge.status(nodeId, occupant)).toMatchObject({ live: true, arm: { hookEvent: "StopFailure" },
+      turn: { state: "idle", since: new Date(now).toISOString() } });
+    const delivered = bridge.poll(nodeId, failed.armId);
+    expect(delivered.action === "deliver" && delivered.messages.map((m) => m.outboxId)).toEqual(["m2"]);
+    expect(bridge.dueForFallback()).toEqual([]);
+  });
+
   it("types after the live bound when the waiter is gone, and reports why", () => {
     optIn();
     bridge.arm({ nodeId, sessionName: session, generation: occupant, hookEvent: "Stop" });

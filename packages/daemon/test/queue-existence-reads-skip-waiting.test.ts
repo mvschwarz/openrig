@@ -1,7 +1,7 @@
-// Reads that only need a row's existence or state skip the waiting projection (getById's { waiting: false }), the
+// Reads that only need a row's existence or state skip the waiting projection, the
 // per-row work a listing's face needs: the transitions route's existence check, the Slack notification-episode lookup,
 // and the watchdog ladder's recoveryOwnsWake and appendNote pre-reads. What each answers is unchanged. Real SQLite with
-// every migration and the real queue; only getById is observed.
+// every migration and the real queue; the transition-history check must not read live activity.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -37,7 +37,8 @@ describe("existence and state reads skip the waiting projection", () => {
     const row = await repo.create({ sourceSession: "asker@r", destinationSession: "worker@r", body: "work", nudge: false });
     repo.update({ qitemId: row.qitemId, actorSession: "worker@r", state: "in-progress", transitionNote: "claimed" });
     const expected = repo.listTransitions(row.qitemId);
-    const getById = vi.spyOn(repo, "getById");
+    const activity = vi.fn(() => null);
+    repo.attachActivityReader(activity);
     const app = new Hono();
     app.use("*", async (c, next) => { c.set("queueRepo" as never, repo); await next(); });
     app.route("/api/queue", queueRoutes());
@@ -49,7 +50,7 @@ describe("existence and state reads skip the waiting projection", () => {
     expect(missing.status).toBe(404);
     expect(await missing.json()).toEqual({ error: "qitem_not_found" });
 
-    expect(getById.mock.calls).toEqual([[row.qitemId, { waiting: false }], ["qitem-missing", { waiting: false }]]);
+    expect(activity).not.toHaveBeenCalled();
   });
 
   it("the Slack notification-episode lookup reads each row without it, and projects the same alert", async () => {

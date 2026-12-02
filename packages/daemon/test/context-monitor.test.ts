@@ -293,11 +293,7 @@ describe("ContextMonitor", () => {
     const usage = store.getForNode(node.id, sessionName);
     expect(usage.availability).toBe("known");
     expect(usage.usedPercentage).toBe(67);
-    expect(ensureContextCollectorSpy).toHaveBeenCalledWith({
-      nodeId: node.id,
-      cwd: undefined,
-      tmuxSession: sessionName,
-    });
+    expect(ensureContextCollectorSpy).not.toHaveBeenCalled();
   });
 
   it.each(["attention_required", "failed"])("records native OMP usage without promoting an unresolved %s start", async status => {
@@ -487,6 +483,9 @@ describe("ContextMonitor", () => {
     const usage = store.getForNode(node.id, "adopted-session");
     expect(usage.availability).toBe("known");
     expect(usage.usedPercentage).toBe(67);
+    expect(ensureContextCollectorSpy).toHaveBeenCalledWith({
+      nodeId: node.id, cwd: undefined, tmuxSession: "adopted-session",
+    });
   });
 
   it("external_cli Claude sessions are not polled", async () => {

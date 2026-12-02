@@ -103,7 +103,7 @@ import { DRAFT_HELD_REOFFER_MS } from "./draft-held-reoffer.js";
 /** A queue wake the draft-aware guard held for a draft in the input (#48). */
 import { physicalSessionName, SessionRegistry } from "./session-registry.js";
 import type { QueueWakeFacts } from "./draft-aware-delivery.js";
-import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, type PickupReceipt } from "./queue-pickup.js";
+import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "./queue-blocker.js";
@@ -6637,6 +6637,11 @@ export class QueueRepository {
     return { bySource, byId };
   }
 
+  /** Check recorded existence without projecting delivery, pickup or live owner activity. */
+  exists(qitemId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(qitemId) !== undefined;
+  }
+
   /** opts.waiting: false skips the row's waiting view (the stuck sweep's own reads); the default builds it. Per call:
    *  it never changes what another read returns. */
   getById(qitemId: string, opts?: { waiting?: boolean }): QueueItem | null {
@@ -8145,14 +8150,8 @@ export class QueueRepository {
   private activityReader?: WaitingActivityReader;
   attachActivityReader(reader: WaitingActivityReader): void { this.activityReader = reader; }
 
-  /** #2661 (c): since when (ISO) the daemon owes a seat its managed post-compaction stages, or null. */
-  private compactionReader?: (session: string) => string | null;
-  attachCompactionReader(reader: (session: string) => string | null): void { this.compactionReader = reader; }
-
-  compactionOwedSince(session: string | null | undefined): string | null {
-    if (!session) return null;
-    try { return this.compactionReader?.(session) ?? null; } catch { return null; }
-  }
+  private compactionReader?: PickupCompactionReader;
+  attachCompactionReader(reader: PickupCompactionReader): void { this.compactionReader = reader; }
 
   private workflowGuidance?: (packetId: string) => string[];
   attachWorkflowGuidance(reader: (packetId: string) => string[]): void { this.workflowGuidance = reader; }
@@ -8315,7 +8314,7 @@ export class QueueRepository {
       needsInput: activity?.needsInput.count,
       needsInputReason: activity?.needsInput.reason,
       backgroundWork: activity?.backgroundWork ?? null,
-      compactionOwedSince: this.compactionOwedSince(row.destination_session),
+      compaction: readPickupCompaction(this.compactionReader, row.destination_session),
       // Under any of the owner's names, as the hosted check-in status reads it.
       inboxCheckInAt: () => { const checkIn = this.lastInboxCheckIn(row.destination_session); return checkIn.state === "seen" ? checkIn.at : null; },
       claimedAt: row.claimed_at,

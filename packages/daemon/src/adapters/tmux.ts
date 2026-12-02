@@ -1616,7 +1616,7 @@ export class TmuxAdapter {
       if (probe.state !== "present") return false;
       const panes = await this.listPanes(target.session);
       return panes.length === 1 && panes[0]!.id === target.pane && await this.isPaneDead(target.pane);
-    }, target => this.lastClientActivity(target.session));
+    }, target => this.lastClientActivity(target.session), target => this.cancelPaneMode(target.session));
   }
 
   /** When a writable tmux client attached to this session last had activity (epoch ms, whole seconds), or null when no

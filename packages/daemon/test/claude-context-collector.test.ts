@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
+import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
 import { replaceFile } from "../src/adapters/replace-file.js";
 import type { NodeBinding } from "../src/domain/runtime-adapter.js";
@@ -702,6 +703,31 @@ describe("instance-owned collector provisioning", () => {
     expect(f.fsOps.writeFile).not.toHaveBeenCalled();
     expect(paths.map(p => ({ mtime: statSync(p).mtimeMs, inode: statSync(p).ino }))).toEqual(before);
     expect([readFileSync(f.dest), readFileSync(f.settings)]).toEqual(content);
+  });
+
+  it.each([false, true])("migrates legacy launch settings when no adopted session uses the collector and hooks (adopted=%s)", (adopted) => {
+    const f = fixture();
+    const legacy = join(f.cwd, ".openrig", "context-collector.cjs");
+    mkdirSync(dirname(legacy));
+    writeFileSync(legacy, "// old instance copy");
+    mkdirSync(dirname(f.settings));
+    const userHook = { type: "command", command: "my-hook" };
+    const hook = { type: "command", command: managedClaudeNodeCommand(process.execPath, claudeActivityRelayPath(f.stateDir)) };
+    const line = { type: "command", command: managedClaudeNodeCommand(process.execPath, legacy, "/old/context"), padding: 2 };
+    writeFileSync(f.settings, JSON.stringify({ statusLine: line, hooks: { Stop: [{ hooks: [hook, userHook] }] }, env: { KEEP: "yes" } }));
+    const adapter = new ClaudeCodeAdapter({ tmux: {} as TmuxAdapter, stateDir: f.stateDir,
+      collectorAssetPath: f.asset, fsOps: f.fsOps, isSharedLegacyCollector: () => adopted });
+    const warnings: string[] = [];
+    expect(adapter.stageContextCollector()).toBe(f.dest);
+    adapter.removeLegacyLaunchSettings(f.cwd, "new-seat", warnings);
+    expect(warnings).toEqual([]);
+    expect(JSON.parse(readFileSync(f.settings, "utf8"))).toEqual({
+      statusLine: adopted ? line : { padding: 2 }, hooks: { Stop: [{ hooks: adopted ? [hook, userHook] : [userHook] }] }, env: { KEEP: "yes" },
+    });
+    expect(existsSync(legacy)).toBe(adopted);
+    const first = statSync(f.settings).ino;
+    adapter.removeLegacyLaunchSettings(f.cwd, "new-seat", warnings);
+    expect(statSync(f.settings).ino).toBe(first);
   });
 
   it.each(["wrong size", "symlink"])("replaces an instance copy with %s unread, then verifies the regular replacement", (kind) => {

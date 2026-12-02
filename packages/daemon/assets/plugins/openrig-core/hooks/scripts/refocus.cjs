@@ -594,7 +594,7 @@ function runsForThisSeatsProject(env = process.env) {
       return;
     }
 
-    if (start.exclusive && liveDelivery(state.deliveryClaim)) {
+    if (liveDelivery(state.deliveryClaim)) {
       if (onDemand && promptId && state.deliveryClaim.promptId && promptId !== state.deliveryClaim.promptId) {
         const pending = {
           pendingOn: state.pendingOn || event,
@@ -602,7 +602,7 @@ function runsForThisSeatsProject(env = process.env) {
           pendingRevision: crypto.randomUUID(),
         };
         Object.assign(state, pending);
-        if (!start.write(state)) start.writeDeferred("other", pending);
+        if (!start.exclusive || !start.write(state)) start.writeDeferred("other", pending);
       }
       process.stderr.write("refocus: another hook is delivering. Any later pending work stays queued\n");
       return;
@@ -709,15 +709,16 @@ function runsForThisSeatsProject(env = process.env) {
       additionalContext,
     },
   });
+  // Reserve the existing completion guard before emitting. Acquiring it only in
+  // the stdout callback can leave a delivered revision pending when it is busy.
+  const finish = claimed ? openRefocusState(stateFile) : null;
+  if (finish && !finish.exclusive) {
+    process.stderr.write("refocus: completion state is busy; the refocus remains pending\n");
+    return;
+  }
   process.stdout.write(output, (error) => {
-    // The report gets its own window after the attempt's lookups, however long they actually took (default lookups keep
-    // their fixed caps, so a default attempt can run past its 4.5 s budget).
-    recordRefocusResult({ home, seat, identity, failed: failed || Boolean(error), env: childEnv,
-      deadlineMs: Math.max(BUDGET_MS, Math.floor(process.uptime() * 1_000)) + REPORT_MS });
-    if (!claimed) return;
-    const finish = openRefocusState(stateFile);
     try {
-      if (!finish.exclusive) return;
+      if (!finish) return;
       const latest = finish.read();
       if (latest?.deliveryClaim?.id !== claim.id) return;
       delete latest.deliveryClaim;
@@ -741,7 +742,10 @@ function runsForThisSeatsProject(env = process.env) {
       }
       finish.write(latest);
     } finally {
-      finish.close();
+      finish?.close();
+      // Report after releasing the completion guard; the daemon lookup must not hold it.
+      recordRefocusResult({ home, seat, identity, failed: failed || Boolean(error), env: childEnv,
+        deadlineMs: Math.max(BUDGET_MS, Math.floor(process.uptime() * 1_000)) + REPORT_MS });
     }
   });
 })();
