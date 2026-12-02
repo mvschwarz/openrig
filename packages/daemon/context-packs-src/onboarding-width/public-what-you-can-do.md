@@ -770,8 +770,9 @@ inherited, and when a seat names itself as the route while holding the conversat
 `rig queue create` says so in a note. A seat that handed its routed work on in the last 60 minutes
 sends its prompts to that work's route, and recovery work the stuck-work sweep files keeps the
 stalled work's route. A Codex seat stopped at Codex's command approval reads as a permission prompt,
-and when its work came from the conversation each new approval reaches it as its own task. A prompt
-answered in the seat's own terminal while OpenRig is still recording it, or whose record's response
+and when its work came from the conversation each new approval reaches it as its own task, though of
+several that Codex queues from one parallel step, only the first does. A prompt answered in the seat's
+own terminal while OpenRig is still recording it, or whose record's response
 was lost, is withdrawn from the conversation by the openrig-core plugin instead of left there. A
 permission ask that reaches the conversation guides the person's agent to decide an action that an
 instruction they already gave clearly covers, recording their earlier words and telling them
