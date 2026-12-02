@@ -76,6 +76,9 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     Its last line is the result, such as "Installed openrig. Plugin is now active.", or what to do next: if it says to
     run `/reload-plugins`, ask for that as its own short request. A no or a cancel installs nothing. The command doesn't
     start a turn for you, so ask them to send any message once it's done, such as "done", then check (below).
+    They can type it while you're working: Claude Code queues a command until your turn ends. Until its result shows
+    here or they say not now, end each message you send them with the command, relays included, since the team's
+    prompts can push it off their screen; never hold a relay for it.
     If it says `Marketplace "openrig-app" is already added from a different source`, an earlier install added the
     plugin from another folder, and Claude Code kept that one and installed nothing. Tell them, and ask which source
     to use before changing anything. To keep the one they have, they type `/plugin install openrig@openrig-app`. To use

@@ -20,23 +20,28 @@ file is loading it. Follow it from here, not the install notes that sent you, an
 up until step 2's handover is done. The same goes if `/rigs` or your skill tool said this skill doesn't exist.
 
 **The goal is a team doing the person's work, not just an install.** Go through the steps in order and stop early only
-if the person asks. Give what they want built to OpenRig's operator (step 2) instead of building it yourself.
+if the person asks. Give what they want built to OpenRig's operator (step 2) instead of building it yourself or with a
+subagent, even while an install step waits on their answer.
 
 **The journey, in order** (each step is below; these are the ones that get skipped):
 1. Install and set up OpenRig (step 1).
 2. Start OpenRig. If no one is registered, offer to register the person before the handoff (step 2).
-3. Hand the goal to the operator with a return route (step 2).
-4. Right after the handover, start the background wait in step 2, and start it again each time it ends, once you've
-   handled what it brought, for as long as work you handed over is open. Keep it with the plugin too: its hooks check
+3. Hand the goal to the operator with a return route (step 2), even with one provider signed in or no OpenRig window:
+   the operator fits the team to the person's logins. Don't start a team yourself unless they ask.
+4. Right after the handover, start the background wait in step 2 as the receipt prints it (a wait on one task's state
+   misses new tasks the team sends), and start it again each time it ends, once you've handled what it brought, for as
+   long as work you handed over is open. Keep it with the plugin too: its hooks check
    only for two hours after each Claude Code turn, and a setting can turn them off. Without the plugin or a running
    wait, nothing tells you the team asked: its questions wait until the person asks you. Don't say you'll notice the
    team's next task unless one of them is on.
 5. Then offer the openrig plugin, unless this app already has it (step 2). If any other question to the person is open
    (registering, the OpenRig window, a commit author, the operator's first questions), ask or relay it first and wait
    for the reply; then offer the plugin in your next message, alone, never in a list or a plan they approve. It's due
-   once their answers to the operator's first questions are relayed, and it doesn't hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it active. In Codex,
-   ask the offer in your reply and end your turn: not with a question tool, and not as the approval of an install
-   command.
+   once their answers to the operator's first questions are relayed, and it doesn't hold up the work. In Claude Code, a
+   yes is one command they type here, which installs it and makes it active; they can type it while you work. Until
+   it's installed or they say not now, end each message to them with that command, relays included, so the team's
+   prompts don't push it off their screen. In Codex, ask the offer in your reply and end your turn: not with a question
+   tool, and not as the approval of an install command.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3). Bring the team's
    prompts here for the person to answer: never send them to attach to a seat's terminal, and never type raw tmux keys
    into a seat (principle 4).
@@ -265,7 +270,10 @@ commands; if the two ever differ, this step is right.
     from the OpenRig whose `rig` you're using (its `rig doctor` names it; not `npm root -g`).
     Claude Code's own screens ask them to confirm it and where to install it, and its last line says whether it's
     active or what to do next, such as typing `/reload-plugins`. Ask them to send any message after it, then check what
-    loaded: an active plugin isn't yet a question from the team arriving. In an older Claude Code, when you can't tell
+    loaded: an active plugin isn't yet a question from the team arriving. They can type it while you work: Claude Code
+    queues it until your turn ends. Until its result shows here or they say not now, end each message you send them
+    with the command, relays included: the team's prompts follow the offer quickly and push it off their screen. Never
+    hold a relay for it. In an older Claude Code, when you can't tell
     its version, after that command answers with an error, with a space in the folder's path or in an app without
     `/plugin`, you install it from your shell (say which way you're using), and it's active only after they type
     `/reload-plugins`, so ask for that as its own short request. In Codex, its hooks run here only after the person
