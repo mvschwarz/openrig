@@ -8,6 +8,7 @@ import { classifyColdStartStop } from "../src/domain/seat-cold-start.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { stopBeforeStart } from "../src/domain/seat-stop-before-start.js";
 import { buildRestorePlanPreview } from "../src/domain/restore-plan-preview.js";
+import { assessCurrentStateRehydrateEligibility } from "../src/domain/rehydrate-eligibility.js";
 
 // A person stops a seat before its first launch. Restore, rig up, queued work and keep_alive leave it down
 // while the rest of the team runs; an explicit start of that seat still works, and its launched session ends the stop.
@@ -19,16 +20,18 @@ describe("a stop recorded before a seat's first start", () => {
   let setup: ReturnType<typeof createTestApp>;
   let launches: string[];
   let failLaunch: Set<string>;
+  let gone: Set<string>;
 
   beforeEach(() => {
     setDaemonTmuxServer([]);
     db = createFullTestDb();
     launches = [];
     failLaunch = new Set();
+    gone = new Set();
     const tmux = mockTmuxAdapter();
     Object.assign(tmux, {
-      // Every session tmux is asked about is present: a stop or a down then ends it.
-      probeSession: vi.fn(async () => ({ state: "present" as const })),
+      // A session tmux is asked about is present, unless the test says it's gone: a stop or a down then ends it.
+      probeSession: vi.fn(async (name: string) => ({ state: gone.has(name) ? "absent" as const : "present" as const })),
       listPanes: vi.fn(async () => [{ id: "%9", index: 0, cwd: os.tmpdir(), width: 80, height: 24, active: true }]),
       getPanePid: vi.fn(async () => 100),
       getPaneCommand: vi.fn(async () => "sh"),
@@ -98,7 +101,7 @@ describe("a stop recorded before a seat's first start", () => {
     const first = await stop("dev-b@team");
     expect(first.status).toBe(200);
     expect(first.body).toMatchObject({ ok: true, beforeFirstStart: true, sessionName: null, sessionId: null });
-    expect(String(first.body["message"])).toContain("no managed session has been recorded for this seat, so no process was stopped");
+    expect(String(first.body["message"])).toContain("no managed session of this seat has started, so no process was stopped");
     expect(String(first.body["message"])).toContain("rig launch team dev.b");
     const recordedAt = stopBeforeStart(db, b.id)!.recordedAt;
 
@@ -176,11 +179,44 @@ describe("a stop recorded before a seat's first start", () => {
     failLaunch.delete(b.id);
     expect((await post(`/api/rigs/${rigId()}/nodes/dev.b/launch`, {})).status).toBe(201);
     expect(stopBeforeStart(db, b.id)).toBeNull();
-    // Its sessions superseded later (a replacement whose own launch then failed) don't bring the stop back.
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start WHERE node_id = ?").get(b.id)).toEqual({ n: 0 });
+    // Later changes to its sessions don't bring the stop back: a prompt flips the ready session to attention, then every
+    // session is superseded (a replacement whose own launch then failed).
     for (const row of db.prepare("SELECT id FROM sessions WHERE node_id = ?").all(b.id) as Array<{ id: string }>) {
+      setup.sessionRegistry.updateStartupStatus(row.id, "attention_required");
       setup.sessionRegistry.markSuperseded(row.id);
     }
     expect(stopBeforeStart(db, b.id)).toBeNull();
+    expect(classifyColdStartStop(db, b.id).kind).not.toBe("intentional");
+  });
+
+  it("a seat that has started keeps today's refusal once all its sessions are superseded, and an adopted session doesn't end a stop", async () => {
+    running("dev.a");
+    // dev.d started (ready), was retired by a replacement, and the replacement was rolled back: every row superseded.
+    const d = recorded("dev.d");
+    const ran = setup.sessionRegistry.registerSession(d.id, "dev-d@team");
+    setup.sessionRegistry.updateStatus(ran.id, "running");
+    setup.sessionRegistry.updateStartupStatus(ran.id, "ready", new Date().toISOString());
+    setup.sessionRegistry.markSuperseded(ran.id);
+    const rolledBack = setup.sessionRegistry.registerSession(d.id, "dev-d@team");
+    setup.sessionRegistry.updateStatus(rolledBack.id, "superseded");
+    gone.add("dev-d@team");
+    expect((await stop("dev-d@team")).body).toMatchObject({ ok: false, code: "session_not_live" });
+    expect(stopBeforeStart(db, d.id)).toBeNull();
+
+    // dev.e was stopped before its first start; a session adopted into it from outside isn't that start.
+    const e = recorded("dev.e");
+    expect((await stop("dev-e@team")).body).toMatchObject({ ok: true, beforeFirstStart: true });
+    setup.sessionRegistry.registerClaimedSession(e.id, "outside-e");
+    expect(stopBeforeStart(db, e.id)).toMatchObject({ reason: "later" });
+
+    // Nor is a late ready written on a launch already rolled back after the stop: that session isn't running.
+    const f = recorded("dev.f");
+    expect((await stop("dev-f@team")).body).toMatchObject({ ok: true, beforeFirstStart: true });
+    const provisional = setup.sessionRegistry.registerSession(f.id, "dev-f@team");
+    setup.sessionRegistry.updateStatus(provisional.id, "superseded");
+    setup.sessionRegistry.updateStartupStatus(provisional.id, "ready", new Date().toISOString());
+    expect(stopBeforeStart(db, f.id)).toMatchObject({ reason: "later" });
   });
 
   it("a restore that names the seat with --fresh, or a subset launch that names it, starts it; each stop is its own seat's", async () => {
@@ -203,6 +239,25 @@ describe("a stop recorded before a seat's first start", () => {
     expect(subset.status, JSON.stringify(subset.body)).toBe(201);
     expect(launches).toContain(c.id);
     expect(stopBeforeStart(db, c.id)).toBeNull();
+  });
+
+  it("with no usable snapshot, rig up rebuilds from current state and keeps the stopped seat down", async () => {
+    const a = running("dev.a");
+    // Recorded without launching, as rig import --materialize-only leaves it: no startup context yet, no session.
+    const b = setup.rigRepo.addNode(rigId(), "dev.b", { runtime: "claude-code", podId: "pod-team", cwd: os.tmpdir() });
+    // The control: unstopped, such a seat blocks the whole rig's rebuild, as before.
+    expect(assessCurrentStateRehydrateEligibility(db, setup.rigRepo.getRig(rigId())!)).toMatchObject({ ok: false,
+      blockers: ["node dev.b is pod-aware but has no persisted startup context or resume token"] });
+    expect((await stop("dev-b@team")).body).toMatchObject({ ok: true, beforeFirstStart: true });
+    expect(assessCurrentStateRehydrateEligibility(db, setup.rigRepo.getRig(rigId())!)).toEqual({ ok: true, blockers: [] });
+
+    // The host goes away and nothing was ever snapshotted: the rebuild comes from current state.
+    gone.add("dev-a@team");
+    const restored = await up();
+    expect(restored.status, JSON.stringify(restored.body)).toBe(200);
+    expect(restored.body["keptDown"]).toEqual([{ nodeId: b.id, logicalId: "dev.b", reason: "stopped before its first start, not started" }]);
+    expect((restored.body["nodes"] as Array<{ nodeId: string; status: string }>).find((node) => node.nodeId === a.id)?.status).toBe("resumed");
+    expect(sessionsOf(b.id)).toEqual([]);
   });
 
   it("a replacement seat sharing the name isn't covered by the earlier seat's stop", async () => {

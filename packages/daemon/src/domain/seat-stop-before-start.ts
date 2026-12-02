@@ -1,18 +1,16 @@
 import type Database from "better-sqlite3";
 
 /**
- * A person's `rig seat stop` on a seat that has never started. A stop of a started seat is recorded on its
- * session row; this one may have no session to go on, so it's kept per seat (migration 206).
+ * A person's `rig seat stop` on a seat that has never started. A stop of a started seat is recorded on its session row;
+ * this one has no started session to go on, so it's kept per seat (migration 206).
  *
- * "Started" means one of the seat's sessions reached a ready startup: that record stays, so a start ends the stop for
- * good. Until then the stop is in force, and restore, `rig start`, queued-work cold start and keep_alive leave the seat
- * down. A first start that failed (a rolled-back launch, or a shell whose harness never started) doesn't end it. An
- * explicit start of the seat (`rig launch <rig> <seat>`, `rig launch <rig> --seats`, a restore that names it with
- * `--fresh`) still runs. No row, or a database without the table, is no stop.
+ * While its row exists the stop is in force, and restore, `rig start`, queued-work cold start and keep_alive leave the
+ * seat down. An explicit start of the seat (`rig launch <rig> <seat>`, `rig launch <rig> --seats`, a restore that names it
+ * with `--fresh`) still runs. Once one of the seat's own sessions reaches a ready startup, migration 206's triggers delete
+ * the row, so the end holds whatever later happens to that session. A start that fails (a rolled-back launch, or a shell
+ * whose harness never started) never reaches ready and leaves the stop in force. A database without the table has none.
  */
 export interface StopBeforeStart { reason: string; operator: string | null; recordedAt: string }
-
-const STARTED = "SELECT 1 FROM sessions s WHERE s.node_id = ? AND s.startup_status = 'ready'";
 
 const hasTable = new WeakSet<Database.Database>();
 
@@ -26,8 +24,8 @@ function tableExists(db: Database.Database): boolean {
 /** The seat's stop before its first start, while it's in force; null otherwise. */
 export function stopBeforeStart(db: Database.Database, nodeId: string): StopBeforeStart | null {
   if (!tableExists(db)) return null;
-  return (db.prepare(`SELECT reason, operator, recorded_at AS recordedAt FROM seat_stops_before_start
-    WHERE node_id = ? AND NOT EXISTS (${STARTED})`).get(nodeId, nodeId) as StopBeforeStart | undefined) ?? null;
+  return (db.prepare("SELECT reason, operator, recorded_at AS recordedAt FROM seat_stops_before_start WHERE node_id = ?")
+    .get(nodeId) as StopBeforeStart | undefined) ?? null;
 }
 
 /** The given seats whose stop before their first start is in force, for a restore preview. */
@@ -40,13 +38,13 @@ export function stoppedBeforeStartReason(logicalId: string, rigName: string): st
   return `${logicalId} was stopped before its first start, so restore leaves it down. Start it with: rig launch ${rigName} ${logicalId}`;
 }
 
-/** Whether the seat has a session other than rolled-back launches. A stop is recorded here only for a seat without one;
- *  a seat with an earlier session keeps the session's own stop and refusals. */
-export function hasLaunchedSession(db: Database.Database, nodeId: string): boolean {
-  return !!db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND status != 'superseded' LIMIT 1").get(nodeId);
+/** Whether the seat has never started: no session other than rolled-back launches, and none that reached a ready
+ *  startup. Only such a seat's stop is recorded here; a seat that started keeps its session's own stop and refusals. */
+export function neverStarted(db: Database.Database, nodeId: string): boolean {
+  return !db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND (status != 'superseded' OR startup_status = 'ready') LIMIT 1").get(nodeId);
 }
 
-/** Record the stop for a seat with no launched session, under the caller's lifecycle lease. A stop already recorded is
+/** Record the stop for a seat that has never started, under the caller's lifecycle lease. A stop already recorded is
  *  kept as it was. Null when this database has no place for it. */
 export function recordStopBeforeStart(db: Database.Database, nodeId: string, reason: string, operator: string | null):
   { stop: StopBeforeStart; alreadyRecorded: boolean } | null {
