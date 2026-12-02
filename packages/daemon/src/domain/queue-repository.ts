@@ -3187,7 +3187,14 @@ export class QueueRepository {
     const result = this.db.transaction(() => {
       const ask = this.getByIdOrThrow(input.qitemId);
       const refuse = (message: string): never => { throw new QueueRepositoryError("relayed_answer_refused", message); };
-      if (!this.isPersonAddress(ask.destinationSession) || this.isPersonAddress(ask.sourceSession)
+      // An ask to an agent's own address (a conversation's return route, say) is that agent's to close with the
+      // person's words, so the refusal names the address and that close rather than a reason that doesn't apply.
+      if (!this.isPersonAddress(ask.destinationSession)) {
+        refuse(`This ask is addressed to ${ask.destinationSession}, not to a registered person, so it takes no relayed answer. `
+          + `The agent at that address records the person's answer by closing it: OPENRIG_SESSION_NAME=${ask.destinationSession} `
+          + `rig queue update ${ask.qitemId} --state done --closure-reason no-follow-on --resolution '<their words>'`);
+      }
+      if (this.isPersonAddress(ask.sourceSession)
         || ask.humanIntent === "update" || ask.delegatedDecision || runnerPermissionOrigin(ask)
         || isHostPairingAsk(ask) || ask.tags?.includes("runner-permission") || ask.tags?.includes(PROMPT_ALERT_TAG)) {
         refuse("Only ordinary asks to a person take relayed answers, not permission requests or host pairing.");
