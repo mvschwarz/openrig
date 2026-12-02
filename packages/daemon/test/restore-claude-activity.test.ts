@@ -180,18 +180,21 @@ describe("contained Claude restore activity resources", () => {
     expect(settings().statusLine.command).toContain(contextCollectorPath(path.join(root, "state")));
     const beforePoll = owned(); const writeCount = writes.filter(w => w.file === settingsPath).length;
     const monitor = new ContextMonitor(db, new ContextUsageStore(db, { stateDir: path.join(root, "state"), codexHome: path.join(root, "codex") }), adapter);
-    // The collector's status line is already in place, so the poll writes nothing and the hooks stay as they are.
+    // A managed launch owns its collector. Even a stale project setting is left alone by the poll.
+    const staleSettings = JSON.stringify({ ...settings(), statusLine: { type: "command", command: "node /old/.openrig/context-collector.cjs /old/ctx /old/prov" } });
+    fs.writeFileSync(settingsPath, staleSettings);
     await monitor.pollOnce();
     expect(writes.filter(w => w.file === settingsPath).length).toBe(writeCount);
-    expect(owned()).toEqual(beforePoll);
-    expect(settings().hooks.Stop).toContainEqual(userHook);
-    expect(settings().env).toEqual(originalSettings.env);
-    // A poll that does refresh the status line (here a stale collector command) keeps the selected hooks in its write.
-    fs.writeFileSync(settingsPath, JSON.stringify({ ...settings(), statusLine: { type: "command", command: "node /old/.openrig/context-collector.cjs /old/ctx /old/prov" } }));
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe(staleSettings);
+    // Adopting a session in the same folder does refresh its collector, preserving the hooks and user settings.
+    const adopted = rigs.addNode(f.rig.id, "adopted", { runtime: "claude-code", cwd });
+    registry.registerClaimedSession(adopted.id, "adopted@restore");
     await monitor.pollOnce(); monitor.stop();
     expect(writes.filter(w => w.file === settingsPath).length).toBe(writeCount + 1);
     expect(settings().statusLine.command).toContain(contextCollectorPath(path.join(root, "state")));
     expect(owned()).toEqual(beforePoll);
+    expect(settings().hooks.Stop).toContainEqual(userHook);
+    expect(settings().env).toEqual(originalSettings.env);
     expect(writes.filter(w => w.file === settingsPath).every(w => owned(JSON.parse(w.text)).length > 0)).toBe(true);
   });
 

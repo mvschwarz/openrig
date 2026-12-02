@@ -96,10 +96,14 @@ can hold a prompt for up to those 60 seconds.
 A configured REF resolution failure degrades loudly in the delivered payload while still completing the hook — a
 refocus must never break a seat's turn.
 
-**Overlapping events (unresolved).** Two hook runs for the same seat and occupant are not serialized. If they overlap,
-a `PostCompact` recorded while a prompt is delivering can be lost, and one refocus can be delivered twice. This is
-reproduced between hook processes; whether a harness overlaps these events for one session is not established, so it is
-an open gap, not one shown to be safe.
+**Coordinating events.** Hook runs share a per-occupant pending revision and delivery claim. A new `PostCompact`
+recorded while an earlier refocus is rendering remains due. A live delivery owner is honored even when the next hook
+cannot take the start guard. Before writing context, a coordinated delivery reserves the completion guard; if it is
+busy, that attempt emits no context and leaves the refocus pending for the next submission. An interrupted writer can
+retry, and another compaction in the same turn gets its own refocus. The guard covers the output callback and state
+update, not trace rendering or the daemon health report. These are hook-process controls, not evidence of native
+submission overlap or of the model consuming the output. Unavailable or unwritable coordination retains the existing
+fail-open delivery behavior; it does not guarantee one delivery when coordination fails.
 
 Failed trace or configured-content resolution keeps refocus due. After three
 consecutive failed attempts for the same seat and occupant, the hook emits one
