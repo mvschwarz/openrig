@@ -300,6 +300,30 @@ setInterval(() => {}, 1000);
       await at(sentinelSocketPath, ["kill-session", "-t", "unrelated"]).catch(() => {});
     }
   });
+
+  it("waits for an empty scaffold-owned tmux server to exit", async () => {
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const run = promisify(execFile);
+    const scaffold = prepareHermeticEnv({ baseEnv: cleanBase() });
+    scaffolds.push(scaffold);
+    const tmux = (...args: string[]) => run("tmux", args, {
+      env: scaffold.env as NodeJS.ProcessEnv,
+    });
+
+    await tmux("new-session", "-d", "-s", "empty-cleanup", "sleep 600");
+    await tmux("set-option", "-g", "exit-empty", "off");
+    await tmux("kill-session", "-t", "empty-cleanup");
+    const { stdout } = await tmux("display-message", "-p", "#{pid}");
+    const serverPid = Number(stdout.trim());
+    expect(serverPid).toBeGreaterThan(1);
+    expect(process.kill(serverPid, 0)).toBe(true);
+
+    scaffold.cleanup();
+
+    expect(() => process.kill(serverPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    expect(existsSync(scaffold.root)).toBe(false);
+  });
 });
 
 // Guard finding 4: the previous version snapshotted only top-level `tmux-*`
