@@ -24,7 +24,7 @@ import { SeatDeliveryGuard, resolveExternalCliOccupant, resolveGuardTarget } fro
 import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
 import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
-import { queueRecoveryOwnsWake } from "./domain/queue-wake-ladder.js";
+import { queueRecoveryOwnedAmong, queueRecoveryOwnsWake } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
 import { PassiveCeremonySource } from "./domain/health-passive-ceremony.js";
@@ -2931,6 +2931,12 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           // Best-effort attempt reporting; actual prompt and failure recovery still use the existing ladder.
           rows: {
             recoveryOwnsWake: (qitemId) => queueRecoveryOwnsWake(db, queueRepoInstance.getById(qitemId, { waiting: false })),
+            // The recheck asks this for every open row of a parked seat (hundreds, for a seat holding many) in
+            // one synchronous pass: from a few rows up they share one recovery index, and the custody read takes each
+            // row without its waiting view (it reads only the row's own state, claim, handoff and wake fields). Per row,
+            // outside the index, the pass held the loop 5-6 s for a seat with 233 open rows. Preferred over the per-row read.
+            recoveryOwnedAmong: (qitemIds) =>
+              queueRecoveryOwnedAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
             listTransitions: (qitemId: string) =>
               queueRepoInstance
                 .listTransitions(qitemId)
