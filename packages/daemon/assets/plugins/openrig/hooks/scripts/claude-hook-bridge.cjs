@@ -2,7 +2,7 @@
 // The hook bridge: hooks that wake an agent at a turn boundary with what OpenRig holds for it. It never types into a terminal.
 //
 // Slice 13, an opted-in Claude seat, run by the hooks its OpenRig launch adds:
-//   node claude-hook-bridge.cjs waiter   SessionStart and Stop, as `asyncRewake` command hooks: arm with the daemon at
+//   node claude-hook-bridge.cjs waiter   SessionStart, Stop and StopFailure, as `asyncRewake` command hooks: arm with the daemon at
 //                                        this turn boundary, poll for the seat's queued messages, write them to stderr
 //                                        and exit 2, which wakes Claude with them in its context. Exits 0 when superseded
 //                                        by a newer waiter, when the occupant was replaced, or at its own deadline.
