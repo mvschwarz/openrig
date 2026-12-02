@@ -274,6 +274,28 @@ describe("queue create --return-route", () => {
     expect(stderr.filter((line) => line === noWakeLine)).toHaveLength(1);
   });
 
+  // The daemon says whether the creator is the person's conversation. A seat that names a route reads the route's lines without
+  // the no-wake advice; the person's conversation keeps it, and so does a reply that doesn't say (an older daemon).
+  const namedRoute = (sourceIsConversation: boolean): QueueDeps => ({ ...deps(null), clientFactory: () => ({
+    post: async (_url: string, body: Record<string, unknown>) => {
+      posted.push(body);
+      return { status: 201, data: { qitemId: "qitem-x", sourceSession: body.sourceSession, destinationSession: body.destinationSession,
+        state: "pending", body: body.body, returnRoute: "conversation-5d1e8a2c9b30@team", returnRouteBasis: "named", sourceIsConversation } };
+    },
+  }) as unknown as ReturnType<QueueDeps["clientFactory"]> });
+
+  it("a seat that names a route gets its lines without the no-wake statement", async () => {
+    await create(namedRoute(false), ["--source", "dev-build@starter", "--return-route", "conversation-5d1e8a2c9b30@team"]);
+    expect(stderr.some((line) => line.startsWith("Return route: conversation-5d1e8a2c9b30@team. "))).toBe(true);
+    expect(stderr).toContain(answerLine);
+    expect(stderr).not.toContain(noWakeLine);
+  });
+
+  it("the person's conversation naming its own address keeps the no-wake statement, once", async () => {
+    await create(namedRoute(true), ["--source", "conversation-5d1e8a2c9b30@team", "--return-route", "conversation-5d1e8a2c9b30@team"]);
+    expect(stderr.filter((line) => line === noWakeLine)).toHaveLength(1);
+  });
+
   it("a route carried from the routed work you hold prints its own line and no answer advice", async () => {
     const d: QueueDeps = { ...deps(null), clientFactory: () => ({
       post: async (_url: string, body: Record<string, unknown>) => {

@@ -1858,7 +1858,8 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 `with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ` +
                 `until OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`);
               // A conversation nothing wakes between turns: the person hears that limit plainly, once, and no promise of more.
-              routeLines.push(`If this is the person's conversation, your app doesn't wake you when a background command ends (Codex ` +
+              // Not on a seat's create: the daemon says when the creator isn't the person's conversation (an older one doesn't say).
+              if (created.sourceIsConversation !== false) routeLines.push(`If this is the person's conversation, your app doesn't wake you when a background command ends (Codex ` +
                 `doesn't) and no openrig plugin is working here, tell them once, now: you can collect the team's questions while you're ` +
                 `working in a turn, but nothing wakes this conversation between turns, so a question that comes later waits until they ` +
                 `next write. Don't promise delivery in the background.`);

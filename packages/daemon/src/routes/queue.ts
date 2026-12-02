@@ -1198,6 +1198,10 @@ export function queueRoutes(): Hono {
         ...(lateAnswer ? { lateAnswer } : {}),
         ...(parkRequested ? { parkWarning: parkConfirmed && !parkWarning ? null : parkWarning } : {}),
         ...(advisories.length ? { advisories } : {}),
+        // Whether this work's creator is the person's conversation, for the receipt's no-wake advice: one OpenRig issued an
+        // address, or one it reads as a conversation. A seat that names a route isn't.
+        ...(responseItem.returnRoute ? { sourceIsConversation: responseItem.returnRouteBasis === "issued"
+          || responseItem.returnRouteBasis === "issued-actor" || isConversation(responseItem.sourceSession) } : {}),
       }, 201);
     } catch (err) {
       return errorResponse(c, err);
