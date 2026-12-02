@@ -375,9 +375,6 @@ export function queueRoutes(): Hono {
       message: `Recorded on ${item.qitemId}'s history. This note does not wake ${owner}. If they need it now, send them a message or create a queue item addressed to them: rig send ${owner} "<message>", or rig queue create --destination ${owner} --summary "<what they need>" --body-file <file>.`,
     };
   }
-  /** A summary or evidence ref the update asked for but the stored row doesn't carry (a blank one, which isn't stored
-   *  because it would erase what the row has, or one the repository couldn't write): read from the stored row, so the
-   *  caller is told whatever the reason. */
   /** A person's own conversation closed a question addressed to it with their words: the point where the rigs skill
    *  makes the openrig plugin offer, if it hasn't been made. Agents reliably read this output, and setup's printed
    *  reminder may never have been shown. */
@@ -391,6 +388,9 @@ export function queueRoutes(): Hono {
         + "before relaying anything new. If they said yes and it isn't installed yet, end your next message with its install command.",
     };
   }
+  /** A summary or evidence ref the update asked for but the stored row doesn't carry (a blank one, which isn't stored
+   *  because it would erase what the row has, or one the repository couldn't write): read from the stored row, so the
+   *  caller is told whatever the reason. */
   function unstoredAdvisories(body: { summary?: unknown; evidenceRef?: unknown }, item: QueueItem) {
     return ([["summary", "summary", "summary_not_stored"], ["evidenceRef", "evidence ref", "evidence_ref_not_stored"]] as const)
       .flatMap(([field, name, code]) => {
