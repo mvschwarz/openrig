@@ -2512,6 +2512,75 @@ describe("rig queue CLI", () => {
     expect(logs.join("\n")).not.toContain("qitem-unfiltered");
   });
 
+  it("list --updated-since forwards an inclusive time bound and keeps the page output", async () => {
+    const rows = [{ qitemId: "qitem-at-bound", tsUpdated: "2026-12-01T05:00:00.000Z" }];
+    const headers = new Headers({ "X-OpenRig-Limit": "1", "X-OpenRig-Truncated": "1" });
+    const { deps, calls } = makeDeps({
+      routes: {
+        "GET /api/queue/list?activeOnly=1&compact=1&destinationSession=bob%40rig&state=pending&updatedSince=2026-12-01T05%3A00%3A00.000Z&limit=1":
+          { status: 200, data: rows, headers },
+      },
+    });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync([
+      "node", "rig", "queue", "list", "--destination", "bob@rig", "--state", "pending",
+      "--updated-since", "2026-12-01T00:00:00-05:00", "--limit", "1", "--json",
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(logs).toEqual([JSON.stringify(rows)]);
+    expect(errors).toEqual(["this page stops at --limit 1 and more rows match; pass a larger --limit to see the rest"]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each(["", " ", "yesterday"])("list --updated-since rejects %j before a daemon read", async (time) => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "list", "--updated-since", time, "--json"]);
+    expect(calls).toEqual([]);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ error: "updated_since_invalid" });
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    [{ qitemId: "qitem-older", tsUpdated: "2026-12-01T04:59:59.999Z" }, "filter_unsupported"],
+    [{ qitemId: "qitem-no-time" }, "filter_unverifiable"],
+    [{ qitemId: "qitem-bad-time", tsUpdated: "unknown" }, "filter_unverifiable"],
+  ])("list --updated-since reports %j as %s without filtering the page locally", async (row, error) => {
+    const { deps } = makeDeps({
+      routes: {
+        "GET /api/queue/list?activeOnly=1&updatedSince=2026-12-01T05%3A00%3A00.000Z&limit=100":
+          { status: 200, data: [row] },
+      },
+    });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync([
+      "node", "rig", "queue", "list", "--all-rigs", "--full", "--updated-since", "2026-12-01T05:00:00Z", "--json",
+    ]);
+    expect(JSON.parse(logs.join("\n"))).toMatchObject({ error });
+    expect(logs.join("\n")).not.toContain(row.qitemId);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("list --updated-since prints an empty page unchanged", async () => {
+    const { deps } = makeDeps({
+      routes: {
+        "GET /api/queue/list?activeOnly=1&compact=1&updatedSince=2026-12-01T05%3A00%3A00.000Z&limit=100":
+          { status: 200, data: [] },
+      },
+    });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync([
+      "node", "rig", "queue", "list", "--all-rigs", "--updated-since", "2026-12-01T05:00:00Z", "--json",
+    ]);
+    expect(logs).toEqual(["[]"]);
+    expect(errors).toEqual([]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("list says on stderr when the daemon cut the page, and leaves stdout as it was (#3572)", async () => {
     const rows = [{ qitemId: "qitem-newest" }, { qitemId: "qitem-next" }];
     // The notice names the limit the daemon says it applied, not the one asked for.
@@ -2592,6 +2661,7 @@ describe("rig queue CLI", () => {
     expect(call).toBeDefined();
     expect(call!.path).not.toContain("compact=");
     expect(call!.path).not.toContain("activeOnly=");
+    expect(call!.path).not.toContain("updatedSince=");
     expect(call!.path).not.toContain("rig=");
     expect(call!.path).not.toContain("as=");
   });

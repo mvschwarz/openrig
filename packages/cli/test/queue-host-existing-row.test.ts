@@ -160,6 +160,25 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     expect(JSON.parse(out.join("\n"))).toEqual([ROW]);
   });
 
+  it("list --host sends the time filter to the remote daemon and validates the returned row", async () => {
+    const rows = [{ ...ROW, tsUpdated: "2026-12-01T05:00:00.001Z" }];
+    remoteAnswer = () => ({ status: 200, data: rows });
+    const args = ["list", "--host", "devbox", "--destination", "ops@devbox", "--full", "--json"];
+    await run(...args, "--updated-since", "2026-12-01T05:00:00Z");
+    const [call] = remoteQueueCalls();
+    const query = new URL(call!.path, "http://unused").searchParams;
+    expect(query.get("updatedSince")).toBe("2026-12-01T05:00:00.000Z");
+    expect(query.get("destinationSession")).toBe("ops@devbox");
+    expect(query.has("compact")).toBe(false);
+    expect(localQueueCalls()).toEqual([]);
+    expect(JSON.parse(out.join("\n"))).toEqual(rows);
+
+    out.length = 0;
+    await run(...args, "--updated-since", "2026-12-01T05:00:00.002Z");
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ error: "filter_unsupported" });
+    expect(process.exitCode).toBe(1);
+  });
+
   it.each(["--mine", "--owned"])("list --host %s is refused before any request: it names this host's seat", async (scope) => {
     await run("list", "--host", "devbox", scope, "--json");
     expect(process.exitCode).toBe(1);

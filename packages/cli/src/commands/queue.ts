@@ -2636,6 +2636,7 @@ workspace home that is deferred/not-imminent belongs in its mission/slice.`)
     .option("--tag <tag>", "Exact, case-sensitive tag filter; repeat for AND (commas are literal)", collectListTag, [] as string[])
     .option("--mission <id>", "Filter by the exact mission:<id> tag; repeatable", collectMissionListTag, [] as string[])
     .option("--slice <id>", "Filter by the exact slice:<id> tag; repeatable", collectSliceListTag, [] as string[])
+    .option("--updated-since <time>", "Include rows last updated at or after this time")
     .option("--limit <n>", "Result limit", positiveIntArg, 100)
     .option("--json", "JSON output (compact; use --full --json for complete fields)")
     .option("--host <id>", `${QUEUE_HOST_ROW_OPTION_HELP} With --host, the rows of every rig on that host unless --destination or --source narrows them; --owned and --mine name this host's seat and are refused.`)
@@ -2653,6 +2654,12 @@ Active states: pending, in-progress, blocked.
 History (-a adds): done, canceled, handed-off, failed, denied.
 Use --state <states> to select specific states explicitly.
 Use repeated --tag <tag> values to require every exact, case-sensitive tag; commas are literal. --mission <id> and --slice <id> add mission:<id> and slice:<id> filters. Exact duplicates collapse and blank values are refused. A returned row that lacks a requested tag reveals an older daemon that ignored the filter; an empty list cannot prove it applied it.
+
+--updated-since <time> combines with the other filters before the page limit.
+Use an ISO-8601 time with an explicit offset to avoid local timezone ambiguity.
+A row claimed in the window and updated later still matches. Read 'rig queue transitions' for claim times.
+A capped or timed-out read is still partial. Differences between host clocks can affect which rows match.
+A clean or empty page cannot confirm that the daemon applied the time filter.
 
 Depth: 'rig queue show <qitemId>' previews one body; add --full for the complete record.
 Frontier source: 'rig queue list' is the default status surface.
@@ -2683,6 +2690,7 @@ Examples:
       tag?: string[];
       mission?: string[];
       slice?: string[];
+      updatedSince?: string;
       limit: string;
       json?: boolean;
       host?: string;
@@ -2695,6 +2703,16 @@ Examples:
         emitQueueListFilterError({ error: "tag_invalid", message: "tag filters cannot be blank" }, useJson);
         return;
       }
+      const updatedSinceMs = opts.updatedSince === undefined ? undefined : Date.parse(opts.updatedSince);
+      if (Number.isNaN(updatedSinceMs)) {
+        emitQueueListFilterError({
+          error: "updated_since_invalid",
+          message: "--updated-since requires a valid time, such as 2026-12-01T00:00:00Z",
+        }, useJson);
+        return;
+      }
+      // Normalize once so this host and a daemon in another timezone compare against the same instant.
+      const updatedSince = updatedSinceMs === undefined ? undefined : new Date(updatedSinceMs).toISOString();
       const tags = [...new Set(orderedTags)];
       const deps = getDeps();
       const remote = remoteHostOf(opts.host);
@@ -2736,6 +2754,7 @@ Examples:
         if (opts.state) params.set("state", opts.state);
         if (opts.targetRepo) params.set("targetRepo", opts.targetRepo);
         for (const tag of tags) params.append("tag", tag);
+        if (updatedSince !== undefined) params.set("updatedSince", updatedSince);
         if (opts.limit) params.set("limit", String(opts.limit));
         return params;
       };
@@ -2758,6 +2777,28 @@ Examples:
             emitQueueListFilterError({
               error: "filter_unsupported",
               message: "The daemon returned a queue row missing a requested exact tag; it may be too old to apply tag filters. Empty results cannot confirm tag filtering.",
+            }, useJson);
+            return;
+          }
+        }
+        if (res.status < 400 && updatedSinceMs !== undefined) {
+          const timestamps = Array.isArray(res.data) ? res.data.map((row: unknown) => {
+            if (!row || typeof row !== "object" || !("tsUpdated" in row) || typeof row.tsUpdated !== "string") {
+              return NaN;
+            }
+            return Date.parse(row.tsUpdated);
+          }) : [NaN];
+          if (timestamps.some((timestamp) => timestamp < updatedSinceMs)) {
+            emitQueueListFilterError({
+              error: "filter_unsupported",
+              message: "The daemon returned a queue row updated before --updated-since. It may be too old to apply the time filter.",
+            }, useJson);
+            return;
+          }
+          if (timestamps.some(Number.isNaN)) {
+            emitQueueListFilterError({
+              error: "filter_unverifiable",
+              message: "The daemon returned a queue list without readable update times. The --updated-since result cannot be verified.",
             }, useJson);
             return;
           }
