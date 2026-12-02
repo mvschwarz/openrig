@@ -54,9 +54,12 @@ describe("queue create --return-route", () => {
       + "and its seats' prompts (not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending,in-progress, and put "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' in front of your other queue commands for this work. Where your app wakes you "
-      + "when a background command ends, start this wait in the background now, and again after you handle each task, with the openrig plugin "
+      + "when a background command ends, start this wait in the background now, and again after you handle each task (it ends on any pending "
+      + "task there, so claim each one it brings first; claiming isn't answering), with the openrig plugin "
       + "too (its hooks check only for two hours after each Claude Code turn): until "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
+    expect(stderr).toContain("To record the person's answer to a question that arrives there, close it, with the same "
+      + "OPENRIG_SESSION_NAME in front: rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>' (a seat's permission ask there is decided with rig seat decide-permission instead)");
   });
 
   // Slice 15: the record the openrig plugin's hooks read. Only an issued address on this host's daemon is recorded with the
@@ -170,7 +173,8 @@ describe("queue create --return-route", () => {
     expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: front@kernel. This work's questions and its seats' prompts "
       + "(not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
       + "OPENRIG_SESSION_NAME='front@kernel' rig queue list --owned --state pending,in-progress. Where your app wakes you when a background "
-      + "command ends, start this wait in the background now, and again after you handle each task, with the openrig plugin too (its hooks "
+      + "command ends, start this wait in the background now, and again after you handle each task (it ends on any pending task there, so "
+      + "claim each one it brings first; claiming isn't answering), with the openrig plugin too (its hooks "
       + "check only for two hours after each Claude Code turn): until OPENRIG_SESSION_NAME='front@kernel' "
       + "rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
   });
