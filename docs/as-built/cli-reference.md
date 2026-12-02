@@ -1234,6 +1234,11 @@ in `--full` node JSON) instead of reporting the seat as exited; see
 leaves the rig `stopped`. Node JSON exposes `intentionallyStopped` in compact,
 `--full`, and `--fields` output.
 
+A `rig seat stop` on a seat that has never started records the stop and kills
+nothing (`beforeFirstStart: true`). Restore, `rig start` and queued work then
+leave that seat down until it's started explicitly with `rig launch <rig> <seat>`;
+see [checked seat stop](../reference/checked-seat-stop.md#a-seat-that-has-never-started).
+
 Process counts still reflect reality: stopping one of two members leaves
 `nodeCount: 2`, `runningCount: 1`, and process `status: partial`. Node lifecycle,
 resume information, and attention diagnostics remain available. A crash or

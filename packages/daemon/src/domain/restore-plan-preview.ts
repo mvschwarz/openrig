@@ -23,6 +23,7 @@ import { communityHarnessStopsRestore } from "./community-harness-presets.js";
 import { sessionCommunityHarnessSelect } from "./session-registry.js";
 import { assessSnapshotCurrentOccupants, stoppedSnapshotReason } from "./rehydrate-eligibility.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { stoppedBeforeStartReason } from "./seat-stop-before-start.js";
 
 /** OPR.0.4.3.20 FR-6 — a present token whose last verification is older than this
  *  is surfaced as `stale` (age-based staleness — the "stale while running" signal
@@ -326,6 +327,8 @@ export function buildRestorePlanPreview(
   selectedHistory?: { nodeId: string; historySessionId: string },
   /** Plans a seat's restore permission (planRestorePermission); omitted, the preview carries none. */
   permissionOf?: (seat: RestorePermissionSeat) => RestorePermissionPreview,
+  /** Seats stopped before their first start (seatsStoppedBeforeStart): restore leaves them down unless named in --fresh. */
+  stoppedBeforeStart?: ReadonlySet<string>,
 ): RestorePlanPreview {
   // OPR.0.5.7.1 — the relation the resolution consumes: the snapshot's own
   // when previewing a snapshot; for the live no-snapshot case, the SAME
@@ -359,8 +362,11 @@ export function buildRestorePlanPreview(
     const stoppedCurrent = selectedHistory?.nodeId !== node.id && sessionRows.some(row => row.nodeId === savedNodeId && row.stoppedCurrent);
     // Restore checks the live binding before anything else (restoreNodeWithCompensation), and so does its forecast.
     const attached = seatProcessOwner(resolveSeatKind(node.binding?.attachmentType)) === "external";
+    const keptDown = !attached && !freshRequested && !!stoppedBeforeStart?.has(node.id);
     const { intendedAction, reason } = attached
       ? { intendedAction: "leave-attached" as const, reason: leftAttachedReason(node.binding?.externalSessionName ?? node.logicalId) }
+      : keptDown
+      ? { intendedAction: "awaiting-decision" as const, reason: stoppedBeforeStartReason(node.logicalId, rig.rig.name) }
       : runtimeError
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
@@ -384,7 +390,7 @@ export function buildRestorePlanPreview(
       // silent); runtime mismatches and broken relations cannot be resolved
       // by a fresh request, so --fresh must not be suggested as their remedy.
       // A terminal has no token to find and relaunches fresh on its own.
-      freshRequired: attached || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat)
+      freshRequired: attached || keptDown || stoppedCurrent || runtimeError || resolution.kind === "ambiguous" ? false : tokenState === "missing" && !isOrdinaryTerminalSeat(seat)
         && effectiveRestorePolicy(seat, occupant?.restorePolicy) === "resume_if_possible",
       ...(runtimePrompt ? { runtimePrompt } : {}),
       ...(permissionOf && !attached ? { permission: permissionOf(restorePermissionSeat(rig.rig.name, node, snapshot, savedNodeId)) } : {}),

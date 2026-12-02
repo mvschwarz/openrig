@@ -14,6 +14,7 @@ import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants
 import { resolveActiveSnapshotSession } from "./active-occupant.js";
 import { keepAliveIncidentAdopts } from "./keep-alive-supervisor.js";
 import { SeatPoolSlotsRepository } from "./seat-pool-slots.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
 
 export interface ExistingRigRestoreDeps {
   rigRepo: RigRepository;
@@ -238,6 +239,8 @@ function keptDownOf(outcome: ExistingRigRestoreOutcome): KeptDown[] {
  *  A slot or session that can't be read reads false. The statement is prepared once per join; every check reads anew. */
 function keptDownStillHeld(db: Database.Database, node: Rig["nodes"][number], snapshot: Snapshot, newestStatement: Database.Statement | null): boolean {
   try {
+    // A seat stopped before its first start is still held while that stop is in force: it has no launched session.
+    if (stopBeforeStart(db, node.id)) return true;
     if (!newestStatement || !new SeatPoolSlotsRepository(db).isDrainedPoolNode(node.id)) return false;
     const target = resolveActiveSnapshotSession(snapshot.data, node.id);
     const newest = newestStatement.get(node.id) as { id: string } | undefined;
@@ -248,8 +251,10 @@ function keptDownStillHeld(db: Database.Database, node: Rig["nodes"][number], sn
 }
 
 /** Only the classified probe's positive absence proves a kept-down terminal is absent. The boolean presence view
- *  also returns false for an unavailable transport, which cannot establish absence. */
-async function keptDownTerminalAbsent(snapshot: Snapshot, nodeId: string, probeSession: AutomaticRestore["probeSession"]): Promise<boolean> {
+ *  also returns false for an unavailable transport, which cannot establish absence. A seat stopped before its first
+ *  start has no terminal OpenRig launched to probe; its stop still in force is what this check can say about it. */
+async function keptDownTerminalAbsent(db: Database.Database, snapshot: Snapshot, nodeId: string, probeSession: AutomaticRestore["probeSession"]): Promise<boolean> {
+  try { if (stopBeforeStart(db, nodeId)) return true; } catch { return false; }
   const target = resolveActiveSnapshotSession(snapshot.data, nodeId);
   if (target.kind !== "resolved" || !probeSession) return false;
   try { return (await probeSession(target.session.sessionName)).state === "absent"; }
@@ -262,7 +267,7 @@ async function attemptTerminalsAsLeft(db: Database.Database, rig: Rig, snapshot:
   for (const node of rig.nodes) {
     const sessionId = attempt.launched.get(node.id);
     if (!sessionId) {
-      if (!(await keptDownTerminalAbsent(snapshot, node.id, attempt.probeSession))) return false;
+      if (!(await keptDownTerminalAbsent(db, snapshot, node.id, attempt.probeSession))) return false;
       continue;
     }
     if (!attempt.hasSession) continue;
@@ -335,7 +340,7 @@ export async function joinAutomaticRestore(
       });
     };
     if (!keptHeld()) return null;
-    for (const k of kept) if (!(await keptDownTerminalAbsent(snapshot, k.nodeId, attempt.probeSession))) return null;
+    for (const k of kept) if (!(await keptDownTerminalAbsent(db, snapshot, k.nodeId, attempt.probeSession))) return null;
     // The terminal checks awaited: recheck.
     return held(false) && keptHeld() ? outcome : null;
   }

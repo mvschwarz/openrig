@@ -636,7 +636,7 @@ export interface RestoreResult {
 export interface RestoreKeptDownNode {
   nodeId: string;
   logicalId: string;
-  reason: "drained pool agent, not started";
+  reason: "drained pool agent, not started" | "stopped before its first start, not started";
 }
 
 export type RestoreRigResult = "fully_restored" | "partially_restored" | "failed" | "not_attempted";
@@ -943,6 +943,8 @@ export interface NodeInventoryEntry {
   /** The latest session was explicitly stopped and has no replacement binding.
    * It remains non-running, but is not a missing member in the rig lifecycle. */
   intentionallyStopped?: boolean;
+  /** The stop was recorded before the seat's first start (`intentionallyStopped` is true too). */
+  stoppedBeforeFirstStart?: { reason: string; operator: string | null; recordedAt: string };
   standbyStopped?: true;
   /** #2940: a supported stop was requested and is not confirmed yet; the seat is not reported as exited. */
   stopRequested?: boolean;

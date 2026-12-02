@@ -64,6 +64,7 @@ import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/communi
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
 import { seatLaunchAdditionsReport } from "./seat-launch-additions.js";
 import { seatSkillPaths } from "./seat-skill-storage.js";
+import { hasLaunchedSession, recordStopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { recordedProcessEnded, recordedProcessStillRunning } from "./reconciler.js";
 import { readProcessTable, readProcessTableCensusNow, type ProcessTableCensus, type ProcessTableRow } from "./process-table.js";
@@ -310,6 +311,9 @@ export type StopSeatResult =
   | { ok: true; seat: SeatDescriptor; sessionName: string; sessionId: string; paneOnly?: boolean;
     /** #2940: a keep_alive seat whose session was already gone; the stop is recorded so it stays down. */
     alreadyDown?: true; message?: string }
+  /** A seat that has never had a launched session: the stop is recorded and nothing is killed. */
+  | { ok: true; seat: SeatDescriptor; sessionName: null; sessionId: null; beforeFirstStart: true; alreadyRecorded?: true; message: string;
+    paneOnly?: undefined; alreadyDown?: undefined }
   | (SeatRefusal & { partialEffect?: boolean; stopPhase?: StopPhase });
 
 /** The narrow identity reviewed before an optional checked stop. */
@@ -1378,9 +1382,7 @@ export class SeatLifecycleService {
     const seat = this.describe(resolved);
 
     const session = this.latestSession(resolved.nodeId);
-    if (!session) {
-      return { ok: false, code: "no_session", message: `Seat "${input.seatRef}" has no session to stop (checked: latest sessions row for node ${seat.logicalId}).` };
-    }
+    if (!session) return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
     if (session.origin === "claimed") {
       return this.earlierHandoverRefusal(resolved.nodeId, session, "stop refuses to kill it") ?? {
         ok: false,
@@ -1399,6 +1401,8 @@ export class SeatLifecycleService {
       if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
         return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator);
       }
+      // Only rolled-back launches: the seat has never had a session.
+      if (!hasLaunchedSession(this.db, resolved.nodeId)) return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
       return {
         ok: false,
         code: "session_not_live",
@@ -1425,11 +1429,16 @@ export class SeatLifecycleService {
     };
     const initial = selection();
     if (initial) return initial;
-    if (expected.sessionId === null) return { ok: false, code: "no_session", message: "The selected seat has no session to stop." };
     try {
       return await guard.lifecycle([expected.nodeId], async () => {
         const stale = selection();
         if (stale) return stale;
+        // The selection still names a seat with no session: there is no occupant to end, so only the stop is recorded.
+        if (expected.sessionId === null) {
+          const current = this.resolveSeat(input.seatRef);
+          if ("code" in current) return { ok: false, code: "selection_changed", message: "The selected seat changed." };
+          return this.recordStopBeforeFirstStart(this.describe(current), input.reason, input.operator);
+        }
         guard.checkInput(expected.nodeId);
         const resolved = this.resolveSeat(input.seatRef);
         if ("code" in resolved) return { ok: false, code: "selection_changed", message: "The selected seat changed." };
@@ -1445,6 +1454,7 @@ export class SeatLifecycleService {
           if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
             return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator, selection);
           }
+          if (!hasLaunchedSession(this.db, resolved.nodeId)) return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
           return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to stop.`, guidance: "A dead seat with stale records is returned to launchable with: rig seat clean" };
         }
         const recheck = input.recheck;
@@ -1457,6 +1467,18 @@ export class SeatLifecycleService {
         : code === "typing_guard_enabled" || code === "draft_aware_lifecycle" ? "typing_guard_enabled" : "tmux_probe_failed",
       message: (error as Error).message };
     }
+  }
+
+  /** A seat that has never had a launched session has no occupant for a stop to end. The stop is recorded, so
+   *  restore, `rig start` and queued work leave the seat down until it's started explicitly. Nothing is killed, and a
+   *  missing session row says nothing about processes OpenRig didn't record. A repeated stop keeps the first record. */
+  private recordStopBeforeFirstStart(seat: SeatDescriptor, reason: string, operator?: string | null): StopSeatResult {
+    const recorded = recordStopBeforeStart(this.db, seat.nodeId, reason.trim(), operator ?? null);
+    if (!recorded) return { ok: false, code: "no_session", message: `Seat "${seat.logicalId}" has no session to stop, and this database has no record for a stop before a seat's first start.` };
+    return { ok: true, seat, sessionName: null, sessionId: null, beforeFirstStart: true, ...(recorded.alreadyRecorded ? { alreadyRecorded: true as const } : {}),
+      message: `${recorded.alreadyRecorded ? `Stop already recorded at ${recorded.stop.recordedAt}` : "Stop recorded"}: `
+        + "no managed session has been recorded for this seat, so no process was stopped. Restore, rig start and queued work leave it down. "
+        + `Start it with: rig launch ${seat.rigName} ${seat.logicalId}` };
   }
 
   async cleanSeat(input: { seatRef: string; reason: string; operator?: string | null }): Promise<CleanSeatResult> {

@@ -710,7 +710,7 @@ describe("SeatLifecycleService", () => {
     expect(tmux.killed).toEqual([]);
   });
 
-  it("P4: stop refuses a claimed (adopted) session, an indeterminate probe, and a no-session node", async () => {
+  it("P4: stop refuses a claimed (adopted) session and an indeterminate probe, and records a no-session node's stop", async () => {
     const claimed = seatFixture("s5-rig", "dev.adopted", { origin: "claimed" });
     const claimedResult = await service.stopSeat({ seatRef: claimed.sessionName, reason: "x" });
     expect(claimedResult.ok).toBe(false);
@@ -731,10 +731,10 @@ describe("SeatLifecycleService", () => {
 
     const rig = rigRepo.findRigsByName("s5-rig")[0]!;
     rigRepo.addNode(rig.id, "dev.bare", { runtime: "claude-code" });
+    // A seat that has never had a session: its stop is recorded and nothing is killed.
     const bare = await service.stopSeat({ seatRef: "dev.bare", reason: "x" });
-    expect(bare.ok).toBe(false);
-    if (bare.ok) throw new Error("expected refusal");
-    expect(bare.code).toBe("no_session");
+    expect(bare).toMatchObject({ ok: true, beforeFirstStart: true, sessionName: null, sessionId: null });
+    expect(tmux.killed).toEqual([]);
   });
 
   it("the claimed-session guidance is the same in a rig of several seats, and says rig down leaves an external CLI running", async () => {

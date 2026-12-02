@@ -90,7 +90,23 @@ describe("seat-stop.v1 checked stop", () => {
     expect(commands).toEqual([]);
     const empty = repo.addNode(a.node.rigId, "dev.empty", { runtime: "claude-code" });
     expect(expected("dev.empty")).toEqual({ nodeId: empty.id, sessionId: null });
-    expect(await stop("dev.empty", { nodeId: empty.id, sessionId: null })).toMatchObject({ ok: false, code: "no_session" });
+    // A seat never started has no occupant to end: the checked stop records the stop and kills nothing.
+    expect(await stop("dev.empty", { nodeId: empty.id, sessionId: null })).toMatchObject({ ok: true, beforeFirstStart: true, sessionId: null });
+    expect(commands.filter((command) => command.includes("kill"))).toEqual([]);
+  });
+
+  it("leaves a seat that gained a session since a null review alone, recording no stop", async () => {
+    const a = seat("dev.a");
+    const empty = repo.addNode(a.node.rigId, "dev.empty", { runtime: "claude-code" });
+    const review = expected("dev.empty");
+    expect(review).toEqual({ nodeId: empty.id, sessionId: null });
+    // Someone starts the seat between the review and the stop.
+    const started = registry.registerSession(empty.id, "dev-empty@checked");
+    registry.updateStatus(started.id, "running");
+    expect(await stop("dev.empty", review)).toMatchObject({ ok: false, code: "selection_changed" });
+    expect(status(started.id)).toBe("running");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 0 });
+    expect(commands.filter((command) => command.includes("kill"))).toEqual([]);
   });
 
   it("exposes the GET contract and strict POST validation over HTTP", async () => {
