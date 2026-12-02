@@ -57,15 +57,47 @@ function headingSlug(value: string): string {
 }
 
 function fenceTracker() {
-  let fence: { marker: string; length: number } | null = null;
+  let fence: { marker: string; length: number; column: number } | null = null;
+  const listColumns: number[] = [];
   return (row: string): boolean => {
-    const marker = row.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    // CommonMark measures list padding in columns, with tabs at four-column stops.
+    let added = 0;
+    row = row.replace(/\t/g, (_tab, index: number) => {
+      const spaces = 4 - (index + added) % 4;
+      added += spaces - 1;
+      return " ".repeat(spaces);
+    });
+    const indent = row.match(/^ */)![0].length;
+    let content: string;
+    if (fence && (!row.trim() || indent >= fence.column)) {
+      content = row.slice(fence.column);
+    } else {
+      // A fenced block ends with its list item, even without a closing fence.
+      fence = null;
+      if (row.trim()) {
+        while (listColumns.length && listColumns.at(-1)! > indent) listColumns.pop();
+      }
+      let column = listColumns.at(-1) ?? 0;
+      content = row.slice(column);
+      let item: RegExpMatchArray | null;
+      while ((item = content.match(/^ {0,3}(?:[-+*]|\d{1,9}[.)])( +|$)/))) {
+        // A thematic break is not a chain of list-item markers.
+        if (/^ {0,3}([*_-])(?: *\1){2,} *$/.test(content)) break;
+        const padding = item[1]!.length;
+        const width = item[0].length - padding
+          + (padding > 0 && padding <= 4 && content.length > item[0].length ? padding : 1);
+        column += width;
+        listColumns.push(column);
+        content = content.slice(width);
+      }
+    }
+    const marker = content.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
     if (marker) {
       const run = marker[1]!;
       const tail = marker[2]!;
       if (!fence) {
         if (run[0] === "`" && tail.includes("`")) return false;
-        fence = { marker: run[0]!, length: run.length };
+        fence = { marker: run[0]!, length: run.length, column: listColumns.at(-1) ?? 0 };
       } else if (run[0] === fence.marker && run.length >= fence.length && /^[ \t]*$/.test(tail)) {
         fence = null;
       }
