@@ -1686,6 +1686,70 @@ describe("draft-aware at a full held quota (#2430)", () => {
 });
 
 
+// #4272: a person attached to a seat who scrolled back left its pane in tmux copy mode. The guard leaves an idle copy
+// mode, as deliver() does, and reads the input; while a writable client is active it keeps the person's place.
+describe("#4272: a pane left in tmux copy mode", () => {
+  const inCopyMode = (f: ReturnType<typeof fixture>) => {
+    const mode = { inMode: true, left: 0 };
+    vi.mocked(f.tmux.captureComposerSnapshot).mockImplementation(async name => {
+      const body = f.bodies[f.guard.target(name).nodeId]; return body == null ? null : { ...frame(body), inMode: mode.inMode };
+    });
+    vi.spyOn(f.tmux, "cancelPaneMode").mockImplementation(async () => { mode.left++; mode.inMode = false; return { ok: true }; });
+    return mode;
+  };
+  const pasted = (f: ReturnType<typeof fixture>) => f.writes.filter(w => w.startsWith("paste:"));
+
+  it("leaves an idle copy mode, reads the empty input and delivers", async () => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
+    await f.enable();
+    const mode = inCopyMode(f);
+    vi.spyOn(f.tmux, "lastClientActivity").mockImplementation(async () => Date.now() - 120_000);
+    expect(await f.send("idle-copy", "Wake timer fired.", { openrigNotice: true, verify: false })).toMatchObject({ ok: true });
+    expect(mode).toEqual({ inMode: false, left: 1 });
+    expect(f.submissions).toEqual(["Wake timer fired."]);
+  });
+
+  it("keeps a person's copy mode while a writable client is active: held, the mode and the input untouched", async () => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
+    await f.enable();
+    const mode = inCopyMode(f);
+    vi.spyOn(f.tmux, "lastClientActivity").mockImplementation(async () => Date.now() - 1000);
+    expect(await f.send("busy-copy", "Wake timer fired.", { openrigNotice: true, verify: false }))
+      .toMatchObject({ outcome: "retained", sent: false, reason: "draft_input_busy" });
+    expect(mode).toEqual({ inMode: true, left: 0 });
+    expect(pasted(f)).toEqual([]);
+    expect(f.submissions).toEqual([]);
+  });
+
+  // A person scrolling into copy mode between OpenRig's paste and its Enter: leaving the mode completes that delivery,
+  // so it's left whatever the activity reads, and the paste is submitted once rather than stranded as a "draft".
+  it.each([
+    ["recent", async () => Date.now() - 1000],
+    ["unreadable", async (): Promise<number | null> => { throw new Error("PRIVATE_DETAIL command timed out"); }],
+  ] as const)("submits OpenRig's own paste when copy mode starts between its paste and Enter (activity %s)", async (_label, activity) => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
+    await f.enable();
+    const mode = inCopyMode(f);
+    mode.inMode = false;
+    vi.spyOn(f.tmux, "lastClientActivity").mockImplementation(async () => Date.now() - 120_000);
+    f.hooks.paste = async () => { mode.inMode = true; vi.mocked(f.tmux.lastClientActivity).mockImplementation(activity); };
+    expect(await f.send("copy-after-paste", "Wake timer fired.", { openrigNotice: true, verify: false })).toMatchObject({ ok: true });
+    expect(mode).toEqual({ inMode: false, left: 1 });
+    expect(f.submissions).toEqual(["Wake timer fired."]);
+  });
+
+  it("keeps copy mode when the clients' activity can't be read: held as unreadable, as at the paste", async () => {
+    const f = fixture(undefined, { runtime: "claude-code", appendPaste: true });
+    await f.enable();
+    const mode = inCopyMode(f);
+    vi.spyOn(f.tmux, "lastClientActivity").mockRejectedValue(new Error("PRIVATE_DETAIL command timed out"));
+    expect(await f.send("unreadable-copy", "Wake timer fired.", { openrigNotice: true, verify: false })).toMatchObject({
+      sent: false, reason: "draft_input_unknown", inputReadFailure: { reason: "client_activity_unavailable" } });
+    expect(mode).toEqual({ inMode: true, left: 0 });
+    expect(pasted(f)).toEqual([]);
+  });
+});
+
 describe("#3076: a draft typed between the guard's read and the paste", () => {
   const draft = "Please send it to the team. Also";
   const notice = "[OpenRig watchdog scheduler · policy: periodic-reminder · job: j]\nWake timer fired.";

@@ -21,7 +21,9 @@ import { fileURLToPath } from "node:url";
 import { discoverTailscaleSelfNames } from "./middleware/browser-boundary.js";
 import { configureShadowCapture } from "./domain/shadow-capture.js";
 import { SeatDeliveryGuard, resolveExternalCliOccupant, resolveGuardTarget } from "./domain/seat-delivery-guard.js";
-import { seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
+import { CLAUDE_PLUGIN_DIRS_ENV, includesPluginDir, seatCodexCorePluginDir, vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
+import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE, claudeActivityRelayPath, deriveRelayEvents } from "./domain/claude-activity-hooks.js";
+import { withClaudeLaunchTelemetry, type ClaudeLaunchTelemetry } from "./adapters/claude-launch-telemetry.js";
 import { queueRecoveryOwnsWake } from "./domain/queue-wake-ladder.js";
 import { HealthPolicyStore } from "./domain/health-policy.js";
 import { HealthCheckpointSource } from "./domain/health-checkpoints.js";
@@ -116,7 +118,7 @@ import { PodBundleSourceResolver } from "./domain/bundle-source-resolver.js";
 import { PsProjectionService } from "./domain/ps-projection.js";
 import { SeatActivityService } from "./domain/seat-activity-service.js";
 import { restoredRunnerHookEvidence, restoredUsageLimitEvidence } from "./routes/activity.js";
-import { readClaudeSelfReportEvidence, verifiedSelfReportPid } from "./adapters/claude-code-adapter.js";
+import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
 import { replaceFile } from "./adapters/replace-file.js";
 import { stageCodexActivityRelay } from "./adapters/codex-activity-relay.js";
 import { SeatStructuralActivityService } from "./domain/seat-structural-activity-service.js";
@@ -954,6 +956,62 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN: process.env.OPENRIG_CLAUDE_DISABLE_ALTERNATE_SCREEN,
   }, (session, key) => tmuxAdapter.getSessionEnv(session, key));
   claudeManagedLaunch.onTokenNotApplied = (event) => { eventBus.emit(event); };
+  const claudeCollectorAssetPath = nodePath.resolve(import.meta.dirname, "../assets/claude-statusline-context.cjs");
+  const claudeHooksManifestPath = nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json");
+  const relay = claudeActivityRelayPath(OPENRIG_HOME);
+  const readHookAssets = { exists: fs.existsSync, readFile: (file: string) => fs.readFileSync(file, "utf8") };
+  const claudeLaunchTelemetry: ClaudeLaunchTelemetry = async (input) => {
+    if (input.args.includes("--bare") || input.args.includes("--safe-mode")) return input.args;
+    const getPaneEnv = (name: string) => tmuxAdapter.getSessionEnv(input.paneSession, name).catch(() => undefined);
+    const configDir = input.configDir ?? await getPaneEnv("CLAUDE_CONFIG_DIR")
+      ?? claudeManagedLaunch.configPaths(input.cwd, input.nodeId).configDir;
+    const corePlugin = vendoredCorePluginDir();
+    let activitySelected = input.activitySelected;
+    if (activitySelected === undefined) {
+      const row = db.prepare("SELECT projection_entries_json FROM node_startup_context WHERE node_id = ?")
+        .get(input.nodeId) as { projection_entries_json: string } | undefined;
+      try {
+        const entries: unknown = JSON.parse(row?.projection_entries_json ?? "[]");
+        if (!Array.isArray(entries)) throw new Error("Invalid projection entries");
+        activitySelected = entries.some(entry => entry?.category === "runtime_resource"
+          && entry.resourceType === CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE);
+      } catch { input.warnings.push("OpenRig could not read the seat's saved Claude activity-hook selection."); }
+    }
+    let events = activitySelected === undefined ? undefined
+      : activitySelected ? deriveRelayEvents(readHookAssets, claudeHooksManifestPath) : [];
+    if (activitySelected && !events?.length) {
+      input.warnings.push("OpenRig could not load the selected activity hooks and kept the existing hooks.");
+      events = undefined;
+    }
+    if (events?.length && corePlugin) {
+      const pluginFlag = "--plugin-dir";
+      const flagDirs = input.args.flatMap((arg, index) => arg.startsWith(`${pluginFlag}=`) ? [arg.slice(pluginFlag.length + 1)]
+        : arg === pluginFlag && input.args[index + 1] !== undefined ? [input.args[index + 1]!] : []);
+      const pluginOnArgv = includesPluginDir(flagDirs.map(dir => nodePath.resolve(input.cwd, dir)), corePlugin);
+      const pluginDirs = await getPaneEnv(CLAUDE_PLUGIN_DIRS_ENV);
+      const pluginOnEnv = includesPluginDir(pluginDirs?.split(nodePath.delimiter) ?? [], corePlugin);
+      // The core plugin's CLI environment channel was added in Claude Code 2.1.280.
+      const version = pluginOnEnv && !pluginOnArgv ? await hookBridge.claudeVersionFor(input.executable) : null;
+      const [major = 0, minor = 0, patch = 0] = (version ?? "").split(".").map(Number);
+      if (pluginOnArgv || major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 280)))) {
+        const provided = deriveRelayEvents(readHookAssets, nodePath.join(corePlugin, "hooks", "claude.json"));
+        if (fs.existsSync(nodePath.join(corePlugin, "hooks", "scripts", "activity-relay.cjs"))) {
+          events = events.filter(({ event }) => !provided.some(hook => hook.event === event));
+        }
+      }
+    }
+    if (events?.length && !fs.existsSync(relay)) {
+      input.warnings.push("OpenRig could not stage the selected activity relay and kept the existing hooks.");
+      events = undefined;
+    }
+    const collector = claudeAdapter.stageContextCollector();
+    if (!collector) input.warnings.push("OpenRig could not stage its Claude context collector in instance state.");
+    return withClaudeLaunchTelemetry(input.args, { openrigHome: OPENRIG_HOME, session: input.session,
+      cwd: input.cwd, configDir: nodePath.resolve(input.cwd, configDir), collector, relay, events,
+      throttleSeconds: rigRepo.getNodeStatuslineThrottle(input.nodeId),
+      onComposed: collector ? () => claudeAdapter.removeLegacyLaunchSettings(input.cwd, input.nodeId, input.warnings, input.paneSession) : undefined,
+    }, input.warnings);
+  };
   // The compaction settings a managed restore reads, at each launch, so the launch grants those files too (#1940).
   const restoreReadPolicy = () => {
     try {
@@ -967,7 +1025,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   };
   const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,
     hookBridgeLaunch: (nodeId, executable) => hookBridge.launchWanted(nodeId, executable),
-    statuslineThrottleLaunch: (nodeId) => rigRepo.getNodeStatuslineThrottle(nodeId) });
+    launchTelemetry: claudeLaunchTelemetry });
   // #275: one reader for both Codex launch adapters, with the PATH, HOME and CODEX_HOME a seat session gets.
   const readCodexNetworkDefault = codexNetworkDefaultReader({ launchPath: process.env.PATH, home: daemonHome, codexHome });
   const prepareTeamWorkspace = (sessionName: string) => prepareCodexTeamWorkspace(sessionName,
@@ -1233,7 +1291,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const startupOrchestrator = new StartupOrchestrator({ db, sessionRegistry, eventBus, tmuxAdapter,
     readFile: (p: string) => fs.readFileSync(p, "utf-8"), resolveClaudeFragments });
   const runtimeSettings = new ContextPackSettingsStore().resolveConfig();
-  const claudeCollectorAssetPath = nodePath.resolve(import.meta.dirname, "../assets/claude-statusline-context.cjs");
   // #2456: the adapters' guidance writes check and keep OpenRig's record of each managed block.
   const guidanceBlockRecords = managedBlockRecords(db);
   let codexActivityRelayPath: string | undefined;
@@ -1244,18 +1301,25 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   }
   // Supply the full Claude seat inventory here, for provisioning during
   // launch/adoption as well as context polls. Like teardown, include saved and latest launched folders across rigs.
-  const isSharedLegacyCollector = (cwd: string, target: string, nodeId?: string): boolean => {
+  const isSharedLegacyCollector: SharedLegacyCollectorCheck = (cwd, target, nodeId, projectLaunch) => {
     const stat = fs.statSync(target);
     if (stat.ino === 0) throw new Error("Legacy collector identity is unavailable");
     // Cleanup also checks the emptied .openrig directory; compare each target with its counterpart in the other cwd.
     const relativeTarget = nodePath.relative(cwd, target);
-    const rows = db.prepare(`
-      SELECT n.id, n.cwd, s.launched_cwd FROM nodes n JOIN rigs r ON r.id = n.rig_id
+    // Earlier unthrottled managed launches read the project status line; their session records
+    // don't say whether --settings overrode it. Exclude only the managed session in the launching
+    // pane. A live claim or a different live managed session on the same node may still read the file.
+    const rows = (projectLaunch ? db.prepare(`
+      SELECT n.cwd, s.launched_cwd FROM sessions s JOIN nodes n ON n.id = s.node_id
+      WHERE n.runtime = 'claude-code' AND s.status IN ('running', 'idle', 'unknown')
+        AND (s.origin = 'claimed' OR n.id IS NOT ? OR s.session_name IS NOT ?)
+    `).all(nodeId ?? null, projectLaunch.paneSession ?? null) : db.prepare(`
+      SELECT n.cwd, s.launched_cwd FROM nodes n JOIN rigs r ON r.id = n.rig_id
       LEFT JOIN sessions s ON s.node_id = n.id
         AND s.id = (SELECT s2.id FROM sessions s2 WHERE s2.node_id = n.id ORDER BY s2.created_at DESC, s2.id DESC LIMIT 1)
-      WHERE n.runtime = 'claude-code' AND (r.archived_at IS NULL OR s.status = 'running')
-    `).all() as Array<{ id: string; cwd: string | null; launched_cwd: string | null }>;
-    return rows.some((row) => row.id !== nodeId && [row.cwd, row.launched_cwd].some((otherCwd) => {
+      WHERE n.runtime = 'claude-code' AND n.id IS NOT ? AND (r.archived_at IS NULL OR s.status = 'running')
+    `).all(nodeId ?? null)) as Array<{ cwd: string | null; launched_cwd: string | null }>;
+    return rows.some((row) => [row.cwd, row.launched_cwd].some((otherCwd) => {
       if (!otherCwd) return false;
       // Another process in the same folder may still use the legacy command from its launch settings.
       if (nodePath.resolve(otherCwd) === nodePath.resolve(cwd)) return true;
@@ -1269,7 +1333,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       }
     }));
   };
-  const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string) => hookBridge.launchWanted(nodeId, executable), statuslineThrottleLaunch: (nodeId: string) => rigRepo.getNodeStatuslineThrottle(nodeId), fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
+  const claudeAdapter = new ClaudeCodeAdapter({ tmux: tmuxAdapter, seatLaunchEnvironment, claudeManagedLaunch, restoreReadPolicy, hookBridgeLaunch: (nodeId: string, executable?: string) => hookBridge.launchWanted(nodeId, executable), launchTelemetry: claudeLaunchTelemetry, fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, replaceFragment: replaceClaudeFragment, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), copyFile: replaceFile, regularFileSize: (p: string) => { try { const s = fs.lstatSync(p); return s.isFile() ? s.size : null; } catch { return null; } }, listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, readdir: (dir: string) => fs.readdirSync(dir), statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: os.homedir() }, stateDir: OPENRIG_HOME, collectorAssetPath: claudeCollectorAssetPath, autoDriveProviderPrompts: runtimeSettings.recoveryAutoDriveProviderPrompts, activityRelayPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/claude.json"), managedBlockRecords: guidanceBlockRecords, readProjectionHash: (targetPath) => projectionManifestStore.lastHash(targetPath), recordProjection: (targetPath: string, content: string) => projectionManifestStore.record({ targetPath, lastHash: hashContent(content), writtenAt: new Date().toISOString() }), isSharedLegacyCollector });
   const codexAdapter = new CodexRuntimeAdapter({ managedBlockRecords: guidanceBlockRecords, prepareTeamWorkspace, prepareSeatFolder, tmux: tmuxAdapter, seatLaunchEnvironment, fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"), exists: (p: string) => fs.existsSync(p), folderPresent, mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }), listFiles: (dir: string) => { const r: string[] = []; /** Collect relative file paths recursively. */ function w(d: string, pre: string) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.isDirectory()) w(nodePath.join(d, e.name), nodePath.join(pre, e.name)); else r.push(pre ? nodePath.join(pre, e.name) : e.name); } } w(dir, ""); return r; }, statMode: (p: string) => fs.statSync(p).mode, chmod: (p: string, m: number) => fs.chmodSync(p, m), homedir: daemonHome }, codexHome: configuredCodexHome, seatHome: (nodeId: string, ignoreAccountHome?: boolean) => seatRuntimeHome(db, nodeId, "codex", ignoreAccountHome).home, launchPath: process.env.PATH, detectDaemonSupport: codexDaemonSupportProbe(process.env.PATH, undefined, configuredCodexHome), readNetworkDefault: readCodexNetworkDefault, codexLoginShell: readCodexLoginShell, activityRelayPath: codexActivityRelayPath ?? nodePath.resolve(import.meta.dirname, "../assets/plugins/openrig-core/hooks/scripts/activity-relay.cjs"), resolveCorePluginDir: () => vendoredCorePluginDir(), resolveCorePluginSelected: (nodeId: string) => Boolean(seatCodexCorePluginDir({ id: nodeId, runtime: "codex" }, db)), listCodexSeats: () => db.prepare("SELECT n.id AS nodeId, b.tmux_session AS tmuxSession FROM nodes n LEFT JOIN bindings b ON b.node_id = n.id WHERE n.runtime = 'codex'").all() as Array<{ nodeId: string; tmuxSession: string | null }>,resolveHooksEnabled: async () => {
     const { SettingsStore } = await import("./domain/user-settings/settings-store.js");
     return new SettingsStore().resolveOne("runtime.codex.hooks_enabled").value as boolean;

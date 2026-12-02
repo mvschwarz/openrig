@@ -2013,7 +2013,7 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
         : w.calls.find((call) => call.startsWith("respawn "))!.slice("respawn ".length);
       expect(launchedCommand).toContain(expectedPrefix);
       expect(launchedCommand).toContain("--no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' -c 'model_reasoning_effort=\"high\"' resume");
-      expect(launchedCommand).toContain(`'${TOKEN}' --add-dir '/shared/one'`);
+      expect(launchedCommand).toContain(`'${TOKEN}' -C '/work' --add-dir '/shared/one'`);
       // The running Codex kept its login shell, so the relaunch does too.
       expect(launchedCommand).not.toContain("allow_login_shell");
       if (shape === "shell_backed") {
@@ -2066,6 +2066,56 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
     expect("launchShell" in w.builds[0]!).toBe(false);
     expect(w.launches[0]!.command).toContain(`'${path.join(w.wrapperBinDir!, "codex")}' -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' resume '${TOKEN}'`);
     expect(w.launches[0]!.command).not.toContain("mtn");
+  });
+
+  it.each([
+    { form: "separate short", args: ["-C", "/seat root"], expected: "/seat root" },
+    { form: "separate long", args: ["--cd", "/seat root"], expected: "/seat root" },
+    { form: "long equals", args: ["--cd=/seat root"], expected: "/seat root" },
+    { form: "joined short", args: ["-C/seat root"], expected: "/seat root" },
+    { form: "joined short equals", args: ["-C=/seat root"], expected: "/seat root" },
+    { form: "relative joined", args: ["-C../seat root"], expected: "/seat root" },
+    { form: "last directory", args: ["-C", "/first", "-C=/seat root"], expected: "/seat root" },
+    { form: "no directory", args: [], expected: "/work" },
+    { form: "other options' values", args: ["--add-dir", "-C/extra", "--image", "-C=/image"], expected: "/work" },
+    { form: "escaped prompt", args: ["--", "-C/prompt"], expected: "/work" },
+    { form: "escaped prompt, spaced", args: ["--", "-C", "/prompt"], expected: "/work" },
+  ])("keeps the running working root for $form on in-place restart", async ({ args, expected }) => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, ...args];
+    const w = world({ realResumeBuilder: "env", runningArgs: argv.slice(1).join(" "), runningArgv: argv });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "preserve working root" }))
+      .toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).toContain(`resume '${TOKEN}' -C '${expected}'`);
+  });
+
+  it.each([{ args: ["-C../target"] }, { args: ["-C=../target"] }, { args: ["--cd", "../target"] }])(
+    "does not stop when relative cwd $args has no verified Codex process directory", async ({ args }) => {
+      const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, ...args];
+      const w = world({ realResumeBuilder: "env", runningArgv: argv, runningArgs: argv.slice(1).join(" "), facts: { 200: facts({ cwd: null }) } });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "unknown relative base" }))
+        .toMatchObject({ ok: false, code: "settings_unverified" });
+      expect(w.calls).not.toContainEqual(expect.stringMatching(/^signal/));
+      expect(w.launches).toEqual([]);
+    },
+  );
+
+  it("an absolute cwd needs no Codex process-directory base", async () => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, "-C=/other/target"];
+    const w = world({ realResumeBuilder: "env", runningArgv: argv, runningArgs: argv.slice(1).join(" "), facts: { 200: facts({ cwd: null }) } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "absolute root" })).toMatchObject({ ok: true });
+    expect(w.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/other/target'`);
+  });
+
+  // Codex launched with -C works there while its process cwd stays the launcher's, so the relaunch keeps the running -C.
+  it("relaunches in the running Codex's -C directory, and in the observed directory when it had none", async () => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, "-C", "/seat root"];
+    const withRoot = world({ realResumeBuilder: "env", runningArgs: `-m gpt-5.5 -s workspace-write -c check_for_update_on_startup=false resume ${TOKEN} -C /seat root`, runningArgv: argv });
+    expect(await withRoot.service.restartInPlace({ seatRef: SEAT, reason: "keeps -C" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(withRoot.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/seat root'`);
+
+    const without = world({ realResumeBuilder: "env" });
+    expect(await without.service.restartInPlace({ seatRef: SEAT, reason: "observed cwd" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(without.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/work'`);
   });
 
   it("refuses before stopping or typing when launch_wrapper is selected but SeatLaunchEnvironment is unavailable (never falls back to bare)", async () => {

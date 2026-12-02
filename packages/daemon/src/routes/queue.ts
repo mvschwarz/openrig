@@ -2743,7 +2743,7 @@ export function queueRoutes(): Hono {
       return c.json(refusal, status);
     }
     const qitemId = target.qitemId;
-    if (!repo.getById(qitemId, { waiting: false })) return c.json({ error: "qitem_not_found" }, 404);
+    if (!repo.exists(qitemId)) return c.json({ error: "qitem_not_found" }, 404);
     return c.json(repo.listTransitions(qitemId));
   });
 

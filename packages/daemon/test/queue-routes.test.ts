@@ -2383,6 +2383,30 @@ describe("queue routes", () => {
     expect(tlist[0]!.state).toBe("pending");
   });
 
+  it("reads stored transition history without inspecting the owner's live activity", async () => {
+    const item = await queueRepo.create({ sourceSession: "a@r", destinationSession: "b@r", body: "review" });
+    const expected = queueRepo.listTransitions(item.qitemId);
+    const activity = vi.fn(() => null);
+    queueRepo.attachActivityReader(activity);
+
+    const response = await app.request(`/api/queue/${item.qitemId}/transitions`);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(expected);
+    expect(activity).not.toHaveBeenCalled();
+  });
+
+  it("returns a missing history's 404 without inspecting live activity", async () => {
+    const activity = vi.fn(() => null);
+    queueRepo.attachActivityReader(activity);
+
+    const response = await app.request("/api/queue/missing-row/transitions");
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "qitem_not_found" });
+    expect(activity).not.toHaveBeenCalled();
+  });
+
   it("inbox drop / absorb / deny round-trip", async () => {
     const drop = await app.request("/api/queue/inbox/drop", {
       method: "POST",

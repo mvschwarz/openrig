@@ -308,7 +308,8 @@ export function verifiedPaneProcessChain(
       ? commandNamesClaude(command) && hasClaudeSessionArg(command)
       : isRuntimeCommand(command, "claude-code") || (commandNamesClaude(command) && hasClaudeSessionArg(command)))
     : isCodexRuntimeCommand;
-  const leafSet = new Set<number>(findDescendants(processes, panePid, leafMatcher));
+  // A dual-PID Codex verdict pins its native process, not any codex-named tool child it later starts.
+  const leafSet = new Set<number>(runtime === "codex" && pinnedNative ? [nativePid!] : findDescendants(processes, panePid, leafMatcher));
   if (pinnedNative) leafSet.add(nativePid);
   const leaves = [...leafSet].sort((a, b) => a - b);
   return JSON.stringify(leaves.map((leaf) => {
