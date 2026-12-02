@@ -31,8 +31,10 @@ if the person asks. Give what they want built to OpenRig's operator (step 2) ins
    only for two hours after each Claude Code turn, and a setting can turn them off. Without the plugin or a running
    wait, nothing tells you the team asked: its questions wait until the person asks you. Don't say you'll notice the
    team's next task unless one of them is on.
-5. Then offer the openrig plugin as its own question, unless this app already has it (step 2): not as a step in a plan
-   they approve. In Claude Code, a yes is one command they type here, which installs it and makes it active. In Codex,
+5. Then offer the openrig plugin, unless this app already has it (step 2). If any other question to the person is open
+   (registering, the OpenRig window, a commit author, the operator's first questions), ask or relay it first and wait
+   for the reply; then offer the plugin in your next message, alone, never in a list or a plan they approve. It's due
+   once their answers to the operator's first questions are relayed, and it doesn't hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it active. In Codex,
    ask the offer in your reply and end your turn: not with a question tool, and not as the approval of an install
    command.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3).
@@ -233,8 +235,12 @@ commands; if the two ever differ, this step is right.
     that wakes you when it ends, or while the plugin is active here (in Claude Code, for two hours after each turn; an
     older Codex, such as 0.162.1, holds them until the person's next message). Otherwise say what's true, such as that
     you'll check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
-  - **Then offer the openrig plugin, as its own question,** unless this app already has it: right after you've
-    started the wait and told the person what happens next, in a message of its own with no other choice in it. Never
+  - **Then offer the openrig plugin, as its own question,** unless this app already has it, at one point: once you've
+    relayed the person's answers to the operator's first questions (they arrive soon after the handover: the team, its
+    launch, a commit author), or, if it asks none, once the wait is running and you've told the person what happens
+    next. Ask any earlier setup question that's still open (registering, the OpenRig window) before then, or drop it.
+    If another question to the person is open at that point, ask or relay it, wait for the reply, and offer the plugin
+    in your next message. Make the offer in a message of its own with no other choice in it. Never
     make it an item in a list of things to approve: in a list it reads as one more approval, and the person can't weigh
     what it adds. In Codex, ask it as a plain question in your reply and end your turn, not with a question tool or as
     the approval of an install command. Their answer doesn't hold up the work: the goal is already with the team, and
