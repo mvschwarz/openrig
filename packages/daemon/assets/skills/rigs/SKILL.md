@@ -37,11 +37,11 @@ subagent, even while an install step waits on their answer.
 5. Then offer the openrig plugin, unless this app already has it (step 2). If any other question to the person is open
    (registering, the OpenRig window, a commit author, the operator's first questions), ask or relay it first and wait
    for the reply; then offer the plugin in your next message, alone, never in a list or a plan they approve. It's due
-   once their answers to the operator's first questions are relayed, and it doesn't hold up the work. In Claude Code, a
-   yes is one command they type here, which installs it and makes it active; they can type it while you work. Until
-   it's installed or they say not now, end each message to them with that command, relays included, so the team's
-   prompts don't push it off their screen. In Codex, ask the offer in your reply and end your turn: not with a question
-   tool, and not as the approval of an install command.
+   once their answers to the operator's first questions are relayed or, if it asks none, once the wait is running, and
+   it doesn't hold up the work. In Claude Code, a yes is one command they type here, which installs it and makes it
+   active; they can type it while you work. After a yes, until it's installed or they say not now, end each message to
+   them with that command, relays included, so the team's prompts don't push it off their screen. In Codex, ask the
+   offer in your reply and end your turn: not with a question tool, and not as the approval of an install command.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3). Bring the team's
    prompts here for the person to answer: never send them to attach to a seat's terminal, and never type raw tmux keys
    into a seat (principle 4).
