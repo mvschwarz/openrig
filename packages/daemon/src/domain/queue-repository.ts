@@ -6637,6 +6637,11 @@ export class QueueRepository {
     return { bySource, byId };
   }
 
+  /** Check recorded existence without projecting delivery, pickup or live owner activity. */
+  exists(qitemId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM queue_items WHERE qitem_id = ?").get(qitemId) !== undefined;
+  }
+
   /** opts.waiting: false skips the row's waiting view (the stuck sweep's own reads); the default builds it. Per call:
    *  it never changes what another read returns. */
   getById(qitemId: string, opts?: { waiting?: boolean }): QueueItem | null {
