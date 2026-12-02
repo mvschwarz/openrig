@@ -12,6 +12,7 @@ import { resolveLegacyTopologyRigsRoot } from "../domain/user-settings/settings-
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
+import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import { readTopologyRoster } from "../domain/snapshot-capture.js";
 
 function getDeps(c: { get(key: never): unknown }): {
@@ -221,7 +222,8 @@ export function createRestoreCheckService(
           ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
         };
       }
-      return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId) };
+      return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId),
+        poolState: readRestorePoolState(rigRepo.db, rig.nodes) };
     },
     probeDaemonHealth: () => {
       // We're inside the daemon — if this route is responding, daemon is healthy

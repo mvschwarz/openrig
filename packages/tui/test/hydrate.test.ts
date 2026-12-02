@@ -201,6 +201,16 @@ function expectIncompleteNeedsTruth(snap: Awaited<ReturnType<typeof hydrateSnaps
 }
 
 describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
+  it.each([false,true])("carries rig-status restore caveats into the TUI detail: %s",async withWarning=>{
+    const warning="Restore: the seat pool read failed; restore treats worker-s1 as an ordinary seat.";
+    const baseline=FIXTURES["/api/rigs/01JDOWN/status"] as Record<string,unknown>;
+    const snap=await hydrateSnapshot(fixtureClient({}, {"/api/rigs/01JDOWN/status":{
+      ...baseline,...(withWarning?{warnings:[warning]}:{}),
+    }}));
+    const row=snap.hostsDown.find(row=>row.hostId==="rig:downrig");
+    expect(row?.error).toBe("0/2 seats running"+(withWarning?"\n"+warning:""));
+  });
+
   it("hydrates the execution projection through the existing generic view route", async () => {
     const snap = await hydrateSnapshot(fixtureClient());
     expect(snap.execution).toMatchObject({ view: "execution", mission: "release-0.5.8" });

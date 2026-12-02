@@ -67,6 +67,8 @@ export interface RigStatusObject {
   /** Composed provenance — the folded signals + their values. Visible in the UI
    *  `src:` line and in debug/test output (the non-inference contract). */
   src: string[];
+  /** Restore forecast caveats, absent when every pool read succeeded. */
+  warnings?: string[];
 }
 
 export interface SeatLifecycleInput {
@@ -194,6 +196,7 @@ export function composeRigStatus(input: ComposeRigStatusInput): RigStatusObject 
     recoverable,
     perSeat,
     src,
+    ...(plan.warnings?.length ? { warnings: plan.warnings } : {}),
   };
 }
 

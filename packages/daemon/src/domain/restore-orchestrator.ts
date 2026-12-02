@@ -555,17 +555,10 @@ export class RestoreOrchestrator {
         ...(opts?.cwdOverride ? { cwdOverride: opts.cwdOverride } : {}),
         currentStatuses: observed.currentStatuses,
         // A kept-down agent is not among the seats this restore resumes; it is compared as an agent outside it.
-        attachedLogicalIds: [...observed.attachedLogicalIds, ...drainedLogicalIds],
+        attachedLogicalIds: observed.attachedLogicalIds,
+        keptDownLogicalIds: drainedLogicalIds,
       });
-      // A seat this restore keeps down doesn't block the restore: its blocker is a caveat, as for any seat restore leaves.
-      const drainedSaved = new Set(snapshot.data.nodes.filter((node) => drainedByLogicalId.has(node.logicalId)).map((node) => node.id));
-      const keptBlocker = (blocker: RestoreValidationBlocker) =>
-        (!!blocker.nodeId && drainedSaved.has(blocker.nodeId)) || (!!blocker.logicalId && drainedByLogicalId.has(blocker.logicalId));
-      const validation = {
-        blockers: checked.blockers.filter((blocker) => !keptBlocker(blocker)),
-        warnings: [...poolWarnings, ...checked.warnings, ...checked.blockers.filter(keptBlocker).map((blocker) =>
-          `${blocker.code}: ${blocker.message} (restore keeps ${blocker.logicalId ?? "this drained pool agent"} down, so this doesn't block a restore)`)],
-      };
+      const validation = { blockers: checked.blockers, warnings: [...poolWarnings, ...checked.warnings] };
       const topology = resolveSnapshotRestoreTopology(snapshot.data);
       // A seat that is still a node of this rig but isn't in the snapshot's intended roster isn't started by this restore:
       // one claimed with rig bind or rig attach after the rig's topology was recorded, or one added or claimed after this

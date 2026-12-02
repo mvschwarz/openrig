@@ -10,6 +10,7 @@ import { SEAT_STARTUP_BLOCKERS, validatePreRestore } from "./restore-preconditio
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
 import { compareConversations, describeSharedConversation, describeUnavailable, holdsRecordedConversation } from "./shared-conversation.js";
+import type { readRestorePoolState } from "./seat-pool-slots.js";
 import type { CurrentStateRehydrateEligibility } from "./rehydrate-eligibility.js";
 import type { Snapshot, RigServicesRecord, SeatIdentityVerdict } from "./types.js";
 
@@ -182,6 +183,8 @@ export interface RestoreCheckOpts {
 
 export interface NodeInventoryEntry {
   codexConfigProfile?: string | null;
+  /** Transient fact from this check's pool observation, never persisted on the node. */
+  keptDownForRestore?: boolean;
   nodeId?: string | null;
   rigId: string;
   rigName: string;
@@ -235,7 +238,8 @@ export interface RestoreCheckDeps {
    *  throws when the recorded roster is malformed, and the rig's restore inputs read as unknown. */
   getMaterializedRoster?: (rigId: string) => string[] | null;
   getRestoreInputs: (rigId: string) =>
-    | { snapshot: Pick<Snapshot, "id" | "kind" | "data">; servicesRecord: RigServicesRecord | null }
+    | { snapshot: Pick<Snapshot, "id" | "kind" | "data">; servicesRecord: RigServicesRecord | null;
+      poolState?: ReturnType<typeof readRestorePoolState> }
     | { currentStateRehydrate: CurrentStateRehydrateEligibility; reason: string;
       /** The members outside the rig's recorded roster, which a current-state rehydrate leaves as they are. */
       notRestoredNodeIds?: string[] }
@@ -389,6 +393,8 @@ export class RestoreCheckService {
         preconditionError = preconditions.error;
         notRestored = preconditions.notRestored;
         restoreRoster = preconditions.roster;
+        nodes = nodes.map(node => preconditions.keptDownLogicalIds?.has(node.logicalId)
+          ? { ...node, keptDownForRestore: true } : node);
         restoreInputsByRig.set(rig.rigId, { snapshot: preconditions.snapshot, error: preconditions.error });
       }
 
@@ -483,6 +489,7 @@ export class RestoreCheckService {
     snapshot: { id: string; kind: string } | null;
     /** The members outside the snapshot's roster: restore leaves them as they are. */
     notRestored?: ReadonlySet<string>;
+    keptDownLogicalIds?: ReadonlySet<string>;
     /** The node ids restore would start from (its intended roster); null when every current seat is in it, or unknown. */
     roster?: Set<string> | null;
     error?: string;
@@ -515,6 +522,7 @@ export class RestoreCheckService {
       const validation = validatePreRestore(input.snapshot.data, {
         fsOps: { exists: this.deps.exists },
         servicesRecord: input.servicesRecord,
+        keptDownLogicalIds: [...(input.poolState?.drainedByLogicalId.keys() ?? [])],
         currentRuntimes: Object.fromEntries(inventory.map((current) => [current.logicalId, current.runtime])),
         currentRestorePolicies: Object.fromEntries(inventory.map(current => [current.logicalId, current.restorePolicy])),
         currentCodexProfiles: Object.fromEntries(inventory.filter((current) => current.codexConfigProfile !== undefined)
@@ -533,11 +541,13 @@ export class RestoreCheckService {
       const leftBlockers = validation.blockers.filter((blocker) => SEAT_STARTUP_BLOCKERS.has(blocker.code) && !!blocker.nodeId && leftNodeIds.has(blocker.nodeId));
       const blockers = validation.blockers.filter((blocker) => !leftBlockers.includes(blocker));
       const warnings = [
+        ...(input.poolState?.warnings ?? []),
         ...validation.warnings,
         ...leftBlockers.map((blocker) => `${blocker.code}: ${blocker.message} (restore doesn't launch this seat, so this doesn't block a restore)`),
       ];
       return {
         snapshot: { id: input.snapshot.id, kind: input.snapshot.kind },
+        keptDownLogicalIds: new Set(input.poolState?.drainedByLogicalId.keys() ?? []),
         roster,
         notRestored: new Set(inventory.flatMap((current) => current.nodeId && !roster.has(current.nodeId) ? [current.nodeId] : [])),
         check: {
@@ -916,6 +926,7 @@ export class RestoreCheckService {
   /** Why restore leaves a seat as it is, if it does: an external CLI attachment it keeps, or a seat outside the roster it
    *  restores. Restore doesn't launch such a seat. */
   private restoreLeaves(node: NodeInventoryEntry, roster: Set<string> | null | undefined): string | null {
+    if (node.keptDownForRestore) return "it's a drained seat pool agent, kept down until the pool brings it back";
     if (node.attachmentType === "external_cli") return "it's attached as an external CLI, and restore keeps that attachment";
     if (roster && node.nodeId && !roster.has(node.nodeId)) {
       return "it isn't in the roster this restore uses (it was added or claimed after that roster was recorded)";

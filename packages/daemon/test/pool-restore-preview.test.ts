@@ -133,3 +133,62 @@ describe("pooled restore truth", () => {
     }
   });
 });
+
+
+describe("pool preflight status parity",()=>{
+  it("status carries a real failed pool-read warning with the ordinary forecast",async()=>{
+    const f=fixture("non-pool");
+    try {
+      const before=await request(f.app,`/api/rigs/${f.rig.id}/status`);
+      f.db.exec("DROP TABLE seat_pool_slots");
+      const status=await request(f.app,`/api/rigs/${f.rig.id}/status`);
+      expect(status.perSeat).toEqual(before.perSeat);
+      expect(status.warnings?.some((s:string)=>s.includes("seat pool read failed") && s.includes("ordinary seats"))).toBe(true);
+    } finally {f.db.close();}
+  });
+
+  function missingStartup(f:ReturnType<typeof fixture>,nodeIds:string[]) {
+    const snapshot=f.snapshotRepo.getLatestSnapshot(f.rig.id)!;
+    for (const nodeId of nodeIds) {
+      const missing=[{path:"role.md",ownerRoot:"/tmp",absolutePath:`/tmp/openrig-pool-preflight-missing-${nodeId}/role.md`,required:true}];
+      snapshot.data.nodeStartupContext![nodeId]!.resolvedStartupFiles=missing;
+      f.db.prepare("UPDATE node_startup_context SET resolved_files_json=? WHERE node_id=?").run(JSON.stringify(missing),nodeId);
+    }
+    f.db.prepare("UPDATE snapshots SET data=? WHERE id=?").run(JSON.stringify(snapshot.data),snapshot.id);
+  }
+
+  it.each(["drained","live","non-pool"] as const)("status and apply agree about a seat startup blocker: %s",async phase=>{
+    const f=fixture(phase);
+    try {
+      const clean=await request(f.app,`/api/rigs/${f.rig.id}/status`);
+      expect(clean.status).not.toBe("blocked");
+      missingStartup(f,[f.agent.id]);
+      const status=await request(f.app,`/api/rigs/${f.rig.id}/status`);
+      const check=await request(f.app,"/api/restore-check?rig=pool-truth&noQueue=true&noHooks=true");
+      const preflight=check.checks.find((c:any)=>c.check.endsWith(".restore-preconditions"));
+      expect(preflight.status).toBe(phase==="drained"?"yellow":"red");
+      expect(status.status==="blocked").toBe(phase!=="drained");
+      if(phase==="drained") {
+        expect(status.perSeat.find((n:any)=>n.logicalId==="worker-s1").intendedAction).toBe("kept-down");
+        expect(preflight.evidence).toContain("restore keeps worker-s1 down");
+        const applied=await request(f.app,"/api/up",{sourceRef:"pool-truth"});
+        expect(applied.rigResult).toBe("fully_restored");
+        expect(applied.keptDown).toEqual([{nodeId:f.agent.id,logicalId:"worker-s1",reason:"drained pool agent, not started"}]);
+        expect(applied.warnings.some((s:string)=>s.includes("required_startup_file_missing"))).toBe(true);
+      }
+    } finally {f.db.close();}
+  });
+
+  it("a drained seat never hides another seat's startup blocker",async()=>{
+    const f=fixture("drained");
+    try {
+      missingStartup(f,[f.model.id,f.agent.id]);
+      const status=await request(f.app,`/api/rigs/${f.rig.id}/status`);
+      const check=await request(f.app,"/api/restore-check?rig=pool-truth&noQueue=true&noHooks=true");
+      const preflight=check.checks.find((c:any)=>c.check.endsWith(".restore-preconditions"));
+      expect(status.status).toBe("blocked");
+      expect(preflight.status).toBe("red");
+      expect(preflight.evidence).toContain("Required startup file is missing for worker:");
+    } finally {f.db.close();}
+  });
+});

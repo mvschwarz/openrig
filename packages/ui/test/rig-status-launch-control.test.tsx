@@ -134,6 +134,13 @@ describe("RigStatusControl — compact modal-launch button (no inline card)", ()
     });
   }
 
+  it("shows restore pool caveats in the compact status badge tooltip",async()=>{
+    const warning="Restore: the seat pool read failed; restore treats worker-s1 as an ordinary seat.";
+    routeFetch({...RIG_STATUS_UP,status:"down",warnings:[warning]});
+    renderWithClient(<RigStatusControl rigId="r9" rigName="demo" />);
+    await waitFor(()=>expect(screen.getByTestId("rig-status-badge-r9").getAttribute("title")).toContain(warning));
+  });
+
   it("renders compact (no rig-status-card) with the verdict badge + seats + primary button", async () => {
     routeFetch({ ...RIG_STATUS_UP, status: "partial", seatsRunning: 5 });
     renderWithClient(<RigStatusControl rigId="r9" rigName="demo" />);

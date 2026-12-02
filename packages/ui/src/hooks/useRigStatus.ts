@@ -35,6 +35,7 @@ export interface RigStatusObject {
   recoverable: boolean;
   perSeat: RigStatusSeat[];
   src: string[];
+  warnings?: string[];
 }
 
 async function fetchRigStatus(rigId: string): Promise<RigStatusObject> {
