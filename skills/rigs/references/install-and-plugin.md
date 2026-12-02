@@ -74,14 +74,22 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     Its last line is the result, such as "Installed openrig. Plugin is now active.", or what to do next: if it says to
     run `/reload-plugins`, ask for that as its own short request. A no or a cancel installs nothing. The command doesn't
     start a turn for you, so ask them to send any message once it's done, such as "done", then check (below).
+    If it says `Marketplace "openrig-app" is already added from a different source`, an earlier install added the
+    plugin from another folder, and Claude Code kept that one and installed nothing. Tell them, and ask which source
+    to use before changing anything. To keep the one they have, they type `/plugin install openrig@openrig-app`. To use
+    this install's folder, they type `/plugin marketplace remove openrig-app` (it also removes the plugin installed
+    from it), then the command again. The shell install below meets the same conflict, with
+    `claude plugin install openrig@openrig-app` and `claude plugin marketplace remove openrig-app` as its two answers.
     If you can't tell the version (`claude --version` reports the `claude` on your `PATH`, which needn't be the app
-    you're in), or the command's result is an error rather than a result (an older Claude Code that doesn't know
-    `--marketplace`, say), use the shell install below, and tell the person which way you're using.
+    you're in), or the command's result is any other error rather than a result (an older Claude Code that doesn't
+    know `--marketplace`, say), use the shell install below, and tell the person which way you're using.
   - **An older Claude Code, a version you can't tell, a native command that answered with an error, a space in the
     folder's path, or an app without `/plugin`** (in a session the command can't take a path with spaces, and quoting
     doesn't change that): on their yes, run the two commands yourself:
     `claude plugin marketplace add "<plugins>/openrig"`, then
-    `claude plugin install openrig@openrig-app`. If your app refuses that run (Claude Code's auto mode can refuse a
+    `claude plugin install openrig@openrig-app`. If they already chose where to install it on Claude Code's screens
+    before the command failed, keep that choice: add `--scope user`, `--scope project` or `--scope local` to match.
+    If your app refuses that run (Claude Code's auto mode can refuse a
     plugin install), tell them what it refused, and ask them to type the same two commands with `!` in front. It
     reports one option not yet set: that's the seat for the MCP tools,
     which this route leaves blank, so don't ask the person to set it. **Installed this way, the plugin does nothing in
