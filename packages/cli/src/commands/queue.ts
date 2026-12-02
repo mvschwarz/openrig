@@ -1857,6 +1857,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 `you handle each task (it ends on any pending task there, so claim each one it brings first; claiming isn't answering), ` +
                 `with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ` +
                 `until OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`);
+              // A conversation nothing wakes between turns: the person hears that limit plainly, once, and no promise of more.
+              routeLines.push(`If this is the person's conversation, your app doesn't wake you when a background command ends (Codex ` +
+                `doesn't) and no openrig plugin is working here, tell them once, now: you can collect the team's questions while you're ` +
+                `working in a turn, but nothing wakes this conversation between turns, so a question that comes later waits until they ` +
+                `next write. Don't promise delivery in the background.`);
               // Agents reliably load this receipt; the skill's answer route for a question here may not have been read. Only a
               // person's conversation gets the answer's return when it closes a question, and the route alone doesn't say whether
               // this address is one, so the advice names when it applies.

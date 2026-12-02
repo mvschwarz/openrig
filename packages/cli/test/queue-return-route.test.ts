@@ -40,6 +40,10 @@ describe("queue create --return-route", () => {
     + "same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): rig queue update <id> "
     + "--state done --closure-reason no-follow-on --resolution '<their words>'";
   const routeLines = () => stderr.filter(l => l.startsWith("Return route: ") || l.startsWith("If this address is the person's conversation"));
+  // A conversation nothing wakes between turns hears that limit once, plainly, with no promise of delivery in the background.
+  const noWakeLine = "If this is the person's conversation, your app doesn't wake you when a background command ends (Codex doesn't) and no "
+    + "openrig plugin is working here, tell them once, now: you can collect the team's questions while you're working in a turn, but nothing "
+    + "wakes this conversation between turns, so a question that comes later waits until they next write. Don't promise delivery in the background.";
 
   it("auto needs no address of its own: it sends the request without a source and prints the issued address", async () => {
     await create(deps("conversation-3f2a9c1b7e44@kernel"), ["--return-route", "auto"]);
@@ -260,6 +264,14 @@ describe("queue create --return-route", () => {
     expect(order.findIndex((line) => line.startsWith("err Return route: "))).toBeGreaterThan(order.indexOf(`err ${told}`));
     expect(order.at(-1)).toBe(`err ${answerLine}`);
     expect(order.filter((line) => line.startsWith("out ")).join("\n")).not.toContain("OpenRig changed");
+  });
+
+  it("asks for the no-wake statement once, between the route line and the answer line", async () => {
+    await create(deps("conversation-3f2a9c1b7e44@team"), ["--return-route", "auto"]);
+    const at = stderr.indexOf(noWakeLine);
+    expect(at).toBeGreaterThan(stderr.findIndex((line) => line.startsWith("Return route: ")));
+    expect(stderr.indexOf(answerLine)).toBeGreaterThan(at);
+    expect(stderr.filter((line) => line === noWakeLine)).toHaveLength(1);
   });
 
   it("a route carried from the routed work you hold prints its own line and no answer advice", async () => {

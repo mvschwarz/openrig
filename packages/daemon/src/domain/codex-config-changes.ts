@@ -48,7 +48,8 @@ export class CodexConfigChanges {
     this.files.clear();
     this.notes = [];
     if (lines.length === 0) return null;
-    return `OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them: ${lines.join(" ")}`;
+    return "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them, naming each "
+      + `change: ${lines.join(" ")}`;
   }
 }
 
@@ -79,32 +80,92 @@ const at = (doc: Doc, key: string[]): unknown => key.reduce<unknown>((value, nam
 const keyName = (key: string[]) => key.map((name) => (/^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name))).join(".");
 const valueText = (value: unknown) => (typeof value === "string" ? JSON.stringify(value) : String(value));
 
-/** One sentence for a file: tables that came or went whole, values set or removed, and hook trust entries counted. */
+/** What one key path did between two versions of a file, for a named thing. */
+interface Moves { added: string[]; changed: string[]; removed: string[] }
+const moves = (): Moves => ({ added: [], changed: [], removed: [] });
+function put(target: Moves, was: unknown, is: unknown, name: string): void {
+  const list = was === undefined ? target.added : is === undefined ? target.removed : target.changed;
+  if (!list.includes(name)) list.push(name);
+}
+const series = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * One sentence for a file, in plain words and by kind, so the person can hear each change by name: MCP servers with their
+ * endpoints (configured, not a record of any call), workspaces trusted, Codex's hooks feature, OpenRig's activity hooks and
+ * their trust, plugin marketplaces and plugins, a plugin's hook trust, then anything else by its key.
+ */
 function describeFile(path: string, file: FileChanges): string | null {
   const scope = `${path}, which every Codex session using that Codex home reads`;
   const a = file.before === null ? null : readDoc(path, file.before), b = file.after === null ? null : readDoc(path, file.after);
   if (!a || !b || [...file.keys.values()].some((key) => key.length === 0)) return `OpenRig changed ${scope}.`;
-  const items: string[] = [];
-  const add = (item: string) => { if (!items.includes(item)) items.push(item); };
-  const trust = { added: new Set<string>(), changed: new Set<string>(), removed: new Set<string>() };
+  const mcp = moves(), workspaces = moves(), hookEvents = moves(), marketplaces = moves(), plugins = moves();
+  const trust = new Map<string, Moves>(); // by the plugin that owns the hook; "" for OpenRig's own activity hooks
+  const features: string[] = [], other: string[] = [];
+  const add = (items: string[], item: string) => { if (!items.includes(item)) items.push(item); };
   for (const key of file.keys.values()) {
     if (isDeepStrictEqual(at(a, key), at(b, key))) continue; // a later write put it back
-    if (key[0] === "hooks" && key[1] === "state" && key.length > 2) {
-      const entry = key.slice(0, 3), was = at(a, entry), is = at(b, entry);
-      (was === undefined ? trust.added : is === undefined ? trust.removed : trust.changed).add(entry[2]!);
+    const [top, name] = key as [string, string | undefined];
+    const named = name === undefined ? null : [top, name];
+    if (named && top === "mcp_servers") { put(mcp, at(a, named), at(b, named), name!); continue; }
+    if (named && top === "projects") { put(workspaces, at(a, named), at(b, named), name!); continue; }
+    if (named && top === "marketplaces") { put(marketplaces, at(a, named), at(b, named), name!); continue; }
+    if (named && top === "plugins") { put(plugins, at(a, named), at(b, named), name!); continue; }
+    if (top === "hooks" && name === "state" && key.length > 2) {
+      const entry = key.slice(0, 3), owner = /^([^:/]+@[^:/]+):/.exec(key[2]!)?.[1] ?? "";
+      const owned = trust.get(owner) ?? moves();
+      trust.set(owner, owned);
+      put(owned, at(a, entry), at(b, entry), key[2]!);
       continue;
     }
-    // A table under a top-level one ([mcp_servers.exa], [plugins."openrig-core@openrig"]) is named whole when it came or went whole.
+    if (top === "hooks" && key.length === 2) { put(hookEvents, at(a, key), at(b, key), name!); continue; }
+    const is = at(b, key);
+    if (top === "features" && name === "hooks" && key.length === 2) {
+      add(features, is === true ? "turned Codex hooks on (features.hooks = true)" : is === undefined ? "removed features.hooks"
+        : `set features.hooks = ${valueText(is)}`);
+      continue;
+    }
+    // Anything else by its key: a table under a top-level one is named whole when it came or went whole.
     const table = key.length > 2 ? key.slice(0, 2) : null;
-    if (table && at(a, table) === undefined && isTable(at(b, table))) { add(`added [${keyName(table)}]`); continue; }
-    if (table && at(b, table) === undefined && isTable(at(a, table))) { add(`removed [${keyName(table)}]`); continue; }
-    const was = at(a, key), is = at(b, key);
-    if (is === undefined) add(`removed ${keyName(key)}`);
-    else if (Array.isArray(is) || isTable(is)) add(`${was === undefined ? "added" : "changed"} ${keyName(key)}`);
-    else add(`set ${keyName(key)} = ${valueText(is)}`);
+    if (table && at(a, table) === undefined && isTable(at(b, table))) { add(other, `added [${keyName(table)}]`); continue; }
+    if (table && at(b, table) === undefined && isTable(at(a, table))) { add(other, `removed [${keyName(table)}]`); continue; }
+    if (is === undefined) add(other, `removed ${keyName(key)}`);
+    else if (Array.isArray(is) || isTable(is)) add(other, `${at(a, key) === undefined ? "added" : "changed"} ${keyName(key)}`);
+    else add(other, `set ${keyName(key)} = ${valueText(is)}`);
   }
-  for (const [verb, entries] of [["added", trust.added], ["changed", trust.changed], ["removed", trust.removed]] as const) {
-    if (entries.size > 0) items.push(`${verb} ${entries.size} hook trust ${entries.size === 1 ? "entry" : "entries"} under [hooks.state]`);
+  const items: string[] = [];
+  const server = (name: string) => { const url = at(b, ["mcp_servers", name, "url"]); return typeof url === "string" ? `${name} (${url})` : name; };
+  const servers = (names: string[]) => `${names.length === 1 ? "the MCP server" : "the MCP servers"} ${series(names)}`;
+  if (mcp.added.length) items.push(`added ${servers(mcp.added.map(server))}, which those sessions can call (configured, not a record of any call)`);
+  if (mcp.changed.length) items.push(`changed ${servers(mcp.changed.map(server))}`);
+  if (mcp.removed.length) items.push(`removed ${servers(mcp.removed)}`);
+  const folders = (names: string[]) => `${names.length === 1 ? "the folder" : "the folders"} ${series(names)}`;
+  if (workspaces.added.length) items.push(`trusted ${folders(workspaces.added)} as ${workspaces.added.length === 1 ? "a Codex workspace" : "Codex workspaces"}`);
+  if (workspaces.changed.length) items.push(`changed the workspace trust for ${folders(workspaces.changed)}`);
+  if (workspaces.removed.length) items.push(`removed the workspace trust for ${folders(workspaces.removed)}`);
+  items.push(...features);
+  if (hookEvents.added.length) items.push(`added OpenRig's activity hooks for ${series(hookEvents.added)}`);
+  if (hookEvents.changed.length) items.push(`changed the hooks for ${series(hookEvents.changed)}`);
+  if (hookEvents.removed.length) items.push(`removed OpenRig's activity hooks for ${series(hookEvents.removed)}`);
+  const trustLines = (owner: string) => {
+    const owned = trust.get(owner);
+    if (!owned) return;
+    const of = (n: number) => (owner ? `${count(n, "hook", "hooks")} of ${owner}` : count(n, "activity hook", "activity hooks"));
+    if (owned.added.length) items.push(`added trust for ${of(owned.added.length)}`);
+    if (owned.changed.length) items.push(`renewed the trust for ${of(owned.changed.length)}`);
+    if (owned.removed.length) items.push(`removed the trust for ${of(owned.removed.length)}`);
+  };
+  trustLines("");
+  for (const name of marketplaces.added) items.push(`added the plugin marketplace ${name}`);
+  for (const name of marketplaces.changed) items.push(`changed the plugin marketplace ${name}`);
+  for (const name of marketplaces.removed) items.push(`removed the plugin marketplace ${name}`);
+  for (const name of [...plugins.added, ...plugins.changed]) {
+    const was = at(a, ["plugins", name, "enabled"]), is = at(b, ["plugins", name, "enabled"]);
+    items.push(is === true && was !== true ? `enabled the plugin ${name}` : is === false && was !== false ? `disabled the plugin ${name}`
+      : `${plugins.added.includes(name) ? "added" : "changed"} the plugin entry ${name}`);
   }
+  for (const name of plugins.removed) items.push(`removed the plugin entry ${name}`);
+  for (const owner of trust.keys()) if (owner) trustLines(owner);
+  items.push(...other);
   return items.length > 0 ? `OpenRig changed ${scope}: ${items.join("; ")}.` : null;
 }

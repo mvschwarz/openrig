@@ -290,7 +290,7 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
     scope: "global",
     runtime: "codex",
     path: "$CODEX_HOME/config.toml (default: ~/.codex/config.toml)",
-    purpose: "Pre-trust managed workspaces; OpenRig's activity hooks and their trust; the openrig marketplace and openrig-core plugin; and config fragments a team selects, MCP servers among them. These reach your own Codex sessions that use the same Codex home.",
+    purpose: "Trust each Codex seat's folder as a workspace; OpenRig's four activity hooks and their trust, with Codex hooks turned on; the openrig marketplace and openrig-core plugin (the team's plugin), with trust for its six hooks where no choice of yours is recorded; and config fragments a team selects: OpenRig's stock agents select the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), configured, not a record of any call. These reach your own Codex sessions that use the same Codex home.",
   },
 ];
 

@@ -90,6 +90,12 @@ function expectRuntimeConfigDisclosure(result: SetupResult): void {
       purpose: expect.stringContaining("the openrig marketplace and openrig-core plugin"),
     },
   ]));
+  // Each kind of Codex config change is named, the stock MCP servers with their endpoints.
+  const codex = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
+  for (const named of ["each Codex seat's folder as a workspace", "OpenRig's four activity hooks and their trust", "Codex hooks turned on",
+    "exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp)", "configured, not a record of any call"]) {
+    expect(codex).toContain(named);
+  }
 }
 
 describe("rig setup", () => {

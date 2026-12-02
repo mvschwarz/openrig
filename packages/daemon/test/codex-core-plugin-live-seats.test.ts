@@ -278,9 +278,11 @@ describe("what OpenRig wrote to the Codex config waits for the person's conversa
     const config = path.join(w.daemonHome, "config.toml");
     const told = changes.take()!;
     expect(told).toContain(`OpenRig changed ${config}, which every Codex session using that Codex home reads: `);
-    for (const item of ["added [marketplaces.openrig]", 'added [plugins."openrig-core@openrig"]', "added hooks.SessionStart",
-      "added hooks.UserPromptSubmit", "added hooks.Stop", "added hooks.PermissionRequest", "set features.hooks = true",
-      "added 10 hook trust entries under [hooks.state]"]) expect(told).toContain(item);
+    for (const item of ["turned Codex hooks on (features.hooks = true)",
+      "added OpenRig's activity hooks for SessionStart, UserPromptSubmit, Stop and PermissionRequest", "added trust for 4 activity hooks",
+      "added the plugin marketplace openrig", "enabled the plugin openrig-core@openrig", "added trust for 6 hooks of openrig-core@openrig"]) {
+      expect(told).toContain(item);
+    }
     expect(told.endsWith((first as { warnings: string[] }).warnings[0]!)).toBe(true);
     expect((await w.launch("fresh")).ok).toBe(true);
     expect(changes.take()).toBeNull();
@@ -291,8 +293,8 @@ describe("what OpenRig wrote to the Codex config waits for the person's conversa
     const w = world({ installed: false, configChanges: changes, seats: [{ nodeId: "a", session: null, selected: true }] });
     await w.adapter.ensureCodexCorePluginAtBoot(true);
     const told = changes.take()!;
-    expect(told).toContain('added [plugins."openrig-core@openrig"]');
-    expect(told).toContain("added 6 hook trust entries under [hooks.state]");
+    expect(told).toContain("enabled the plugin openrig-core@openrig");
+    expect(told).toContain("added trust for 6 hooks of openrig-core@openrig");
     expect(told).toContain(`OpenRig's team plugin openrig-core@openrig was installed and enabled in the Codex config at ${path.join(w.daemonHome, "config.toml")}`);
   });
 

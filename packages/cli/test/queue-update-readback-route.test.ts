@@ -164,7 +164,7 @@ describe("a conversation's close of a question prints the plugin offer's cue fir
     expect(exit, err).toBeFalsy();
     const told = order.findIndex((line) => line.startsWith("err OpenRig changed Codex config while starting its Codex seats."));
     expect(told).toBeGreaterThan(order.map((line) => line.startsWith("out ")).lastIndexOf(true));
-    expect(order[told]).toContain("set features.hooks = true.");
+    expect(order[told]).toContain("turned Codex hooks on (features.hooks = true).");
     expect(order.at(-1)).toBe(`err ${CUE}`);
     expect(out).not.toContain("OpenRig changed");
   });

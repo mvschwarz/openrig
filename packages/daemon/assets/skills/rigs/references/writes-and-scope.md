@@ -10,15 +10,28 @@ already gave for that same launch counts, so don't ask twice. Starting OpenRig a
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
 `~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, activity hooks in
 `.claude/settings.local.json` and a status line there unless the project already has its own, plus the team's skills
-and plugins. For Codex seats that includes OpenRig's team plugin, `openrig-core@openrig`: the first Codex seat's launch
-adds its `openrig` marketplace to the selected Codex config (`CODEX_HOME/config.toml`, default `~/.codex/config.toml`),
-enables the plugin there and, where no choice of theirs is recorded for them, trusts its six shipped hooks. Every Codex
-session using that home reads that config, theirs included. It's the team's plugin, not the optional openrig plugin offered
-for their conversation (SKILL.md step 2). OpenRig's reply to your next handover or close says what it actually changed in
-their Codex config: tell them. Unless a permission policy, a per-seat choice or (for Codex) a named profile applies, the kernel's own
+and plugins; for Codex seats, the shared Codex config changes below. Unless a permission policy, a per-seat choice or
+(for Codex) a named profile applies, the kernel's own
 seats run with an operational default: Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
 before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)).
+
+**What Codex seats write in the shared Codex config:** before OpenRig or a team starts Codex seats, name each of these
+in plain words, without pasting the config. They go in the selected Codex config (`CODEX_HOME/config.toml`, default
+`~/.codex/config.toml`), which every Codex session using that home reads, theirs included:
+- OpenRig's team plugin, `openrig-core@openrig`, from its own `openrig` marketplace: enabled there, with trust for its
+  six shipped hooks where no choice of theirs is recorded for them. It's the team's plugin, not the optional openrig
+  plugin offered for their conversation (SKILL.md step 2);
+- OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest) with their own trust, and
+  Codex's hooks feature turned on (`[features] hooks = true`);
+- each Codex seat's folder, trusted as a Codex workspace;
+- the MCP servers OpenRig's stock agents select, exa (`https://mcp.exa.ai/mcp`) and context7
+  (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them.
+
+With OpenRig's Codex hooks turned off (`runtime.codex.hooks_enabled` false), the hooks and the team plugin aren't added;
+the workspace trust and the MCP servers still are. A yes that covered these same writes counts. A yes to "plugin and
+hooks" alone didn't cover the workspace trust or the MCP servers: name them before you start, and don't describe that
+yes as covering them. OpenRig's reply to your next handover or close says what it actually changed there: tell them.
 
 **Asked first, or kept inside: two different answers.** "Ask before you touch anything outside my project" is an
 approval rule: ask for each write outside it, the user-prefix install included ([install-and-plugin.md](install-and-plugin.md)),

@@ -15,8 +15,9 @@ const SEAT = "lead@team";
 const LOCAL = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
 const CONFIG = "/home/sam/.codex/config.toml";
 const WRITTEN = '[mcp_servers.exa]\nurl = "https://mcp.exa.ai/mcp"\n';
-const TOLD = "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them: OpenRig changed "
-  + `${CONFIG}, which every Codex session using that Codex home reads: added [mcp_servers.exa].`;
+const TOLD = "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them, naming each "
+  + `change: OpenRig changed ${CONFIG}, which every Codex session using that Codex home reads: added the MCP server exa `
+  + "(https://mcp.exa.ai/mcp), which those sessions can call (configured, not a record of any call).";
 type Reply = { returnRoute?: string; qitemId: string; advisories?: Array<{ code: string; message: string }> };
 
 describe("the person's conversation hears what OpenRig changed in a Codex config", () => {

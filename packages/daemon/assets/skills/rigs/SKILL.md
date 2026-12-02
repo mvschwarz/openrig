@@ -84,7 +84,7 @@ has the cases.
    What OpenRig writes, a project-only request, a seat limited to the project, keeping their own login, Codex's
    approvals, and giving the person a path that exists on their side when they run something in their own terminal:
    [references/writes-and-scope.md](references/writes-and-scope.md). Read it before setup or the first start whenever
-   one of those applies.
+   one of those applies, and before Codex seats first start: say what they write in the shared Codex config.
 6. **Read OpenRig's state with `rig` commands** (`rig queue`, `rig ps`, `rig whoami`), never by opening its database
    file: that file is OpenRig's own, and its layout changes between versions.
    *Example:* `rig queue show <id> --full`, not a query on `~/.openrig/openrig.sqlite`.
@@ -252,8 +252,10 @@ commands; if the two ever differ, this step is right.
     wait is running only on current evidence: you started it this turn, or you've checked it hasn't ended. Tell the person the team's results will come back here by
     themselves only while a wait is running in an app
     that wakes you when it ends, or while the plugin is active here (in Claude Code, for two hours after each turn; an
-    older Codex, such as 0.162.1, holds them until the person's next message). Otherwise say what's true, such as that
-    you'll check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
+    older Codex, such as 0.162.1, holds them until the person's next message). Otherwise tell them once, right after the
+    handover, what's true: you can collect the team's questions while you're working in a turn, but nothing wakes this
+    conversation between turns, so a question that comes later waits until they next write. Don't promise delivery in
+    the background. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
   - **Then offer the openrig plugin, as its own question,** unless this app already has it (`openrig@openrig-app`; the
     team plugin `openrig-core` that a Codex team adds to their Codex config isn't it; a setup they limited isn't a no to
     hearing about it: [references/writes-and-scope.md](references/writes-and-scope.md)), at one point: once you've
