@@ -110,6 +110,27 @@ export function runsUnchangedFile(file: string, process: { executablePath?: stri
   return true;
 }
 
+/** A file's identity, for telling whether it changed between two reads. */
+export type FileStamp = { ctimeMs: number; ino?: number; size?: number };
+
+/** The version a process's file had when the process started (the maintainer's round 2, item 2): the file's identity is
+ *  taken once, checked against the process's start (runsUnchangedFile), and again after its --version read. The version
+ *  counts only when the file is unchanged across the read; otherwise it's unknown, with the reason. Used by every launch's
+ *  record (startup) and by the restart's record of its replacement. */
+export async function versionOfRunningFile(file: string, process: { executablePath?: string | null; startedAt: string },
+  readVersion: (file: string) => Promise<string | null>,
+  stat: (path: string) => FileStamp | null = (path) => { try { return fs.statSync(path); } catch { return null; } }): Promise<{ version: string | null; note: string | null }> {
+  const before = stat(file);
+  const runs = runsUnchangedFile(file, process, () => before);
+  if (runs !== true) return { version: null, note: runs };
+  const read = await readVersion(file).catch(() => null);
+  const after = stat(file);
+  const same = !!before && !!after && before.ino === after.ino && before.size === after.size && before.ctimeMs === after.ctimeMs;
+  if (!same) return { version: null, note: `${file} changed while its --version was read (an update landing then), so that version isn't credited` };
+  // An unreadable version is null with no note here: each caller words that case for its own reader.
+  return { version: read, note: null };
+}
+
 /**
  * The launcher a Claude process was started through, from its own command line and environment:
  * - a script its runtime runs (`node /opt/homebrew/bin/claude`, an npm install's bin link): that script;

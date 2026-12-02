@@ -22,7 +22,7 @@ import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./clau
 import { readClaudeSeatTokenRef } from "./claude-seat-token.js";
 import { claudeVersion } from "./hook-bridge.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
-import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runsUnchangedFile, samePath, type ClaudeLaunchRecord } from "./claude-launch-record.js";
+import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, samePath, versionOfRunningFile, type ClaudeLaunchRecord } from "./claude-launch-record.js";
 import { composeClaudeRestartArguments, type OwnedSettingOutcome, type OwnedSettingSelection } from "./claude-restart-compose.js";
 import {
   defaultInPlaceRestartIo, descendants, executableBase, isStagedLaunchScript, latestRestartStartedSeq, observeAfterStop, RESTART_FINISHED, RESTART_STARTED, restartHistory,
@@ -837,10 +837,7 @@ export class ClaudeInPlaceRestart {
       const rows = await read();
       return !!rows && running(rows).length === observed.chain.length;
     });
-    // A TERM attempted after its check held, then failed, may have reached Claude (or Claude had already exited): the
-    // chain is read as for any stop that didn't complete, with the pane still held, and nothing more is sent.
-    if (!term.ok && term.why === "signal_unknown") return { ok: false, signalled: true, failure: term.message };
-    if (!term.ok) return { ok: false, signalled: false, failure: term.why === "process"
+    if (!term.ok && term.why !== "signal_unknown") return { ok: false, signalled: false, failure: term.why === "process"
       ? "the pane's Claude, or the pane's own process, isn't the one the plan observed now (pid and start time, re-read at the signal)"
       : term.message };
 
@@ -855,6 +852,13 @@ export class ClaudeInPlaceRestart {
       return last;
     };
     const window = `${(this.timing.timeoutMs / 1000).toFixed(1)} s`;
+    if (!term.ok) {
+      // The TERM was attempted after its check held, then failed: it may have reached Claude (or Claude had already
+      // exited). Claude gets the same exit window as after a TERM (a wait, never another signal); then the chain is read
+      // as for any stop that didn't complete, with the pane still held, and nothing is resumed.
+      await wait();
+      return { ok: false, signalled: true, failure: term.message };
+    }
     const first = await wait();
     if (first === "gone") return { ok: true, path: "graceful", detail: `Claude exited on TERM in ${seconds()}.` };
     if (first === null) return { ok: false, signalled: true, failure: "Claude was sent TERM, but its exit couldn't be checked: the process table couldn't be read" };
@@ -959,17 +963,11 @@ export class ClaudeInPlaceRestart {
         // The Claude the script selected, as the OS names the replacement's file, unchanged since the replacement started
         // and across its version read (the maintainer's round 2, item 2): its identity is taken once before the read, checked
         // against the start, and again after the read. An update landing in between leaves the version unknown.
-        const before = exe && !underRuntime ? this.io.statFile(exe) : null;
-        const runs = underRuntime ? "the replacement runs under its script runtime, so the OS doesn't name its Claude's file"
-          : exe ? runsUnchangedFile(exe, { executablePath: exe, startedAt: launched.startedAt }, () => before)
-          : "the OS didn't name the replacement's file";
-        const read = runs === true ? await this.io.readVersion(exe!) : null;
-        const after = runs === true ? this.io.statFile(exe!) : null;
-        const same = !!before && !!after && before.ino === after.ino && before.size === after.size && before.ctimeMs === after.ctimeMs;
-        const version = same ? read : null;
-        observedNote = runs !== true ? runs
-          : !same ? `${exe} changed while its --version was read (an update landing then), so that version isn't credited to the replacement`
-          : read ? null : `${exe} --version couldn't be read`;
+        const observed = underRuntime ? { version: null, note: "the replacement runs under its script runtime, so the OS doesn't name its Claude's file" }
+          : exe ? await versionOfRunningFile(exe, { executablePath: exe, startedAt: launched.startedAt }, (file) => this.io.readVersion(file), (path) => this.io.statFile(path))
+          : { version: null, note: "the OS didn't name the replacement's file" };
+        const version = observed.version;
+        observedNote = observed.note ?? (version ? null : `${exe} --version couldn't be read`);
         recordLaunch(launched, observedNote ?? undefined, version);
       }
       return {

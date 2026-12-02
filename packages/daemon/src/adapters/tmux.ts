@@ -3042,12 +3042,14 @@ export class TmuxAdapter {
    *  for that pane, that the pid is still the process the caller observed (a reused pid, or another occupant, is refused);
    *  the guard's synchronous check runs last, right before the `kill`. */
   async signalPaneRuntime(paneTarget: string, pid: number, signal: "TERM" | "KILL",
-    stillThatProcess: (pane: string) => Promise<boolean>): Promise<TmuxResult> {
+    stillThatProcess: (pane: string) => Promise<boolean>, onAttempt?: () => void): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
       if (!await stillThatProcess(pane)) {
         return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane ${pane}; nothing was signalled.` };
       }
       beforeWrite();
+      // Past every check: the signal itself is attempted now, so a failure from here may still have reached the process.
+      onAttempt?.();
       return this.signalPid(pid, signal);
     });
   }

@@ -33,7 +33,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
 import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
 import { claudeVersion } from "./hook-bridge.js";
-import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, runsUnchangedFile } from "./claude-launch-record.js";
+import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, versionOfRunningFile } from "./claude-launch-record.js";
 import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../adapters/community-harness-runtime-adapter.js";
@@ -422,10 +422,11 @@ export class StartupOrchestrator {
       }
       // A custom wrapper isn't the file the process runs (it exec'd its Claude): the running version is that file's.
       const read = executable && isCustomLauncherScript(executable) ? process.executablePath : executable;
-      const runs = read ? runsUnchangedFile(read, process) : "the launch's file couldn't be established";
-      const version = runs === true ? await this.claudeLaunchIo.readVersion(read!).catch(() => null) : null;
+      // Its version counts only when the file is unchanged since the process started and across the version read.
+      const { version, note } = read ? await versionOfRunningFile(read, process, (file) => this.claudeLaunchIo.readVersion(file))
+        : { version: null, note: "the launch's file couldn't be established" };
       this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,
-        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), executable, version, ...(runs === true ? {} : { versionNote: runs }), by: "startup", recordedAt: new Date().toISOString() });
+        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), executable, version, ...(note ? { versionNote: note } : {}), by: "startup", recordedAt: new Date().toISOString() });
     } catch { /* unrecorded: a later restart reports the running version as unknown */ }
   }
 

@@ -114,7 +114,9 @@ interface WorldOptions {
   processPath?: string;
   /** The TERM's check holds, then the signal command itself fails: afterwards the chain is gone, partly running (a shim's
    *  launcher left, with `shim`), or the process table can't be read. */
-  termFails?: "gone" | "partial" | "unreadable";
+  termFails?: "gone" | "partial" | "unreadable" | "whole" | "exitsInWindow";
+  /** After a TERM Claude ignores (with `ignoresSignals`), the KILL's check holds and its command fails. */
+  killFails?: boolean;
   /** The replacement's own file (CLAUDE) is replaced while its --version is read, after the restart's relaunch. */
   replacementChangedDuringRead?: boolean;
   /** Building the restart command throws (before anything is stopped). */
@@ -225,6 +227,10 @@ function world(options: WorldOptions = {}) {
 
   let panePidFails = false;
   let tableUnreadable = false;
+  /** Pids that exit at the second process-table read after a failed TERM that did reach Claude: the first read still
+   *  sees them, so only a wait (a poll, then another read) sees them gone. */
+  let exitAtNextRead: number[] = [];
+  let readsBeforeExit = 0;
   let terminal = { sessionName: SEAT, sessionId: "$1", server: { pid: "4242", start: "1760000000" } };
   const tmux = {
     probeSession: async () => ({ state: "present" as const }),
@@ -240,17 +246,24 @@ function world(options: WorldOptions = {}) {
     getDefaultShell: async () => "/bin/bash",
     getSessionEnv: async () => undefined,
     // Every signal of the stop: the guard resolves the seat's pane (%1), the restart's check runs there, then the kill.
-    signalPaneRuntime: async (_target: string, pid: number, signal: string, still: (pane: string) => Promise<boolean>): Promise<TmuxResult> => {
+    signalPaneRuntime: async (_target: string, pid: number, signal: string, still: (pane: string) => Promise<boolean>, attempt?: () => void): Promise<TmuxResult> => {
       if (signal === "KILL" && options.exitsBeforeKill) {
         rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => row.pid !== pid && row.pid !== 900)];
         if (shape === "shell_backed") paneCommand = "bash"; else if (pid === 100) dead = true;
       }
       if (!await still("%1")) { calls.push(`refused ${pid} ${signal}`); return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane %1; nothing was signalled.` } as TmuxResult; }
+      attempt?.();
+      if (signal === "KILL" && options.killFails) {
+        calls.push(`signal-failed ${pid} ${signal}`);
+        return { ok: false, code: "unknown", message: "injected kill failure" } as TmuxResult;
+      }
       if (signal === "TERM" && options.termFails) {
         // The check held; the kill command fails, while the process may have got the signal (or had already exited).
         calls.push(`signal-failed ${pid} ${signal}`);
         stopped = true;
         if (options.termFails === "unreadable") tableUnreadable = true;
+        else if (options.termFails === "exitsInWindow") { exitAtNextRead = claudePids(); readsBeforeExit = 1; }
+        else if (options.termFails === "whole") { /* it didn't reach Claude: the chain runs on */ }
         else {
           const chainPids = options.termFails === "gone" ? claudePids() : [pid];
           rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => !chainPids.includes(row.pid) && row.pid !== 900)];
@@ -353,7 +366,17 @@ function world(options: WorldOptions = {}) {
   const service = new SeatLifecycleService({
     db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: tmux,
     runtimeAdapters: { "claude-code": claude as never },
-    listProcesses: () => tableUnreadable ? [] : ((options.unreadableAfterStop || (options.unreadableUntilPaneCheck && !paneChecked)) && stopped && !relaunched ? [] : rows),
+    listProcesses: () => {
+      if (exitAtNextRead.length && readsBeforeExit > 0) readsBeforeExit--;
+      else if (exitAtNextRead.length) {
+        const gone = exitAtNextRead;
+        exitAtNextRead = [];
+        rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => !gone.includes(row.pid) && row.pid !== 900)];
+        if (shape === "shell_backed") paneCommand = "bash"; else if (gone.includes(100)) dead = true;
+        return rows;
+      }
+      return tableUnreadable ? [] : ((options.unreadableAfterStop || (options.unreadableUntilPaneCheck && !paneChecked)) && stopped && !relaunched ? [] : rows);
+    },
     activityOracle: { declareOccupantSwap: () => {}, getSeatState: () => null },
     claudeRestartIo: io,
     inPlaceRestartTiming: { pollMs: 1, timeoutMs: 2, sleep: async () => {} },
@@ -959,6 +982,37 @@ describe("rig seat restart --keep-conversation, Claude: the stop", () => {
         expect(result).toMatchObject({ paneHeld: { option: "remain-on-exit", value: "on" } });
         expect(w.calls.some((call) => call.startsWith("restore remain-on-exit"))).toBe(false);
       }
+    });
+
+    it(`${shape}: a failed TERM that did reach Claude: it exits within the window it's given, and is reported exited, not not_started`, async () => {
+      const w = world({ shape, termFails: "exitsInWindow" });
+      const result = await planThenRun(w);
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: "incomplete", observedAfterStop: { process: "exited" } });
+      expect(w.calls.filter((call) => call.startsWith("signal")), "one attempt, then a wait").toEqual([`signal-failed ${w.top} TERM`]);
+      expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send "))).toBe(false);
+      if (shape === "direct_native") expect(result).toMatchObject({ paneHeld: { option: "remain-on-exit", value: "on" } });
+    });
+
+    it(`${shape}: a failed TERM with the chain still whole after the window: not_started as observed, no command, nothing more sent, the hold kept`, async () => {
+      const w = world({ shape, termFails: "whole" });
+      const result = await planThenRun(w);
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: "not_started", observedAfterStop: { process: "running" },
+        message: expect.stringContaining("still running (observed)") });
+      expect(result).not.toHaveProperty("recoveryCommand");
+      expect(w.calls.filter((call) => call.startsWith("signal"))).toEqual([`signal-failed ${w.top} TERM`]);
+      if (shape === "direct_native") {
+        expect(result).toMatchObject({ paneHeld: { option: "remain-on-exit", value: "on" } });
+        expect(w.calls.some((call) => call.startsWith("restore remain-on-exit"))).toBe(false);
+      }
+    });
+
+    it(`${shape}: a KILL whose command fails after its check says it was attempted, and nothing more is sent`, async () => {
+      const w = world({ shape, ignoresSignals: true, killFails: true });
+      const result = await planThenRun(w);
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: "not_started",
+        message: expect.stringContaining(`KILL to pid ${w.top} was attempted after its check held, but it failed`) });
+      expect(result.message, "a failed KILL isn't reported as one never sent").not.toContain("KILL wasn't sent");
+      expect(w.calls.filter((call) => call.startsWith("signal"))).toEqual([`signal ${w.top} TERM`, `signal-failed ${w.top} KILL`]);
     });
 
     it(`${shape}: the same failed TERM with the chain partly running, or unreadable: native_unknown, no recovery command, the pane kept held`, async () => {

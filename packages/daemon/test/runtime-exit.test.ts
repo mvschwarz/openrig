@@ -160,9 +160,12 @@ describe("an effect held to the pane's terminal (#3901)", () => {
 // #3766, the maintainer's round 2, item 1: a check that refused (nothing sent) is kept apart from a signal attempted after
 // its check held, whose command failed (it may have reached the process).
 describe("signalChecked", () => {
-  const guard = (result: { ok: boolean; message?: string }) => ({
-    signalPaneRuntime: async (_target: string, _pid: number, _signal: "TERM" | "KILL", still: (pane: string) => Promise<boolean>) => {
+  const guard = (result: { ok: boolean; message?: string; guardRefuses?: boolean }) => ({
+    signalPaneRuntime: async (_target: string, _pid: number, _signal: "TERM" | "KILL", still: (pane: string) => Promise<boolean>, attempt?: () => void) => {
       if (!await still("%1")) return { ok: false, code: "process_changed", message: "nothing was signalled." } as never;
+      // The adapter's own last guard check, after ours: it can still refuse, and then nothing is attempted.
+      if (result.guardRefuses) return { ok: false, code: "unknown", message: "Managed pane identity unavailable or changed; no input written." } as never;
+      attempt?.();
       return (result.ok ? { ok: true } : { ok: false, code: "unknown", message: result.message }) as never;
     },
   });
@@ -172,6 +175,10 @@ describe("signalChecked", () => {
   it("the check held and the kill command failed: signal_unknown, with the command's message", async () => {
     expect(await signalChecked(guard({ ok: false, message: "kill: (42): Operation not permitted." }), "%1", 42, "TERM", undefined, async () => true))
       .toMatchObject({ ok: false, why: "signal_unknown", message: expect.stringContaining("Operation not permitted") });
+  });
+  it("our check held but the adapter's last guard check refused: nothing was attempted, so not signal_unknown", async () => {
+    expect(await signalChecked(guard({ ok: true, guardRefuses: true }), "%1", 42, "TERM", undefined, async () => true))
+      .toMatchObject({ ok: false, why: "process", message: expect.stringContaining("no input written") });
   });
   it("the check held and the signal went: ok", async () => {
     expect(await signalChecked(guard({ ok: true }), "%1", 42, "KILL", undefined, async () => true)).toEqual({ ok: true });

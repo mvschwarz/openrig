@@ -224,15 +224,15 @@ export async function signalChecked(tmux: Pick<TmuxAdapter, "signalPaneRuntime">
     | { ok: false; why: "process" | "terminal_changed" | "terminal_unread" | "signal_unknown"; message: string }> {
   if (pin === null) return { ok: false, why: "terminal_unread", message: "the pane's terminal (its tmux session and server) couldn't be read" };
   // Set inside the adapter's callback: why its check didn't hold, or that it held (the signal is attempted after it).
-  const refused: { why: CheckFailure; passed: boolean } = { why: "process", passed: false };
+  // `attempted`: the adapter reached the kill itself, past its own last guard check (which can still refuse after ours).
+  const refused: { why: CheckFailure; attempted: boolean } = { why: "process", attempted: false };
   const result = await tmux.signalPaneRuntime(inputTarget, pid, signal, async (pane) => {
     const failure = await checkBeforeEffect(pane, still, pin);
     if (failure) refused.why = failure;
-    refused.passed = failure === null;
     return failure === null;
-  });
+  }, () => { refused.attempted = true; });
   if (result.ok) return { ok: true };
-  if (refused.passed) {
+  if (refused.attempted) {
     return { ok: false, why: "signal_unknown", message: `${signal} to pid ${pid} was attempted after its check held, but it failed (${sentence(result.message)}), so whether it reached the process is unknown` };
   }
   const why = refused.why;

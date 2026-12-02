@@ -3366,7 +3366,9 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
 
   async function launch(opts: { rows: Array<Record<string, unknown>>; argv?: string[]; env?: Record<string, string>;
     launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
-    version?: string | null; resumeToken?: string; launchedProcess?: { pid: number; startedAt: string } }) {
+    version?: string | null; resumeToken?: string; launchedProcess?: { pid: number; startedAt: string };
+    /** Runs while `--version` reads its file: an update landing then. */
+    duringRead?: (file: string) => void }) {
     db = createFullTestDb();
     const sessions = new SessionRegistry(db);
     const rigs = new RigRepository(db);
@@ -3378,7 +3380,7 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
       readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
       sleep: async () => {}, listProcesses: async () => opts.rows as never,
       claudeLaunchIo: { readLaunch: async () => (opts.argv ? { argv: opts.argv, env: opts.env ?? {} } : null),
-        readVersion: async (file) => { versionsRead.push(file); return opts.version === undefined ? "2.1.301" : opts.version; } } });
+        readVersion: async (file) => { versionsRead.push(file); opts.duringRead?.(file); return opts.version === undefined ? "2.1.301" : opts.version; } } });
     const adapter = mockAdapter({ launchHarness: vi.fn(async (_binding, o) => ({ ok: true as const,
       ...(o.resumeToken ? { resumeToken: o.resumeToken, resumeType: "claude_id" } : {}),
       ...(opts.launchedExecutable ? { launchedExecutable: opts.launchedExecutable } : {}),
@@ -3520,6 +3522,16 @@ describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
     // Replaced in place after the process started: the file's version now isn't the running one's.
     expect((await launch({ rows: rows(BEFORE_FILES), launchedExecutable: launched })).record)
       .toMatchObject({ executable: cli, version: null, versionNote: expect.stringContaining("changed after the process started") });
+  });
+
+  // dev-review's round-2 should-fix: the file is checked across the read too, as the restart's replacement is, since this
+  // record's version is the restart's version before.
+  it("its file replaced while its --version is read: that version isn't credited", async () => {
+    const n = native("2.1.301");
+    const replace = (file: string) => { const next = `${file}.new`; nodeFs.writeFileSync(next, "\x7fELF-new", { mode: 0o755 }); nodeFs.renameSync(next, file); };
+    const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V301), argv: ["claude"], env: { PATH: n.PATH }, duringRead: replace });
+    expect(versionsRead).toEqual([n.V301]);
+    expect(record).toMatchObject({ executable: n.V301, version: null, versionNote: expect.stringContaining("changed while its --version was read") });
   });
 
   it("an unreadable version is recorded as unknown; an unobserved launch records nothing", async () => {
