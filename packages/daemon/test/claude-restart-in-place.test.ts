@@ -47,7 +47,9 @@ interface WorldOptions {
   /** The running Claude ignores TERM and KILL. */
   ignoresSignals?: boolean;
   /** After the stop: the seat's pane is gone (list-panes names none), or list-panes fails. */
-  paneAfterStop?: "gone" | "unreadable";
+  /** The pane after the stop: gone (its session positively absent), unreadable (list-panes throws), or unreachable (the
+   *  adapter's empty list when tmux doesn't answer, with the session probe reporting the transport unavailable). */
+  paneAfterStop?: "gone" | "unreadable" | "unreachable";
   /** A Claude that ignored TERM exits just before its KILL is checked: nothing is killed. */
   exitsBeforeKill?: boolean;
   /** The resume's own proof in the pane. */
@@ -117,6 +119,8 @@ interface WorldOptions {
   termFails?: "gone" | "partial" | "unreadable" | "whole" | "exitsInWindow" | "zombie" | "zombieMix";
   /** After a TERM Claude ignores (with `ignoresSignals`), the KILL's check holds and its command fails. */
   killFails?: boolean | "exitsInWindow";
+  /** The adapter refuses before it calls the restart's check (the seat's pane identity unavailable or changed). */
+  guardRefusesEarly?: "TERM" | "KILL";
   /** The replacement's own file (CLAUDE) is replaced while its --version is read, after the restart's relaunch. */
   replacementChangedDuringRead?: boolean;
   /** Building the restart command throws (before anything is stopped). */
@@ -233,12 +237,14 @@ function world(options: WorldOptions = {}) {
   let readsBeforeExit = 0;
   let terminal = { sessionName: SEAT, sessionId: "$1", server: { pid: "4242", start: "1760000000" } };
   const tmux = {
-    probeSession: async () => ({ state: "present" as const }),
+    probeSession: async () => stopped && options.paneAfterStop === "gone" ? { state: "absent" as const }
+      : stopped && options.paneAfterStop === "unreachable" ? { state: "transport_unavailable" as const, cause: "error connecting to /tmp/tmux-501/default (No such file or directory)" }
+      : { state: "present" as const },
     paneTerminal: async () => options.terminalUnreadable ? null : terminal,
     listPanes: async (session: string) => {
       if (stopped) paneChecked = true;
       if (stopped && options.paneAfterStop === "unreadable") throw new Error("injected list-panes failure");
-      if (stopped && options.paneAfterStop === "gone") return [];
+      if (stopped && (options.paneAfterStop === "gone" || options.paneAfterStop === "unreachable")) return [];
       return session === SEAT ? [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }] : [];
     },
     getPanePid: async (target: string) => panePidFails ? (() => { throw new Error("injected display-message failure"); })() : target === "%2" ? (options.sibling ? 500 : null) : (shape === "shell_backed" ? 100 : rows.find((row) => row.ppid === 1 && row.executableName === "claude" && row.pid !== 600)?.pid ?? null),
@@ -250,6 +256,10 @@ function world(options: WorldOptions = {}) {
       if (signal === "KILL" && options.exitsBeforeKill) {
         rows = [{ ...shellRow(900, 900), command: "sshd" }, ...rows.filter((row) => row.pid !== pid && row.pid !== 900)];
         if (shape === "shell_backed") paneCommand = "bash"; else if (pid === 100) dead = true;
+      }
+      if (options.guardRefusesEarly === signal) {
+        calls.push(`guard-refused ${pid} ${signal}`);
+        return { ok: false, code: "guard_target_unknown", message: "Managed pane identity unavailable or changed; no input written." } as TmuxResult;
       }
       if (!await still("%1")) { calls.push(`refused ${pid} ${signal}`); return { ok: false, code: "process_changed", message: `pid ${pid} is no longer the agent observed in pane %1; nothing was signalled.` } as TmuxResult; }
       attempt?.();
@@ -1066,6 +1076,50 @@ describe("rig seat restart --keep-conversation, Claude: the stop", () => {
       expect(result).not.toHaveProperty("recoveryCommand");
       expect(w.calls.filter((call) => call.startsWith("signal"))).toEqual([`signal-failed ${w.top} TERM`]);
       expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send "))).toBe(false);
+    });
+
+    // The maintainer's round 4, item 2: an empty pane list from a tmux that didn't answer is a pane that couldn't be read,
+    // not a pane that's gone: the hold is kept and the step says to check the pane.
+    it(`${shape}: a failed TERM, the chain exited, and tmux not answering the pane read: pane unknown, the hold kept, check the pane before resuming`, async () => {
+      const w = world({ shape, termFails: "gone", paneAfterStop: "unreachable" });
+      const result = await planThenRun(w);
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: "incomplete", observedAfterStop: { pane: "unknown", process: "exited" },
+        recoveryCommand: RECOVERY, remainingStep: expect.stringContaining("couldn't be read") });
+      expect(result.remainingStep).not.toContain("pane is gone");
+      if (shape === "direct_native") {
+        expect(result).toMatchObject({ paneHeld: { option: "remain-on-exit", value: "on" } });
+        expect(w.calls.some((call) => call.startsWith("restore remain-on-exit"))).toBe(false);
+      }
+    });
+
+    it(`${shape}: the same unanswered pane read with the chain still running, or all zombies, or unreadable`, async () => {
+      for (const [termFails, outcome, process] of [["whole", "native_unknown", "running"], ["zombie", "incomplete", "exited"], ["unreadable", "native_unknown", "unknown"]] as const) {
+        const w = world({ shape, shim: true, termFails, paneAfterStop: "unreachable" });
+        const result = await planThenRun(w);
+        expect(result, `${termFails}: ${JSON.stringify(result)}`).toMatchObject({ outcome, observedAfterStop: { pane: "unknown", process } });
+        if (outcome === "native_unknown") expect(result, termFails).not.toHaveProperty("recoveryCommand");
+        if (shape === "direct_native") expect(result, termFails).toMatchObject({ paneHeld: { option: "remain-on-exit", value: "on" } });
+        expect(w.calls.some((call) => call.startsWith("respawn ") || call.startsWith("send ")), termFails).toBe(false);
+      }
+    });
+
+    // The maintainer's round 4, item 1: the adapter refusing before it calls the restart's check is the guard's result,
+    // with its own message; a KILL refused that way stops the KILLs.
+    it(`${shape}: a TERM the adapter refuses before its check: not_started with the adapter's message, nothing sent`, async () => {
+      const w = world({ shape, guardRefusesEarly: "TERM" });
+      const result = await planThenRun(w);
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: "not_started", message: expect.stringContaining("Managed pane identity unavailable or changed") });
+      expect(result.message).not.toContain("isn't the one the plan observed");
+      expect(w.calls.filter((call) => call.startsWith("signal") || call.startsWith("guard-refused"))).toEqual([`guard-refused ${w.top} TERM`]);
+    });
+
+    it(`${shape}: a KILL the adapter refuses before its check: no further KILL to the chain's other processes`, async () => {
+      const w = world({ shape, shim: true, ignoresSignals: true, guardRefusesEarly: "KILL" });
+      const result = await planThenRun(w);
+      expect(result.message, JSON.stringify(result)).toContain("Managed pane identity unavailable or changed");
+      const kills = w.calls.filter((call) => call.endsWith(" KILL"));
+      expect(kills, "one KILL refused, none after it").toHaveLength(1);
+      expect(kills[0]).toMatch(/^guard-refused /);
     });
 
     it(`${shape}: a pane whose terminal can't be read is left alone`, async () => {

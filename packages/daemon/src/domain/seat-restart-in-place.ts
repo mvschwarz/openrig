@@ -1380,12 +1380,22 @@ export function restartHistory(db: BetterSqlite3.Database, nodeId: string, seenS
  *  can exit and leave the runtime it started). A link read in state `Z` (exited, not yet reaped) doesn't run, as in the
  *  restart's own wait and native lineage; a row with no state read (macOS's ps read carries none; Linux /proc does) keeps
  *  counting. An empty or failed process read is unknown. */
-export async function observeAfterStop(tmux: Pick<InPlaceRestartTmux, "listPanes">, listProcesses: () => NativeProcessRow[] | Promise<NativeProcessRow[]>,
+export async function observeAfterStop(tmux: Pick<InPlaceRestartTmux, "listPanes"> & Partial<Pick<TmuxAdapter, "probeSession">>, listProcesses: () => NativeProcessRow[] | Promise<NativeProcessRow[]>,
   sessionName: string, pane: string, links: Array<{ pid: number; startedAt?: string | null }>):
   Promise<{ pane: "present" | "gone" | "unknown"; process: "running" | "partial" | "exited" | "unknown"; alive: number[] }> {
   let paneState: "present" | "gone" | "unknown";
   try {
-    paneState = (await tmux.listPanes(sessionName)).some((candidate) => candidate.id === pane) ? "present" : "gone";
+    const panes = await tmux.listPanes(sessionName);
+    if (panes.some((candidate) => candidate.id === pane)) paneState = "present";
+    // The server listed the session's panes, without this one.
+    else if (panes.length) paneState = "gone";
+    else {
+      // An empty list is also the adapter's answer when tmux couldn't be reached (no server, or its socket unreachable),
+      // so only a session positively absent now is gone; a transport failure, or a session that's there after an empty
+      // list, is a pane that couldn't be read. (An adapter with no probe keeps the earlier reading.)
+      const probe = tmux.probeSession ? await tmux.probeSession(sessionName).catch(() => null) : undefined;
+      paneState = probe === undefined || probe?.state === "absent" ? "gone" : "unknown";
+    }
   } catch (error) {
     paneState = /can't find|not found|no such/i.test((error as Error).message) ? "gone" : "unknown";
   }

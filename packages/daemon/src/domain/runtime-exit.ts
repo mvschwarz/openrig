@@ -225,9 +225,11 @@ export async function signalChecked(tmux: Pick<TmuxAdapter, "signalPaneRuntime">
   if (pin === null) return { ok: false, why: "terminal_unread", message: "the pane's terminal (its tmux session and server) couldn't be read" };
   // Set inside the adapter's callback: why its check didn't hold, or that it held (the signal is attempted after it).
   // `attempted`: the adapter reached the kill itself, past its own last guard check (which can still refuse after ours).
+  // `ran`: the adapter called our check at all; it can refuse before it (the seat's pane identity unavailable or changed).
   // `held`: our check passed, so a refusal without an attempt is the adapter's own last guard check (the seat's input guard).
-  const refused: { why: CheckFailure; held: boolean; attempted: boolean } = { why: "process", held: false, attempted: false };
+  const refused: { why: CheckFailure; ran: boolean; held: boolean; attempted: boolean } = { why: "process", ran: false, held: false, attempted: false };
   const result = await tmux.signalPaneRuntime(inputTarget, pid, signal, async (pane) => {
+    refused.ran = true;
     const failure = await checkBeforeEffect(pane, still, pin);
     if (failure) refused.why = failure; else refused.held = true;
     return failure === null;
@@ -236,6 +238,7 @@ export async function signalChecked(tmux: Pick<TmuxAdapter, "signalPaneRuntime">
   if (refused.attempted) {
     return { ok: false, why: "signal_unknown", message: `${signal} to pid ${pid} was attempted after its check held, but it failed (${sentence(result.message)}), so whether it reached the process is unknown` };
   }
+  if (!refused.ran) return { ok: false, why: "guard", message: `the seat's input guard refused the ${signal} before its check (${sentence(result.message)}); nothing was sent` };
   if (refused.held) return { ok: false, why: "guard", message: `the seat's input guard refused the ${signal} after its check held (${sentence(result.message)}); nothing was sent` };
   const why = refused.why;
   return { ok: false, why, message: why === "terminal_changed" ? "the pane is no longer in the tmux session and server it was first read in"

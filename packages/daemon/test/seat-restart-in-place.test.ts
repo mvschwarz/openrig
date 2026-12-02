@@ -207,7 +207,7 @@ function world(options: WorldOptions = {}) {
       seatProcessLimitsSet: limitsAdapter.seatProcessLimitsSet.bind(limitsAdapter),
       seatProcessLimitsNotApplied: limitsAdapter.seatProcessLimitsNotApplied.bind(limitsAdapter) } : {}),
     ...(options.processLimitsKeep ? { seatProcessLimitsKeepPlan: async () => options.processLimitsKeep! } : {}),
-    probeSession: async () => ({ state: "present" as const }),
+    probeSession: async () => (paneGone ? { state: "absent" as const } : { state: "present" as const }),
     listPanes: async () => (paneGone ? [] : [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }]),
     getPanePid: async () => (shape === "shell_backed" ? 100 : rows[0]?.pid ?? null),
     getPaneCommand: async () => paneCommand,
@@ -2477,4 +2477,42 @@ describe("observeAfterStop (shared by the Claude and Codex restarts): zombies", 
     expect(await observe([])).toEqual({ pane: "present", process: "unknown", alive: [] });
     expect(await observeAfterStop(tmux, () => { throw new Error("ps failed"); }, "dev@rig", "%1", links)).toMatchObject({ process: "unknown" });
   });
+});
+
+// #4258, the maintainer's round 4, item 2: the final pane read through the real adapter's error classes. The adapter's
+// list-panes answers an empty list when tmux can't be reached, so only a session positively absent reads gone.
+describe("observeAfterStop through the real tmux adapter: a pane that couldn't be read isn't gone", () => {
+  const links = [{ pid: 10, startedAt: "s10" }, { pid: 11, startedAt: "s11" }];
+  const row = (pid: number, state?: string) => ({ pid, ppid: 1, pgid: pid, executableName: "claude", command: "claude", startedAt: `s${pid}`, ...(state ? { state } : {}) });
+  const PANE = "%1|0|/w|80|24|1\n";
+  /** list-panes and has-session answer as given; anything else answers empty. */
+  const adapter = (listPanes: string | Error, hasSession: string | Error) => new RealTmuxAdapter(async (cmd: string) => {
+    const answer = cmd.includes("list-panes") ? listPanes : cmd.includes("has-session") ? hasSession : "";
+    if (answer instanceof Error) throw answer;
+    return answer;
+  });
+  const NO_SERVER = () => new Error("no server running on /tmp/tmux-1000/default");
+  const NO_SOCKET = () => new Error("error connecting to /tmp/tmux-1000/default (No such file or directory)");
+  const ABSENT = () => new Error("can't find session: =dev@rig");
+  const pane = {
+    present: () => adapter(PANE, ""),
+    "another pane listed": () => adapter("%7|0|/w|80|24|1\n", ""),
+    "confirmed absent": () => adapter(ABSENT(), ABSENT()),
+    "no server": () => adapter(NO_SERVER(), NO_SERVER()),
+    "socket unreachable": () => adapter(NO_SOCKET(), NO_SOCKET()),
+    "empty list, then the session present": () => adapter("", ""),
+    "empty list, then the probe denied": () => adapter("", new Error("error connecting to /tmp/tmux-1000/default (Permission denied)")),
+  } as const;
+  const expected = { present: "present", "another pane listed": "gone", "confirmed absent": "gone", "no server": "unknown",
+    "socket unreachable": "unknown", "empty list, then the session present": "unknown", "empty list, then the probe denied": "unknown" } as const;
+  const processes = { exited: [row(99)], running: [row(10), row(11)], "all zombie": [row(10, "Z"), row(11, "Z")], unknown: [] } as const;
+  const processExpected = { exited: "exited", running: "running", "all zombie": "exited", unknown: "unknown" } as const;
+  for (const [paneCase, make] of Object.entries(pane)) {
+    for (const [processCase, rows] of Object.entries(processes)) {
+      it(`pane ${paneCase}, process ${processCase}`, async () => {
+        const seen = await observeAfterStop(make(), () => rows as never, "dev@rig", "%1", links);
+        expect(seen).toMatchObject({ pane: expected[paneCase as keyof typeof expected], process: processExpected[processCase as keyof typeof processExpected] });
+      });
+    }
+  }
 });

@@ -1003,7 +1003,9 @@ export class ClaudeInPlaceRestart {
     if (processState === "running" && paneState === "present") return { ...base, outcome: "not_started", message: `${subject} is still running (observed): ${failure}` };
     if (processState === "exited") {
       return { ...base, outcome: "incomplete",
-        remainingStep: paneState === "gone" ? "The seat's pane is gone and nothing replaced it. Resume the conversation in a new pane for this seat with the recovery command." : "Resolve the pane, then resume with the recovery command. Nothing was retried.",
+        remainingStep: paneState === "gone" ? "The seat's pane is gone and nothing replaced it. Resume the conversation in a new pane for this seat with the recovery command."
+          : paneState === "unknown" ? `The seat's pane couldn't be read (its tmux server didn't answer), so it may still be there, held. Check it (rig capture ${target.sessionName}), then resume with the recovery command in that pane, or in a new pane if it's gone. Nothing was retried.`
+          : "Resolve the pane, then resume with the recovery command. Nothing was retried.",
         message: `${subject} exited (observed), but the resume was not started: ${failure}` };
     }
     if (processState === "partial" || processState === "running") {

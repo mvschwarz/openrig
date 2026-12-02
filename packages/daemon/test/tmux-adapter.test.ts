@@ -2011,6 +2011,28 @@ describe("TmuxAdapter.signalPaneRuntime: when the signal is attempted", () => {
     expect(refused).toMatchObject({ ok: false, why: "guard", message: expect.stringContaining("nothing was sent") });
   });
 
+  // The maintainer's round 4, item 1: the adapter can refuse before it calls our check at all.
+  it("the adapter refusing before our check (another pane now) is the guard's result, with its message, not another process", async () => {
+    const exec = vi.fn<ExecFn>(async (cmd: string) => cmd.startsWith("tmux list-panes") ? "%2|0|/w|80|24|1\n" : "");
+    const adapter = new TmuxAdapter(exec);
+    adapter.deliveryGuard = {
+      maybeTarget: () => TARGET, target: () => TARGET, ownsLifecycle: () => false, needsInputCheck: () => false, checkInput: vi.fn(),
+      input: (_name: string, fn: () => Promise<unknown>) => fn(), attachInputInspection: () => {},
+    } as unknown as SeatDeliveryGuard;
+    const still = vi.fn(async () => true);
+    const result = await signalChecked(adapter, "dev@rig", 4242, "TERM", undefined, still);
+    expect(result).toMatchObject({ ok: false, why: "guard", message: expect.stringContaining("Managed pane identity unavailable or changed") });
+    expect(result).toMatchObject({ message: expect.stringContaining("before its check") });
+    expect(still).not.toHaveBeenCalled();
+    expect(exec.mock.calls.map(([cmd]) => cmd).filter((cmd) => cmd.startsWith("kill "))).toEqual([]);
+  });
+
+  it("our check finding another process: why process, nothing sent", async () => {
+    const g = guarded({});
+    expect(await signalChecked(g.adapter, "dev@rig", 4242, "TERM", undefined, async () => false)).toMatchObject({ ok: false, why: "process" });
+    expect(g.kills()).toEqual([]);
+  });
+
   it("our own check refusing sends nothing and attempts nothing", async () => {
     const g = guarded({});
     const attempt = vi.fn();
