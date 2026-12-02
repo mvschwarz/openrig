@@ -204,7 +204,9 @@ it("closes with Send and close even after the same words went back unplaced with
   const f = await fixture(true, true);
   expect((await f.relay({ questionId: "first" })).status).toBe(200);
   const words = "None of these; let's talk.";
-  expect((await f.correct({ decision: words })).status).toBe(200);
+  const unplaced = await f.correct({ decision: words });
+  expect(unplaced.status).toBe(200);
+  expect(await unplaced.json()).toMatchObject({ answer: { outcome: "recorded", unplaced: true } });
   expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "pending" });
   vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
   expect((await f.correct({ decision: words, closeAsk: true })).status).toBe(200);

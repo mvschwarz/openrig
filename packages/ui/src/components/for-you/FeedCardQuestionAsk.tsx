@@ -113,6 +113,7 @@ interface SavedOutcome {
   outcome: "recorded" | "answered";
   unanswered: string[];
   message?: string;
+  unplaced?: boolean;
   notClosed?: boolean;
   code?: string;
 }
@@ -460,8 +461,8 @@ export function FeedCardQuestionAsk({
             );
           }
           let updatedAnswers = mergedAnswers;
-          // Words that went back to the asker unplaced (a reply row, nothing recorded) changed no answer (#3556).
-          const wentBackUnplaced = result.answer?.outcome === "recorded" && typeof result.createdQitemId === "string";
+          // Words that went back to the asker unplaced changed no answer (#3556).
+          const wentBackUnplaced = result.answer?.unplaced === true;
           if (closed?.humanAnswers) {
             updatedAnswers = normalizeHumanAnswers(closed.humanAnswers);
             setLocalAnswers(updatedAnswers);
@@ -633,17 +634,19 @@ export function FeedCardQuestionAsk({
       ? "Sending..."
       : allAnswered
         ? "All answered and recorded. Not sent yet."
-        : lastOutcome?.outcome === "recorded"
-          ? `Recorded. ${answeredCount} of ${totalQuestions} answered. Not sent yet.`
-          : answeredCount > 0
-            ? `${answeredCount} of ${totalQuestions} answered. Not sent yet.`
-            : revisionUnavailable
-              ? "Could not load request state. Answer in the TUI (rig tui) or retry."
-              : !hasRevision
-                ? "Loading request state..."
-                : totalQuestions === 1
-                  ? `Your answer goes to ${askerLabel} when answered.`
-                  : `Your answers go to ${askerLabel} when all ${totalQuestions} are answered.`;
+        : lastOutcome?.unplaced
+          ? `Not placed on a question. ${answeredCount} of ${totalQuestions} answered.`
+          : lastOutcome?.outcome === "recorded"
+            ? `Recorded. ${answeredCount} of ${totalQuestions} answered. Not sent yet.`
+            : answeredCount > 0
+              ? `${answeredCount} of ${totalQuestions} answered. Not sent yet.`
+              : revisionUnavailable
+                ? "Could not load request state. Answer in the TUI (rig tui) or retry."
+                : !hasRevision
+                  ? "Loading request state..."
+                  : totalQuestions === 1
+                    ? `Your answer goes to ${askerLabel} when answered.`
+                    : `Your answers go to ${askerLabel} when all ${totalQuestions} are answered.`;
   const errorLeadIn = actionError?.unknown
     ? "Outcome unknown — couldn't confirm whether your answer went through."
     : actionError?.code === "answer_not_closed" && actionError?.source !== "words"

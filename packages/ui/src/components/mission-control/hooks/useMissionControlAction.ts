@@ -42,6 +42,8 @@ export interface MissionControlAnswerOutcome {
   outcome: "recorded" | "answered";
   unanswered: string[];
   message?: string;
+  /** The words went back to the asker without going under a question, and no answer changed (#3556). */
+  unplaced?: boolean;
 }
 
 export interface MissionControlActionResult {

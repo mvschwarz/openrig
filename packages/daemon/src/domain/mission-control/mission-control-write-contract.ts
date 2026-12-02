@@ -137,7 +137,8 @@ export interface MissionControlActionResult {
   notifyResult: string | null;
   auditedAt: string;
   /** For `answer`: recorded with questions still open, or answered (returned to the asker, and the ask closed). */
-  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string };
+  /** unplaced: the person's words went back to the asker without going under a question, and no answer changed (#3556). */
+  answer?: { outcome: "recorded" | "answered"; unanswered: string[]; message?: string; unplaced?: true };
   /** With expectedRevision only: the decision's revision as saved. */
   decisionRevision?: string;
   /** With expectedRevision only: this retry is the caller's own committed operation, answered from its record. */
@@ -662,6 +663,7 @@ export class MissionControlWriteContract {
           input.appSubmission?.checkpoint(receipt.item);
           return this.recordAnswer(input, before, input.decision ?? input.optionId ?? "", {
             outcome: receipt.historyOnly || receipt.unplaced || receipt.unanswered.length ? "recorded" : "answered",
+            ...(receipt.unplaced && !receipt.historyOnly ? { unplaced: true as const } : {}),
             unanswered: (ask.humanQuestions ?? []).filter(q => receipt.unanswered.includes(q.id)).map(q => q.question),
             ...(receipt.historyOnly ? { message: "Answer retained in transfer history; no reply was sent." }
               : receipt.unplaced ? { message: `Reply returned to ${ask.sourceSession} as ${receipt.replyQitemId} without changing any answer.` }
@@ -921,6 +923,7 @@ export class MissionControlWriteContract {
     const after = this.queueRepo.getById(input.qitemId);
     return this.recordAnswer(input, before, words, {
       outcome: "recorded",
+      unplaced: true,
       unanswered: after?.state === "pending" ? unansweredQuestions(after.humanQuestions ?? [], after.humanAnswers ?? {}).map(q => q.question) : [],
       message: `Not placed on a question: ${why} Your words went to ${ask.sourceSession} as ${returned.qitemId} without changing any answer.`,
     }, returned.qitemId, undefined, register);

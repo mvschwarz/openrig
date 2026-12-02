@@ -621,7 +621,7 @@ describe("For You — answering an ask's structured questions (#2407 / #2612)", 
           actionId: "a-unplaced", verb: "answer", qitemId: "q-ask-1", decisionRevision: "rev-2",
           closedQitem: { qitemId: "q-ask-1", state: "pending", humanAnswers: null },
           createdQitemId: "q-unplaced-1", notifyAttempted: false, notifyResult: null, auditedAt: "2026-11-06T00:03:00Z",
-          answer: { outcome: "recorded", unanswered: TWO_QUESTIONS.map((q) => q.question),
+          answer: { outcome: "recorded", unplaced: true, unanswered: TWO_QUESTIONS.map((q) => q.question),
             message: "Not placed on a question: The ask has no question \"channel\". Your words went to lead@demo as q-unplaced-1 without changing any answer." },
         });
       }),
@@ -633,6 +633,7 @@ describe("For You — answering an ask's structured questions (#2407 / #2612)", 
     await waitFor(() => expect(view.getByTestId("feed-card-questions-queue-attention-q-ask-1").textContent).toContain("Not placed on a question"));
     expect(view.getByTestId("feed-card-option-channel-stable").getAttribute("data-selected")).not.toBe("true");
     expect(view.getByTestId("feed-card-questions-queue-attention-q-ask-1").textContent).not.toContain("Ship whatever is ready");
+    expect(view.getByTestId("feed-card-answer-status-queue-attention-q-ask-1").textContent).toBe("Not placed on a question. 0 of 2 answered.");
   });
 
   it("refreshes the queue row on qitem_already_terminal and shows actual non-answered state (e.g. dropped) without offering to resend", async () => {

@@ -184,7 +184,7 @@ describe("typed answers on an ask with several questions (#3556)", () => {
       const qitemId = await f.ask();
       const res = await f.answer({ qitemId, questionId: "budget", decision: words });
       expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({ answer: { outcome: "recorded", unanswered: ["Ship it?", "When?"],
+      expect(res.body).toMatchObject({ answer: { outcome: "recorded", unplaced: true, unanswered: ["Ship it?", "When?"],
         message: expect.stringContaining("Not placed on a question: The ask has no question \"budget\".") } });
       expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending" });
       expect(f.repo.getById(qitemId)?.humanAnswers ?? {}).toEqual({});
@@ -201,6 +201,17 @@ describe("typed answers on an ask with several questions (#3556)", () => {
       expect(f.replies(qitemId)).toHaveLength(1);
     });
   }
+
+  it("two different messages from the same person for the same unknown question each go back (#3556)", async () => {
+    const f = fixture();
+    const qitemId = await f.ask();
+    expect((await f.answer({ qitemId, questionId: "budget", decision: "Ten thousand" })).status).toBe(200);
+    expect((await f.answer({ qitemId, questionId: "budget", decision: "Make that twelve" })).status).toBe(200);
+    const sent = f.replies(qitemId).map(item => item.body);
+    expect(sent).toHaveLength(2);
+    expect(sent.some(body => body.endsWith("\n\nTen thousand"))).toBe(true);
+    expect(sent.some(body => body.endsWith("\n\nMake that twelve"))).toBe(true);
+  });
 
   it("typed words whose audit fails are not kept, so a retry answers the same question, not the next", async () => {
     const f = fixture();
