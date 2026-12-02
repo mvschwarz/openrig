@@ -216,6 +216,25 @@ describe("typed answers on an ask with several questions (#3556)", () => {
     expect(reply?.body).not.toContain("holds these words");
   });
 
+  it("words naming a question on an ask with no questions go back unplaced and leave it open; unnamed words still close it", async () => {
+    const f = fixture();
+    const plain = async () => (await f.repo.create({ sourceSession: ASKER, destinationSession: PERSON, body: "Thoughts?",
+      summary: "No questions", humanIntent: "decision", evidenceRef: "/fixture/decision", nudge: false })).qitemId;
+    const qitemId = await plain();
+    const res = await f.answer({ qitemId, questionId: "budget", decision: "Ten thousand" });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ answer: { outcome: "recorded", unplaced: true,
+      message: expect.stringContaining("The ask has no question \"budget\".") } });
+    expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending" });
+    const sent = f.replies(qitemId);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.body.endsWith("\n\nTen thousand")).toBe(true);
+    // Words with no question named are the reply, as before: the ask closes.
+    const other = await plain();
+    expect((await f.answer({ qitemId: other, decision: "Ten thousand" })).status).toBe(200);
+    expect(f.repo.getById(other)).toMatchObject({ state: "done" });
+  });
+
   it("two different messages from the same person for the same unknown question each go back (#3556)", async () => {
     const f = fixture();
     const qitemId = await f.ask();

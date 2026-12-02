@@ -461,12 +461,13 @@ export function FeedCardQuestionAsk({
             );
           }
           let updatedAnswers = mergedAnswers;
-          // Words that went back to the asker unplaced changed no answer (#3556).
+          // Words that went back to the asker unplaced changed no answer (#3556). A reconciled retry returns the saved row,
+          // which is what was recorded: nothing is assumed on top of it.
           const wentBackUnplaced = result.answer?.unplaced === true;
           if (closed?.humanAnswers) {
             updatedAnswers = normalizeHumanAnswers(closed.humanAnswers);
             setLocalAnswers(updatedAnswers);
-          } else if (!wentBackUnplaced) {
+          } else if (!wentBackUnplaced && !result.reconciled) {
             updatedAnswers = applyOptimistic();
           }
           if (result.answer?.outcome !== "answered" && closedState && TERMINAL_STATES.has(closedState)) {

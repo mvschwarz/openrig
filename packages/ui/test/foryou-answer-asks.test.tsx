@@ -636,6 +636,26 @@ describe("For You — answering an ask's structured questions (#2407 / #2612)", 
     expect(view.getByTestId("feed-card-answer-status-queue-attention-q-ask-1").textContent).toBe("Not placed on a question. 0 of 2 answered.");
   });
 
+  it("adds nothing of its own to a reconciled retry whose saved row has no answers (#3556)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: RequestInfo | URL) => {
+        if (String(url).includes("/api/queue/q-ask-1")) return jsonResponse(makeQueueItem());
+        return jsonResponse({
+          actionId: "a-earlier", verb: "answer", qitemId: "q-ask-1", reconciled: true, decisionRevision: "rev-2",
+          closedQitem: { qitemId: "q-ask-1", state: "pending", humanAnswers: null },
+          createdQitemId: null, notifyAttempted: false, notifyResult: null, auditedAt: "2026-11-06T00:03:00Z",
+        });
+      }),
+    );
+    const view = renderWithQuery(<FeedCard card={makeQuestionCard()} queueItem={makeQueueItem()} />);
+    fireEvent.click(view.getByTestId("feed-card-own-words-toggle-queue-attention-q-ask-1"));
+    fireEvent.change(view.getByTestId("feed-card-own-words-input-queue-attention-q-ask-1"), { target: { value: "Ship whatever is ready" } });
+    fireEvent.click(view.getByTestId("feed-card-own-words-send-queue-attention-q-ask-1"));
+    await waitFor(() => expect(view.getByTestId("feed-card-answer-status-queue-attention-q-ask-1").textContent).toContain("0 of 2 answered"));
+    expect(view.getByTestId("feed-card-questions-queue-attention-q-ask-1").textContent).not.toContain("Answered in your own words");
+  });
+
   it("refreshes the queue row on qitem_already_terminal and shows actual non-answered state (e.g. dropped) without offering to resend", async () => {
     let mode: "withState" | "noStateFailedRefetch" = "withState";
     vi.stubGlobal(

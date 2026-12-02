@@ -156,7 +156,7 @@ interface WriteContractDeps {
 }
 
 /** Why typed words couldn't go under a question; such words go back to the asker unplaced (#3556). */
-const UNPLACED_WORDS = new Set(["unknown-question", "no-unanswered-question", "set-complete"]);
+const UNPLACED_WORDS = new Set(["unknown-question", "no-questions", "no-unanswered-question", "set-complete"]);
 
 export class MissionControlWriteContract {
   private readonly db: Database.Database;
@@ -728,8 +728,9 @@ export class MissionControlWriteContract {
     // closes the whole ask. Words naming a question always take this path, a one-question ask's too (its answer completes the
     // set, so the ask returns and closes, with an answer_recorded event). A one-question ask's words with no question named
     // close it on the words path as before, and a runner's permission request keeps its own path for words (they go to its
-    // receiving agent to judge).
-    const typed = input.optionId === undefined && words !== "" && questions.length > 0 && input.closeAsk !== true && !runnerPermissionOrigin(ask)
+    // receiving agent to judge). Words naming a question on an ask with no questions take this path too: no question can
+    // take them, so they go back unplaced and the ask stays open, as main left it open by refusing them.
+    const typed = input.optionId === undefined && words !== "" && input.closeAsk !== true && !runnerPermissionOrigin(ask)
       && (input.questionId !== undefined || (questions.length > 1 && unansweredQuestions(questions, ask.humanAnswers ?? {}).length > 0));
     // Words that close the whole ask (closeAsk, a one-question or permission ask) take the words path below, even when the
     // caller named the question.
@@ -914,7 +915,7 @@ export class MissionControlWriteContract {
    */
   private returnUnplacedWords(input: MissionControlActionInput, before: Record<string, unknown>, ask: QueueItem, words: string,
     reason: string, register: NotifyRegister, afterCommit: (wake: () => void) => void): MissionControlActionResult {
-    const why = reason === "unknown-question" ? `The ask has no question ${JSON.stringify(input.questionId)}.`
+    const why = reason === "unknown-question" || reason === "no-questions" ? `The ask has no question ${JSON.stringify(input.questionId)}.`
       : reason === "set-complete" ? "Every question already has an answer, not yet returned, and these words differ from it."
       : "No question was left unanswered to take them.";
     const returned = this.queueRepo.returnUnplacedReply({ qitemId: input.qitemId, actorSession: input.actorSession,
