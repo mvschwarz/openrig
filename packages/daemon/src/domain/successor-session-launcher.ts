@@ -93,7 +93,7 @@ export interface StagedLaunch {
   canonicalSession: string;
   /** Target materials (seat storage, projection, pre-launch files), before the harness starts; returns notes. */
   prepare: (binding: NodeBinding, adapter: RuntimeAdapter) => Promise<string[]>;
-  binding?: Partial<Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "runtimeSwitchFrom" | "accountHome" | "accountToken">>;
+  binding?: Partial<Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "runtimeSwitchFrom" | "claudeForkFrom" | "accountHome" | "accountToken">>;
 }
 
 export type SuccessorLaunchResult =
@@ -525,22 +525,30 @@ export class SuccessorSessionLauncher {
   }
 
   /** Retire only the pane this staging operation owns. The canonical seat is never the cleanup target. */
-  async retireStagedClaudePane(session: string, pane: string): Promise<PaneTerminationResult> {
+  async retireStagedClaudePane(session: string, pane: string): Promise<
+    { ok: true; process: { state: "ended-graceful" | "ended-forced"; detail: string } }
+    | { ok: false; message: string; process: { state: "not-touched" | "unknown" | "ended-graceful" | "ended-forced"; detail?: string } }
+  > {
+    let process: { state: "not-touched" | "unknown" | "ended-graceful" | "ended-forced"; detail?: string } = { state: "not-touched" };
     try {
       const panes = await this.tmuxAdapter.listPanes(session);
       if (panes.length !== 1 || panes[0]?.id !== pane) {
-        return { ok: false, message: "The staging pane changed before cleanup." };
+        return { ok: false, message: "The staging pane changed before cleanup.", process };
       }
       const terminal = await this.tmuxAdapter.paneTerminal?.(pane);
-      if (terminal && terminal.sessionName !== session) return { ok: false, message: "The staging pane moved before cleanup." };
+      if (terminal && terminal.sessionName !== session) return { ok: false, message: "The staging pane moved before cleanup.", process };
+      process = { state: "unknown" };
       const terminated = await this.terminateRetiree(pane, session, "claude-code", terminal);
-      if (!terminated.ok) return terminated;
+      const exit = terminated.ok ? terminated : terminated.processExit;
+      const ended = exit && { state: exit.path === "forced" ? "ended-forced" : "ended-graceful", detail: exit.detail } as const;
+      if (ended) process = ended;
+      if (!terminated.ok || !ended) return { ok: false, message: terminated.ok ? "The process outcome is unknown." : terminated.message, process };
       const removed = await this.tmuxAdapter.killSession(session);
-      if (!removed.ok) return { ok: false, message: removed.message ?? "The staging session could not be removed." };
+      if (!removed.ok) return { ok: false, message: removed.message ?? "The staging session could not be removed.", process };
       this.tmuxAdapter.finishLaunchBinding(session);
-      return terminated;
+      return { ok: true, process: ended };
     } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : String(error) };
+      return { ok: false, message: error instanceof Error ? error.message : String(error), process };
     }
   }
 

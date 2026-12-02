@@ -37,6 +37,8 @@ export interface ClaudeLaunchTarget {
   /** Slice 16: a Claude successor staged beside the seat's current occupant on another runtime (from #1214 by
    *  Aschenbath). The seat still records that occupant until the switch commits; it must still be bound exactly. */
   runtimeSwitch?: { fromRuntime: string; session: string; pane: string; generation: string };
+  /** The existing Claude binding, for a staged fork on the seat's unchanged account. */
+  claudeForkFrom?: { session: string; pane: string; generation: string };
   /** A resume, which waits for Claude to start: its token step records what it did, for the launch to read afterwards. */
   recordToken?: boolean;
 }
@@ -349,19 +351,25 @@ export class ClaudeManagedLaunch {
     /** The seat's own token step, when it has a reference: a resume reads its record once Claude has started. */
     seatToken?: ClaudeSeatTokenLaunch;
   }> {
-    const target = Object.freeze({ ...request, ...(request.runtimeSwitch ? { runtimeSwitch: Object.freeze({ ...request.runtimeSwitch }) } : {}) });
+    const target = Object.freeze({ ...request,
+      ...(request.runtimeSwitch ? { runtimeSwitch: Object.freeze({ ...request.runtimeSwitch }) } : {}),
+      ...(request.claudeForkFrom ? { claudeForkFrom: Object.freeze({ ...request.claudeForkFrom }) } : {}) });
     const switching = target.runtimeSwitch;
+    const forking = target.claudeForkFrom;
     const before = this.target(target.nodeId, switching?.fromRuntime);
     const cwd = before.cwd!;
     if (target.session !== undefined && (!before.pane || !before.generation)) {
       throw new Error("Claude managed launch context is unresolved: a bound pane and current occupant are required.");
     }
-    // A staged switch successor: the seat's current occupant is still bound exactly, and the successor is elsewhere.
-    const staged = !!switching && (switching.fromRuntime !== "claude-code" || target.accountHome !== undefined) && switching.session === before.session
-      && switching.pane === before.pane && switching.generation === before.generation
+    const predecessor = switching ?? forking;
+    const mayStage = switching ? !forking && (switching.fromRuntime !== "claude-code" || target.accountHome !== undefined)
+      : !!forking && target.accountHome === undefined;
+    // The seat's current occupant stays bound exactly, and the successor is elsewhere.
+    const staged = mayStage && !!predecessor && predecessor.session === before.session
+      && predecessor.pane === before.pane && predecessor.generation === before.generation
       && !!target.session && target.session !== before.session && !!target.pane && target.pane !== before.pane
       && !!target.generation && target.generation !== before.generation;
-    if ((target.cwd !== undefined && target.cwd !== cwd) || (switching && !staged)
+    if ((target.cwd !== undefined && target.cwd !== cwd) || (predecessor && !staged)
       || (!staged && target.session !== undefined && target.session !== before.session)
       || (!staged && target.pane != null && target.pane !== before.pane)) {
       throw new Error("Claude managed launch target disagrees with the current binding; no input or selection changed.");

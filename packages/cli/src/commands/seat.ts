@@ -213,7 +213,8 @@ interface SeatHandoverMutationResult {
   sideEffects: {
     departingSessionKilled: false;
     /** Absent from an older daemon, whose receipt reported both side effects as a fixed false. */
-    departingProcess?: "ended-graceful" | "ended-forced" | "not-touched";
+    departingProcess?: "ended-graceful" | "ended-forced" | "not-touched" | "unknown";
+    stagingCleanup?: { state: "leftover"; session: string; detail: string };
     /** #3901: what happened to the previous occupant, in a sentence (absent from older daemons). */
     departingProcessDetail?: string;
     startupContextDelivered: boolean;
@@ -225,6 +226,14 @@ const DEPARTING_PROCESS_LINES = {
   "ended-graceful": "The previous occupant wasn't forced to stop: it exited through its own shutdown, or had already exited. Its tmux session was kept, and the successor runs in the same pane.",
   "ended-forced": "The previous occupant was stopped by a signal: it didn't exit through its own shutdown, or that couldn't be confirmed. Its tmux session was kept, and the successor runs in the same pane.",
   "not-touched": "The previous occupant's process wasn't touched: the successor was an existing session.",
+  "unknown": "The previous occupant's process outcome is unknown.",
+} as const;
+
+const STAGED_DEPARTING_PROCESS_LINES = {
+  "ended-graceful": "The previous occupant's process exited without a forced stop, or had already exited.",
+  "ended-forced": "The previous occupant's process was stopped by a signal.",
+  "not-touched": "The previous occupant's process was left untouched.",
+  "unknown": DEPARTING_PROCESS_LINES.unknown,
 } as const;
 
 interface SeatSwitchClientResponse {
@@ -488,11 +497,8 @@ function printHumanHandoverResult(result: SeatHandoverMutationResult): void {
       ? "The handover's lineage record (occupant tenure) was written."
       : "The handover's lineage record (occupant tenure) was NOT written; check the daemon log, which names the first such failure since the daemon started. The seat is already bound to the successor, so don't run the handover again.");
     const stagedFork = result.sourceOutcome?.mode === "fork" && result.sourceOutcome.claudeFork;
-    console.log(stagedFork
-      ? result.sideEffects.departingProcess === "not-touched"
-        ? "The previous conversation was left in its staging session."
-        : "The canonical seat now holds the verified successor pane."
-      : DEPARTING_PROCESS_LINES[result.sideEffects.departingProcess]);
+    if (stagedFork) console.log("The canonical seat now holds the verified successor pane.");
+    console.log((stagedFork ? STAGED_DEPARTING_PROCESS_LINES : DEPARTING_PROCESS_LINES)[result.sideEffects.departingProcess]);
     if (result.sideEffects.departingProcessDetail) console.log(result.sideEffects.departingProcessDetail);
   }
   // OPR.0.5.5.5 — the per-source execution record: what actually carried context.

@@ -143,7 +143,7 @@ describe("Claude fresh in-place handover readiness", () => {
     return { rig, node, sessionId };
   }
 
-  it.each(["idle", "unknown", "unreadable", "one-turn", "retirement-fails", "commit-fails", "interrupted-exchange"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
+  it.each(["idle", "unknown", "unreadable", "one-turn", "retirement-fails", "cleanup-untouched", "commit-fails", "interrupted-exchange", "unaccounted-stage", "transcript-moved"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
     const { rig, node, sessionId } = seedSeat({ runtime: "claude-code" });
     const seat = "dev-impl@seat-rig";
     const a = "11111111-1111-4111-8111-111111111111";
@@ -161,6 +161,7 @@ describe("Claude fresh in-place handover readiness", () => {
     const stageEnv = new Map<string, string>();
     const retired: string[] = [];
     const target = tmux();
+    target.listSessions = async () => [...panes.keys()].map(name => ({ name, windows: 1, created: "", attached: false }));
     target.probeSession = async (name) => ({ state: panes.has(name) ? "present" : "absent" });
     target.createSession = async (name, _cwd, env) => {
       expect(panes.has(name)).toBe(false);
@@ -171,6 +172,7 @@ describe("Claude fresh in-place handover readiness", () => {
     };
     target.listPanes = async (name) => {
       const id = panes.get(name);
+      if (mode === "cleanup-untouched" && paneCounter > 1 && name !== seat && id === "%1") return [];
       return !id ? [] : [{ id, index: 0, cwd: "/project", width: 80, height: 24, active: true }];
     };
     target.setSessionEnv = async (_name, key, value) => { stageEnv.set(key, value); };
@@ -193,7 +195,7 @@ describe("Claude fresh in-place handover readiness", () => {
       return { ok: true };
     };
     target.finishLaunchBinding = () => {};
-    const committed = mode === "one-turn" || mode === "retirement-fails";
+    const committed = mode === "one-turn" || mode === "retirement-fails" || mode === "cleanup-untouched" || mode === "transcript-moved";
     let bWritten = false;
     let missing = false;
     const native: Pick<RuntimeAdapter, "runtime" | "launchHarness" | "checkReady"> = {
@@ -205,6 +207,9 @@ describe("Claude fresh in-place handover readiness", () => {
         missing = paneCounter > 1 && !bWritten;
         if (paneCounter > 1 && committed) {
           writeFileSync(join(projects, `${c}.jsonl`), JSON.stringify({ type: "user", sessionId: c }) + "\n");
+        }
+        if (paneCounter > 1 && mode === "transcript-moved") {
+          writeFileSync(join(projects, `${b}.jsonl`), '{"type":"user","message":"new input"}\n', { flag: "a" });
         }
         return { ok: true, resumeType: "claude_id", resumeToken: paneCounter === 1 ? b : c };
       },
@@ -275,11 +280,29 @@ describe("Claude fresh in-place handover readiness", () => {
         }));
         stageEnv.set("OPENRIG_HANDOVER_FORK_PANE", "%2");
       }
+      const oldStage = `openrig-fork-${node.id.toLowerCase()}`;
+      if (mode === "unaccounted-stage") {
+        panes.set(oldStage, "%99");
+        stageEnv.clear();
+      }
       const second = await handover.handover({ seatRef: seat, source: `fork:${seat}`, reason: "fork B to C" });
       expect(second.ok).toBe(committed);
       if (committed) expect(second).toMatchObject({ result: { sourceOutcome: { claudeFork: { successor: "stored" } } } });
       if (mode === "retirement-fails") expect(second).toMatchObject({ result: {
+        sideEffects: { departingProcess: "ended-graceful",
+          stagingCleanup: { state: "leftover", detail: "fixture cleanup failure" } },
         warnings: expect.arrayContaining([expect.stringContaining("fixture cleanup failure")]),
+      } });
+      if (mode === "cleanup-untouched") expect(second).toMatchObject({ result: { sideEffects: {
+        departingProcess: "not-touched", stagingCleanup: { state: "leftover", detail: expect.stringContaining("changed before cleanup") },
+      } } });
+      if (mode === "unaccounted-stage") {
+        expect(panes.get(oldStage)).toBe("%99");
+        expect(second).toMatchObject({ ok: false, message: expect.stringContaining("reopen"),
+          warnings: expect.arrayContaining([expect.stringContaining(`"${oldStage}" (panes: %99)`)]) });
+      }
+      if (mode === "transcript-moved") expect(second).toMatchObject({ result: {
+        warnings: expect.arrayContaining([expect.stringContaining(join(projects, `${b}.jsonl`))]),
       } });
       expect(observationStore.recordGeneration(incumbentGeneration, permission)).toBe(!committed);
       if (skillCopy) {
@@ -289,7 +312,8 @@ describe("Claude fresh in-place handover readiness", () => {
       }
       expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe(committed ? "%2" : "%1");
       expect(panes.get(seat)).toBe(committed ? "%2" : "%1");
-      expect(retired).toEqual(mode === "interrupted-exchange" ? ["%0", "%2", "%3"] : ["%0", committed ? "%1" : "%2"]);
+      expect(retired).toEqual(mode === "interrupted-exchange" ? ["%0", "%2", "%3"]
+        : mode === "cleanup-untouched" ? ["%0"] : ["%0", committed ? "%1" : "%2"]);
       expect(sendText).not.toHaveBeenCalled();
       expect(respawnPane).not.toHaveBeenCalled();
     } finally {

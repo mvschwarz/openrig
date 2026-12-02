@@ -65,8 +65,7 @@ it.runIf(tmuxAvailableSync())("keeps the exact interactive Claude fork process w
     const eventBus = new EventBus(db);
     const rig = rigRepo.createRig("fork-cutover-rig");
     const node = rigRepo.addNode(rig.id, "dev.impl", { runtime: "claude-code", cwd: process.cwd() });
-    const stage = `openrig-fork-${node.id.toLowerCase()}`;
-    seats.push(stage);
+    const stagePrefix = `openrig-fork-${node.id.toLowerCase()}-`;
     const seatSession = sessionRegistry.registerSession(node.id, seat);
     sessionRegistry.updateStatus(seatSession.id, "running");
     sessionRegistry.updateBinding(node.id, { tmuxSession: seat, tmuxPane: incumbent.split(":")[0] });
@@ -77,7 +76,10 @@ it.runIf(tmuxAvailableSync())("keeps the exact interactive Claude fork process w
     const provider: Pick<RuntimeAdapter, "runtime" | "launchHarness" | "checkReady"> = {
       runtime: "claude-code",
       async launchHarness(binding, opts) {
-        expect(binding.tmuxSession).toBe(stage);
+        const stage = binding.tmuxSession;
+        expect(stage?.startsWith(stagePrefix)).toBe(true);
+        if (!stage) throw new Error("staging session missing");
+        seats.push(stage);
         requested = opts.forkSource?.value;
         if (requested === parent) {
           await tmux(`send-keys -t ${q(stage)} -l -- ${q("printf '\\nFIXTURE_FORK_B_READY\\n'; stty -echo; cat")}`);
@@ -85,8 +87,10 @@ it.runIf(tmuxAvailableSync())("keeps the exact interactive Claude fork process w
         }
         return { ok: true, resumeToken: child, resumeType: "claude_id" };
       },
-      async checkReady() {
+      async checkReady(binding) {
         if (requested === child) return { ready: false, reason: "No conversation found", code: "no_conversation_found" };
+        const stage = binding.tmuxSession;
+        if (!stage) throw new Error("staging session missing");
         const content = await tmux(`capture-pane -p -t ${q(stage)}`);
         return content.split("\n").includes("FIXTURE_FORK_B_READY") ? { ready: true } : { ready: false };
       },
@@ -105,7 +109,7 @@ it.runIf(tmuxAvailableSync())("keeps the exact interactive Claude fork process w
     expect(await active()).toBe(interactive);
     expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe(interactive.split(":")[0]);
     expect(await tmux(`capture-pane -p -t ${q(seat)}`)).toContain("FIXTURE_FORK_B_READY");
-    expect(await tmux("list-sessions -F '#{session_name}'")).not.toContain(stage);
+    expect(await tmux("list-sessions -F '#{session_name}'")).not.toContain(stagePrefix);
   } finally {
     db.close();
   }

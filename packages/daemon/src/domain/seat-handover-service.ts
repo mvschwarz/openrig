@@ -174,7 +174,8 @@ export interface SeatHandoverMutationResult {
     /** How the previous occupant ended before the successor started in its pane: through its own shutdown, or with nothing
      *  left running (#3901: Claude Code on TERM, Codex through /exit), or by a signal: one it doesn't handle, KILL after
      *  the window, or the pane-level stop when its own exit couldn't be confirmed. A discovered successor leaves it alone. */
-    departingProcess: "ended-graceful" | "ended-forced" | "not-touched";
+    departingProcess: "ended-graceful" | "ended-forced" | "not-touched" | "unknown";
+    stagingCleanup?: { state: "leftover"; session: string; detail: string };
     /** #3901: what happened to the previous occupant, in a sentence. Absent when it wasn't touched, and from older daemons. */
     departingProcessDetail?: string;
     /** The startup context (restore or priming packet) was typed and submitted to the successor. That's "accepted": read
@@ -757,7 +758,8 @@ export class SeatHandoverService {
         if (corePluginDir) coreCopyNotes.push(...retireSeatCoreSkillCopiesForNode(this.db, node.id, corePluginDir));
       },
     };
-    if (parsed.source.mode === "fork" && forkSource && node.runtime === "claude-code") {
+    if (parsed.source.mode === "fork" && forkSource && node.runtime === "claude-code"
+      && this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane) {
       return this.handoverStagedClaudeFork({
         seatRef: input.seatRef, status: statusResult.status, node, latestSession, source: parsed.source,
         forkSource, reason, operator, launchRequest, launchAdditionNotes, startedWithoutRequired, recordPrompt, corePluginDir,
@@ -1015,20 +1017,18 @@ export class SeatHandoverService {
     const generation = launchRequest.occupantGeneration;
     const predecessorGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid;
     const predecessorPane = this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane;
-    const stagingSession = `openrig-fork-${node.id.toLowerCase()}`;
     const unchanged = "The current conversation and seat binding were kept.";
     const skillCopyNote = input.corePluginDir ? deferredCoreSkillCopyNoteForNode(this.db, node.id, input.corePluginDir) : undefined;
+    const warnings = skillCopyNote ? [skillCopyNote] : [];
     const fail = (message: string, guidance = unchanged): Extract<SeatHandoverResult, { code: "successor_create_failed" }> =>
-      ({ ok: false, code: "successor_create_failed", message, guidance, ...(skillCopyNote ? { warnings: [skillCopyNote] } : {}) });
+      ({ ok: false, code: "successor_create_failed", message, guidance, ...(warnings.length ? { warnings } : {}) });
     if (!generation || !predecessorPane) return fail("The current seat pane or successor generation could not be established.");
-    try {
-      const interrupted = await this.settleClaudeForkStage(node.id, canonicalSession, stagingSession, latestSession.id);
-      if (interrupted) return fail(interrupted, `Inspect the exact staging session "${stagingSession}". Its panes were left available.`);
-    } catch (error) {
-      return fail(error instanceof Error ? error.message : String(error), `Could not settle staging session "${stagingSession}". Inspect its panes before retrying.`);
-    }
+    const stagePrefix = `openrig-fork-${node.id.toLowerCase()}`;
+    const stagingSession = `${stagePrefix}-${generation.toLowerCase()}`;
+    warnings.push(...await this.reconcileClaudeForkStages(node.id, canonicalSession, stagePrefix, latestSession.id));
 
     let stagingPane: string | undefined;
+    const beforeTranscript = this.claudeForkTranscript(node, latestSession.id);
     const stage: ClaudeForkStage = { canonical: canonicalSession, predecessorSessionId: latestSession.id,
       predecessorPane, generation };
     const launch = await this.successorLauncher.stageSuccessor({
@@ -1036,7 +1036,9 @@ export class SeatHandoverService {
       forkSource: input.forkSource,
       stagingEnv: { [FORK_STAGE]: JSON.stringify(stage) },
       onPaneCreated: (pane) => { stagingPane = pane; },
-      staged: { prepare: async (binding, adapter) => {
+      staged: { ...(predecessorGeneration ? { binding: { claudeForkFrom: {
+        session: canonicalSession, pane: predecessorPane, generation: predecessorGeneration,
+      } } } : {}), prepare: async (binding, adapter) => {
         const check = await adapter.preflightLaunch?.(binding);
         if (check && !check.ok) throw new Error(check.error);
         return check?.warnings ?? [];
@@ -1074,6 +1076,7 @@ export class SeatHandoverService {
       return discard();
     };
     let result: SeatHandoverResult;
+    let movementWarning: string | undefined;
     try {
       // Through a daemon restart the staging session retains the two exact pane IDs and the
       // reserved generation. Record the candidate before it can move out of staging.
@@ -1089,11 +1092,19 @@ export class SeatHandoverService {
         contextDelivered: false, departingProcess: "not-touched", launchToken: token, occupantGeneration: generation,
         appliedLaunch: launch.appliedLaunch ?? null, sourceOutcome,
         launchAdditionNotes: input.launchAdditionNotes, startedWithoutRequired: input.startedWithoutRequired,
-        launchWarnings: skillCopyNote ? [skillCopyNote, ...(launch.notes ?? [])] : launch.notes,
+        launchWarnings: [...warnings, ...(launch.notes ?? [])],
         processLimits: launch.processLimits, cleanup: null,
         beforeCommit: async () => {
           const ready = await launch.recheckReady?.();
           if (!ready?.ready) return { ok: false, message: ready?.reason ?? "Claude fork readiness could not be rechecked." };
+          const afterTranscript = this.claudeForkTranscript(node, latestSession.id);
+          if (!beforeTranscript || !afterTranscript || beforeTranscript.path !== afterTranscript.path
+            || beforeTranscript.stat.dev !== afterTranscript.stat.dev || beforeTranscript.stat.ino !== afterTranscript.stat.ino
+            || afterTranscript.stat.size < beforeTranscript.stat.size) {
+            movementWarning = "Whether the previous Claude conversation advanced during staging is unknown.";
+          } else if (afterTranscript.stat.size > beforeTranscript.stat.size) {
+            movementWarning = `The previous Claude transcript grew during staging. It was last written at ${afterTranscript.stat.mtime.toISOString()}. Later turns may only be in "${afterTranscript.path}".`;
+          }
           const swapped = await swap(predecessorPane, successorPane);
           exchanged = swapped.ok;
           return swapped;
@@ -1113,17 +1124,40 @@ export class SeatHandoverService {
       return { ...result, guidance };
     }
     if ("result" in result) {
+      if (movementWarning) result.result.warnings = [...(result.result.warnings ?? []), movementWarning];
       if (token) input.recordPrompt(token.token);
       const retired = await this.successorLauncher.retireStagedClaudePane(stagingSession, predecessorPane);
-      if (retired.ok) {
-        result.result.sideEffects.departingProcess = retired.path === "forced" ? "ended-forced" : "ended-graceful";
-        result.result.sideEffects.departingProcessDetail = retired.detail;
-      } else {
+      result.result.sideEffects.departingProcess = retired.process.state;
+      if (retired.process.detail) result.result.sideEffects.departingProcessDetail = retired.process.detail;
+      if (!retired.ok) {
+        result.result.sideEffects.stagingCleanup = { state: "leftover", session: stagingSession, detail: retired.message };
         result.result.warnings = [...(result.result.warnings ?? []),
-          `The fork is bound, but the previous pane could not be retired in "${stagingSession}": ${retired.message}`];
+          `The fork is bound. Staging session "${stagingSession}" could not be cleaned up: ${retired.message}`];
       }
     }
     return result;
+  }
+
+  private async reconcileClaudeForkStages(nodeId: string, session: string, prefix: string, sessionId: string): Promise<string[]> {
+    let stages: string[];
+    try {
+      stages = (await this.tmuxAdapter.listSessions()).map(({ name }) => name)
+        .filter(name => name === prefix || name.startsWith(`${prefix}-`));
+    } catch {
+      return [`Earlier Claude fork staging sessions for "${session}" could not be listed.`];
+    }
+    const warnings: string[] = [];
+    for (const stage of stages) {
+      let reason: string | null;
+      try { reason = await this.settleClaudeForkStage(nodeId, session, stage, sessionId); }
+      catch { reason = "The stage could not be inspected or recovered."; }
+      if (!reason) continue;
+      let panes = "unknown";
+      try { panes = (await this.tmuxAdapter.listPanes(stage, true)).map(({ id }) => id).join(", ") || "none found"; }
+      catch { /* A lost route to the server must not authorize a cleanup. */ }
+      warnings.push(`Earlier Claude fork staging session "${stage}" (panes: ${panes}) was left available: ${reason}`);
+    }
+    return warnings;
   }
 
   /** Recover an interrupted exchange from existing pane ownership and the committed seat binding.
@@ -1179,6 +1213,21 @@ export class SeatHandoverService {
       const stat = statSync(file);
       return stat.isFile() && stat.size > 0 ? "stored" : "unknown";
     } catch { return "unknown"; }
+  }
+
+  /** Stat the exact incumbent file without reading its contents or waiting for another turn. */
+  private claudeForkTranscript(node: NodeRow, sessionId: string) {
+    try {
+      const token = (this.db.prepare("SELECT resume_token FROM sessions WHERE id = ?").get(sessionId) as
+        { resume_token: string | null } | undefined)?.resume_token;
+      if (!token || !validateResumeToken("claude-code", token).ok) return null;
+      const projects = nodePath.resolve(node.cwd ?? process.cwd(), claudeConfigRootFor(this.db, node.id), "projects");
+      const path = findClaudeTranscriptByToken(projects, token, "require-complete");
+      if (!path) return null;
+      accessSync(path, constants.R_OK);
+      const stat = statSync(path);
+      return stat.isFile() ? { path, stat } : null;
+    } catch { return null; }
   }
 
   /**
