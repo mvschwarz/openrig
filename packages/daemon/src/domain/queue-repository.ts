@@ -3278,11 +3278,15 @@ export class QueueRepository {
         const { eventId, optionId, attachments, recovering, closeAsk } = input.direct;
         const closing = closeAsk === true && optionId === undefined && !recovering && questions.length > 0;
         const history = [...journal.corrections, ...(journal.directAnswers ?? []), ...(journal.unplacedReplies ?? [])];
-        // A close's retry matches the words that closed the ask (a direct answer under no question), or, once the ask can't
-        // close, the unplaced reply an earlier close attempt became. While the ask waits, earlier unplaced words never stop a close.
+        // A close's retry matches the same person's same words: the words that closed the ask (a direct answer under no
+        // question), or, once the ask can't close, the unplaced reply an earlier close attempt became. Matching the words first
+        // keeps a later, different reply from hiding the close. While the ask waits, earlier unplaced words never stop a close.
         const canClose = ask.state === "pending" && !ask.blockedOn;
+        const sameWords = (answer: { by: string; text: string; optionId?: string }) =>
+          answer.by === input.actorSession && answer.text === text && answer.optionId === optionId;
         const replay = eventId ? history.find(answer => answer.eventId === eventId)
-          : history.filter(answer => closing ? (answer.kind === "direct-answer" && answer.questionId === null) || (!canClose && answer.kind === "unplaced-reply")
+          : history.filter(answer => closing ? sameWords(answer)
+            && ((answer.kind === "direct-answer" && answer.questionId === null) || (!canClose && answer.kind === "unplaced-reply"))
             : named ? answer.questionId === named.id
             : answer.questionId === null || (submission.questionId === undefined && "placement" in answer && answer.placement === "first-unanswered"))
             .sort((a, b) => a.at.localeCompare(b.at)).at(-1);

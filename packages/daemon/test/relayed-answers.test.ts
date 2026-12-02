@@ -227,6 +227,11 @@ it("sends a Send and close that comes too late back unplaced once, however often
   const unplaced = f.history().filter(answer => "kind" in answer && answer.kind === "unplaced-reply");
   expect(unplaced).toEqual([expect.objectContaining({ text: "Actually, ship the first part." })]);
   expect(f.repo.list({ limit: 50 }).filter(item => item.replyTo === f.ask.qitemId)).toHaveLength(2);
+  // The first close retried after that late one returns the close, not a new unplaced reply.
+  vi.setSystemTime(new Date("2026-02-03T04:05:09Z"));
+  const first = await f.correct({ decision: "Drop it.", closeAsk: true });
+  expect(await first.json()).toMatchObject({ answer: { outcome: "answered" } });
+  expect(f.repo.list({ limit: 50 }).filter(item => item.replyTo === f.ask.qitemId)).toHaveLength(2);
 });
 
 it("shows an unplaced direct reply receipt as ambiguous on a claimed ask", async () => {
