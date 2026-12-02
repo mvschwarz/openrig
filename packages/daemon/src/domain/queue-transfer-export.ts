@@ -102,10 +102,12 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
     const missingColumns = new Map<string, readonly string[]>();
     const projection = (table: string, fields: readonly string[]) => {
       const available = new Set((db.pragma(`table_info(${table})`) as { name: string }[]).map(column => column.name));
+      if (!available.size && (table === "queue_erased_ids" || table === "queue_erased_rigs")) return null;
       const missing = fields.filter(field => !available.has(field));
       const required = missing.filter(field => requiredColumns[table]?.includes(field));
       if (required.length) throw new QueueTransferError("selection_invalid",
-        `source store at migration ${migration?.name ?? "unknown"} lacks required columns: ${required.map(field => `${table}.${field}`).join(", ")}`);
+        `source store at migration ${migration?.name ?? "unknown"} lacks required columns: ${required.map(field => `${table}.${field}`).join(", ")}. ` +
+        "Run this version's daemon on the source store once to update it, then export again; export never migrates it.");
       missingColumns.set(table, missing);
       return fields.map(field => available.has(field) ? field : `NULL AS ${field}`).join(",");
     };
@@ -170,12 +172,12 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
       rows.push({ ...row, qitemId: id, transitions: history, wakeEvidence, missionControlActions });
     }
     const wholeHost = selection.kind === "host";
-    const erasedIds = collect(`SELECT ${projections.queue_erased_ids} FROM queue_erased_ids
+    const erasedIds = projections.queue_erased_ids === null ? [] : collect(`SELECT ${projections.queue_erased_ids} FROM queue_erased_ids
       WHERE ${wholeHost ? "1" : `qitem_id IN ${scopeValues}`} ORDER BY qitem_id`,
     { names: JSON.stringify(selection.kind === "qitems" ? names : [...selectedIds]) }, "queue_erased_ids");
     const erasedRigPredicate = selection.kind === "rig" ? `rig_id IN ${scopeValues} OR rig_name IN ${scopeValues}`
       : `rig_name IN ${scopeValues}`;
-    const erasedRigs = collect(`SELECT ${projections.queue_erased_rigs} FROM queue_erased_rigs
+    const erasedRigs = projections.queue_erased_rigs === null ? [] : collect(`SELECT ${projections.queue_erased_rigs} FROM queue_erased_rigs
       WHERE ${wholeHost ? "1" : erasedRigPredicate} ORDER BY rig_id`,
     { names: JSON.stringify(selection.kind === "rig" ? selected : [...selectedRigs]) }, "queue_erased_rigs");
     for (const receipt of erasedIds) selectedIds.add(String(receipt.qitemId));

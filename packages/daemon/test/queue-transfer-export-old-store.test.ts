@@ -9,12 +9,13 @@ import { QUEUE_TRANSFER_COLUMNS } from "../src/domain/queue-transfer-export.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
 import { exportLocalQueue } from "../src/queue-transfer-export-surface.js";
 
-function store(old: boolean, change: (db: Database.Database) => void, check: (file: string, home: string, migration: string) => void) {
+function store(old: boolean | number, change: (db: Database.Database) => void, check: (file: string, home: string, migration: string) => void) {
   const home = mkdtempSync(join(tmpdir(), "queue-export-old-"));
   const file = join(home, "source.sqlite");
   const db = new Database(file);
   try {
-    migrate(db, old ? ALL_MIGRATIONS.filter(m => Number.parseInt(m.name, 10) < 196) : ALL_MIGRATIONS);
+    const cutoff = typeof old === "number" ? old : old ? 196 : Infinity;
+    migrate(db, ALL_MIGRATIONS.filter(m => Number.parseInt(m.name, 10) < cutoff));
     db.exec(`INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled');
       INSERT INTO queue_items (qitem_id, ts_created, ts_updated, source_session, destination_session, state, priority, body)
         VALUES ('qitem-a', '1', '1', 'a@demo', 'b@demo', 'pending', 'routine', 'keep this body');
@@ -25,9 +26,9 @@ function store(old: boolean, change: (db: Database.Database) => void, check: (fi
       INSERT INTO queue_transition_wakes (transition_id, qitem_id, phase, wake_kind, wake_ref)
         VALUES (1, 'qitem-a', 'armed', 'timer', 'timer-a');
       INSERT INTO mission_control_actions (action_id, action_verb, qitem_id, actor_session, acted_at, notify_attempted, audit_notes_json)
-        VALUES ('action-a', 'note', 'qitem-a', 'a@demo', '2', 0, '["audit"]');
-      INSERT INTO queue_erased_ids VALUES ('qitem-erased', '2', 'delete');
-      INSERT INTO queue_erased_rigs VALUES ('rig-demo', 'demo', 'digest', '1', '2');`);
+        VALUES ('action-a', 'note', 'qitem-a', 'a@demo', '2', 0, '["audit"]');`);
+    if (db.pragma("table_info(queue_erased_ids)").length) db.exec("INSERT INTO queue_erased_ids VALUES ('qitem-erased', '2', 'delete')");
+    if (db.pragma("table_info(queue_erased_rigs)").length) db.exec("INSERT INTO queue_erased_rigs VALUES ('rig-demo', 'demo', 'digest', '1', '2')");
     // The attribution change may land before or after this exporter repair.
     // Seed real labels when its nullable columns exist; old stores lack them.
     for (const [table, runtime] of [["queue_transitions", "codex"], ["queue_transitions_archive", "claude"]]) {
@@ -114,7 +115,8 @@ it.each([
 ])("names the source migration and missing required %s.%s", (table, field) => {
   store(false, db => db.exec(`ALTER TABLE ${table} RENAME COLUMN ${field} TO missing_required`), (file, home, migration) => {
     expect(() => exportLocalQueue({ home, dbPath: file }, { kind: "host" }))
-      .toThrow(`source store at migration ${migration} lacks required columns: ${table}.${field}`);
+      .toThrow(`source store at migration ${migration} lacks required columns: ${table}.${field}. ` +
+        "Run this version's daemon on the source store once to update it, then export again; export never migrates it.");
   });
 });
 
@@ -125,5 +127,16 @@ it("selects safely when an optional tags column is absent", () => {
     parseQueueTransfer(result.archive);
     expect(result.rows).toEqual([]);
     expect(result.scope.missions).toEqual(["demo"]);
+  });
+});
+
+it("exports a pre-155 store with no erasure tables as empty receipts, read-only", () => {
+  store(155, () => {}, (file, home) => {
+    const archive = exported(file, home);
+    expect(archive.erasedIds).toEqual([]);
+    expect(archive.erasedRigs).toEqual([]);
+    expect(archive.rows[0].body).toBe("keep this body");
+    expect(archive.rows[0].transitions.map((t: { transitionId: number }) => t.transitionId)).toEqual([1, 2]);
+    expect(archive.origin.schemaMigration).toMatch(/^154_/);
   });
 });
