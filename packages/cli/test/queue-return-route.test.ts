@@ -22,13 +22,14 @@ describe("queue create --return-route", () => {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
   });
-  const deps = (route: string | null): QueueDeps => ({
+  const deps = (route: string | null, advisories?: unknown[]): QueueDeps => ({
     lifecycleDeps: { readFile: () => null, exists: () => false, fetch: async () => ({ ok: true }) } as QueueDeps["lifecycleDeps"],
     clientFactory: () => ({
       post: async (_url: string, body: Record<string, unknown>) => {
         posted.push(body);
         return { status: 201, data: { qitemId: body.qitemId, sourceSession: route ?? body.sourceSession, destinationSession: body.destinationSession,
-          state: "pending", body: body.body, ...(route ? { returnRoute: route, returnRouteBasis: "issued-actor" } : {}) } };
+          state: "pending", body: body.body, ...(route ? { returnRoute: route, returnRouteBasis: "issued-actor" } : {}),
+          ...(advisories ? { advisories } : {}) } };
       },
     }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
   });
@@ -244,6 +245,21 @@ describe("queue create --return-route", () => {
     expect(lastOut).toBeGreaterThanOrEqual(0);
     expect(order.findIndex((line) => line.startsWith("err Return route: conversation-3f2a9c1b7e44@team."))).toBeGreaterThan(lastOut);
     expect(order.at(-1)).toBe(`err ${answerLine}`);
+  });
+
+  it("what OpenRig changed in a Codex config prints after the receipt, ahead of the route's lines, and leaves the receipt", async () => {
+    const told = "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them: OpenRig changed "
+      + "/home/sam/.codex/config.toml, which every Codex session using that Codex home reads: added [mcp_servers.exa].";
+    const order: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => { order.push(`out ${a.join(" ")}`); });
+    vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => { order.push(`err ${a.join(" ")}`); });
+    await create(deps("conversation-3f2a9c1b7e44@team", [{ code: "codex_config_changed", message: told }]), ["--return-route", "auto"]);
+    const lastOut = order.map((line) => line.startsWith("out ")).lastIndexOf(true);
+    expect(lastOut).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf(`err ${told}`)).toBeGreaterThan(lastOut);
+    expect(order.findIndex((line) => line.startsWith("err Return route: "))).toBeGreaterThan(order.indexOf(`err ${told}`));
+    expect(order.at(-1)).toBe(`err ${answerLine}`);
+    expect(order.filter((line) => line.startsWith("out ")).join("\n")).not.toContain("OpenRig changed");
   });
 
   it("a route carried from the routed work you hold prints its own line and no answer advice", async () => {

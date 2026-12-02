@@ -833,6 +833,20 @@ async function printAfterReceipt(lines: string[]): Promise<void> {
   for (const line of lines) console.error(line);
 }
 
+/** The daemon's word to the person's conversation on what OpenRig changed in a Codex config (`codex_config_changed`). */
+function isConfigChangeNotice(value: unknown): value is { code: string; message: string } {
+  return typeof value === "object" && value !== null && (value as { code?: unknown }).code === "codex_config_changed"
+    && typeof (value as { message?: unknown }).message === "string";
+}
+
+/** A create's reply without the advisories printed after its receipt instead. */
+function receiptWithout(body: Record<string, unknown>, printed: unknown[]): Record<string, unknown> {
+  if (!Array.isArray(body.advisories)) return body;
+  const { advisories, ...rest } = body;
+  const kept = (advisories as unknown[]).filter((advisory) => !printed.includes(advisory));
+  return kept.length > 0 ? { ...rest, advisories: kept } : rest;
+}
+
 /** The daemon's plugin-offer cue on a conversation's close of a question (`conversation_answer_recorded`). */
 function isPluginOfferCue(value: unknown): value is { code: string; message: string } {
   return typeof value === "object" && value !== null && (value as { code?: unknown }).code === "conversation_answer_recorded"
@@ -1858,6 +1872,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
             // Last, after the route's own lines: a seat that named itself reads whose route this isn't.
             if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") routeLines.push(`Note: ${advisory.message}`);
           }
+          // What OpenRig changed in a Codex config, for the person: first among the lines printed after the receipt. In text it
+          // leaves the receipt; --json keeps it in the advisories as well.
+          const configNotice = status < 400 ? advisories.find(isConfigChangeNotice) : undefined;
+          if (configNotice) routeLines.unshift(configNotice.message);
+          const shown = configNotice && !opts.json ? receiptWithout(created, [configNotice]) : created;
           if (opts.verify && status < 400) {
             const createdId = typeof created.qitemId === "string" ? created.qitemId : null;
             const delivery = createdId
@@ -1865,11 +1884,11 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 nudge: requestNudge, parked: parkRequested, existingRow: parkRequested && isAbsorbedParkedRetry(created), recovered: recovered !== undefined,
                 ...(recovered !== undefined ? { recoveredRow: created } : {}) })
               : unreadableDeliveryResult(null, hostResolved.destination, {}, "create response did not include a qitem id; delivery cannot be correlated");
-            await printWriteResult(client, opts.json ?? false, { ...created, qitemId: createdId, persisted: true, delivery }, status, resultReceipt);
+            await printWriteResult(client, opts.json ?? false, { ...shown, qitemId: createdId, persisted: true, delivery }, status, resultReceipt);
             await printAfterReceipt(routeLines);
             return;
           }
-          await printWriteResult(client, opts.json ?? false, created, status, resultReceipt);
+          await printWriteResult(client, opts.json ?? false, shown, status, resultReceipt);
           await printAfterReceipt(routeLines);
         };
         if (res instanceof Error) {
@@ -2082,10 +2101,13 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // The plugin offer's cue prints on stderr after the receipt (printAfterReceipt), where a filter on the receipt's stdout
           // and a tail of the merged output both keep it. Only --json keeps it in the receipt's advisories as well.
           const cue = Array.isArray(advisories) ? advisories.find(isPluginOfferCue) : undefined;
-          const kept = cue && !opts.json ? (advisories as unknown[]).filter((advisory) => advisory !== cue) : advisories;
+          // What OpenRig changed in a Codex config prints the same way, ahead of the cue.
+          const configNotice = Array.isArray(advisories) ? advisories.find(isConfigChangeNotice) : undefined;
+          const after = [configNotice, cue].filter((advisory): advisory is { code: string; message: string } => advisory !== undefined);
+          const kept = after.length > 0 && !opts.json ? (advisories as unknown[]).filter((advisory) => !after.includes(advisory as never)) : advisories;
           const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...verified.row, advisories: kept }, target.entry ?? target.remote) : verified.row;
           await printQueueItemResult(target.client, qitemId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
-          await printAfterReceipt(cue ? [cue.message] : []);
+          await printAfterReceipt(after.map((advisory) => advisory.message));
           return;
         }
         await printQueueItemResult(target.client, qitemId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);

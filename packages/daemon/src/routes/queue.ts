@@ -62,6 +62,7 @@ import { queryLimit, SQL_LIMIT_BOUND } from "./query-limit.js";
 import { feedPerspective } from "../domain/feed-perspective.js";
 import { waitForQueueItem } from "../domain/queue-read-wait.js";
 import { exemptSlowOpRequest } from "../domain/slow-op-recorder.js";
+import type { CodexConfigChanges } from "../domain/codex-config-changes.js";
 
 /**
  * Coordination L3 — Queue HTTP routes (PL-004 Phase A).
@@ -390,6 +391,15 @@ export function queueRoutes(): Hono {
         + "in Codex, ask in your reply and end your turn. After a yes, until it's installed or they say not now, end each message to "
         + "them with its install command.",
     };
+  }
+  /** What OpenRig changed in a Codex config that no person's conversation has heard yet (CodexConfigChanges): the
+   *  conversation's next handover or close carries it, once. OpenRig writes it while starting a Codex seat, and that start
+   *  prints nothing the person's agent reads, as the kernel's own doesn't at `rig daemon start`. */
+  function codexConfigAdvisory(c: { get: (key: string) => unknown }, isConversation: () => boolean) {
+    const changes = c.get("codexConfigChanges") as CodexConfigChanges | undefined;
+    if (!changes?.hasPending() || !isConversation()) return null;
+    const message = changes.take();
+    return message ? { code: "codex_config_changed", message } : null;
   }
   /** A summary or evidence ref the update asked for but the stored row doesn't carry (a blank one, which isn't stored
    *  because it would erase what the row has, or one the repository couldn't write): read from the stored row, so the
@@ -1179,7 +1189,8 @@ export function queueRoutes(): Hono {
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
         routeNotKept && !responseItem.returnRoute ? { code: RETURN_ROUTE_NOT_CARRIED, message: routeNotKept } : null,
         personRouteNotTaken && responseItem.returnRoute === sourceSession
-          ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null].filter(Boolean);
+          ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null,
+        codexConfigAdvisory(c, () => isConversation(responseItem.sourceSession))].filter(Boolean);
       // Read the late-answer status from the row this response returns: a park snapshot can be newer than the create.
       const lateAnswer = getRepo(c).lateAnswerStatus(responseItem);
       return c.json({
@@ -1414,6 +1425,7 @@ export function queueRoutes(): Hono {
       const noteOnly = body.state === undefined && typeof body.transitionNote === "string" && body.transitionNote.trim().length > 0;
       const advisories = [body.state === "blocked" ? parkWithoutWakeAdvisory(item) : null,
         noteOnly ? noteWithoutWakeAdvisory(getRepo(c), item, actorSession) : null, ...unstoredAdvisories(body, item),
+        codexConfigAdvisory(c, () => getRepo(c).isIssuedConversation(actorSession) || getRepo(c).isSelfRoutedConversation(actorSession)),
         conversationAnswerAdvisory(getRepo(c), item, actorSession, body.resolution)]
         .filter((advisory) => advisory !== null);
       const lateAnswer = getRepo(c).lateAnswerStatus(item);

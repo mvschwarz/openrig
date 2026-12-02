@@ -11,6 +11,7 @@ import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { parse } from "smol-toml";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
+import { CodexConfigChanges } from "../src/domain/codex-config-changes.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import { listNativeProcessesOrThrow, type NativeProcessRow } from "../src/domain/native-process-lineage.js";
@@ -54,6 +55,8 @@ interface WorldOptions {
   processTable?: "throws";
   seatRecords?: "throws";
   readHomes?: (pids: number[]) => ReadonlyMap<number, string> | Promise<ReadonlyMap<number, string>>;
+  /** Where the adapter records what it writes to a Codex config, for the person's conversation. */
+  configChanges?: CodexConfigChanges;
 }
 
 function world(options: WorldOptions = {}) {
@@ -96,7 +99,7 @@ function world(options: WorldOptions = {}) {
   const adapter = new CodexRuntimeAdapter({
     tmux: tmux as unknown as TmuxAdapter, fsOps, codexHome: daemonHome, launchPath: process.env.PATH, activityRelayPath: RELAY,
     seatHome: (nodeId: string) => (seats.find((seat) => seat.nodeId === nodeId)?.home === "own" ? ownHome : undefined),
-    resolveGitAddDirs: async () => [], codexSystemConfigDir: path.join(root, "etc"),
+    resolveGitAddDirs: async () => [], codexSystemConfigDir: path.join(root, "etc"), configChanges: options.configChanges,
     resolveManagedConfigSettings: async () => ({ enabled: true, codexVersion: "0.169.0" }), resolveHooksEnabled: async () => true,
     resolveCorePluginDir: () => plugin,
     resolveCorePluginSelected: (nodeId: string) => seats.find((seat) => seat.nodeId === nodeId)?.selected ?? false,
@@ -263,6 +266,43 @@ describe("what a launch tells the person about openrig-core in the Codex config"
     const second = await w.launch("fresh");
     expect(second.ok).toBe(true);
     expect((second as { warnings?: string[] }).warnings ?? []).toEqual([]);
+  });
+});
+
+describe("what OpenRig wrote to the Codex config waits for the person's conversation", () => {
+  it("a first launch: the marketplace, the plugin, the activity hooks and the trust it added, and the plugin's own line; the next launch adds nothing", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ installed: false, configChanges: changes, seats: [{ nodeId: "fresh", session: "fresh@r", pane: "shell", selected: true }] });
+    const first = await w.launch("fresh");
+    expect(first.ok).toBe(true);
+    const config = path.join(w.daemonHome, "config.toml");
+    const told = changes.take()!;
+    expect(told).toContain(`OpenRig changed ${config}, which every Codex session using that Codex home reads: `);
+    for (const item of ["added [marketplaces.openrig]", 'added [plugins."openrig-core@openrig"]', "added hooks.SessionStart",
+      "added hooks.UserPromptSubmit", "added hooks.Stop", "added hooks.PermissionRequest", "set features.hooks = true",
+      "added 10 hook trust entries under [hooks.state]"]) expect(told).toContain(item);
+    expect(told.endsWith((first as { warnings: string[] }).warnings[0]!)).toBe(true);
+    expect((await w.launch("fresh")).ok).toBe(true);
+    expect(changes.take()).toBeNull();
+  });
+
+  it("the boot step's install, whose result nothing printed, waits there too", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ installed: false, configChanges: changes, seats: [{ nodeId: "a", session: null, selected: true }] });
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    const told = changes.take()!;
+    expect(told).toContain('added [plugins."openrig-core@openrig"]');
+    expect(told).toContain("added 6 hook trust entries under [hooks.state]");
+    expect(told).toContain(`OpenRig's team plugin openrig-core@openrig was installed and enabled in the Codex config at ${path.join(w.daemonHome, "config.toml")}`);
+  });
+
+  it("a plugin already there, with nothing written, says nothing", async () => {
+    const changes = new CodexConfigChanges();
+    const w = world({ configChanges: changes, seats: [{ nodeId: "a", session: null, selected: true }] });
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    changes.take();
+    await w.adapter.ensureCodexCorePluginAtBoot(true);
+    expect(changes.take()).toBeNull();
   });
 });
 

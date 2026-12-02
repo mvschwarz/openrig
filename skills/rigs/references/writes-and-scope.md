@@ -13,8 +13,9 @@ already gave for that same launch counts, so don't ask twice. Starting OpenRig a
 and plugins. For Codex seats that includes OpenRig's team plugin, `openrig-core@openrig`: the first Codex seat's launch
 adds its `openrig` marketplace to the selected Codex config (`CODEX_HOME/config.toml`, default `~/.codex/config.toml`),
 enables the plugin there and, where no choice of theirs is recorded for them, trusts its six shipped hooks. Every Codex
-session using that home reads that config, theirs included, and the launch's result says what it actually changed. It's
-the team's plugin, not the optional openrig plugin offered for their conversation (SKILL.md step 2). Unless a permission policy, a per-seat choice or (for Codex) a named profile applies, the kernel's own
+session using that home reads that config, theirs included. It's the team's plugin, not the optional openrig plugin offered
+for their conversation (SKILL.md step 2). OpenRig's reply to your next handover or close says what it actually changed in
+their Codex config: tell them. Unless a permission policy, a per-seat choice or (for Codex) a named profile applies, the kernel's own
 seats run with an operational default: Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
 before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)).

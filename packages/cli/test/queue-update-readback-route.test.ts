@@ -10,6 +10,7 @@ import { migrate } from "../../daemon/src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../../daemon/src/db/all-migrations.js";
 import { EventBus } from "../../daemon/src/domain/event-bus.js";
 import { QueueRepository } from "../../daemon/src/domain/queue-repository.js";
+import { CodexConfigChanges } from "../../daemon/src/domain/codex-config-changes.js";
 import { queueRoutes } from "../../daemon/src/routes/queue.js";
 import { DaemonClient } from "../src/client.js";
 import { queueCommand } from "../src/commands/queue.js";
@@ -20,6 +21,7 @@ let repo: QueueRepository;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let server: any;
 let port = 0;
+const changes = new CodexConfigChanges();
 
 beforeAll(async () => {
   db = createDb();
@@ -27,7 +29,9 @@ beforeAll(async () => {
   const bus = new EventBus(db);
   repo = new QueueRepository(db, bus, { validateRig: () => true });
   const app = new Hono();
-  app.use("*", async (c, next) => { c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); await next(); });
+  app.use("*", async (c, next) => {
+    c.set("eventBus" as never, bus); c.set("queueRepo" as never, repo); c.set("codexConfigChanges" as never, changes); await next();
+  });
   app.route("/api/queue", queueRoutes());
   await new Promise<void>((resolve) => {
     server = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, (info: { port: number }) => { port = info.port; resolve(); });
@@ -150,6 +154,19 @@ describe("a conversation's close of a question prints the plugin offer's cue fir
     expect(exit, err).toBeFalsy();
     expect(order.some((line) => line.startsWith("out "))).toBe(true);
     expect(order.at(-1)).toBe(`err ${CUE}`);
+  });
+
+  it("what OpenRig changed in a Codex config prints after the receipt too, ahead of the cue, and leaves the receipt", async () => {
+    vi.stubEnv("OPENRIG_OUTPUT_COMPACT", "false");
+    const id = await question();
+    changes.record("/home/sam/.codex/config.toml", "", "[features]\nhooks = true\n");
+    const { order, out, exit, err } = await runCli(close(id));
+    expect(exit, err).toBeFalsy();
+    const told = order.findIndex((line) => line.startsWith("err OpenRig changed Codex config while starting its Codex seats."));
+    expect(told).toBeGreaterThan(order.map((line) => line.startsWith("out ")).lastIndexOf(true));
+    expect(order[told]).toContain("set features.hooks = true.");
+    expect(order.at(-1)).toBe(`err ${CUE}`);
+    expect(out).not.toContain("OpenRig changed");
   });
 
   it("with --json: on stderr, and kept in the receipt's advisories", async () => {
