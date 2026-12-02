@@ -191,24 +191,32 @@ export function startStuckSweepScheduler(deps: {
   const db = deps.rigRepo.db;
   // #331: a finding names what's already known about its seat: held messages and the latest context sample.
   const seatEvidence = seatEvidenceReader(db, deps.contextUsageStore);
+  // A pass yields the event loop, so a tick could start a second pass over the first one (a pass longer than the
+  // interval): one pass at a time, and a tick that finds one still running is skipped.
+  let runningSince: string | null = null;
+  let skipped = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
   const runOnce = (): void => {
     if (stopped) return;
-    const runningSince = new Date().toISOString();
+    timer = setTimeout(runOnce, resolveStuckSweepIntervalSeconds() * 1000);
+    if (runningSince) {
+      // Never silent: a pass that hangs (an awaited send that never settles) shows up here on every tick.
+      skipped++;
+      status.pass({ runningSince, skippedTicks: skipped });
+      console.error(`[stuck-sweep] tick skipped: the pass started at ${runningSince} is still running (${skipped} tick(s) skipped)`);
+      return;
+    }
+    runningSince = new Date().toISOString();
+    skipped = 0;
     status.pass({ runningSince, skippedTicks: 0 });
     // runStuckSweep never throws (failure is recorded loudly on the status surface);
     // the catch is the never-crash-the-daemon belt for the promise chain itself.
     void runStuckSweep({ db, queueRepo, status, seatEvidence }).catch((err: unknown) => {
       console.error(`[stuck-sweep] scheduler error: ${err instanceof Error ? err.message : String(err)}`);
-    }).finally(() => {
-      status.pass({ runningSince: null, skippedTicks: 0 });
-      if (!stopped) {
-        timer = setTimeout(runOnce, resolveStuckSweepIntervalSeconds() * 1000);
-      }
-    });
+    }).finally(() => { runningSince = null; status.pass({ runningSince: null, skippedTicks: skipped }); });
   };
-  runOnce(); // boot sweep (fire-and-forget); re-arms on completion
+  runOnce(); // boot sweep (fire-and-forget); re-arms at the top of each tick
   return {
     stop() {
       stopped = true;
