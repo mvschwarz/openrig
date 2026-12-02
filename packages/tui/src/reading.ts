@@ -56,6 +56,25 @@ function headingSlug(value: string): string {
   return value.trim().toLowerCase().replace(/[^\p{L}\p{M}\p{N}_\-\s]/gu, "").replace(/\s/g, "-");
 }
 
+function fenceTracker() {
+  let fence: { marker: string; length: number } | null = null;
+  return (row: string): boolean => {
+    const marker = row.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (marker) {
+      const run = marker[1]!;
+      const tail = marker[2]!;
+      if (!fence) {
+        if (run[0] === "`" && tail.includes("`")) return false;
+        fence = { marker: run[0]!, length: run.length };
+      } else if (run[0] === fence.marker && run.length >= fence.length && /^[ \t]*$/.test(tail)) {
+        fence = null;
+      }
+      return true;
+    }
+    return fence !== null;
+  };
+}
+
 export function fileLines(result: FileReadResult | null | undefined, target: FileTarget, width = 80): ContentLine[] {
   const lines: ContentLine[] = [
     { text: `READ · ${target.root || "unmapped source"} / ${target.path}${target.anchor ? `#${target.anchor}` : ""}` },
@@ -72,20 +91,10 @@ export function fileLines(result: FileReadResult | null | undefined, target: Fil
   let start = 0;
   if (target.anchor) {
     const slugs = new Map<string, number>();
-    let fence: { marker: string; length: number } | null = null;
+    const inFence = fenceTracker();
     const found = sourceRows.findIndex((row) => {
-      const marker = row.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-      if (marker) {
-        const run = marker[1]!;
-        const tail = marker[2]!;
-        if (!fence) {
-          if (run[0] !== "`" || !tail.includes("`")) fence = { marker: run[0]!, length: run.length };
-        } else if (run[0] === fence.marker && run.length >= fence.length && /^[ \t]*$/.test(tail)) {
-          fence = null;
-        }
-        return false;
-      }
-      const heading = !fence && row.match(/^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);
+      if (inFence(row)) return false;
+      const heading = row.match(/^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);
       if (!heading) return false;
       const slug = headingSlug(heading[1]!);
       let n = slugs.get(slug) ?? 0;
@@ -101,8 +110,10 @@ export function fileLines(result: FileReadResult | null | undefined, target: Fil
   }
   const origin = { ...target, path: result.resolvedPath ?? result.path };
   lines.push({ text: "" });
+  const inFence = fenceTracker();
   for (const row of sourceRows.slice(start)) {
-    lines.push({ text: row }, ...referenceLines(row, origin));
+    lines.push({ text: row });
+    if (!inFence(row)) lines.push(...referenceLines(row, origin));
   }
   return wrapDetailLines(lines, width);
 }

@@ -100,6 +100,18 @@ describe("current-file reading through real routes and TUI state", () => {
     expect(paths).toEqual(["story.yaml", "meeting notes/docs/minutes.md", "docs/agenda.md"]);
   });
 
+  it.each([undefined, "guide"])("leaves links in fenced examples as source text (anchor %s)", async anchor => {
+    writeFileSync(join(root, "outline.md"), [
+      "# Guide", "~~~~markdown", "~~~", "[Example](missing.md)", "~~~~", "```inline``` [Chapter](docs/chapter.md)",
+    ].join("\n"));
+    open({ root: "project", path: "outline.md", anchor }); await refresh();
+    const screen = draw(120, 40);
+    expect(screen.lines.join("\n")).toContain("[Example](missing.md)");
+    const paths = screen.contentTargets.flatMap(({ action }) => action.type === "file-open" ? [action.target.path] : []);
+    expect(paths).toContain("docs/chapter.md");
+    expect(paths).not.toContain("missing.md");
+  });
+
   it("opens a bracketed Markdown destination with spaces and parentheses", async () => {
     writeFileSync(join(root, "outline.md"), '[Minutes](<docs/Meeting notes (draft).md#decisions> "Read minutes")');
     writeFileSync(join(root, "docs/Meeting notes (draft).md"), "# Minutes\n## Decisions\nShipped today.\n");
