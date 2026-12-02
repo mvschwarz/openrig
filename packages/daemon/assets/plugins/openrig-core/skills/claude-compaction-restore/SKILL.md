@@ -179,7 +179,7 @@ is not a restore request.
    `dev-impl@my-rig` with `.md` added) when it exists, the newest row or message from whoever routes your work, and any hold
    from the authority above them. Read the records that govern the action too, including applicable policy,
    mission decisions and per-seat instructions. A hold you verified as live, a release order or an operator's own
-   restore map overrides the default order below for the work it covers. Before any write, also run
+   restore map overrides the default order below for the work it covers; do the unaffected work. Before any write, also run
    `rig whoami --json` and `rig queue whoami`.
 2. **Name your class and state its read budget** before reading (see "Two restore classes"), with a
    checkpoint at each step below. The budget exists so that the restore leaves room for the work it was
@@ -204,7 +204,7 @@ is not a restore request.
    such as a PR merge, and read the governing records even when the queue view is empty or partial.
    A blocked row can outlive its reason. If the row and its governing record disagree, check with the
    owner and use the usual queue procedure for any change. If a source you need is unreadable, record
-   the gap and ask its owner to resolve it. Continue work whose authorization you can establish.
+   the gap and ask its owner to resolve it. Keep the action that source governs pending, and continue the work it doesn't.
 6. **Use the packet and the JSONL as lookups**, not as reading lists: go to a specific line range when a
    specific question needs it. The packet's `restore-instructions.md` and `touched-files.md` help find
    things the map does not cover.
