@@ -57,6 +57,9 @@ try:
                 "with open("+repr(received)+",'ab',buffering=0) as out:\n while True:\n  out.write(os.read(0,65536))\n")
     call("-f", "/dev/null", "new-session", "-d", "-s", "seat", "-e", "OPENRIG_NODE_ID=reflow-fixture", "python3 -u "+program)
     call("set-option", "-g", "status", "off")
+    # tmux 3.5 lowered escape-time's default from 500 to 10 ms, which drops the half character the first-keys step
+    # splits 300 ms apart. Keep 3.4's value so that step tests the tile's native attach, not tmux's key timeout.
+    call("set-option", "-s", "escape-time", "500")
     phone = tile(40, 24)
     observed = [check(40, 24)]
     laptop = tile(120, 35)
