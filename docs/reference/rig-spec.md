@@ -450,6 +450,17 @@ seat's Git directories, the same ones a plain workspace-write seat gets through
 `--add-dir`, because Codex keeps `.git` read-only inside a writable root unless
 the profile names it. Naming a Git directory yourself, for example as `read`,
 keeps your rule and Codex's protection. Native Codex decides whether the host can enforce the supplied rules.
+
+On Linux with Codex 0.171.0, account for two native sandbox shapes:
+
+- A single-file `write` grant fails because Codex tries to mount protected metadata
+  below that file (for example, `README.md/.git`). Use a folder the person has
+  agreed the seat may write, and put its outputs there; do not expand a file-only
+  restriction without their choice.
+- A `deny` on a missing protected name (`.git`, `.agents`, `.codex` or `.aws`)
+  conflicts with Codex's own missing-path mask. Create that directory before
+  launch and keep the `deny` rule.
+
 Filesystem approval accepts `never` or `on-request`; the retired `untrusted`
 approval is rejected before the selection is saved.
 

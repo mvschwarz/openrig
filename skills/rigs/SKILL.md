@@ -22,6 +22,10 @@ up until step 2's handover is done. The same goes if `/rigs` or your skill tool 
 **The goal is a team doing the person's work, not just an install.** Go through the steps in order and stop early only
 if the person asks. Give what they want built to OpenRig's operator (step 2) instead of building it yourself.
 
+**Codex permission prompts:** when OpenRig is running, or the person asks for fewer prompts, read
+[the one-time offer](references/codex-rules-offer.md). In the current session, offer the ready operator
+handoff first; new rules apply only from the next Codex session. Keep the permissions they chose.
+
 **The journey, in order** (each step is below; these are the ones that get skipped):
 1. Install and set up OpenRig (step 1).
 2. Start OpenRig. If no one is registered, offer to register the person before the handoff (step 2).
