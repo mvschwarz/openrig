@@ -51,7 +51,7 @@ export function parseStatus(raw: string): ProgressStatus {
 // Indexer-aligned row matcher: optional indent, optional `- `/`* ` bullet,
 // `[ x ~]` indicator, then the row text.
 const ROW_RE = /^(\s*)(?:[-*]\s+)?\[([ xX~])\]\s+(.+?)\s*$/;
-const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
+const HEADING_RE = /^ {0,3}(#{1,6})\s+(.+?)\s*$/;
 
 /** Index of the first body line (after any leading YAML frontmatter). */
 function bodyStartIndex(lines: string[]): number {
@@ -109,7 +109,7 @@ export function setCurrentState(content: string, value: string): ProgressEditRes
   const lines = content.split("\n");
   const visible = progressLines(lines);
   const matches = visible.flatMap((line, i) => {
-    const heading = line.match(/^ {0,3}(#{1,6})\s+(.+?)\s*$/);
+    const heading = line.match(HEADING_RE);
     return heading && heading[1] === "##" && heading[2]!.replace(/[ \t]+#+[ \t]*$/, "").trim().toLowerCase() === "current state" ? [i] : [];
   });
   if (matches.length > 1) throw new ScopeCliError({ fact: "Multiple Current state sections found.", consequence: "No progress update was made.", action: "Keep one Current state section and retry." });
@@ -120,7 +120,7 @@ export function setCurrentState(content: string, value: string): ProgressEditRes
   const start = matches[0]! + 1;
   let end = start;
   while (end < lines.length) {
-    const heading = visible[end]!.match(/^ {0,3}(#{1,6})\s+(.+?)\s*$/);
+    const heading = visible[end]!.match(HEADING_RE);
     if (heading && heading[1]!.length <= 2) break;
     end++;
   }
