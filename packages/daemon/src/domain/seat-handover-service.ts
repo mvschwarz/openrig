@@ -40,7 +40,7 @@ import { AppliedLaunchObservationStore } from "./applied-launch-observation-stor
 import { findOtherSessionOwner } from "./session-owner.js";
 import { heldMessagesNotice } from "./outbox-handler.js";
 import { seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./claude-core-plugin-env.js";
-import { retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./seat-skill-storage.js";
+import { deferredCoreSkillCopyNoteForNode, retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./seat-skill-storage.js";
 import { recordConversationPromptForNode, recordForkConversationPromptForNode, seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { inspectStartupStagedText, startupNoInputLine, startupOwnCollapsedPaste, STARTUP_UNCONFIRMED_REASON } from "./startup-submission-evidence.js";
 import { abandonOpenHandoverAttempt, closeHandoverAttempt, openHandoverAttempt, recordFailedHandoverAttempt, type SeatHandoverAttempt } from "./seat-handover-attempts.js";
@@ -703,8 +703,8 @@ export class SeatHandoverService {
       ...guidancePutBack.notes.map((note) => `guidance_put_back: ${note}`),
     ];
     const codexCorePluginDir = seatCodexCorePluginDir(node, this.db, undefined, this.pluginsDir);
-    // #2426: a seat that loads the vendored openrig-core itself drops OpenRig's earlier copies of its skills before its
-    // successor starts, as a launch does: once the predecessor has exited (never under a running occupant), before respawn.
+    // #2426: in-place replacement drops OpenRig's earlier copies once the predecessor has exited and before respawn.
+    // A staged Claude fork has no such gap, so it leaves both occupants' shared skill storage alone.
     const coreCopyNotes: string[] = [];
     // OPR.0.7.0.9: the successor's conversation start: a fresh one starts with today's prompt; a fork inherits its
     // parent's recorded start (or none). Best-effort: without it, a later resume reports unknown.
@@ -760,7 +760,7 @@ export class SeatHandoverService {
     if (parsed.source.mode === "fork" && forkSource && node.runtime === "claude-code") {
       return this.handoverStagedClaudeFork({
         seatRef: input.seatRef, status: statusResult.status, node, latestSession, source: parsed.source,
-        forkSource, reason, operator, launchRequest, launchAdditionNotes, startedWithoutRequired, recordPrompt,
+        forkSource, reason, operator, launchRequest, launchAdditionNotes, startedWithoutRequired, recordPrompt, corePluginDir,
       });
     }
     const launch = await this.successorLauncher.createSuccessor(launchRequest);
@@ -1008,6 +1008,7 @@ export class SeatHandoverService {
     launchAdditionNotes: string[];
     startedWithoutRequired: string[];
     recordPrompt: (token: string) => void;
+    corePluginDir: string | undefined;
   }): Promise<SeatHandoverResult> {
     const { node, latestSession, launchRequest } = input;
     const canonicalSession = latestSession.session_name;
@@ -1016,8 +1017,9 @@ export class SeatHandoverService {
     const predecessorPane = this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane;
     const stagingSession = `openrig-fork-${node.id.toLowerCase()}`;
     const unchanged = "The current conversation and seat binding were kept.";
+    const skillCopyNote = input.corePluginDir ? deferredCoreSkillCopyNoteForNode(this.db, node.id, input.corePluginDir) : undefined;
     const fail = (message: string, guidance = unchanged): Extract<SeatHandoverResult, { code: "successor_create_failed" }> =>
-      ({ ok: false, code: "successor_create_failed", message, guidance });
+      ({ ok: false, code: "successor_create_failed", message, guidance, ...(skillCopyNote ? { warnings: [skillCopyNote] } : {}) });
     if (!generation || !predecessorPane) return fail("The current seat pane or successor generation could not be established.");
     try {
       const interrupted = await this.settleClaudeForkStage(node.id, canonicalSession, stagingSession, latestSession.id);
@@ -1087,7 +1089,8 @@ export class SeatHandoverService {
         contextDelivered: false, departingProcess: "not-touched", launchToken: token, occupantGeneration: generation,
         appliedLaunch: launch.appliedLaunch ?? null, sourceOutcome,
         launchAdditionNotes: input.launchAdditionNotes, startedWithoutRequired: input.startedWithoutRequired,
-        launchWarnings: launch.notes, processLimits: launch.processLimits, cleanup: null,
+        launchWarnings: skillCopyNote ? [skillCopyNote, ...(launch.notes ?? [])] : launch.notes,
+        processLimits: launch.processLimits, cleanup: null,
         beforeCommit: async () => {
           const ready = await launch.recheckReady?.();
           if (!ready?.ready) return { ok: false, message: ready?.reason ?? "Claude fork readiness could not be rechecked." };
@@ -1115,7 +1118,6 @@ export class SeatHandoverService {
       if (retired.ok) {
         result.result.sideEffects.departingProcess = retired.path === "forced" ? "ended-forced" : "ended-graceful";
         result.result.sideEffects.departingProcessDetail = retired.detail;
-        if (predecessorGeneration) this.appliedLaunchObservations.invalidateGeneration(predecessorGeneration);
       } else {
         result.result.warnings = [...(result.result.warnings ?? []),
           `The fork is bound, but the previous pane could not be retired in "${stagingSession}": ${retired.message}`];
@@ -2291,8 +2293,12 @@ export class SeatHandoverService {
           this.sessionRegistry.updateResumeToken(newSession.id, validated.resumeType, validated.token, "scrape");
         }
       }
-      if (previous) this.db.prepare("UPDATE discovered_sessions SET status = 'vanished', claimed_node_id = NULL WHERE claimed_node_id = ? AND tmux_session = ? AND tmux_pane = ?")
-        .run(input.node.id, input.latestSession.session_name, previous.pane);
+      if (previous) {
+        // The staged fork retires the predecessor as seat owner at commit, even if its terminal cleanup must retry.
+        if (previous.generation) this.appliedLaunchObservations.invalidateGeneration(previous.generation);
+        this.db.prepare("UPDATE discovered_sessions SET status = 'vanished', claimed_node_id = NULL WHERE claimed_node_id = ? AND tmux_session = ? AND tmux_pane = ?")
+          .run(input.node.id, input.latestSession.session_name, previous.pane);
+      }
       this.discoveryRepo.markClaimed(input.discovered.id, input.node.id);
       // KI-14: the continuity label must describe THIS launch. A NULL here let node-inventory derive
       // the seat's continuity from restore_outcome — a stamp from a restore days earlier — so the

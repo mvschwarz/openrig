@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import nodePath from "node:path";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { inspectSkillDirectory, retireDirectPluginCopies, skillTreeDigest, type CatalogSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
+import { findDirectPluginCopies, inspectSkillDirectory, retireDirectPluginCopies, skillTreeDigest, type CatalogSkill, type ReconcileSkillLoadoutResult, type SkillLoadout, type SkillLoadoutLocation, type SkillRuntime } from "./skill-catalog.js";
 import { selectedCorePluginDir } from "./claude-core-plugin-env.js";
 import { parseSkillFrontmatter } from "./skill-discovery.js";
 import { MANAGED_BLOCK_APPEND_SEPARATOR, hasEditedManagedBlock, managedBlockText } from "./managed-blocks.js";
@@ -579,6 +579,24 @@ export function retireSeatCoreSkillCopiesForNode(
   } catch (err) {
     return [`Seat skills: openrig-core's copies were left as they are: ${(err as Error).message}`];
   }
+}
+
+/** The incumbent and staged successor share this storage. Report pending cleanup without changing either process's skills. */
+export function deferredCoreSkillCopyNoteForNode(
+  db: Parameters<typeof seatSkillPathsForNode>[0], nodeId: string, coreDir: string,
+): string | undefined {
+  const paths = seatSkillPathsForNode(db, nodeId);
+  if (!paths || paths.skillsRoot !== nodePath.join(paths.pluginDir, "skills")) return undefined;
+  try {
+    const copies = findDirectPluginCopies({ runtime: "claude-code", location: seatSkillLocation(paths), pluginRoot: coreDir,
+      otherRecord: projectionRecordOf(paths) });
+    if (copies.some(copy => copy.disposition === "retire")) {
+      return "Seat skills: OpenRig kept its openrig-core skill copies during the staged fork. A launch that stops the previous process before starting Claude can remove the duplicates.";
+    }
+  } catch (error) {
+    return `Seat skills: OpenRig left openrig-core's copies in place during the staged fork because it could not inspect them: ${(error as Error).message}`;
+  }
+  return undefined;
 }
 
 /** Best-effort policy bookkeeping for a no-op skill; never make an unchanged copy fail launch. */

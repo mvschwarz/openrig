@@ -2,7 +2,7 @@
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { verifyClaudePaneProcess } from "../src/domain/native-process-lineage.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const observations: unknown[] = [];
@@ -16,7 +16,10 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { SeatHandoverService } from "../src/domain/seat-handover-service.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ReadinessResult, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
-import { observeCodexSandbox } from "../src/domain/permission-drift.js";
+import { AppliedLaunchObservationStore } from "../src/domain/applied-launch-observation-store.js";
+import { observeClaudePermission, observeCodexSandbox } from "../src/domain/permission-drift.js";
+import { ensureSeatSkillPlugin, seatSkillLocation, seatSkillPaths } from "../src/domain/seat-skill-storage.js";
+import { reconcileSkillLoadout, resolvePluginSkills } from "../src/domain/skill-catalog.js";
 import { type OccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -140,8 +143,8 @@ describe("Claude fresh in-place handover readiness", () => {
     return { rig, node, sessionId };
   }
 
-  it.each(["idle", "unknown", "unreadable", "one-turn", "commit-fails", "interrupted-exchange"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
-    const { node, sessionId } = seedSeat({ runtime: "claude-code" });
+  it.each(["idle", "unknown", "unreadable", "one-turn", "retirement-fails", "commit-fails", "interrupted-exchange"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
+    const { rig, node, sessionId } = seedSeat({ runtime: "claude-code" });
     const seat = "dev-impl@seat-rig";
     const a = "11111111-1111-4111-8111-111111111111";
     const b = "22222222-2222-4222-8222-222222222222";
@@ -183,11 +186,14 @@ describe("Claude fresh in-place handover readiness", () => {
     };
     target.killSession = async (name) => {
       expect(name).not.toBe(seat);
-      retired.push(panes.get(name) ?? "missing");
+      const pane = panes.get(name);
+      retired.push(pane ?? "missing");
+      if (mode === "retirement-fails" && pane === "%1") return { ok: false, message: "fixture cleanup failure" };
       panes.delete(name);
       return { ok: true };
     };
     target.finishLaunchBinding = () => {};
+    const committed = mode === "one-turn" || mode === "retirement-fails";
     let bWritten = false;
     let missing = false;
     const native: Pick<RuntimeAdapter, "runtime" | "launchHarness" | "checkReady"> = {
@@ -197,7 +203,7 @@ describe("Claude fresh in-place handover readiness", () => {
         expect(opts.name).toBe(seat);
         expect(opts.forkSource?.value).toBe(paneCounter === 1 ? a : b);
         missing = paneCounter > 1 && !bWritten;
-        if (paneCounter > 1 && mode === "one-turn") {
+        if (paneCounter > 1 && committed) {
           writeFileSync(join(projects, `${c}.jsonl`), JSON.stringify({ type: "user", sessionId: c }) + "\n");
         }
         return { ok: true, resumeType: "claude_id", resumeToken: paneCounter === 1 ? b : c };
@@ -208,13 +214,50 @@ describe("Claude fresh in-place handover readiness", () => {
       tmuxAdapter: target, runtimeAdapters: { "claude-code": native as RuntimeAdapter },
       readinessTimeoutMs: 1, sleep: async () => {} });
     try {
+      const observationStore = new AppliedLaunchObservationStore(db);
+      const permission = observeClaudePermission("acceptEdits");
+      const oldGeneration = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      expect(observationStore.recordGeneration(oldGeneration, permission)).toBe(true);
+
+      let skillCopy: { file: string; bytes: string; manifest: string; manifestBytes: string } | undefined;
+      if (mode === "idle") {
+        vi.stubEnv("OPENRIG_HOME", root);
+        const core = join(root, "plugins", "openrig-core");
+        mkdirSync(join(core, ".claude-plugin"), { recursive: true });
+        writeFileSync(join(core, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "openrig-core", version: "0.7.9" }));
+        mkdirSync(join(core, "skills", "alpha"), { recursive: true });
+        const bytes = "---\nname: alpha\ndescription: The alpha skill.\n---\n\nUse it.\n";
+        writeFileSync(join(core, "skills", "alpha", "SKILL.md"), bytes);
+        db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'claude-code')")
+          .run(node.id, JSON.stringify([{ category: "plugin", absolutePath: core }]));
+        const paths = seatSkillPaths({ rigId: rig.id, logicalId: "dev.impl", runtime: "claude-code" });
+        ensureSeatSkillPlugin(paths);
+        const loadout = reconcileSkillLoadout({
+          loadout: { catalogRoot: root, catalogRevision: null, catalogDigest: null, projectSelectionDeclared: false, projectSelection: [],
+            entries: resolvePluginSkills({ pluginId: "openrig-core", pluginRoot: core, runtime: "claude-code" }).entries },
+          runtime: "claude-code", cwd: paths.root, apply: true, topologyOwner: seat, location: seatSkillLocation(paths),
+        });
+        expect(loadout.errors).toEqual([]);
+        skillCopy = { file: join(paths.skillsRoot, "alpha", "SKILL.md"), bytes, manifest: paths.manifestPath,
+          manifestBytes: readFileSync(paths.manifestPath, "utf8") };
+      }
+
       const first = await handover.handover({ seatRef: seat, source: `fork:${seat}`, reason: "fork A to B" });
       expect(first).toMatchObject({ ok: true, result: { sourceOutcome: {
         claudeFork: { source: "reopened", successor: mode === "unknown" || mode === "unreadable" ? "unknown" : "interactive_only" },
       } } });
       expect(retired).toEqual(["%0"]);
       expect(panes.get(seat)).toBe("%1");
-      if (mode === "one-turn" || mode === "commit-fails") {
+      expect(observationStore.recordGeneration(oldGeneration, permission)).toBe(false);
+      const incumbentGeneration = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      expect(observationStore.recordGeneration(incumbentGeneration, permission)).toBe(true);
+      const deferred = expect.stringContaining("OpenRig kept its openrig-core skill copies during the staged fork");
+      if (skillCopy) {
+        expect(first).toMatchObject({ result: { warnings: expect.arrayContaining([deferred]) } });
+        expect(readFileSync(skillCopy.file, "utf8")).toBe(skillCopy.bytes);
+        expect(readFileSync(skillCopy.manifest, "utf8")).toBe(skillCopy.manifestBytes);
+      }
+      if (committed || mode === "commit-fails") {
         writeFileSync(join(projects, `${b}.jsonl`), JSON.stringify({ type: "user", sessionId: b }) + "\n");
         bWritten = true;
       }
@@ -233,9 +276,17 @@ describe("Claude fresh in-place handover readiness", () => {
         stageEnv.set("OPENRIG_HANDOVER_FORK_PANE", "%2");
       }
       const second = await handover.handover({ seatRef: seat, source: `fork:${seat}`, reason: "fork B to C" });
-      const committed = mode === "one-turn";
       expect(second.ok).toBe(committed);
       if (committed) expect(second).toMatchObject({ result: { sourceOutcome: { claudeFork: { successor: "stored" } } } });
+      if (mode === "retirement-fails") expect(second).toMatchObject({ result: {
+        warnings: expect.arrayContaining([expect.stringContaining("fixture cleanup failure")]),
+      } });
+      expect(observationStore.recordGeneration(incumbentGeneration, permission)).toBe(!committed);
+      if (skillCopy) {
+        expect(second).toMatchObject({ ok: false, warnings: expect.arrayContaining([deferred]) });
+        expect(readFileSync(skillCopy.file, "utf8")).toBe(skillCopy.bytes);
+        expect(readFileSync(skillCopy.manifest, "utf8")).toBe(skillCopy.manifestBytes);
+      }
       expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe(committed ? "%2" : "%1");
       expect(panes.get(seat)).toBe(committed ? "%2" : "%1");
       expect(retired).toEqual(mode === "interrupted-exchange" ? ["%0", "%2", "%3"] : ["%0", committed ? "%1" : "%2"]);
