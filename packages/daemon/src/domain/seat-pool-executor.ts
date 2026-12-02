@@ -51,12 +51,19 @@ import type { WatchdogJobsRepository } from "./watchdog-jobs-repository.js";
 // and `absent` mark the slot `drained`, `changed_owner` sends it back to `live`, and `unconfirmed` leaves it `draining`,
 // to be stopped again (never captured again) by the next cycle when a kill was attempted, and only while the agent is
 // free; an unconfirmed stop known to have had no effect gives the slot back to `live`. After `pool: {}` the job drains
-// with the last spec stored on its row and ends once every agent is drained.
+// with the last spec stored on its row and ends once every agent is drained. In any pool, a `live` agent with no hold
+// and no work whose session ended outside the pool (its latest session `exited`, or its node confirmed stopped) is
+// stopped by the checked stop for that session, with no capture, so its slot is `drained` and frees its room under
+// `max`; an unknown or stale status keeps the slot `live`, reported as `notConfirmedGone`. Outside a drain, a latest
+// session stopped on purpose (`rig seat stop`) is not gone: the slot stays `live` and keeps its room.
 //
 // Each unit of an add first brings back the lowest eligible `drained` slot (one with no reuse hold): the comeback. It
 // picks the newest snapshot that is restore-usable, holds the slot's node with its logical id, and recorded exactly one
 // active occupant for it, whatever its kind; with none, the slot stays `drained` with the pool's own reuse hold
-// `no_qualifying_snapshot`, and the unit tries the next eligible slot. A newer usable capture holding the node that
+// `no_qualifying_snapshot`, and the unit tries the next eligible slot, unless the node's latest session,
+// another than the one its drain stopped, already reads ready (the agent relaunched outside the pool since
+// its drain): then the slot is `live` with no hold, as when a launch finds the agent `alreadyRunning`, and
+// that is the unit's comeback. A newer usable capture holding the node that
 // recorded two or more live occupants for it stops the search for that slot: it stays `drained` with the reuse hold
 // `conflicting_occupants`, naming the snapshot and the candidates, and the unit tries the next eligible slot; an
 // occupancy the capture can't tell is named (`unknown`) and skipped. A chosen snapshot reserves the comeback on the
@@ -289,8 +296,8 @@ export interface SeatPoolCompensatingStopRequest {
 export interface SeatPoolExecutor {
   /** One cycle of the job: read, hold, plan, move, drain, add. Never throws for a refused move or a custody refusal. */
   cycle(job: Pick<PolicyJob, "jobId" | "context">): Promise<PolicyEvaluation>;
-  /** Resolves once every add and comeback started so far has settled. */
-  idle(): Promise<void>;
+  /** A rig waits for its currently pending chains; without a rig, drain all calls until idle (tests/cleanup). */
+  idle(rigId?: string): Promise<void>;
   /** Brings one issued comeback back: launches the slot's own node through `launchSingleNode` with the snapshot the
    *  attempt was issued on, and settles the attempt on the slot row. The cycle calls it for each comeback it issued,
    *  after the custody lease is released; the model's next report says what settled. Never rejects. */
@@ -1120,8 +1127,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
   };
   const at = () => deps.now().toISOString();
 
-  /** The adds and comebacks started and not settled yet. */
-  const pending = new Set<Promise<void>>();
+  /** The existing calls not settled yet, with their rig so a restore waits only for its own. */
+  const pending = new Map<Promise<void>, string>();
   /** The attempt ids this process issued and whose call has not settled yet. An `issued` row that is not here is no
    *  process's any more: an add cut off by a daemon restart, or one whose result was unknown when its call returned. */
   const inFlightAttempts = new Set<string>();
@@ -1918,18 +1925,24 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
   };
 
   /** One call after another, each after the lease is released; the cycle does not wait for them. */
-  const startCalls = (calls: ReadonlyArray<() => Promise<void>>) => {
+  const startCalls = (rigId: string, calls: ReadonlyArray<() => Promise<void>>) => {
     if (calls.length === 0) return;
     const run = calls.reduce<Promise<void>>((previous, call) => previous.then(call), Promise.resolve());
-    pending.add(run);
+    pending.set(run, rigId);
     void run.finally(() => pending.delete(run));
   };
 
   const executor: SeatPoolExecutor = {
     comeback,
     compensatingStop,
-    async idle() {
-      while (pending.size > 0) await Promise.all([...pending]);
+    async idle(rigId) {
+      if (rigId === undefined) {
+        while (pending.size > 0) await Promise.all([...pending.keys()]);
+        return;
+      }
+      // A restore waits only for the chains already in flight. Later cycles may restart a leftover stop;
+      // following them until the pool is empty would turn an empty or retrying pool into an unbounded wait.
+      await Promise.all([...pending].filter(([, rig]) => rig === rigId).map(([call]) => call));
     },
     async cycle(job) {
       const active = () => deps.jobsRepo.getById(job.jobId)?.state === "active";
@@ -2011,6 +2024,8 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       const toDrain: DrainStep[] = [];
       const restops: Restop[] = [];
       const gone: Restop[] = [];
+      /** `live` agents with no work whose status doesn't prove their session gone: left `live`, keeping their room. */
+      const notConfirmedGone: Array<{ slotNumber: number; session: string }> = [];
 
       /** The block again: a re-apply since the plan (cleared, broken, or with any other value; after `pool: {}`, a block
        *  stored again) ends this cycle's effects, since the plan may no longer hold. The next evaluation plans against the
@@ -2112,11 +2127,15 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               drains.push({ slotNumber: slot.slotNumber, session, phase: "live", outcome: "returned", code: "drain_not_finished" });
             }
           }
-          // Under `drain` (after `pool: {}`, or a block with `drain: true`), a `live` agent positively gone (its latest
-          // session `exited`, or its node confirmed stopped) with no work: the planner never picks it, since only running
-          // agents drain, so it would keep the job from ending. Its slot goes to `draining`, and the checked stop below
-          // confirms the session is absent before the slot is `drained`. An unknown or stale status is not gone.
-          if (spec.drain && deps.drain && !held && !blockChangedNow()) {
+          // A `live` agent with no hold whose session ended outside the pool (it exited, or someone killed it) and that no
+          // restore relaunched, with no work: the planner never picks it, since only running agents drain, so it would
+          // keep its room under `max` (on a `max: 1` pool, the only room) and, under `drain` (after `pool: {}`, or a block
+          // with `drain: true`), keep the job from ending. Gone is its latest session `exited`, or its node confirmed
+          // stopped. Its slot goes to `draining`, and the checked stop below confirms the session is absent before the slot
+          // is `drained`. An unknown or stale status is not gone: the slot stays `live` and keeps its room, and the
+          // evaluation reports it under `notConfirmedGone`. Outside a drain, a latest session stopped on purpose (`rig seat
+          // stop`, as keep-alive reads it) is not gone either: the slot stays `live` and keeps its room, as on main.
+          if (deps.drain && !held && !blockChangedNow()) {
             const current = deps.slots.forModel(modelNodeId);
             const agentsNow = readSeatPoolAgents(deps, current);
             // A held `live` slot is never drained by the pool: only a later change on its node ends its hold.
@@ -2124,9 +2143,13 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               const agent = agentsNow.find((a) => a.slotNumber === slot.slotNumber);
               if (!agent || agent.nodeId === null || agent.sessionName === null || agent.running) continue;
               if (agent.openRows > 0 || agent.heldCount > 0) continue;
-              if (agent.latestSessionStatus !== "exited" && !deps.confirmedStopped(agent.nodeId)) continue;
+              if (agent.latestSessionStatus !== "exited" && !deps.confirmedStopped(agent.nodeId)) {
+                notConfirmedGone.push({ slotNumber: slot.slotNumber, session: agent.sessionName });
+                continue;
+              }
               const sessionId = planSession.get(slot.slotNumber) ?? null;
               if (sessionId === null || latestSession(deps.db, agent.nodeId)?.id !== sessionId) continue;
+              if (!spec.drain && stoppedOnPurpose(deps.db, sessionId)) continue;
               if (!deps.slots.setPhase({ slotId: slot.slotId, from: "live", to: "draining", at: at(), stop: null })) continue;
               gone.push({ slot, nodeId: agent.nodeId, session: agent.sessionName, sessionId });
             }
@@ -2294,12 +2317,26 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
               if (!comebackReady) { comebackNotes.push({ ...note, code: "comeback_not_composed" }); break units; }
               const selection = deps.comeback!.select(rigId, nodeId, logicalId);
               if (selection.chosen === null) {
+                const latest = latestSessionView(deps.db, nodeId);
+                // No snapshot qualifies, but the node's latest session reads ready: the agent runs again, relaunched
+                // outside the pool since its drain. A ready session the drain didn't stop is never this hold's baseline
+                // (nothing later would end that hold): the slot is `live` with no hold and no stop, as when a comeback's
+                // launch finds the agent `alreadyRunning`, and that is the unit's comeback.
+                const drainedSession = deps.slots.stopOutcome(slot.slotId)?.["sessionId"];
+                if (selection.conflict === undefined && latest !== null && latest.id !== drainedSession && readSession(nodeId, latest) === "ready") {
+                  if (deps.slots.setPhase({ slotId: slot.slotId, from: "drained", to: "live", at: at(), stop: null })) {
+                    comebackNotes.push({ ...note, code: "already_running" });
+                    continue units;
+                  }
+                  comebackNotes.push({ ...note, code: "slot_moved_on" });
+                  continue;
+                }
                 // No snapshot qualifies, or the newest usable one recorded conflicting occupants: no call, and the slot
                 // keeps `drained` with the pool's own hold.
                 const hold = selection.conflict !== undefined
                   ? { code: "conflicting_occupants", nodeId, snapshotId: selection.conflict.snapshotId, candidateIds: selection.conflict.candidateIds, read: selection.read, failed: selection.failed }
                   : { code: "no_qualifying_snapshot", nodeId, read: selection.read, failed: selection.failed };
-                const measured = heldSession(nodeId, latestSessionView(deps.db, nodeId), rigEventSeq(deps.db, nodeId));
+                const measured = heldSession(nodeId, latest, rigEventSeq(deps.db, nodeId));
                 comebackNotes.push(deps.slots.holdComeback(slot.slotId, JSON.stringify(hold), measured) ? { ...note, hold } : { ...note, code: "slot_moved_on" });
                 continue;
               }
@@ -2425,7 +2462,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
       }
       // The calls go out after the lease is released, whatever happened after their issue: the comebacks through the
       // executor's own `comeback`, then the new numbers.
-      startCalls([
+      startCalls(rigId, [
         ...toCompensate.map((request) => async () => { await compensatingStopCall(request); }),
         ...(comebackCall ? comebacks.map((request) => () => comebackCall(request)) : []),
         ...issued.map((add) => () => runAdd(modelNodeId, add)),
@@ -2574,6 +2611,11 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
             drains.push(await effects.lifecycle([g.nodeId], async (): Promise<DrainReport> => {
               // Relaunched since the plan read it: someone's seat now, left alone.
               if (latestSession(deps.db, g.nodeId)?.id !== g.sessionId) return { ...step, phase: moveTo(g.slot, "live"), outcome: "left", code: "relaunched" };
+              // Stopped on purpose since the plan read it: left `live`, as the scan leaves such a slot outside a drain. A
+              // `rig seat stop` takes this same lease, so none can follow this read before the checked stop below.
+              if (!spec.drain && stoppedOnPurpose(deps.db, g.sessionId)) {
+                return { ...step, phase: moveTo(g.slot, "live"), outcome: "left", code: "stopped_on_purpose" };
+              }
               const before = keepsGone(g.slot.slotNumber, g.nodeId);
               if (before === "slot_moved_on") return { ...step, phase: phaseNow(g.slot), outcome: "skipped", code: before };
               if (before !== null) {
@@ -2711,6 +2753,7 @@ export function makeSeatPoolExecutor(deps: SeatPoolExecutorDeps): SeatPoolExecut
         ...(failed.length ? { failed } : {}),
         ...(guardErrors.length ? { guardErrors } : {}),
         ...(drains.length ? { drains } : {}),
+        ...(notConfirmedGone.length ? { notConfirmedGone } : {}),
         ...(addNotes && Object.keys(addNotes).length ? { add: addNotes } : {}),
         ...(custody ? { custody } : {}),
       };

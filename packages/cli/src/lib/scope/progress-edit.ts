@@ -155,7 +155,9 @@ export function addProgressRow(
     });
   }
   const newRow = `- [${statusIndicator(opts.status)}] ${text}`;
-  const lines = content.split("\n");
+  // Split on CRLF only for a CRLF document so mixed endings round-trip untouched.
+  const newline = content.includes("\r\n") && !/(?<!\r)\n/.test(content) ? "\r\n" : "\n";
+  const lines = content.split(newline);
   const start = bodyStartIndex(lines);
   const visible = progressLines(lines);
 
@@ -173,7 +175,7 @@ export function addProgressRow(
     const head = lines.slice(0, end);
     const suffix = lines.slice(end);
     const rebuilt = [...head, "", `## ${section}`, "", newRow, "",
-      ...(suffix.some(line => line.trim() !== "") ? suffix : [])].join("\n");
+      ...(suffix.some(line => line.trim() !== "") ? suffix : [])].join(newline);
     return { content: rebuilt, changed: true };
   }
 
@@ -203,7 +205,7 @@ export function addProgressRow(
     if (visible[i]!.trim() !== "") insertAt = i + 1;
   }
   lines.splice(insertAt, 0, newRow);
-  return { content: lines.join("\n"), changed: true };
+  return { content: lines.join(newline), changed: true };
 }
 
 /**

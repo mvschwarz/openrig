@@ -56,11 +56,12 @@ function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCod
 
 function expectRuntimeConfigDisclosure(result: SetupResult): void {
   // Setup leaves cmux configuration alone; only managed runtime disclosures remain.
-  expect(result.runtimeConfig).toHaveLength(9);
+  expect(result.runtimeConfig).toHaveLength(8);
   expect(result.runtimeConfig.find((d) => d.path === "~/.claude/settings.json")).toBeUndefined();
-  // The other writes are disclosed beside the router-line choice: guidance blocks, the collector, plugins, ignore entries.
+  // The other writes are disclosed beside the router-line choice: guidance blocks, plugins, ignore entries.
+  // (The context collector no longer writes into the project: it lives in instance state, #3768.)
   expect(result.runtimeConfig.map((d) => `${d.runtime} ${d.path}`)).toEqual(expect.arrayContaining([
-    "claude-code CLAUDE.md (or CLAUDE.local.md when the rig chooses it)", "codex AGENTS.md", "claude-code .openrig/context-collector.cjs",
+    "claude-code CLAUDE.md (or CLAUDE.local.md when the rig chooses it)", "codex AGENTS.md",
     "codex .codex/plugins/<plugin>", "codex .git/info/exclude",
   ]));
   expect(result.runtimeConfig).toEqual(expect.arrayContaining([
@@ -369,6 +370,19 @@ describe("rig setup", () => {
     // the path must point a fresh operator at the right discovery command.
     expect(out).toContain("rig workflow specs");
     expect(out).not.toContain("rig workflow list");
+  });
+
+  it("puts the openrig plugin offer after the goal's handover and its wait, apart from the questions before it", () => {
+    // Before the daemon, the offer sat beside the start, register and goal questions and was asked together with them.
+    const out = goldenPathNextSteps().join("\n");
+    const daemonIdx = out.indexOf("rig daemon start");
+    const waitIdx = out.indexOf("Right after the handover, start the rigs skill's background wait");
+    const pluginIdx = out.indexOf("offer its openrig plugin as its own question");
+    expect.soft(waitIdx).toBeGreaterThan(daemonIdx);
+    expect.soft(pluginIdx).toBeGreaterThan(waitIdx);
+    expect.soft(out.indexOf("offer this app's openrig plugin")).toBe(-1);
+    expect.soft(out).not.toMatch(/plugin offer is the exception/);
+    expect.soft(installingAgentReminderLines().join(" ")).toMatch(/after step 5's handover and wait, offer the plugin/);
   });
 
   it("ends on the installing agent's path, not the manual one, since an agent can read only setup's end (0.7.26 re-walk)", () => {

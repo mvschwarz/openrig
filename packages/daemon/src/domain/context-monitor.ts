@@ -20,6 +20,7 @@ interface EligibleSession {
   node_id: string;
   session_id: string;
   session_name: string;
+  origin: string | null;
   created_at: string;
   runtime: string | null;
   resume_token: string | null;
@@ -41,7 +42,7 @@ interface EligibleSession {
 }
 
 interface ClaudeContextProvisioner {
-  ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+  ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   checkReady?(binding: NodeBinding, options?: ReadinessOptions): Promise<ReadinessResult>;
 }
 
@@ -256,6 +257,7 @@ export class ContextMonitor {
         n.id as node_id,
         s.id as session_id,
         s.session_name,
+        s.origin,
         s.created_at,
         n.runtime,
         s.resume_token,
@@ -314,12 +316,10 @@ export class ContextMonitor {
       });
     }
 
-    // Only claude-code seats get the Claude context collector provisioned into
-    // their cwd. A runtime:stub seat self-provides its context sidecar, so the
-    // monitor consumes it via readAndNormalize below WITHOUT writing any
-    // Claude-specific collector config into the stub's cwd.
-    if (session.runtime === "claude-code") {
+    // Launched Claude seats receive the collector in launch settings. Only an adopted session needs its cwd updated.
+    if (session.runtime === "claude-code" && session.origin === "claimed") {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId: session.node_id,
         cwd: session.cwd ?? undefined,
         tmuxSession: session.session_name,
       });

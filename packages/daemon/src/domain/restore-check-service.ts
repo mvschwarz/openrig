@@ -516,6 +516,7 @@ export class RestoreCheckService {
         fsOps: { exists: this.deps.exists },
         servicesRecord: input.servicesRecord,
         currentRuntimes: Object.fromEntries(inventory.map((current) => [current.logicalId, current.runtime])),
+        currentRestorePolicies: Object.fromEntries(inventory.map(current => [current.logicalId, current.restorePolicy])),
         currentCodexProfiles: Object.fromEntries(inventory.filter((current) => current.codexConfigProfile !== undefined)
           .map((current) => [current.logicalId, current.codexConfigProfile!])),
         // the shared-conversation report names the seats a restore would resume by their current record, as it names
@@ -1240,8 +1241,8 @@ export class RestoreCheckService {
       };
     }
 
-    // Current Claude activity hooks are selected as a runtime resource and
-    // delivered by ClaudeCodeAdapter: settings in the seat CWD, relay in instance state.
+    // Current Claude activity hooks are selected as a runtime resource. Managed
+    // launches compose them in session settings, with the relay in instance state.
     // Do not require the retired internal control-plane shell hooks on public installs.
     const startup = node.nodeId ? this.deps.getStartupContext(node.nodeId) : null;
     if (startup?.status === "ok" && !startup.projectionEntries.some((entry) => (
@@ -1269,12 +1270,19 @@ export class RestoreCheckService {
           remediationSafe: false,
         };
       }
-      if (!this.deps.exists(relayPath) || !this.deps.exists(settingsPath)) {
+      if (!this.deps.exists(relayPath)) {
         return {
           check: `seat.${session}.hooks`, status: "yellow",
-          evidence: `Claude activity hook delivery is incomplete: expected relay ${relayPath} and settings ${settingsPath}`,
-          remediation: "Relaunch the seat to project its selected Claude activity hooks",
+          evidence: `Claude activity hooks are selected, but the relay is unavailable at ${relayPath}`,
+          remediation: "Relaunch the seat to stage its selected Claude activity relay",
           remediationSafe: false,
+        };
+      }
+      if (!this.deps.exists(settingsPath)) {
+        return {
+          check: `seat.${session}.hooks`, status: "yellow",
+          evidence: "Claude activity hooks are selected for launch and the relay is present. This check has no project-local settings to inspect and has not verified native hook execution.",
+          remediation: "",
         };
       }
       let settings: unknown;
@@ -1307,8 +1315,8 @@ export class RestoreCheckService {
       }
       return {
         check: `seat.${session}.hooks`, status: "yellow",
-        evidence: `Claude activity-hook settings at ${settingsPath} are missing relay entries for: ${missingEvents.join(", ")}`,
-        remediation: "Relaunch the seat to project its selected Claude activity hooks",
+        evidence: `No usable project-local relay entry in ${settingsPath} for ${missingEvents.join(", ")}. This check cannot verify hooks supplied in launch settings.`,
+        remediation: "",
         remediationSafe: false,
       };
     }

@@ -131,6 +131,30 @@ describe("an ordinary start finishes a start that ended pending", () => {
     expect(fs.readdirSync(home).filter((name) => name.includes(".claim-"))).toEqual([]);
   });
 
+  // #4181: the finish describes the reserved child, whose environment its own launcher chose. This start's environment
+  // (a disposable token here) says nothing about that child, so it reaches neither the record nor its labels.
+  it.each([
+    ["the checks that launch recorded", { operator: "absent", terminal: "absent" }, { bearerChecks: { operator: "absent", terminal: "absent" } }],
+    ["no checks for a reservation that recorded none", undefined, {}],
+    ["no checks for a reservation whose value isn't one of the labels", undefined, { bearerChecks: { operator: "on" } }],
+  ] as const)("publishes %s, never this start's own", async (_case, expected, recorded) => {
+    const finisherToken = `finisher-${Math.random().toString(36).slice(2)}-4181`;
+    const saved = process.env.OPENRIG_AUTH_BEARER_TOKEN;
+    process.env.OPENRIG_AUTH_BEARER_TOKEN = finisherToken;
+    try {
+      const f = setup({ lock: header() + childRecord({ db: DB, ...recorded }) });
+      const state = await start(f.deps) as Awaited<ReturnType<typeof startDaemon>>;
+      expect(state.finished).toMatchObject({ publication: "written" });
+      const published = JSON.parse(f.files.get(STATE_FILE)!);
+      expect(published.bearerChecks).toEqual(expected);
+      expect(state.bearerChecks).toEqual(expected);
+      expect(f.files.get(STATE_FILE)).not.toContain(finisherToken);
+    } finally {
+      if (saved === undefined) delete process.env.OPENRIG_AUTH_BEARER_TOKEN;
+      else process.env.OPENRIG_AUTH_BEARER_TOKEN = saved;
+    }
+  });
+
   it("keeps a matching daemon.json written by hand and only retires an older CLI's reservation, once the child holds that database", async () => {
     // The field case: an older CLI's reservation records no database, and the operator published the descriptor by hand.
     const byHand = descriptor();

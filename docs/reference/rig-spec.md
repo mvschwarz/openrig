@@ -719,6 +719,15 @@ pods:
   - Codex passes only a fixed list of variables to the MCP servers it starts, so a Codex seat's MCP server gets the runtime directory only when its entry in `config.toml` names it: `env_vars = ["XDG_RUNTIME_DIR"]`. Codex's hooks and shell commands get it without that, and so do Claude Code's MCP servers and hooks. Pi and OMP agent processes don't get it (see below).
   - It applies at a seat's next launch, restore or handover; a seat that is up keeps the environment it started with.
 - Names starting `OPENRIG_` are reserved for OpenRig and refused. Empty values are refused, because the launch omits empty variables.
+- **`OPENRIG_SEAT_LAUNCH_DIR`, the seat's launch folder.** Set on every Claude Code and Codex seat OpenRig launches, whether or not it selected a plugin.
+  - **Value:** the absolute working directory that launch started the seat in, exactly as given: a `cwd:` resolved against the rig root, `rig up --cwd`, a restore's `--cwd`, or a git worktree's own folder. Never the Git root, a guessed project root or the daemon's directory. Symlinks in it aren't resolved (no realpath), so a tool that compares it with another path should resolve both.
+  - **When it's set:** a fresh launch, a restore, a handover successor and a launch with a permission mode. Each launch sets it again, so a later launch in another folder carries the new one; a seat that is already running gets it at its next launch.
+  - **Who gets it:** the agent process itself, and so its hooks, shell commands and stdio MCP servers. A child that changes directory keeps it.
+  - **What it means:** launch metadata for seat-scoped tools, such as an MCP server that keeps per-seat state. It is not permission to write in that folder, and it is not proof of the current directory. It is not an agent's identity either: several agents can share a launch folder, so key per-agent state on `OPENRIG_SESSION_NAME` and use this value only as the folder.
+  - A Claude seat with a permission mode starts Claude in its saved folder, so its value is that folder; a restore's `--cwd` moves only its terminal.
+  - Codex passes only a fixed list of variables to the MCP servers it starts, so a Codex seat's MCP server gets it only when its `config.toml` entry names it, as for any other variable: `env_vars = ["OPENRIG_SEAT_LAUNCH_DIR", "OPENRIG_SESSION_NAME"]`. Claude Code's MCP servers and Codex's hooks and shell commands get it without that.
+  - A seat launched without an absolute working directory doesn't get it, because tmux then picks the folder. With `terminal.inherit_tmux_environment` on, such a seat can still inherit a copy an earlier launch left in tmux's environment. A folder removed from under a seat can likewise leave tmux in its fallback folder while the variable still names the folder the launch asked for.
+  - `OPENRIG_SEAT_PROJECT_DIR` is different: it is set only for a seat that selected the openrig-core plugin, whose hooks check it before they run (see [the refocus channel](refocus-channel.md)).
 - `rig export` writes the rig and member `env:` back out.
 
 **Where the declared names reach, by runtime.** Declared values are handed to the seat's terminal as tmux environment, so most seats take them as given:
@@ -951,7 +960,8 @@ rig provider account remove budget --provider claude
 - A label is your name for a reference, not proof of the login a running seat uses.
 
 **The plan.** `rig provider assign my-rig --provider claude --account work` prints one row per seat of that provider,
-and changes nothing. The rig is named by its id, or by a name only one rig has: a name two rigs share is refused with
+and changes nothing. Rows are in case-sensitive seat-address order, as are a shared Codex home's peers, with rig id
+breaking ties. Codex homes use the same case-sensitive path order. The rig is named by its id, or by a name only one rig has: a name two rigs share is refused with
 both ids (`rig_ambiguous`), and nothing is done. A switch or restart reaches a seat by its session name, so a seat
 that name doesn't reach alone (another rig with the same name and member has it, or an archived one does) is refused
 with `seat_name_shared`, and no restart command is printed for it. In this run, team-dev and team-qa are running on the default login, and team-review has its own
@@ -1132,7 +1142,7 @@ directory's `CLAUDE.md`, including blocks written by other rigs.
 | `launch_wrapper` | string[] | no | — | Local `pi`, `codex`, `claude-code` and community-harness members; runner presets must declare wrapper support. Literal argument prefix applied to the native executable and its arguments on fresh launch, relaunch, rebuild, resume, fork, restore and handover; `[]` explicitly clears a stored wrapper when re-applying an authored spec, while omitting the key leaves an existing seat's stored choice unchanged. See [Launch wrapper](#launch-wrapper-runtime-pi-and-codex). |
 | `process_limits` | map | no | — | Linux/systemd hosts only, opt-in for this seat, each key on its own. `{ tasks_max: N }` (an integer from 1 to 4194304) and `{ memory_max: <size> }` (an integer number of bytes, or `<n>K`, `M`, `G` or `T`, base 1024; a whole number of MiB up to 2^53 − 2^20 bytes) put the seat's own processes in a systemd user scope of their own with `TasksMax=N` and `MemoryMax=<bytes>`; both keys together share that one scope. The other seats, the daemon and the terminal server stay outside it. Applies to the seat's new launches; a fresh launch the host can't cap is not started, and a recovery goes ahead with a warning. Any other key (a CPU limit) is refused. `{}` clears the stored limits when re-applying an authored spec, a mapping replaces them whole, and omitting the key leaves them unchanged. Valid on terminal members too. See [Process limits](#process-limits-linuxsystemd). |
 | `statusline_throttle` | integer | no | — | Claude members only, opt-in. Runs OpenRig's context collector from the status line at most once every N seconds (1 to 120); `0` clears a stored throttle when re-applying an authored spec, while omitting the key leaves it unchanged. Also settable with `rig seat set-statusline-throttle`. See [Status line throttle](#status-line-throttle-runtime-claude-code). |
-| `pool` | map | no | — | Makes this member the model of a seat pool: `{ max: N, … }`. Stored and validated; it has no runtime effect until the seat pool job is armed. Anything wrong inside the block is an advisory and the block is not used; the spec stays valid. `{}` clears a stored block when re-applying an authored spec, while omitting the key leaves it unchanged. A daemon from 0.7.18 or earlier refuses a spec with this key. See [Seat pool](#seat-pool-pool). |
+| `pool` | map | no | — | Makes this member the model of a seat pool: `{ max: N, … }`. Stored, validated, and acted on by the member's `seat-pool` watchdog job ([Seat pools](seat-pools.md)). Anything wrong inside the block is an advisory and the block is not used; the spec stays valid. `{}` clears a stored block when re-applying an authored spec, while omitting the key leaves it unchanged. A daemon from 0.7.18 or earlier refuses a spec with this key. See [Seat pool](#seat-pool-pool). |
 | `permission_policy` | string | no | — | Member-level permission policy; overrides the rig's. Not valid on terminal members. |
 | `env` | map | no | — | Launch environment for this seat, laid over the rig's `env`. Same rules as the rig-level field. Valid on terminal members too. See "Launch environment" below. |
 | `agent_file` | string | no | — | Claude members only. A Claude agent definition (a `.md` file with `name` in its frontmatter) for this seat. It's copied into the seat's own storage and launched as `--agent openrig:<name>`. A path beside the spec: no `..`, not absolute. |
@@ -1367,6 +1377,12 @@ members:
   `process_limits.memory_max` gets a limit, and only the keys it sets. Without the map, a seat launches exactly as
   before. `tasks_max` and `memory_max` are the only supported keys; any other key, such as a CPU limit, is refused by
   name rather than accepted and ignored.
+- **Host rules on tmux's own scopes:** from 0.7.22, on Linux, a tmux server OpenRig starts has no session bus, so tmux
+  doesn't move its panes into `tmux-spawn-*.scope` units. A systemd drop-in or a monitoring rule that matches
+  `tmux-spawn-*.scope` (a `MemoryMax=` or `CPUQuota=` there, say) therefore matches none of these seats. A seat that
+  launches without `process_limits` or `seat_slice` stays with the terminal server: in `openrig-tmux-<id>.scope` when
+  the daemon runs as a systemd user service, and in the daemon's own cgroup otherwise. To cap a seat, use
+  `process_limits` here; to share the machine between rigs, use `seat_slice: rig`. OpenRig offers no per-seat CPU limit.
 - **The boundary:** The seat's pane command starts in a transient `systemd-run --user --scope` of its own, in
   `openrigseats.slice` (beneath its rig's slice there when the rig sets `seat_slice: rig`), with `TasksMax=N` and/or `MemoryMax=<bytes>` as its only limits (one scope for both). The
   seat's processes leave the terminal server's scope:
@@ -1680,7 +1696,8 @@ members:
       dispatch_guard: [/usr/local/bin/pool-guard, --strict]
 ```
 
-Stored and validated; it has no runtime effect until the seat pool job is armed.
+Stored and validated on the model member's seat; the daemon keeps one `seat-pool` watchdog job for it, which moves the
+model's waiting rows to free pool agents, adds agents and drains idle ones. See [Seat pools](seat-pools.md).
 
 | Field | Type and bounds | Default | Meaning |
 |-------|-----------------|---------|---------|
@@ -1691,7 +1708,7 @@ Stored and validated; it has no runtime effect until the seat pool job is armed.
 | `cooldown_s` | whole number, 0 or more | `60` | The gap between two add or drain steps. |
 | `dispatch_tag` | non-empty string | none: every row to the model | Move only the model's rows that carry this tag. |
 | `cwd_template` | absolute path; only `{rig}` and `{slot}` | none: the model's folder | Each pool agent's working folder, with `{rig}` and `{slot}` filled in. `{slot}` is optional: without it the agents share one folder. |
-| `drain` | `true` or `false` | `false` | Empties the pool. |
+| `drain` | `true` or `false` | `false` | Empties the pool: each agent is drained once it is free and has sat idle `idle_grace_s`. See [Seat pools](seat-pools.md). |
 | `dispatch_guard` | non-empty list of non-empty strings; the first an absolute path | none: no guard | A command, with its own arguments, asked once per planned move; exit 75 vetoes that move. See [Seat pools: the dispatch guard](seat-pools.md#the-dispatch-guard). Never a shell string. |
 
 - **Validation:** whatever is wrong inside the block is an advisory, never a spec error, reported as
@@ -1887,14 +1904,20 @@ later takes them at the next poll; once
 the agent can act again, the ones it kept stop saying that no capable recipient was established.
 Otherwise existing notices keep their destination when the topology changes.
 
-A `delegates_to` edge also decides routing. A seat's stuck-row findings and recovery go to its most
-recently started parent. A person's top-level Slack message in the rig's mapped channel goes to the rig's
-representative, its one delegation root, unless that channel names an `inbound` seat; with no single root it
-goes to Slack's inbound destination. When an added or removed edge changes either, the receipt says what
-moved in `routing`:
-`orchestrator: {seat, from, to}` and `representative: {from, to}`, where `null` is none. The plain output
-prints a `routing:` line for each. A change that moves nothing has no `routing`, and `--plan` doesn't
-preview it.
+A `delegates_to` edge also decides routing. With exactly one delegation parent, a seat's stuck-row
+findings and recovery use that parent's recorded session, or retain the existing fallback if it has
+none. Otherwise they use an eligible `escalates_to` destination or the existing fallback. A finding
+about work the seat has claimed goes to the seat first, and on to that route when the seat can't act
+on it or leaves the task unanswered for 30 minutes by default (see [Edge types: Queue
+escalation](edge-types.md#queue-escalation)). A person's top-level Slack message in the rig's mapped
+channel goes to the rig's representative, its one delegation root, unless that channel names an
+`inbound` seat; with no single root it goes to Slack's inbound destination. When an added or removed
+edge changes either, the receipt says what moved in `routing`: `orchestrator: {seat, from, to}` and
+`representative: {from, to}`. For `orchestrator`, `null` means no recovery owner resolves at that
+moment: the sole parent has no recorded session, or there is no single parent and no eligible
+`escalates_to` destination resolves. The existing fallback is retained. For `representative`, `null`
+means none. The plain output prints a `routing:` line for each. A change that moves nothing has no
+`routing`, and `--plan` doesn't preview it.
 
 Changes are persisted immediately and included in `rig export`. Existing snapshots
 remain unchanged, and restore reads the **selected snapshot's edges**. To restore

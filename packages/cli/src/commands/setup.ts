@@ -259,12 +259,6 @@ const BASE_RUNTIME_CONFIG_DISCLOSURE: RuntimeConfigDisclosure[] = [
   {
     scope: "project",
     runtime: "claude-code",
-    path: ".openrig/context-collector.cjs",
-    purpose: "The context collector script the statusLine runs.",
-  },
-  {
-    scope: "project",
-    runtime: "claude-code",
     path: ".mcp.json",
     purpose: "Merge MCP fragments a team selects.",
   },
@@ -882,6 +876,7 @@ export function goldenPathNextSteps(): string[] {
     "     Right after the handover, start the rigs skill's background wait (step 2), and keep it while the work is open, with the openrig plugin too, so the team's questions wake you",
     "     (--return-route self if this session joined); what the task carries: the rigs skill's \"If the person stays with you\"",
     "     Include any choice the person made that the operator must keep, such as a trust or hook-review prompt they declined",
+    "     Then, unless this app already has it, offer its openrig plugin as its own question: it brings the team's questions into this conversation; the rigs skill's step 2 has its words and activation",
     "     Only if the person chose to answer in the operator pane: rig send it the goal and folder, saying: This is the agent that installed OpenRig. The person will answer in your pane",
     "     Or they type the goal and folder in the operator pane; show where it answers",
     "     Do not implement the person's project yourself. The operator helps them choose and start a team",
@@ -906,8 +901,8 @@ export function goldenPathNextSteps(): string[] {
  * line and the permission menu, because an agent may read only the end of setup's output (`rig setup | tail -40`). */
 export function installingAgentReminderLines(): string[] {
   return [
-    "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one. If your skill tool doesn't",
-    "  list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
+    "  Installing agent: steps 1-5 above, with the rigs skill, are your path, not the manual one; after step 5's handover and wait, offer the plugin.",
+    "  If your skill tool doesn't list rigs (it was added after this session started), read its SKILL.md with your file-read tool and follow it",
   ];
 }
 

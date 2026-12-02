@@ -94,8 +94,21 @@ paths must appear in the output. It starts from the PATH an app starts with on L
 to it; a login shell started from this terminal would also find what this terminal's PATH already has. Use Codex's tool
 shell for this check if it differs from Bash. For `rig`, `rig doctor`'s `rig_login_shell` row below is the same check.
 `rig doctor`, and the end of `rig setup`, check `rig` in your own login shell (the `rig_login_shell` row): that's where
-an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. A warning there gives the line for
-your shell and the `OPENRIG_RIG_BIN` alternative; restart the app after the change.
+an app started outside a terminal, such as Claude Desktop's Code tab, looks it up. When none of `OPENRIG_RIG_BIN`, the
+app's PATH, the project's own install and a login shell finds it, the openrig plugin runs the `rig` OpenRig's daemon
+recorded in OpenRig's home (the one the app uses) when it last started, so starting the daemon
+with the `rig` you installed (`rig daemon start`, after `rig daemon stop` if one is already running) is enough. The app
+reads that home from the environment it starts with (`OPENRIG_HOME`, else `~/.openrig`): if your terminal sets
+`OPENRIG_HOME` and the app doesn't, set the same `OPENRIG_HOME` in the environment the app starts with, so the app and
+the daemon use one home. An install from before this record doesn't write it however often its daemon restarts: update
+that same install where it is, then stop and start its daemon, or use `OPENRIG_RIG_BIN`. For an npm global install (its
+`rig` in a `bin` folder whose parent holds `lib/node_modules/@openrig/cli`), run
+`npm install -g --prefix <that parent folder> @openrig/cli`, so the update replaces that copy instead of adding one
+(`npm prefix -g` prints where npm installs now, which needn't be that folder). For an install in a project's
+`node_modules`, update that project's dependency with its own package manager; for any other install, use its own way
+of updating. A warning there gives the daemon step, the line for your
+shell and the `OPENRIG_RIG_BIN` alternative. Then reconnect the plugin's server where the app has `/mcp` (openrig,
+Reconnect): Claude Code doesn't retry a plugin server that failed to start for about 15 minutes, even after a restart.
 
 On a Mac with Apple silicon, use Node.js 22 (see the [compatibility
 history](../releases/v0.5.15.md#known-compatibility-limitation)). On a Mac where
@@ -198,15 +211,15 @@ agent doing the setup. These use this release's tag:
 
 ```sh
 # Claude Code
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent claude-code
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs" --skill rigs --agent claude-code
 
 # Codex
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent codex
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs" --skill rigs --agent codex
 # OMP (Oh My Pi): the pi target installs to .agents/skills, which OMP reads
-npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.25/skills/rigs" --skill rigs --agent pi
+npx skills add "https://github.com/mvschwarz/openrig/tree/v0.7.26/skills/rigs" --skill rigs --agent pi
 ```
 
-**OMP:** this pin installs the shared skill only. The `v0.7.25` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
+**OMP:** this pin installs the shared skill only. The `v0.7.26` skill includes OMP attachment guidance (`rig attach --self … --runtime omp`),
 but complete setup from OMP has not been verified. OMP isn't a kernel provider; Claude Code or Codex must still be
 signed in. To invoke the skill in OMP, type `/skill:rigs`; if OMP was already open when you installed it, type
 `/reload-plugins` first.
@@ -232,11 +245,11 @@ You can also read [`skills/rigs/SKILL.md`](../../skills/rigs/SKILL.md) directly.
 script will do and changes nothing:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.25/scripts/install.sh | sh -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.26/scripts/install.sh | sh -s -- --dry-run
 ```
 
 The same command without `--dry-run`,
-`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.25/scripts/install.sh | sh`, installs the
+`curl -fsSL https://raw.githubusercontent.com/mvschwarz/openrig/v0.7.26/scripts/install.sh | sh`, installs the
 latest published `@openrig/cli` with `npm install -g`, runs the Node.js and SQLite check if the installed checker is
 present (otherwise it reports the check skipped), then runs `rig setup --dry-run` and `rig setup`. `rig setup` checks both Claude Code and
 Codex and may install a missing one, as described below. A failed step prints
@@ -1173,11 +1186,27 @@ daemon is ready and leaves it detached. These are the facts a supervisor needs.
   A daemon it starts while the supervised one is down holds the port, so the
   supervisor's next start exits 69 (below). Restart through the supervisor:
   `systemctl --user restart openrig-daemon`, or
-  `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`.
+  `launchctl kickstart -k gui/$(id -u)/local.openrig.daemon`. A daemon started
+  any other way (`rig daemon start` in a terminal, or `rig up`, `rig start` or
+  `rig context` starting one) gets that shell's environment, bearer tokens
+  included, not the unit's. `rig daemon status` says which bearer checks the
+  running daemon started with.
 - **Give the daemon its environment in the unit.** As the entry, it reads
   `OPENRIG_HOME`, `OPENRIG_PORT` (default 7433) and `OPENRIG_DB` (default
   `$OPENRIG_HOME/openrig.sqlite`) from its environment, not `daemon.port` or
-  `db.path` from the config file, so set them when yours differ. A supervisor
+  `db.path` from the config file, so set them when yours differ. Set
+  `OPENRIG_AUTH_BEARER_TOKEN` and `OPENRIG_TERMINAL_BEARER_TOKEN` there too when
+  you use them ([Bearer tokens](daemon-http-clients.md#bearer-tokens)), for
+  example in a file the unit's `EnvironmentFile=` names, or in the launchd job's
+  `EnvironmentVariables`. systemd reads an environment file at each start, so a
+  restart picks up an edit to it. A change to the unit itself, such as a new
+  `EnvironmentFile=` line, needs `systemctl --user daemon-reload` before the
+  restart. launchd reads the plist only when it loads the job, and
+  `launchctl kickstart -k` restarts the job it already loaded, so after editing
+  the plist reload the job instead:
+  `launchctl bootout gui/$(id -u)/local.openrig.daemon`, then
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.openrig.daemon.plist`
+  (the sample's `RunAtLoad` starts it). A supervisor
   starts it with a minimal `PATH`. Give it one with `node`, `tmux`, `rig` and
   your agents' CLIs, since seats start from the daemon's environment and `rig`
   runs with the `node` it finds there. For a global npm install, `rig` is in

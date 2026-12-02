@@ -54,7 +54,7 @@ interface SelfAttachServiceDeps {
   tmuxServer?: { socketPath?: string; mode: "inherit" | "isolated" };
   transcriptStore?: TranscriptStore;
   claudeContextProvisioner?: {
-    ensureContextCollector(binding: { cwd?: string | null; tmuxSession?: string | null }): void;
+    ensureContextCollector(binding: { nodeId?: string; cwd?: string | null; tmuxSession?: string | null }): void;
   };
   // OPR.0.4.3.28 B3 — the daemon's resolved activity url+token, echoed into the
   // self-attach RESPONSE env so the caller's shell (and any agent it starts)
@@ -210,7 +210,7 @@ export class SelfAttachService {
 
     try {
       const result = attachTx();
-      this.maybeProvisionContextCollector(opts.runtime, opts.cwd, result.sessionName, result.attachmentType);
+      this.maybeProvisionContextCollector(result.nodeId, opts.runtime, opts.cwd, result.sessionName, result.attachmentType);
       await this.maybeStartTranscriptCapture(rig.rig.name, result.sessionName, result.attachmentType);
       this.eventBus.notifySubscribers(result.event);
       return this.toSuccess(result.nodeId, result.logicalId, result.sessionId, result.sessionName, result.attachmentType, runtime);
@@ -273,7 +273,7 @@ export class SelfAttachService {
     cwd?: string | null,
   ): Promise<SelfAttachResult> {
     try {
-      this.maybeProvisionContextCollector(runtime, cwd, result.sessionName, result.attachmentType);
+      this.maybeProvisionContextCollector(result.nodeId, runtime, cwd, result.sessionName, result.attachmentType);
       await this.maybeStartTranscriptCapture(rigName, result.sessionName, result.attachmentType);
       this.eventBus.notifySubscribers(result.event);
       return this.toSuccess(result.nodeId, result.logicalId, result.sessionId, result.sessionName, result.attachmentType, runtime);
@@ -367,6 +367,7 @@ export class SelfAttachService {
   }
 
   private maybeProvisionContextCollector(
+    nodeId: string,
     runtime: string | null | undefined,
     cwd: string | null | undefined,
     sessionName: string,
@@ -375,6 +376,7 @@ export class SelfAttachService {
     if (attachmentType !== "tmux" || runtime !== "claude-code") return;
     try {
       this.claudeContextProvisioner?.ensureContextCollector({
+        nodeId,
         cwd: cwd ?? undefined,
         tmuxSession: sessionName,
       });

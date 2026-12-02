@@ -54,21 +54,38 @@ new chat in the same process (after `/clear`) still gets the earlier chat's task
   - **Not yet: Codex through the MCP server.** Codex may not give the server the session id the key comes from, so its
     handovers get no key and nothing wakes for them. In Codex, hand work over with `rig queue create --return-route auto`
     in the shell.
+  - **Not covered: Claude Desktop's own OpenRig entry, in its Code tab.** Claude Desktop starts the servers in its
+    `claude_desktop_config.json` in the Code tab as well as its chat, from the app itself. So if you added OpenRig there
+    for Desktop's chat, a Code tab chat has two OpenRig servers, that one and the plugin's. Desktop's can't name the
+    chat, so work handed over through it gets no key, and its questions come in only when your agent checks. When
+    Desktop's config has an OpenRig server, the hooks name both servers' tools to your agent on a chat's first prompt,
+    so it hands work over through the plugin's.
 - **What the hooks do:** they read only the addresses recorded under your chat's key, from OpenRig's own record, and
   check them for new tasks every 15 seconds: in Claude Code for up to two hours after each turn, in Codex while the
   session lasts. In Claude Code, a chat with no such address stops after its first read. In both, a read that fails (OpenRig
   restarting, say) is tried again after a longer wait each time, up to five minutes. In Claude Code, a new task wakes your agent between turns, not in the middle of one. In Codex, the
   hooks queue the task for the chat with `codex queue`, which starts a turn when the chat is idle. Each task names its
-  sender as OpenRig recorded it, so your agent can see it's from the team it handed work to.
+  sender as OpenRig recorded it, so your agent can see it's from the team it handed work to. On a chat's first prompt,
+  the Claude Code hooks also read Claude Desktop's `claude_desktop_config.json`, once, and keep only the names of its
+  entries that run `rig mcp serve`; no command, argument or environment value is kept or shown.
+- **After a Codex server restart:** in a chat that handed work to a team, resuming with the plugin enabled starts
+  its wake again, keeping tasks already shown.
 - **What they don't do:** they type nothing into any terminal, and they change nothing in OpenRig: they run `node` and
-  `rig`. A chat that never handed work over this way has nothing to read, and they do nothing in OpenRig's own seats.
+  `rig`. A chat that never handed work over this way has nothing to read beyond that one read, and they do nothing in OpenRig's own seats.
 - **Which `rig`:** the hooks, and in Claude Code the MCP server, run the file `OPENRIG_RIG_BIN` names, else `rig` on your
   PATH, else the project's own `node_modules/.bin/rig` (in Claude Code, the session's project; in Codex, the session's
-  folder), else the first `rig` on a login shell's PATH, run with that PATH. So an OpenRig installed inside one project is
-  found only in sessions started there, and one installed after the app started is found once your login profile
-  (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash, not only `~/.zshrc` or `~/.bashrc`) puts its
-  folder on PATH. `rig doctor`'s `rig_login_shell` row checks the `OPENRIG_RIG_BIN` and login-shell steps as this terminal sees them, not
-  the app's own environment or a project's `node_modules/.bin`, and gives the line to add. With no `rig`, the hooks say once in a chat that the team's questions won't come in by themselves: once for the plugin's install, not in every
+  folder), else the first `rig` on a login shell's PATH, run with that PATH, else, only when none of those finds one, the
+  `rig` OpenRig's home records, for sessions that use that same home. An app reads the home from the environment it
+  starts with, so if your terminal sets `OPENRIG_HOME` and the app doesn't, set the same `OPENRIG_HOME` there too. Each
+  time OpenRig's daemon starts, it writes the command that runs its own `rig` (its `node`, then the CLI's file) to
+  `activity-endpoint.json` in OpenRig's home (`OPENRIG_HOME`, else `~/.openrig`), and the record stays when the daemon
+  stops. So an OpenRig installed inside one project is found only in sessions started there until its daemon has started
+  (the record then names it for every session), one installed after the app started is found once your login profile (`~/.zprofile` for zsh, `~/.bash_profile` or `~/.profile` for bash, not only
+  `~/.zshrc` or `~/.bashrc`) puts its folder on PATH, and one in a folder no PATH has is found once its daemon has started
+  (`rig daemon start` from a terminal where `rig` works). `rig doctor`'s `rig_login_shell` row checks the `OPENRIG_RIG_BIN`,
+  login-shell and record steps as this terminal sees them, not the app's own environment or a project's
+  `node_modules/.bin`, and gives the line to add. In Codex, the plugin's MCP server runs `rig` from Codex's PATH, so the
+  record helps its hooks only. With no `rig`, the hooks say once in a chat that the team's questions won't come in by themselves: once for the plugin's install, not in every
   session, and again only after a `rig` was found and then lost. Claude Code logs the MCP server's one line saying why it
   didn't start. The hooks themselves start with the `node` on the app's PATH, or the file `OPENRIG_NODE` names: set it
   in the environment the app starts with when `node` isn't on that PATH (a `node` from nvm, say).

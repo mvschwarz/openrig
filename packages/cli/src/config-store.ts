@@ -213,6 +213,10 @@ export interface RiggedConfig {
   transport: {
     verifyInputBox: boolean;
     localUserGuard: boolean;
+    retryEnabled: boolean;
+    retryBaseMs: number;
+    retryCapMs: number;
+    retryAttempts: number;
     // Whether an ordinary send or work notice reaches a seat whose prompt holds a person's draft (default deliver; refuse opts out).
     draftDelivery: "refuse" | "deliver";
   };
@@ -419,6 +423,10 @@ const DEFAULTS = {
   transport: {
     verifyInputBox: false,
     localUserGuard: false,
+    retryEnabled: true,
+    retryBaseMs: 1_000,
+    retryCapMs: 30_000,
+    retryAttempts: 6,
     draftDelivery: "deliver",
   },
   // Slice 22 — typed decisions OFF, no consumers, shipped templates only.
@@ -597,6 +605,10 @@ export const VALID_KEYS = [
   "usage.pi_openrouter_charge",
   "transport.verify_input_box",
   "transport.local_user_guard",
+  "transport.retry_enabled",
+  "transport.retry_base_ms",
+  "transport.retry_cap_ms",
+  "transport.retry_attempts",
   "transport.draft_delivery",
   // Slice 22 — typed decisions (OpenRouter + Jev), off by default; lockstep with the daemon twin.
   "decisions.enabled",
@@ -744,6 +756,10 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "usage.pi_cost_facts": { primary: "OPENRIG_USAGE_PI_COST_FACTS" },
   "usage.pi_openrouter_charge": { primary: "OPENRIG_USAGE_PI_OPENROUTER_CHARGE" },
   "transport.local_user_guard": { primary: "OPENRIG_TRANSPORT_LOCAL_USER_GUARD" },
+  "transport.retry_enabled": { primary: "OPENRIG_TRANSPORT_RETRY_ENABLED" },
+  "transport.retry_base_ms": { primary: "OPENRIG_TRANSPORT_RETRY_BASE_MS" },
+  "transport.retry_cap_ms": { primary: "OPENRIG_TRANSPORT_RETRY_CAP_MS" },
+  "transport.retry_attempts": { primary: "OPENRIG_TRANSPORT_RETRY_ATTEMPTS" },
   "transport.verify_input_box": { primary: "OPENRIG_TRANSPORT_VERIFY_INPUT_BOX" },
   "transport.draft_delivery": { primary: "OPENRIG_TRANSPORT_DRAFT_DELIVERY" },
   "decisions.enabled": { primary: "OPENRIG_DECISIONS_ENABLED" },
@@ -867,6 +883,10 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "usage.pi_cost_facts": ["usage", "piCostFacts"],
   "usage.pi_openrouter_charge": ["usage", "piOpenRouterCharge"],
   "transport.local_user_guard": ["transport", "localUserGuard"],
+  "transport.retry_enabled": ["transport", "retryEnabled"],
+  "transport.retry_base_ms": ["transport", "retryBaseMs"],
+  "transport.retry_cap_ms": ["transport", "retryCapMs"],
+  "transport.retry_attempts": ["transport", "retryAttempts"],
   "transport.verify_input_box": ["transport", "verifyInputBox"],
   "transport.draft_delivery": ["transport", "draftDelivery"],
   "decisions.enabled": ["decisions", "enabled"],
@@ -1099,7 +1119,18 @@ function percentageConstraint(key: string) {
   };
 }
 
+function retryInteger(max: number) {
+  return (raw: string, value: string | number | boolean) => {
+    if (!/^\d+$/.test(raw.trim()) || typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > max) {
+      throw new Error(`Expected an integer between 1 and ${max}.`);
+    }
+  };
+}
+
 const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | number | boolean) => void>> = {
+  "transport.retry_base_ms": retryInteger(120_000),
+  "transport.retry_cap_ms": retryInteger(120_000),
+  "transport.retry_attempts": retryInteger(20),
   "terminal.tmux_server": (raw) => {
     if (raw !== "inherit" && raw !== "isolated") {
       throw new Error(`Invalid value for terminal.tmux_server: must be "inherit" or "isolated", got "${raw}"`);
@@ -1608,11 +1639,7 @@ export class ConfigStore {
         piCostFacts: v("usage.pi_cost_facts") as boolean,
         piOpenRouterCharge: v("usage.pi_openrouter_charge") as boolean,
       },
-      transport: {
-        localUserGuard: v("transport.local_user_guard") as boolean,
-        verifyInputBox: v("transport.verify_input_box") as boolean,
-        draftDelivery: v("transport.draft_delivery") as "refuse" | "deliver",
-      },
+      transport: this.resolveTransport(fileConfig),
       decisions: {
         enabled: v("decisions.enabled") as boolean,
         consumers: v("decisions.consumers") as string,
@@ -1647,6 +1674,21 @@ export class ConfigStore {
       stream: {
         intake: v("stream.intake") as string,
       },
+    };
+  }
+
+  resolveTransport(fileConfig = this.readConfigFile()): RiggedConfig["transport"] {
+    const v = (key: ValidKey) => this.resolveOne(key, fileConfig, DEFAULT_WORKSPACE_ROOT).value;
+    return {
+      localUserGuard: v("transport.local_user_guard") === true,
+      verifyInputBox: v("transport.verify_input_box") === true,
+      draftDelivery: v("transport.draft_delivery") === "deliver" ? "deliver" : "refuse",
+      // #4169 review: the daemon accepts boolean or "true"/"false" strings for this key;
+      // normalize here so a file-written string doesn't read as truthy-enabled.
+      retryEnabled: v("transport.retry_enabled") === true || v("transport.retry_enabled") === "true",
+      retryBaseMs: Number(v("transport.retry_base_ms")),
+      retryCapMs: Number(v("transport.retry_cap_ms")),
+      retryAttempts: Number(v("transport.retry_attempts")),
     };
   }
 

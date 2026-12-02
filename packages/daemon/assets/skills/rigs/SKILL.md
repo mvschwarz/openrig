@@ -11,7 +11,7 @@ working on what the person wants, and shows how to work with that team from here
 
 **Read this file through now, before you act.** It's short: the principles first, then the four steps. Each step names
 the file in `references/` that holds its cases; open that file when you reach the step. If a read comes back shortened,
-read the rest in parts (`sed -n '1,150p' SKILL.md`, then `'151,300p'`).
+read the rest in parts (`sed -n '1,150p' SKILL.md`, then `'151,$p'`).
 
 **If this skill reached you as a file, not through your skill tool,** that's expected when you added it to a session
 that was already running: Claude Code doesn't list a skills folder created after the session started until the person
@@ -24,17 +24,17 @@ if the person asks. Give what they want built to OpenRig's operator (step 2) ins
 
 **The journey, in order** (each step is below; these are the ones that get skipped):
 1. Install and set up OpenRig (step 1).
-2. Offer the openrig plugin as its own question once the install worked, and wait for the answer (step 1): not as a
-   step in a plan they approve. On a clear yes, run the install yourself. In Claude Code it isn't active until they type
-   `/reload-plugins`, so ask for that next. In Codex, ask the offer in your reply and end your turn: not with a question
-   tool, and not as the approval of an install command.
-3. Start OpenRig. If no one is registered, offer to register the person before the handoff (step 2).
-4. Hand the goal to the operator with a return route (step 2).
-5. Right after the handover, start the background wait in step 2, and start it again each time it ends, once you've
+2. Start OpenRig. If no one is registered, offer to register the person before the handoff (step 2).
+3. Hand the goal to the operator with a return route (step 2).
+4. Right after the handover, start the background wait in step 2, and start it again each time it ends, once you've
    handled what it brought, for as long as work you handed over is open. Keep it with the plugin too: its hooks check
    only for two hours after each Claude Code turn, and a setting can turn them off. Without the plugin or a running
    wait, nothing tells you the team asked: its questions wait until the person asks you. Don't say you'll notice the
    team's next task unless one of them is on.
+5. Then offer the openrig plugin as its own question, unless this app already has it (step 2): not as a step in a plan
+   they approve. In Claude Code, a yes is one command they type here, which installs it and makes it active. In Codex,
+   ask the offer in your reply and end your turn: not with a question tool, and not as the approval of an install
+   command.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3).
 
 ## The principles
@@ -80,23 +80,18 @@ has the cases.
 ## 1. Install OpenRig, if it isn't installed
 
 - **Check first:** `rig --version`. If it prints a version, run `rig doctor`; when its `rig_login_shell` row warns, give
-  the person its Fix. Then go to the openrig plugin below.
+  the person its Fix. Then go to step 2.
 - **What it needs:** macOS or Linux, Node.js 22 or 24, tmux, and Claude Code or Codex signed in. Check only what's
   missing: `node --version`, `tmux -V`, `claude auth status` or `codex login status`.
 - **Install:** `npm install -g @openrig/cli`, then `rig setup --providers codex` (or `claude`, or `both`: the harness
   the person uses). Say first what setup does: it can install tmux or the harness, installs Herdr for the OpenRig view
   unless they decline it (`--no-herdr`), and adds an OpenRig block to `~/.tmux.conf`. It doesn't start the daemon.
+  Leave the openrig plugin out of that list: it's offered after the handover, as a message of its own (step 2).
   Then `rig doctor`, and carry any missing login into the handoff. Read setup's whole output, not just its end: step 2
   here is the path to follow, and setup's manual path has no return route. A global prefix npm can't write to, nvm, a
   check that fails falsely in a sandbox: [references/install-and-plugin.md](references/install-and-plugin.md).
-- **Then offer the openrig plugin for this app, as its own question, once the install has worked,** unless this app
-  already has it: no other choice in that message, and in Codex a plain question in your reply, not a question tool or
-  an install approval. Wait for the answer. On a clear yes, run the install yourself; in Claude Code it does nothing
-  here until the person types `/reload-plugins`, so ask for that next, as its own short request. Before you make the
-  offer, open [references/install-and-plugin.md](references/install-and-plugin.md): it has the offer's words, each
-  app's commands, how to check it's active, and the one second offer.
-- **Then go on to step 2:** say it's installed and ask what they want worked on, and in which repository. A plain
-  "install OpenRig" includes this. Stop here only if they say not to start a team.
+- **Then go on to step 2:** say it's installed and ask what they want worked on, and in which
+  repository. A plain "install OpenRig" includes this. Stop here only if they say not to start a team.
 - **If something fails:** `rig context get help` is the help guide for the installed version. If `rig` itself won't
   run, use https://www.openrig.dev/help/agents. Getting started: https://openrig.dev/docs/getting-started
 
@@ -106,8 +101,9 @@ A seat's startup text points an installing agent here. [references/installing-fo
 adds what this step does not spell out (starting the daemon and kernel, what counts as ready and as finished) and relays the same
 commands; if the two ever differ, this step is right.
 
-- **Start OpenRig:** `rig daemon status`, and `rig daemon start` if it isn't running. `rig preflight` and `rig doctor`
-  don't start it. Starting it also starts OpenRig's own team, the kernel, whose operator sets up the person's team.
+- **Start OpenRig:** `rig daemon status`, and `rig daemon start` if it isn't running. If a supervisor (systemd, launchd)
+  runs it, restart it there instead: `rig daemon start` gives it this shell's environment, bearer tokens included.
+  `rig preflight` and `rig doctor` don't start it. Starting it also starts OpenRig's own team, the kernel, whose operator sets up the person's team.
   Keep it. Then check who answers OpenRig's questions ("Before the first send" below; the details are in references/joining-and-people.md) before you hand over
   the goal: if no one is registered, make that offer, whether or not the start's output named it, and register only
   on the person's yes.
@@ -196,21 +192,25 @@ commands; if the two ever differ, this step is right.
     > later prompt, even one like it, is a new question to me. Check the effect, and never send again while it's
     > unknown. To give this work to another seat, hand this item itself on (`rig queue handoff <this id> --to <seat>`), so
     > my return address goes with it, and don't close it as a duplicate of a new item. If you hand this item on or give
-    > this work to another seat, copy this paragraph into the new item. Commit only as an author the person gave you,
+    > this work to another seat, copy this paragraph into the new item. A new item you create for part of this work keeps
+    > my return address by itself: leave `--return-route` off rather than naming yourself. If you're also working on
+    > another conversation's task, name mine instead (`--return-route <my return address>`). Either way its seat hands
+    > its result back to you, and the goal's result is the one that comes to me. Commit only as an author the person gave you,
     > one they approved when you proposed it, or the one the repository already has (`git config user.name` and
     > `user.email`); if there's none, ask me, and never choose one without their say. When you finish, send the
     > result, with what the latest review found, as a task to my return address:
     > `rig queue create --destination <that address> --summary "<the result in a line>" --body-file <file>`. Then
     > close this item with the result, and any file in its evidence ref. A close by itself doesn't reach the person,
-    > and the task does.
-
-    Before that, if you haven't offered the openrig plugin in this conversation yet (step 1; for example because
-    OpenRig was already installed), offer it now as step 1 says: it's still its first offer.
+    > and the task does. If another seat gave you this item for part of its work, don't send me a task or close it: hand
+    > it back to that seat with your result (`rig queue handoff <this id> --to <that seat>`), and it sends me the goal's
+    > result.
 
     Then run
     `rig queue create --destination <canonicalSessionName> --return-route auto --summary "<the goal in a sentence>" --body-file <file> --verify`
     (if this session joined, `--return-route self` with your `OPENRIG_SESSION_NAME` in front). It prints
-    `Return route: <address>`: that's your address from now on. The goal's handoffs carry it. Bring a seat's prompt in
+    `Return route: <address>`: that's your address from now on. The goal's handoffs carry it, and so do the tasks its
+    seats create for their parts. So brief only the seat you hand the goal to, and not another seat yourself with
+    `rig send`: a message carries no return route, so that seat's prompts couldn't reach you. Bring a seat's prompt in
     this work to this address as a task; it may still not reach you by itself, so check the seats when the person is
     waiting. Tell the person the task ID it prints, and keep the goal, your address and that ID: they're how you find
     this work again. If the outcome is unknown, repeat the same command with
@@ -226,11 +226,52 @@ commands; if the two ever differ, this step is right.
         until OPENRIG_SESSION_NAME='<address>' rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done
 
     When it ends, claim each pending task at once (claiming isn't answering), handle it (below), then start the wait
-    again. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
+    again. Tell the person the team's results will come back here by themselves only while a wait is running in an app
+    that wakes you when it ends, or while the plugin is active here (in Claude Code, for two hours after each turn; an
+    older Codex, such as 0.162.1, holds them until the person's next message). Otherwise say what's true, such as that
+    you'll check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
+  - **Then offer the openrig plugin, as its own question,** unless this app already has it: right after you've
+    started the wait and told the person what happens next, in a message of its own with no other choice in it. Never
+    make it an item in a list of things to approve: in a list it reads as one more approval, and the person can't weigh
+    what it adds. In Codex, ask it as a plain question in your reply and end your turn, not with a question tool or as
+    the approval of an install command. Their answer doesn't hold up the work: the goal is already with the team, and
+    the wait keeps running either way. If they chose the operator's pane or to talk later, nothing was handed over
+    here: make this offer when they first hand work over through you, not with a task made up to reach it. Tell the
+    person in plain words:
+    - **What it adds:** when I hand the team work, its questions come into this conversation without you telling me to
+      check. The plugin's hooks do this; they read only OpenRig's own record for this conversation.
+    - **What it doesn't do:** it types into no terminal and grants no authority: it only brings the question, and
+      answering stays yours.
+    - **Without it:** the team's questions reach you only when I check for them, when you next message me or while I'm
+      waiting in the background. With it, they arrive here on their own, even when I'm not checking (in Claude Code, for
+      two hours after each turn here; an older Codex, such as 0.162.1, holds them until your next message).
+    - **It's your choice.** It comes with a skill for working with the team (and in Claude Code, OpenRig's MCP tools),
+      for every session of this app on this computer, or in Claude Code wherever they choose to install it; a session
+      that hands the team no work gives the hooks nothing to read.
+
+    On a yes, in their own words, help them make it active here. In Claude Code 2.1.275 or later, that's one command
+    they type in this conversation: `/plugin install openrig --marketplace <the plugin's folder>`, written out in full,
+    from the OpenRig whose `rig` you're using (its `rig doctor` names it; not `npm root -g`).
+    Claude Code's own screens ask them to confirm it and where to install it, and its last line says whether it's
+    active or what to do next, such as typing `/reload-plugins`. Ask them to send any message after it, then check what
+    loaded: an active plugin isn't yet a question from the team arriving. In an older Claude Code, when you can't tell
+    its version, after that command answers with an error, with a space in the folder's path or in an app without
+    `/plugin`, you install it from your shell (say which way you're using), and it's active only after they type
+    `/reload-plugins`, so ask for that as its own short request. In Codex, its hooks run here only after the person
+    exits, resumes this conversation (`codex resume <its id>`), trusts them when Codex asks and sends any message. When
+    the hooks can't find this install's `rig` or its home by themselves (OpenRig inside the project with its own home
+    folder, say), give them the full command, not the short one Codex prints on exit. Tell the person whether it's
+    active. On no, install nothing, and offer it once more only after the team's first question you bring them
+    (below). [references/install-and-plugin.md](references/install-and-plugin.md) has each app's commands, what
+    Claude Code's screens ask and how to check it's active: open it before the offer.
   - **When a question arrives at your address,** read it in full (`rig queue show <id> --full`), show the person the
     whole question in the team's words, and record only what they tell you, a condition included: claim it, then
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
-    with their words in single quotes and each `'` in them written as `'\''`. Never answer a question task with
+    with their words in single quotes and each `'` in them written as `'\''`. If they said no to the openrig plugin
+    once and this is the team's first question you bring them (not a prompt from OpenRig itself or the operator), make
+    the plugin's second offer once their answer is recorded, in one line of your next reply, so a "yes" can't answer both:
+    the plugin would have brought this here by itself (in Claude Code, within two hours of a turn here; in an older
+    Codex, such as 0.162.1, at their next message), and the choice is still theirs. Never answer a question task with
     `rig send`, never answer for them, and start the wait again before you end your turn. A prompt the operator or a seat
     sent you, or one from OpenRig itself (`daemon@kernel`), and a question only on the operator's screen:
     [references/staying-with-the-person.md](references/staying-with-the-person.md).

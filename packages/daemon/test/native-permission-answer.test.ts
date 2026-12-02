@@ -6,7 +6,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +28,7 @@ import { MissionControlWriteContract } from "../src/domain/mission-control/missi
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 import { activityRoutes } from "../src/routes/activity.js";
+import { queueRoutes } from "../src/routes/queue.js";
 import { StreamStore } from "../src/domain/stream-store.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { createStuckSweepStatus, runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
@@ -92,6 +96,7 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
   });
   app.route("/api/activity", activityRoutes);
   app.route("/api/mission-control", missionControlRoutes());
+  app.route("/api/queue", queueRoutes());
 
   const generation = () => sessions.currentOccupantTenure(node.id)!.generationUuid;
   const json = async (response: Response) => ({ status: response.status, body: await response.json() as Record<string, unknown> });
@@ -142,12 +147,15 @@ function fixture(options: { owner?: string | null; people?: string[]; decider?: 
     await new Promise((resolve) => setTimeout(resolve, 5));
     return item.qitemId;
   };
+  /** A seat's `rig queue create`, through the queue's create route as that seat. */
+  const createAs = (sender: string, body: Record<string, unknown>) => post("/api/queue/create", { nudge: false, ...body },
+    { "Content-Type": "application/json", "X-OpenRig-Session": sender });
   const notes = (qitemId: string) => queueRepo.listTransitions(qitemId).map((t) => t.transitionNote ?? "");
   const asks = () => queueRepo.list({ limit: 100 }).filter((row) => row.tags?.includes("runner-permission"));
   const rowsTo = (destination: string) => (db.prepare("SELECT COUNT(*) AS n FROM queue_items WHERE destination_session = ?").get(destination) as { n: number }).n;
   const permits = () => stream.list({ hintTag: "runner-permission-permit", limit: 100 });
   return { db, app, node, queueRepo, generation, submit, submitRunner, read, readWaiting, withdraw, taken, answer, act, decide, batch, routedWork,
-    notes, asks, rowsTo, permits, relaunch: () => occupy("handover") };
+    createAs, notes, asks, rowsTo, permits, relaunch: () => occupy("handover") };
 }
 
 const askIdOf = (submitted: { body: Record<string, unknown> }) => String(submitted.body.askId);
@@ -421,6 +429,40 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.body).toContain("Never decide without their answer");
   });
 
+  // Slice 03: a person who already told their agent how to handle actions like this one isn't asked again for each prompt
+  // (in a 0.7.26 first-user session, four "stop asking" requests were followed by 13, 10, 6 and 1 prompts), and "stop asking" is read for what
+  // they mean: routine work they've allowed, a lasting setting (from the next launch), or pausing the work.
+  it("lets a standing instruction that covers the action decide it, and says what each meaning of 'stop asking' leads to", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    expect(ask.body).toContain("Ask your person, showing them the action above, unless they've already told you how to handle actions like it.");
+    expect(ask.body).toContain("If their earlier words clearly cover it, decide it under them without asking again (`--option allow`, or `--option deny` if their words say no)");
+    expect(ask.body).toContain(`--person-said='<their earlier words, exactly>'\`, and tell them what you decided. If they don't clearly cover it, ask.`);
+    expect(ask.body).toContain("Never decide without their answer or a standing instruction of theirs that covers this action.");
+    expect(ask.body).toContain("which applies at the seat's next managed launch or resume, not to this prompt, and needs their explicit choice; never restart a seat for it");
+    expect(ask.body).toContain("or pausing or stopping the work (do that, rather than muting the prompts)");
+  });
+
+  // The person's words reach the decision as data. In double quotes, a backtick or $( in them would run as a command before
+  // rig records them, so the ask says so before its first command, and the quoting it names keeps them literal in a real shell.
+  it("tells the agent to pass the person's words without shell interpretation, before any command it shows", async () => {
+    const f = fixture({ people: [] });
+    await f.routedWork();
+    const ask = f.queueRepo.getById(askIdOf(await f.submit()))!;
+    const rule = "**Their words go to OpenRig as data, never through the shell.** The openrig plugin's `rig_seat_decide_permission` tool takes them as they are.";
+    expect(ask.body).toContain(rule);
+    expect(ask.body).toContain("keep their words and your reason in single quotes, as below, and write each `'` inside them as `'\\''`.");
+    expect(ask.body.indexOf(rule)).toBeLessThan(ask.body.indexOf("--relay --person-said"));
+    expect(ask.body).not.toMatch(/--(person-said|reason) "/);
+    const words = "don't ask about `echo ran` or $(echo ran), and Bob's \"tests\" are fine";
+    const quoted = `'${words.split("'").join("'\\''")}'`;
+    expect(execFileSync("sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" })).toBe(words);
+    // The = form keeps the words attached to their option as one argument, whatever they begin with.
+    expect(ask.body).toContain("--relay --person-said='<their exact words>'");
+    expect(execFileSync("sh", ["-c", `printf '%s' --person-said='-n don'\\''t stop'`], { encoding: "utf8" })).toBe("--person-said=-n don't stop");
+  });
+
   // Root's F1: the conversation's agent relays its person's yes or no, which OpenRig didn't get from them. The answer takes
   // effect as before; the record says who relayed it and that it's unconfirmed, never the person's own answer.
   it("records a relayed yes or no as relayed by the conversation's agent, unconfirmed, and the hook's deny carries the words it reports", async () => {
@@ -451,6 +493,31 @@ describe("the person's own conversation, through the return route of the work th
     expect(ask.tags).toContain("permission-asked:return-route");
     expect(ask.body).toContain(`your conversation handed ${SEAT} the work it's running (${running}), and this address is that work's return route; `
       + "it holds open work from 2 conversations, and this one's is in progress");
+  });
+
+  // 0.7.26 C4 run2: the builder gave out the review as a new row naming its own address as the route, so all six of the
+  // reviewer's prompts were asked of the builder, a seat that never answered them. Given out without a route, the review
+  // keeps the goal's, and the reviewer's prompt asks the person's conversation. A seat naming itself keeps that choice,
+  // which may be the person's, and its create says whose route it isn't.
+  it("asks the person's conversation for a reviewer's prompt in work the builder gave out, unless the builder named itself", async () => {
+    const person = fixture({ owner: null });
+    const goal = await person.queueRepo.create({ sourceSession: ROUTE, destinationSession: DECIDER, body: "Build it, then have it reviewed",
+      returnRoute: ROUTE, returnRouteBasis: "issued", nudge: false });
+    person.queueRepo.update({ qitemId: goal.qitemId, actorSession: DECIDER, state: "in-progress" });
+    const review = await person.createAs(DECIDER, { destinationSession: SEAT, body: "Review the diff" });
+    expect(review.body).toMatchObject({ returnRoute: ROUTE, returnRouteBasis: "inherited" });
+    const asked = await person.submit();
+    expect(asked.body).toMatchObject({ ok: true, askedOf: ROUTE });
+    expect(person.queueRepo.getById(askIdOf(asked))!.tags).toContain("permission-asked:return-route");
+
+    const builder = fixture({ owner: null });
+    const held = await builder.queueRepo.create({ sourceSession: ROUTE, destinationSession: DECIDER, body: "Build it, then have it reviewed",
+      returnRoute: ROUTE, returnRouteBasis: "issued", nudge: false });
+    builder.queueRepo.update({ qitemId: held.qitemId, actorSession: DECIDER, state: "in-progress" });
+    const named = await builder.createAs(DECIDER, { destinationSession: SEAT, body: "Review the diff", returnRoute: DECIDER });
+    expect(named.body).toMatchObject({ returnRoute: DECIDER, returnRouteBasis: "named" });
+    expect(named.body.advisories).toContainEqual(expect.objectContaining({ code: "return_route_own_address" }));
+    expect((await builder.submit()).body).toMatchObject({ ok: true, askedOf: DECIDER });
   });
 
   it("takes the work in progress over newer work it hasn't started, else the newest open work", async () => {
@@ -1061,6 +1128,122 @@ describe("the real hook process against the real routes", () => {
     expect(hookLog(child.pid!)).toContain(failure === "refused" ? "the submit was refused (503)" : "the daemon didn't answer the submit");
   });
 
+  async function lostSubmit(f: ReturnType<typeof fixture>, loss: "drop" | "timeout" | "held-drop" | "absent" | "read-drop" | "read-500") {
+    let stored!: (id: string | null) => void, reading!: (path: string) => void, release!: () => void;
+    const persisted = new Promise<string | null>(resolve => { stored = resolve; });
+    const probe = new Promise<string>(resolve => { reading = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let submits = 0, withdrawals = 0;
+    // Existing interrupted-transport fixture pattern: run the real route, then destroy only its response's socket.
+    const server = createServer(async (request, response) => {
+      try {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(request.headers)) {
+          if (value !== undefined) headers.set(key, Array.isArray(value) ? value.join(", ") : value);
+        }
+        const path = new URL(request.url!, "http://localhost").pathname;
+        const submit = request.method === "POST" && path === "/api/activity/permission-requests";
+        if (submit) submits++;
+        if (submit && loss === "absent") { request.socket.destroy(); stored(null); return; }
+        if (path.endsWith("/withdraw")) withdrawals++;
+        if (request.method === "GET" && (loss === "read-drop" || loss === "read-500")) {
+          reading(request.url!);
+          if (loss === "read-drop") request.socket.destroy();
+          else { response.writeHead(500, { "content-type": "application/json" }); response.end(JSON.stringify({ ok: false })); }
+          return;
+        }
+        const answer = await f.app.fetch(new Request(`http://localhost${request.url}`, {
+          method: request.method, headers, ...(request.method === "GET" ? {} : { body: Buffer.concat(chunks).toString("utf8") }),
+        }));
+        if (submit) {
+          const id = (await answer.clone().json()).askId as string;
+          if (loss === "held-drop") { stored(id); await gate; }
+          if (loss !== "timeout") request.socket.destroy();
+          stored(id);
+          return; // timeout mode leaves the committed response unwritten until the hook's existing submit timeout.
+        }
+        if (request.method === "GET") reading(request.url!);
+        response.writeHead(answer.status, Object.fromEntries(answer.headers));
+        response.end(Buffer.from(await answer.arrayBuffer()));
+      } catch (error) { if (!response.destroyed) { response.writeHead(500); response.end(String(error)); } }
+    });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    cleanups.push(() => { release(); server.closeAllConnections(); return new Promise<void>(done => server.close(() => done())); });
+    return { port: (server.address() as AddressInfo).port, persisted, probe, release, submits: () => submits, withdrawals: () => withdrawals };
+  }
+
+  it.each(["drop", "timeout"] as const)("lost-response: an ended terminal prompt withdraws its committed ask after a %s", async loss => {
+    const f = fixture(), wire = await lostSubmit(f, loss);
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    expect(askId).toBeTruthy();
+    const probe = await Promise.race([wire.probe, run.then(() => null)]);
+    if (probe) expect(new URL(probe, "http://localhost").pathname).toBe(`/api/activity/permission-requests/${askId}`);
+    child.kill("SIGTERM");
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
+  });
+
+  it("lost-response: a terminal end during submit withdraws even when that response is then dropped", async () => {
+    const f = fixture(), wire = await lostSubmit(f, "held-drop");
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { wire.release(); if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    child.kill("SIGTERM");
+    await stoppedOrRecorded(child);
+    wire.release();
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "answered_in_terminal" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
+  });
+
+  it("lost-response: the person's answer still reaches the live hook after its submit reply is lost", async () => {
+    const f = fixture(), wire = await lostSubmit(f, "drop");
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    await Promise.race([wire.probe, run]);
+    await f.answer(askId!, { optionId: "allow" });
+    const result = await run;
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } }));
+    expect((await f.read(askId!)).body).toMatchObject({ native: { taken: true } });
+    expect(wire.submits()).toBe(1);
+  });
+
+  it.each(["read-drop", "read-500"] as const)("confirm-withdraw: settles a committed ask when its confirming GET gets %s", async loss => {
+    const f = fixture(), wire = await lostSubmit(f, loss);
+    let child!: ReturnType<typeof spawn>;
+    const run = runHook(f, wire.port, {}, started => { child = started; });
+    cleanups.push(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
+    const askId = await wire.persisted;
+    expect(askId).toBeTruthy();
+    await wire.probe;
+    expect(await run).toEqual({ stdout: "", code: 0 });
+    expect((await f.read(askId!)).body).toMatchObject({ state: "withdrawn", native: { why: "exited" } });
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(1);
+  });
+
+  it("lost-response: an unreceived submit with no stored ask exits without creating or deciding anything", async () => {
+    const f = fixture(), wire = await lostSubmit(f, "absent");
+    const started = Date.now();
+    expect(await runHook(f, wire.port, {})).toEqual({ stdout: "", code: 0 });
+    expect(Date.now() - started).toBeLessThan(7500);
+    expect(f.asks()).toHaveLength(0);
+    expect(wire.submits()).toBe(1);
+    expect(wire.withdrawals()).toBe(0);
+  });
+
   it("withdraws its ask when the Claude Code that started it is gone without ending it", async () => {
     const f = fixture();
     const port = await served(f);
@@ -1213,8 +1396,11 @@ describe("routed recovery prompt context", () => {
     f.db.prepare("UPDATE queue_items SET claimed_at = ?, ts_created = ? WHERE qitem_id = ?").run(past, before, original.qitemId);
     f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'claimed'").run(past, original.qitemId);
     f.db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = ? AND transition_note = 'created'").run(before, original.qitemId);
+    // A claim's finding goes to its owner first; an owner that can't act (here, confirmed missing) sends it to the
+    // orchestrator at once, so the recovery is SEAT's.
     const result = await runStuckSweep({ db: f.db, queueRepo: f.queueRepo, status: createStuckSweepStatus(),
       resolveOrchestrator: () => SEAT, resolveRecoveryAgentSeat: () => null, resolveOperatorSeat: () => null,
+      sessionConfirmedMissing: (session: string) => session === "reviewer@perm-rig",
       isRegisteredHost: () => false, unclaimedAgeMinutes: 60, log: () => {} });
     expect(result.outcome, result.error).toBe("findings");
     const finding = result.findings.find(row => row.qitemId === original.qitemId && row.action === "created");

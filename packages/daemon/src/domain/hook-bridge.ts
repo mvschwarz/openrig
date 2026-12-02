@@ -1,6 +1,6 @@
 // Slice 13: delivery to an opted-in Claude seat through its launch-owned hook bridge. The seat's launch adds a
-// SessionStart and a Stop hook with `asyncRewake` that each run one waiter for the seat, and a quick UserPromptSubmit
-// marker. A waiter arms with the daemon, polls for the seat's queued messages, writes them to the hook's output and
+// SessionStart, a Stop and a StopFailure hook with `asyncRewake` that each run one waiter for the seat, and a quick
+// UserPromptSubmit marker. A waiter arms with the daemon, polls for the seat's queued messages, writes them to the hook's output and
 // exits 2, which wakes Claude with them in its context at a turn boundary. OpenRig never types into the composer or a
 // dialog on this path.
 //
@@ -9,7 +9,8 @@
 // again that the seat is still opted in, that a row was queued for the arm's own occupant, and that the guard doesn't hold
 // it now; a row the bridge can't deliver goes to typed delivery, where the guard decides. A waiter's ack records that it
 // handed the message to Claude's hook, not that Claude read or acted on it. A seat whose bridge has no live arm (never
-// armed, expired, its waiter gone, or a turn past its bound) gets today's typed delivery, with a warning.
+// armed, expired, its waiter gone, or a turn past its bound) gets today's typed delivery, with a warning; a person's
+// turn its waiter expired during still waits for its Stop or StopFailure, within the turn bound.
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
@@ -177,16 +178,21 @@ export class HookBridge {
     return this.preference(nodeId)!;
   }
 
-  /** Whether this Claude launch adds the bridge's hooks: the seat opted in, and its Claude is one with `asyncRewake`
-   *  (HOOK_BRIDGE_MIN_CLAUDE or later). Otherwise the launch is unchanged and delivery stays typed; the status says why. */
-  async launchWanted(nodeId: string, executable = "claude"): Promise<boolean> {
-    this.launchNotes.delete(nodeId);
-    if (this.preference(nodeId)?.desired !== true) return false;
+  async claudeVersionFor(executable = "claude"): Promise<string | null> {
     const key = `${executable}\0${(this.deps.stamp ?? executableStamp)(executable) ?? ""}`;
     if (!this.versions.has(key)) this.versions.set(key, Promise.resolve((this.deps.version ?? claudeVersion)(executable)).catch(() => null));
     const version = await this.versions.get(key)!;
     // An unreadable version (a timed-out probe under load, say) is read again at the next launch.
     if (version === null) this.versions.delete(key);
+    return version;
+  }
+
+  /** Whether this Claude launch adds the bridge's hooks: the seat opted in, and its Claude is one with `asyncRewake`
+   *  (HOOK_BRIDGE_MIN_CLAUDE or later). Otherwise the launch is unchanged and delivery stays typed; the status says why. */
+  async launchWanted(nodeId: string, executable = "claude"): Promise<boolean> {
+    this.launchNotes.delete(nodeId);
+    if (this.preference(nodeId)?.desired !== true) return false;
+    const version = await this.claudeVersionFor(executable);
     if (version && atLeast(version, HOOK_BRIDGE_MIN_CLAUDE)) return true;
     this.launchNotes.set(nodeId, version
       ? `Claude Code ${version} is older than ${HOOK_BRIDGE_MIN_CLAUDE}, the first with the bridge's asyncRewake hooks: launched without them, delivery stays typed.`
@@ -201,14 +207,29 @@ export class HookBridge {
   }
 
   /** Whether the bridge can take a message now: a waiter polled within the bound and its seat is idle or its turn is
-   *  within the turn bound; or no waiter polls and the seat is in a turn the bridge waits on, within the turn bound. */
+   *  within the turn bound; or no waiter polls and the seat is in a turn the bridge waits on, within the turn bound: its
+   *  own wake's turn, one running when the daemon restarted, or a person's turn its armed waiter expired during. */
   live(nodeId: string): boolean {
     const seat = this.seats.get(nodeId);
     if (!seat) return false;
     const now = this.now();
     const turnWithinBound = now - seat.turnSince < HOOK_BRIDGE_TURN_BOUND_MS;
     if (seat.arm && now - seat.arm.lastPollAt < HOOK_BRIDGE_LIVE_BOUND_MS && (seat.turn === "idle" || turnWithinBound)) return true;
-    return (seat.turn === "woken" || seat.turn === "unknown") && turnWithinBound;
+    if ((seat.turn === "woken" || seat.turn === "unknown") && turnWithinBound) return true;
+    // A person's turn UserPromptSubmit recorded on an opted-in seat isn't handed to typing when the waiter that was armed
+    // for it expires mid-turn: the turn's Stop (or StopFailure) arms a new waiter, which delivers at the boundary (#3270).
+    // The bound still counts from the turn's start, so with neither the fallback types at the bound. `expiredAt` is set only while no
+    // waiter has armed since the expiry; a turn that began after it, or in the same millisecond (which can't be ordered),
+    // or an idle seat's expiry, is typed as before.
+    return turnWithinBound && this.expiredUserTurnDeadline(nodeId) !== null;
+  }
+
+  /** The original deadline of an opted-in user turn whose armed waiter expired. */
+  private expiredUserTurnDeadline(nodeId: string): number | null {
+    const seat = this.seats.get(nodeId);
+    if (!seat || seat.turn !== "user" || seat.expiredAt === null || seat.turnSince >= seat.expiredAt) return null;
+    const pref = this.preference(nodeId);
+    return pref?.desired === true && pref.armedGeneration !== null ? seat.turnSince + HOOK_BRIDGE_TURN_BOUND_MS : null;
   }
 
   /** Why the bridge can't take a message now, for the fallback's warning. */
@@ -336,6 +357,7 @@ export class HookBridge {
     for (const { node_id: nodeId } of rows) {
       const generation = this.preference(nodeId)?.armedGeneration ?? null;
       const live = this.live(nodeId);
+      const turnDeadline = live ? null : this.expiredUserTurnDeadline(nodeId);
       const ids: string[] = [];
       let reason: string | null = null;
       for (const row of this.current(nodeId)) {
@@ -343,7 +365,9 @@ export class HookBridge {
         // notice) passes it, in its own order, as on the typed path.
         if (this.drainHolds(row)) continue;
         const why = this.undeliverable(nodeId, row, generation);
-        const stale = !live && this.now() - Date.parse(row.queuedAt) >= HOOK_BRIDGE_LIVE_BOUND_MS;
+        // A message admitted just before this turn's deadline must not add another live-bound wait after it.
+        const stale = !live && ((turnDeadline !== null && this.now() >= turnDeadline)
+          || this.now() - Date.parse(row.queuedAt) >= HOOK_BRIDGE_LIVE_BOUND_MS);
         if (!why && !stale) break; // keep send order: what's behind a deliverable row waits with it
         ids.push(row.outboxId);
         reason ??= why ?? this.unavailable(nodeId);
@@ -390,14 +414,15 @@ export class HookBridge {
 
   // -- The waiter's side --------------------------------------------------------------------------------------------
 
-  /** A waiter arms at a turn boundary (SessionStart or Stop) or re-arms after the daemon restarted. A newer arm replaces
+  /** A waiter arms at a turn boundary (SessionStart, Stop, or StopFailure, which Claude Code sends instead of Stop when
+   *  an API error ends the turn) or re-arms after the daemon restarted. A newer arm replaces
    *  the seat's previous one, whose waiter is told it was superseded at its next poll. A re-arm can't say whether a turn
    *  is running, so the turn reads unknown from then: within the turn bound. */
   arm(input: { nodeId: string; sessionName: string; generation: string | null; hookEvent: string; armId?: string }): { armId: string } {
     const armId = input.armId ?? `arm-${randomUUID()}`;
     const now = this.now();
     const seat = this.seat(input.nodeId);
-    const boundary = input.hookEvent === "SessionStart" || input.hookEvent === "Stop";
+    const boundary = input.hookEvent === "SessionStart" || input.hookEvent === "Stop" || input.hookEvent === "StopFailure";
     seat.arm = { armId, generation: input.generation, hookEvent: input.hookEvent, armedAt: now, lastPollAt: now };
     seat.turn = boundary ? "idle" : "unknown";
     seat.turnSince = now;
@@ -409,8 +434,8 @@ export class HookBridge {
     return { armId };
   }
 
-  /** A person submitted a prompt: a turn is running, so the bridge holds messages until the turn's Stop re-arms (or the
-   *  turn bound passes). Claude Code also reports the input a wake delivered as a prompt (2.1.322): that first one after a
+  /** A person submitted a prompt: a turn is running, so the bridge holds messages until the turn's Stop or StopFailure
+   *  re-arms (or the turn bound passes). Claude Code also reports the input a wake delivered as a prompt (2.1.322): that first one after a
    *  hand-over is the woken turn itself, which stays woken, so messages still wait for its end (#3270 round 9). */
   turnStarted(nodeId: string): void {
     const seat = this.seat(nodeId);

@@ -4,21 +4,22 @@ A member with a `pool` block in its rig spec is the model of a seat pool: extra 
 `<member>-s<n>`. The block itself is described in [Rig spec: Seat pool](rig-spec.md#seat-pool-pool). This page
 describes the watchdog job that acts on it.
 
-## Status: the job is not armed yet
+## Status: the job is armed
 
-The daemon accepts `seat-pool` as a watchdog policy and has the code that registers the job, but nothing calls that
-code yet, and the watchdog engine does not run the policy:
+The daemon arms the `seat-pool` job when its pool executor has both the comeback and the compensating stop (the stop
+of an attempt that settles running after `rig down`), as every daemon that ships this page has:
 
-- launching a rig, re-applying a spec and starting the daemon register no `seat-pool` job;
-- a `seat-pool` job registered by hand (`rig watchdog register --policy seat-pool`) is marked `terminal` with
-  `unknown_policy:seat-pool` at its first evaluation, and that evaluation is recorded in the job's history; it does
-  not read the pool or touch its agents.
+- launching a rig, re-applying a spec and starting the daemon ensure the job of each model member;
+- the watchdog engine runs the policy, and a `seat-pool` job registered by hand (`rig watchdog register --policy
+  seat-pool`) is evaluated by it and counts as the job of the model its spec names.
 
-The job is armed by a later change. Until then a `pool` block is stored and validated, and nothing else happens.
+Without either of the two, no `seat-pool` job is registered: launch and re-apply return the warning
+`<pod>.<member>: seat pool not armed: <comeback | compensating stop> missing`, and daemon start logs
+`[seat-pool] seat pool not armed: … missing; no seat-pool job registered` when some member has a `pool` block.
 
 ## The job
 
-Once armed, the daemon keeps one `seat-pool` job for each model member with a usable `pool` block:
+The daemon keeps one `seat-pool` job for each model member with a usable `pool` block:
 
 - **Target:** the model member's canonical session (`<pod>-<member>@<rig>`), with no generation, registered by
   `daemon@kernel`. The member's other canonical session names in the same rig count as the same target.
@@ -27,24 +28,39 @@ Once armed, the daemon keeps one `seat-pool` job for each model member with a us
   replacement job finds the same agents.
 - **Interval:** 60 seconds.
 
-Each time the daemon ensures the job (on launch, on re-apply and at daemon start, once armed):
+Each time the daemon ensures the job (on launch, on re-apply and at daemon start):
 
 | The model's job | What happens |
 | --- | --- |
 | `active` | It gets the current block and keeps running. |
 | `stopped` | It gets the current block and stays stopped. The daemon never restarts a job an operator stopped. |
 | `terminal`, or none | One new job is registered. |
-| More than one `active` or `stopped`, or a row in an unknown state | Nothing is registered or retired, and the state is reported; at daemon start, as a warning that names the node and the job ids. |
+| More than one `active` or `stopped` | On launch and re-apply, nothing is registered or retired, and the launch warning names the job ids. At daemon start, one is kept (a `stopped` job wins and stays stopped; otherwise the newest `active` one) and the others are marked `terminal`, with a warning that names them all. |
+| A row in an unknown state | Nothing is registered or retired, and the state is reported: on launch and re-apply in a launch warning, at daemon start as a warning that names the job ids. |
+
+A job counts as the model's when its spec's `context.model_node_id` names the model node, under any target, which is
+how the job itself finds its model; a job registered by hand under another of the member's canonical names is the same
+model's job. A job whose model node is gone, is in an archived rig, or whose spec names none, is taken over through
+the member's canonical names, so a model deleted and created again under the same name gets its job back, now acting on
+the new node; so does a rig launched again from its spec after it stopped (`rig up <spec>` archives the stopped rig and
+creates new nodes). A job of another model in a rig that is not archived is never taken over: when it holds the member's
+own canonical session, or a name that also holds a job of this member, nothing is registered for the member, and the
+launch warning (or, at daemon start, the log) names that job and its model. Daemon start ensures the jobs of models in
+rigs that are not archived only.
 
 A member with no `pool` block never gets a job. A stored block that can't be read leaves the job as it is. At daemon
-start each model is ensured on its own, so one that fails is reported and the others still are.
+start each model is ensured on its own, so one that fails is reported and the others still are. A launch whose ensure
+fails still succeeds, with the failure as a launch warning; the next re-apply or daemon start ensures the job again.
+`rig add`, `rig grow` or `rig expand` with a member that has a `pool` block doesn't ensure its job, and neither do
+`rig import --materialize-only` nor the first start of a materialized member; the next re-apply or daemon start does.
 
 Stopping a `seat-pool` job (`rig watchdog stop`) is allowed while the pool has agents. The agents stay as plain
-members of the rig.
+members of the rig. A `rig watchdog register` of the same target doesn't replace a stopped `seat-pool` job: it adds a
+second row, which the next launch or re-apply reports and daemon start retires, as the stopped job wins.
 
 ## What the job does each time it runs
 
-Once armed, each evaluation of the job reads the pool afresh: the model's stored block, its slot rows, each pool
+Each evaluation of the job reads the pool afresh: the model's stored block, its slot rows, each pool
 agent's latest session, its activity, its open rows and its held messages, and the rows waiting for the model.
 It then moves waiting rows to free agents, and either adds agents or drains the free agents above what it wants (one
 plan never asks for both; an earlier drain's unconfirmed stop can still be tried again alongside an add). Under
@@ -178,7 +194,10 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
   - with no qualifying snapshot, nothing is launched and the slot stays `drained` with the reuse hold
     `no_qualifying_snapshot`, the node id, how many snapshots were read and the condition (1: restore-usable, 2: holds
     the node, 3: one active occupant) each one failed. The add then tries the next eligible slot, or a new number
-    unless an add that settled `not_running` holds new numbers (see *Adding agents*);
+    unless an add that settled `not_running` holds new numbers (see *Adding agents*). A drained slot whose node
+    already runs a ready session, another than the one the pool's drain stopped, when its comeback finds no
+    qualifying snapshot comes back `live` with no hold and no stop (`already_running`), and that counts as
+    one add (see *Adding agents*);
   - a newer capture that passes conditions 1 and 2 and whose own occupant map recorded two or more live occupants for
     the node (candidates whose captured sessions were running) stops the search for that slot: no older snapshot is
     picked over it, nothing is launched, and the slot stays `drained` with the reuse hold `conflicting_occupants`,
@@ -245,11 +264,45 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
   - every evaluation reports a slot's reuse hold with the slot;
   - a held `live` slot takes room under `max` like any agent: when held `live` agents take all the room under `max`,
     the pool adds nothing and moves no row until a later change on one of them ends its hold.
+- **A `live` agent whose session ended outside the pool.**
+  - *What is drained.* In any pool, draining or not, a `live` agent with no reuse hold and no work (no open row, no held
+    message) whose latest session ended without the pool stopping it (it `exited`, or someone killed it and its node's
+    executor is confirmed stopped), not stopped on purpose unless the pool is draining (see below), and that no restore
+    relaunched, gives its room back. Under the model's custody lease its slot goes to `draining`; then, under the
+    agent's lifecycle lease, the checked stop for the session the evaluation read, with no capture, confirms it. The
+    result is reported under `stop.result` as for a drain: `absent` when tmux confirms the session gone (a confirmed
+    absence, not a stop; the pool does not say what ended it), or `stopped` when the stop succeeded. Either leaves the
+    slot `drained` and eligible, with no hold: it no longer takes room under `max` (on a `max: 1` pool, the only room),
+    the pool can bring it back or add another agent within `max`, and the change counts as a drain step for
+    `cooldown_s`, so the pool's next comeback or new number waits for that cooldown (on main, with room left under
+    `max`, the evaluation that found the agent gone already took a new number). That drain captures nothing, so when no
+    snapshot qualifies for a comeback of the slot, and the agent wasn't relaunched since (its node's latest session is
+    the one the drain stopped, or doesn't read ready), the slot is held `no_qualifying_snapshot`, and like any comeback
+    hold it holds no new number. An agent that keeps exiting after a successful start can therefore keep creating nodes:
+    `cooldown_s` paces that growth, but nothing bounds it over the pool's lifetime. With a qualifying snapshot, the same
+    agent is brought back after each cooldown instead, with no new node. A later change on its node ends the hold (see
+    *A held slot and a later change*); `rig up` keeps a drained pool agent down, so that change is someone relaunching
+    the agent by hand or removing its node.
+  - *What keeps its room.* The slot stays `live` and keeps its room under `max`, and nothing is stopped, when a row or a
+    held message reaches the agent, when it is relaunched or its recorded status is back to running before the stop,
+    when its status doesn't prove the session gone (for example `unknown`, or a session still starting; each evaluation
+    reports such a slot and its session under `notConfirmedGone`), or, outside a drain (`drain: true` or `pool: {}`),
+    when its latest session is marked stopped on purpose, as on main. `rig seat stop` and `rig down` mark it, and so do
+    the pool's own stops, so a compensating stop that a daemon exit cut off before the pool recorded it, followed by a
+    `rig up` that didn't relaunch the node, also leaves the slot `live`. The gone drain's own stop of an agent whose
+    tmux session was still there, cut off the same way, also leaves it `live`. A pool stop that fails before any effect
+    (nothing was detached or killed) puts its request back, even on a session that had already `exited`, so the next
+    evaluation tries again. A held `live` slot is not read this way: only a later change on its node ends its hold (see
+    *A held slot and a later change*).
+  - *How to keep an agent down.* Stop it with `rig seat stop`: outside a drain its slot stays `live`, and the pool
+    neither drains nor relaunches it (an agent relaunched by hand on a `drained` slot can still be brought back by that
+    slot's comeback). An agent that exits on its own is drained and can be brought back or replaced; to keep the pool
+    from doing so, stop the job or lower `max` so no room is left for it (a lower `min` keeps it down only while demand
+    stays below it).
 - **After `pool: {}`.** Clearing the block on re-apply leaves the job running: it drains the free agents with the
   block it was last ensured with (`context.pool`), leaves busy agents `live` until they are free, and ends
-  (`terminal`) once every agent is `drained` and the block is still absent. A `live` agent positively gone (its latest
-  session `exited`, or its node confirmed stopped) with no work is drained by the checked stop for its recorded session,
-  with no capture; an unknown or stale status is not gone.
+  (`terminal`) once every agent is `drained` and the block is still absent. A `live` agent whose session ended outside
+  the pool is drained as in any pool, above; an unknown or stale status is not gone.
 - **Holds.** The whole pool is held, and nothing is moved, drained, added or brought back, while:
   - the job is not `active` (stopped by an operator, or ended);
   - the stored block can't be read (the notes carry an advisory; nothing is removed);
@@ -326,6 +379,13 @@ attempt settles running and the rig's latest `rig.stopped` is newer than what th
 - an attempt no process runs any more (its call cut off by a daemon restart) is read again only while the pool is not
   held, so it is never stopped this way: while the down's hold stands it stays as it is, and once a `rig up` completes
   that `rig up` ends the reason to stop it.
+
+A `rig up` run straight after `rig down` waits for the pool's attempts already in flight to settle, including their
+compensating stops, before restore takes the lifecycle leases. It does not wait for later attempts or an empty pool.
+The wait does not turn an uncertain stop into a confirmed absence: an `unconfirmed` stop, an attempt reported
+`own_session_unknown`, an attempt whose result is unknown, or one no process runs any more after a daemon restart
+can leave restore refused with `rig_not_stopped`.
+Inspect the reported stop result; another `rig down` can stop a remaining session before `rig up`.
 
 The slot reports the stop under `stop`, with `cause: rig_down` and the `seq` of that `rig.stopped`; the stop's result
 is never an `attempt.status`. The attempt is reported `running`, as any attempt that ran (a comeback with the

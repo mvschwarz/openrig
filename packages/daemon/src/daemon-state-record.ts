@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createServer } from "node:net";
+import type { BearerChecks } from "./middleware/auth-bearer-token.js";
 
 /** daemon.json, as `rig daemon start` writes it for a child it verified ready (the CLI's DaemonState). `rig status`,
  *  `rig daemon stop`, crash-cart and the database-conflict check read it. A daemon a supervisor runs as the entry
@@ -12,6 +13,8 @@ export interface DaemonStateRecord {
   db: string;
   startedAt: string;
   pidNamespace?: string;
+  /** What each bearer check had when the daemon started, never a token (#4181). Absent on records older versions wrote. */
+  bearerChecks?: BearerChecks;
 }
 
 /** Whether something already listens on host:port: a bind closed at once, as `rig daemon start` checks before it

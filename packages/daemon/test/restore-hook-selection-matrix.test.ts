@@ -1,3 +1,4 @@
+import { replaceFile } from "../src/adapters/replace-file.js";
 import { it, expect, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -96,7 +97,8 @@ it.each(cases)("contained resume matrix %j", async scenario => {
       getPaneCommand: async () => "claude", capturePaneContent: async () => "", listSessions: async () => [], listWindows: async () => [], listPanes: async () => [] } as any;
     const collector = path.join(root, "collector.cjs"); fs.writeFileSync(collector, "// inert fixture\n");
     const adapter = new ClaudeCodeAdapter({ tmux, listProcesses: async () => [], stateDir, collectorAssetPath: collector, activityRelayPath: path.join(shipped,"hooks/scripts/activity-relay.cjs"), claudeHooksManifestPath: path.join(shipped,"hooks/claude.json"), fsOps: {
-      exists: fs.existsSync, readFile: f => fs.readFileSync(f,"utf8"), writeFile: (f,s) => fs.writeFileSync(f,s), mkdirp: f => { fs.mkdirSync(f,{recursive:true}); }, copyFile: fs.copyFileSync, statMode: f => fs.statSync(f).mode, chmod: fs.chmodSync, homedir: path.join(root,"home"),
+      regularFileSize: (p: string) => { try { const st = fs.lstatSync(p); return st.isFile() ? st.size : null; } catch { return null; } },
+      exists: fs.existsSync, readFile: f => fs.readFileSync(f,"utf8"), writeFile: (f,s) => fs.writeFileSync(f,s), mkdirp: f => { fs.mkdirSync(f,{recursive:true}); }, copyFile: replaceFile, statMode: f => fs.statSync(f).mode, chmod: fs.chmodSync, homedir: path.join(root,"home"),
     } });
     vi.spyOn(adapter, "checkReady").mockResolvedValue({ ready: true });
     const launch = vi.spyOn(adapter, "launchHarness").mockImplementation(async (_b, opts) => ({ ok: true, resumeToken: opts.resumeToken, resumeType: "claude_id" }));

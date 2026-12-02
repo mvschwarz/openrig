@@ -13,6 +13,8 @@ export interface NodeBinding extends Binding {
   /** In-place Claude continuation only: executable observed before the old process exits. */
   claudeExecutable?: string;
   claudeLaunch?: import("./claude-continuation-launch.js").ClaudeContinuationLaunch;
+  /** Resolved startup selection for the launch, when it can differ from the saved seat. */
+  claudeActivitySelected?: boolean;
   model?: string;
   effort?: string;
   /** Claude-only, session-scoped Advisor model. */
@@ -162,8 +164,9 @@ export type HarnessLaunchResult = {
     /** Launch notes for the person, such as a community harness whose launch identity is unavailable. */
     warnings?: string[];
     launchedProcess?: import("./native-process-lineage.js").ClaudeLaunchedProcess;
-    /** Claude managed launches: the frozen executable the launch ran and whether it is a #! script (#2341), which a later
-     *  proof of that launch needs as readiness has it (the handover recovery, #2985). */
+    /** Claude: the executable the launch ran (a managed launch's frozen one, or a classic continuation's verified launch
+     *  path) and whether it is a #! script (#2341), which a later proof of that launch needs as readiness has it (the
+     *  handover recovery, #2985). */
     launchedExecutable?: { path: string; isScript: boolean };
     /** Codex (#1524): the native process a managed resume was proven on from Codex's own records. Restore's join
      *  compares the process it verifies later against this one before it reports the seat resumed. */
@@ -310,8 +313,8 @@ export interface RuntimeAdapter {
       resumeType?: string;
       /** Explicit selected-history startup rechecks identity at the adapter's actual input boundary. */
       beforeNativeDispatch?: () => boolean;
-      /** Fresh successor in the retired occupant's pane; not an adopt, resume or fork. */
-      freshInPlace?: boolean },
+      /** A successor launched in a reused pane that still holds the retired occupant's output. */
+      inPlace?: boolean },
   ): Promise<HarnessLaunchResult>;
 
   /** Observe an already launched fork without sending input or starting another process. */

@@ -45,16 +45,40 @@ function seatOn(name: string, session = "seat@rig") {
 }
 
 /** The tile: the real pinned argv in a 100x30 pane on its own server. Focus in is ESC [ I, focus out ESC [ O. */
-function tileOn(seat: ReturnType<typeof seatOn>) {
+function tileOn(seat: ReturnType<typeof seatOn>, localeLess = false, readOnly = false) {
   const socket = server("tile");
-  const argv = pinnedTileAttachArgv("tmux", ["-L", seat.socket], seat.session);
-  tmux(socket, ["new-session", "-d", "-s", "tile", "-x", "100", "-y", "30", `env -u TMUX ${argv.map(shellQuote).join(" ")}`]);
+  const argv = readOnly ? tileAttachArgv("tmux", ["-L", seat.socket], seat.session, true)
+    : pinnedTileAttachArgv("tmux", ["-L", seat.socket], seat.session);
+  const locale = localeLess ? "-u LANG -u LC_ALL -u LC_CTYPE " : "";
+  tmux(socket, ["new-session", "-d", "-s", "tile", "-x", "100", "-y", "30", `env -u TMUX ${locale}${argv.map(shellQuote).join(" ")}`]);
   const focus = (key: "49" | "4f") => tmux(socket, ["send-keys", "-t", "tile", "-H", "1b", "5b", key]);
   const panePid = () => Number(tmux(socket, ["display-message", "-p", "-t", "tile", "#{pane_pid}"]).trim());
   return { socket, focusIn: () => focus("49"), focusOut: () => focus("4f"), close: () => tmux(socket, ["kill-server"]), panePid };
 }
 
 describe("a Herdr view's writable tile pins its seat before each attach", () => {
+  it("#4220 a locale-less writable client preserves the seat's Unicode output", async () => {
+    const seat = seatOn("unicode", "seat雪@rig");
+    const text = "UNICODE: ╭─ José → • ✻ 雪 ─╮ END";
+    tmux(seat.socket, ["send-keys", "-t", seat.session, "-l", text]);
+    tmux(seat.socket, ["send-keys", "-t", seat.session, "Enter"]);
+    const tile = tileOn(seat, true);
+    expect(await eventually(() => tmux(seat.socket, ["list-clients", "-F", "#{client_utf8}"]).trim(), "1")).toBe("1");
+    expect(await eventually(() => tmux(tile.socket, ["capture-pane", "-p", "-t", "tile"]).includes(text) ? "Unicode" : "", "Unicode")).toBe("Unicode");
+    expect(seat.size()).toBe("160x50");
+  });
+
+  it("#4220 a locale-less observer preserves Unicode without attaching or resizing the seat", async () => {
+    const seat = seatOn("unicode-observer", "seat雪@rig");
+    const text = "OBSERVER: ╭─ José → • ✻ 雪 ─╮ END";
+    tmux(seat.socket, ["send-keys", "-t", seat.session, "-l", text]);
+    tmux(seat.socket, ["send-keys", "-t", seat.session, "Enter"]);
+    const tile = tileOn(seat, true, true);
+    expect(await eventually(() => tmux(tile.socket, ["capture-pane", "-p", "-t", "tile"]).includes(text) ? "Unicode" : "", "Unicode")).toBe("Unicode");
+    expect(seat.clients()).toBe("");
+    expect(seat.size()).toBe("160x50");
+  });
+
   it("keeps the seat at its size while the tile watches, fits it only while the tile has focus, and gives the size back", async () => {
     const seat = seatOn("watch");
     const tile = tileOn(seat);
@@ -250,13 +274,13 @@ describe("which tiles pin their seat", () => {
         fakeTmux,
         [
           "#!/bin/sh",
-          'if [ "$1" = "display-message" ]; then',
+          'if [ "$1" = "-u" ] && [ "$2" = "display-message" ]; then',
           `  if [ ! -f "${marker}" ]; then touch "${marker}"; exit 1; fi`,
           '  printf "%s\\n" "123 \\$1:seat"',
           "  exit 0",
           "fi",
           'if [ "$1" = "show-environment" ]; then exit 1; fi',
-          'if [ "$1" = "attach" ]; then',
+          'if [ "$1" = "-u" ] && [ "$2" = "attach" ]; then',
           `  printf "%s\\n" "$*" > "${attached}"`,
           "  exit 0",
           "fi",
@@ -267,7 +291,7 @@ describe("which tiles pin their seat", () => {
       const argv = pinnedTileAttachArgv(fakeTmux, [], "seat", 3);
       expect(argv.every((word) => !/['\u0000-\u001f\u007f]/.test(word))).toBe(true);
       await promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 10_000 });
-      expect(fs.readFileSync(attached, "utf8").trim()).toBe("attach -t $1");
+      expect(fs.readFileSync(attached, "utf8").trim()).toBe("-u attach -t $1");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -9,6 +9,7 @@ import type { ComposerSnapshot } from "../domain/composer-prompts.js";
 import type { TerminalServerObservation } from "../domain/terminal-server-reachability.js";
 import { inspectComposerInput } from "../domain/session-transport.js";
 import { parentSessionEnvKeys, removeParentSessionEnv } from "../domain/parent-session-env.js";
+import { SEAT_ENV_KEYS_VAR, parseSeatEnvKeys } from "../domain/seat-env.js";
 import { isTmuxCredentialEnvKey, withoutTmuxCredentialEnv } from "./tmux-credential-env.js";
 import { addSeatRuntimeDir, seatRuntimeDir } from "../domain/seat-runtime-dir.js";
 import type { TmuxControlExec } from "./tmux-control.js";
@@ -54,6 +55,8 @@ interface TmuxShellCommandOptions {
   /** The staged script is POSIX shell only (a Claude seat's token step): with sourceInPane, a POSIX pane still sources it,
    *  but a fish pane runs it with /bin/sh instead of sourcing it. */
   posix?: boolean;
+  /** Reports the exact line about to be sent to the pane, including any staging. */
+  onInvocation?: (invocation: string) => void;
 }
 
 /**
@@ -124,6 +127,12 @@ export type TmuxResult =
 /** How a launch treats a seat's limit it can't apply (#3253): a fresh launch is not started; a recovery (a handover, a
  *  provider switch, a restart in place) goes ahead without it, with a structured warning. */
 export type ProcessLimitsMode = "fresh" | "recovery";
+
+export interface SeatEnvironmentReconciliation {
+  pendingKeys?: string;
+  set: Readonly<Record<string, string>>;
+  remove: readonly string[];
+}
 
 /** What one launch learned about the seat's scope: the warning of a recovery without it, whether the command was
  *  capped (with its requested limit and the marker its command writes once it runs inside the scope), and (for the
@@ -1607,7 +1616,7 @@ export class TmuxAdapter {
       if (probe.state !== "present") return false;
       const panes = await this.listPanes(target.session);
       return panes.length === 1 && panes[0]!.id === target.pane && await this.isPaneDead(target.pane);
-    }, target => this.lastClientActivity(target.session));
+    }, target => this.lastClientActivity(target.session), target => this.cancelPaneMode(target.session));
   }
 
   /** When a writable tmux client attached to this session last had activity (epoch ms, whole seconds), or null when no
@@ -2480,6 +2489,7 @@ export class TmuxAdapter {
         await this.fileOps.writeFile(path, `/bin/rm -f -- ${shellQuote(path)} 2>/dev/null || command rm -f -- ${shellQuote(path)} || true\n${options.execInScript ? "exec " : ""}${command}\n`, { mode: 0o600, flag: "wx" });
         created = true;
       }
+      options.onInvocation?.(invocation);
       const text = await this.sendText(target, invocation, beforeInput);
       if (!text.ok) return text;
       const enter = await this.sendKeys(target, ["Enter"], beforeInput);
@@ -2791,25 +2801,62 @@ export class TmuxAdapter {
       /** #3253: a bare respawn (no `env`) of this seat that keeps its limit in a new scope (seatProcessLimitsKeepPlan). */
       keepLimitOf?: string;
       /** #80: a bare respawn (no `env`) of this seat, which goes beneath its rig's slice when the rig groups its seats. */
-      groupSeatOf?: string },
+      groupSeatOf?: string;
+      /** #3328: launch metadata (`launchDirEnv`) for the replacement process, set with `-e` like `env`. Unlike `env`, it
+       *  doesn't make the respawn a seat launch: a bare respawn stays bare, and `keepLimitOf`/`groupSeatOf` keep their branch. */
+      launchEnv?: Record<string, string>;
+      /** Synchronize only OpenRig-owned names in a retained session before spawning its successor. */
+      seatEnvironment?: SeatEnvironmentReconciliation },
   ): Promise<TmuxResult> {
     return this.guardedInput(paneTarget, async (pane, beforeWrite) => {
+      const warnings: string[] = [];
+      if (opts?.seatEnvironment) {
+        const { pendingKeys, remove, set } = opts.seatEnvironment;
+        const { [SEAT_ENV_KEYS_VAR]: declaredMarker, ...values } = set;
+        const retryKeys = new Set(parseSeatEnvKeys(declaredMarker));
+        const write = async (key: string, effect: () => Promise<void>) => {
+          beforeWrite();
+          try { await effect(); }
+          catch (error) {
+            if (error instanceof DeliveryGuardError) throw error;
+            if (key !== SEAT_ENV_KEYS_VAR) retryKeys.add(key);
+            warnings.push(`Could not reconcile ${key} for ${paneTarget} before respawn.`);
+          }
+        };
+        if (pendingKeys !== undefined) {
+          // A failed final marker write still leaves the names changed below available for a later retry.
+          await write(SEAT_ENV_KEYS_VAR, () => this.setSessionEnv(pane, SEAT_ENV_KEYS_VAR, pendingKeys));
+        }
+        for (const key of remove) {
+          await write(key, () => this.unsetSessionEnv(pane, key, { beforeWrite }));
+        }
+        for (const [key, value] of Object.entries(values)) {
+          await write(key, () => this.setSessionEnv(pane, key, value));
+        }
+        if (declaredMarker !== undefined) {
+          await write(SEAT_ENV_KEYS_VAR, () => this.setSessionEnv(pane, SEAT_ENV_KEYS_VAR, [...retryKeys].join(",")));
+        }
+      }
       beforeWrite();
       const result = await this.respawnPaneUnchecked(pane, command, opts);
       const guard = this.deliveryGuard;
       const target = guard?.maybeTarget(paneTarget);
       if (result.ok && target && guard!.ownsLifecycle(target.nodeId)) guard!.noteFreshLifecyclePane(target.nodeId, pane);
-      return result;
+      return result.ok && warnings.length ? { ...result, warnings: [...warnings, ...(result.warnings ?? [])] } : result;
     }, false, "respawn");
   }
 
   private async respawnPaneUnchecked(paneTarget: string, command?: string,
     opts?: { cwd?: string; env?: Record<string, string>; processLimitsMode?: ProcessLimitsMode; keepLimitOf?: string;
-      groupSeatOf?: string; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string; retryLoginShell?: string }): Promise<TmuxResult> {
+      groupSeatOf?: string; launchEnv?: Record<string, string>; failedStart?: SeatProcessLimitsProblem; groupingFailed?: string;
+      retryLoginShell?: string }): Promise<TmuxResult> {
     const exact = exactTarget(paneTarget, "pane");
     const argv = ["tmux", "respawn-pane", "-t", exact];
     if (opts?.cwd != null) argv.push("-c", opts.cwd);
-    if (opts?.env) for (const [k, v] of Object.entries(opts.env)) argv.push("-e", `${k}=${v}`);
+    // Everything the replacement gets with -e. Only `env` chooses the scope branch below; a seat launch it selects exports
+    // all of it, because its `env -i` would otherwise drop the launchEnv values.
+    const paneEnv = opts?.env || opts?.launchEnv ? { ...opts.launchEnv, ...opts.env } : undefined;
+    if (paneEnv) for (const [k, v] of Object.entries(paneEnv)) argv.push("-e", `${k}=${v}`);
     const warnings: string[] = [];
     let scopedCommand: string[] | null;
     const notices: ScopeNotices = { ...(opts?.failedStart ? { failedStart: opts.failedStart } : {}),
@@ -2819,27 +2866,27 @@ export class TmuxAdapter {
     try {
       scopedCommand = bareSeat
         ? await this.keptScopeCommand(bareSeat, exact, command, warnings, notices, Boolean(opts?.keepLimitOf))
-        : await this.scopedLaunchCommand(opts?.env ?? {}, command, warnings, opts?.processLimitsMode, notices);
+        : await this.scopedLaunchCommand(opts?.env ? paneEnv! : {}, command, warnings, opts?.processLimitsMode, notices);
     } catch (error) { if (error instanceof SeatProcessLimitsNotApplied) return processLimitsNotAppliedResult(error); throw error; }
     // A configured command remains one argument for tmux's shell. An explicit login shell on retry
     // replaces the failed wrapper even when the scoped launch environment could not be prepared.
     const launchArgv = scopedCommand ?? (command ? [command] : opts?.retryLoginShell ? [opts.retryLoginShell, "-l"] : []);
     argv.push(...launchArgv);
-    const quote = opts?.env && Object.keys(opts.env).length ? tmuxConfigQuote : shellQuote;
+    const quote = paneEnv && Object.keys(paneEnv).length ? tmuxConfigQuote : shellQuote;
     const legacyRespawn = ["tmux", "respawn-pane", "-t", quote(exact)];
     if (opts?.cwd != null) legacyRespawn.push("-c", quote(opts.cwd));
-    if (opts?.env) for (const [k, v] of Object.entries(opts.env)) legacyRespawn.push("-e", quote(`${k}=${v}`));
+    if (paneEnv) for (const [k, v] of Object.entries(paneEnv)) legacyRespawn.push("-e", quote(`${k}=${v}`));
     legacyRespawn.push(...launchArgv.map(quote));
     // The successor starts from the session environment: exclude inherited
     // parent-session identity there first (sessions made before this existed).
     // A failure here is a warning; the respawn goes ahead as it did before.
     try {
-      await this.excludeParentSessionEnv(exact, Object.keys(opts?.env ?? {}));
+      await this.excludeParentSessionEnv(exact, Object.keys(paneEnv ?? {}));
     } catch (err) {
       warnings.push(parentSessionEnvWarning(exact, err));
     }
     try {
-      if (opts?.env && Object.keys(opts.env).length) await this.runEnvironmentCommand(argv, legacyRespawn.join(" "));
+      if (paneEnv && Object.keys(paneEnv).length) await this.runEnvironmentCommand(argv, legacyRespawn.join(" "));
       else await this.run(argv, legacyRespawn.join(" "));
       // #3253: a capped respawn counts only once its scope is seen to start. A fresh one that isn't is refused (the pane
       // is not this launch's to remove). A recovery never stops for the limit, also when systemd-run fails at this
@@ -3192,11 +3239,12 @@ export class TmuxAdapter {
   /** Remove one variable from a session's environment. Ordinary names inherit the server's value
    *  afterwards, if any. Credentials and the launching session's own identity are marked removed
    *  instead, so they cannot come back from the server's global environment. */
-  async unsetSessionEnv(session: string, key: string): Promise<void> {
+  async unsetSessionEnv(session: string, key: string, opts?: { beforeWrite?: () => void }): Promise<void> {
     if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) throw new Error("Invalid session environment key.");
     const target = exactTarget(session, "session");
     const mustNotInherit = isTmuxCredentialEnvKey(key) || parentSessionEnvKeys(await this.globalEnvironment()).includes(key);
     const flag = mustNotInherit ? "-r" : "-u";
+    opts?.beforeWrite?.();
     await this.run(["tmux", "set-environment", "-t", target, flag, key],
       `tmux set-environment -t ${shellQuote(target)} ${flag} ${shellQuote(key)}`);
   }
@@ -3407,11 +3455,15 @@ export class TmuxAdapter {
    * screen, NOT `-S -<lines>` scrollback: scrollback reintroduces the row drift
    * the absolute-paint seed exists to eliminate.
    */
-  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean }): Promise<string | null> {
+  async capturePaneScreen(paneId: string, opts?: { escapeSequences?: boolean; joinWrappedLines?: boolean }): Promise<string | null> {
     const target = exactTarget(paneId, "pane");
+    const flags = [
+      ...(opts?.escapeSequences ? ["-e"] : []),
+      ...(opts?.joinWrappedLines ? ["-J"] : []),
+    ];
     try {
-      const output = await this.run(["tmux", "capture-pane", "-p", ...(opts?.escapeSequences ? ["-e"] : []), "-t", target],
-        `tmux capture-pane -p${opts?.escapeSequences ? " -e" : ""} -t ${shellQuote(target)}`);
+      const output = await this.run(["tmux", "capture-pane", "-p", ...flags, "-t", target],
+        ["tmux", "capture-pane", "-p", ...flags, "-t", shellQuote(target)].join(" "));
       return output || null;
     } catch {
       return null;

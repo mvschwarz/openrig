@@ -11,6 +11,8 @@ import type { EventBus } from "../domain/event-bus.js";
 import { recordRefusal } from "../domain/refusal-trace.js";
 import type { QueueRepository, QueueDestinationAdvisory } from "../domain/queue-repository.js";
 import { wrapPaneEnvelope } from "../lib/pane-envelope.js";
+import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
+import { physicalSessionName } from "../domain/session-registry.js";
 
 // S2 (OPR.0.5.4.3) — the sender-side half of two-ended honesty: appended to any
 // unattributed delivery's success payload and surfaced by the CLI renderers.
@@ -19,8 +21,32 @@ import { wrapPaneEnvelope } from "../lib/pane-envelope.js";
 const UNKNOWN_SENDER_NOTICE =
   "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically; from anywhere else, send it as a declared sender, `rig queue create --source <you>@external --destination <seat> --summary \"<one line>\" --body-file <file>` (recorded as declared; a registered human gets a reply route), or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
 
+// The sign-it notice for a send relayed from another host leaves out the declared-sender queue create: run where the notice is
+// read, it would make the task on the caller's host, not the recipient's.
+const UNKNOWN_SENDER_RELAYED_NOTICE =
+  "Delivered without sender identity: this request carried no X-OpenRig-Session header, so your recipient has no way of knowing who sent it. Follow up and sign it: from a seat shell the header stamps automatically, or join this shell to a seat, `eval \"$(rig attach --self --rig <rigId> --node <logicalId> --print-env)\"`, so its sends carry that seat's name (`rig attach --help` covers adding a new member).";
+
 // A fan-out where every recipient holds the text hasn't delivered yet, but the text still arrives unsigned.
 const UNKNOWN_SENDER_HELD_NOTICE = UNKNOWN_SENDER_NOTICE.replace(/^Delivered/, "Held for delivery");
+
+// The kernel's rig: its operator may be sent a goal the person answers in that pane, which needs no route.
+const KERNEL_RIG = "kernel";
+
+/** An unsigned send to one agent seat on a team: how a person's own agent, with no address OpenRig issued it, hands its team
+ *  the goal. A message creates no task and no return route, so the seat's questions can't come back to that conversation.
+ *  The queue create that carries one also signs the work, with the address it issues. Chosen from who sent it and where it
+ *  went, never from the message's text; the transport's own result is reported as it is. */
+function unroutedHandoverNotice(seat: string): string {
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route, so ${seat} can't send its questions back to this conversation. If you're handing ${seat} work, record the same goal as a queue task, which also signs it: \`rig queue create --destination ${seat} --return-route auto --summary "<the goal in a sentence>" --body-file <file>\`. Say in the body that it's the goal you just sent, so ${seat} takes it as the same work, not a second assignment. OpenRig prints the address it issues this conversation: use it for this work from then on.`;
+}
+
+/** The same send relayed from another host (`rig send --host`, MCP `rig_send` with a host). A queue task created from there
+ *  can't bring the seat's questions back either: its return route names the caller's host, and this host delivers only to
+ *  routes on its own (return-route.ts `routeOnThisHost`). So no queue create is offered: followed there, it would make the
+ *  task on the caller's host, not this one. */
+function crossHostUnroutedNotice(seat: string): string {
+  return `This message carries no sender identity, so ${seat} has no way of knowing who sent it, and it created no queue task and no return route. It was sent from a different host than ${seat}'s, and a queue task created from there wouldn't bring ${seat}'s questions back to this conversation either: ${seat}'s host doesn't deliver to a return route on another host, so they'd take the usual path on ${seat}'s host. A send from a seat's shell is signed with that seat's name.`;
+}
 
 // The unknown-sender From: marker, DERIVED from the canonical envelope wrapper
 // (pane-envelope.ts SENDER_FALLBACK is unexported and its literal is
@@ -55,6 +81,9 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
       /** The unwrapped text; typed instead of `text` when the recipient is a terminal seat. */
       exactText?: string;
       urgent?: boolean;
+      /** Set by a client that relayed this send from another host (`rig send --host`, MCP `rig_send` with a host): the
+       *  caller's conversation isn't on this host. It changes only the unsigned-sender notice below. */
+      fromAnotherHost?: boolean;
     }>();
 
     let expectedIdentity: ExpectedConversation | undefined;
@@ -291,8 +320,22 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
     // S2 (OPR.0.5.4.3) sender-side honesty: an unattributed delivery tells the sender, on the
     // success payload the CLI renderers surface, that the recipient cannot know who sent it.
     // Composes with any existing transport warning; attributed sends see no change and no nag.
+    // To one agent seat on a team, a message says instead that the send created no task or return route, and how to record
+    // the same goal as routed work. The kernel's operator, a terminal seat (read from the destination as send() reads it:
+    // a raw or MCP send carries no exactText, so the result can't say), keys for a prompt, the bare Enter that submits
+    // staged text and a fan-out keep the sign-it notice. A send relayed from another host says no task from there would
+    // bring the questions back, and offers no queue create, in either notice.
     if (!derivedActor) {
-      result.warning = result.warning ? `${result.warning} ${UNKNOWN_SENDER_NOTICE}` : UNKNOWN_SENDER_NOTICE;
+      const only = resolved.sessions.length === 1 ? resolved.sessions[0]! : null;
+      const message = !body.dangerouslyInteract && !body.submitOnly;
+      const terminal = (name: string) => {
+        try { return isBoundTerminalSeat(db, name) || isBoundTerminalSeat(db, physicalSessionName(db, name)); } catch { return true; }
+      };
+      const relayed = body.fromAnotherHost === true;
+      const notice = only && only.rigName !== KERNEL_RIG && message && !terminal(only.sessionName)
+        ? (relayed ? crossHostUnroutedNotice : unroutedHandoverNotice)(only.sessionName)
+        : relayed ? UNKNOWN_SENDER_RELAYED_NOTICE : UNKNOWN_SENDER_NOTICE;
+      result.warning = result.warning ? `${result.warning} ${notice}` : notice;
     }
 
     return c.json(result);
