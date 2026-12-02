@@ -3,9 +3,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
+
+// The OS's by-pid path read is faked too, so a row without a path never reads this machine's processes: it answers only
+// the paths a test puts here.
+const osPaths = vi.hoisted(() => new Map<number, string>());
+vi.mock("../src/domain/native-process-executable.js", () => ({
+  readNativeExecutablePaths: async (pids: number[]) => new Map(pids.filter((pid) => osPaths.has(pid)).map((pid) => [pid, osPaths.get(pid)!] as const)),
+}));
+afterEach(() => osPaths.clear());
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
@@ -125,7 +133,10 @@ interface WorldOptions {
   replacementChangedDuringRead?: boolean;
   /** Once the restart records the replacement's launch (after its pane check), pid 300's row is this: another start time
    *  (a recycled pid) or the same one, running the given file. */
-  pid300After?: { startedAt: "other" | "same"; executablePath: string };
+  pid300After?: { startedAt: "other" | "same"; executablePath: string }
+    /** The row has no path, so the OS's by-pid read names `osPath`; the next process read shows another start time
+     *  (`"changesAfterPathRead"`, a pid reused right after the path read) or the same one. */
+    | { startedAt: "changesAfterPathRead" | "sameAfterPathRead"; osPath: string };
   /** Building the restart command throws (before anything is stopped). */
   buildThrows?: boolean;
 }
@@ -147,6 +158,7 @@ function world(options: WorldOptions = {}) {
   const rigRepo = new RigRepository(db);
   const sessionRegistry = new SessionRegistry(db);
   let pid300Swapped = false;
+  let pid300Reads = 0;
   if (options.pid300After) {
     const record = sessionRegistry.recordClaudeLaunch.bind(sessionRegistry);
     sessionRegistry.recordClaudeLaunch = ((...args: Parameters<typeof record>) => {
@@ -401,8 +413,15 @@ function world(options: WorldOptions = {}) {
     runtimeAdapters: { "claude-code": claude as never },
     listProcesses: () => {
       if (pid300Swapped && options.pid300After) {
-        const { startedAt, executablePath } = options.pid300After;
-        rows = rows.map((row) => row.pid === 300 ? { ...row, executablePath, ...(startedAt === "other" ? { startedAt: "Mon Jan  1 00:00:00 2120" } : {}) } : row);
+        const after = options.pid300After;
+        if ("executablePath" in after) {
+          rows = rows.map((row) => row.pid === 300 ? { ...row, executablePath: after.executablePath, ...(after.startedAt === "other" ? { startedAt: "Mon Jan  1 00:00:00 2120" } : {}) } : row);
+        } else if (pid300Reads++ === 0) {
+          osPaths.set(300, after.osPath);
+          rows = rows.map((row) => { if (row.pid !== 300) return row; const { executablePath: _path, ...pathless } = row; return pathless; });
+        } else if (after.startedAt === "changesAfterPathRead") {
+          rows = rows.map((row) => row.pid === 300 ? { ...row, startedAt: "Mon Jan  1 00:00:00 2120" } : row);
+        }
       }
       return tableUnreadable ? [] : ((options.unreadableAfterStop || (options.unreadableUntilPaneCheck && !paneChecked)) && stopped && !relaunched ? [] : rows);
     },
@@ -702,6 +721,20 @@ describe("rig seat restart --keep-conversation, Claude: the installed version (#
       versions: { [WRAPPER]: "2.1.300", [CLAUDE]: "2.1.301", [OLD]: "2.1.250" }, pid300After: { startedAt: "same", executablePath: OLD } });
     expect(await planThenRun(w)).toMatchObject({ outcome: "restarted", versions: { observedAfter: { executable: OLD, value: "2.1.250" } } });
     expect(w.launchRecord()).toMatchObject({ pid: 300, version: "2.1.250" });
+  });
+
+  // dev-review's round-4 nit: the OS's path read is by pid, so it counts only while a read after it still shows the
+  // launched process (pid and start time).
+  it("a replacement row without a path: the OS's by-pid path counts only while the launched process is read again after it", async () => {
+    const WRAPPER = "/home/u/bin/claude", OLD = "/opt/claude/old/claude";
+    const base = { launchRecord: { launcher: WRAPPER, executable: WRAPPER, version: "2.1.299" }, launcherNow: { [WRAPPER]: { target: WRAPPER, customScript: true } },
+      versions: { [WRAPPER]: "2.1.300", [CLAUDE]: "2.1.301", [OLD]: "2.1.250" } } as const;
+    const same = world({ ...base, pid300After: { startedAt: "sameAfterPathRead", osPath: OLD } });
+    expect(await planThenRun(same), "still the launched process").toMatchObject({ outcome: "restarted", versions: { observedAfter: { executable: OLD, value: "2.1.250" } } });
+    const reused = world({ ...base, pid300After: { startedAt: "changesAfterPathRead", osPath: OLD } });
+    const result = await planThenRun(reused) as Record<string, any>;
+    expect(result, `pid reused after the path read: ${JSON.stringify(result.versions)}`).toMatchObject({ outcome: "restarted", versions: { observedAfter: { executable: null, value: null } } });
+    expect(reused.launchRecord()).toMatchObject({ pid: 300, version: null });
   });
 
   it("a wrapper's replacement whose file is replaced during its version read: the version read isn't credited, and stays unknown", async () => {
