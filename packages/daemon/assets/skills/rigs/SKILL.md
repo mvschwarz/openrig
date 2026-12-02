@@ -258,7 +258,10 @@ commands; if the two ever differ, this step is right.
         until OPENRIG_SESSION_NAME='<address>' rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done
 
     When it ends, claim each pending task at once (claiming isn't answering), handle it (below), then start the wait
-    again. Tell the person the team's results will come back here by themselves only while a wait is running in an app
+    again. It ends on any pending task at your address, so one you leave pending ends the next wait at once: claim or
+    close it rather than filter it out (`rig queue list --json` prints one line, so `grep -v` drops every task). Say a
+    wait is running only in a turn where you started it. Tell the person the team's results will come back here by
+    themselves only while a wait is running in an app
     that wakes you when it ends, or while the plugin is active here (in Claude Code, for two hours after each turn; an
     older Codex, such as 0.162.1, holds them until the person's next message). Otherwise say what's true, such as that
     you'll check when they next write to you. When to stop it, and a harness with no background wake: [references/staying-with-the-person.md](references/staying-with-the-person.md).
