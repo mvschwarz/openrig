@@ -58,7 +58,7 @@ function headingSlug(value: string): string {
 
 function fenceTracker() {
   let fence: { marker: string; length: number; column: number } | null = null;
-  const lists: Array<{ column: number; parent: number }> = [];
+  const lists: Array<{ column: number; parent: number; empty: boolean }> = [];
   const thematicBreak = /^ {0,3}([*_-])(?: *\1){2,} *$/;
   let paragraph = false;
   return (row: string): boolean => {
@@ -70,15 +70,20 @@ function fenceTracker() {
       return " ".repeat(spaces);
     });
     const indent = row.match(/^ */)![0].length;
+    const blank = /^ *$/.test(row);
     let content: string;
-    if (fence && (!row.trim() || indent >= fence.column)) {
+    if (fence && (blank || indent >= fence.column)) {
       content = row.slice(fence.column);
     } else {
       // A fenced block ends with its list item, even without a closing fence.
       fence = null;
       let previousItem = lists.at(-1);
-      if (row.trim()) {
+      if (!blank) {
         while (lists.length && lists.at(-1)!.column > indent) previousItem = lists.pop();
+        for (const list of lists) list.empty = false;
+      } else {
+        // The marker line already used an empty item's one initial blank line.
+        while (lists.at(-1)?.empty) lists.pop();
       }
       let column = lists.at(-1)?.column ?? 0;
       content = row.slice(column);
@@ -87,13 +92,13 @@ function fenceTracker() {
         if (thematicBreak.test(content)) break;
         // Returning to the old item's parent permits a sibling or a new list.
         const itemBoundary = previousItem?.parent === column;
-        const empty = !content.slice(item[0].length).trim();
+        const empty = /^ *$/.test(content.slice(item[0].length));
         // Empty items cannot interrupt paragraphs; an ordered interruption must start at 1.
         if (paragraph && !itemBoundary && (empty || (/^\d/.test(item[1]!) && Number(item[1]!.slice(0, -1)) !== 1))) break;
         const padding = item[2]!.length;
         const width = item[0].length - padding
           + (padding > 0 && padding <= 4 && content.length > item[0].length ? padding : 1);
-        lists.push({ parent: column, column: column + width });
+        lists.push({ parent: column, column: column + width, empty });
         column += width;
         content = content.slice(width);
         paragraph = false;
@@ -114,7 +119,7 @@ function fenceTracker() {
     }
     const heading = /^ {0,3}#{1,6}(?:\s|$)/.test(content)
       || (paragraph && /^ {0,3}(?:=+|-+) *$/.test(content));
-    paragraph = !fence && !!content.trim() && !heading && !thematicBreak.test(content)
+    paragraph = !fence && !/^ *$/.test(content) && !heading && !thematicBreak.test(content)
       && (paragraph || !/^ {4}/.test(content));
     return fence !== null;
   };

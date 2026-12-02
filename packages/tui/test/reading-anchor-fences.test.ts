@@ -158,3 +158,38 @@ describe("list fences at paragraph boundaries", () => {
     expect(shownFrom(content, "target")).toContain("source line 6");
   });
 });
+
+
+describe("empty and populated list items across blank rows", () => {
+  // Whitespace-only blanks keep the conservative column-zero fallback too.
+  it.each([
+    ["empty bullet ends at blank", "-\n\n  ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty star ends at blank", "*\n\n  ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty plus ends at blank", "+\n\n  ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty ordered ends at blank", "1.\n\n   ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty parenthesized ends at blank", "1)\n\n   ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty marker spaces ends at blank", "-   \n\n  ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty marker tab ends at blank", "-\t\n\n  ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty space blank ends at blank", "-\n   \n  ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty tab blank ends at blank", "-\n\t\n  ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty item followed by several blanks", "-\n\n\n  ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["populated item keeps 1 blanks", "- content\n\n  ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["populated item keeps 2 blanks", "- content\n\n\n  ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["populated item keeps 3 blanks", "- content\n\n\n\n  ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty item continued immediately", "-\n  ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty item gains paragraph then blank", "-\n  content\n\n  ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["populated parent with empty child", "- parent\n\n  -\n\n    ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty parent gains empty child", "-\n  -\n\n    ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["same-line empty child", "- -\n\n    ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty child gains paragraph", "- parent\n\n  -\n    content\n\n    ~~~\n    [Inside](inside.md)\n    ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["populated nested item keeps several blanks", "- parent\n  - content\n\n\n    ~~~\n    [Inside](inside.md)\n    ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["empty sibling ends at blank", "- previous\n-\n\n  ~~~\n[Inside](inside.md)\n~~~\n# Target\n[Outside](outside.md)\n"],
+    ["blank within an open fence", "- ~~~\n\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["nonblank NBSP content populates marker line", "- \u00a0\n\n    ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+    ["nonblank NBSP continuation populates item", "-\n  \u00a0\n\n    ~~~\n  [Inside](inside.md)\n  ~~~\n# Target\n[Outside](outside.md)\n"],
+  ])("%s preserves heading and link navigation", (_name, content) => {
+    expect(linkedPaths(content)).toEqual(["outside.md"]);
+    const targetLine = content.split("\n").indexOf("# Target") + 1;
+    expect(shownFrom(content, "target")).toContain(`source line ${targetLine}`);
+  });
+});
