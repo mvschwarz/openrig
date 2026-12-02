@@ -38,6 +38,7 @@ const verdictPip: Record<SeatIntendedAction, StatusPipStatus> = {
   "fresh-primed": "info",
   "awaiting-decision": "warning",
   "leave-attached": "info",
+  "kept-down": "info",
 };
 
 // Token state → tone. stale / unverified are DISTINCT from missing (FR-6): a

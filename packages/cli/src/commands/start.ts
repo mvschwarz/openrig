@@ -831,11 +831,13 @@ function keptDownEntry(c: StartCandidate): { rigName: string; restoreCommand: st
 
 function summarizeReadiness(c: StartCandidate): string {
   if (!c.preview) return "";
-  // A seat left attached is restore's to leave alone, so it doesn't change the rig's readiness.
-  const actions = c.preview.nodes.map((n) => n.intendedAction).filter((a) => a !== "leave-attached");
-  if (actions.length === 0) return "[left attached]";
-  if (actions.every((a) => a === "resume-original")) return "[ready to resume]";
-  if (actions.some((a) => a === "awaiting-decision")) return "[will ask before fresh]";
-  if (actions.every((a) => a === "fresh-primed")) return "[fresh start]";
-  return "[mixed]";
+  // Attached and drained pool agents are left alone by whole-rig restore.
+  const kept = c.preview.nodes.filter(n => n.intendedAction === "kept-down").length;
+  const suffix = kept ? `; ${kept} pool ${kept === 1 ? "agent" : "agents"} kept down` : "";
+  const actions = c.preview.nodes.map((n) => n.intendedAction).filter((a) => a !== "leave-attached" && a !== "kept-down");
+  if (actions.length === 0) return kept ? `[${kept} pool ${kept === 1 ? "agent" : "agents"} kept down]` : "[left attached]";
+  if (actions.every((a) => a === "resume-original")) return `[ready to resume${suffix}]`;
+  if (actions.some((a) => a === "awaiting-decision")) return `[will ask before fresh${suffix}]`;
+  if (actions.every((a) => a === "fresh-primed")) return `[fresh start${suffix}]`;
+  return `[mixed${suffix}]`;
 }

@@ -1,0 +1,135 @@
+// Whole-rig preview/apply and human CLI contract; native terminals/providers are fixture adapters.
+import { describe, it, expect, vi } from "vitest";
+import http from "node:http";
+import { Command } from "commander";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { createFullTestDb, createTestApp, mockNativeRuntime } from "./helpers/test-app.js";
+import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
+import { TerminalAdapter } from "../src/adapters/terminal-adapter.js";
+import { upCommand } from "../../cli/src/commands/up.js";
+import { restoreCommand } from "../../cli/src/commands/restore.js";
+import { DaemonClient } from "../../cli/src/client.js";
+import { STATE_FILE, type LifecycleDeps } from "../../cli/src/daemon-lifecycle.js";
+
+vi.mock("../src/domain/kernel-boot.js", async (original) => ({
+  ...await original<typeof import("../src/domain/kernel-boot.js")>(),
+  defaultProbeRuntimes: async () => ({ claudeCode: "ok", codex: "ok" }),
+}));
+
+function fixture(phase: "drained" | "live" | "adding" | "draining" | "removed" | "non-pool") {
+  const db = createFullTestDb();
+  const live = new Set<string>();
+  const native = mockNativeRuntime(() => "terminal");
+  native.tmux.hasSession = vi.fn(async name => live.has(name));
+  native.tmux.createSession = vi.fn(async name => { live.add(name); return { ok: true }; });
+  native.tmux.listSessions = vi.fn(async () => [...live].map(name => ({ name })));
+  const setup = createTestApp(db, { ...native, adapters: { terminal: new TerminalAdapter() }, wireRuntimeAdapters: true });
+  const rig = setup.rigRepo.createRig("pool-truth", "/tmp");
+  const model = setup.rigRepo.addNode(rig.id, "worker", { runtime: "terminal", cwd: "/tmp", restorePolicy: "relaunch_fresh" });
+  const agent = setup.rigRepo.addNode(rig.id, "worker-s1", { runtime: "terminal", cwd: "/tmp", restorePolicy: "relaunch_fresh" });
+  for (const node of [model, agent]) {
+    const session = setup.sessionRegistry.registerSession(node.id, node.logicalId + "@pool-truth");
+    setup.sessionRegistry.updateStatus(session.id, "running");
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, ?, ?, ?)")
+      .run(node.id, "[]", "[]", "[]", "terminal");
+  }
+  setup.snapshotCapture.captureSnapshot(rig.id, "auto-pre-down");
+  for (const session of setup.sessionRegistry.getSessionsForRig(rig.id)) setup.sessionRegistry.markIntentionallyStopped(session.id);
+  if (phase !== "non-pool") {
+    const slots = new SeatPoolSlotsRepository(db);
+    const slot = slots.insert({ modelNodeId: model.id, nodeId: agent.id, slotNumber: 1,
+      phase: phase === "removed" ? "drained" : phase, at: "2026-12-02T00:00:00Z" });
+    if (phase === "removed") db.prepare("DELETE FROM seat_pool_slots WHERE slot_id = ?").run(slot.slotId);
+  }
+  return { ...setup, db, rig, model, agent };
+}
+
+async function request(app: ReturnType<typeof createTestApp>["app"], path: string, body?: object) {
+  const response = await app.request(path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : undefined);
+  const data = await response.json() as any;
+  expect(response.status, JSON.stringify(data)).toBe(200);
+  return data;
+}
+
+function record(name: string, value: unknown) {
+  if (!process.env.OPENRIG_POOL_TRUTH_EVIDENCE) return;
+  mkdirSync(process.env.OPENRIG_POOL_TRUTH_EVIDENCE, { recursive: true });
+  writeFileSync(process.env.OPENRIG_POOL_TRUTH_EVIDENCE + "/" + name + ".json", JSON.stringify(value, null, 2) + "\n");
+}
+
+describe("pooled restore truth", () => {
+  it.each(["drained", "live", "adding", "draining", "removed", "non-pool"] as const)("all whole-rig consumers agree with apply: %s", async phase => {
+    for (const fresh of [false, true]) {
+      const f = fixture(phase);
+      try {
+        const before = f.db.prepare("SELECT count(*) AS n FROM events").get();
+        const options = fresh ? { freshLogicalIds: ["worker-s1"] } : {};
+        const views = [
+          await request(f.app, "/api/up", { sourceRef: "pool-truth", plan: true, ...options }),
+          await request(f.app, "/api/rigs/" + f.rig.id + "/up", { plan: true, ...options }),
+          await request(f.app, "/api/rigs/" + f.rig.id + "/launch-plan", options),
+          await request(f.app, "/api/rigs/" + f.rig.id + "/status"),
+          await request(f.app, "/api/startup/" + f.rig.id),
+        ];
+        expect(f.db.prepare("SELECT count(*) AS n FROM events").get()).toEqual(before);
+        const applied = await request(f.app, "/api/up", { sourceRef: "pool-truth", ...options });
+        record(phase + "-" + fresh, { views, applied });
+        const kept = phase === "drained";
+        expect(applied.keptDown ?? []).toEqual(kept ? [{ nodeId: f.agent.id, logicalId: "worker-s1", reason: "drained pool agent, not started" }] : []);
+        expect(applied.nodes.some((node: any) => node.logicalId === "worker-s1")).toBe(!kept);
+        for (const view of views) {
+          const forecast = (view.nodes ?? view.perSeat ?? view.seats).find((node: any) => node.logicalId === "worker-s1");
+          expect(forecast.intendedAction).toBe(kept ? "kept-down" : "fresh-primed");
+          expect(forecast.freshRequired).toBe(false);
+          if (kept) expect(forecast.reason).toContain("drained pool agent");
+        }
+      } finally { f.db.close(); }
+    }
+  });
+
+  it("mixed-rig human up and restore status name the kept-down agent", async () => {
+    const f = fixture("drained");
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = Buffer.concat(chunks);
+      const response = await f.app.request("http://fixture" + req.url, {
+        method: req.method, headers: req.headers as Record<string, string>,
+        ...(body.length ? { body } : {}),
+      });
+      res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
+      res.end(Buffer.from(await response.arrayBuffer()));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const lifecycleDeps = {
+      exists: (path: string) => path === STATE_FILE,
+      readFile: (path: string) => path === STATE_FILE ? JSON.stringify({ pid: process.pid, port, db: "fixture.sqlite", startedAt: new Date().toISOString() }) : null,
+      isProcessAlive: () => true, fetch: async () => ({ ok: true }),
+    } as unknown as LifecycleDeps;
+    const deps = { lifecycleDeps, clientFactory: () => new DaemonClient("http://127.0.0.1:" + port) };
+    const output: string[] = []; const previous = process.exitCode;
+    const log = vi.spyOn(console, "log").mockImplementation((...args) => output.push(args.join(" ")));
+    const warn = vi.spyOn(console, "warn").mockImplementation((...args) => output.push(args.join(" ")));
+    const error = vi.spyOn(console, "error").mockImplementation((...args) => output.push(args.join(" ")));
+    try {
+      process.exitCode = undefined;
+      await new Command().addCommand(upCommand(deps)).parseAsync(["node", "rig", "up", "pool-truth", "--existing"]);
+      const up = output.join("\n"); output.length = 0;
+      const event = f.db.prepare("SELECT seq FROM events WHERE type = 'restore.started' ORDER BY seq DESC LIMIT 1").get() as { seq: number };
+      await new Command().addCommand(restoreCommand(deps)).parseAsync(["node", "rig", "restore", "status", String(event.seq), "--rig", f.rig.id]);
+      const status = output.join("\n");
+      const receipt = await request(f.app, "/api/rigs/" + f.rig.id + "/restore/status/" + event.seq);
+      record("human-journey", { up, status, receipt });
+      expect(receipt.unresolvedIntendedSeats).toEqual([]);
+      expect(up).toContain("worker-s1: kept down — drained pool agent, not started");
+      expect(status).toContain("worker-s1: kept down — drained pool agent, not started");
+      expect(up).not.toContain("worker-s1: awaiting-decision");
+      expect(status).toContain("unresolved: 0");
+    } finally {
+      log.mockRestore(); warn.mockRestore(); error.mockRestore(); process.exitCode = previous;
+      await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+      f.db.close();
+    }
+  });
+});
