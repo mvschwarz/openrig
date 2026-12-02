@@ -5,6 +5,8 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
+import { PAIR_SOURCE_SESSION } from "../src/domain/hosts/pairing-ask.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
@@ -76,29 +78,44 @@ it("returns an ordinary relay from a different seat with the verbatim words and 
   expect(f.repo.getById(answer?.qitemId ?? "")).toMatchObject({ sourceSession: relaySeat, destinationSession: asker, replyTo: f.ask.qitemId });
 });
 
-it("refuses a relay to an ask addressed to an agent's own address by naming that address and the close that records the answer", async () => {
+it("refuses a relay to an ordinary ask at an agent's own address by naming it and its close, and keeps every excluded kind's own message", async () => {
   const f = await fixture();
   const conversation = "conversation-3f2a9c1b7e44@team";
+  const relayTo = async (qitemId: string, actor = conversation) => {
+    const response = await f.post(`/api/queue/${qitemId}/relayed-answer`, actor,
+      { attributedTo: person, channel: "this conversation", text: "Yes, launch" });
+    return { status: response.status, ...(await response.json() as { error: string; message: string }) };
+  };
   const question = await f.repo.create({ sourceSession: asker, destinationSession: conversation, summary: "Launch?",
     body: "Should I launch the team?", nudge: false });
-  const refused = await f.post(`/api/queue/${question.qitemId}/relayed-answer`, conversation,
-    { attributedTo: person, channel: "this conversation", text: "Yes, launch" });
-  expect(refused.status).toBe(409);
-  const { error, message } = await refused.json() as { error: string; message: string };
-  expect(error).toBe("relayed_answer_refused");
-  expect(message).toContain(`addressed to ${conversation}, not to a registered person`);
-  expect(message).toContain(`rig queue update ${question.qitemId} --state done --closure-reason no-follow-on --resolution`);
-  expect(message).not.toContain("permission requests or host pairing");
+  const refused = await relayTo(question.qitemId);
+  expect(refused).toMatchObject({ status: 409, error: "relayed_answer_refused" });
+  expect(refused.message).toContain(`addressed to ${conversation}, not to a registered person`);
+  expect(refused.message).toContain(`If you're the agent at that address, record the person's answer by closing it: `
+    + `OPENRIG_SESSION_NAME=${conversation} rig queue update ${question.qitemId} --state done --closure-reason no-follow-on --resolution`);
+  expect(refused.message).toContain("If you aren't, give the person's words to that agent.");
+  expect(refused.message).not.toContain("permission requests or host pairing");
   expect(f.repo.getById(question.qitemId)?.state).toBe("pending");
   expect((await f.post(`/api/queue/${question.qitemId}/update`, conversation,
     { state: "done", closureReason: "no-follow-on", resolution: "Yes, launch" })).status).toBe(200);
   expect(f.repo.getById(question.qitemId)?.state).toBe("done");
-  const permission = await f.repo.create({ sourceSession: asker, destinationSession: person, summary: "Permission", body: "May I proceed?",
-    evidenceRef: "/fixture/evidence", humanIntent: "decision", tags: ["runner-permission"], nudge: false });
-  const kept = await f.post(`/api/queue/${permission.qitemId}/relayed-answer`, relaySeat,
-    { attributedTo: person, channel: "voice call", text: "Yes" });
-  expect(kept.status).toBe(409);
-  expect(((await kept.json()) as { message: string }).message).toContain("permission requests or host pairing");
+  // A native permission ask at a conversation is decided with `rig seat decide-permission`, not closed. It, and each other
+  // excluded kind there or at a registered person, keeps the existing refusal rather than the ordinary close.
+  const excluded = [
+    { destinationSession: conversation, tags: ["runner-permission"] },
+    { destinationSession: person, tags: ["runner-permission"] },
+    { destinationSession: person, humanIntent: "update" as const },
+    { destinationSession: conversation, tags: [PROMPT_ALERT_TAG] },
+    { destinationSession: conversation, sourceSession: PAIR_SOURCE_SESSION, evidenceRef: "pair-request:fixture" },
+  ];
+  for (const fields of excluded) {
+    const ask = await f.repo.create({ sourceSession: asker, summary: "Excluded", body: "May I proceed?",
+      evidenceRef: "/fixture/evidence", nudge: false, ...fields });
+    const kept = await relayTo(ask.qitemId, relaySeat);
+    expect(kept.status).toBe(409);
+    expect(kept.message).toContain("permission requests or host pairing");
+    expect(f.repo.getById(ask.qitemId)?.state).toBe("pending");
+  }
 });
 
 it("keeps other questions open and commits one return across failures and repeated submissions", async () => {
