@@ -78,7 +78,7 @@ const codexHookTrust = createRequire(import.meta.url)("../../assets/plugins/open
 
 import { listNativeProcesses, listNativeProcessesOrThrow, observeCodexPaneProcess, observeCodexForkProcess, verifyCodexPaneProcess, verifyPaneIdleShell, type NativeProcessRow } from "../domain/native-process-lineage.js";
 import { recordUnchangedSeatSkillFollowing, recordSeatSkillFollowing, recordSeatSkillWrite, seatPluginSkillsLossNote, seatProjectionComplete, seatSkillWriteRefusal, SEAT_SKILLS_BOOTSTRAP_BLOCK_ID } from "../domain/seat-skill-storage.js";
-import { codexPluginContentHash, planOwnedCodexContentApproval, readOwnedCodexApproval, recordOwnedCodexApproval } from "../domain/codex-owned-plugin-trust.js";
+import { codexPluginContentHash, planOwnedCodexContentApproval, readOwnedCodexApproval, recordOwnedCodexApproval, type OwnedApproval } from "../domain/codex-owned-plugin-trust.js";
 import { findTomlTable, opensTomlTable, parseTomlRoot, tomlArrayTableHeaderPath, tomlDefines, tomlTableHeaderPath } from "../domain/toml-tables.js";
 
 // Shared by all probes of ONE launch, never reset by a delayed screen or an
@@ -580,8 +580,9 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       let content = before;
       const hookManifest = JSON.parse(fs.readFileSync(nodePath.join(shipped, "hooks/codex.json"), "utf8"));
       // P1: an event whose OpenRig activity hook the person turned off gets its plugin relay trusted and off.
-      const off = this.openRigActivityEventsOff(configPath);
+      const off = this.openRigActivityEventsOff(configPath) ?? new Set<string>();
       const mirrors: Record<string, string> = {};
+      const declarations: Record<string, string> = {};
       try {
         for (const [event, groups] of Object.entries(hookManifest.hooks) as Array<[string, Array<{ matcher?: string; hooks: Array<{ command: string; timeout: number }> }>]> ) {
           groups.forEach((group, groupIndex) => group.hooks.forEach((handler, handlerIndex) => {
@@ -601,13 +602,24 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
                 content = upsertCodexHookDisabled(content, key);
                 mirrors[key] = event;
               }
+              declarations[key] = hash;
               freshGrants++;
             }
           }));
         }
       } catch { return 0; } // A config the line writer can't extend (an inline hooks table, say) gets no grant; review stays.
       if (freshGrants === 0 || this.fs.readFile(configPath) !== before) return 0; // A concurrent native choice wins.
-      this.fs.writeFile(configPath, content);
+      if (Object.keys(mirrors).length > 0) {
+        const previous = readOwnedCodexApproval(configPath);
+        this.writeCodexConfigWithOwnedApproval(configPath, before, content, {
+          schema: 1, plugin: CODEX_CORE_PLUGIN_KEY,
+          contentHash: previous?.contentHash ?? codexPluginContentHash(shipped),
+          declarations: { ...previous?.declarations, ...declarations },
+          mirrors: { ...previous?.mirrors, ...mirrors },
+        });
+      } else {
+        this.fs.writeFile(configPath, content);
+      }
       Object.assign(grantedMirrors, mirrors);
       return freshGrants;
     };
@@ -910,36 +922,42 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   // Only a removed OpenRig activity group's explicit disable waits here. Native
   // position keys belong to live groups; this per-home record survives a source switch.
-  private readParkedActivityHookDisables(configPath: string): Set<string> {
+  private readParkedActivityHookDisables(configPath: string, throwOnError = false): Set<string> {
     const file = nodePath.join(nodePath.dirname(configPath), ".openrig-activity-hook-disables.json");
     try {
       const saved = readOwnedCodexRecord(file);
       return saved === undefined ? new Set() : parseParkedActivityHookDisables(saved);
     } catch (err) {
+      if (throwOnError) throw err;
       console.error(`[openrig] activity-hook choice read warning: ${file}: ${(err as Error).message}`);
       return new Set();
     }
   }
 
-  /** P1: the OpenRig activity events the person turned off in this Codex home, read as the activity-hook writers read them:
-   *  the parked record (#4269), and `enabled = false` on OpenRig's own group under every key spelling, inline in config.toml
-   *  or in hooks.json. A file that can't be read gives no choice from it, as the writers leave such a file alone. */
-  private openRigActivityEventsOff(configPath: string): Set<string> {
-    const off = new Set(this.readParkedActivityHookDisables(configPath));
-    let document: unknown;
-    try { document = parseToml(this.fs.exists(configPath) ? this.fs.readFile(configPath) : ""); } catch { return off; }
-    const state = codexHookStateOf(document);
-    const hooksPath = nodePath.join(nodePath.dirname(configPath), "hooks.json");
-    let json: { hooks: Record<string, unknown[]> } | null = null;
-    try { if (this.fs.exists(hooksPath)) json = parseCodexHooksJson(this.fs.readFile(hooksPath)); } catch { json = null; }
-    for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
-      const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
-      if (openRigActivityOff(state, label, codexHookSourcePaths(configPath), openRigInlineGroupIndex(document, event))
-        || openRigActivityOff(state, label, codexHookSourcePaths(hooksPath), (json?.hooks[event] ?? []).findIndex(isOpenRigActivityGroup))) {
-        off.add(event);
+  /** Read the same activity-choice carriers as the writers. Unknown is not a choice to turn an existing mirror on. */
+  private openRigActivityEventsOff(configPath: string): Set<string> | undefined {
+    try {
+      const off = new Set(this.readParkedActivityHookDisables(configPath, true));
+      const document = parseToml(this.fs.exists(configPath) ? this.fs.readFile(configPath) : "");
+      const state = codexHookStateOf(document);
+      const hooksPath = nodePath.join(nodePath.dirname(configPath), "hooks.json");
+      let json: { hooks: Record<string, unknown[]> } | null = null;
+      if (this.fs.exists(hooksPath)) {
+        json = parseCodexHooksJson(this.fs.readFile(hooksPath));
+        if (!json) throw new Error("hooks.json is not a recognized hook configuration");
       }
+      for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
+        const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
+        if (openRigActivityOff(state, label, codexHookSourcePaths(configPath), openRigInlineGroupIndex(document, event))
+          || openRigActivityOff(state, label, codexHookSourcePaths(hooksPath), (json?.hooks[event] ?? []).findIndex(isOpenRigActivityGroup))) {
+          off.add(event);
+        }
+      }
+      return off;
+    } catch (err) {
+      console.error("[openrig] activity-hook choice read warning: existing relay mirrors kept unchanged: " + (err as Error).message);
+      return undefined;
     }
-    return off;
   }
 
   /**
@@ -974,6 +992,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     } catch { return; }
     const state = codexHookStateOf(expected);
     const off = this.openRigActivityEventsOff(configPath);
+    if (!off) return;
     const mirrors: Record<string, string> = { ...(record.mirrors ?? {}) };
     let content = before;
     const only = (value: Record<string, unknown>, fields: string[]) => Object.keys(value).every((field) => fields.includes(field));
@@ -983,6 +1002,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (others.some((doc) => holdsHookStateKey(doc, key))) { delete mirrors[key]; continue; }
       const current = state[key];
       const owned = record.declarations[key];
+      if (!owned) continue; // A partial record is no ownership of the other relay keys.
       const holdsGrant = !!current && current.trusted_hash === owned && current.enabled === undefined && only(current, ["trusted_hash", "trusted_content_hash"]);
       const holdsMirror = !!current && current.trusted_hash === owned && current.enabled === false
         && only(current, ["trusted_hash", "trusted_content_hash", "enabled"]);
@@ -1000,10 +1020,23 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const recorded = JSON.stringify(record.mirrors ?? {}) === JSON.stringify(mirrors);
     if (content === before && recorded) return;
     try { if (!sameToml(parseToml(content), expected)) return; } catch { return; }
+    const latestOff = this.openRigActivityEventsOff(configPath);
+    if (!latestOff || !isDeepStrictEqual(latestOff, off)) return;
     if (this.fs.readFile(configPath) !== before || !isDeepStrictEqual(readLayers(), layers)) return;
-    if (content !== before) this.fs.writeFile(configPath, content);
     const { mirrors: _previous, ...rest } = record;
-    recordOwnedCodexApproval(configPath, { ...rest, ...(Object.keys(mirrors).length > 0 ? { mirrors } : {}) });
+    this.writeCodexConfigWithOwnedApproval(configPath, before, content,
+      { ...rest, ...(Object.keys(mirrors).length > 0 ? { mirrors } : {}) });
+  }
+
+  /** A failed record write must not orphan a mirror. Restore only bytes that are still our write; a concurrent edit wins. */
+  private writeCodexConfigWithOwnedApproval(configPath: string, before: string, content: string, approval: OwnedApproval): void {
+    if (content !== before) this.fs.writeFile(configPath, content);
+    try {
+      recordOwnedCodexApproval(configPath, approval);
+    } catch (error) {
+      if (content !== before && this.fs.readFile(configPath) === content) this.fs.writeFile(configPath, before);
+      throw error;
+    }
   }
 
   private writeParkedActivityHookDisables(configPath: string, disabled: Set<string>): boolean {
