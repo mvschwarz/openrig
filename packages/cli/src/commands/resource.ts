@@ -27,7 +27,8 @@ export function resourceCommand(clientFactory: () => Pick<DaemonClient, "get"> =
   const cmd = new Command("resource").description("Manage this rig's local external link catalog")
     .option("--rig <name>", "Rig whose catalog to use (defaults to the current seat's rig)");
   for (const operation of ["link", "unlink"] as const) {
-    cmd.command(`${operation} <kind> <url> <ref>`).action(async (kind: string, url: string, ref: string) => {
+    const description = operation === "link" ? "Record a URL and work reference" : "Remove one exact URL and work reference";
+    cmd.command(`${operation} <kind> <url> <ref>`).description(description).action(async (kind: string, url: string, ref: string) => {
       const record = validate(kind, url, ref);
       const dir = directory(cmd.opts<{ rig?: string }>().rig);
       const path = join(dir, `${digest([kind, url, ref])}.json`);
@@ -56,7 +57,7 @@ export function resourceCommand(clientFactory: () => Pick<DaemonClient, "get"> =
       }
     });
   }
-  cmd.command("list").option("--json").action((opts: { json?: boolean }) => {
+  cmd.command("list").description("List the rig's recorded links").option("--json").action((opts: { json?: boolean }) => {
     const dir = directory(cmd.opts<{ rig?: string }>().rig);
     let names: string[];
     try { names = readdirSync(dir); }
