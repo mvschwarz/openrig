@@ -469,7 +469,8 @@ export class HookBridge {
     if (seat.pendingLatest?.generation === input.generation) seat.pendingLatest = null;
     this.db.prepare("UPDATE seat_hook_bridge SET armed_generation = ?, armed_at = ? WHERE node_id = ?")
       .run(input.generation, new Date(now).toISOString(), input.nodeId);
-    this.deps.emit?.({ type: "transport.hook_bridge_armed", nodeId: input.nodeId, sessionName: input.sessionName, armId, hookEvent: input.hookEvent, generation: input.generation });
+    this.deps.emit?.({ type: "transport.hook_bridge_armed", nodeId: input.nodeId, sessionName: input.sessionName, armId, hookEvent: input.hookEvent, generation: input.generation,
+      ...(input.pendingOrder ? { pendingOrder: input.pendingOrder } : {}) });
     return { armId };
   }
 
