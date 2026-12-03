@@ -1348,7 +1348,7 @@ export async function buildExecutionView(deps: ExecutionViewDeps, opts?: {
             WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed')
           ${boundary}
         ORDER BY w.transition_id DESC LIMIT 1`)
-      .get(r.qitem_id)) as { wake_ref: string; phase: string } | undefined;
+      .get(r.qitem_id), deps.db) as { wake_ref: string; phase: string } | undefined;
     // park_kind is a CLOSED enum from the DESIGN: deliberate-with-wake |
     // stalled | indeterminate. Nothing else may leak in (the live artifact
     // once emitted 'working' here), and the enum member is lowercase.
