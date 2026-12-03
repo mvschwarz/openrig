@@ -578,7 +578,7 @@ export class CodexInPlaceRestart {
     }
     // Codex works in its -C directory, which keeps the process's own cwd (a launch from another directory shows the
     // launcher's), so the relaunch names the running Codex's -C when it had one, else the observed directory.
-    const workingRoot = runningWorkingRoot(runningArgv, facts.cwd, cwd);
+    const workingRoot = runningWorkingRoot(runningArgv, facts.cwd, cwd, process.platform === "win32" ? nodePath.win32 : nodePath.posix);
     if (workingRoot === undefined) return { ok: false, code: "settings_unverified", message: "The running Codex's working directory could not be read to resolve its relative -C option. Nothing was stopped." };
     const relaunchBinding: NodeBinding = { ...binding, cwd: workingRoot };
     let launchShell: string | undefined;
@@ -1128,7 +1128,7 @@ const VALUE_OPTIONS: Record<string, keyof Omit<EffectiveSettings, "bypass" | "co
 };
 
 /** The effective directory: explicit absolute root, relative root against the Codex process cwd, else the pane fallback. */
-function runningWorkingRoot(argv: string[], cwd: string | null, fallback: string): string | undefined {
+function runningWorkingRoot(argv: string[], cwd: string | null, fallback: string, paths: typeof nodePath.posix): string | undefined {
   let root: string | undefined;
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index]!;
@@ -1139,8 +1139,8 @@ function runningWorkingRoot(argv: string[], cwd: string | null, fallback: string
     else if (Object.hasOwn(VALUE_OPTIONS, arg)) index += 1;
   }
   if (!root) return fallback;
-  if (nodePath.isAbsolute(root)) return nodePath.normalize(root);
-  return cwd ? nodePath.resolve(cwd, root) : undefined;
+  if (paths.isAbsolute(root)) return paths.normalize(root);
+  return cwd ? paths.resolve(cwd, root) : undefined;
 }
 
 /** The launch choices a running Codex's argv records, reused so the relaunch keeps them without probing. */

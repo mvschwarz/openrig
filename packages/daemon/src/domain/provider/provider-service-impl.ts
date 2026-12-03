@@ -170,9 +170,9 @@ export class ProviderServiceImpl implements ProviderService {
   private homes() {
     const env = this.deps.env ?? process.env;
     return {
-      codexHome: env.CODEX_HOME || nodePath.join(env.HOME ?? os.homedir(), ".codex"),
-      claudeConfigDir: env.CLAUDE_CONFIG_DIR,
-      home: env.HOME ?? os.homedir(),
+      codexHome: resolveCodexHome(env).codexHome,
+      claudeConfigDir: readPlatformEnv(env, "CLAUDE_CONFIG_DIR"),
+      home: readPlatformEnv(env, "HOME") || os.homedir(),
     };
   }
 

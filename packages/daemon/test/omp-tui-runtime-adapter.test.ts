@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { windowsPowerShell } from "../src/domain/windows-executables.js";
 import { memoryProjectionFiles } from "./helpers/omp-files.js";
 import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
@@ -7,36 +9,41 @@ import * as nodePath from "node:path";
 import { OmpTuiRuntimeAdapter } from "../src/adapters/omp-tui-runtime-adapter.js";
 import { OmpTuiResumeAdapter } from "../src/adapters/omp-tui-resume.js";
 import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
-import { ompSeatPaths } from "../src/adapters/omp-seat-protocol.js";
+import { buildWindowsOmpLaunch, ompSeatPaths } from "../src/adapters/omp-seat-protocol.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 import type { ProjectionEntry, ProjectionPlan } from "../src/domain/projection-planner.js";
 
 // OMP runs natively in the pane. These tests model the pane and the seat extension: a sent launch command stands
 // for OMP starting, and `omp` (below) decides what its extension then writes to the seat sidecar.
 
-const stateRoot = "/openrig/state/omp";
+const stateRoot = nodePath.resolve("/openrig/state/omp");
 const seat = "omp-worker@rig";
 const paths = ompSeatPaths(stateRoot, seat);
 const parentFile = "/openrig/state/omp/parent/sessions/parent.jsonl";
-const currentFile = `${paths.sessionsDir}/current.jsonl`;
+const currentFile = nodePath.join(paths.sessionsDir, "current.jsonl");
 const extension = "/daemon/assets/omp/openrig-seat.js";
 
 type Omp = (launchId: string, command: string) => Record<string, unknown> | null;
 
 function fakeSeat(files: Record<string, string>, omp: Omp = (launchId) => ({ ready: true, launchId, sessionFile: currentFile, auth: "ok", updatedAt: "t" })) {
+  const key = (p: string) => nodePath.normalize(p);
+  for (const [p, content] of Object.entries(files)) {
+    if (key(p) !== p) { delete files[p]; files[key(p)] = content; }
+  }
   const fs = {
     ...memoryProjectionFiles(files),
-    copyFile: (source: string, dest: string) => { files[dest] = files[source]!; },
-    readFile: (path: string) => {
-      if (!(path in files)) throw Object.assign(new Error(`No such file: ${path}`), { code: "ENOENT" });
-      return files[path]!;
+    copyFile: (source: string, dest: string) => { files[key(dest)] = files[key(source)]!; },
+    readFile: (p: string) => {
+      if (!(key(p) in files)) throw Object.assign(new Error(`No such file: ${p}`), { code: "ENOENT" });
+      return files[key(p)]!;
     },
-    writeFile: (path: string, content: string) => { files[path] = content; },
-    exists: (path: string) => path in files || Object.keys(files).some((file) => file.startsWith(`${path}/`)),
+    writeFile: (p: string, content: string) => { files[key(p)] = content; },
+    exists: (p: string) => key(p) in files || Object.keys(files).some(file => file.startsWith(key(p) + nodePath.sep)),
     mkdirp: () => {},
     listFiles: (dir: string) => {
-      const found = Object.keys(files).filter((file) => file.startsWith(`${dir}/`)).map((file) => file.slice(dir.length + 1));
-      if (found.length === 0 && dir in files) throw new Error("ENOTDIR");
+      const prefix = key(dir) + nodePath.sep;
+      const found = Object.keys(files).filter(file => file.startsWith(prefix)).map(file => file.slice(prefix.length));
+      if (found.length === 0 && key(dir) in files) throw new Error("ENOTDIR");
       return found;
     },
   };
@@ -138,7 +145,7 @@ describe("OMP launches natively", () => {
   it.each([["full_bypass", "yolo"], [undefined, "always-ask"]])("maps posture %s to %s and reports what it applied", async (launchPosture, approvalMode) => {
     const { adapter, sent } = fakeSeat({ [currentFile]: "session" });
     const result = await adapter.launchHarness(binding({ launchPosture }), { name: seat });
-    expect(result).toMatchObject({ ok: true, appliedLaunch: { runtime: "omp-tui", axis: "permission", state: "observed", value: approvalMode } });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, appliedLaunch: { runtime: "omp-tui", axis: "permission", state: "observed", value: approvalMode } });
     expect(sent()).toContain(`'--approval-mode' '${approvalMode}'`);
   });
 
@@ -236,7 +243,7 @@ describe("OMP exact session tokens", () => {
     const adapter = new OmpTuiResumeAdapter(launcher, (path) => fs.exists(path));
     expect(adapter.canResume("pi_session_file", currentFile)).toBe(false);
     const result = await adapter.resume(seat, "omp_tui_session_file", currentFile, "/work", "openrouter/example", "floor", "high");
-    expect(result).toMatchObject({ ok: true, appliedLaunch: { runtime: "omp-tui", axis: "permission", value: "always-ask" } });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, appliedLaunch: { runtime: "omp-tui", axis: "permission", value: "always-ask" } });
     expect(sent()).toContain("'--thinking' 'high'");
     expect(sent()).toContain(`'--session' '${currentFile}'`);
     expect(await adapter.resume(seat, "omp_tui_session_file", `${paths.sessionsDir}/gone.jsonl`, "/work")).toMatchObject({ ok: false, code: "retry_fresh" });
@@ -302,7 +309,7 @@ describe("OMP projection into the seat's own home", () => {
     const result = await adapter.project(plan([entry({ category: "skill", effectiveId: "review", absolutePath: "/src/review" })]), binding());
     expect(result.projected).toEqual(["review"]);
     expect(fs.readFile(`${paths.agentDir}/skills/review/scripts/run.sh`)).toBe("#!/bin/sh");
-    expect(adapter.skillTargetPath(seat, "review")).toBe(`${paths.agentDir}/skills/review/SKILL.md`);
+    expect(adapter.skillTargetPath(seat, "review")).toBe(nodePath.join(paths.agentDir, "skills", "review", "SKILL.md"));
   });
 
   it("protects edited managed skills during projection", async () => {
@@ -316,7 +323,7 @@ describe("OMP projection into the seat's own home", () => {
   it("keeps managed guidance in the seat's agent folder, never the repository's AGENTS.md", async () => {
     const { adapter, fs } = fakeSeat({ "/src/guide.md": "Team guidance" });
     const choice = adapter.guidanceFileFor(binding());
-    expect(choice).toEqual({ file: `${paths.agentDir}/AGENTS.md` });
+    expect(choice).toEqual({ file: nodePath.join(paths.agentDir, "AGENTS.md") });
     await adapter.project(plan([entry({ category: "guidance", effectiveId: "guide.md", mergeStrategy: "managed_block", absolutePath: "/src/guide.md" })]),
       binding({ guidanceFile: choice.file }));
     expect(fs.readFile(`${paths.agentDir}/AGENTS.md`)).toContain("Team guidance");
@@ -341,9 +348,9 @@ describe("OMP projection into the seat's own home", () => {
     expect(fs.exists(`${paths.pluginsDir}/core/skills/refocusing/SKILL.md`)).toBe(true);
     await adapter.launchHarness(binding(), { name: seat });
     // The plugin is loaded as an extension package after the seat extension, so its skills come with it.
-    expect(sent()).toContain(`'-e' '${extension}' '-e' '${paths.pluginsDir}/core'`);
+    expect(sent()).toContain(`'-e' '${extension}' '-e' '${nodePath.join(paths.pluginsDir, "core")}'`);
     expect(await adapter.listInstalled(binding())).toEqual(expect.arrayContaining([
-      { effectiveId: "core", category: "plugin", installedPath: `${paths.pluginsDir}/core` },
+      { effectiveId: "core", category: "plugin", installedPath: nodePath.join(paths.pluginsDir, "core") },
     ]));
   });
 
@@ -354,14 +361,14 @@ describe("OMP projection into the seat's own home", () => {
     });
     const selected = entry({ category: "plugin", effectiveId: "core", absolutePath: "/plugins/core" });
     await adapter.project(plan([selected]), binding());
-    expect(launcher.pluginRoots(seat)).toEqual([`${paths.pluginsDir}/core`]);
+    expect(launcher.pluginRoots(seat)).toEqual([nodePath.join(paths.pluginsDir, "core")]);
     if (change === "failed") fs.copyFile = () => { throw new Error("copy failed"); };
     const result = await adapter.project(plan(change === "removed" ? [] : [
       { ...selected, ...(change === "foreign" ? { pluginType: "claude" as const } : {}) },
     ]), binding());
     expect(result.failed).toHaveLength(change === "failed" ? 1 : 0);
     expect(fs.exists(`${paths.pluginsDir}/core/index.js`)).toBe(true);
-    expect(launcher.pluginRoots(seat)).toEqual(change === "failed" ? [paths.pluginsDir + "/core"] : []);
+    expect(launcher.pluginRoots(seat)).toEqual(change === "failed" ? [nodePath.join(paths.pluginsDir, "core")] : []);
     expect((await adapter.listInstalled(binding())).filter(item => item.category === "plugin")).toHaveLength(change === "failed" ? 1 : 0);
   });
 
@@ -386,7 +393,7 @@ describe("OMP projection into the seat's own home", () => {
     const initial = await adapter.project(selected, binding());
     expect(initial.failed).toEqual([]);
     expect(initial.warnings ?? []).toEqual([]);
-    const installed = paths.pluginsDir + "/core";
+    const installed = nodePath.join(paths.pluginsDir, "core");
     expect(launcher.pluginRoots(seat)).toEqual([installed]);
     const healthy = fs.readFile(paths.selectedPluginsPath);
     if (fault === "invalid JSON") files[paths.selectedPluginsPath] = "{";
@@ -404,7 +411,7 @@ describe("OMP projection into the seat's own home", () => {
     expect(result.warnings).toContainEqual(expect.stringContaining("source refresh failed"));
     expect(files[paths.selectedPluginsPath]).toBe(original);
     expect(result.warnings).toContainEqual(expect.stringContaining(paths.selectedPluginsPath));
-    expect(fs.readFile(installed + "/index.js")).toBe(files["/source/index.js"]);
+    expect(fs.readFile(installed + "/index.js")).toBe(fs.readFile("/source/index.js"));
     expect(await adapter.launchHarness(binding(), { name: seat })).toMatchObject({
       ok: true, warnings: [expect.stringContaining(paths.selectedPluginsPath)],
     });
@@ -563,6 +570,31 @@ it.each(["skill", "plugin"])("preserves binary bytes and executable modes in %s 
     const target = category === "skill" ? nodePath.join(launcher.paths(seat).agentDir, "skills", "binary", "asset")
       : nodePath.join(launcher.paths(seat).pluginsDir, "binary", "asset");
     expect(realFs.readFileSync(target)).toEqual(bytes);
-    expect(realFs.statSync(target).mode & 0o777).toBe(0o755);
+    expect(realFs.statSync(target).mode & 0o777).toBe(realFs.statSync(nodePath.join(source, "asset")).mode & 0o777);
   } finally { realFs.rmSync(root, { recursive: true, force: true }); }
+});
+
+it.runIf(process.platform === "win32")("starts the OMP child with the selected argv, cwd and scoped Windows environment", () => {
+  const dir = realFs.mkdtempSync(nodePath.join(os.tmpdir(), "omp native "));
+  try {
+    const script = nodePath.join(dir, "record.cjs");
+    realFs.writeFileSync(script, "console.log(JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), home: process.env.USERPROFILE, generation: process.env.OPENRIG_OCCUPANT_GENERATION, foreign: process.env.OMP_UNRELATED_FIXTURE }))");
+    const paths = ompSeatPaths(dir, "seat@rig");
+    const command = buildWindowsOmpLaunch({
+      ompCommand: process.execPath, paths, cwd: dir, launchId: "attempt", seatExtensionPath: script, approvalMode: "always-ask",
+    }, nodePath.dirname(process.execPath), ".EXE", { OPENRIG_OCCUPANT_GENERATION: "current" }, [process.execPath, script]);
+    const file = nodePath.join(dir, "launch.ps1");
+    realFs.writeFileSync(file, command + "\nexit $LASTEXITCODE");
+    const output = execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-File", file], {
+      encoding: "utf8", windowsHide: true, env: { ...process.env, OPENRIG_OCCUPANT_GENERATION: "old", OMP_UNRELATED_FIXTURE: "outside" },
+    });
+    const observed = JSON.parse(output);
+    expect(observed.generation).toBe("current");
+    expect(observed.home).toBe(paths.seatRoot);
+    expect(observed.foreign).toBeUndefined();
+    expect(realFs.realpathSync.native(observed.cwd)).toBe(realFs.realpathSync.native(dir));
+    expect(observed.argv.slice(0, 5)).toEqual([realFs.realpathSync.native(process.execPath), "--cwd", dir, "--session-dir", paths.sessionsDir]);
+  } finally {
+    realFs.rmSync(dir, { recursive: true, force: true });
+  }
 });

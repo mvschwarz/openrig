@@ -1,4 +1,3 @@
-import { windowsPowerShell } from "../domain/windows-executables.js";
 import { readNamedSessionCommand, readNamedSessionPid } from "./session-pane-lookup.js";
 import { listNamedSessionPanes } from "./session-pane-lookup.js";
 import { restoreSessionUserHome } from "../domain/managed-restore-read-access.js";
@@ -32,7 +31,7 @@ import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/m
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
 import { shellQuote, shellWord } from "./shell-quote.js";
 import { resourceDirectoryPath, resourceIdFromDirectoryName } from "../domain/resource-directory-name.js";
-import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand, parseManagedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
+import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
 import { isOwnedCollectorCommand, removeOwnedClaudeSettings, removeRepointedLegacyCollector, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
 import { type ClaudeJsonFragmentType } from "../domain/types.js";
 import { insideMissingFolder, isFilesystemRoot } from "../domain/cwd-resolution.js";
@@ -1694,14 +1693,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // A user's own status line command wins; only OpenRig's collector command is installed or refreshed.
     // If this command's shape changes, keep the old shape recognised in isOwnedCollectorCommand, or
     // seats holding it will never be refreshed.
-    const legacyCollectorCmd = managedClaudeNodeCommand(this.nodeExecutable, collectorDest, contextDir, providerUsageDir);
-    const collectorArgs = parseManagedClaudeNodeCommand(legacyCollectorCmd)!;
-    // A bare executable plus an encoded literal call works through either Git Bash
-    // or PowerShell; a quoted executable alone is only an expression in PowerShell.
-    const collectorCmd = process.platform === "win32"
-      ? windowsPowerShell(process.env, "shell-bootstrap") + " -NoProfile -NonInteractive -EncodedCommand " + Buffer.from(
-        "& " + [collectorArgs.executable, ...collectorArgs.args].map(value => "'" + value.replaceAll("'", "''") + "'").join(" "), "utf16le").toString("base64")
-      : legacyCollectorCmd;
+    const collectorCmd = managedClaudeNodeCommand(this.nodeExecutable, collectorDest, contextDir, providerUsageDir);
     const current = statusLine["command"];
     if (typeof current === "string" && current.trim() !== "" && current !== collectorCmd && !isOwnedCollectorCommand(current)) return;
     // Already installed as wanted: no write. Compared by value, so another writer's key order or spacing isn't a
@@ -1776,11 +1768,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       return { changed: false, delivered: false, sourceMissing: false, manifestUnavailable: false, settingsUnparseable: false, folderMissing: true };
     }
     const relayDest = claudeActivityRelayPath(this.stateDir ?? undefined);
-    const legacyOwnedCmd = managedClaudeNodeCommand(this.nodeExecutable, relayDest);
-    const parsedOwnedCmd = parseManagedClaudeNodeCommand(legacyOwnedCmd)!;
-    const ownedCmd = process.platform === "win32"
-      ? "& " + [parsedOwnedCmd.executable, ...parsedOwnedCmd.args].map(value => "'" + value.replaceAll("'", "''") + "'").join(" ")
-      : legacyOwnedCmd;
+    const ownedCmd = managedClaudeNodeCommand(this.nodeExecutable, relayDest);
     const settingsPath = nodePath.join(cwd, ".claude", "settings.local.json");
 
     // PREVALIDATE BEFORE ANY MUTATION using the SHARED delivery validation (same gate

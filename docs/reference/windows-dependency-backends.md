@@ -51,13 +51,18 @@ For a standalone copy of the Windows installer or polluter finder, include the
 sibling `npm-command.mjs` helper. The repository and shipped skill already carry
 it. Release packaging still uses the existing Git-for-Windows build-shell
 contract; that build-time dependency is separate from native runtime launch.
-# Upstream refresh: 2026-11-19
 
-The Windows candidate is rebased onto upstream `2f637b78e9b57138f44de14213b5dcc822d5b047`.
+## Upstream consumers
+
+The December refresh includes upstream through `f6bac062027cc5a35cdb636963c5318bef097d59`.
 New upstream consumers retain the same native dependency boundaries:
 
 | Capability | Canonical Windows implementation | Consumer rule |
 | --- | --- | --- |
+| OMP interactive launch | `adapters/omp-seat-protocol.ts`, `adapters/windows-launch.ts` | Use the same OMP arguments and environment allowlist on both platforms. Windows starts the resolved executable with structured arguments and the seat working directory. |
+| Claude activity and context hooks | `domain/claude-activity-hooks.ts` | The adapter and launch telemetry use the same literal command renderer and ownership parser. |
+| Saved Codex accounts | `domain/codex-auth.ts` | Profile discovery and switching resolve the same home and verify file privacy with the platform backend. |
+| Herdr core placement | `domain/terminal/herdr-app-provider.ts` | Native core and window placements retain the same nonce-bearing viewer and verified local or SSH tile command. The native writable tile uses psmux's ignore-size flag. |
 | Process census and PID creation identity | `domain/windows-process-table.ts` | Preserve an observed PID and parent when identity fields are unreadable; mark it explicitly. Missing identity is neither process absence nor a unique runtime. Lifecycle reservations read one PID's CIM creation stamp through this same backend. |
 | Run-bound Pi/community reporting | `domain/runner-grant-launch.ts` with `adapters/windows-launch.ts` | Prepare the existing structured `ProcessStartInfo` launch after environment selection. Transfer the grant through the selected private psmux session environment and the child environment, never token argv or `/bin/sh`. |
 | Herdr live attachment reuse | `domain/terminal/herdr-live-workspace.ts` | CLI and daemon share the proof, including native per-session psmux client inventories and the existing tile-attach decoder. The CLI's compatibility export delegates to it. |
