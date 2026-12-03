@@ -186,6 +186,8 @@ describe("network connector", () => {
   let bindings: NetworkBindingStore;
   let hub: FakeHub;
   let deps: NetworkConnectorDeps;
+  /** Each seat's current occupant generation, as the session registry gives it to the queue. */
+  let occupants: Map<string, string>;
   beforeEach(() => {
     db = new Database(":memory:");
     migrate(db, ALL_MIGRATIONS);
@@ -193,7 +195,9 @@ describe("network connector", () => {
     const node = rigs.addNode(rigs.createRig("lab").id, "impl", { runtime: "claude-code" });
     db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES ('s1', ?, 'dev-impl@lab', 'running')").run(node.id);
     home = mkdtempSync(join(tmpdir(), "openrig-connector-"));
-    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+    occupants = new Map([["dev-impl@lab", "gen-1"]]);
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }),
+      resolveOccupantGeneration: (session) => occupants.get(session) ?? null });
     bindings = new NetworkBindingStore(db, home);
     hub = new FakeHub();
     deps = { db, queueRepo: repo, bindings, home, connect: hub.connect };
@@ -1670,6 +1674,24 @@ describe("network connector", () => {
       Object.assign(hub.items.get(sent.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Use the public audience." });
       await runNetworkBindingPass(deps, binding);
       expect(repo.getById(work.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+      expect(unparks(work.qitemId)).toHaveLength(1);
+      expect(wakesFor(work.qitemId).filter((id) => !wakes.includes(id))).toEqual([expect.stringMatching(/^wake-intent-blocker-\d+$/)]);
+    });
+
+    it("a seat whose occupant changed while the question was open gets the work released to pending with one wake, never in progress under a claim it didn't make", async () => {
+      const { binding, work } = await questioned();
+      hub.refuseCreate = (input) => input.requesterOf ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null;
+      expect((await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "qr-only", body: "Only question" })).state).toBe("unknown");
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "qr-only" });
+      // The handover: a new occupant, and the retiree's in-progress claims released. This work is blocked, so none is.
+      occupants.set("dev-impl@lab", "gen-2");
+      expect(repo.releaseClaimsByGeneration("gen-1")).toBe(0);
+      const wakes = wakesFor(work.qitemId);
+      hub.refuseCreate = (input) => input.requesterOf ? new HubError("refused", "The requester is gone.", "requester_gone") : null;
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("qr-only")!.state).toBe("failed");
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+      expect(repo.listTransitions(work.qitemId).some((t) => t.transitionNote?.includes("as it was when the question was asked"))).toBe(false);
       expect(unparks(work.qitemId)).toHaveLength(1);
       expect(wakesFor(work.qitemId).filter((id) => !wakes.includes(id))).toEqual([expect.stringMatching(/^wake-intent-blocker-\d+$/)]);
     });

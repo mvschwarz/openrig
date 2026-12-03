@@ -587,8 +587,8 @@ function firstOpenPriorState(deps: NetworkRequestDeps, workId: string, destinati
  *  pending, or waiting on an item still open here. That state is put back before the question closes, so the queue has no
  *  release to make and stages no wake: no answer came. The command that asked reports the refusal; one the connector's
  *  pass finds later is on the work's transitions, and a claimed row that then goes quiet is the stuck sweep's to raise.
- *  Only when the work still holds exactly this question's wait (an owner's later choice wins). Anything else is left to the
- *  queue's ordinary release. */
+ *  Only when the work still holds exactly this question's wait (an owner's later choice wins), and, for in progress, only
+ *  when the claim is the seat's current occupant's. Anything else is left to the queue's ordinary release. */
 function restoreRequesterWait(deps: NetworkRequestDeps, receipt: RequestRow, question: QueueItem, error: HubError): string | null {
   const workId = receipt.requester_local_qitem_id;
   if (!workId || !requesterPrior(question.tags)) return null;
@@ -606,6 +606,9 @@ function restoreRequesterWait(deps: NetworkRequestDeps, receipt: RequestRow, que
       }
       const earlier = firstOpenPriorState(deps, workId, work.destinationSession, question, ownWaits);
       if (!earlier) return [];
+      // A claim goes back only to the occupant who made it. A handover or switch while the question was open left this
+      // blocked work out of its release, so the queue's ordinary release now hands it to the current occupant, with a wake.
+      if (earlier.state === "in-progress" && !deps.queueRepo.claimedByCurrentOccupant(work.qitemId)) return [];
       const refused = `The network hub refused the requester question ${question.qitemId}${error.code ? ` (${error.code})` : ""}, so this work`;
       return deps.queueRepo.updateWithinTransaction(earlier.state === "blocked"
         ? { qitemId: work.qitemId, actorSession: session, expectState: "blocked", state: "blocked", blockedOn: earlier.blockedOn,
