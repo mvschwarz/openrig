@@ -107,13 +107,13 @@ export function parseHubToolResult(result: { isError?: boolean; content?: unknow
   const text = content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n");
   if (result.isError) {
     const detail = (result.structuredContent ?? {}) as { code?: unknown; outcome?: unknown; retryable?: unknown };
-    const code = typeof detail.code === "string" ? detail.code : undefined;
+    const shown = refusedText(text);
+    const code = typeof detail.code === "string" ? detail.code : shown.code;
     // A create whose outcome the hub couldn't tell, new work its fair-use limit holds back, or a request the hub couldn't
     // make to its own daemon is to be tried again (a create with the same id); none is a refusal.
     const kind = detail.outcome === "unknown" || detail.retryable === true || (code !== undefined && HUB_TRANSIENT_CODES.has(code))
       ? "unavailable" : "refused";
-    const shown = refusedText(text);
-    throw new HubError(kind, shown.message, code ?? shown.code, text ? text.slice(0, 2000) : undefined);
+    throw new HubError(kind, shown.message, code, text ? text.slice(0, 2000) : undefined);
   }
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }
