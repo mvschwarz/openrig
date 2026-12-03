@@ -18,14 +18,23 @@ type ClaimOutcome =
   | { ok: true; claimId: string; reused: boolean; outputDir: string; session: string; jobId: string }
   | { ok: false; reason: string };
 
+export interface PacketRebuild { available: boolean; reason?: string; transcriptPath?: string }
+
+/** A later lookup by exact job and session: a fresh claim with its release command, or why not and what the same-session rebuild has. */
+export type PacketLookup =
+  | { ok: true; claimId: string; reused: boolean; outputDir: string; session: string; jobId: string; release: string }
+  | { ok: false; reason: string; rebuild: PacketRebuild };
+
 export interface PacketPreview {
   enabled: boolean;
   limit: number | null;
   roots: string[];
   eligibleCount: number;
   eligibleBytes: number;
+  /** True when a folder or file could not be read, so the byte total leaves it out. */
+  bytesPartial: boolean;
   bytesKind: string;
-  sessions: Record<string, { eligible: Array<{ jobId: string; bytes: number }>; kept: Array<{ jobId: string; reason: string }>; overLimit: boolean }>;
+  sessions: Record<string, { eligible: Array<{ jobId: string; bytes: number; partial?: boolean }>; kept: Array<{ jobId: string; reason: string }>; overLimit: boolean }>;
   notCovered: Array<{ path: string; reason: string }>;
 }
 
@@ -39,6 +48,8 @@ interface RetentionModule {
   claimForMarker(input: { home: string; marker: Record<string, unknown>; attemptId: string | null; occupant: string; reader: string }): ClaimOutcome | null;
   claimLatest(input: { home: string; session: string; attemptId: string | null; occupant: string; reader: string }): ClaimOutcome;
   releaseClaim(input: { home: string; session: string; jobId: string; claimId: string; attemptId: string | null; occupant: string }): { ok: boolean; reason?: string; already?: boolean };
+  validIdentity(session: unknown, jobId: unknown): boolean;
+  lookupPacket(input: { home: string; session: string; jobId: string; attemptId: string | null; occupant: string; reader?: string }): PacketLookup;
   releaseCommand(claim: PacketRetentionClaim): string;
   preview(input: { home: string; limit?: number | null }): PacketPreview;
   apply(input: { home: string; limit?: number | null }): PacketApplyResult;
@@ -60,7 +71,7 @@ export function packetRetention(): RetentionModule | null {
 
 /** What a restore request says about the packet it holds for the agent. */
 export type RestorePacketClaim =
-  | { source: "marker" | "latest"; outputDir: string; release: string }
+  | { source: "marker" | "latest"; outputDir: string; session: string; jobId: string; release: string }
   | { refused: string };
 
 function sanitizeKey(value: string): string {
@@ -112,6 +123,8 @@ export function claimRestorePacket(input: {
   return {
     source,
     outputDir: outcome.outputDir,
+    session: outcome.session,
+    jobId: outcome.jobId,
     release: retention.releaseCommand({ session: outcome.session, jobId: outcome.jobId, claimId: outcome.claimId, attemptId: input.attemptId, occupant }),
   };
 }

@@ -6,7 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createRequire } from "node:module";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import nodeFs from "node:fs";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
@@ -18,12 +18,19 @@ const MODULE = resolve(HERE, "..", "assets", "plugins", "openrig-core", "hooks",
 const retention = createRequire(import.meta.url)(MODULE) as {
   claimPacket(input: ClaimInput): ClaimResult;
   releaseClaim(input: ReleaseInput): { ok: boolean; reason?: string };
-  recordKeep(input: { home: string; session: string; jobId: string; now?: string }): { ok: boolean; reason?: string };
+  recordKeep(input: { home: string; session: string; jobId: string; now?: string; untilByte?: number | null }): { ok: boolean; reason?: string };
   preview(input: { home: string; limit?: number | null }): Preview;
   apply(input: { home: string; limit?: number | null }): Applied;
   claimForMarker(input: { home: string; marker: { jobId?: string; outputDir?: string }; attemptId: string | null; occupant: string; reader: string }): (ClaimResult & { session?: string; jobId?: string }) | null;
   claimLatest(input: { home: string; session: string; attemptId: string | null; occupant: string; reader: string }): (ClaimResult & { session?: string; jobId?: string }) | { ok: false; reason: string };
   releaseCommand(claim: { session: string; jobId: string; claimId: string; attemptId: string | null; occupant: string }): string;
+  lookupPacket(input: { home: string; session: string; jobId: string; attemptId?: string | null; occupant: string; reader?: string }):
+    | { ok: true; claimId: string; outputDir: string; release: string } | { ok: false; reason: string; rebuild: { available: boolean; reason?: string; transcriptPath?: string } };
+  _removeForTests: {
+    scan(home: string, session?: string | null): Record<string, Array<{ session: string; jobId: string; outputDir: string | null }>>;
+    realRootsOf(packets: unknown): Set<string>;
+    removeOne(home: string, packet: { session: string; jobId: string; outputDir: string | null }, roots: Set<string>): { removed?: boolean; skipped?: string };
+  };
 };
 
 interface ClaimInput { home: string; session: string; jobId: string; attemptId: string | null; occupant: string; reader: string; now?: string }
@@ -36,8 +43,9 @@ interface Preview {
   roots: string[];
   eligibleCount: number;
   eligibleBytes: number;
+  bytesPartial: boolean;
   bytesKind: string;
-  sessions: Record<string, { eligible: Array<{ jobId: string; bytes: number }>; kept: Kept[]; overLimit: boolean }>;
+  sessions: Record<string, { eligible: Array<{ jobId: string; bytes: number; partial?: boolean }>; kept: Kept[]; overLimit: boolean }>;
   notCovered: Array<{ path: string; reason: string }>;
 }
 interface Applied { removed: Array<{ session: string; jobId: string }>; skipped: Array<{ session: string; jobId: string; reason: string }>; overLimit: string[] }
@@ -52,18 +60,33 @@ const jobsDir = () => join(home, "compaction", "packet-jobs");
 const rootDir = () => join(home, "run", "compaction-restore");
 
 /** One finished, published packet build for a session, as the finisher leaves it: a result file and a packet folder of five files. */
-function publishPacket(session: string, opts: { ok?: boolean; published?: boolean; keep?: boolean } = {}): { jobId: string; dir: string } {
+function publishPacket(session: string, opts: { ok?: boolean; published?: boolean; keep?: boolean; summary?: boolean; summarySession?: string; transcriptPath?: string; transcript?: { sessionId?: string; plain?: boolean; padTo?: number; snakeCase?: boolean }; noSessionId?: boolean; coverage?: { fromByte: number; bytes: number } } = {}): { jobId: string; dir: string } {
   stamp += 1;
   const jobId = `job-${session}-${stamp}`;
   const dir = join(rootDir(), `${session}-${String(stamp).padStart(4, "0")}`);
   mkdirSync(dir, { recursive: true });
-  for (const f of ["restore-instructions.md", "touched-files.md", "summary.json", "conversation.md", "manifest.json"]) writeFileSync(join(dir, f), `${f} of ${jobId}\n`.repeat(20));
+  for (const f of ["restore-instructions.md", "touched-files.md", "conversation.md", "manifest.json"]) writeFileSync(join(dir, f), `${f} of ${jobId}\n`.repeat(20));
+  // The writer's completion file, written last: without it, or with another session's id in it, a folder is not a packet (#4349).
+  if (opts.summary !== false) writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: opts.summarySession ?? `sid-${jobId}`, records: 3, ...(opts.coverage ? { coverage: opts.coverage } : {}) })}\n`);
   mkdirSync(jobsDir(), { recursive: true });
+  // A transcript the way Claude writes one: a JSON object per line, each naming its session.
+  let transcriptPath = opts.transcriptPath ?? null;
+  // The byte limit the writer is given (--until-byte): the coverage's end for a tail build, the transcript's size otherwise.
+  let untilByte: number | null = opts.coverage ? opts.coverage.fromByte + opts.coverage.bytes : null;
+  if (opts.transcript) {
+    transcriptPath = join(home, `${jobId}.jsonl`);
+    const sid = opts.transcript.sessionId ?? `sid-${jobId}`;
+    const line = (i: number) => JSON.stringify(opts.transcript?.plain ? { type: "user", n: i } : { [opts.transcript?.snakeCase ? "session_id" : "sessionId"]: sid, type: "user", message: { role: "user", content: `turn ${i}` } });
+    let text = Array.from({ length: 20 }, (_, i) => line(i)).join("\n") + "\n";
+    if (opts.transcript.padTo) text += `${JSON.stringify({ sessionId: sid, pad: "x".repeat(Math.max(0, opts.transcript.padTo - text.length - 40)) })}\n`;
+    writeFileSync(transcriptPath, text);
+    if (untilByte === null) untilByte = Buffer.byteLength(text);
+  }
   const result = opts.ok === false
     ? { jobId, ok: false, reason: "build failed", endedAt: `2026-12-02T10:00:0${stamp}Z` }
-    : { jobId, ok: true, outputDir: dir, published: opts.published !== false, endedAt: `2026-12-02T10:00:0${stamp}Z` };
+    : { jobId, ok: true, outputDir: dir, published: opts.published !== false, endedAt: `2026-12-02T10:00:0${stamp}Z`, marker: { sessionId: opts.noSessionId ? null : `sid-${jobId}`, transcriptPath } };
   writeFileSync(join(jobsDir(), `${session}.${jobId}.result.json`), `${JSON.stringify(result)}\n`);
-  if (opts.ok !== false && opts.published !== false && opts.keep !== false) expect(retention.recordKeep({ home, session, jobId, now: `2026-12-02T10:00:0${stamp}Z` }).ok).toBe(true);
+  if (opts.ok !== false && opts.published !== false && opts.keep !== false && opts.summary !== false && opts.summarySession === undefined) expect(retention.recordKeep({ home, session, jobId, now: `2026-12-02T10:00:0${stamp}Z`, untilByte }).ok).toBe(true);
   return { jobId, dir };
 }
 
@@ -357,7 +380,9 @@ describe("retention never stands between a seat and its restore", () => {
 // which a stale observation is acted on), and a failed inspection is never the same answer as "nothing to claim".
 
 /** Runs the real module in a child that stops inside the claim, holding the packet's lock, by pausing or by dying there. */
-function holdLockInChild(input: { session: string; jobId: string; mode: "pause" | "die"; pauseMs?: number }): { paused: Promise<void>; exited: Promise<{ code: number | null; out: string }> } {
+function holdLockInChild(input: { session: string; jobId: string; mode: "pause" | "die" }): { paused: Promise<void>; resume: () => void; exited: Promise<{ code: number | null; out: string }> } {
+  // The child stays paused until the test says so (a file appears), not for a fixed time: a slow machine cannot outlast it.
+  const go = join(home, `go-${input.session}-${input.jobId}`);
   const source = `
     const fs = require("node:fs");
     const retention = require(${JSON.stringify(MODULE)});
@@ -366,7 +391,7 @@ function holdLockInChild(input: { session: string; jobId: string; mode: "pause" 
       if (String(file).includes(".claim.") && args[1] && args[1].flag === "wx") {
         process.stdout.write("PAUSED\\n");
         if (${JSON.stringify(input.mode)} === "die") process.kill(process.pid, "SIGKILL");
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${input.pauseMs ?? 2500});
+        while (!fs.existsSync(${JSON.stringify(go)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       }
       return real.call(fs, file, ...args);
     };
@@ -378,8 +403,8 @@ function holdLockInChild(input: { session: string; jobId: string; mode: "pause" 
   let markPaused: () => void = () => {};
   const paused = new Promise<void>((resolveFn) => { markPaused = resolveFn; });
   child.stdout.on("data", (d) => { out += d; if (out.includes("PAUSED")) markPaused(); });
-  const exited = new Promise<{ code: number | null; out: string }>((resolveFn) => child.on("exit", (code) => resolveFn({ code, out })));
-  return { paused, exited };
+  const exited = new Promise<{ code: number | null; out: string }>((resolveFn) => child.on("close", (code) => resolveFn({ code, out })));   // "close": stdout is fully read before the result is parsed
+  return { paused, resume: () => writeFileSync(go, "go"), exited };
 }
 
 describe("a lock is never taken from an owner that may still be running", () => {
@@ -394,6 +419,7 @@ describe("a lock is never taken from an owner that may still be running", () => 
     expect(applied.removed).toEqual([]);
     expect(applied.skipped).toContainEqual({ session: "s1", jobId: a.jobId, reason: "lock-busy" });
     expect(existsSync(a.dir)).toBe(true);
+    writer.resume();   // the writer waits for apply to finish, however long that takes
     const done = await writer.exited;
     const got = JSON.parse(done.out.trim().split("\n").at(-1)!) as { ok: boolean; outputDir: string };
     expect(got.ok).toBe(true);
@@ -487,6 +513,259 @@ describe.skipIf(!canBlockReads)("a failed inspection is its own answer, never 'n
       expect(() => retention.apply({ home, limit: 1 })).toThrow();
       expect(() => retention.preview({ home, limit: 1 })).toThrow();
     });
+    expect(existsSync(a.dir)).toBe(true);
+  });
+});
+
+// #4349 review: how a reader finds and holds the exact packet it reads, and how apply decides again at deletion.
+
+describe("symlinked roots (macOS keeps /tmp and /var/folders behind symlinks)", () => {
+  it("a packet under a root reached through a symlink is eligible in preview and removed by apply, and the two agree", () => {
+    const realRoot = join(home, "real-packets");
+    mkdirSync(realRoot, { recursive: true });
+    mkdirSync(join(home, "run"), { recursive: true });
+    nodeFs.symlinkSync(realRoot, rootDir());
+    const a = publishPacket("s1"); const b = publishPacket("s1");
+    expect(nodeFs.realpathSync(a.dir)).not.toBe(a.dir);   // the recorded path really runs through a symlink
+    const previewed = retention.preview({ home, limit: 1 });
+    expect(previewed.sessions.s1?.eligible.map((e) => e.jobId)).toEqual([a.jobId]);
+    const applied = retention.apply({ home, limit: 1 });
+    expect(applied.removed).toEqual([{ session: "s1", jobId: a.jobId }]);
+    expect(existsSync(a.dir)).toBe(false);
+    expect(existsSync(b.dir)).toBe(true);
+  });
+
+  it("a packet whose own folder resolves outside the root is neither eligible nor removed: preview says why and apply leaves it", () => {
+    const a = publishPacket("s1"); const b = publishPacket("s1");
+    // The packet's folder is replaced by a link to a folder elsewhere after it was published.
+    const elsewhere = join(home, "elsewhere", "precious");
+    mkdirSync(elsewhere, { recursive: true });
+    for (const f of nodeFs.readdirSync(a.dir)) nodeFs.copyFileSync(join(a.dir, f), join(elsewhere, f));
+    rmSync(a.dir, { recursive: true, force: true });
+    nodeFs.symlinkSync(elsewhere, a.dir);
+    const previewed = retention.preview({ home, limit: 1 });
+    expect(previewed.sessions.s1?.eligible).toEqual([]);
+    expect(keptReasons(previewed, "s1", a.jobId).length).toBeGreaterThan(0);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([]);
+    expect(existsSync(join(elsewhere, "restore-instructions.md"))).toBe(true);
+    expect(existsSync(b.dir)).toBe(true);
+  });
+});
+
+describe("a claim file that cannot be recognized keeps the packet", () => {
+  it.each([
+    ["valid JSON of another shape", `{"hello": 1}`],
+    ["a list", `[]`],
+    ["null", `null`],
+    ["no disposition", `{"claimId":"x1","session":"s1","jobId":"JOB"}`],
+    ["an unknown disposition", `{"claimId":"x1","session":"s1","jobId":"JOB","disposition":"paused"}`],
+    ["a released record of another packet", `{"claimId":"x1","session":"s1","jobId":"other-job","disposition":"released"}`],
+    ["a released record whose id is not its file's", `{"claimId":"not-x1","session":"s1","jobId":"JOB","disposition":"released"}`],
+  ])("%s: apply skips the packet with its reason, preview says why, and nothing is removed", (_name, body) => {
+    const a = publishPacket("s1"); publishPacket("s1");
+    writeFileSync(join(jobsDir(), `s1.${a.jobId}.claim.x1.json`), body.replace("JOB", a.jobId));
+    expect(keptReasons(retention.preview({ home, limit: 1 }), "s1", a.jobId)).toContain("claim-unrecognized");
+    const applied = retention.apply({ home, limit: 1 });
+    expect(applied.removed).toEqual([]);
+    expect(applied.skipped).toContainEqual({ session: "s1", jobId: a.jobId, reason: "claim-unrecognized" });
+    expect(existsSync(a.dir)).toBe(true);
+  });
+
+  it("only a recognized released record ends protection: the same packet is removed after its reader releases", () => {
+    const a = publishPacket("s1"); publishPacket("s1");
+    const got = claim("s1", a.jobId) as { ok: true; claimId: string };
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([]);
+    expect(retention.releaseClaim({ home, session: "s1", jobId: a.jobId, claimId: got.claimId, attemptId: "attempt-1", occupant: "s1#gen1" }).ok).toBe(true);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([{ session: "s1", jobId: a.jobId }]);
+  });
+});
+
+describe("completeness and 'newest usable' are checked again where the decision is made", () => {
+  it.each([
+    ["no completion file", { summary: false }],
+    ["a completion file from another session", { summarySession: "another-session" }],
+  ])("a newer folder with %s is not a packet: the older complete one stays the newest usable and is kept", (_name, opts) => {
+    const a = publishPacket("s1"); const b = publishPacket("s1", opts);
+    const previewed = retention.preview({ home, limit: 1 });
+    expect(previewed.sessions.s1?.eligible).toEqual([]);
+    expect(keptReasons(previewed, "s1", b.jobId)).toContain("incomplete-or-failed");
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([]);
+    expect(existsSync(a.dir)).toBe(true);
+    expect(claim("s1", b.jobId)).toMatchObject({ ok: false });
+  });
+
+  it("a half-written completion file is incomplete, not unreadable", () => {
+    const a = publishPacket("s1"); const b = publishPacket("s1");
+    writeFileSync(join(b.dir, "restore-summary.json"), `{"sessionId": "sid-`);
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([]);
+    expect(existsSync(a.dir)).toBe(true);
+  });
+
+  it("when the newer packet disappears between the scan and the delete, the older one is kept", () => {
+    const a = publishPacket("s1"); const b = publishPacket("s1");
+    const packets = retention._removeForTests.scan(home);
+    const older = packets.s1!.find((p) => p.jobId === a.jobId)!;
+    const roots = retention._removeForTests.realRootsOf(packets);
+    rmSync(b.dir, { recursive: true, force: true });   // the newer packet goes after the scan, before the delete
+    expect(retention._removeForTests.removeOne(home, older, roots)).toEqual({ skipped: "no-newer-usable-packet" });
+    expect(existsSync(a.dir)).toBe(true);
+  });
+
+  it("a newer packet whose completion file vanished between the scan and the delete does not count either", () => {
+    const a = publishPacket("s1"); const b = publishPacket("s1");
+    const packets = retention._removeForTests.scan(home);
+    const older = packets.s1!.find((p) => p.jobId === a.jobId)!;
+    const roots = retention._removeForTests.realRootsOf(packets);
+    rmSync(join(b.dir, "restore-summary.json"));
+    expect(retention._removeForTests.removeOne(home, older, roots)).toEqual({ skipped: "no-newer-usable-packet" });
+    expect(existsSync(a.dir)).toBe(true);
+  });
+});
+
+describe.skipIf(!canBlockReads)("only 'not there' means absent", () => {
+  it("a packet folder that cannot be inspected (a permission error) is unknown to a reader and kept by apply, never 'no packet'", () => {
+    const a = publishPacket("s1"); publishPacket("s1");
+    chmodSync(rootDir(), 0o000);
+    try {
+      expect(claim("s1", a.jobId)).toMatchObject({ ok: false, reason: "unknown" });
+      expect(keptReasons(retention.preview({ home, limit: 1 }), "s1", a.jobId)).toContain("record-unreadable");
+      expect(retention.apply({ home, limit: 1 }).removed).toEqual([]);
+    } finally { chmodSync(rootDir(), 0o755); }
+    expect(existsSync(a.dir)).toBe(true);
+  });
+
+  it("a folder inside an eligible packet that cannot be read marks the byte total partial", () => {
+    const a = publishPacket("s1"); publishPacket("s1");
+    const sub = join(a.dir, "private");
+    mkdirSync(sub);
+    writeFileSync(join(sub, "x.txt"), "x".repeat(100));
+    chmodSync(sub, 0o000);
+    try {
+      const previewed = retention.preview({ home, limit: 1 });
+      expect(previewed.bytesPartial).toBe(true);
+      expect(previewed.sessions.s1?.eligible[0]).toMatchObject({ jobId: a.jobId, partial: true });
+    } finally { chmodSync(sub, 0o755); }
+    expect(retention.preview({ home, limit: 1 }).bytesPartial).toBe(false);
+  });
+});
+
+describe("a later lookup by exact job and session takes a fresh claim or says what the rebuild has", () => {
+  const reader = { attemptId: "lookup-1", occupant: "s1#gen2" };
+  const removedOld = (opts: Parameters<typeof publishPacket>[1]) => {
+    const a = publishPacket("s1", opts); publishPacket("s1");
+    expect(retention.apply({ home, limit: 1 }).removed).toEqual([{ session: "s1", jobId: a.jobId }]);
+    return a;
+  };
+
+  it("a reader that released and comes back through an older reference holds the packet again: apply keeps it, and the release command ends that hold", () => {
+    const a = publishPacket("s1"); publishPacket("s1");
+    const first = claim("s1", a.jobId) as { ok: true; claimId: string };
+    expect(retention.releaseClaim({ home, session: "s1", jobId: a.jobId, claimId: first.claimId, attemptId: "attempt-1", occupant: "s1#gen1" }).ok).toBe(true);
+    const again = retention.lookupPacket({ home, session: "s1", jobId: a.jobId, ...reader });
+    expect(again).toMatchObject({ ok: true, outputDir: a.dir });
+    expect((again as { release: string }).release).toContain(`--claim '${(again as { claimId: string }).claimId}'`);
+    expect(retention.apply({ home, limit: 1 }).skipped).toContainEqual({ session: "s1", jobId: a.jobId, reason: "open-claim" });
+    expect(existsSync(a.dir)).toBe(true);
+  });
+
+  it("an unavailable exact packet comes back unavailable with a rebuild source that was opened, names the same session and is as long as what the packet read", () => {
+    const a = removedOld({ transcript: {} });
+    const got = retention.lookupPacket({ home, session: "s1", jobId: a.jobId, ...reader });
+    expect(got).toEqual({ ok: false, reason: "unavailable", rebuild: { available: true, transcriptPath: join(home, `${a.jobId}.jsonl`) } });
+    expect(readdirSync(jobsDir()).filter((n) => n.includes(".claim.") && n.includes(".lookup.")).length).toBe(0);
+  });
+
+  it.each([
+    ["no transcript was recorded", {}, () => {}, "transcript-unknown"],
+    ["the recorded transcript is gone", { transcript: {} }, (a: { jobId: string }) => rmSync(join(home, `${a.jobId}.jsonl`)), "transcript-missing"],
+    ["the file is not a native transcript (no session id in any line)", { transcript: { plain: true } }, () => {}, "identity-unconfirmed"],
+    ["the file names another session", { transcript: { sessionId: "another-session" } }, () => {}, "transcript-other-session"],
+    ["the build recorded no session id", { transcript: {}, noSessionId: true }, () => {}, "identity-unknown"],
+    ["the transcript is shorter than what the packet read", { transcript: { padTo: 4000 } }, (a: { jobId: string }) => writeFileSync(join(home, `${a.jobId}.jsonl`), `${JSON.stringify({ sessionId: `sid-${a.jobId}` })}\n`), "transcript-shorter-than-packet"],
+    ["the packet covered a tail range the transcript no longer reaches", { transcript: {}, coverage: { fromByte: 1000, bytes: 5000 } }, () => {}, "transcript-shorter-than-packet"],
+    ["the record has no size or range to check the transcript against", { transcript: {} }, (a: { jobId: string }) => {
+      const keepFile = join(jobsDir(), `s1.${a.jobId}.keep.json`);
+      const keep = JSON.parse(readFileSync(keepFile, "utf8")) as Record<string, unknown>;
+      delete keep["untilByte"];
+      writeFileSync(keepFile, JSON.stringify(keep));
+    }, "coverage-unknown"],
+  ])("recovery when %s is reported as partial, with the reason, and no packet is held", (_name, opts, damage, reason) => {
+    const a = removedOld(opts as Parameters<typeof publishPacket>[1]);
+    (damage as (a: { jobId: string }) => void)(a);
+    expect(retention.lookupPacket({ home, session: "s1", jobId: a.jobId, ...reader })).toMatchObject({ ok: false, reason: "unavailable", rebuild: { available: false, reason } });
+  });
+
+  it("a transcript the writer reads with session_id lines, and one that kept growing after the packet was built, are still the rebuild source", () => {
+    const a = removedOld({ transcript: { snakeCase: true } });
+    appendFileSync(join(home, `${a.jobId}.jsonl`), `${JSON.stringify({ session_id: `sid-${a.jobId}`, type: "user", message: { role: "user", content: "after the packet" } })}\n`);
+    expect(retention.lookupPacket({ home, session: "s1", jobId: a.jobId, ...reader })).toMatchObject({ ok: false, rebuild: { available: true } });
+  });
+
+  it("the coverage a rebuild must reach is the byte limit the writer was given, not the file's size once the packet is published", () => {
+    const a = removedOld({ transcript: { padTo: 4000 } });
+    const keep = JSON.parse(readFileSync(join(jobsDir(), `s1.${a.jobId}.keep.json`), "utf8")) as Record<string, unknown>;
+    expect(keep["untilByte"]).toBe(statSync(join(home, `${a.jobId}.jsonl`)).size);
+    expect(keep).not.toHaveProperty("transcriptBytes");
+    // The transcript was trimmed back below the limit the writer read to: that is a different file, not a source.
+    writeFileSync(join(home, `${a.jobId}.jsonl`), `${JSON.stringify({ sessionId: `sid-${a.jobId}` })}\n`);
+    expect(retention.lookupPacket({ home, session: "s1", jobId: a.jobId, ...reader })).toMatchObject({ ok: false, rebuild: { available: false, reason: "transcript-shorter-than-packet" } });
+  });
+
+  it("a tail-built packet is covered when the transcript still reaches the end of the range it read", () => {
+    const a = removedOld({ transcript: { padTo: 7000 }, coverage: { fromByte: 1000, bytes: 5000 } });
+    expect(retention.lookupPacket({ home, session: "s1", jobId: a.jobId, ...reader })).toMatchObject({ ok: false, rebuild: { available: true } });
+  });
+
+  it.skipIf(!canBlockReads)("a transcript that cannot be read is unreadable, not a source", () => {
+    const a = removedOld({ transcript: {} });
+    const file = join(home, `${a.jobId}.jsonl`);
+    chmodSync(file, 0o000);
+    try {
+      expect(retention.lookupPacket({ home, session: "s1", jobId: a.jobId, ...reader })).toMatchObject({ ok: false, rebuild: { available: false, reason: "transcript-unreadable" } });
+    } finally { chmodSync(file, 0o644); }
+  });
+
+  it("a packet that was never there is 'no-packet' with the same rebuild answer, not an error", () => {
+    publishPacket("s1");
+    expect(retention.lookupPacket({ home, session: "s1", jobId: "never-built", ...reader })).toMatchObject({ ok: false, reason: "no-packet", rebuild: { available: false, reason: "transcript-unknown" } });
+  });
+
+  it.each([
+    ["a session with a path separator", "../escape", "job-1"],
+    ["a job id with a path separator", "s1", "../job"],
+    ["a dot-dot session", "..", "job-1"],
+    ["a job id with a dot", "s1", "job.1"],
+    ["an empty job id", "s1", ""],
+  ])("%s is not an identity: claim, lookup and release refuse it and touch nothing outside the jobs folder", (_name, session, jobId) => {
+    publishPacket("s1");
+    const before = readdirSync(home).sort();
+    expect(retention.claimPacket({ home, session, jobId, attemptId: "a", occupant: "o", reader: "lookup" })).toEqual({ ok: false, reason: "invalid-identity" });
+    expect(retention.lookupPacket({ home, session, jobId, ...reader })).toMatchObject({ ok: false, reason: "invalid-identity" });
+    expect(retention.releaseClaim({ home, session, jobId, claimId: "c", attemptId: "a", occupant: "o" })).toEqual({ ok: false, reason: "invalid-identity" });
+    expect(readdirSync(home).sort()).toEqual(before);
+  });
+});
+
+describe("a released record has to look like a release the module wrote", () => {
+  const written = (a: { jobId: string }, claimId: string) => JSON.parse(readFileSync(join(jobsDir(), `s1.${a.jobId}.claim.${claimId}.json`), "utf8")) as Record<string, unknown>;
+
+  it.each([
+    ["no release time", (r: Record<string, unknown>) => { r["releasedAt"] = null; }],
+    ["a release time that is not a time", (r: Record<string, unknown>) => { r["releasedAt"] = "yesterday-ish"; }],
+    ["no reader identity", (r: Record<string, unknown>) => { delete r["occupant"]; }],
+    ["no reader kind", (r: Record<string, unknown>) => { delete r["reader"]; }],
+    ["another record version", (r: Record<string, unknown>) => { r["version"] = 2; }],
+    ["no creation time", (r: Record<string, unknown>) => { delete r["createdAt"]; }],
+  ])("a claim marked released with %s keeps the packet", (_name, damage) => {
+    const a = publishPacket("s1"); publishPacket("s1");
+    const got = claim("s1", a.jobId) as { ok: true; claimId: string };
+    expect(retention.releaseClaim({ home, session: "s1", jobId: a.jobId, claimId: got.claimId, attemptId: "attempt-1", occupant: "s1#gen1" }).ok).toBe(true);
+    const record = written(a, got.claimId);
+    damage(record);
+    writeFileSync(join(jobsDir(), `s1.${a.jobId}.claim.${got.claimId}.json`), JSON.stringify(record));
+    const applied = retention.apply({ home, limit: 1 });
+    expect(applied.removed).toEqual([]);
+    expect(applied.skipped).toContainEqual({ session: "s1", jobId: a.jobId, reason: "claim-unrecognized" });
     expect(existsSync(a.dir)).toBe(true);
   });
 });

@@ -4,7 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Hono } from "hono";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -13,7 +13,7 @@ import { compactionRoutes } from "../src/routes/compaction.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const retention = createRequire(import.meta.url)(resolve(HERE, "..", "assets", "plugins", "openrig-core", "hooks", "scripts", "packet-retention.cjs")) as {
-  recordKeep(input: { home: string; session: string; jobId: string; now?: string }): { ok: boolean };
+  recordKeep(input: { home: string; session: string; jobId: string; now?: string; untilByte?: number | null }): { ok: boolean };
   claimPacket(input: Record<string, unknown>): { ok: boolean; claimId?: string };
 };
 
@@ -28,6 +28,7 @@ function publish(session: string): { jobId: string; dir: string } {
   const dir = join(home, "run", "compaction-restore", `${session}-${stamp}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "restore-instructions.md"), "x\n");
+  writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: `sid-${jobId}` })}\n`);
   mkdirSync(join(home, "compaction", "packet-jobs"), { recursive: true });
   writeFileSync(join(home, "compaction", "packet-jobs", `${session}.${jobId}.result.json`),
     `${JSON.stringify({ jobId, ok: true, outputDir: dir, published: true, endedAt: `2026-12-02T10:00:0${stamp}Z` })}\n`);
@@ -109,5 +110,55 @@ describe("compaction packet routes", () => {
       const res = await app("secret").request(`/api/compaction/packets/${verb}`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
       expect(res.status).toBe(401);
     }
+  });
+});
+
+describe("compaction packet claim route (#4349)", () => {
+  const body = (extra: Record<string, unknown> = {}) => ({ session: "s1", occupant: "s1#g2", attemptId: "lookup-1", ...extra });
+
+  it("takes a fresh claim on the exact packet, returns its release command, and apply keeps the packet while it is held", async () => {
+    const a = publish("s1"); publish("s1");
+    const res = await post("claim", body({ jobId: a.jobId }));
+    expect(res.status).toBe(200);
+    const got = await res.json() as { ok: boolean; outputDir: string; release: string; claimId: string };
+    expect(got).toMatchObject({ ok: true, outputDir: a.dir });
+    expect(got.release).toContain(`--claim '${got.claimId}'`);
+    const applied = await (await post("apply", { limit: 1 })).json() as { removed: unknown[]; skipped: Array<{ jobId: string; reason: string }> };
+    expect(applied.removed).toEqual([]);
+    expect(applied.skipped).toContainEqual({ session: "s1", jobId: a.jobId, reason: "open-claim" });
+    expect(existsSync(a.dir)).toBe(true);
+  });
+
+  it("a packet cleanup already took comes back unavailable with the rebuild answer, and no claim is made", async () => {
+    const a = publish("s1"); publish("s1");
+    await post("apply", { limit: 1 });
+    const res = await post("claim", body({ jobId: a.jobId }));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ ok: false, reason: "unavailable", rebuild: { available: false, reason: "transcript-unknown" } });
+  });
+
+  it.each([{ jobId: undefined }, { occupant: "" }, { session: 7 }, { attemptId: "" }])("a claim body missing part of its identity (%j) is refused", async (patch) => {
+    const a = publish("s1");
+    const res = await post("claim", { ...body({ jobId: a.jobId }), ...patch });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: "claim_invalid" });
+  });
+});
+
+describe("packet routes refuse names that are not the writer's identifiers (#4349 review)", () => {
+  it.each([
+    ["claim", { session: "../escape", jobId: "job-1", occupant: "o" }],
+    ["claim", { session: "s1", jobId: "../job", occupant: "o" }],
+    ["claim", { session: "s1", jobId: "job.1", occupant: "o" }],
+    ["release", { session: "..", jobId: "job-1", claimId: "c", attemptId: null, occupant: "o" }],
+    ["release", { session: "s1", jobId: "a/b", claimId: "c", attemptId: null, occupant: "o" }],
+  ])("%s with %j is refused with 400 and nothing is read or written", async (route, payload) => {
+    publish("s1");
+    const jobs = join(home, "compaction", "packet-jobs");
+    const before = readdirSync(jobs).sort();
+    const res = await post(route, payload);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ error: route === "claim" ? "claim_invalid" : "release_invalid" });
+    expect(readdirSync(jobs).sort()).toEqual(before);
   });
 });

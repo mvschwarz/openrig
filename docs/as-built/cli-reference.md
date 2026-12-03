@@ -1187,6 +1187,7 @@ for producer/consumer wiring and launch-scoped state lifetime.
 |---|---|---|
 | `rig compaction-packets preview` | — | `--limit <n>`<br>`--json` |
 | `rig compaction-packets apply` | — | `--limit <n>` **required**<br>`--json` |
+| `rig compaction-packets claim` | — | `--session <session>` **required**<br>`--job <jobId>` **required**<br>`--occupant <occupant>` **required**<br>`--attempt <attemptId>`<br>`--json` |
 | `rig compaction-packets release` | — | `--session <session>` **required**<br>`--job <jobId>` **required**<br>`--claim <claimId>` **required**<br>`--attempt <attemptId>` **required**<br>`--occupant <occupant>` **required**<br>`--json` |
 
 - The restore packets the PreCompact hook leaves under the packet root. Nothing here runs on its own, and OpenRig never removes a packet by default: `apply` takes an explicit per-session count and there is no standing setting.

@@ -103,6 +103,7 @@ it("release through the real route ends a hold: apply keeps the packet while hel
   const make = (n: number) => {
     const jobId = `job-${n}`; const dir = join(home, "run", "compaction-restore", `s1-${n}`);
     mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "restore-instructions.md"), "x\n");
+    writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: `sid-${jobId}` })}\n`);
     mkdirSync(join(home, "compaction", "packet-jobs"), { recursive: true });
     writeFileSync(join(home, "compaction", "packet-jobs", `s1.${jobId}.result.json`), `${JSON.stringify({ jobId, ok: true, outputDir: dir, published: true, endedAt: `2026-12-02T10:00:0${n}Z` })}\n`);
     retention.recordKeep({ home, session: "s1", jobId, now: `2026-12-02T10:00:0${n}Z` });
@@ -120,4 +121,51 @@ it("release through the real route ends a hold: apply keeps the packet while hel
   expect(process.exitCode ?? 0).toBe(0);
   await command().parseAsync(["node", "rig", "apply", "--limit", "1"]);
   expect(existsSync(a.dir)).toBe(false);
+});
+
+// #4349 review: a later lookup by exact job and session, the release message for an unconfirmed outcome, and partial byte totals.
+
+it("claim sends the whole identity, prints the held packet and the release command", async () => {
+  const f = fake({ ok: true, outputDir: "/p/packet-1", release: "rig compaction-packets release --session 's1' --claim 'c1'", claimId: "c1" });
+  await run(f, "claim", "--session", "s1", "--job", "j1", "--occupant", "s1#g2", "--attempt", "lookup-1");
+  expect(f.post).toHaveBeenCalledWith("/api/compaction/packets/claim", { session: "s1", jobId: "j1", occupant: "s1#g2", attemptId: "lookup-1" }, { headers: terminalAuthHeaders() });
+  expect(f.out).toEqual(["Held: /p/packet-1", "When your last lookup is done, release it: rig compaction-packets release --session 's1' --claim 'c1'"]);
+});
+
+it("claim of a packet that is gone says nothing is held and names the same-session transcript rebuild", async () => {
+  const f = fake({ ok: false, reason: "unavailable", rebuild: { available: true, transcriptPath: "/t/s.jsonl" } }, 409);
+  await run(f, "claim", "--session", "s1", "--job", "j1", "--occupant", "s1#g2");
+  expect(f.post.mock.calls[0]![1]).toEqual({ session: "s1", jobId: "j1", occupant: "s1#g2", attemptId: null });
+  expect(f.err.join("\n")).toContain("Packet not available (unavailable): nothing is held, so do not read it.");
+  expect(f.err.join("\n")).toContain("Rebuild from the same session's transcript instead: /t/s.jsonl");
+  expect(process.exitCode).toBe(1);
+});
+
+it("claim with no usable rebuild source says it is a partial recovery and why", async () => {
+  const f = fake({ ok: false, reason: "unavailable", rebuild: { available: false, reason: "transcript-missing" } }, 409);
+  await run(f, "claim", "--session", "s1", "--job", "j1", "--occupant", "s1#g2");
+  expect(f.err.join("\n")).toContain("Partial recovery only: the transcript rebuild has no usable source (transcript-missing).");
+  expect(process.exitCode).toBe(1);
+});
+
+it("a release whose outcome could not be confirmed says so, not that the hold stays open", async () => {
+  const f = fake({ ok: false, reason: "unknown" }, 503);
+  await run(f, "release", "--session", "s1", "--job", "j", "--claim", "c", "--attempt", "a", "--occupant", "o");
+  const text = f.err.join("\n");
+  expect(text).toContain("Not released (unknown): the outcome and the packet's protection could not be confirmed. Run the same release command again.");
+  expect(text).not.toContain("the hold stays open");
+  expect(process.exitCode).toBe(2);
+});
+
+it("a release that was not found says the hold stays open", async () => {
+  const f = fake({ ok: false, reason: "not-found" }, 404);
+  await run(f, "release", "--session", "s1", "--job", "j", "--claim", "c", "--attempt", "a", "--occupant", "o");
+  expect(f.err.join("\n")).toContain("Not released (not-found): the hold stays open and the packet stays kept.");
+});
+
+it("preview marks a partial byte total", async () => {
+  const f = fake({ enabled: true, limit: 1, roots: ["/p"], eligibleCount: 1, eligibleBytes: 40, bytesPartial: true, bytesKind: "file-size",
+    sessions: { s1: { eligible: [{ jobId: "j", bytes: 40, partial: true }], kept: [], overLimit: false } }, notCovered: [] });
+  await run(f, "preview", "--limit", "1");
+  expect(f.out.join("\n")).toContain("about 40 bytes of file size (partial: some folders could not be read, so the true size is larger)");
 });

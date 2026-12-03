@@ -245,6 +245,10 @@ The audit message asks for a read-depth table and tells you not to conserve toke
    packet limit. Run it exactly as given; it is bound to your attempt and occupant, and another seat's hold is not yours to
    release. If a release fails or you cannot run it, say so in the reconnect note and go on: an unreleased
    hold only keeps the packet, and the operator can release it with the same command. Without such a command, nothing was held.
+   If you come back to a packet after releasing it (through a map, a note or a quoted path), take a fresh hold before
+   you read it: `rig compaction-packets claim --session <session> --job <jobId> --occupant <occupant>` prints the path and
+   a new release command. If it says the packet is not available, nothing is held: rebuild from the transcript it names,
+   and report a partial recovery when it names none.
 
 The next restore map links this note, which keeps the chain unbroken.
 

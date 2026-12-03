@@ -200,6 +200,9 @@ function claimForDelivery(job, marker, payload, env = process.env) {
   if (!job || marker.data.jobId !== job.jobId) return null;
   const session = jobSessionOf(job);
   if (!session) return { refused: "unknown" };
+  // The finisher writes the marker before the result. A prompt that lands between the two finds a marker whose build is still
+  // running and has no result yet: that is not a refusal. Nothing is recorded, so the next prompt delivers it (#4349).
+  if (!fs.existsSync(job.resultPath) && Number.isInteger(job.pid) && processIsRunning(job.pid)) return { refused: "pending" };
   let retention;
   try { retention = require("./packet-retention.cjs"); } catch { return { refused: "unknown" }; }
   const attemptId = `delivery-${Number(marker.data.deliveryCount || 0) + 1}`;
@@ -207,6 +210,10 @@ function claimForDelivery(job, marker, payload, env = process.env) {
   const got = retention.claimPacket({ home: openrigHome(env), session, jobId: job.jobId, attemptId, occupant, reader: "bridge", now: nowIso(env) });
   if (!got.ok) return { refused: got.reason };
   return { session, jobId: job.jobId, claimId: got.claimId, attemptId, occupant, outputDir: got.outputDir };
+}
+
+function processIsRunning(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return !!error && error.code === "EPERM"; }
 }
 
 function refusedContext(reason) {
@@ -352,6 +359,9 @@ async function main() {
   }
 
   const claim = claimForDelivery(job, marker, payload);
+  // A matching build whose result is still pending stays retryable: no delivery is counted, the marker is not rewritten and the
+  // sentinel stays, so a later prompt delivers it.
+  if (claim && claim.refused === "pending") return;
   marker.data.deliveredAt = nowIso();
   marker.data.deliveryCount = Number(marker.data.deliveryCount || 0) + 1;
   if (claim && !claim.refused) marker.data.packetClaim = { claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant };

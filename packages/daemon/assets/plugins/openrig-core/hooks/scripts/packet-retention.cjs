@@ -39,8 +39,21 @@ function nowIso(explicit) {
   return typeof injected === "string" && injected.trim() ? injected : new Date().toISOString();
 }
 
+// The writer's grammar: a build's jobId is a UUID (letters, digits, dashes); a session key is the seat's name with every other
+// character replaced. Anything else is not an identity this module will build a path from.
+const JOB_ID = /^[0-9A-Za-z-]+$/;
+const SESSION_KEY = /^[A-Za-z0-9_.@-]+$/;
+function validIdentity(session, jobId) {
+  return typeof session === "string" && typeof jobId === "string" && SESSION_KEY.test(session) && session !== "." && session !== ".." && JOB_ID.test(jobId);
+}
+
 function jobsDir(home) { return path.join(home, "compaction", "packet-jobs"); }
-function base(home, session, jobId) { return path.join(jobsDir(home), `${session}.${jobId}`); }
+function base(home, session, jobId) {
+  const target = path.join(jobsDir(home), `${session}.${jobId}`);
+  // Defence in depth: whatever the names were, the record paths derived from them are files directly in the jobs folder.
+  if (path.dirname(target) !== path.join(jobsDir(home))) throw new Error("identity outside the jobs folder");
+  return target;
+}
 
 // A file that is not there is null. One that is there and cannot be read or parsed throws: callers decide what that means
 // (a claim or a removal treats it as unknown), and none may mistake it for "no record".
@@ -140,7 +153,23 @@ function listClaims(home, session, jobId) {
     .filter((c) => c.data && typeof c.data === "object");
 }
 
-// What the finisher recorded: a build's result is the packet's identity. Usable = built ok, published, and its folder is there.
+// The writer's completion file, written last: a folder without it, or with one that belongs to another session, is not a packet.
+// Returns { summary } for a complete packet, { reason } for one that is not. A file that cannot be read (not "not there", not
+// half-written JSON) throws: that is "unknown", never "incomplete".
+function inspectPacket(result) {
+  let summary;
+  try { summary = readJson(path.join(result.outputDir, "restore-summary.json")); } catch (error) {
+    if (error instanceof SyntaxError) return { reason: "incomplete-packet" };
+    throw error;
+  }
+  if (!summary || typeof summary !== "object" || Array.isArray(summary)) return { reason: "incomplete-packet" };
+  const expected = result.marker && typeof result.marker === "object" ? result.marker.sessionId : null;
+  if (typeof expected === "string" && expected && summary.sessionId !== expected) return { reason: "wrong-session-summary" };
+  return { summary };
+}
+
+// What the finisher recorded: a build's result is the packet's identity. Usable = built ok, published, and its folder is there
+// and complete.
 // A reader can be handed a build that finished before the sentinel named it (published false: the bridge still delivers the
 // current build's own result), so claiming accepts it; only the removable set insists on a published build.
 function readUsable(home, session, jobId, { requirePublished = true } = {}) {
@@ -150,9 +179,15 @@ function readUsable(home, session, jobId, { requirePublished = true } = {}) {
   if (requirePublished && result.published !== true) return { usable: false, reason: "not-published" };
   if (typeof result.outputDir !== "string" || !result.outputDir) return { usable: false, reason: "no-packet" };
   let stat;
-  try { stat = fs.lstatSync(result.outputDir); } catch { return { usable: false, reason: "no-packet" }; }
+  try { stat = fs.lstatSync(result.outputDir); } catch (error) {
+    // Only "not there" means absent; any other error is a failed inspection (EACCES and the like): unknown, never "no packet".
+    if (error && (error.code === "ENOENT" || error.code === "ENOTDIR")) return { usable: false, reason: "no-packet" };
+    throw error;
+  }
   if (!stat.isDirectory()) return { usable: false, reason: "no-packet" };
-  return { usable: true, result, outputDir: result.outputDir };
+  const inspected = inspectPacket(result);
+  if (inspected.reason) return { usable: false, reason: inspected.reason };
+  return { usable: true, result, outputDir: result.outputDir, summary: inspected.summary };
 }
 
 function isUnavailable(home, session, jobId) {
@@ -166,6 +201,7 @@ function isUnavailable(home, session, jobId) {
 // the packet (the current one, or the transcript rebuild): `unavailable` (cleanup took it), `no-packet`, `not-published`,
 // `build-failed`, or `unknown` (the claim could not be recorded: the answer is "can't tell", never "no").
 function claimPacket({ home, session, jobId, attemptId = null, occupant, reader, now }) {
+  if (!validIdentity(session, jobId)) return { ok: false, reason: "invalid-identity" };
   try {
     if (!home || !fs.existsSync(home)) return { ok: false, reason: "unknown" };
     if (isUnavailable(home, session, jobId)) return { ok: false, reason: "unavailable" };
@@ -211,12 +247,66 @@ function claimForMarker({ home, marker, attemptId = null, occupant, reader, now 
 // With no marker, the newest published packet of the session is the one an agent would be sent looking for.
 function claimLatest({ home, session, attemptId = null, occupant, reader, now }) {
   let all;
-  try { all = scan(home)[session] || []; } catch { return { ok: false, reason: "unknown" }; }
+  try { all = scan(home, session)[session] || []; } catch { return { ok: false, reason: "unknown" }; }
   // A record that cannot be read could be the newest one: then nothing can be said about which packet to hand out.
   if (all.some((p) => p.unreadable)) return { ok: false, reason: "unknown" };
   const newest = all.filter((p) => p.usable && !p.unavailable).sort((a, b) => (orderKey(b) > orderKey(a) ? 1 : -1))[0];
   if (!newest) return { ok: false, reason: "no-packet" };
   return claimPacket({ home, session, jobId: newest.jobId, attemptId, occupant, reader, now });
+}
+
+// A later lookup by exact job and session (a restore map, a note or a quoted path pointing at a packet): it takes a fresh claim
+// before anything is read, or says the packet is not available and what the same-session rebuild has. The agent that gets a
+// refusal reports a partial recovery when the rebuild has no source either.
+function lookupPacket({ home, session, jobId, attemptId = null, occupant, reader = "lookup", now }) {
+  if (!validIdentity(session, jobId)) return { ok: false, reason: "invalid-identity", rebuild: { available: false, reason: "invalid-identity" } };
+  const got = claimPacket({ home, session, jobId, attemptId, occupant, reader, now });
+  if (got.ok) {
+    return { ...got, release: releaseCommand({ session, jobId, claimId: got.claimId, attemptId, occupant }) };
+  }
+  return { ok: false, reason: got.reason, rebuild: rebuildSource(home, session, jobId) };
+}
+
+// The transcript the packet was built from, as the build recorded it at publish time (path, session id, size or covered range).
+// "Available" means it was opened and read, it names the same session, and it is at least as long as what the packet read. A
+// record that cannot say one of those things is a partial recovery with its reason, never a rebuild source by name and size alone.
+function rebuildSource(home, session, jobId) {
+  let keep = null;
+  try { keep = readJson(`${base(home, session, jobId)}.keep.json`); } catch { keep = null; }
+  const transcriptPath = keep && typeof keep.transcriptPath === "string" && keep.transcriptPath ? keep.transcriptPath : null;
+  if (!transcriptPath) return { available: false, reason: "transcript-unknown" };
+  const sessionId = typeof keep.sessionId === "string" && keep.sessionId ? keep.sessionId : null;
+  if (!sessionId) return { available: false, reason: "identity-unknown", transcriptPath };
+  const cov = keep.coverage;
+  const covered = Number.isInteger(keep.untilByte) ? keep.untilByte
+    : cov && Number.isFinite(cov.fromByte) && Number.isFinite(cov.bytes) ? cov.fromByte + cov.bytes : null;
+  if (covered === null) return { available: false, reason: "coverage-unknown", transcriptPath };
+  let fd;
+  try {
+    fd = fs.openSync(transcriptPath, "r");
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return { available: false, reason: "transcript-missing", transcriptPath };
+    if (stat.size < covered) return { available: false, reason: "transcript-shorter-than-packet", transcriptPath };
+    const buffer = Buffer.alloc(Math.min(stat.size, 65536));
+    const read = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    const lines = buffer.toString("utf8", 0, read).split("\n");
+    if (read === buffer.length && stat.size > read) lines.pop();   // the last line of a partial read may be cut
+    for (const line of lines) {
+      let record;
+      try { record = JSON.parse(line); } catch { continue; }
+      const named = record && typeof record === "object" ? (record.sessionId || record.session_id) : null;
+      if (typeof named === "string" && named) {
+        return named === sessionId
+          ? { available: true, transcriptPath }
+          : { available: false, reason: "transcript-other-session", transcriptPath };
+      }
+    }
+    return { available: false, reason: "identity-unconfirmed", transcriptPath };
+  } catch (error) {
+    return { available: false, reason: error && error.code === "ENOENT" ? "transcript-missing" : "transcript-unreadable", transcriptPath };
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* closed */ } }
+  }
 }
 
 function shellWord(value) { return `'${String(value).split("'").join("'\\''")}'`; }
@@ -230,6 +320,7 @@ function releaseCommand(claim) {
 // The reader ends its use after its final packet lookup and its post-restore audit. Only the attempt and occupant the claim was
 // taken for can release it; anything else (a delivered marker, a finished job, a restore note) leaves it open.
 function releaseClaim({ home, session, jobId, claimId, attemptId = null, occupant, now }) {
+  if (!validIdentity(session, jobId)) return { ok: false, reason: "invalid-identity" };
   try {
     return withLock(lockPathOf(home, session, jobId), () => {
       const found = listClaims(home, session, jobId).find((c) => c.data.claimId === claimId);
@@ -249,11 +340,20 @@ function releaseClaim({ home, session, jobId, claimId, attemptId = null, occupan
 // Written by the finisher when it publishes a packet. A packet is "latest-usable" until a NEWER packet of the same session has
 // its own keep reason on disk; the newer record is written first and the older one is marked superseded afterwards, so there is
 // no instant at which a session has no packet with a durable reason to be kept. Being the newest at one instant is never enough.
-function recordKeep({ home, session, jobId, now }) {
+function recordKeep({ home, session, jobId, now, untilByte = null }) {
   try {
     const usable = readUsable(home, session, jobId);
     if (!usable.usable) return { ok: false, reason: usable.reason };
-    const mine = { version: 1, session, jobId, reason: "latest-usable", at: nowIso(now), endedAt: usable.result.endedAt || null, supersededBy: null };
+    const marker = usable.result.marker && typeof usable.result.marker === "object" ? usable.result.marker : {};
+    const mine = {
+      version: 1, session, jobId, reason: "latest-usable", at: nowIso(now), endedAt: usable.result.endedAt || null, supersededBy: null,
+      transcriptPath: typeof marker.transcriptPath === "string" && marker.transcriptPath ? marker.transcriptPath : null,
+      sessionId: typeof marker.sessionId === "string" && marker.sessionId ? marker.sessionId : null,
+      // The byte limit the writer was given: the packet read the transcript up to here, so a packet built from the whole
+      // transcript and one built from its tail both cover it to this offset. (A later size of the file is another observation.)
+      untilByte: Number.isInteger(untilByte) && untilByte >= 0 ? untilByte : null,
+      coverage: usable.summary && usable.summary.coverage && typeof usable.summary.coverage === "object" ? usable.summary.coverage : null,
+    };
     const myFile = `${base(home, session, jobId)}.keep.json`;
     const others = listKeeps(home, session).filter((k) => k.jobId !== jobId);
     const newer = others.find((k) => isNewer(k, mine));
@@ -293,14 +393,16 @@ function limitOf(input) {
 
 // Everything the automatic hook recorded, grouped by session, newest first. A session whose key the hook could not name is not
 // grouped with any other and none of its packets is ever eligible.
-function scan(home) {
+function scan(home, onlySession = null) {
   const sessions = new Map();
   const names = listDir(jobsDir(home));
   const ensure = (s) => { if (!sessions.has(s)) sessions.set(s, new Map()); return sessions.get(s); };
   for (const n of names) {
     let m = RESULT.exec(n);
+    if (m && onlySession && m[1] !== onlySession) continue;
     if (m) { ensure(m[1]).set(m[2], { ...(ensure(m[1]).get(m[2]) || {}), session: m[1], jobId: m[2], hasResult: true }); continue; }
     m = JOBFILE.exec(n);
+    if (m && onlySession && m[1] !== onlySession) continue;
     if (m) { ensure(m[1]).set(m[2], { ...(ensure(m[1]).get(m[2]) || {}), session: m[1], jobId: m[2], hasJob: true }); }
   }
   const packets = {};
@@ -329,29 +431,54 @@ function scan(home) {
   return packets;
 }
 
+// The file-size total of a folder, and whether it is partial: a folder or file that could not be read is left out of the total
+// (a file that vanished meanwhile is simply gone, not partial).
 function dirBytes(dir) {
   let total = 0;
+  let partial = false;
   const walk = (d) => {
     let entries = [];
-    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { partial = true; return; }
     for (const e of entries) {
       const p = path.join(d, e.name);
       if (e.isSymbolicLink()) continue;
       if (e.isDirectory()) walk(p);
-      else { try { total += fs.lstatSync(p).size; } catch { /* gone */ } }
+      else {
+        try { total += fs.lstatSync(p).size; } catch (error) { if (!error || error.code !== "ENOENT") partial = true; }
+      }
     }
   };
   walk(dir);
-  return total;
+  return { bytes: total, partial };
 }
 
-function openClaims(home, session, jobId) {
-  return listClaims(home, session, jobId).filter((c) => c.data.disposition === "open");
+// A claim record as claimPacket writes it (and releaseClaim extends): this packet, this file's id, the reader's identity and a
+// creation time. A released disposition also needs its release time to count; anything less is not evidence of a release.
+function isClaimRecord(data, claimId, session, jobId) {
+  const text = (v) => typeof v === "string" && v.length > 0;
+  return !!data && typeof data === "object" && !Array.isArray(data) && data.version === 1
+    && data.claimId === claimId && data.session === session && data.jobId === jobId
+    && text(data.occupant) && text(data.reader) && (data.attemptId === null || text(data.attemptId)) && text(data.createdAt);
 }
 
-// For the decision to remove: claims that cannot be read count as held.
+// For the decision to remove. Only a recognized released record of this packet ends protection: an open claim holds it, a claim
+// file that cannot be read holds it, and so does one that can be read but is not recognized (valid JSON of another shape, a
+// missing or unknown disposition, another packet's identity).
 function heldBy(home, session, jobId) {
-  try { return openClaims(home, session, jobId).length ? "open-claim" : null; } catch { return "claims-unreadable"; }
+  try {
+    const prefix = `${session}.${jobId}.claim.`;
+    let open = false;
+    let unrecognized = false;
+    for (const name of listDir(jobsDir(home))) {
+      if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
+      const data = readJson(path.join(jobsDir(home), name));
+      const shaped = isClaimRecord(data, name.slice(prefix.length, -".json".length), session, jobId);
+      if (shaped && data.disposition === "released" && typeof data.releasedAt === "string" && !Number.isNaN(Date.parse(data.releasedAt))) continue;
+      if (shaped && data.disposition === "open" && data.releasedAt === null) open = true;
+      else unrecognized = true;
+    }
+    return open ? "open-claim" : unrecognized ? "claim-unrecognized" : null;
+  } catch { return "claims-unreadable"; }
 }
 
 // The packets of one session sorted newest first, each with the reasons it is kept (empty = removable if the count says so).
@@ -380,6 +507,23 @@ function judge(home, session, list) {
   return { usable, kept, candidates };
 }
 
+// Covered roots are compared by real path, so a root reached through a symlink (macOS /tmp and /var/folders) still counts, while a
+// packet whose own folder resolves anywhere else does not. Preview and removal use this one check, so they agree.
+function realRootsOf(packets) {
+  const roots = new Set();
+  for (const list of Object.values(packets)) {
+    for (const p of list) if (p.outputDir) { try { roots.add(fs.realpathSync(path.dirname(p.outputDir))); } catch { /* not covered */ } }
+  }
+  return roots;
+}
+
+function insideCovered(outputDir, realRoots) {
+  try {
+    const parent = fs.realpathSync(path.dirname(outputDir));
+    return realRoots.has(parent) && fs.realpathSync(outputDir) === path.join(parent, path.basename(outputDir));
+  } catch { return false; }
+}
+
 function bounded(sessionPackets, limit) {
   // The oldest packets beyond the newest `limit` (usable ones only) are the ones the count asks to remove.
   return sessionPackets.usable.slice(limit).map((p) => p.jobId);
@@ -393,13 +537,21 @@ function preview({ home, limit } = {}) {
   const sessions = {};
   let eligibleCount = 0;
   let eligibleBytes = 0;
+  let bytesPartial = false;
+  const realRoots = realRootsOf(packets);
   for (const [session, list] of Object.entries(packets)) {
     for (const p of list) if (p.outputDir) { roots.add(path.dirname(p.outputDir)); known.add(p.outputDir); }
     const j = judge(home, session, list);
     const beyond = n ? new Set(bounded(j, n)) : new Set();
-    const eligible = n ? j.candidates.filter((p) => beyond.has(p.jobId)).map((p) => ({ jobId: p.jobId, bytes: dirBytes(p.outputDir) })) : [];
+    const chosen = n ? j.candidates.filter((p) => beyond.has(p.jobId)) : [];
+    const outside = chosen.filter((p) => !insideCovered(p.outputDir, realRoots));
+    const eligible = chosen.filter((p) => !outside.includes(p)).map((p) => {
+      const size = dirBytes(p.outputDir);
+      if (size.partial) bytesPartial = true;
+      return { jobId: p.jobId, bytes: size.bytes, ...(size.partial ? { partial: true } : {}) };
+    });
     const remaining = j.usable.length - eligible.length;
-    sessions[session] = { eligible, kept: j.kept, overLimit: !!n && remaining > n };
+    sessions[session] = { eligible, kept: [...j.kept, ...outside.map((p) => ({ jobId: p.jobId, reason: "outside-covered-root" }))], overLimit: !!n && remaining > n };
     eligibleCount += eligible.length;
     eligibleBytes += eligible.reduce((sum, e) => sum + e.bytes, 0);
   }
@@ -412,7 +564,7 @@ function preview({ home, limit } = {}) {
       if (!known.has(p)) notCovered.push({ path: p, reason: "not made by the automatic PreCompact hook (a manual export or an older packet): left to its owner" });
     }
   }
-  return { enabled: !!n, limit: n, roots: [...roots].sort(), eligibleCount, eligibleBytes, bytesKind: "file-size", sessions, notCovered };
+  return { enabled: !!n, limit: n, roots: [...roots].sort(), eligibleCount, eligibleBytes, bytesPartial, bytesKind: "file-size", sessions, notCovered };
 }
 
 // The removal itself: under the packet's lock, everything is read again, the packet is marked unavailable, and only then is its
@@ -428,9 +580,13 @@ function removeOne(home, p, rootsCovered) {
       if (!keep || !keep.supersededBy) return { skipped: "no-keep-reason-recorded" };
       const held = heldBy(home, p.session, p.jobId);
       if (held) return { skipped: held };
-      let real;
-      try { real = fs.realpathSync(p.outputDir); } catch { return { skipped: "changed" }; }
-      if (real !== p.outputDir || !rootsCovered.has(path.dirname(real))) return { skipped: "outside-covered-root" };
+      if (!insideCovered(p.outputDir, rootsCovered)) return { skipped: "outside-covered-root" };
+      // The packet that is kept instead must still be there, complete, right now: any doubt keeps this one.
+      let list;
+      try { list = scan(home, p.session)[p.session] || []; } catch { return { skipped: "unknown" }; }
+      if (list.some((q) => q.unreadable)) return { skipped: "unknown" };
+      const mine = { endedAt: now.result.endedAt || "", jobId: p.jobId };
+      if (!list.some((q) => q.jobId !== p.jobId && q.usable && !q.unavailable && isNewer(q, mine))) return { skipped: "no-newer-usable-packet" };
       writeJsonAtomic(`${base(home, p.session, p.jobId)}.unavailable.json`, { version: 1, session: p.session, jobId: p.jobId, outputDir: p.outputDir, at: nowIso() });
       try { fs.rmSync(p.outputDir, { recursive: true, force: true }); } catch { return { skipped: "remove-failed" }; }
       return { removed: true };
@@ -445,8 +601,7 @@ function apply({ home, limit } = {}) {
   const result = { removed: [], skipped: [], overLimit: [] };
   if (!n) return result;
   const packets = scan(home);
-  const rootsCovered = new Set();
-  for (const list of Object.values(packets)) for (const p of list) if (p.outputDir) rootsCovered.add(path.dirname(p.outputDir));
+  const rootsCovered = realRootsOf(packets);
   for (const [session, list] of Object.entries(packets)) {
     if (session === UNCLEAR_SESSION) continue;
     const j = judge(home, session, list);
@@ -466,4 +621,7 @@ function apply({ home, limit } = {}) {
 }
 
 // `_lockForTests` is for the owner-aware lock's own tests only.
-module.exports = { claimPacket, claimForMarker, claimLatest, releaseCommand, releaseClaim, recordKeep, preview, apply, UNCLEAR_SESSION, _lockForTests: { withLock } };
+module.exports = {
+  claimPacket, claimForMarker, claimLatest, lookupPacket, validIdentity, releaseCommand, releaseClaim, recordKeep, preview, apply, UNCLEAR_SESSION,
+  _lockForTests: { withLock }, _removeForTests: { removeOne, scan, realRootsOf },
+};

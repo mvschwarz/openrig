@@ -63,6 +63,23 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     try { return c.json(retention.apply({ home: opts?.home ?? getOpenRigHome(), limit: limit.limit })); } catch { return unreadable(c); }
   });
 
+  // A later lookup by exact job and session takes a fresh claim before anything is read, or comes back unavailable with what the
+  // same-session transcript rebuild has (#4349).
+  router.post("/packets/claim", async (c) => {
+    const retention = packetModule();
+    if (!retention) return unavailable(c);
+    const body = await packetBody(c);
+    const text = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
+    const session = text(body.session), jobId = text(body.jobId), occupant = text(body.occupant);
+    const attemptId = body.attemptId === null || body.attemptId === undefined ? null : text(body.attemptId);
+    if (!session || !jobId || !occupant || !retention.validIdentity(session, jobId) || (body.attemptId !== null && body.attemptId !== undefined && !attemptId)) {
+      return c.json({ error: "claim_invalid", message: "claim needs session, jobId and occupant (and attemptId, when there is one): a hold is taken for one exact packet and one reader" }, 400);
+    }
+    const result = retention.lookupPacket({ home: opts?.home ?? getOpenRigHome(), session, jobId, attemptId, occupant, reader: "lookup" });
+    if (result.ok) return c.json(result);
+    return c.json(result, result.reason === "unknown" ? 503 : 409);
+  });
+
   router.post("/packets/release", async (c) => {
     const retention = packetModule();
     if (!retention) return unavailable(c);
@@ -70,7 +87,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const text = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
     const session = text(body.session), jobId = text(body.jobId), claimId = text(body.claimId), occupant = text(body.occupant);
     const attemptId = body.attemptId === null ? null : text(body.attemptId);
-    if (!session || !jobId || !claimId || !occupant || (body.attemptId !== null && !attemptId)) {
+    if (!session || !jobId || !claimId || !occupant || !retention.validIdentity(session, jobId) || (body.attemptId !== null && !attemptId)) {
       return c.json({ error: "release_invalid", message: "release needs session, jobId, claimId, attemptId (or null) and occupant: a claim is released only by the identity it was taken for" }, 400);
     }
     const result = retention.releaseClaim({ home: opts?.home ?? getOpenRigHome(), session, jobId, claimId, attemptId, occupant });
