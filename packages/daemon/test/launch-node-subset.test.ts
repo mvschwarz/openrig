@@ -25,6 +25,10 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
+import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
+import { recordStopBeforeStart } from "../src/domain/seat-stop-before-start.js";
+import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { CommunityHarnessRuntimeAdapter, withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
 
 function makeTmux(overrides?: Partial<Record<string, (...args: unknown[]) => unknown>>) {
   return {
@@ -495,6 +499,107 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
         fs.rmSync(home, { recursive: true, force: true });
       }
     });
+
+  // Saved sessions for the seat, listed newest first; the selection is read from the newest one by id, not by position.
+  it.each<{ name: string; harnesses: (string | undefined)[]; started: boolean; mode?: "resolved" | "selected" | "drained" | "stopped" | "shuffled" }>([
+    { name: "its only saved session names the harness", harnesses: ["synth-harness"], started: true },
+    { name: "its newest saved session names the harness", harnesses: ["synth-harness", "other-harness"], started: true },
+    { name: "its newest saved session names another harness", harnesses: ["other-harness", "synth-harness"], started: false },
+    { name: "its newest saved session names no harness", harnesses: [undefined, "synth-harness"], started: false },
+    { name: "the newest saved row is last rather than first in the snapshot", harnesses: ["synth-harness", "other-harness"], started: true, mode: "shuffled" },
+    { name: "a resolved occupant overrides a newer mismatched row", harnesses: ["other-harness", "synth-harness"], started: true, mode: "resolved" },
+    { name: "a resolved occupant without a harness does not borrow the newest selection", harnesses: ["synth-harness", undefined], started: false, mode: "resolved" },
+    { name: "explicit history overrides a newer mismatched row", harnesses: ["other-harness", "synth-harness"], started: true, mode: "selected" },
+    { name: "explicit history without a harness does not borrow the newest selection", harnesses: ["synth-harness", undefined], started: false, mode: "selected" },
+    { name: "a sibling community pool agent is drained", harnesses: ["synth-harness"], started: true, mode: "drained" },
+    { name: "a sibling community seat was stopped before its first start", harnesses: ["synth-harness"], started: true, mode: "stopped" },
+  ])("#4047 a launch-only community seat the snapshot saw detached, when $name", async ({ harnesses, started, mode }) => {
+    const saved = process.env["OPENRIG_HOME"];
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "subset-community-"));
+    const spies = (["project", "deliverStartup", "launchHarness", "checkReady"] as const)
+      .map((method) => vi.spyOn(CommunityHarnessRuntimeAdapter.prototype, method));
+    try {
+      process.env["OPENRIG_HOME"] = home;
+      const presets = path.join(home, "community-harnesses");
+      fs.mkdirSync(presets);
+      fs.writeFileSync(path.join(presets, "synth-harness.yaml"),
+        "format: 1\nname: synth-harness\ncommand: synth-launch\nmaintainer: Example\nlimits: []\nfirst_input: true\n");
+      spies[0]!.mockResolvedValue({ projected: [], skipped: [], failed: [] } as never);
+      spies[1]!.mockResolvedValue({ delivered: 0, failed: [] } as never);
+      spies[2]!.mockResolvedValue({ ok: true } as never);
+      spies[3]!.mockResolvedValue({ ready: true } as never);
+      const { rigId, nodeIds } = seedPodAwareRig();
+      db.prepare("UPDATE nodes SET runtime = 'synth-harness' WHERE id = ?").run(nodeIds[0]);
+      const snapshotId = seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("synth-harness") });
+      const data = JSON.parse((db.prepare("SELECT data FROM snapshots WHERE id = ?").get(snapshotId) as { data: string }).data);
+      data.nodes[0].runtime = "synth-harness";
+      // Captured after a reboot: the seat's session was detached, so the snapshot records no occupant for it.
+      const template = data.sessions[0];
+      data.sessions.splice(0, 1, ...harnesses.map((communityHarness, i) => ({
+        ...template, id: `sess-0-${harnesses.length - i}`, status: "detached", communityHarness, resumeType: null, restorePolicy: "resume_if_possible",
+      })));
+      data.activeOccupantsByNode = { [nodeIds[0]!]: { kind: "absent" }, [nodeIds[1]!]: { kind: "absent" } };
+      if (mode === "shuffled") data.sessions.splice(0, 2, ...data.sessions.slice(0, 2).reverse());
+      const history = data.sessions[1];
+      if (mode === "resolved" || mode === "selected") {
+        db.prepare("UPDATE nodes SET restore_policy = 'relaunch_fresh' WHERE id = ?").run(nodeIds[0]);
+        history.restorePolicy = "relaunch_fresh";
+        if (mode === "resolved") {
+          history.status = "running";
+          data.activeOccupantsByNode[nodeIds[0]!] = { kind: "resolved", sessionId: history.id };
+        }
+      }
+      if (mode === "drained" || mode === "stopped") {
+        // Whole-rig restore launches the detached model, while current main's keep-down checks exclude its sibling.
+        db.prepare("UPDATE nodes SET runtime = 'synth-harness' WHERE id = ?").run(nodeIds[1]);
+        data.nodes[1].runtime = "synth-harness";
+        data.nodeStartupContext[nodeIds[1]!] = emptyStartupContext("synth-harness");
+        data.sessions = data.sessions.filter((row: { nodeId: string }) => row.nodeId !== nodeIds[1]);
+        if (mode === "drained") {
+          new SeatPoolSlotsRepository(db).insert({ modelNodeId: nodeIds[0]!, slotNumber: 1, nodeId: nodeIds[1]!, phase: "drained", at: "2026-11-27T00:00:00.000Z" });
+        } else {
+          recordStopBeforeStart(db, nodeIds[1]!, "start later", "person@external");
+        }
+      }
+      db.prepare("UPDATE snapshots SET data = ? WHERE id = ?").run(JSON.stringify(data), snapshotId);
+      const adapters = withCommunityHarnessResolver({} as Record<string, RuntimeAdapter>, { tmux: tmux as any, presetsDir: () => presets });
+
+      const result = mode === "drained" || mode === "stopped"
+        ? await orchestrator.restore(snapshotId, { adapters })
+        : mode === "selected"
+          ? await orchestrator.launchSingleNode(rigId, "dev.driver", { snapshotId, adapters, selectedHistory: {
+            nodeId: nodeIds[0]!, historySessionId: history.id, beforeEffect: () => true, beforeRegistration: () => true, beforeNative: () => true,
+          } })
+          : await orchestrator.launchNodeSubset(rigId, ["dev.driver"], { snapshotId, adapters });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      const launched = "launched" in result ? result.launched : result.ok && "result" in result ? result.result.nodes : [];
+      if (mode === "drained" || mode === "stopped") {
+        expect(result).toMatchObject({ ok: true, result: { keptDown: [{
+          nodeId: nodeIds[1], logicalId: "dev.guard",
+          reason: mode === "drained" ? "drained pool agent, not started" : "stopped before its first start, not started",
+        }] } });
+        expect(launched).toHaveLength(1);
+        expect(tmux.createSession).toHaveBeenCalledOnce();
+        expect(sessionRegistry.getSessionsForRig(rigId).filter(row => row.nodeId === nodeIds[1])).toEqual([]);
+      }
+
+      if (!started) {
+        // Today's fail-closed reading: no adapter for a selection that doesn't match the seat's runtime.
+        expect(launched![0]).toMatchObject({ logicalId: "dev.driver", status: "attention_required" });
+        expect(spies[2]).not.toHaveBeenCalled();
+        return;
+      }
+      expect(launched![0]).toMatchObject({ logicalId: "dev.driver", status: "fresh-primed" });
+      expect(spies[2]).toHaveBeenCalledOnce();
+      // The new session keeps the harness selection, so a later `rig seat launch --fresh` still finds the adapter.
+      const latest = db.prepare("SELECT agent_app FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeIds[0]);
+      expect(latest).toEqual({ agent_app: "synth-harness" });
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      if (saved === undefined) delete process.env["OPENRIG_HOME"]; else process.env["OPENRIG_HOME"] = saved;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
 
   it.each(["claude-code", "codex", "pi", "omp"])("reports an exited %s agent without replacing its preserved shell", async (runtime) => {
     const { rigId, nodeIds, session } = seedPreservedShell(runtime);
