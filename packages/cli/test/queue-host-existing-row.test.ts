@@ -185,8 +185,9 @@ describe("queue verbs on an existing row with --host (#2637)", () => {
     remoteAnswer = () => ({ status: 200, data: rows });
     const args = ["list", "--host", "devbox", "--destination", "ops@devbox", "--full", "--json"];
     await run(...args, "--updated-since", "2026-12-01T05:00:00Z");
-    const [call] = remoteQueueCalls();
-    const query = new URL(call!.path, "http://unused").searchParams;
+    const call = remoteQueueCalls().find(({ method, path }) => method === "GET" && path === "/api/queue/list");
+    expect(call).toBeDefined();
+    const query = new URLSearchParams(call?.query);
     expect(query.get("updatedSince")).toBe("2026-12-01T05:00:00.000Z");
     expect(query.get("destinationSession")).toBe("ops@devbox");
     expect(query.has("compact")).toBe(false);
