@@ -91,7 +91,12 @@ const SUBMIT_REPORT_FIRST_LOOK_MS = 1000;
  *  `staged` says OpenRig's own text is still in the box. `retries`: how many more Enters went onto that text. */
 type TypedSubmission = ({ state: "reported" | "clear"; retries: number } | { state: "unconfirmed"; retries: number; staged: boolean; reason: string })
   & { harness?: "Claude" | "Codex" };
-type GuardedEnter = (staged: string, stillOwn: () => Promise<boolean>, cancelled?: () => boolean) => Promise<{ ok: true } | { ok: false; changed?: true; detail: string }>;
+// What a look at the box says about OpenRig's own staged text: still there, replaced or cleared, or no reading at all.
+type Ownership = "own" | "changed" | "unreadable";
+const ownershipOf = (seen: "full" | "collapsed" | "clear" | "other" | "unreadable"): Ownership =>
+  seen === "full" || seen === "collapsed" ? "own" : seen === "unreadable" ? "unreadable" : "changed";
+type GuardedEnter = (staged: string, stillOwn: () => Promise<Ownership>, cancelled?: () => boolean) =>
+  Promise<{ ok: true } | { ok: false; changed?: true; unreadable?: true; detail: string }>;
 
 /** What a typed message's confirmation adds to its result's warning (#14): nothing when Claude took it at once. */
 function typedSubmissionNote(sessionName: string, submission: TypedSubmission): string | undefined {
@@ -3783,7 +3788,10 @@ export class SessionTransport {
         if (bindingChanged()) return { ok: false, detail: "the recipient's binding changed" };
         const modeFailure = await leavePaneMode("Nothing more was submitted.");
         if (modeFailure) return { ok: false, detail: modeFailure.error ?? "the pane is in a tmux mode" };
-        if (!await stillOwn()) return { ok: false, changed: true, detail: "its input box no longer shows only that message" };
+        const owned = await stillOwn();
+        if (owned === "changed") return { ok: false, changed: true, detail: "its input box no longer shows only that message" };
+        // A look that can't read the box isn't evidence the text changed: no Enter, and the text stays OpenRig's.
+        if (owned === "unreadable") return { ok: false, unreadable: true, detail: "its input box couldn't be read" };
         if (cancelled?.()) return { ok: false, detail: "the caller cancelled the send" };
         this.tmuxAdapter.deliveryGuard?.expectStagedInput(sessionName, staged);
         // Read again in the adapter's last synchronous step before the key (and before its read-only fallback's paste),
@@ -3819,10 +3827,8 @@ export class SessionTransport {
       const readOwn = async () => this.ownTypedText(sessionName, await this.runStage("session_transport.submit_confirm_capture",
         () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)).catch(() => null),
         left.text, left.pastedAt, runtime === "codex" ? "codex" : "claude-code");
-      const stillOwn = async () => {
-        const seen = await readOwn();
-        return seen === "full" || seen === "collapsed";
-      };
+      const ownership = async () => ownershipOf(await readOwn());
+      const stillOwn = async () => await ownership() === "own";
       // After a reading that showed this message still staged, a look that can't read the box adds no evidence either
       // way: the stop stands until the box is seen clear or showing something else.
       const stagedAfter = (seen: Awaited<ReturnType<typeof readOwn>>, lastSawStaged: boolean) =>
@@ -3833,7 +3839,7 @@ export class SessionTransport {
       catch { /* the box read below */ }
       try {
         const cancelledNow = () => cancel?.aborted === true;
-        const entered = await guardedEnter(left.text, stillOwn, cancelledNow);
+        const entered = await guardedEnter(left.text, ownership, cancelledNow);
         if (!entered.ok) {
           if (entered.changed) this.ownLeftovers.delete(nodeId);
           // The box showed this message just before that Enter.
@@ -4709,12 +4715,14 @@ export class SessionTransport {
       if (retries >= STARTUP_SUBMIT_RETRIES) {
         return { state: "unconfirmed", retries, staged: true, reason: `the message is still in its input box, unsent, after OpenRig pressed Enter on it ${retries + 1} times` };
       }
-      const entered = await input.enter(text, async () => { const now = await look(); return now === "full" || now === "collapsed"; });
+      const entered = await input.enter(text, async () => ownershipOf(await look()));
       if (!entered.ok && entered.changed) {
         if (runtime !== "codex" && await watch.wait(STARTUP_SUBMIT_EVIDENCE_WAIT_MS)) return { state: "reported", retries };
         return { state: "unconfirmed", retries, staged: false, reason: again("its input box changed before OpenRig could press Enter again") };
       }
-      if (!entered.ok) return { state: "unconfirmed", retries, staged: true, reason: `the message is still in its input box, unsent, and pressing Enter on it again didn't go through (${entered.detail})` };
+      if (!entered.ok) return { state: "unconfirmed", retries, staged: true, reason: entered.unreadable
+        ? "the message was still in its input box when OpenRig last read it, and the box couldn't be read again before another Enter"
+        : `the message is still in its input box, unsent, and pressing Enter on it again didn't go through (${entered.detail})` };
       retries++;
       if (await reportedBeforeLook()) return { state: "reported", retries };
     }
@@ -4737,7 +4745,8 @@ export class SessionTransport {
       // (over 1000 scalars) is declined before it is pasted, and the guard never takes a Codex label as Enter authority:
       // a label left from before the check was turned on gets no Enter, and the next message isn't typed.
       const box = codexInputBox(pane);
-      if (box === null) return startupNoInputLine(pane, "codex") ? "unreadable" : "other";
+      // A box the reader can't recognize (a status line wrapped past its bound, say) is no reading of the text at all.
+      if (box === null) return "unreadable";
       if (!box.text) return "clear";
       const label = CODEX_COLLAPSED_PASTE.exec(box.text);
       const nativeCharacters = [...text.replace(/\r\n?/g, "\n")].length;

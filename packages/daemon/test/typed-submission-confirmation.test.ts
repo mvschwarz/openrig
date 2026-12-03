@@ -527,6 +527,60 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
   });
 
+  it.each([
+    ["codex", "capture fails"], ["claude-code", "capture fails"], ["codex", "status line wraps past the reader's bound"],
+  ] as const)("%s: during the leftover's confirmation, a box that can't be read (%s) gets no Enter and keeps the stop under deliver", async (runtime, how) => {
+    // The confirmation's first look sees the message still staged; the check before its next Enter can't read the box, and
+    // nor can the look after. Neither is evidence the text changed, so no Enter goes onto it and the next message waits.
+    const s = seat({ runtime, lost: 4 });
+    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    const capture = vi.mocked(s.tmux.capturePaneContent);
+    const original = capture.getMockImplementation()!;
+    let phase = 0;
+    s.at.enter = () => { if (phase === 0) phase = 1; };
+    capture.mockImplementation(async (...args) => {
+      if (phase === 1) { phase = 2; return original(...args); }
+      if (phase === 2) {
+        if (how === "capture fails") throw new Error("capture unavailable");
+        return (await original(...args)).replace(CODEX_0171_STATUS, CODEX_0171_STATUS + "\n  third status row\n  fourth status row");
+      }
+      return original(...args);
+    });
+    const enters = s.calls.filter((call) => call === "enter").length;
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.calls.filter((call) => call === "enter"), JSON.stringify({ runtime, how, calls: s.calls, actual: second })).toHaveLength(enters + 1);
+    expect(s.submitted).toEqual([]);
+    expect(s.state.pastes).toBe(1);
+    expect(second).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
+    s.at.enter = undefined;
+    capture.mockImplementation(original);
+    const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  it.each(["codex", "claude-code"])("%s: a box that can't be read just before the leftover's first Enter gets no Enter, keeps it OpenRig's, and keeps the stop", async (runtime) => {
+    // The first look of this send sees the message staged; the check inside the Enter guard can't read the box. Before, that
+    // counted as changed text: the attribution was dropped and, under deliver, the next message joined the earlier one.
+    const s = seat({ runtime, lost: 3 });
+    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    const t = s.transport as never as { ownTypedText: (...args: unknown[]) => Promise<string> };
+    const own = t.ownTypedText.bind(s.transport);
+    let looks = 0;
+    const spy = vi.spyOn(t, "ownTypedText").mockImplementation(async (...args) => ++looks >= 2 ? "unreadable" : own(...args));
+    const enters = s.calls.filter((call) => call === "enter").length;
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(looks).toBeGreaterThanOrEqual(2);
+    expect(s.calls.filter((call) => call === "enter"), JSON.stringify({ runtime, calls: s.calls, actual: second })).toHaveLength(enters);
+    expect(s.submitted).toEqual([]);
+    expect(s.state.pastes).toBe(1);
+    expect(second).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
+    spy.mockRestore();
+    const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
   it.each(["codex", "claude-code"])("%s: after an Enter on the leftover that didn't go through, a look that can't read the box keeps the stop under deliver", async (runtime) => {
     const s = seat({ runtime, lost: 3 });
     expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
