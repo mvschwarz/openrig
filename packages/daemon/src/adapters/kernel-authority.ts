@@ -1,3 +1,4 @@
+import { managedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
 import { validateClaudePermissionRules } from "../domain/claude-permission-rules.js";
 import { claudeAutoModeForLaunch, validateClaudeAutoMode } from "../domain/claude-auto-mode.js";
 import type { NodeBinding } from "../domain/runtime-adapter.js";
@@ -27,7 +28,7 @@ type LaunchChoice = Pick<NodeBinding, "kernelAuthority" | "teamPermissionDefault
  *  which Claude Code sends instead of Stop when an API error ends the turn; UserPromptSubmit runs the quick turn marker. Each command is this daemon's node and the bundled script, quoted for the shell. */
 export function withHookBridge(args: string[], on: boolean, script = fileURLToPath(new URL("../../assets/claude-hook-bridge.cjs", import.meta.url))): string[] {
   if (!on || !existsSync(script)) return args;
-  const command = (mode: string) => [process.execPath, script, mode].map(shellQuote).join(" ");
+  const command = (mode: string) => managedClaudeNodeCommand(process.execPath, script, mode);
   const waiter = { type: "command", command: command("waiter"), asyncRewake: true, timeout: HOOK_BRIDGE_TIMEOUT_SECONDS };
   const bridge: Record<string, unknown[]> = {
     SessionStart: [{ hooks: [waiter] }],
@@ -72,7 +73,7 @@ function claudeCommandSettings(kind: "kernel" | "team"): string[] {
   const permissions = { allow, ...(ask.length ? { ask } : {}) };
   const hook = fileURLToPath(new URL("../../assets/claude-team-permissions.cjs", import.meta.url));
   if (!existsSync(hook)) return ["--settings", JSON.stringify({ permissions })];
-  const command = [process.execPath, hook, kind].map(shellQuote).join(" ");
+  const command = managedClaudeNodeCommand(process.execPath, hook, kind);
   return ["--settings", JSON.stringify({
     permissions: { allow },
     hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, timeout: 5 }] }] },
