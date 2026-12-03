@@ -78,6 +78,8 @@ function requesterWaitVersion(work: { state: string; blockedOn?: string | null; 
 }
 const PRIOR_WAIT = "network-requester-prior:";
 const REQUESTER_WAIT_NOTE = "Waiting on the requester's explicit answer through the network question receipt.";
+/** How a refused question's restore of the work's earlier state begins: the network's own write, like its wait. */
+const REQUESTER_REFUSED_NOTE = "The network hub refused the requester question ";
 function requesterPriorTag(work: Pick<QueueItem, "state" | "blockedOn">): string {
   return `${PRIOR_WAIT}${work.state}:${work.blockedOn ?? ""}`;
 }
@@ -598,18 +600,22 @@ function restoreRequesterWait(deps: NetworkRequestDeps, receipt: RequestRow, que
       const work = deps.queueRepo.getById(workId);
       if (!work || !session || work.state !== "blocked" || work.blockedOn !== question.qitemId || work.destinationSession !== session) return [];
       // The same blocker can be an owner's later wait. A claim/unclaim ended the network's park even if they
-      // then blocked on this question again; only the uninterrupted park carrying our own wait may be restored.
+      // then blocked on this question again, and so does an owner's own park in between (on another blocker, or on this
+      // question again): a park arms a wake, which a note-only update or a timer's fire never does. The network's own
+      // restore of an earlier wait (a later question refused first) is passed over like its wait. Only the uninterrupted
+      // park carrying our own wait may be restored.
       const ownWaits = new Set<string>();
       for (const transition of deps.queueRepo.listTransitions(workId).reverse()) {
         if (transition.state !== "blocked") break;
         if (transition.transitionNote === REQUESTER_WAIT_NOTE && transition.wake?.kind === "blocker") ownWaits.add(transition.wake.ref);
+        else if (transition.wake?.phase === "armed" && !transition.transitionNote?.startsWith(REQUESTER_REFUSED_NOTE)) break;
       }
       const earlier = firstOpenPriorState(deps, workId, work.destinationSession, question, ownWaits);
       if (!earlier) return [];
       // A claim goes back only to the occupant who made it. A handover or switch while the question was open left this
       // blocked work out of its release, so the queue's ordinary release now hands it to the current occupant, with a wake.
       if (earlier.state === "in-progress" && !deps.queueRepo.claimedByCurrentOccupant(work.qitemId)) return [];
-      const refused = `The network hub refused the requester question ${question.qitemId}${error.code ? ` (${error.code})` : ""}, so this work`;
+      const refused = `${REQUESTER_REFUSED_NOTE}${question.qitemId}${error.code ? ` (${error.code})` : ""}, so this work`;
       return deps.queueRepo.updateWithinTransaction(earlier.state === "blocked"
         ? { qitemId: work.qitemId, actorSession: session, expectState: "blocked", state: "blocked", blockedOn: earlier.blockedOn,
           transitionNote: `${refused} waits on ${earlier.blockedOn} again, its earlier wait still open here.` }
