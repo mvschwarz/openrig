@@ -18,7 +18,7 @@ import type { OccupantKind } from "./session-registry.js";
 import { mergeSeatEnv, seatEnvLaunchVars, type SeatEnv } from "./seat-env.js";
 import { withoutRuntimeHomes } from "./seat-runtime-home.js";
 import { SEAT_NODE_ENV, SEAT_PROJECT_DIR_ENV, seatCodexCorePluginDir, seatCorePluginDir, withPluginDirs } from "./claude-core-plugin-env.js";
-import { launchDirEnv } from "./seat-launch-environment.js";
+import { launchDirEnv, recordSeatFolderEnvInSession, seatFolderEnvWarning } from "./seat-launch-environment.js";
 import { retireSeatCoreSkillCopiesForNode, seatSkillPluginDirForNode } from "./seat-skill-storage.js";
 import { seatLaunchAdditionsForLaunch } from "./seat-launch-additions.js";
 import { terminatePaneInPlace, type PaneCutoverTiming } from "./pane-cutover.js";
@@ -31,7 +31,9 @@ export type LaunchResult =
     processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
   | { ok: false; code: string; message: string;
     /** #3253: a refused launch's limit problem (`process_limits_*`), and whether a retry may succeed. */
-    retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem };
+    retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem;
+    /** #3870: a kept-pane takeover's failed session update, when the launch then fails (its shell, a race, or registration). */
+    warnings?: string[] };
 
 interface LaunchOpts {
   /** Startup selected-history only: refuse a same-name replacement. */
@@ -278,14 +280,15 @@ export class NodeLauncher {
     if (!tmuxResult.ok) {
       return { ok: false, code: tmuxResult.code, message: tmuxResult.message,
         ...(tmuxResult.retryable !== undefined ? { retryable: tmuxResult.retryable } : {}),
-        ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}) };
+        ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
+        ...failedLaunchWarnings(tmuxResult) };
     }
     // A replacement during the awaited terminal creation must never receive
     // this attempt's new session row. The pane's present owner cannot be
     // proved after this await, so leave it for reconciliation rather than
     // killing a same-name replacement.
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection." };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
     }
     // The kept pane's process has ended in place and a bare shell runs there; nothing has launched into it yet.
     if (opts?.keepPane) coreCopyNotes.push(...retireCoreCopies());
@@ -312,7 +315,7 @@ export class NodeLauncher {
     // that same transaction rather than carrying an unexplained NULL forward.
     const paneObservation = opts?.keepPane ? { ok: true as const, pane: opts.keepPane } : await observeSolePane(this.tmuxAdapter, sessionName);
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection." };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
     }
 
     // 3a2. OPR.0.4.6.02 S1 — apply the daemon's tmux option defaults to the
@@ -347,7 +350,7 @@ export class NodeLauncher {
 
     // 4. DB transaction: session + binding + event (atomic)
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection." };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
     }
     let persistedEvent: PersistedEvent;
     let createdSessionId: string | null = null;
@@ -386,7 +389,7 @@ export class NodeLauncher {
         });
       });
       const event = txn();
-      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection." };
+      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
       persistedEvent = event;
     } catch (err) {
       // DB failed — best-effort tmux cleanup
@@ -397,6 +400,8 @@ export class NodeLauncher {
         ok: false,
         code: "db_error",
         message: err instanceof Error ? err.message : String(err),
+        // #3870: a kept pane stays, so its takeover's warnings still describe it; a created session was just removed.
+        ...(opts?.keepPane ? failedLaunchWarnings(tmuxResult) : {}),
       };
     }
 
@@ -428,7 +433,8 @@ export class NodeLauncher {
   private async takeOverPane(sessionName: string, pane: string, cwd: string | undefined, env: Record<string, string>, nodeId: string,
     runtime: string | null, standby?: import("./seat-standby.js").StandbyStop):
     Promise<{ ok: true; warnings?: string[]; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
-      | { ok: false; code: string; message: string; retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem }> {
+      | { ok: false; code: string; message: string; retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem;
+        warnings?: string[] }> {
     let panes: Array<{ id: string }> = [];
     try { panes = await this.tmuxAdapter.listPanes(sessionName); } catch { /* an unreadable session holds no pane to keep */ }
     // #3901: the pane's terminal (its session's immutable id and the tmux server), which the stop's effects are held to.
@@ -452,12 +458,18 @@ export class NodeLauncher {
         { runtime, ...(terminal !== undefined ? { terminal } : {}) });
       if (!ended.ok) return { ok: false, code: ended.code ?? "pane_process_not_ended", message: ended.message };
     }
+    // #3870: the session's copy of the seat-folder variables follows this launch, as `env` gives them to the pane, so a later
+    // bare respawn or a new pane doesn't start from the previous occupant's folder. After it has ended, so a failed stop
+    // leaves the session as it was.
+    const folderWarning = seatFolderEnvWarning(sessionName, await recordSeatFolderEnvInSession(this.tmuxAdapter, sessionName, env));
     const shell = (await this.tmuxAdapter.getDefaultShell()) ?? "/bin/sh";
     const respawned = await this.tmuxAdapter.respawnPane(inputTarget, shell, { ...(cwd ? { cwd } : {}), env, processLimitsMode: "recovery" });
     if (!respawned.ok) {
-      return { ok: false, code: "pane_not_respawned", message: `The seat's process in pane ${pane} ended, but a shell couldn't start there: ${respawned.message}` };
+      return { ok: false, code: "pane_not_respawned", ...(folderWarning ? { warnings: [folderWarning] } : {}),
+        message: `The seat's process in pane ${pane} ended, but a shell couldn't start there: ${respawned.message}` };
     }
-    return { ok: true, ...(respawned.warnings ? { warnings: respawned.warnings } : {}),
+    const warnings = [...(folderWarning ? [folderWarning] : []), ...(respawned.warnings ?? [])];
+    return { ok: true, ...(warnings.length ? { warnings } : {}),
       ...(respawned.ok && respawned.processLimits ? { processLimits: respawned.processLimits } : {}) };
   }
 
@@ -482,6 +494,13 @@ export class NodeLauncher {
     }
     return failed;
   }
+}
+
+/** #3870: the terminal step's warnings (a kept-pane takeover's folder warning) for a launch that then fails. Reads the field
+ *  without `in`, so a result that isn't an object can't throw. */
+function failedLaunchWarnings(result: unknown): { warnings?: string[] } {
+  const warnings = (result as { warnings?: unknown } | null | undefined)?.warnings;
+  return Array.isArray(warnings) && warnings.length ? { warnings } : {};
 }
 
 function compactEnv(input: Record<string, string | undefined>): Record<string, string> {

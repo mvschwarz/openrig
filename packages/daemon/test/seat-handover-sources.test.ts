@@ -103,7 +103,7 @@ describe("SeatHandoverService source execution (OPR.0.5.5.5)", () => {
 
   function tmux(): TmuxAdapter {
     return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand,
-      getSessionEnv } as unknown as TmuxAdapter;
+      getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}) } as unknown as TmuxAdapter;
   }
 
   function codexAdapter(): RuntimeAdapter {
