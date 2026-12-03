@@ -763,6 +763,7 @@ export class SliceIndexer {
   }
 
   list(): SliceListEntry[] {
+    if (this.resolvedRootsForOperation === null) return this.withResolvedRoots(() => this.list());
     if (!this.isReady()) return [];
     if (this.batchDepth === 0) this.reconcileComposition();
     const now = Date.now();
@@ -1282,6 +1283,7 @@ export class SliceIndexer {
   }
 
   private sliceIdAliases(): SliceIdAliases {
+    if (this.resolvedRootsForOperation === null) return this.withResolvedRoots(() => this.sliceIdAliases());
     const now = Date.now();
     const rootsKey = this.rootsCacheKey();
     if (this.idAliases && this.idAliases.expiresAt > now && this.idAliases.rootsKey === rootsKey) return this.idAliases;
@@ -1366,6 +1368,7 @@ export class SliceIndexer {
   }
 
   private missionIdAliases(): MissionIdAliases {
+    if (this.resolvedRootsForOperation === null) return this.withResolvedRoots(() => this.missionIdAliases());
     const now = Date.now();
     const rootsKey = this.rootsCacheKey();
     if (this.missionAliases && this.missionAliases.expiresAt > now && this.missionAliases.rootsKey === rootsKey) return this.missionAliases;
