@@ -363,7 +363,7 @@ export class ContextUsageStore {
     };
   }
 
-  /** Persist a context usage record for a node. Upserts. */
+  /** Persist a context usage record for a node. Upserts; a reading identical to the stored row writes nothing (#3895). */
   persist(nodeId: string, usage: ContextUsage): void {
     this.db.prepare(`
       INSERT INTO context_usage (
@@ -389,6 +389,24 @@ export class ContextUsageStore {
         occupant_generation = excluded.occupant_generation,
         configured_budget_tokens = excluded.configured_budget_tokens,
         updated_at = datetime('now')
+      -- #3895: a reading identical to the stored one changes no row, so the poll appends nothing to the WAL from the
+      -- event loop. Only updated_at would have moved, and nothing reads it (sampled_at is the reading's own time).
+      WHERE NOT (
+          context_usage.session_id IS excluded.session_id AND
+          context_usage.session_name IS excluded.session_name AND
+          context_usage.availability IS excluded.availability AND
+          context_usage.reason IS excluded.reason AND
+          context_usage.source IS excluded.source AND
+          context_usage.used_percentage IS excluded.used_percentage AND
+          context_usage.remaining_percentage IS excluded.remaining_percentage AND
+          context_usage.context_window_size IS excluded.context_window_size AND
+          context_usage.total_input_tokens IS excluded.total_input_tokens AND
+          context_usage.total_output_tokens IS excluded.total_output_tokens AND
+          context_usage.current_usage IS excluded.current_usage AND
+          context_usage.transcript_path IS excluded.transcript_path AND
+          context_usage.sampled_at IS excluded.sampled_at AND
+          context_usage.occupant_generation IS excluded.occupant_generation AND
+          context_usage.configured_budget_tokens IS excluded.configured_budget_tokens)
     `).run(
       nodeId,
       usage.sessionId,
