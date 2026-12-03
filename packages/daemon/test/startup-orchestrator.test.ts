@@ -3313,7 +3313,7 @@ describe("StartupOrchestrator", () => {
       expect(typeof session).toBe("string");
       const timeout = `Readiness timeout after 0.1s — harness did not become interactive: ${reason}`;
       if (!result.ok) expect(result.errors).toEqual([unread
-        ? `${timeout}. OpenRig typed its launch line, but the pane's shell hasn't run it: the launch script is still unread. The shell's startup may still be running, or may have taken the typed line as input. `
+        ? `${timeout}. OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script may have run and failed to remove itself. `
           + `The pane's last lines: "Update now? [Y/n] /" / "bash: bin/sh: No such file or directory" / "ready$". Look at the pane with rig capture ${String(session)}.`
         : timeout]);
     });

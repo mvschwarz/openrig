@@ -6,11 +6,12 @@ const LINE_CHARS = 160;
 
 /**
  * #4347: what a typed launch that never became ready can say about itself, from what was observed. OpenRig types its
- * launch line into the pane's shell (`TmuxAdapter.sendShellCommand`), and the script that line runs removes itself first,
- * so while the script is still there the shell hasn't run the line. Its startup files can still be running then, or have
- * taken the typed line as the answer to something they asked. This names what was seen (the line wasn't run, and the
- * pane's last lines) and both of those possibilities, without claiming either. Undefined when nothing shows it: no launch was staged for the target (an inline launch included),
- * or the shell read it.
+ * launch line into the pane's shell (`TmuxAdapter.sendShellCommand`), and the script that line runs tries to remove itself
+ * first. A script still there means OpenRig hasn't confirmed the shell ran the line, not that it didn't: the shell's
+ * startup files can still be running, or have taken the typed line as the answer to something they asked, or the script
+ * can have run and failed to remove itself (its cleanup ends in `|| true`). This names what was seen (the script is still
+ * there, and the pane's last lines) and those possibilities, without claiming any of them. Undefined when nothing shows it:
+ * no launch was staged for the target (an inline launch included), or the script is gone.
  */
 export async function describeUnrunLaunch(
   tmux: Partial<Pick<TmuxAdapter, "stagedLaunchUnread" | "capturePaneContent">>,
@@ -25,7 +26,7 @@ export async function describeUnrunLaunch(
   const shown = lines.length > 0
     ? `The pane's last lines: ${lines.map((line) => JSON.stringify(line)).join(" / ")}.`
     : "The pane's screen couldn't be read.";
-  return `OpenRig typed its launch line, but the pane's shell hasn't run it: the launch script is still unread. `
-    + `The shell's startup may still be running, or may have taken the typed line as input. ${shown} `
-    + `Look at the pane with rig capture ${target}.`;
+  return "OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's "
+    + "shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script "
+    + `may have run and failed to remove itself. ${shown} Look at the pane with rig capture ${target}.`;
 }

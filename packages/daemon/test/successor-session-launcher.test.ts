@@ -718,7 +718,7 @@ describe("SuccessorSessionLauncher", () => {
       expect(typeof session).toBe("string");
       expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_not_ready",
         message: "Successor did not become a ready agent: readiness timeout after 30s: still starting at deadline. OpenRig typed its launch line, "
-          + "but the pane's shell hasn't run it: the launch script is still unread. The shell's startup may still be running, or may have taken the typed line as input. The pane's last lines: \"Update now? [Y/n] /\" / "
+          + "and its launch script is still present, so OpenRig hasn't confirmed the pane's shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script may have run and failed to remove itself. The pane's last lines: \"Update now? [Y/n] /\" / "
           + `"bash: bin/sh: No such file or directory" / "ready$". Look at the pane with rig capture ${String(session)}.` });
 
       // An attention code means the agent ran: nothing is said about the launch line.
