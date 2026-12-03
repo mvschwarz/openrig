@@ -6,12 +6,18 @@
 //   install-wide hook token, or the seat's own activity grant, bound as the activity route binds it once the body has
 //   arrived (revoked, a run's standing, its runtime, its seat and generation). A waiter must name the seat's current
 //   occupant generation, so a replaced occupant's waiter is refused and exits.
+// - On a seat with a launch fence (#3766: a Claude restarted in place keeps its occupant generation), a waiter must also
+//   run under the seat's canonical Claude process: the daemon reads the waiter's nearest Claude from the pid it sends,
+//   for each request, and compares pid and start time. While the fence is pending a waiter is told to try again; one
+//   under another process, or naming no pid, is refused and exits.
 import { Hono, type Context } from "hono";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import type { AgentActivityStore } from "../domain/agent-activity-store.js";
 import { HOOK_BRIDGE_EXPIRE_MARGIN_SECONDS, HOOK_BRIDGE_TIMEOUT_SECONDS, HookBridgeError, UNATTRIBUTED_ACTOR, type HookBridge } from "../domain/hook-bridge.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { activityPrincipal, bindToGrant } from "./activity.js";
+import { hookPidOf, launchFenceVerdict, observeHookClaude } from "../domain/claude-launch-fence.js";
+import type { ClaudeLaunchedProcess, NativeProcessLister } from "../domain/native-process-lineage.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 
 export const hookBridgeRoutes = new Hono();
@@ -57,7 +63,8 @@ hookBridgeRoutes.post("/seat/:seatRef", async (c) => {
 });
 
 /** The waiter's seat: authenticated like an activity hook, and naming the seat's current occupant. `recheck` runs the same
- *  checks again (the grant read afresh, the occupant), for a route that waits before it acts. */
+ *  checks again (the grant read afresh, the occupant, the launch fence), synchronously: every route calls it right before
+ *  its effect, since the route resumes after `await waiter(c)`. */
 async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string; sessionName: string; generation: string | null; body: Record<string, unknown>;
   recheck: () => Response | null } | Response> {
   const bridge = bridgeOf(c);
@@ -70,6 +77,23 @@ async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string;
   // A body that isn't a JSON object (null, an array, a number) names no seat: it's refused below, never a crash.
   const parsed = await c.req.json<unknown>().catch(() => null);
   const raw = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  // A fenced seat's waiter is tied to its process here, before the checks: the process read is the only wait. Only a
+  // seat with a fence pays for it; its result is compared with the fence the checks read. A Claude started in the pane
+  // without OpenRig, once the canonical process is gone, is published first, under the seat's lease.
+  const hookPid = hookPidOf(raw);
+  let observed: ClaudeLaunchedProcess | null | undefined;
+  try {
+    const nodeId = principal.grant?.nodeId ?? guard.target(typeof raw.sessionName === "string" ? raw.sessionName : "").nodeId;
+    const fence = hookPid !== null ? registry.launchFence(nodeId) : null;
+    if (hookPid !== null && fence) {
+      const binding = registry.getBindingForNode(nodeId);
+      const seen = await observeHookClaude({ hookPid, fence, paneTarget: binding?.tmuxPane ?? binding?.tmuxSession,
+        tmux: c.get("tmuxAdapter" as never) as TmuxAdapter | undefined, listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
+      observed = seen.nearest;
+      const relaunch = seen.relaunch;
+      if (relaunch) await guard.exclusive(nodeId, () => registry.adoptRelaunchedClaude(nodeId, relaunch));
+    }
+  } catch { /* an unknown seat is refused below; an unread fence is read again there */ }
   // Synchronous: nothing is awaited between these checks and what the route does next.
   const authorize = (): Response | { nodeId: string; sessionName: string; generation: string | null; body: Record<string, unknown> } => {
     let body = raw;
@@ -87,6 +111,10 @@ async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string;
     const generation = typeof body.generation === "string" ? body.generation : null;
     const current = registry.currentOccupantTenure(target.nodeId)?.generationUuid ?? null;
     if (generation !== current) return c.json({ ok: false, code: "hook_bridge_stale_occupant", stop: true, error: "This waiter's occupant was replaced." }, 409);
+    const verdict = launchFenceVerdict(registry.launchFence(target.nodeId), hookPid, observed);
+    if (!verdict.ok) {
+      return c.json({ ok: false, code: `hook_bridge_${verdict.code}`, ...(verdict.retry ? { retryAfterMs: 1000 } : { stop: true }), error: verdict.message }, 409);
+    }
     return { nodeId: target.nodeId, sessionName: target.session, generation, body };
   };
   const admitted = authorize();
@@ -106,6 +134,8 @@ hookBridgeRoutes.post("/arm", async (c) => {
   const pref = w.bridge.preference(w.nodeId);
   if (!pref?.desired) return c.json({ ok: true, stop: true, reason: "This seat isn't opted in to the hook bridge." });
   const hookEvent = typeof w.body.hookEvent === "string" ? w.body.hookEvent : "unknown";
+  const stale = w.recheck();
+  if (stale) return stale;
   const { armId } = w.bridge.arm({ nodeId: w.nodeId, sessionName: w.sessionName, generation: w.generation, hookEvent,
     ...(typeof w.body.armId === "string" ? { armId: w.body.armId } : {}) });
   return c.json({ ok: true, armId, expireAfterSeconds: HOOK_BRIDGE_TIMEOUT_SECONDS - HOOK_BRIDGE_EXPIRE_MARGIN_SECONDS });
@@ -126,12 +156,16 @@ hookBridgeRoutes.post("/ack", async (c) => {
   const w = await waiter(c);
   if (w instanceof Response) return w;
   if (typeof w.body.armId !== "string" || typeof w.body.batchId !== "string") return c.json({ ok: false, code: "invalid_hook_bridge", error: "armId and batchId required." }, 400);
+  const stale = w.recheck();
+  if (stale) return stale;
   return c.json({ ok: true, ...w.bridge.ack(w.nodeId, w.sessionName, w.generation, w.body.armId, w.body.batchId) });
 });
 
 hookBridgeRoutes.post("/turn", async (c) => {
   const w = await waiter(c);
   if (w instanceof Response) return w;
+  const stale = w.recheck();
+  if (stale) return stale;
   w.bridge.turnStarted(w.nodeId);
   return c.json({ ok: true });
 });
@@ -140,6 +174,8 @@ hookBridgeRoutes.post("/expired", async (c) => {
   const w = await waiter(c);
   if (w instanceof Response) return w;
   if (typeof w.body.armId !== "string") return c.json({ ok: false, code: "invalid_hook_bridge", error: "armId required." }, 400);
+  const stale = w.recheck();
+  if (stale) return stale;
   w.bridge.expired(w.nodeId, w.sessionName, w.body.armId);
   return c.json({ ok: true });
 });

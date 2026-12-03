@@ -6,7 +6,6 @@ import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 // in, the older one out); tmux and the process table are fixtures. The daemon test boots a daemon with a stand-in
 // `codex` on PATH and a real process standing in for a running seat.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,9 +25,24 @@ const OLDER = "0.0.1";
 
 const roots: string[] = [];
 const processes: ChildProcess[] = [];
+/** Shells started detached, each leading its own process group: ending the group ends what the shell started too. */
+const groups: ChildProcess[] = [];
+function endGroup(child: ChildProcess): void {
+  try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+}
+/** Resolves once the process prints its first line. A spawn error, or its output closing before that, fails the wait
+ *  at once instead of leaving it to the test timeout. */
+function readyLine(child: ChildProcess): Promise<void> {
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.stdout!.once("data", () => resolve());
+    child.stdout!.once("close", () => reject(new Error(`process ${child.pid ?? "(not started)"} closed its output before saying it was running`)));
+  });
+}
 afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllEnvs();
   for (const child of processes.splice(0)) child.kill("SIGKILL");
+  for (const child of groups.splice(0)) endGroup(child);
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -419,8 +433,8 @@ describe("#3385: a daemon start", () => {
     installed(f.codexHome, path.join(f.instance, "plugins"));
 
     // The seat's pane: a shell running the seat's Codex.
-    const pane = spawn("/bin/sh", ["-c", `"${path.join(f.live, "codex")}" --stay; exit 0`], { stdio: "ignore" });
-    processes.push(pane);
+    const pane = spawn("/bin/sh", ["-c", `"${path.join(f.live, "codex")}" --stay; exit 0`], { stdio: "ignore", detached: true });
+    groups.push(pane);
     await waitForChild(pane.pid!);
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const second = await startDaemon(f, () => pane.pid!);
@@ -433,9 +447,9 @@ describe("#3385: a daemon start", () => {
     } finally { await closeComposedDaemon(second); }
 
     // The seat's Codex has exited and its pane is back at a shell.
-    pane.kill("SIGKILL");
-    const shell = spawn("/bin/sh", ["-c", "sleep 600"], { stdio: "ignore" });
-    processes.push(shell);
+    endGroup(pane);
+    const shell = spawn("/bin/sh", ["-c", "sleep 600"], { stdio: "ignore", detached: true });
+    groups.push(shell);
     const third = await startDaemon(f, () => shell.pid!);
     try {
       expect(f.codexCalls().filter((args) => args[0] === "plugin").map((args) => args.slice(0, 2))).toEqual([["plugin", "add"]]);
@@ -459,10 +473,9 @@ describe("#3385: a daemon start", () => {
       env: { ...process.env, CODEX_HOME: f.codexHome }, stdio: ["ignore", "pipe", "ignore"],
     });
     processes.push(pane);
-    await new Promise<void>((resolve, reject) => { pane.once("spawn", resolve); pane.once("error", reject); });
     // "spawn" can come before Linux shows the new program's argv and environment in /proc (the exec closes the pipe
     // Node waits on before it sets them), so read once the program itself has said it's running.
-    await once(pane.stdout!, "data");
+    await readyLine(pane);
     expect((await readNativeProcessLaunch(pane.pid!))?.env.CODEX_HOME).toBe(f.codexHome);
     first.db.prepare("UPDATE nodes SET env_json = ? WHERE id = 'node-1'").run(JSON.stringify({ CODEX_HOME: nextHome }));
     await closeComposedDaemon(first);

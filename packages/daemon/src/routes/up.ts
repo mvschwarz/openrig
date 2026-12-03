@@ -1,3 +1,4 @@
+import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import nodePath from "node:path";
 import { readSeatEnvOverride } from "../domain/seat-env.js";
 import { Hono } from "hono";
@@ -129,7 +130,7 @@ async function restoreByRigId(rigId: string, rigName: string | null, deps: Retur
     const restorer = deps.restoreOrchestrator;
     const permissionOf = restorer ? (seat: RestorePermissionSeat) =>
       planRestorePermission(snapshotRepo.db, { ...seat, restorePosture: () => restorer.resolveRestorePosture(seat.nodeId, rig.rig.id) }) : undefined;
-    return c.json(buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf), 200);
+    return c.json(buildRestorePlanPreview(rig, choice.snapshot ?? null, collectPreviewSessionRows(snapshotRepo.db, rig, choice.snapshot ?? null, true), freshLogicalIds, Date.now(), readFreshOccupantRelations(snapshotRepo.db, rig.rig.id), undefined, permissionOf, readRestorePoolState(snapshotRepo.db, rig.nodes)), 200);
   }
 
   const fs = await import("node:fs");

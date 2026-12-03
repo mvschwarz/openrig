@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { environmentCommand, type EnvironmentCommandDeps } from "./commands/environment.js";
 import { Command } from "commander";
+import { resourceCommand } from "./commands/resource.js";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { daemonCommand } from "./commands/daemon.js";
@@ -179,6 +180,7 @@ export interface ProgramDeps {
 
 export function createProgram(depsOverride?: ProgramDeps): Command {
   const program = configureRoot(new Command());
+  program.addCommand(resourceCommand());
 
   program.addCommand(startCommand(depsOverride?.startDeps));
   program.addCommand(daemonCommand(depsOverride?.daemonDeps));

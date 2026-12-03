@@ -9,6 +9,7 @@ import {
   RestoreCheckService,
   type RestoreCheckDeps,
   type NodeInventoryEntry,
+  type CheckEntry,
 } from "../src/domain/restore-check-service.js";
 
 const RELAY_PATH = "/custom-instance/state/claude-activity-hooks/activity-relay.cjs";
@@ -133,6 +134,147 @@ function mockDeps(overrides?: Partial<RestoreCheckDeps & {
 }
 
 describe("RestoreCheckService", () => {
+  describe("kept-down restore demand", () => {
+    function fixture(drained = true) {
+      const pool = claudeNode({ nodeId: "pool-node", logicalId: "pool.s1", canonicalSessionName: "pool-s1@test-rig",
+        sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null,
+        resumeType: "claude-session", resumeToken: "pool-token" });
+      const nodes = [claudeNode(), pool];
+      const deps = mockDeps({ getNodeInventory: () => nodes });
+      const inputs = deps.getRestoreInputs;
+      const poolState = { drainedByLogicalId: new Map(drained ? [[pool.logicalId, pool.nodeId!]] : []), warnings: [] as string[] };
+      deps.getRestoreInputs = rigId => ({ ...inputs(rigId), poolState });
+      const check = () => new RestoreCheckService(deps).check({ noQueue: true, noHooks: true }) as any;
+      const seatCheck = (result: any, kind: string) => result.checks.find((entry: CheckEntry) =>
+        entry.check === `seat.${pool.canonicalSessionName ?? pool.logicalId}.${kind}`);
+      return { pool, nodes, deps, poolState, check, seatCheck };
+    }
+
+    it.each(["detached", "attached"])("retains known pool facts and warnings when the current-state roster read fails: %s", sessionStatus => {
+      const f = fixture(); f.pool.sessionStatus = sessionStatus; f.pool.startupStatus = "failed";
+      f.pool.resumeType = null; f.pool.resumeToken = null;
+      f.deps.getStartupContext = id => id === f.pool.nodeId
+        ? startupContextProbe({ status: "missing", evidence: "Pool startup context missing" }) : startupContextProbe();
+      f.poolState.warnings.push("Pool observation warning retained");
+      f.deps.getRestoreInputs = () => ({ currentStateRehydrate: { ok: true, blockers: [] }, reason: "No usable snapshot", poolState: f.poolState });
+      f.deps.getMaterializedRoster = () => { throw new Error("roster read failed"); };
+      const result = f.check();
+      expect(result.verdict).toBe("unknown");
+      expect(result.recovery).toMatchObject({ status: "unknown", actions: [] });
+      expect(result.checks.find((entry: CheckEntry) => entry.check.endsWith(".restore-preconditions")).evidence)
+        .toContain("Pool observation warning retained");
+      expect(f.seatCheck(result, "readiness")).toMatchObject({ status: "yellow", evidence: expect.stringContaining("drained") });
+      expect(f.seatCheck(result, "startup-context")).toMatchObject({ status: "yellow" });
+    });
+
+    it("retains a known pool fact when restore inputs are returned unavailable", () => {
+      const f = fixture();
+      f.pool.resumeToken = null;
+      f.deps.getStartupContext = id => id === f.pool.nodeId
+        ? startupContextProbe({ status: "missing", evidence: "Pool startup context missing" }) : startupContextProbe();
+      f.deps.getRestoreInputs = () => ({ unavailable: "snapshot selection failed", poolState: f.poolState });
+      expect(f.check()).toMatchObject({ verdict: "unknown", recovery: { status: "unknown", actions: [] } });
+    });
+
+    it("does not demote an ordinary seat after a failed pool read and unknown roster", () => {
+      const f = fixture(false);
+      f.pool.resumeToken = null;
+      f.deps.getStartupContext = id => id === f.pool.nodeId
+        ? startupContextProbe({ status: "missing", evidence: "Ordinary startup context missing" }) : startupContextProbe();
+      f.poolState.warnings.push("seat pool read failed");
+      f.deps.getRestoreInputs = () => ({ currentStateRehydrate: { ok: true, blockers: [] }, reason: "No usable snapshot", poolState: f.poolState });
+      f.deps.getMaterializedRoster = () => { throw new Error("roster read failed"); };
+      const result = f.check();
+      expect(result.verdict).toBe("not_restorable");
+      expect(f.seatCheck(result, "startup-context").status).toBe("red");
+      expect(result.checks.find((entry: CheckEntry) => entry.check.endsWith(".restore-preconditions")).evidence).toContain("seat pool read failed");
+    });
+
+    it.each(["detached", "running", "attached"])("does not demand a restore for a drained agent, with real %s counts", status => {
+      const f = fixture(); f.pool.sessionStatus = status;
+      const result = f.check();
+      expect(result.recovery).toMatchObject({ status: "not_needed", actions: [] });
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 2, runningReadyNodes: status === "detached" ? 1 : 2 });
+      if (status !== "detached") expect(f.seatCheck(result, "readiness").evidence).not.toContain("Seat not running/ready");
+      if (status === "detached") expect(result.recovery.summary).not.toContain("All observable rigs are already running/ready");
+    });
+
+    it("still recommends recovery for a stopped ordinary resumable seat", () => {
+      const f = fixture(false); const result = f.check();
+      expect(result.recovery).toMatchObject({ status: "actionable", actions: [expect.objectContaining({ blocking: true, command: expect.stringContaining("rig up --existing") })] });
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 2, runningReadyNodes: 1 });
+    });
+
+    it.each(["missing", "malformed", "probe_error", "required-file-missing"])("does not require a drained agent's %s startup inputs or prescribe repairs", kind => {
+      const f = fixture();
+      f.deps.getStartupContext = id => id !== f.pool.nodeId ? startupContextProbe()
+        : kind === "required-file-missing" ? startupContextProbe({ resolvedStartupFiles: [{ path: "role.md", absolutePath: "/missing/pool-role.md", ownerRoot: "/missing", required: true }] })
+        : startupContextProbe({ status: kind as "missing" | "malformed" | "probe_error", evidence: "Pool context unavailable" });
+      f.deps.exists = name => name !== "/missing/pool-role.md";
+      const result = f.check();
+      expect(result.verdict).not.toBe("unknown");
+      expect(result.verdict).not.toBe("not_restorable");
+      expect(f.seatCheck(result, "startup-context")).toMatchObject({ status: "yellow", remediation: "", evidence: expect.stringContaining("drained pool agent, not started") });
+      expect(f.seatCheck(result, "resume-path")).toMatchObject({ status: "yellow", remediation: "" });
+      expect(result.repairPacket ?? []).not.toEqual(expect.arrayContaining([expect.objectContaining({ command: expect.stringContaining("pool-role.md") })]));
+    });
+
+    it("does not demand a canonical identity for a stopped drained agent", () => {
+      const f = fixture(); f.pool.canonicalSessionName = null;
+      const result = f.check();
+      expect(f.seatCheck(result, "readiness")).toMatchObject({ status: "yellow", evidence: expect.stringContaining("drained") });
+      expect(result.recovery).toMatchObject({ status: "not_needed", actions: [] });
+      expect(result.rigs[0]).toMatchObject({ expectedNodes: 2, runningReadyNodes: 1 });
+    });
+
+    it.each([false, true])("keeps recorded transcripts but prescribes no unused transcript repair: present=%s", present => {
+      const f = fixture();
+      f.deps.exists = name => !name.endsWith(".log") || present;
+      const result = f.check();
+      const transcript = f.seatCheck(result, "transcript");
+      expect(transcript.status).toBe(present ? "green" : "yellow");
+      expect(transcript.remediation).toBe("");
+      if (!present) expect(transcript.evidence).toContain("drained pool agent, not started");
+    });
+
+    it.each(["detached", "running"])("checks live hook readiness but prescribes no unused launch hook repair: %s", status => {
+      const f = fixture(); f.pool.sessionStatus = status;
+      f.deps.getStartupContext = id => id === f.pool.nodeId
+        ? startupContextProbe({ status: "missing", evidence: "Pool startup context missing" }) : startupContextProbe();
+      const result = new RestoreCheckService(f.deps).check({ noQueue: true, noHooks: false }) as any;
+      const hooks = f.seatCheck(result, "hooks");
+      if (status === "detached") expect(hooks).toMatchObject({ status: "yellow", remediation: "", evidence: expect.stringContaining("drained pool agent, not started") });
+      else expect(hooks.remediation).toContain("startup context");
+    });
+
+    it("does not hide a live drained agent's missing identity", () => {
+      const f = fixture(); f.pool.canonicalSessionName = null; f.pool.sessionStatus = "running";
+      expect(f.seatCheck(f.check(), "readiness")).toMatchObject({ status: "red", evidence: "Missing canonical session identity" });
+    });
+  });
+
+  it.each([false, true])("r3 kept-down resume wording: drained=%s", drained => {
+    const deps = mockDeps({
+      getNodeInventory: () => [claudeNode({ sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null,
+        resumeType: "claude-session", resumeToken: "saved-token" })],
+      getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
+    });
+    const inputs = deps.getRestoreInputs;
+    deps.getRestoreInputs = rigId => ({ ...inputs(rigId), poolState: {
+      drainedByLogicalId: new Map(drained ? [["dev.impl", "node-1"]] : []), warnings: [],
+    } });
+    const result = new RestoreCheckService(deps).check({ noQueue: true, noHooks: true }) as any;
+    const check = result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.startup-context");
+    expect(check.status).toBe("yellow");
+    if (drained) {
+      expect(check.evidence).toContain("drained pool agent, not started");
+      expect(check.evidence).not.toContain("saved conversation");
+      expect(check.remediation).not.toContain("restore it");
+    } else {
+      expect(check.evidence).toContain("saved conversation without replaying a saved startup plan");
+    }
+  });
+
   it.each(["ready", "failed", "attention_required"])("identity projection advice preserves the stored %s outcome", stored => {
     const db = createFullTestDb();
     try {

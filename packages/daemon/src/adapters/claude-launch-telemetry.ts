@@ -17,6 +17,8 @@ export type ClaudeLaunchTelemetry = (input: {
   executable?: string;
   activitySelected?: boolean;
   warnings: string[];
+  /** #3766: leave the project's shared settings as they are (an in-place restart, whose running Claude may still read them). */
+  keepProjectSettings?: boolean;
 }) => Promise<string[]>;
 
 type Settings = Record<string, unknown>;

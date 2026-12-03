@@ -422,7 +422,7 @@ function externalNoteGroup(value: unknown) {
  * The row's facts stay (state, closure reason); a party it names that the external caller may not see goes, whatever put
  * it there: a handoff, a park, an escalation or a supersede. That is handedOffTo, the closure target (and the note of
  * that closure, which can name it), blockedOn, the daemon's custody advisory, the waiting view's blocker, liveness and
- * backstop owners, the pickup receipt's evidence, a transition's wake arrangement, and the names inside transition
+ * backstop owners, the pickup receipt's evidence, a transition's wake arrangement, a held item's park wake, and the names inside transition
  * notes. The team's answer (resolution) and the task's body are left as written.
  */
 function projectForExternal<T>(row: T, view: ExternalView): T {
@@ -439,9 +439,12 @@ function projectForExternal<T>(row: T, view: ExternalView): T {
       fields.notesSinceClaim = { ...definite, ...(ambiguous ? { ambiguous: { kind: "note-or-receipt", ...ambiguous } } : {}) };
     } else delete fields.notesSinceClaim;
   }
-  // A transition's wake arrangement names what it waits on (a blocker's id).
-  const wake = fields.wake as { ref?: unknown } | null | undefined;
-  if (wake && typeof wake === "object" && wake.ref != null && !shows(wake.ref)) delete fields.wake;
+  // A transition's wake arrangement, and a held item's current park wake (show's parkWake), name what they wait on: a
+  // blocker's id or a timer's job.
+  for (const key of ["wake", "parkWake"] as const) {
+    const wake = fields[key] as { ref?: unknown } | null | undefined;
+    if (wake && typeof wake === "object" && wake.ref != null && !shows(wake.ref)) delete fields[key];
+  }
   if (typeof fields.handedOffTo === "string" && !shows(fields.handedOffTo)) fields.handedOffTo = null;
   if (fields.closureTarget != null && !shows(fields.closureTarget) && namesParty(fields)) {
     fields.closureTarget = null;

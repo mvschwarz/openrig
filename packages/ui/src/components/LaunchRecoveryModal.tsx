@@ -38,6 +38,7 @@ const verdictPip: Record<SeatIntendedAction, StatusPipStatus> = {
   "fresh-primed": "info",
   "awaiting-decision": "warning",
   "leave-attached": "info",
+  "kept-down": "info",
 };
 
 // Token state → tone. stale / unverified are DISTINCT from missing (FR-6): a
@@ -124,7 +125,7 @@ export function LaunchRecoveryModal({ rigId, rigName, open, onOpenChange }: Laun
     if (next === policy) return;
     setPolicy(next);
     // Re-fetch the read-only forecast under the chosen policy: fresh forecasts
-    // fresh-primed for ALL seats (the explicit, labeled all-seats choice).
+    // fresh-primed for seats restore launches; kept-down and attached seats stay as they are.
     planMut.mutate(next === "fresh" ? planNodes.map((n) => n.logicalId) : undefined);
   }
 
@@ -160,7 +161,7 @@ export function LaunchRecoveryModal({ rigId, rigName, open, onOpenChange }: Laun
             policy="restore-original"
             label="Restore original"
             selected={policy === "restore-original"}
-            sub="Resume original sessions only. If a seat can't resume, fail loudly — never fresh-prime silently."
+            sub="Try saved conversations for seats this restore launches. Seats marked kept-down or leave-attached stay as they are. Missing resume data fails loudly; never start fresh silently."
             onSelect={() => selectPolicy("restore-original")}
           />
           <PolicyOption
@@ -168,7 +169,7 @@ export function LaunchRecoveryModal({ rigId, rigName, open, onOpenChange }: Laun
             label="Fresh"
             selected={policy === "fresh"}
             warn
-            sub="⚠ Identity/context-changing — creates NEW sessions for ALL seats. Previous conversation context is NOT restored."
+            sub="⚠ Identity/context-changing — creates NEW sessions for every seat this restore launches. Kept-down and attached seats stay as they are. Previous conversation context is NOT restored for new sessions."
             onSelect={() => selectPolicy("fresh")}
           />
         </div>
@@ -258,7 +259,7 @@ export function LaunchRecoveryModal({ rigId, rigName, open, onOpenChange }: Laun
             {isBlocked
               ? "Resolve blockers to restore"
               : policy === "fresh"
-                ? "Fresh-prime all seats ▸"
+                ? "Fresh-prime launching seats ▸"
                 : "Restore original ▸"}
           </Button>
         </DialogFooter>

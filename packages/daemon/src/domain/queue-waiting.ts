@@ -229,7 +229,7 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
         AND w.transition_id = (SELECT MAX(a.transition_id) FROM queue_transition_wakes a
           WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed')
         ${boundary}
-      ORDER BY w.transition_id DESC LIMIT 1`).get(id)) as { job_id: string; policy: WatchdogJob["policy"]; last_evaluation_at: string | null; registered_at: string; interval_seconds: number; scan_interval_seconds: number | null; spec_yaml: string } | undefined : undefined;
+      ORDER BY w.transition_id DESC LIMIT 1`).get(id), db) as { job_id: string; policy: WatchdogJob["policy"]; last_evaluation_at: string | null; registered_at: string; interval_seconds: number; scan_interval_seconds: number | null; spec_yaml: string } | undefined : undefined;
     // The scheduler's own due time: a never-evaluated reminder fires one interval after registration (#801),
     // and the wake-now marker is due now (#860).
     const timerDue = timer ? nextDueAt({ policy: timer.policy, specYaml: timer.spec_yaml, registeredAt: timer.registered_at,
