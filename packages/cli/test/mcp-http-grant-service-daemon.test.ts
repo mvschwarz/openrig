@@ -1574,6 +1574,19 @@ describe("rig mcp serve --http --grant-service on the daemon's routes", () => {
     }
   });
 
+  it("a task held with its own timer shows no park wake to an assistant, while the seat's own read keeps it", async () => {
+    const { asExternal, asLead, mine } = await externalAndLead();
+    const parked = await mine("park me with a timer");
+    expect((await asLead(`${parked}/update`, { state: "blocked", blockedOn: "external:release-notes", wakeAfterSeconds: 3600 })).status).toBe(200);
+    const seatRead = await (await fetch(`${daemonUrl}/api/queue/${parked}`, { headers: { "X-OpenRig-Session": "lead@team-a" } })).json() as
+      { parkWake?: { kind?: string; ref?: string } | null };
+    expect(seatRead.parkWake).toMatchObject({ kind: "timer" });
+    const shown = await asExternal("rig_queue_show", { qitemId: parked });
+    expect(shown.structured.item).toMatchObject({ state: "blocked" });
+    expect(shown.structured.item).not.toHaveProperty("parkWake");
+    expect(shown.text).not.toContain(seatRead.parkWake!.ref!);
+  });
+
   it("projects observed network waits without exposing another hub's ids or blocker state", async () => {
     const { asExternal, mine } = await externalAndLead();
     const id = await mine("Network work");

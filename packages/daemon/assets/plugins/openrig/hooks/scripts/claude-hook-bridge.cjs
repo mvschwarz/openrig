@@ -74,7 +74,9 @@ async function post(route, body, { fetchImpl = fetch, env = process.env } = {}) 
   try {
     const res = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/api/hook-bridge/${route}`, { method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({ ...seat(env), ...body }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      // Its own pid: on a seat restarted in place the daemon reads this waiter's nearest Claude from it, and admits only
+      // the seat's current Claude launch (#3766).
+      body: JSON.stringify({ ...seat(env), hookPid: process.pid, ...body }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     const json = await res.json().catch(() => ({}));
     return { status: res.status, ...json };
   } catch { return null; }
@@ -105,6 +107,8 @@ function render(sessionName, messages) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** How long a waiter keeps asking to arm while its seat answers "try again" (#3766). */
+const ARM_RETRY_MS = 2 * 60 * 1000;
 
 /** Write the batch and wait until the stream has taken all of it: a pipe write is asynchronous, so writing isn't
  *  flushing. True once written, false when the write failed. */
@@ -127,7 +131,16 @@ async function waiter({ hookEvent, out = process.stderr, deps = {} } = {}) {
   const call = (route, body) => post(route, body, deps);
   const now = deps.now ?? Date.now;
   const wait = deps.sleep ?? sleep;
-  const armed = await call("arm", { hookEvent });
+  // A seat whose Claude is being relaunched in place answers "try again" until the new launch's process is published:
+  // this waiter may be that launch's own, so it waits and arms then (#3766). A restart publishes within seconds; one
+  // that ended without publishing leaves the fence pending until the seat's next launch, so the wait is a restart's
+  // length, not the waiter's: after ARM_RETRY_MS it gives up and exits 0, and the seat's next turn starts another.
+  const armBy = now() + ARM_RETRY_MS;
+  let armed = await call("arm", { hookEvent });
+  while (armed && armed.ok !== true && !armed.stop && Number(armed.retryAfterMs) > 0 && now() < armBy) {
+    await wait(Math.min(Number(armed.retryAfterMs), 5000));
+    armed = await call("arm", { hookEvent });
+  }
   if (!armed || armed.ok !== true || armed.stop || typeof armed.armId !== "string") return 0;
   const armId = armed.armId;
   const deadline = now() + Number(armed.expireAfterSeconds ?? 7080) * 1000;

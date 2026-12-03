@@ -335,6 +335,7 @@ function deleteRows(st: Statements, ids: string[], nowIso: string, reason: strin
   // mission_control_actions references queue_items by key, so it goes before the row.
   st.get(`DELETE FROM mission_control_actions WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_transition_wakes WHERE qitem_id IN ${IDS}`).run(params);
+  if (st.hasTable("queue_park_wake_retirements")) st.get(`DELETE FROM queue_park_wake_retirements WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_transitions WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_transitions_archive WHERE qitem_id IN ${IDS}`).run(params);
   st.get(`DELETE FROM queue_items WHERE qitem_id IN ${IDS}`).run(params);
