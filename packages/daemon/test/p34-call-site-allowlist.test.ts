@@ -85,7 +85,7 @@ const SANCTIONED: Record<string, { sites: number; why: string }> = {
   },
   "domain/network/network-requests.ts": {
     sites: 2,
-    why: "requester-question initial non-terminal wait committed atomically with its network receipt; a refused question's work put back on its earlier non-terminal wait, checked against the recorded version in the same transaction; queue notifications are deferred until each transaction commits",
+    why: "requester-question initial non-terminal wait committed atomically with its network receipt; a refused question's work put back to its earlier non-terminal state (in progress, pending, or its earlier wait), checked against the recorded version in the same transaction; queue notifications are deferred until each transaction commits",
   },
   "domain/stream-intake.ts": {
     sites: 1,

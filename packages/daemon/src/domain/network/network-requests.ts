@@ -73,7 +73,7 @@ export function networkRequestBlocker(hubQitemId: string): string {
 
 /** A requester question's record of the work's wait when it was asked, as tags on OpenRig's own question item written
  *  by its first create: a version for the recovery check, and the wait itself, so a refused question can put it back. */
-function requesterWaitVersion(work: Pick<QueueItem, "state" | "blockedOn" | "destinationSession">): string {
+function requesterWaitVersion(work: { state: string; blockedOn?: string | null; destinationSession: string }): string {
   return `network-requester-state:${sha256(JSON.stringify([work.state, work.blockedOn ?? null, work.destinationSession]))}`;
 }
 const PRIOR_WAIT = "network-requester-prior:";
@@ -536,7 +536,7 @@ function writeLocal(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Da
 }
 
 /** The hub refused the request: the local item closes failed with the hub's words, and nothing more is read. A requester
- *  question's work first gets back the wait it had when the question was asked. Returns the explanation it recorded. */
+ *  question's work first goes back to the state it had when the question was asked. Returns the explanation it recorded. */
 function refuse(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, now: () => Date): string {
   const local = deps.queueRepo.getById(receipt.local_qitem_id);
   const restoreError = local && !LOCAL_CLOSED.has(local.state) ? restoreRequesterWait(deps, receipt, local, error) : null;
@@ -555,32 +555,38 @@ function refuse(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, 
   return recorded;
 }
 
-/** The wait a refused requester question's work goes back to: the wait the question recorded when it was asked or, when that
- *  was an earlier requester question of the same work and it's closed here, the wait that question recorded, and so on, to
- *  the first one still open. Each recorded wait must match the version its question recorded. Null when the walk ends
- *  anywhere else: a wait that wasn't blocked, a closed item that isn't one of this work's questions, an unreadable record,
- *  or a loop. */
-function firstOpenPriorWait(deps: NetworkRequestDeps, workId: string, destination: string, question: QueueItem): string | null {
+type PriorState = { state: "blocked"; blockedOn: string } | { state: "in-progress" | "pending"; blockedOn: null };
+
+/** The state a refused requester question's work goes back to: the state the question recorded when it was asked (in
+ *  progress, pending, or a wait on an item still open here) or, when that was a wait on an earlier requester question of
+ *  the same work that the hub refused too, the state that question recorded, and so on. Each recorded state must match
+ *  the version its question recorded. Null when the walk ends anywhere else: a closed item that isn't one of this work's
+ *  refused questions (an answered one released the work, or would have), any other state, an unreadable record, or a
+ *  loop. */
+function firstOpenPriorState(deps: NetworkRequestDeps, workId: string, destination: string, question: QueueItem): PriorState | null {
   const seen = new Set([question.qitemId]);
   let asked = question;
-  // Each closed hop is a distinct requester question of this work. The seen set bounds the walk by those saved questions.
+  // Each closed hop is a distinct refused requester question of this work. The seen set bounds the walk by those saved questions.
   for (;;) {
     const prior = requesterPrior(asked.tags);
     const version = (asked.tags ?? []).find((tag) => tag.startsWith("network-requester-state:"));
-    if (!prior || !version || prior.state !== "blocked" || !prior.blockedOn || seen.has(prior.blockedOn)) return null;
-    if (requesterWaitVersion({ state: "blocked", blockedOn: prior.blockedOn, destinationSession: destination }) !== version) return null;
+    if (!prior || !version || requesterWaitVersion({ ...prior, destinationSession: destination }) !== version) return null;
+    if ((prior.state === "in-progress" || prior.state === "pending") && !prior.blockedOn) return { state: prior.state, blockedOn: null };
+    if (prior.state !== "blocked" || !prior.blockedOn || seen.has(prior.blockedOn)) return null;
     const blocker = deps.queueRepo.getById(prior.blockedOn);
-    if (!blocker || !LOCAL_CLOSED.has(blocker.state)) return prior.blockedOn;
-    if (!deps.db.prepare("SELECT 1 FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ?").get(blocker.qitemId, workId)) return null;
+    if (!blocker || !LOCAL_CLOSED.has(blocker.state)) return { state: "blocked", blockedOn: prior.blockedOn };
+    if (!deps.db.prepare("SELECT 1 FROM network_requests WHERE local_qitem_id = ? AND requester_local_qitem_id = ? AND outcome = 'refused'").get(blocker.qitemId, workId)) return null;
     seen.add(blocker.qitemId);
     asked = blocker;
   }
 }
 
-/** A refused requester question leaves its work on the wait it had before it asked, as the hub does: the first recorded
- *  wait still open (firstOpenPriorWait). That wait is put back before the question closes, so the queue has no release to
- *  make. Only when the work still holds exactly this question's wait (an owner's later choice wins). Anything else is left
- *  to the queue's ordinary release. */
+/** A refused requester question leaves its work as it was before it asked (firstOpenPriorState): in progress with its claim,
+ *  pending, or waiting on an item still open here. That state is put back before the question closes, so the queue has no
+ *  release to make and stages no wake: no answer came. The command that asked reports the refusal; one the connector's
+ *  pass finds later is on the work's transitions, and a claimed row that then goes quiet is the stuck sweep's to raise.
+ *  Only when the work still holds exactly this question's wait (an owner's later choice wins). Anything else is left to the
+ *  queue's ordinary release. */
 function restoreRequesterWait(deps: NetworkRequestDeps, receipt: RequestRow, question: QueueItem, error: HubError): string | null {
   const workId = receipt.requester_local_qitem_id;
   if (!workId || !requesterPrior(question.tags)) return null;
@@ -589,10 +595,14 @@ function restoreRequesterWait(deps: NetworkRequestDeps, receipt: RequestRow, que
     const events = deps.db.transaction(() => {
       const work = deps.queueRepo.getById(workId);
       if (!work || !session || work.state !== "blocked" || work.blockedOn !== question.qitemId || work.destinationSession !== session) return [];
-      const earlier = firstOpenPriorWait(deps, workId, work.destinationSession, question);
+      const earlier = firstOpenPriorState(deps, workId, work.destinationSession, question);
       if (!earlier) return [];
-      return deps.queueRepo.updateWithinTransaction({ qitemId: work.qitemId, actorSession: session, expectState: "blocked", state: "blocked",
-        blockedOn: earlier, transitionNote: `The network hub refused the requester question ${question.qitemId}${error.code ? ` (${error.code})` : ""}, so this work waits on ${earlier} again, its earlier wait still open here.` })
+      const refused = `The network hub refused the requester question ${question.qitemId}${error.code ? ` (${error.code})` : ""}, so this work`;
+      return deps.queueRepo.updateWithinTransaction(earlier.state === "blocked"
+        ? { qitemId: work.qitemId, actorSession: session, expectState: "blocked", state: "blocked", blockedOn: earlier.blockedOn,
+          transitionNote: `${refused} waits on ${earlier.blockedOn} again, its earlier wait still open here.` }
+        : { qitemId: work.qitemId, actorSession: session, expectState: "blocked", state: earlier.state,
+          transitionNote: `${refused} is ${earlier.state === "in-progress" ? "in progress" : "pending"} again, as it was when the question was asked. No answer is coming; the hub's reason is on ${question.qitemId}.` })
         .persistedEvents;
     })();
     deps.queueRepo.notifyCommitted(events);
