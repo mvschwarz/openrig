@@ -52,8 +52,8 @@ export function isUnmappedClaudeSelector(pin: string): boolean {
 export function aliasModelPinAdvisory(pin: unknown, where: string): string | null {
   if (typeof pin !== "string" || pin.trim() === "") return null;
   if (isUnmappedClaudeSelector(pin)) {
-    return `${where}: model pin "${pin}" is a Claude Code selector with no fixed model id — ` +
-      `pin a full model id to have it checked (on a Claude Code seat the divergence check reads unknown).`;
+    return `${where}: model pin "${pin}" is a Claude Code selector with no fixed model id. ` +
+      `On a Claude Code seat the divergence check reads unknown; pin a full model id to have it checked there.`;
   }
   const canonical = CANONICAL_MODEL_PINS[pin.trim().toLowerCase()];
   if (!canonical) return null;

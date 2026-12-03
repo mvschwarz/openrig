@@ -25,7 +25,8 @@ describe("aliasModelPinAdvisory — names the canonical id for an alias pin", ()
     const adv = aliasModelPinAdvisory(pin, "pods.dev.members.driver");
     expect(adv).toContain("pods.dev.members.driver");
     expect(adv).toContain("no fixed model id");
-    expect(adv).toContain("full model id");
+    // The advisory isn't given the runtime, and other runtimes compare these pins literally.
+    expect(adv).toContain("On a Claude Code seat the divergence check reads unknown; pin a full model id to have it checked there.");
     expect(adv).not.toMatch(/claude-[a-z]+-\d/);
   });
 
