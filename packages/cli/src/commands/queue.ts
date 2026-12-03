@@ -1506,7 +1506,7 @@ function queueTimeInterpretation(input: string): string {
     return part === "(" || part === ")" || commentDepth > 0 ? " " : part;
   }).trim();
   const dateOnly = input === text && /^(?:\d{4}|[+-]\d{6})(?:-\d{2}(?:-\d{2})?)?$/.test(text);
-  const hasZone = /(?:\dZ\b|:\d{2}(?:\.\d+)?\s*[+-]\d{1,4}(?::\d{2})?(?![\d:]))/i.test(text)
+  const hasZone = /(?:\dZ\b|:\d{2}(?:\.\d+)?(?:\s*[ap]m\b)?\s*[+-]\d{1,4}(?::\d{2})?(?![\d:]))/i.test(text)
     || /\d.*\b(?:Z|UT|UTC|GMT|[ECMP][SD]T)\b/is.test(text);
   const readAs = dateOnly
     ? "read it as midnight UTC"
@@ -2678,6 +2678,7 @@ Use repeated --tag <tag> values to require every exact, case-sensitive tag; comm
 
 --updated-since <time> combines with the other filters before the page limit.
 Use an ISO-8601 date and time ending in Z or an explicit numeric offset.
+Date-only values, local times and legacy date formats also work, with a stderr notice for assumed zones or normalized dates.
 A row claimed in the window and updated later still matches. Read 'rig queue transitions' for claim times.
 A capped or timed-out read is still partial. Differences between host clocks can affect which rows match.
 A clean or empty page cannot confirm that the daemon applied the time filter.

@@ -2512,6 +2512,20 @@ describe("rig queue CLI", () => {
     expect(logs.join("\n")).not.toContain("qitem-unfiltered");
   });
 
+  it("list help describes accepted time forms and the stderr notice", async () => {
+    const { deps, calls } = makeDeps();
+    const program = createProgram({ queueDeps: deps });
+    const list = program.commands.find(command => command.name() === "queue")!
+      .commands.find(command => command.name() === "list")!;
+    let help = "";
+    list.exitOverride().configureOutput({ writeOut: text => { help += text; } });
+    await expect(program.parseAsync(["node", "rig", "queue", "list", "--help"]))
+      .rejects.toMatchObject({ code: "commander.helpDisplayed" });
+    expect(help).toContain("Date-only values, local times and legacy date formats also work");
+    expect(help).toContain("stderr notice for assumed zones or normalized dates");
+    expect(calls).toEqual([]);
+  });
+
   it("list --updated-since forwards an inclusive time bound and keeps the page output", async () => {
     const rows = [{ qitemId: "qitem-at-bound", tsUpdated: "2026-12-01T05:00:00.000Z" }];
     const headers = new Headers({ "X-OpenRig-Limit": "1", "X-OpenRig-Truncated": "1" });
@@ -2551,6 +2565,9 @@ describe("rig queue CLI", () => {
     ["GMT December 1 2026 05:00", "2026-12-01T13:00:00.000Z", /host local time/],
     ["2026-12-01 ", "2026-12-01T08:00:00.000Z", /host local time/],
     ["December 1 2026 05:00 -0800", "2026-12-01T13:00:00.000Z", null],
+    ["December 1 2026 05:00 PM -0500", "2026-12-01T22:00:00.000Z", null],
+    ["December 1 2026 05:00 AM +02:30", "2026-12-01T02:30:00.000Z", null],
+    ["December 1 2026 05:00 PM", "2026-12-02T01:00:00.000Z", /host local time/],
     ["2026-02-30T00:00:00Z", "2026-03-02T00:00:00.000Z", /normalized.*calendar date/],
     ["2026-02-30T00:00:00", "2026-03-02T08:00:00.000Z", /host local time.*normalized.*calendar date/],
     ["2026-12-01T23:00:00-05:00", "2026-12-02T04:00:00.000Z", null],
