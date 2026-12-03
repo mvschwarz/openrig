@@ -12,12 +12,13 @@ import type Database from "better-sqlite3";
  */
 export interface StopBeforeStart { reason: string; operator: string | null; recordedAt: string }
 
-const hasTable = new WeakSet<Database.Database>();
+const knownTables = new WeakMap<Database.Database, Set<string>>();
 
-function tableExists(db: Database.Database): boolean {
-  if (hasTable.has(db)) return true;
-  const found = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seat_stops_before_start'").get();
-  if (found) hasTable.add(db);
+function tableExists(db: Database.Database, name = "seat_stops_before_start"): boolean {
+  const known = knownTables.get(db) ?? new Set<string>();
+  if (known.has(name)) return true;
+  const found = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+  if (found) knownTables.set(db, known.add(name));
   return found;
 }
 
@@ -38,14 +39,14 @@ export function stoppedBeforeStartReason(logicalId: string, rigName: string): st
   return `${logicalId} was stopped before its first start, so restore leaves it down. Start it with: rig launch ${rigName} ${logicalId}`;
 }
 
-/** Whether the seat has never started: no session other than rolled-back launches, none that ever reached a ready
- *  startup, and none adopted from outside. A session's readiness can be overwritten after it was ready (an attention
- *  prompt, or the reaper after an uncertain stop), so an earlier start is also read from `startup_completed_at`, which
- *  every timed ready write sets and nothing clears. Only such a seat's stop is recorded here; a seat that started keeps
- *  its session's own stop and refusals. */
+/** Whether the seat has never started: no session other than rolled-back launches, and none of its sessions ever reached
+ *  a ready startup. That second fact is migration 207's record, kept whoever wrote ready and whatever the session reads
+ *  now (an attention prompt or the reaper can overwrite it). Only such a seat's stop is recorded here; a seat that
+ *  started keeps its session's own stop and refusals, and so does a database without that record. */
 export function neverStarted(db: Database.Database, nodeId: string): boolean {
-  return !db.prepare(`SELECT 1 FROM sessions WHERE node_id = ? AND (status != 'superseded' OR startup_status = 'ready'
-    OR startup_completed_at IS NOT NULL OR origin = 'claimed') LIMIT 1`).get(nodeId);
+  if (db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND status != 'superseded' LIMIT 1").get(nodeId)) return false;
+  if (!tableExists(db, "seats_started")) return false;
+  return !db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(nodeId);
 }
 
 /** Record the stop for a seat that has never started, under the caller's lifecycle lease. A stop already recorded is

@@ -218,6 +218,27 @@ describe("a stop recorded before a seat's first start", () => {
     expect(stopBeforeStart(db, e.id)).toBeNull();
   });
 
+  it("a seat whose first ready came from a handed-over or runtime-switched successor has started", async () => {
+    running("dev.a");
+    for (const logicalId of ["dev.handover", "dev.switched"]) {
+      // Both successors are registered as seat-handover-service and seat-runtime-switch-service register them: ready and
+      // claimed, then marked launched, with no completion time. Then the reaper marks it for attention, a replacement
+      // supersedes it, and that replacement is rolled back before it's ready.
+      const node = recorded(logicalId);
+      const name = `${logicalId.replace(".", "-")}@team`;
+      const successor = setup.sessionRegistry.registerClaimedSession(node.id, name, "handover");
+      db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
+      setup.sessionRegistry.updateStartupStatus(successor.id, "attention_required");
+      setup.sessionRegistry.markSuperseded(successor.id);
+      setup.sessionRegistry.updateStatus(setup.sessionRegistry.registerSession(node.id, name).id, "superseded");
+      expect(db.prepare("SELECT origin, startup_status, startup_completed_at FROM sessions WHERE id = ?").get(successor.id))
+        .toEqual({ origin: "launched", startup_status: "attention_required", startup_completed_at: null });
+      gone.add(name);
+      expect((await stop(name)).body, logicalId).toMatchObject({ ok: false, code: "session_not_live" });
+      expect(stopBeforeStart(db, node.id), logicalId).toBeNull();
+    }
+  });
+
   it("a seat that has started keeps today's refusal once all its sessions are superseded, and an adopted session doesn't end a stop", async () => {
     running("dev.a");
     // dev.d started (ready), was retired by a replacement, and the replacement was rolled back: every row superseded.

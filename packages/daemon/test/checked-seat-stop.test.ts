@@ -237,6 +237,26 @@ describe("seat-stop.v1 checked stop", () => {
     expect(commands.some(command => command.includes("kill-session"))).toBe(false);
   });
 
+  // A handed-over or runtime-switched successor is registered ready and claimed, then marked launched, with no completion
+  // time (seat-handover-service, seat-runtime-switch-service). A seat whose first ready was such a successor has started.
+  it("keeps today's refusal for a seat whose first ready came from a handed-over or runtime-switched successor", async () => {
+    for (const logicalId of ["dev.handover", "dev.switched"]) {
+      const rig = repo.findRigsByName("checked")[0] ?? repo.createRig("checked");
+      const node = repo.addNode(rig.id, logicalId, { runtime: "claude-code", cwd: "/project" });
+      const name = `${logicalId.replaceAll(".", "-")}@checked`;
+      registry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: name, tmuxPane: "%1" });
+      const successor = registry.registerClaimedSession(node.id, name, "handover");
+      db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
+      registry.updateStartupStatus(successor.id, "attention_required");
+      registry.markSuperseded(successor.id);
+      registry.updateStatus(registry.registerSession(node.id, name).id, "superseded");
+      onProbe = () => { throw new Error("can't find session: gone"); };
+      expect(await stop(name, expected(name)), logicalId).toMatchObject({ ok: false, code: "session_not_live" });
+    }
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 0 });
+    expect(commands.some(command => command.includes("kill-session"))).toBe(false);
+  });
+
   // #2940: `rig seat stop` means stay down; a keep_alive seat that is already gone is held down on the checked path too.
   it("holds down a keep_alive seat whose session is already gone; a seat without keep_alive is still refused", async () => {
     const kept = seat("dev.kept", { keepAlive: true }); const plain = seat("dev.plain");
