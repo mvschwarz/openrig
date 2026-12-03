@@ -33,7 +33,8 @@ in plain words, without pasting the config. They go in the selected Codex config
 With OpenRig's Codex hooks turned off (`runtime.codex.hooks_enabled` false), the hooks and the team plugin aren't added;
 the workspace trust and the MCP servers still are. A yes that covered these same writes counts. A yes to "plugin and
 hooks" alone didn't cover the workspace trust or the MCP servers: name them before you start, and don't describe that
-yes as covering them. OpenRig's reply to your next handover or close says what it actually changed there: tell them.
+yes as covering them. OpenRig's reply to your next `rig queue create` or `rig queue update` from this conversation (a close, note or
+park included) says what it actually changed there: tell them; a handover's reply doesn't carry it.
 No such line isn't evidence that nothing changed: the record is held in the running daemon until the first queue write
 from a conversation takes it (a task it creates, or any update, a note or park included), and a daemon restart before
 then loses it.
@@ -84,7 +85,9 @@ about it. At the offer's point (SKILL.md step 2), make it once, as its own choic
 
 A yes that already covered these same writes counts. An explicit no to this plugin or these writes stays a no: say once
 what it means for delivery, and don't ask again. If they keep their setup, read the queue in your turns and keep the
-wait, and say that nothing wakes this conversation between turns; don't enable the plugin, change the team's hooks
+wait, and say what that brings in this app: in Claude Code, the running wait wakes this conversation when a task
+arrives; in Codex, and in any app whose background wait can't wake it, nothing wakes this conversation between turns,
+so a later question waits until they next write; don't enable the plugin, change the team's hooks
 setting, their home or their login, or answer Codex's hook trust for them. If they choose it, use the install and resume
 steps in [install-and-plugin.md](install-and-plugin.md), and report it active separately from a question actually
 arriving through it.

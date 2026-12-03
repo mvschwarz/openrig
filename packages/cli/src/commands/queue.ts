@@ -2315,16 +2315,8 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // #3269: this sender's item can be under another id on that host; the write answers with the row it reached.
           const writtenId = writtenQitemId(target, res.data, qitemId);
           emitByIdWriteNotes(res.data);
-          const actors = await updateActors(target.client, requested.actorSession);
-          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors);
-          if (!verified.ok) {
-            emitQueueUpdateReadBackFailure(writtenId, verified.detail, opts.json ?? false, verified.noteUnproven);
-            return;
-          }
-          // The canonical row's fields win; the write's own advisories (a park with no wake) come only with its response.
-          // A --host note's advice names commands for that host's daemon; the writer runs them here, so they carry --host,
-          // naming the registry entry, which send --host and create --host resolve as this update did (a learned self-id
-          // routes queue verbs only; send reads the registry alone).
+          // The write's own advisories (a park with no wake) come only with its response, and the daemon has already taken
+          // what it reports on a Codex config. Read them before the read-back, so a read-back that fails still prints them.
           const advisories = (res.data as { advisories?: unknown } | null)?.advisories;
           // The plugin offer's cue prints on stderr after the receipt (printAfterReceipt), where a filter on the receipt's stdout
           // and a tail of the merged output both keep it. Only --json keeps it in the receipt's advisories as well.
@@ -2332,6 +2324,17 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // What OpenRig changed in a Codex config prints the same way, ahead of the cue.
           const configNotice = Array.isArray(advisories) ? advisories.find(isConfigChangeNotice) : undefined;
           const after = [configNotice, cue].filter((advisory): advisory is { code: string; message: string } => advisory !== undefined);
+          const actors = await updateActors(target.client, requested.actorSession);
+          const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors);
+          if (!verified.ok) {
+            // The update is unverified (exit 1), but the notices are this write's and nothing will repeat them.
+            emitQueueUpdateReadBackFailure(writtenId, verified.detail, opts.json ?? false, verified.noteUnproven);
+            await printAfterReceipt(after.map((advisory) => advisory.message));
+            return;
+          }
+          // The canonical row's fields win. A --host note's advice names commands for that host's daemon; the writer runs
+          // them here, so they carry --host, naming the registry entry, which send --host and create --host resolve as this
+          // update did (a learned self-id routes queue verbs only; send reads the registry alone).
           const kept = after.length > 0 && !opts.json ? (advisories as unknown[]).filter((advisory) => !after.includes(advisory as never)) : advisories;
           const sentAs = writtenId !== qitemId ? { senderQitemId: qitemId } : {};
           const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...verified.row, ...sentAs, advisories: kept }, target.entry ?? target.remote) : { ...verified.row, ...sentAs };

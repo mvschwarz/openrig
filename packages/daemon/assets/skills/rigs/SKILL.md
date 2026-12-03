@@ -50,7 +50,8 @@ handoff first; new rules apply only from the next Codex session. Keep the permis
    active; they can type it while you work. After a yes, until it's installed or they say not now, end each message to
    them with that command, relays included, so the team's prompts don't push it off their screen. In Codex, make it as
    the fact it answers: nothing wakes you between turns, so a question the team sends while they're away waits until
-   they next write, and the plugin brings it here by itself. Ask it in your reply and end your turn: not with a question
+   they next write. With a Codex whose `codex queue` has `--resume` (0.171.0 does), the plugin brings it here by
+   itself; an older Codex, such as 0.162.1, still holds it until their next message, so offer the upgrade with it. Ask it in your reply and end your turn: not with a question
    tool, and not as the approval of an install command.
 6. Follow the work to its result, and list your address's tasks at the start of each turn (step 3). Bring the team's
    prompts here for the person to answer: never send them to attach to a seat's terminal, and never type raw tmux keys
@@ -271,7 +272,9 @@ commands; if the two ever differ, this step is right.
     in your next message. Make the offer in a message of its own with no other choice in it. Never
     make it an item in a list of things to approve: in a list it reads as one more approval, and the person can't weigh
     what it adds. In Codex, make it as the fact it answers: nothing wakes you between turns, so a question the team
-    sends while they're away waits until they next write, and the plugin brings it here by itself. Ask it as a plain
+    sends while they're away waits until they next write. With a Codex whose `codex queue` has `--resume` (0.171.0
+    does), the plugin brings it here by itself; an older Codex, such as 0.162.1, still holds it until their next
+    message, so offer the upgrade with it. Ask it as a plain
     question in your reply and end your turn, not with a question tool or as
     the approval of an install command. Their answer doesn't hold up the work: the goal is already with the team, and
     the wait keeps running either way. If they chose the operator's pane or to talk later, nothing was handed over
