@@ -39,9 +39,10 @@ function accountName(): string {
   try { return userInfo().username; } catch { return "unknown"; }
 }
 
-/** A word a person can paste into a shell as it is: quoted only when it needs to be. */
+/** A word a person can paste into a shell as it is: quoted only when it needs to be. A ~ is quoted, so their shell
+ * doesn't expand it to their own home. */
 function shellWord(value: string): string {
-  return /^[\w./~:@%+=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+  return /^[\w./:@%+=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function fail(reason: string): void {

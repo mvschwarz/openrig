@@ -2,6 +2,7 @@
 // `rig seat restart`. `--host` runs the same rig command on another registered machine over its SSH entry, as the
 // calling seat; only that argv goes out, and the remote command's own output and status come back.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -191,20 +192,33 @@ describe("rig auth --host", () => {
     expect(unnamed.err).toContain("Check before repeating it: rig auth list --host box-ssh (it lists the profile names in that home");
     const spaced = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/srv/codex homes/a"]);
     expect(spaced.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home '/srv/codex homes/a' (");
-    for (const res of [named, unnamed, spaced]) {
+    // A literal ~ stays literal: left bare, the person's own shell would expand it to their home when they paste it.
+    const tilde = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "~/codex"]);
+    expect(tilde.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home '~/codex' (");
+    const quote = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/srv/it's"]);
+    expect(quote.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home '/srv/it'\\''s' (");
+    for (const res of [named, unnamed, spaced, tilde, quote]) {
       expect(res.err).not.toContain("undefined");
       // It doesn't call a repeat safe: the login may have changed, and a repeat replaces the profile.
       expect(res.err).not.toContain("so it's safe");
       expect(res.err).toContain("doesn't show whether this save ran, replaced a profile, or which login it holds");
       expect(res.err).toContain("which may have changed since");
     }
-    // The read it names is one this CLI runs: the same list, on the same machine, for the same home.
-    const cases: Array<[string, string[]]> = [[named.err, ["--codex-home", "/home/ubuntu/.codex"]], [unnamed.err, []]];
+    // The read it names survives a paste and is one this CLI runs: a POSIX shell parses the printed words as a person's
+    // shell would (quotes, spaces, ~), and the CLI sends the same list to the same machine for the same home.
+    const cases: Array<[string, string[]]> = [
+      [named.err, ["--codex-home", "/home/ubuntu/.codex"]], [unnamed.err, []], [spaced.err, ["--codex-home", "/srv/codex homes/a"]],
+      [tilde.err, ["--codex-home", "~/codex"]], [quote.err, ["--codex-home", "/srv/it's"]],
+    ];
     for (const [err, home] of cases) {
-      const words = /Check before repeating it: rig (auth list [^(]*?) \(/.exec(err)![1]!.split(" ");
+      const printed = /Check before repeating it: (rig auth list .*?) \(it lists/.exec(err)![1]!;
+      const words = execFileSync("sh", ["-c", `for w in ${printed}; do printf '%s\\0' "$w"; done`], {
+        env: { PATH: process.env.PATH, HOME: "/home/person" }, encoding: "utf8",
+      }).split("\0").slice(0, -1);
+      expect(words.slice(0, 3)).toEqual(["rig", "auth", "list"]);
       ran = [];
       reply = { ok: true, failedStep: "none", stdout: "codex-2\n", stderr: "", remoteExitCode: 0 };
-      const read = await auth(words.slice(1));
+      const read = await auth(words.slice(2));
       expect(read.code).toBeUndefined();
       expect(ran).toEqual([{ host: "box-ssh", origin: ORIGIN, argv: ["rig", "auth", "list", "--runtime", "codex", ...home] }]);
     }
