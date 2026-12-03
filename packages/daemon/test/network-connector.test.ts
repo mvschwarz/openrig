@@ -1395,6 +1395,53 @@ describe("network connector", () => {
       expect(caught).toMatchObject({ kind: "unavailable", code, message: "Try again." });
     });
 
+    // Questions asked while the one before was still unconfirmed overlap: the second records the first's wait, and the third the
+    // second's. Refused in either order, the work ends up waiting on the first, which is still open, and its answer releases it.
+    it.each(["the second first", "the third first"] as const)("overlapping questions refused in either order (%s) leave the work waiting on the first", async (order) => {
+      const { binding, work, first } = await asked();
+      hub.refuseCreate = (input) => input.requesterOf ? new HubError("unavailable", "The hub couldn't be reached: socket hang up") : null;
+      const second = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "qr-q2", body: "Second question" });
+      const third = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "qr-q3", body: "Third question" });
+      expect([second.state, third.state]).toEqual(["unknown", "unknown"]);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "qr-q3" });
+      const refusal = () => new HubError("refused", "Queue item hub-work already waits on its question.", "question_open");
+      const refusedFirst = order === "the second first" ? second : third;
+      // One pass refuses that question; the other's create gets an answer that settles nothing yet.
+      hub.refuseCreate = (input) => input.qitemId === refusedFirst.hubQitemId ? refusal()
+        : input.requesterOf ? new HubError("refused", "Not now.") : null;
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById(refusedFirst.localQitemId)!.state).toBe("failed");
+      hub.refuseCreate = (input) => input.requesterOf ? refusal() : null;
+      await runNetworkBindingPass(deps, binding);
+      expect([repo.getById("qr-q2")!.state, repo.getById("qr-q3")!.state]).toEqual(["failed", "failed"]);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "qr-q1" });
+      expect(unparks(work.qitemId)).toEqual([]);
+      hub.refuseCreate = null;
+      Object.assign(hub.items.get(first.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "Three sentences." });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+      expect(unparks(work.qitemId)).toHaveLength(1);
+    });
+
+    it("a long hub message and a failed restore keep the code, the local ids and the restore's reason within 500 characters", async () => {
+      const { binding, work, first } = await asked();
+      const updateWithin = repo.updateWithinTransaction.bind(repo);
+      vi.spyOn(repo, "updateWithinTransaction").mockImplementation((input) => {
+        if (input.qitemId === work.qitemId && input.blockedOn === "qr-q1") throw new QueueRepositoryError("fixture_refused", "fixture restore refusal");
+        return updateWithin(input);
+      });
+      const message = "Queue item hub-work waits on question (" + first.hubQitemId + "). " + "x".repeat(600);
+      hub.refuseCreate = (input) => input.requesterOf ? new HubError("refused", message, "question_open", message) : null;
+      const answer = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "qr-q2", body: "Second question" });
+      const record = db.prepare("SELECT last_error FROM network_requests WHERE local_qitem_id = ?").get("qr-q2") as { last_error: string };
+      expect(record.last_error.length).toBeLessThanOrEqual(500);
+      for (const part of ["(question_open)", "hub item hub-work is " + work.qitemId + " here", "hub item " + first.hubQitemId + " is qr-q1 here",
+        "fixture restore refusal"]) {
+        expect(record.last_error).toContain(part);
+        expect(answer.message).toContain(part);
+      }
+    });
+
     it.each(["question_open", "requester_gone", "qitem_closed"])("a second question the hub refuses (%s) leaves the work waiting on the open first one, which then releases it once", async (code) => {
       const { binding, work, first } = await asked();
       hub.refuseCreate = refusing(code, first);
