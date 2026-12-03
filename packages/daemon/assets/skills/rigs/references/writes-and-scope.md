@@ -50,11 +50,9 @@ these writes; an explicit project-only request doesn't cover them. If they decli
 remove the writes afterwards as a substitute for consent. Explain that setup has no project-only mode. A git worktree
 or project `.codex/config.toml` doesn't redirect these writes.
 
-**If they limit the network, or want the MCP servers off:** each `rig daemon start` asks GitHub whether a newer
-`openrig-core` is published (a release download from `github.com/mvschwarz/openrig-plugins`, five seconds at most).
-Whatever the answer, it changes nothing on their machine, and no OpenRig setting turns it off. If they've limited the
-network, say so before the first daemon start and let them decide. Don't edit OpenRig's installed files to skip it: an
-edit they declined stays declined, and a later edit to the same files is that same edit, not a settings change. To keep
+**If they limit the network or OpenRig's writes, or want the MCP servers off:** keep to the changes they approved.
+Don't edit OpenRig's installed files to change how it behaves: an edit they declined stays declined, and a later edit
+to the same files is that same edit, not a settings change. To keep
 exa and context7 off, Codex's own setting is an entry of theirs with `enabled = false` in the same config. OpenRig
 doesn't change a table of theirs or add its own for that server (with both of theirs there, its managed block holds
 only its BEGIN and END comment lines), and if they remove their entries, the next Codex seat start adds OpenRig's

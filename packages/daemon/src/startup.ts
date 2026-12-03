@@ -1431,33 +1431,19 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   }
 
   const endManagedPlugins = beginStartupPhase("managed_plugins");
-  // plugin-primitive Phase 3a slice 3.2 — vendor openrig-core plugin to
-  // ~/.openrig/plugins/openrig-core/ on first launch. Auto-fetch from
-  // github.com/mvschwarz/openrig-plugins is best-effort + 404-tolerant
-  // (repo currently empty as of 2026-05-10; vendored
-  // copy is the source of truth at v0).
+  // plugin-primitive Phase 3a slice 3.2 — vendor the bundled openrig-core plugin into
+  // ~/.openrig/plugins/openrig-core/ (local only: the bundled copy is the source of truth).
   try {
     const { PluginVendorService, nodePluginVendorFs } = await import("./domain/plugin-vendor-service.js");
     const vendoredAssetsDir = nodePath.resolve(import.meta.dirname, "../assets/plugins");
     const userPluginsDir = getDefaultOpenRigPath("plugins");
-    const httpClient = async (url: string, opts?: { timeoutMs?: number }) => {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), opts?.timeoutMs ?? 5000);
-      try {
-        const resp = await fetch(url, { signal: ctrl.signal });
-        return { ok: resp.ok, status: resp.status };
-      } finally {
-        clearTimeout(timer);
-      }
-    };
     const vendorService = new PluginVendorService({
       vendoredAssetsDir,
       userPluginsDir,
       fs: nodePluginVendorFs(),
-      httpClient,
       logger: (...args) => console.log("[openrig]", ...args),
     });
-    await vendorService.ensureLatest("openrig-core");
+    await vendorService.ensureVendored("openrig-core");
     for (const skill of ["openrig-skills", "refocusing"]) {
       try {
         vendorService.ensureSkillGlobally("openrig-core", skill, [
