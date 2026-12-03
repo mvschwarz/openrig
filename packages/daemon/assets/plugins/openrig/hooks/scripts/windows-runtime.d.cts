@@ -15,3 +15,4 @@ export function windowsPowerShell(env?: NodeJS.ProcessEnv, lookup?: "native" | "
 export function resolveWindowsCommand(words: string[], searchPath: string, pathExt?: string, cwd?: string, policy?: { packageName?: string; nodeExecutable?: string }): string[];
 export function parseWindowsProcesses(output: string): WindowsProcessRow[];
 export function windowsCensusArgs(): string[];
+export function findWindowsExecutable(program: string, searchPath: string, pathExt?: string, cwd?: string): { directories: string[]; selected?: string };

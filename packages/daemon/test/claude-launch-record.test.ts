@@ -29,14 +29,16 @@ function tree() {
 }
 
 describe("resolveClaudeLauncher", () => {
+  const launcherName = process.platform === "win32" ? "claude.EXE" : "claude";
+
   it("several installations: the process's own PATH decides, not the daemon's", () => {
     const t = tree();
-    const a = t.file("a/claude", "\x7fELF a");
-    const b = t.file("b/claude", "\x7fELF b");
+    const a = t.file(`a/${launcherName}`, "\x7fELF a");
+    const b = t.file(`b/${launcherName}`, "\x7fELF b");
     const daemonPath = process.env.PATH;
-    process.env.PATH = `${nodePath.dirname(a)}:${daemonPath ?? ""}`;
+    process.env.PATH = `${nodePath.dirname(a)}${nodePath.delimiter}${daemonPath ?? ""}`;
     try {
-      expect(resolveClaudeLauncher({ argv: ["claude", "--resume", "x"], env: { PATH: `${nodePath.dirname(b)}:${nodePath.dirname(a)}` }, cwd: t.root, executablePath: null }))
+      expect(resolveClaudeLauncher({ argv: ["claude", "--resume", "x"], env: { PATH: `${nodePath.dirname(b)}${nodePath.delimiter}${nodePath.dirname(a)}` }, cwd: t.root, executablePath: null }))
         .toEqual({ launcher: b, file: null, how: "`claude` looked up on its own PATH" });
     } finally { process.env.PATH = daemonPath; }
   });
@@ -44,7 +46,7 @@ describe("resolveClaudeLauncher", () => {
   it("a launch that typed a bare `claude`: its PATH decides before an absolute argv[0] (a wrapper that exec'd a pinned Claude)", () => {
     const t = tree();
     const pinned = t.file("pinned/2.1.300", "\x7fELF");
-    const wrapper = t.file("wrap/claude", `#!/bin/sh\nexec ${pinned} "$@"\n`);
+    const wrapper = t.file(`wrap/${launcherName}`, `#!/bin/sh\nexec ${pinned} "$@"\n`);
     const input = { argv: [pinned, "--resume", "x"], env: { PATH: nodePath.dirname(wrapper) }, cwd: t.root, executablePath: pinned };
     expect(resolveClaudeLauncher({ ...input, typed: "claude" })).toEqual({ launcher: wrapper, file: null, how: "the launch typed `claude`, looked up on its own PATH" });
     expect(resolveClaudeLauncher(input)).toMatchObject({ launcher: null, file: pinned });
@@ -55,9 +57,9 @@ describe("resolveClaudeLauncher", () => {
   it("skips PATH entries without an executable claude, and resolves relative entries against the process's folder", () => {
     const t = tree();
     t.file("plain/claude", "not executable", 0o644);
-    t.file("dir/claude/.keep", "");
-    const rel = t.file("rel/claude", "\x7fELF rel");
-    expect(resolveClaudeLauncher({ argv: ["claude"], env: { PATH: `${t.at("plain")}:${t.at("dir")}:rel` }, cwd: t.root, executablePath: null }).launcher).toBe(rel);
+    t.file(`dir/${launcherName}/.keep`, "");
+    const rel = t.file(`rel/${launcherName}`, "\x7fELF rel");
+    expect(resolveClaudeLauncher({ argv: ["claude"], env: { PATH: `${t.at("plain")}${nodePath.delimiter}${t.at("dir")}${nodePath.delimiter}rel` }, cwd: t.root, executablePath: null }).launcher).toBe(rel);
   });
 
   it("npm: a script its runtime runs is the launcher", () => {
@@ -90,7 +92,7 @@ describe("resolveClaudeLauncher", () => {
     const t = tree();
     const cask = t.file("Caskroom/claude-code/2.1.300/claude", "\x7fELF cask");
     const other = t.file("opt/claude", "\x7fELF other");
-    const wrapper = t.file("wrap/claude", `#!/bin/sh\nexec ${cask} "$@"\n`);
+    const wrapper = t.file(`wrap/${launcherName}`, `#!/bin/sh\nexec ${cask} "$@"\n`);
     expect(isRunningFileItself(cask, cask)).toBe(true);
     expect(isRunningFileItself(t.link("bin/claude", cask), cask)).toBe(false);
     expect(isRunningFileItself(wrapper, cask)).toBe(false);
