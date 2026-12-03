@@ -99,6 +99,7 @@ export const COMMAND_LOADERS: ReadonlyMap<string, Load> = new Map<string, Load>(
   ["restore-packet", async () => (await import("./commands/restore-packet.js")).restorePacketCommand()],
   ["compact-plan", async () => (await import("./commands/compact-plan.js")).compactPlanCommand()],
   ["compact", async () => (await import("./commands/compact.js")).compactCommand()],
+  ["compaction-packets", async () => (await import("./commands/compaction-packets.js")).compactionPacketsCommand()],
   ["heartbeat", async () => (await import("./commands/heartbeat.js")).heartbeatCommand()],
   ["seat", async () => (await import("./commands/seat.js")).seatCommand()],
   ["handover", async () => (await import("./commands/seat.js")).handoverCommand()],

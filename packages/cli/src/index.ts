@@ -89,6 +89,7 @@ import { restoreCheckCommand } from "./commands/restore-check.js";
 import { restorePacketCommand, type RestorePacketDeps } from "./commands/restore-packet.js";
 import { compactPlanCommand, type CompactPlanDeps } from "./commands/compact-plan.js";
 import { compactCommand, type CompactDeps } from "./commands/compact.js";
+import { compactionPacketsCommand, type CompactionPacketsDeps } from "./commands/compaction-packets.js";
 import { heartbeatCommand, type HeartbeatDeps } from "./commands/heartbeat.js";
 import { seatCommand, handoverCommand, type SeatDeps } from "./commands/seat.js";
 import { networkCommand, type NetworkDeps } from "./commands/network.js";
@@ -167,6 +168,7 @@ export interface ProgramDeps {
   restorePacketDeps?: RestorePacketDeps;
   compactPlanDeps?: CompactPlanDeps;
   compactDeps?: CompactDeps;
+  compactionPacketsDeps?: CompactionPacketsDeps;
   heartbeatDeps?: HeartbeatDeps;
   seatDeps?: SeatDeps;
   networkDeps?: NetworkDeps;
@@ -268,6 +270,7 @@ export function createProgram(depsOverride?: ProgramDeps): Command {
   program.addCommand(restorePacketCommand(depsOverride?.restorePacketDeps));
   program.addCommand(compactPlanCommand(depsOverride?.compactPlanDeps));
   program.addCommand(compactCommand(depsOverride?.compactDeps));
+  program.addCommand(compactionPacketsCommand(depsOverride?.compactionPacketsDeps));
   program.addCommand(heartbeatCommand(depsOverride?.heartbeatDeps));
   program.addCommand(seatCommand(depsOverride?.seatDeps));
   program.addCommand(handoverCommand(depsOverride?.seatDeps));

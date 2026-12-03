@@ -1181,6 +1181,20 @@ This extension is Pi-only: OMP and other non-Claude runtimes remain unsupported.
 See [Pi native compaction](architecture/plugin-agent-image-context-pack.md#pi-native-compaction)
 for producer/consumer wiring and launch-scoped state lifetime.
 
+### compaction-packets
+
+| Invocation | Aliases | Declared options |
+|---|---|---|
+| `rig compaction-packets preview` | — | `--limit <n>`<br>`--json` |
+| `rig compaction-packets apply` | — | `--limit <n>` **required**<br>`--json` |
+| `rig compaction-packets release` | — | `--session <session>` **required**<br>`--job <jobId>` **required**<br>`--claim <claimId>` **required**<br>`--attempt <attemptId>` **required**<br>`--occupant <occupant>` **required**<br>`--json` |
+
+- The restore packets the PreCompact hook leaves under the packet root. Nothing here runs on its own, and OpenRig never removes a packet by default: `apply` takes an explicit per-session count and there is no standing setting.
+- `preview` shows, per session, what the limit would remove (count, and bytes by file size, not disk space freed), which packet folders were covered, and the reason every other packet is kept. It removes nothing. Without `--limit` it says the limit is off.
+- `apply` checks each packet again under its own lock before it removes it, marks it unavailable first, and skips a packet a restore has taken a hold on since the preview. Always kept: the newest published packet per session, packets held by a restore, builds still running, failed or incomplete builds, manual exports and anything whose session is unclear. A session whose kept packets exceed the limit is reported as over it; nothing held or protected is removed to meet the number.
+- A restore takes a hold on the packet it is handed (the bridge hook and the daemon's restore request both do), and the restore skill ends it with `release` after its audit and its last lookup in the packet. `release` is bound to the packet, the attempt and the occupant the hold was taken for; any other identity is refused and the hold stays open. A hold nobody released only keeps the packet.
+- Packets without a keep reason (made before this feature, or whose build did not publish) are never selected.
+
 ### heartbeat
 
 | Invocation | Aliases | Declared options |

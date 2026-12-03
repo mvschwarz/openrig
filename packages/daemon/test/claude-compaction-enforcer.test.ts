@@ -24,7 +24,7 @@ import type { CompactionDebtEnded, RestoreDeliveryFailure } from "../src/domain/
 import { deriveCanonicalSessionName } from "../src/domain/session-name.js";
 
 
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
@@ -2016,6 +2016,115 @@ describe("ClaudeCompactionEnforcer", () => {
       const auditIdx = send.mock.calls.findIndex(isAudit);
       expect(restoreIdx).toBeGreaterThanOrEqual(0);
       expect(auditIdx).toBeGreaterThan(restoreIdx); // one durable restore enqueue/delivery precedes audit advancement
+    });
+
+    // #4249: the daemon's own restore request takes the same claim the bridge hook takes, before it names the packet.
+    describe("restore request packet claims (#4249)", () => {
+      let claimHome: string;
+      let packetDir: string;
+      beforeEach(() => {
+        claimHome = mkdtempSync(join(tmpdir(), "enforcer-claims-"));
+        packetDir = join(claimHome, "run", "compaction-restore", "claude-seat-0001");
+        mkdirSync(packetDir, { recursive: true });
+        writeFileSync(join(packetDir, "restore-instructions.md"), "restore me\n");
+        mkdirSync(join(claimHome, "compaction", "packet-jobs"), { recursive: true });
+        mkdirSync(join(claimHome, "compaction", "restore-pending"), { recursive: true });
+        writeFileSync(join(claimHome, "compaction", "packet-jobs", `${SEAT}.job-1.result.json`),
+          `${JSON.stringify({ jobId: "job-1", ok: true, outputDir: packetDir, published: true, endedAt: "2026-12-02T10:00:00Z" })}\n`);
+        writeFileSync(join(claimHome, "compaction", "restore-pending", `${SEAT}.json`), `${JSON.stringify({ jobId: "job-1", outputDir: packetDir })}\n`);
+      });
+      afterEach(() => { rmSync(claimHome, { recursive: true, force: true }); });
+
+      const claimFiles = () => readdirSync(join(claimHome, "compaction", "packet-jobs")).filter((n) => n.includes(".claim."));
+      async function driveToRestore(busy: () => boolean) {
+        const send = vi.fn(async (_s: string, _t: string, opts?: { waitForIdleMs?: number }) =>
+          (opts?.waitForIdleMs !== undefined && busy() ? { ok: false, reason: "wait_for_idle_timeout" } : { ok: true }));
+        const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), { send } as unknown as SessionTransport,
+          { openrigHome: claimHome, now: () => 1_700_000_000_000 });
+        await enforcer.triggerManualCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, transcriptPath: "/tmp/claude.jsonl" });
+        const tick = () => enforcer.maybeAutoCompact({ sessionName: SEAT, runtime: "claude-code", usedPercentage: 20, transcriptPath: "/tmp/claude.jsonl" });
+        await tick(); // turn boundary
+        return { send, tick };
+      }
+      const restoreTexts = (send: { mock: { calls: unknown[][] } }) =>
+        send.mock.calls.map((c) => String(c[1])).filter((t) => t.includes("Please respond to this normal user message now"));
+
+      it("claims the packet the marker names before the request goes out; a retried stage reuses that claim and the request carries its release line", async () => {
+        let busy = false;
+        const { send, tick } = await driveToRestore(() => busy);
+        busy = true;
+        await tick(); // busy: the restore send is attempted and does not deliver
+        expect(claimFiles()).toHaveLength(1);
+        busy = false;
+        await tick(); // the same stage delivers
+        expect(claimFiles()).toHaveLength(1);
+        const claim = JSON.parse(readFileSync(join(claimHome, "compaction", "packet-jobs", claimFiles()[0]!), "utf8"));
+        expect(claim).toMatchObject({ disposition: "open", reader: "enforcer", jobId: "job-1", outputDir: packetDir });
+        const delivered = restoreTexts(send).at(-1)!;
+        expect(delivered).toContain("The packet the marker names is held for you");
+        expect(delivered).toContain(`rig compaction-packets release --session '${SEAT}' --job 'job-1' --claim '${claim.claimId}'`);
+      });
+
+      it("with no marker the request names the session's newest packet itself, held, instead of sending the agent looking through the folder", async () => {
+        rmSync(join(claimHome, "compaction", "restore-pending", `${SEAT}.json`));
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        expect(text).toContain(`use this packet, held for you: ${packetDir}`);
+        expect(text).not.toContain("inspect the newest matching packet");
+        expect(claimFiles()).toHaveLength(1);
+      });
+
+      it("a packet cleanup already took is not named: the request sends the agent to the transcript, and no claim is made", async () => {
+        writeFileSync(join(claimHome, "compaction", "packet-jobs", `${SEAT}.job-1.unavailable.json`), "{}\n");
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        expect(text).toContain("The restore packet is not available (unavailable)");
+        expect(text).not.toContain("held for you");
+        expect(claimFiles()).toHaveLength(0);
+      });
+
+      it("a job folder that cannot be read is not 'no claim needed': the request sends the agent to the transcript, names no packet, and a later cleanup cannot remove a packet it handed out", async () => {
+        if (typeof process.getuid === "function" && process.getuid() === 0) return; // a file mode does not stop root
+        const jobs = join(claimHome, "compaction", "packet-jobs");
+        chmodSync(jobs, 0o000);
+        let text: string;
+        try {
+          const { send, tick } = await driveToRestore(() => false);
+          await tick();
+          text = restoreTexts(send).at(-1)!;
+        } finally { chmodSync(jobs, 0o755); }
+        expect(text).toContain("The restore packet is not available (unknown)");
+        expect(text).not.toContain(packetDir);
+        expect(text).not.toContain("held for you");
+        expect(claimFiles()).toHaveLength(0);
+      });
+
+      it("a marker file that cannot be read is unknown, never 'no marker, take the latest'", async () => {
+        if (typeof process.getuid === "function" && process.getuid() === 0) return;
+        const markerFile = join(claimHome, "compaction", "restore-pending", `${SEAT}.json`);
+        chmodSync(markerFile, 0o000);
+        let text: string;
+        try {
+          const { send, tick } = await driveToRestore(() => false);
+          await tick();
+          text = restoreTexts(send).at(-1)!;
+        } finally { chmodSync(markerFile, 0o644); }
+        expect(text).toContain("The restore packet is not available (unknown)");
+        expect(text).not.toContain("held for you");
+        expect(claimFiles()).toHaveLength(0);
+      });
+
+      it("a marker that is not a build the hook made, or a session with no packets, gets the request it always got", async () => {
+        writeFileSync(join(claimHome, "compaction", "restore-pending", `${SEAT}.json`), `${JSON.stringify({ outputDir: "/tmp/manual" })}\n`);
+        const { send, tick } = await driveToRestore(() => false);
+        await tick();
+        const text = restoreTexts(send).at(-1)!;
+        expect(text).not.toContain("held for you");
+        expect(text).not.toContain("not available");
+        expect(claimFiles()).toHaveLength(0);
+      });
     });
   });
 });

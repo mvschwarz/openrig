@@ -6,6 +6,7 @@ import { DeliveryGuardError } from "./seat-delivery-guard.js";
 import { CAPTURE_READABLE_BUDGET_MS, SEND_READINESS_FRESHNESS_MS, type SessionTransport, type SendResult } from "./session-transport.js";
 import type { ClaudeCompactionPolicy, SettingsStore } from "./user-settings/settings-store.js";
 import { compactionPacketRoot, postCompactExtraSetting } from "./managed-restore-read-access.js";
+import { claimRestorePacket, type RestorePacketClaim } from "./compaction-packet-retention.js";
 import * as fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import * as os from "node:os";
@@ -392,6 +393,8 @@ export function buildPostCompactRestorePrompt(input: {
   postCompactInstruction?: string | null;
   postCompactInstructionFilePath?: string | null;
   ignoredWrongSeatExtra?: boolean;
+  /** The packet this request holds for the agent (#4249), or why it could not be held. Absent: nothing was claimed. */
+  packetClaim?: RestorePacketClaim | null;
 }): string {
   const markerPath = path.join(
     input.openrigHome,
@@ -410,7 +413,17 @@ export function buildPostCompactRestorePrompt(input: {
   else if (input.noMapRequired) pieces.push("No restore map was required for this compaction (--skip-map); restore from the marker or transcript below.");
   const overflow = input.overflowCompactInstruction?.trim().replace(/\s+/g, " ");
   if (overflow) pieces.push(`Operator compaction instruction (too long for the /compact command, so it travels here): ${overflow}`);
-  if (input.transcriptPath) {
+  const claim = input.packetClaim ?? null;
+  if (claim && "refused" in claim) {
+    pieces.push(`The restore packet is not available (${claim.refused}); do not read the packet folder the marker names or look for another. Rebuild from the Claude JSONL transcript with the claude-compaction-restore skill instead.`);
+  } else if (claim?.source === "marker") {
+    pieces.push(`The packet the marker names is held for you. When the restore and its audit are done, release it: ${claim.release}`);
+  } else if (claim?.source === "latest") {
+    pieces.push(`If the marker is missing and you have no restore map, use this packet, held for you: ${claim.outputDir}. When the restore and its audit are done, release it: ${claim.release}`);
+  }
+  if (claim && "source" in claim && claim.source === "latest") {
+    // The packet to read was named above, so the request does not send the agent looking through the folder for another.
+  } else if (input.transcriptPath) {
     pieces.push(`If the marker is missing and you have no restore map, rebuild a packet from this Claude JSONL transcript: ${input.transcriptPath}.`);
   } else if (input.sessionId) {
     pieces.push(`If the marker is missing and you have no restore map, inspect the newest matching packet under ${compactionPacketRoot(input.openrigHome)}/ for session id ${input.sessionId}.`);
@@ -1368,6 +1381,14 @@ export class ClaudeCompactionEnforcer {
       // OPR.0.4.1.09: resolve the extra FOR THIS SEAT (per-seat preferred; the legacy
       // global is refused if it declares a different seat) - never inject wrong-seat state.
       const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath);
+      // The packet is claimed before the request names it. A retry of this stage (a busy seat, a lost send) is the same
+      // attempt and occupant, so it gets its claim back instead of taking another.
+      const packetClaim = claimRestorePacket({
+        openrigHome: this.openrigHome,
+        sessionName: input.sessionName,
+        attemptId: attempt?.attemptId ?? this.records.get(input.sessionName)?.record.attemptId ?? null,
+        occupantGeneration: stageGen ?? this.resolveOccupantGeneration?.(input.sessionName) ?? null,
+      });
       const restore = await this.sendRestoreStage(
         input.sessionName,
         buildPostCompactRestorePrompt({
@@ -1380,6 +1401,7 @@ export class ClaudeCompactionEnforcer {
           postCompactInstruction: policy.messageInline,
           postCompactInstructionFilePath: extra.filePath,
           ignoredWrongSeatExtra: extra.ignoredWrongSeat,
+          packetClaim,
         }),
         sendOpts,
       );
