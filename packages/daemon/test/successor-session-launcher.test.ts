@@ -702,6 +702,32 @@ describe("SuccessorSessionLauncher", () => {
       expect(discoveryRepo.listDiscovered()).toHaveLength(0);
       expect(killSession).not.toHaveBeenCalled();
     });
+
+    it("#4347: a successor whose typed launch line the pane's shell never ran says so, with the pane's last lines", async () => {
+      const stagedLaunchUnread = vi.fn(() => true);
+      const capturePaneContent = vi.fn(async () => "Update now? [Y/n] /\nbash: bin/sh: No such file or directory\nready$ \n");
+      const tmux = { createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, getDefaultShell, getPaneCommand,
+        getSessionEnv, setSessionEnv: vi.fn(async () => {}), unsetSessionEnv: vi.fn(async () => {}), stagedLaunchUnread, capturePaneContent } as unknown as TmuxAdapter;
+      const launcher = new SuccessorSessionLauncher(tmux, discoveryRepo, { runtimeAdapters: { codex: fakeAdapter("codex") }, readinessTimeoutMs: 30_000,
+        sleep: async (ms) => { vi.setSystemTime(Date.now() + ms); } });
+      checkReady.mockImplementation(async () => ({ ready: false, reason: "still starting at deadline" }));
+
+      const res = await launcher.createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+
+      const session = (stagedLaunchUnread.mock.calls[0] as unknown[] | undefined)?.[0];
+      expect(typeof session).toBe("string");
+      expect(res).toMatchObject({ ok: false, step: "start_agent", code: "successor_not_ready",
+        message: "Successor did not become a ready agent: readiness timeout after 30s: still starting at deadline. OpenRig typed its launch line, "
+          + "but the pane's shell hasn't run it: the launch script is still unread. The shell's startup may still be running, or may have taken the typed line as input. The pane's last lines: \"Update now? [Y/n] /\" / "
+          + `"bash: bin/sh: No such file or directory" / "ready$". Look at the pane with rig capture ${String(session)}.` });
+
+      // An attention code means the agent ran: nothing is said about the launch line.
+      stagedLaunchUnread.mockClear();
+      checkReady.mockImplementation(async () => ({ ready: false, code: "trust_gate", reason: "trust prompt" }));
+      const attention = await launcher.createSuccessor({ node: { id: "n", runtime: "codex", cwd: "/w" }, departingSessionName: "a@r" });
+      expect(attention).toMatchObject({ code: "successor_attention_required", message: "Successor did not become a ready agent: trust prompt" });
+      expect(stagedLaunchUnread).not.toHaveBeenCalled();
+    });
   });
 
   it("checkReady THROWS (adapter/socket error) → structured start_agent failure, preserved seat NOT killed, no candidate", async () => {
