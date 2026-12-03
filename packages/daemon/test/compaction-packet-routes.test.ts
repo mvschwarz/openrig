@@ -27,7 +27,7 @@ function publish(session: string): { jobId: string; dir: string } {
   const jobId = `job-${session}-${stamp}`;
   const dir = join(home, "run", "compaction-restore", `${session}-${stamp}`);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "restore-instructions.md"), "x\n");
+  for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) writeFileSync(join(dir, f), "x\n");   // what the writer publishes before its summary
   writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: `sid-${jobId}` })}\n`);
   mkdirSync(join(home, "compaction", "packet-jobs"), { recursive: true });
   writeFileSync(join(home, "compaction", "packet-jobs", `${session}.${jobId}.result.json`),
@@ -150,7 +150,6 @@ describe("packet routes refuse names that are not the writer's identifiers (#434
     ["claim", { session: "../escape", jobId: "job-1", occupant: "o" }],
     ["claim", { session: "s1", jobId: "../job", occupant: "o" }],
     ["claim", { session: "s1", jobId: "job.1", occupant: "o" }],
-    ["release", { session: "..", jobId: "job-1", claimId: "c", attemptId: null, occupant: "o" }],
     ["release", { session: "s1", jobId: "a/b", claimId: "c", attemptId: null, occupant: "o" }],
   ])("%s with %j is refused with 400 and nothing is read or written", async (route, payload) => {
     publish("s1");

@@ -410,7 +410,7 @@ export function buildPostCompactRestorePrompt(input: {
     `First, look for the pending restore marker at ${markerPath}.`,
   ];
   if (input.attemptMapPath) pieces.push(`This attempt's restore map is ${input.attemptMapPath}; read it.`);
-  else if (input.noMapRequired) pieces.push("No restore map was required for this compaction (--skip-map); restore from the marker or transcript below.");
+  else if (input.noMapRequired) pieces.push("No restore map was required for this compaction (--skip-map); restore from the source named below.");
   const overflow = input.overflowCompactInstruction?.trim().replace(/\s+/g, " ");
   if (overflow) pieces.push(`Operator compaction instruction (too long for the /compact command, so it travels here): ${overflow}`);
   const claim = input.packetClaim ?? null;
@@ -427,9 +427,11 @@ export function buildPostCompactRestorePrompt(input: {
       : `No transcript path is known for this session: restore from ${input.noMapRequired && !input.attemptMapPath ? "" : "your restore map and "}the instruction files you were given, and report the missing packet as a named gap.`);
   } else if (held?.source === "marker") {
     pieces.push(`The packet held for you is ${heldName}. Use that packet even if the marker now names another. When the restore and its audit are done, release it: ${held.release}`);
+    // One source: the held packet stays valid whatever the marker does, so it comes first; the transcript is only for a packet that
+    // cannot be read.
     pieces.push(transcriptRebuild
-      ? `If the marker is missing and you have no restore map, ${transcriptRebuild}`
-      : `If the marker is missing and you have no restore map, use the held packet above.`);
+      ? `Read the held packet first, marker or no marker. Only if that packet cannot be read, ${transcriptRebuild}`
+      : `Read the held packet first, marker or no marker.`);
   } else if (held?.source === "latest") {
     // No marker usually means this compaction's packet is still being built or failed, so the newest packet on file is from
     // before the window you lost: the transcript comes first whenever its path is known.
@@ -465,7 +467,10 @@ export function buildPostCompactRestorePrompt(input: {
   // once the request has taken a hold or been refused, the instruction and the acknowledgement follow the source it named.
   const decided = held !== null || refused !== null;
   const followed = decided ? "the marker's postCompactInstruction when present" : "the marker's restoreInstruction and postCompactInstruction when present";
-  const acknowledgement = held?.source === "marker" ? `restored from packet at ${held.outputDir}; resumed at step <X>`
+  const acknowledgement = held?.source === "marker"
+    ? (input.transcriptPath
+      ? `restored from packet at ${held.outputDir}; resumed at step <X> (or, only if that packet could not be read: restored from the Claude JSONL transcript at ${input.transcriptPath}; resumed at step <X>)`
+      : `restored from packet at ${held.outputDir}; resumed at step <X>`)
     : held?.source === "latest" ? "restored from <the path of the transcript rebuild or held packet you used>; resumed at step <X>"
       : refused ? (input.transcriptPath ? `restored from the Claude JSONL transcript at ${input.transcriptPath}; resumed at step <X>`
         : `partial recovery: restored from ${restoreMap ? "your restore map and " : ""}the instruction files only, the packet is missing; resumed at step <X>`)

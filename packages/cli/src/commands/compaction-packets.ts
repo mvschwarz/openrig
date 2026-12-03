@@ -124,7 +124,18 @@ export function compactionPacketsCommand(depsOverride?: CompactionPacketsDeps): 
         console.log(`When your last lookup is done, release it: ${String(res.data["release"])}`);
         return;
       }
-      const rebuild = (res.data["rebuild"] ?? {}) as { available?: boolean; reason?: string; transcriptPath?: string };
+      const lookedUp = res.data["rebuild"];
+      if (!lookedUp || typeof lookedUp !== "object") {
+        // No lookup result came back (the module could not load, or the request was not accepted): nothing was checked, so the
+        // transcript rebuild's source is not known either way.
+        console.error(`The check could not run (${String(res.data["error"] ?? `HTTP ${res.status}`)}${typeof res.data["message"] === "string" ? `: ${res.data["message"]}` : ""}): nothing is held, so do not read the packet.`);
+        console.error(res.status >= 500
+          ? "Retry the same claim command after the daemon is back up (rig daemon status); until then restore from the transcript rebuild and say the packet was not checked."
+          : "Retry the claim with the exact --session, --job and --occupant from the restore request or the map; until then restore from the transcript rebuild and say the packet was not checked.");
+        process.exitCode = res.status >= 500 ? 2 : 1;
+        return;
+      }
+      const rebuild = lookedUp as { available?: boolean; reason?: string; transcriptPath?: string };
       console.error(`Packet not available (${String(res.data["reason"] ?? res.data["error"] ?? `HTTP ${res.status}`)}): nothing is held, so do not read it.`);
       if (rebuild.available && rebuild.transcriptPath) console.error(`Rebuild from the same session's transcript instead: ${rebuild.transcriptPath} (claude-compaction-restore skill).`);
       else console.error(`Partial recovery only: the transcript rebuild has no usable source (${rebuild.reason ?? "unknown"}). Say so in your restore report.`);

@@ -428,7 +428,7 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
   it("a packet that takes longer than the wait keeps building in the background; the hook says so, and the finisher writes the marker", async () => {
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
-setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 2000);
+setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 2000);
 `);
     const started = Date.now();
     const { stdout, status } = runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "300" }, hook);
@@ -507,7 +507,7 @@ setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, 
   it("an earlier compaction's undelivered marker isn't delivered for the new build and doesn't clear its sentinel; the new packet is delivered", async () => {
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
-setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 1500);
+setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 1500);
 `);
     runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
     writeEarlierMarker(false);
@@ -527,7 +527,7 @@ setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, 
   it("a prompt between the finisher's marker and its result leaves the delivery retryable: nothing is counted or cleared, and the next prompt delivers the packet (#4349)", async () => {
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
-setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 2500);
+setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 2500);
 `);
     runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
     const { jobId, resultPath } = sentinel().packetJob;
@@ -555,7 +555,9 @@ setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, 
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
 const first = !fs.existsSync(${JSON.stringify(flag)}); fs.writeFileSync(${JSON.stringify(flag)}, "");
-setTimeout(() => { const dir = path.join(out, first ? "packet-a" : "packet-b"); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, first ? 2500 : 0);
+const publish = () => { const dir = path.join(out, first ? "packet-a" : "packet-b"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); };
+// The first build is held until the test releases it, so A finishes after B because the test says so, not because of a timer.
+if (first) { setTimeout(() => process.exit(1), 60000).unref(); /* never outlives a test that failed before releasing it */ const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(flag + ".release")})) { clearInterval(wait); publish(); } }, 20); } else publish();
 `);
     runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
     const a = sentinel().packetJob;
@@ -567,6 +569,7 @@ setTimeout(() => { const dir = path.join(out, first ? "packet-a" : "packet-b"); 
     expect(JSON.parse(stdout).systemMessage).toContain(join(tmpDir, "packets", "packet-b"));
     expect(existsSync(a.resultPath)).toBe(false);
     expect(readJson(markerFile())).toMatchObject({ jobId: b.jobId, outputDir: join(tmpDir, "packets", "packet-b") });
+    writeFileSync(`${flag}.release`, "go");   // now A may finish, after B has published
     await vi.waitFor(() => expect(existsSync(a.resultPath)).toBe(true), { timeout: 15_000, interval: 100 });
     // A kept its packet but didn't publish over B; each removed only its own job.
     const resultA = readJson(a.resultPath);
@@ -591,7 +594,7 @@ setTimeout(() => { const dir = path.join(out, first ? "packet-a" : "packet-b"); 
     const earlier = readFileSync(marker, "utf8");
     const hook = slowSkill(`import fs from "node:fs"; import path from "node:path";
 const out = process.env.OPENRIG_COMPACTION_OUT_ROOT; // the hook passes no --out; the real script reads this first
-setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 1500);
+setTimeout(() => { const dir = path.join(out, "late-packet"); fs.mkdirSync(dir, { recursive: true }); for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) fs.writeFileSync(path.join(dir, f), "x"); fs.writeFileSync(path.join(dir, "restore-summary.json"), "{}"); process.stdout.write(JSON.stringify({ ok: true, outputDir: dir })); }, 1500);
 `);
     runHook(openrigHome, true, { OPENRIG_COMPACTION_RESTORE_TIMEOUT_MS: "200" }, hook);
     expect(existsSync(marker)).toBe(false);

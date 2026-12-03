@@ -102,7 +102,8 @@ it("release through the real route ends a hold: apply keeps the packet while hel
   };
   const make = (n: number) => {
     const jobId = `job-${n}`; const dir = join(home, "run", "compaction-restore", `s1-${n}`);
-    mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "restore-instructions.md"), "x\n");
+    mkdirSync(dir, { recursive: true });
+    for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md", "restore-instructions.md"]) writeFileSync(join(dir, f), "x\n");   // what the writer publishes before its summary
     writeFileSync(join(dir, "restore-summary.json"), `${JSON.stringify({ sessionId: `sid-${jobId}` })}\n`);
     mkdirSync(join(home, "compaction", "packet-jobs"), { recursive: true });
     writeFileSync(join(home, "compaction", "packet-jobs", `s1.${jobId}.result.json`), `${JSON.stringify({ jobId, ok: true, outputDir: dir, published: true, endedAt: `2026-12-02T10:00:0${n}Z` })}\n`);
@@ -146,6 +147,21 @@ it("claim with no usable rebuild source says it is a partial recovery and why", 
   await run(f, "claim", "--session", "s1", "--job", "j1", "--occupant", "s1#g2");
   expect(f.err.join("\n")).toContain("Partial recovery only: the transcript rebuild has no usable source (transcript-missing).");
   expect(process.exitCode).toBe(1);
+});
+
+it.each([
+  ["the module could not be loaded", { error: "retention_unavailable", message: "The restore-packet module could not be loaded; nothing was changed." }, 503, 2, "Retry the same claim command after the daemon is back up"],
+  ["the request was not accepted", { error: "claim_invalid", message: "claim needs session, jobId and occupant" }, 400, 1, "Retry the claim with the exact --session, --job and --occupant"],
+])("claim when %s says the check could not run and what to retry, not that the transcript has no usable source", async (_name, body, status, exit, retry) => {
+  const f = fake(body, status);
+  await run(f, "claim", "--session", "s1", "--job", "j1", "--occupant", "s1#g2");
+  const text = f.err.join("\n");
+  expect(text).toContain("The check could not run");
+  expect(text).toContain("nothing is held, so do not read the packet");
+  expect(text).toContain(retry);
+  expect(text).not.toContain("no usable source");
+  expect(text).not.toContain("Partial recovery only");
+  expect(process.exitCode).toBe(exit);
 });
 
 it("a release whose outcome could not be confirmed says so, not that the hold stays open", async () => {

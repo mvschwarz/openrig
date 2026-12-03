@@ -2026,6 +2026,7 @@ describe("ClaudeCompactionEnforcer", () => {
         claimHome = mkdtempSync(join(tmpdir(), "enforcer-claims-"));
         packetDir = join(claimHome, "run", "compaction-restore", "claude-seat-0001");
         mkdirSync(packetDir, { recursive: true });
+        for (const f of ["transcript.txt", "transcript-narrative.txt", "touched-files.md"]) writeFileSync(join(packetDir, f), "x\n");   // what the writer publishes before its summary
         writeFileSync(join(packetDir, "restore-instructions.md"), "restore me\n");
         writeFileSync(join(packetDir, "restore-summary.json"), `${JSON.stringify({ sessionId: "sid-1" })}\n`);
         mkdirSync(join(claimHome, "compaction", "packet-jobs"), { recursive: true });
@@ -2114,7 +2115,13 @@ describe("ClaudeCompactionEnforcer", () => {
         const heldText = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("marker") });
         expect(heldText).toContain("follow the marker's postCompactInstruction when present,");
         expect(heldText).not.toContain("restoreInstruction");
-        expect(heldText).toContain("then reply with: restored from packet at /p/packet-1; resumed at step <X>.");
+        expect(heldText).toContain("then reply with: restored from packet at /p/packet-1; resumed at step <X> (or, only if that packet could not be read: restored from the Claude JSONL transcript at /t/s.jsonl; resumed at step <X>).");
+        // One source: the held packet first, whether or not the marker is still there; the transcript only if it cannot be read.
+        expect(heldText).toContain("Read the held packet first, marker or no marker. Only if that packet cannot be read, rebuild a packet from this Claude JSONL transcript: /t/s.jsonl.");
+        expect(heldText).not.toContain("If the marker is missing and you have no restore map");
+        const heldNoTranscript = buildPostCompactRestorePrompt({ ...builderBase, packetClaim: heldClaim("marker") });
+        expect(heldNoTranscript).toContain("Read the held packet first, marker or no marker.");
+        expect(heldNoTranscript).toContain("then reply with: restored from packet at /p/packet-1; resumed at step <X>.");
         const latestText = buildPostCompactRestorePrompt({ ...builderBase, transcriptPath: "/t/s.jsonl", packetClaim: heldClaim("latest") });
         expect(latestText).not.toContain("restoreInstruction");
         expect(latestText).toContain("then reply with: restored from <the path of the transcript rebuild or held packet you used>; resumed at step <X>.");
@@ -2218,4 +2225,23 @@ describe("ClaudeCompactionEnforcer", () => {
       });
     });
   });
+});
+
+it.each([undefined, "/fixture/source.jsonl"])("skip-map still directs a held-marker restore to the held packet only (%s)", transcriptPath => {
+  const text = buildPostCompactRestorePrompt({
+    sessionName: "fixture@lab",
+    openrigHome: "/fixture/openrig",
+    noMapRequired: true,
+    transcriptPath,
+    packetClaim: {
+      source: "marker", outputDir: "/fixture/packet", jobId: "job-1", session: "fixture@lab", release: "fixture-release",
+    },
+  });
+  const fallback = text.split("\n").filter(line => /transcript|marker or/.test(line));
+  expect(fallback).toEqual([
+    ...(transcriptPath
+      ? [expect.stringContaining("Only if that packet cannot be read, rebuild a packet from this Claude JSONL transcript")]
+      : [expect.stringContaining("Read the held packet first, marker or no marker.")]),
+    ...(transcriptPath ? [expect.stringContaining("only if that packet could not be read: restored from the Claude JSONL transcript")] : []),
+  ]);
 });
