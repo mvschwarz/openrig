@@ -19,7 +19,7 @@ export const ompFiles = {
 
 /** Model rename and removal of files and subtrees in the adapters' in-memory fixtures. */
 export function memoryProjectionFiles(files: Record<string, string>) {
-  const entries = (root: string) => Object.keys(files).filter(key => key === root || key.startsWith(root + "/"));
+  const entries = (root: string) => Object.keys(files).filter(key => path.normalize(key) === path.normalize(root) || path.normalize(key).startsWith(path.normalize(root) + path.sep));
   return {
     rename(from: string, to: string) {
       const keys = entries(from);

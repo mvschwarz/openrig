@@ -15,6 +15,7 @@
 // shared .claude/settings.local.json, so seats sharing a folder can choose different intervals, a seat without the
 // throttle launches exactly as before, and the settings the folder keeps (and `rig down` takes back) don't change.
 
+import { managedClaudeNodeCommand, parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
 import nodePath from "node:path";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { telemetrySidecarFilename } from "./telemetry-state-paths.js";
@@ -81,6 +82,12 @@ export interface ThrottledCollectorInput {
  */
 export function throttledCollectorCommand(input: ThrottledCollectorInput): string {
   const seconds = validateStatuslineThrottle(input.seconds, "statusline throttle");
+  if (process.platform === "win32") {
+    const parsed = parseManagedClaudeNodeCommand(input.collectorCommand);
+    if (parsed && parsed.args.length === 3 && managedClaudeNodeCommand(parsed.executable, ...parsed.args) === input.collectorCommand) {
+      return managedClaudeNodeCommand(parsed.executable, ...parsed.args, "--throttle", input.sessionName, String(seconds));
+    }
+  }
   const base = shellQuote(nodePath.join(input.contextDir, telemetrySidecarFilename(input.sessionName).replace(/\.json$/, "")));
   return [
     "f=" + base,

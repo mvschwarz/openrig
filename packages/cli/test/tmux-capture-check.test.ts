@@ -2,7 +2,7 @@
 // socket with no config, so the person's own sessions are never touched. Every command is bounded, and the throwaway server
 // always gets a cleanup attempt.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { probeTmuxCapture, TMUX_CAPTURE_PROBE_TIMEOUT_MS } from "../src/tmux-health.js";
+import { probeTmuxCapture, probeTmuxControl, TMUX_CAPTURE_PROBE_TIMEOUT_MS } from "../src/tmux-health.js";
 import { doctorExec } from "../src/commands/doctor.js";
 import { defaultDeps } from "../src/commands/setup.js";
 import { existsSync, rmSync } from "node:fs";
@@ -11,6 +11,13 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
 afterEach(() => vi.unstubAllEnvs());
+
+it("distinguishes a missing native tmux executable from a missing command interpreter", () => {
+  const probe = (error: Error) => probeTmuxControl(() => { throw error; }).code;
+  expect(probe(Object.assign(new Error("spawn"), { code: "ENOENT", path: "C:\\tools\\tmux.exe" }))).toBe("not_installed");
+  expect(probe(new Error("'tmux' is not recognized as an internal or external command"))).toBe("not_installed");
+  expect(probe(Object.assign(new Error("spawn"), { code: "ENOENT", path: "C:\\Windows\\cmd.exe" }))).toBe("check_failed");
+});
 
 describe("probeTmuxCapture", () => {
   it("isolates all native commands in one disposable home without altering the parent", () => {

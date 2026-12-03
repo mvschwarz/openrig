@@ -1,3 +1,4 @@
+import { listenOwnedHttpFixture } from "./helpers/owned-http-fixture.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import path from "node:path";
 import fs from "node:fs";
@@ -2623,7 +2624,7 @@ describe("#3315 — stop: unpublished start-reservation child", () => {
       res.writeHead(200, { "content-type": "application/json" });
       res.write('{"pid":');
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    await listenOwnedHttpFixture(server);
     const port = (server.address() as AddressInfo).port;
     process.env["OPENRIG_URL"] = `http://127.0.0.1:${port}`;
     try {
@@ -3145,7 +3146,7 @@ if(instant)return done();server.close();server.closeAllConnections();setTimeout(
     let connections = 0;
     const server = createServer((req, res) => { seen.push(req.headers.connection); res.end(JSON.stringify({ pid: 1 })); });
     server.on("connection", () => { connections++; });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    await listenOwnedHttpFixture(server);
     try {
       const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/healthz`;
       const probe = realDeps().fetch;

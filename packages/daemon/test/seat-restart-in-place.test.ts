@@ -1,3 +1,4 @@
+import { createPrivateTextFile, createWindowsPrivateDirectory } from "../src/domain/private-text-file.js";
 // OPR.0.7.0.5 — in-place restart of one Codex seat: every gate and every outcome, driven through the
 // public SeatLifecycleService surface against a fake tmux, process table, Codex launcher and OS reads.
 import { spawn } from "node:child_process";
@@ -2437,15 +2438,16 @@ describe("rig provider assign's plan over a Codex seat", () => {
 
   function setup() {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "assign-plan-preview-")); roots.push(root);
-    const home = path.join(root, "codex");
+    const home = process.platform === "win32" ? createWindowsPrivateDirectory(root) : path.join(root, "codex");
     fs.mkdirSync(path.join(home, "auth-profiles"), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(home, "auth-profiles", "team.json"), "synthetic", { mode: 0o600 });
+    createPrivateTextFile(path.join(home, "auth-profiles", "team.json"), JSON.stringify({ fixture: "team" }));
     fs.writeFileSync(path.join(home, "activity-relay.cjs"), "");
     const config = path.join(home, "config.toml");
     fs.writeFileSync(config, USER_CONFIG);
     // The running Codex's arguments are the ones the real builder relaunches with, so the check gets as far as the command.
     const w = world({ codexConfigHome: home, runningArgs: `-m gpt-5.5 -s workspace-write -c check_for_update_on_startup=false resume ${TOKEN}` });
-    new ProviderAccountRefsRepository(w.db).add({ provider: "codex", label: "team", codexHome: home, login: "team" });
+    const added = new ProviderAccountRefsRepository(w.db).add({ provider: "codex", label: "team", codexHome: home, login: "team" });
+    expect(added).toMatchObject({ ok: true });
     const svc = new ProviderServiceImpl({ db: w.db, listRigs: () => w.db.prepare("SELECT id FROM rigs").all() as Array<{ id: string }>,
       env: { HOME: root, CODEX_HOME: home }, platform: "linux",
       claudePrecedence: async () => ({ conflicts: [], checked: [], notChecked: [] }) });

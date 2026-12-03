@@ -1120,7 +1120,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     seatExtensionPath: nodePath.resolve(import.meta.dirname, "../assets/omp/openrig-seat.js"),
     seatLaunchEnvironment,
     // The same `omp` preflight probes, pinned so a pane whose PATH differs still starts it. Absent: the pane's PATH.
-    resolveOmpExecutable: () => launchSessionEnv.PATH ? launchExecutable("omp", launchSessionEnv.PATH, process.cwd()) : undefined,
+    resolveOmpExecutable: () => {
+      const searchPath = readPlatformEnv(launchSessionEnv, "PATH");
+      return searchPath ? launchExecutable("omp", searchPath, process.cwd(), tmuxAdapter.isNativeWindows) : undefined;
+    },
     contextSidecarPath: (sessionName) => telemetrySidecarPath(contextUsageDirectory(OPENRIG_HOME), sessionName),
     nodeExecutable: process.execPath,
   });

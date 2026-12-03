@@ -1,3 +1,4 @@
+import { buildWindowsOmpLaunch, type OmpLaunchOpts } from "../adapters/omp-seat-protocol.js";
 import { readNamedSessionCommand } from "../adapters/session-pane-lookup.js";
 import { ACCOUNT_HOME_PROVIDER_ENV, PI_ACCOUNT_HOME_PROVIDER_ENV, RUNTIME_HOME_VAR, type HomeRuntime } from "./seat-runtime-home.js";
 import { isLaunchWrapperRuntime, validateLaunchWrapper } from "./launch-wrapper.js";
@@ -308,6 +309,7 @@ export class SeatLaunchEnvironment {
     /** A Claude seat's own token step (claude-seat-token.ts), run before Claude in the staged subshell. Not in a fish or
      *  Nushell pane: a caller whose command comes back without it knows the token wasn't applied, and one whose command
      *  carries it stages it with sendShellCommand's `posix`, so a POSIX shell runs it. */
+    nativeOmp?: OmpLaunchOpts;
     claudeTokenStep?: string } = {}): Promise<string> {
     const accountHome = target.accountHome !== undefined ? target.accountHome : (target.nodeId && target.runtime ? this.accountHome(target.nodeId, target.runtime) : undefined);
     const clearing = target.accountHome === null;
@@ -358,13 +360,14 @@ export class SeatLaunchEnvironment {
         if (!searchPath || !command.startsWith("codex ")) throw new Error("Expected a Codex launch command and PATH.");
         command = codexEntry(searchPath, target.codexCwd, this.launchPlatform === "win32", this.sessionEnv) + command.slice(5);
       }
-      let prefix = "";
+      let wrapperArgv: string[] = [];
       if (wrapped) {
         if (!isLaunchWrapperRuntime(target.runtime) || target.runtime === "pi") {
           throw new Error("Unsupported launch_wrapper runtime.");
         }
-        prefix = this.resolveLaunchWrapper(wrapped).map((arg) => shellQuote(arg)).join(" ") + " ";
+        wrapperArgv = this.resolveLaunchWrapper(wrapped);
       }
+      const prefix = wrapperArgv.length ? wrapperArgv.map(shellQuote).join(" ") + " " : "";
       const binDir = this.rigBin();
       const env: Record<string, string> = { OPENRIG_TRANSCRIPTS_LINES: "", OPENRIG_TRANSCRIPTS_POLL_INTERVAL_SECONDS: "", ...publicSeatEnvironment(this.sessionEnv, platform), ...publicSeatEnvironment(identity, platform) };
       if (target.codexCwd !== undefined && codexHome) env.CODEX_HOME = codexHome;
@@ -373,6 +376,10 @@ export class SeatLaunchEnvironment {
       if (this.launchPlatform === "win32") {
         if (!searchPath) throw new Error("Launch PATH unavailable");
         env.PATH = `${binDir}${path.delimiter}${searchPath}`;
+        if (target.nativeOmp) {
+          return buildWindowsOmpLaunch(target.nativeOmp, searchPath, readPlatformEnv(this.sessionEnv, "PATHEXT", platform),
+            env, wrapperArgv);
+        }
         const community = isCommunityHarnessRuntime(target.runtime) ? nativeCommunityCommand((target.launcherPrefix ?? "") + command, env) : undefined;
         if (community) command = windowsCommunityCommand(parseLiteralLaunchWords(community.command), env.PATH,
           readPlatformEnv(this.sessionEnv, "PATHEXT", "win32"), target.cwd).map(shellQuote).join(" ");

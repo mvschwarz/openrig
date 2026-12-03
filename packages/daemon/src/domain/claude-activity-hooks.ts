@@ -1,3 +1,4 @@
+import { powershellQuote } from "../adapters/windows-launch.js";
 import { windowsPowerShell } from "./windows-executables.js";
 import { resolve, isAbsolute, basename } from "node:path";
 import { shellQuote } from "../adapters/shell-quote.js";
@@ -123,11 +124,21 @@ export function parseManagedClaudeNodeCommand(command: string): { executable: st
 }
 
 /** The Node command OpenRig generates for a managed Claude setting (the status line collector, the activity relay):
- *  the pinned interpreter and its arguments, POSIX-quoted. `exec` lets `sh -c` become Node instead of waiting on it
+ *  the pinned interpreter and literal arguments, encoded for PowerShell on Windows or quoted for POSIX sh. `exec` lets `sh -c` become Node instead of waiting on it
  *  (dash keeps the shell otherwise, #3416); the matchers still own the shape without it. */
 export function managedClaudeNodeCommand(executable: string, ...args: string[]): string {
+  return renderManagedClaudeNodeCommand(process.platform, executable, ...args);
+}
+
+export function renderManagedClaudeNodeCommand(platform: NodeJS.Platform, executable: string, ...args: string[]): string {
   const quotedArgs = args.map(shellQuote).join(" ");
   const pinned = `${shellQuote(executable)} ${quotedArgs}`;
+  if (platform === "win32") {
+    const node = parseManagedClaudeNodeCommand(pinned) ? executable : "node";
+    const call = "& " + [node, ...args].map(powershellQuote).join(" ");
+    return windowsPowerShell(process.env, "shell-bootstrap") + " -NoProfile -NonInteractive -EncodedCommand "
+      + Buffer.from(call, "utf16le").toString("base64");
+  }
   // Keep legacy PATH resolution if this runtime's name is outside our ownership grammar.
   return `exec ${parseManagedClaudeNodeCommand(pinned) ? pinned : `node ${quotedArgs}`}`;
 }

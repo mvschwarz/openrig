@@ -700,8 +700,8 @@ describe("instance-owned collector provisioning", () => {
     expect(existsSync(join(f.cwd, ".openrig", "context-collector.cjs"))).toBe(false);
     expect(existsSync(join(f.cwd, ".openrig"))).toBe(false);
     expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
-    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toBe(
-      `exec ${shellQuote(process.execPath)} ${shellQuote(f.dest)} ${shellQuote(join(f.stateDir, "state", "context-usage"))} ${shellQuote(join(f.stateDir, "state", "provider-usage"))}`,
+    expect(collectorText(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command)).toBe(
+      `${shellQuote(process.execPath)} ${shellQuote(f.dest)} ${shellQuote(join(f.stateDir, "state", "context-usage"))} ${shellQuote(join(f.stateDir, "state", "provider-usage"))}`,
     );
     expect(f.fsOps.copyFile).toHaveBeenCalledWith(f.asset, f.dest, { atomicOnly: true });
 
@@ -761,7 +761,7 @@ describe("instance-owned collector provisioning", () => {
     expect(reads.filter(p => p === f.dest)).toHaveLength(1); // Only the guarded verification after staging.
     expect(lstatSync(f.dest).isFile()).toBe(true);
     expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
-    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toContain(shellQuote(f.dest));
+    expect(collectorText(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command)).toContain(shellQuote(f.dest));
   });
 
   it.each(["wrong size", "symlink", "wrong bytes", "staging failure"])("keeps legacy settings and file when the staged instance copy has %s", (kind) => {
@@ -770,7 +770,7 @@ describe("instance-owned collector provisioning", () => {
     mkdirSync(dirname(legacy));
     writeFileSync(legacy, "// older collector\n");
     mkdirSync(dirname(f.settings));
-    const text = JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } });
+    const text = JSON.stringify({ statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context` } });
     writeFileSync(f.settings, text);
     const reads: string[] = [];
     vi.spyOn(f.fsOps, "readFile").mockImplementation(p => { reads.push(p); return readFileSync(p, "utf8"); });
@@ -796,7 +796,7 @@ describe("instance-owned collector provisioning", () => {
     f.adapter.ensureContextCollector({ cwd: otherCwd });
     expect(f.fsOps.copyFile).toHaveBeenCalledTimes(1);
     expect(existsSync(join(otherCwd, ".openrig"))).toBe(false);
-    expect(JSON.parse(readFileSync(join(otherCwd, ".claude", "settings.local.json"), "utf8")).statusLine.command)
+    expect(collectorText(JSON.parse(readFileSync(join(otherCwd, ".claude", "settings.local.json"), "utf8")).statusLine.command))
       .toContain(shellQuote(f.dest));
 
     writeFileSync(f.asset, "// updated collector\n");
@@ -816,13 +816,13 @@ describe("instance-owned collector provisioning", () => {
     writeFileSync(legacy, "// older collector\n");
     expect(readFileSync(legacy)).not.toEqual(readFileSync(f.asset));
     writeFileSync(f.settings, JSON.stringify({
-      statusLine: { type: "command", command: `node ${legacy} /old/context${provider ? " /old/provider" : ""}`, padding: 2 },
+      statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context${provider ? " /old/provider" : ""}`, padding: 2 },
       permissions: { allow: ["Read"] },
     }));
     f.adapter.ensureContextCollector({ cwd: f.cwd });
     const settings = JSON.parse(readFileSync(f.settings, "utf8"));
-    expect(settings.statusLine.command).toContain(shellQuote(f.dest));
-    expect(settings.statusLine.command).not.toContain(legacy);
+    expect(collectorText(settings.statusLine.command)).toContain(shellQuote(f.dest));
+    expect(collectorText(settings.statusLine.command)).not.toContain(legacy);
     expect(settings.statusLine.padding).toBe(2);
     expect(settings.permissions).toEqual({ allow: ["Read"] });
     expect(existsSync(legacy)).toBe(false);
@@ -838,12 +838,12 @@ describe("instance-owned collector provisioning", () => {
     mkdirSync(dirname(legacy));
     writeFileSync(legacy, "// older collector\n");
     mkdirSync(dirname(f.settings));
-    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } }));
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context` } }));
 
     adapter.ensureContextCollector({ cwd: f.cwd });
 
     expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
-    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toContain(shellQuote(f.dest));
+    expect(collectorText(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command)).toContain(shellQuote(f.dest));
     expect(existsSync(legacy)).toBe(false);
     expect(existsSync(dirname(legacy))).toBe(false);
     expect(fsOps.copyFile).toHaveBeenCalledTimes(1);
@@ -879,11 +879,11 @@ describe("instance-owned collector provisioning", () => {
     if (kind === "a symlink") symlinkSync(other, legacy);
     else writeFileSync(legacy, "// older collector\n");
     mkdirSync(dirname(f.settings));
-    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } }));
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context` } }));
 
     f.adapter.ensureContextCollector({ cwd: f.cwd });
 
-    expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toContain(shellQuote(f.dest));
+    expect(collectorText(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command)).toContain(shellQuote(f.dest));
     expect(readFileSync(other, "utf8")).toBe("keep me\n");
     expect(existsSync(dirname(legacy))).toBe(true);
     if (kind === "a symlink") expect(lstatSync(legacy).isSymbolicLink()).toBe(true);
@@ -896,7 +896,7 @@ describe("instance-owned collector provisioning", () => {
     mkdirSync(dirname(legacy));
     writeFileSync(legacy, "// older collector\n");
     mkdirSync(dirname(f.settings));
-    const text = JSON.stringify({ statusLine: { type: "command", command: `node ${legacy} /old/context` } });
+    const text = JSON.stringify({ statusLine: { type: "command", command: `node ${legacy.replaceAll("\\", "/")} /old/context` } });
     writeFileSync(f.settings, text);
     f.fsOps.writeFile.mockImplementationOnce(() => { throw new Error("settings write failed"); });
 

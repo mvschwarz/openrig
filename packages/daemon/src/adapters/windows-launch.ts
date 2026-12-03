@@ -85,7 +85,7 @@ export function renderWindowsManagedLaunch(executable: string, args: readonly st
   if ([...Object.keys(environment), ...names, ...nonemptyInherited].some(name => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && name.toUpperCase() !== "PROGRAMFILES(X86)")) throw new Error("Invalid managed environment name");
   const entries = Object.entries(environment).map(([key, value]) => `${powershellQuote(key)}=${powershellQuote(value)}`).join("; ");
   return `& {\n$global:LASTEXITCODE = 1\n$ErrorActionPreference = 'Stop'\n$openrigChildEnv = @{${entries}}\n`
-    + `$openrigPaneEnv=[Environment]::GetEnvironmentVariables('Process')\nforeach ($openrigName in @(${names.map(powershellQuote).join(", ")})) { if ($openrigPaneEnv.Contains($openrigName)) { $openrigChildEnv[$openrigName] = $openrigPaneEnv[$openrigName] } }\n`
+    + `$openrigPaneEnv=@{}; foreach ($entry in [Environment]::GetEnvironmentVariables('Process').GetEnumerator()) { $openrigPaneEnv[$entry.Key] = $entry.Value }\nforeach ($openrigName in @(${names.map(powershellQuote).join(", ")})) { if ($openrigPaneEnv.Contains($openrigName)) { $openrigChildEnv[$openrigName] = $openrigPaneEnv[$openrigName] } }\n`
     + `foreach ($openrigName in @(${nonemptyInherited.map(powershellQuote).join(", ")})) { if ($openrigChildEnv.ContainsKey($openrigName) -and [string]::IsNullOrEmpty($openrigChildEnv[$openrigName])) { $openrigChildEnv.Remove($openrigName) } }\n`
     + `$openrigStart = New-Object System.Diagnostics.ProcessStartInfo\n$openrigStart.UseShellExecute = $false\n$openrigStart.FileName = ${powershellQuote(executable)}\n`
     + `$openrigStart.WorkingDirectory = ${powershellQuote(cwd)}\n$openrigStart.Arguments = ${powershellQuote(windowsArguments(args))}\n$openrigStart.EnvironmentVariables.Clear()\n`

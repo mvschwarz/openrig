@@ -1,3 +1,4 @@
+import { readPlatformEnv } from "../lib/codex-auth.js";
 import { randomUUID } from "node:crypto";
 import { Command } from "commander";
 import { DaemonClient } from "../client.js";
@@ -263,7 +264,7 @@ Exit codes:
       // A seat-resolved Claude wake that didn't answer: a seat with its own Claude home keeps its sessions there, which
       // this shell's `claude` doesn't read. Say so with the exact variable; nothing is chosen for the person.
       if ((outcome.timedOut || outcome.failed) && runtime === "claude" && seatClient && seatRef) {
-        const note = seatClaudeHomeNote(await readSeatClaudeHome(seatClient, seatRef), process.env.CLAUDE_CONFIG_DIR || undefined);
+        const note = seatClaudeHomeNote(await readSeatClaudeHome(seatClient, seatRef), readPlatformEnv(process.env, "CLAUDE_CONFIG_DIR") || undefined);
         if (note) outcome.message = `${outcome.message} ${note}`;
       }
 

@@ -1,3 +1,4 @@
+import { readPlatformEnv } from "./platform-env.js";
 import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
 import { validateStatuslineThrottle } from "./claude-statusline-throttle.js";
@@ -832,7 +833,7 @@ export class SeatLifecycleService {
         warnings.push(`The launch wrapper is saved for future launches and the running process is unchanged. The community preset "${node.runtime}" is unavailable or incompatible, so its launch-wrapper capability is unknown.`);
       }
       try {
-        resolveLaunchWrapperArgv(to, process.env.PATH ?? "", process.cwd());
+        resolveLaunchWrapperArgv(to, readPlatformEnv(process.env, "PATH") ?? "", process.cwd());
       } catch {
         warnings.push(`The wrapper executable ${JSON.stringify(to[0])} is not on the daemon's PATH. The wrapper is saved anyway; the executable may be installed before the next launch.`);
       }

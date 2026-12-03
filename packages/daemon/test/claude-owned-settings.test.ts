@@ -71,7 +71,7 @@ describe("removeRepointedLegacyCollector", () => {
     mkdirSync(dir);
     writeFileSync(legacy, "// older collector\n");
 
-    removeRepointedLegacyCollector(cwd, `node ${legacy} /context /provider`);
+    removeRepointedLegacyCollector(cwd, `node ${legacy.replaceAll("\\", "/")} /context /provider`);
 
     expect(existsSync(legacy)).toBe(false);
     expect(existsSync(dir)).toBe(false);

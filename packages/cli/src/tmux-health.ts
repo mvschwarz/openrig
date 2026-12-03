@@ -31,9 +31,9 @@ function errorMessage(err: unknown): string {
 function classifyVersionFailure(err: unknown): "not_installed" | "not_runnable" | "check_failed" {
   const e = err as { code?: unknown; path?: unknown; stderr?: unknown } | null;
   if (e?.code === "EPERM" || e?.code === "EACCES") return "not_runnable";
-  if (e?.code === "ENOENT" && typeof e.path === "string" && (e.path === "tmux" || e.path.endsWith("/tmux"))) return "not_installed";
+  if (e?.code === "ENOENT" && typeof e.path === "string" && /(?:^|[\\/])(?:psmux|tmux)(?:\.exe)?$/i.test(e.path)) return "not_installed";
   const said = `${String(e?.stderr ?? "")}\n${errorMessage(err)}`;
-  return /\btmux: (?:command )?not found\b|\bcommand not found: tmux\b/i.test(said) ? "not_installed" : "check_failed";
+  return /\btmux: (?:command )?not found\b|\bcommand not found: tmux\b|^'tmux' is not recognized as an internal or external command/im.test(said) ? "not_installed" : "check_failed";
 }
 
 /** What to say when `tmux -V` failed without showing that tmux is missing (not_runnable or check_failed). */

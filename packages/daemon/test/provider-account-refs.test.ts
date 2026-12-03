@@ -1,3 +1,5 @@
+import { createPrivateTextFile } from "../src/domain/private-text-file.js";
+import { shellWord } from "../src/adapters/shell-quote.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,6 +20,10 @@ let repo: ProviderAccountRefsRepository;
 
 function file(name: string, mode: number, content = CONTENT): string {
   const p = path.join(dir, name);
+  if (process.platform === "win32" && (mode & 0o077) === 0) {
+    createPrivateTextFile(p, content);
+    return p;
+  }
   fs.writeFileSync(p, content, { mode });
   fs.chmodSync(p, mode);
   return p;
@@ -26,7 +32,7 @@ function file(name: string, mode: number, content = CONTENT): string {
 function codexHome(logins: string[]): string {
   const home = path.join(dir, "codex-home");
   fs.mkdirSync(path.join(home, "auth-profiles"), { recursive: true, mode: 0o700 });
-  for (const login of logins) fs.writeFileSync(path.join(home, "auth-profiles", `${login}.json`), CONTENT, { mode: 0o600 });
+  for (const login of logins) file(path.join("codex-home", "auth-profiles", `${login}.json`), login === "open" ? 0o644 : 0o600);
   return home;
 }
 
@@ -78,14 +84,14 @@ describe("provider account references", () => {
     ];
     expect(refusals.map((r) => r.ok ? "ok" : r.code)).toEqual(Array(7).fill("reference_unusable"));
     const messages = refusals.map((r) => r.ok ? "" : r.message);
-    expect(messages[0]).toContain("the API-key file must be private (0600 or 0400)");
+    expect(messages[0]).toContain(process.platform === "win32" ? "the API-key file must be current-user-owned" : "the API-key file must be private (0600 or 0400)");
     expect(messages[1]).toContain("doesn't exist");
     expect(messages[2]).toContain("is empty");
     expect(messages[3]).toContain("isn't a regular file");
-    expect(messages[4]).toContain(`no login named personal is saved in ${home} (rig auth list --codex-home ${home} lists them)`);
+    expect(messages[4]).toContain(`no login named personal is saved in ${home} (rig auth list --codex-home ${shellWord(home)} lists them)`);
     expect(messages[5]).toContain("doesn't exist");
     // The switch only copies a 0600 saved login (rig auth switch), so a looser one is refused here too.
-    expect(messages[6]).toContain(`the saved login ${path.join(home, "auth-profiles", "open.json")} must be private (0600), and it is 0644`);
+    expect(messages[6]).toContain(process.platform === "win32" ? "owner-only Windows access could not be verified" : `the saved login ${path.join(home, "auth-profiles", "open.json")} must be private (0600), and it is 0644`);
     expect(rows().n).toBe(0);
     expect(JSON.stringify(refusals)).not.toContain(CONTENT);
   });
@@ -93,7 +99,7 @@ describe("provider account references", () => {
   it("adds a subscription token file whatever its mode, as rig provider switch --token-file does, and warns when it's loose", () => {
     const loose = repo.add({ provider: "claude", label: "open", tokenFile: file("open", 0o644) });
     expect(loose).toMatchObject({ ok: true, account: { label: "open", kind: "claude_token_file" } });
-    expect(loose.ok && loose.warnings).toEqual([`the token file ${path.join(dir, "open")} can be read by group or others (mode 0644); 0600 or 0400 is recommended`]);
+    expect(loose.ok && loose.warnings).toEqual([process.platform === "win32" ? `owner-only Windows access could not be verified for the token file ${path.join(dir, "open")}` : `the token file ${path.join(dir, "open")} can be read by group or others (mode 0644); 0600 or 0400 is recommended`]);
     const tight = repo.add({ provider: "claude", label: "tight", tokenFile: file("tight", 0o600) });
     expect(tight).toMatchObject({ ok: true });
     expect(tight).not.toHaveProperty("warnings");
