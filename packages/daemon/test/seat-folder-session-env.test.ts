@@ -126,7 +126,7 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
     });
     /** A new pane someone opens in the seat's session. */
     const newPane = () => recorded("split", (command) => tmux(["split-window", "-d", "-t", `=${session}:`, command]));
-    return { db, rigRepo, node, session, pane, tmuxAdapter, launcher, rigId: rig.id, handover, restartInPlace, newPane, graceful };
+    return { db, rigRepo, sessionRegistry, node, session, pane, tmuxAdapter, launcher, rigId: rig.id, handover, restartInPlace, newPane, graceful };
   }
 
   it.runIf(available)("spec 4: a Codex restart in place after a handover into B sees B as its project dir and launch dir", async () => {
@@ -242,6 +242,23 @@ describe.skipIf(process.platform === "win32")("seat-folder variables in the tmux
     failWriteThenRespawn(seat);
     const relaunched = await seat.launcher.launchNode(seat.rigId, "dev.impl", { sessionName: seat.session, keepPane: seat.pane, pluginPaths: [vendored] });
     expect(relaunched).toMatchObject({ ok: false, code: "pane_not_respawned",
+      warnings: [expect.stringContaining(`Could not update ${SEAT_PROJECT_DIR_ENV}`)] });
+  }, 60_000);
+
+  it.runIf(available)("a kept-pane launch whose registration fails after a failed session update still names the update", async () => {
+    const a = seatFolder("kept register A"), b = seatFolder("kept register B");
+    const seat = await codexSeat(a);
+    await seat.graceful();
+    expect(seat.rigRepo.setNodeCwd(seat.node.id, b, a)).toBe(true);
+    const real = seat.tmuxAdapter.setSessionEnv.bind(seat.tmuxAdapter);
+    vi.spyOn(seat.tmuxAdapter, "setSessionEnv").mockImplementation(async (session, name, value) => {
+      if (name === SEAT_PROJECT_DIR_ENV) throw new Error("fixture write failed");
+      return real(session, name, value);
+    });
+    // The shell starts; the registration after it fails.
+    vi.spyOn(seat.sessionRegistry, "registerSession").mockImplementation(() => { throw new Error("fixture registration failed"); });
+    const relaunched = await seat.launcher.launchNode(seat.rigId, "dev.impl", { sessionName: seat.session, keepPane: seat.pane, pluginPaths: [vendored] });
+    expect(relaunched).toMatchObject({ ok: false, code: "db_error", message: "fixture registration failed",
       warnings: [expect.stringContaining(`Could not update ${SEAT_PROJECT_DIR_ENV}`)] });
   }, 60_000);
 });

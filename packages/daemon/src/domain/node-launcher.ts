@@ -32,7 +32,7 @@ export type LaunchResult =
   | { ok: false; code: string; message: string;
     /** #3253: a refused launch's limit problem (`process_limits_*`), and whether a retry may succeed. */
     retryable?: boolean; processLimits?: import("../adapters/tmux.js").SeatProcessLimitsProblem;
-    /** #3870: a kept-pane takeover's failed session update, when its shell then couldn't start. */
+    /** #3870: a kept-pane takeover's failed session update, when the launch then fails (its shell, a race, or registration). */
     warnings?: string[] };
 
 interface LaunchOpts {
@@ -288,7 +288,7 @@ export class NodeLauncher {
     // proved after this await, so leave it for reconciliation rather than
     // killing a same-name replacement.
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection." };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
     }
     // The kept pane's process has ended in place and a bare shell runs there; nothing has launched into it yet.
     if (opts?.keepPane) coreCopyNotes.push(...retireCoreCopies());
@@ -315,7 +315,7 @@ export class NodeLauncher {
     // that same transaction rather than carrying an unexplained NULL forward.
     const paneObservation = opts?.keepPane ? { ok: true as const, pane: opts.keepPane } : await observeSolePane(this.tmuxAdapter, sessionName);
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection." };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
     }
 
     // 3a2. OPR.0.4.6.02 S1 — apply the daemon's tmux option defaults to the
@@ -350,7 +350,7 @@ export class NodeLauncher {
 
     // 4. DB transaction: session + binding + event (atomic)
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection." };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
     }
     let persistedEvent: PersistedEvent;
     let createdSessionId: string | null = null;
@@ -389,7 +389,7 @@ export class NodeLauncher {
         });
       });
       const event = txn();
-      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection." };
+      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
       persistedEvent = event;
     } catch (err) {
       // DB failed — best-effort tmux cleanup
@@ -400,6 +400,8 @@ export class NodeLauncher {
         ok: false,
         code: "db_error",
         message: err instanceof Error ? err.message : String(err),
+        // #3870: a kept pane stays, so its takeover's warnings still describe it; a created session was just removed.
+        ...(opts?.keepPane ? failedLaunchWarnings(tmuxResult) : {}),
       };
     }
 
@@ -494,7 +496,8 @@ export class NodeLauncher {
   }
 }
 
-/** #3870: a failed kept-pane takeover's warnings. Reads the field without `in`, so a result that isn't an object can't throw. */
+/** #3870: the terminal step's warnings (a kept-pane takeover's folder warning) for a launch that then fails. Reads the field
+ *  without `in`, so a result that isn't an object can't throw. */
 function failedLaunchWarnings(result: unknown): { warnings?: string[] } {
   const warnings = (result as { warnings?: unknown } | null | undefined)?.warnings;
   return Array.isArray(warnings) && warnings.length ? { warnings } : {};
