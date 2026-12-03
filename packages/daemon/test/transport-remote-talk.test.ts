@@ -245,3 +245,39 @@ it("an ordinary typed send without a submission field keeps the CLI's success se
   expect(await send({ session: "dev-impl@lab", text: "hello", host: "box2" })).toMatchObject({
     status: 200, data: { ok: true, outcome: "delivered", remote } });
 });
+
+it.each([undefined, false])("a lost attempted write remains unconfirmed, even without sent: %s", async (sent) => {
+  const remote = { ok: false, outcome: "failed", inputPhase: "attempted", reason: "guard_target_changed",
+    ...(sent === undefined ? {} : { sent }), error: "A text write was issued, but its result was lost." };
+  answer = async () => json(409, remote);
+  expect(await send({ session: "dev-impl@lab", text: "hello", host: "box2" })).toMatchObject({
+    status: 202, data: { outcome: "unconfirmed", inputPhase: "attempted", remoteStatus: 409, remote } });
+});
+
+it.each([[401, "send"], [403, "send"], [401, "capture"], [403, "capture"]] as const)(
+"a received auth status survives a response-body read error: %s %s", async (status, route) => {
+  answer = async () => new Response(new ReadableStream({ start(controller) { controller.error(new Error("body read failed")); } }), { status });
+  const out = route === "send" ? await send({ session: "dev-impl@lab", text: "hello", host: "box2" })
+    : await capture({ session: "dev-impl@lab", host: "box2" });
+  expect(out).toMatchObject({ status: 502, data: { outcome: "auth-failed", remoteStatus: status } });
+});
+
+it.each([[401, "send"], [403, "send"], [401, "capture"], [403, "capture"]] as const)(
+"a received auth status survives a response-body timeout: %s %s", async (status, route) => {
+  vi.useFakeTimers();
+  let received!: () => void;
+  const headers = new Promise<void>(resolve => { received = resolve; });
+  let finishBody: (() => void) | undefined;
+  answer = async () => {
+    const stream = new ReadableStream({ start(controller) { finishBody = () => controller.close(); } });
+    received();
+    return new Response(stream, { status });
+  };
+  try {
+    const pending = route === "send" ? send({ session: "dev-impl@lab", text: "hello", host: "box2" })
+      : capture({ session: "dev-impl@lab", host: "box2" });
+    await headers;
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(await pending).toMatchObject({ status: 502, data: { outcome: "auth-failed", remoteStatus: status } });
+  } finally { finishBody?.(); vi.useRealTimers(); }
+});

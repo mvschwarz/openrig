@@ -108,6 +108,12 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
   // Admission is not submission. Keep the native channel's unknown/erased reconciliation honest, as the CLI does.
   const nativeUnknown = native && (native.reconciliation || native.erasedAt || native.result?.submissionUnknown
     || (native.stage !== "submitted" && native.stage !== "completed"));
+  // A received auth status is decisive even when its body could not be read or parsed.
+  if (!res.ok && (res.status === 401 || res.status === 403)) {
+    const detail = res.kind === "http" ? res.detail : "";
+    return { status: 502, body: { ok: false, ...base, outcome: "auth-failed", remoteStatus: res.status,
+      remote: payload ?? null, error: detail || `HTTP ${res.status}` } };
+  }
   if (res.ok) {
     if (!remote || typeof remote.ok !== "boolean" || nativeUnknown || remote.outcome === "unconfirmed"
       || (native && typeof remote.outcome !== "string" && remote.ok && remote.sent !== true)) {
@@ -117,13 +123,13 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
     return { status: 200, body: { ok: remote.ok, ...base, outcome, remote } };
   }
   if (res.kind === "http") {
-    const auth = res.status === 401 || res.status === 403;
     const noInput = remote?.sent === false && remote.inputPhase === "not_reached";
-    const written = remote?.sent === true || remote?.inputPhase === "written" || remote?.inputPhase === "submitted";
-    if (!auth && (nativeUnknown || remote?.outcome === "unconfirmed" || written || (!noInput && res.status! >= 500))) {
+    const inputIssued = remote?.sent === true || remote?.inputPhase === "attempted"
+      || remote?.inputPhase === "written" || remote?.inputPhase === "submitted";
+    if (nativeUnknown || remote?.outcome === "unconfirmed" || inputIssued || (!noInput && res.status! >= 500)) {
       return unconfirmed(res.detail, payload, res.status);
     }
-    return { status: 502, body: { ok: false, ...base, outcome: auth ? "auth-failed" : "refused", remoteStatus: res.status,
+    return { status: 502, body: { ok: false, ...base, outcome: "refused", remoteStatus: res.status,
       remote: res.payload ?? null, error: res.detail || `HTTP ${res.status}` } };
   }
   if (res.kind === "bearer") return { status: 502, body: { ok: false, ...base, outcome: "auth-failed", error: res.detail } };
@@ -145,9 +151,14 @@ export async function captureRemoteSeat(host: string, body: Record<string, unkno
     fetchImpl: deps.fetchImpl, env: deps.env, readFile: deps.readFile,
   });
   if (res.ok) return { status: 200, body: { ...(res.payload && typeof res.payload === "object" ? res.payload as Record<string, unknown> : {}), host } };
+  // Capture uses the same status truth as send, including an unreadable error body.
+  if (res.status === 401 || res.status === 403) {
+    return { status: 502, body: { ok: false, host, outcome: "auth-failed", remoteStatus: res.status,
+      remote: res.kind === "http" ? res.payload ?? null : null,
+      error: (res.kind === "http" ? res.detail : "") || `HTTP ${res.status}` } };
+  }
   if (res.kind === "http") {
-    const auth = res.status === 401 || res.status === 403;
-    return { status: 502, body: { ok: false, host, outcome: auth ? "auth-failed" : "refused", remoteStatus: res.status, remote: res.payload ?? null,
+    return { status: 502, body: { ok: false, host, outcome: "refused", remoteStatus: res.status, remote: res.payload ?? null,
       error: res.detail || `HTTP ${res.status}` } };
   }
   return { status: 502, body: { ok: false, host, outcome: res.kind === "bearer" ? "auth-failed" : "unavailable",
