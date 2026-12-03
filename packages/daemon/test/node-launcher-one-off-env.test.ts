@@ -139,9 +139,11 @@ describe("NodeLauncher: a one-off --env stays with the first pane", () => {
     });
   }
 
-  it("a database failure that removes the new session leaves out its one-off warning but keeps the folder note", async () => {
+  it.each(["removed", "guard_target_unknown", "seat_target_unproven"] as const)("a database failure preserves the relevant warnings when cleanup returns %s", async (cleanup) => {
     const { rig } = seed();
-    failOn = (call) => call.startsWith("set SHARED=");
+    killSession.mockResolvedValue(cleanup === "removed"
+      ? { ok: true }
+      : { ok: false, code: cleanup, message: "Session left running" });
     const sessionRegistry = new SessionRegistry(db);
     vi.spyOn(sessionRegistry, "registerSession").mockImplementation(() => { throw new Error("disk full"); });
     const tmux = {
@@ -155,8 +157,14 @@ describe("NodeLauncher: a one-off --env stays with the first pane", () => {
       createFolder: () => { throw new Error("read-only"); },
     }).launchNode(rig.id, "dev1-impl", { env: { SHARED: "one-off-secret" }, cwd: "/work/dev1", createCwd: true });
     expect(result).toMatchObject({ ok: false, code: "db_error" });
-    expect(killSession).toHaveBeenCalled();
-    expect(result.warnings).toEqual([expect.stringContaining("working directory /work/dev1 couldn't be created")]);
+    expect(killSession).toHaveBeenCalledExactlyOnceWith("r01-dev1-impl");
+    expect(result.warnings).toEqual([
+      expect.stringContaining("working directory /work/dev1 couldn't be created"),
+      ...(cleanup === "removed" ? [] : [expect.stringContaining("--env setting SHARED")]),
+    ]);
+    expect(result.warnings?.join("\n")).not.toContain("one-off-secret");
+    expect(sessionRegistry.getSessionsForRig(rig.id)).toHaveLength(0);
+    expect(rigRepo.getRig(rig.id)!.nodes[0]!.binding).toBeNull();
   });
 
   it("a selection change before terminal creation reports the folder note without creating a session", async () => {

@@ -401,14 +401,14 @@ export class NodeLauncher {
       // DB failed — best-effort tmux cleanup
       // Only a session this launch created is removed. A kept pane is the person's own, with its scrollback, so it's left
       // for recovery.
-      if (!opts?.keepPane) await this.tmuxAdapter.killSession(sessionName);
+      const sessionRemoved = !opts?.keepPane && (await this.tmuxAdapter.killSession(sessionName)).ok;
       return {
         ok: false,
         code: "db_error",
         message: err instanceof Error ? err.message : String(err),
-        // #3870: a kept pane stays, so its takeover's warnings still describe it; a created session was just removed, so
-        // only the warnings that don't describe it remain (#4372).
-        ...failedLaunchWarnings({ warnings: opts?.keepPane ? launchWarnings : [...coreCopyNotes, ...cwdNotes, ...transcriptNotes] }),
+        // #3870: a kept pane stays, and a new session may survive failed cleanup. Only confirmed removal makes its
+        // session-specific warnings irrelevant (#4372).
+        ...failedLaunchWarnings({ warnings: sessionRemoved ? [...coreCopyNotes, ...cwdNotes, ...transcriptNotes] : launchWarnings }),
       };
     }
 
