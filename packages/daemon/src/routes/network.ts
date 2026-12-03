@@ -82,7 +82,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     try {
       const result = await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace });
       // A new or replaced enrollment gets the fleet inventory soon, not at the next refresh.
-      (c.get("fleetInventory" as never) as { kick(): void } | undefined)?.kick();
+      (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(result.id);
       return c.json(result, 201);
     } catch (error) { return refused(c, error); }
   });

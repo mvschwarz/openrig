@@ -1,10 +1,10 @@
 // The fleet inventory export: this daemon's registered machines, their rigs and their seats, sent as one whole snapshot
 // to each account installation it's enrolled at, so the account page shows them with honest freshness and coverage.
-// It's display metadata only. It never lists a participant, enrolls a seat or changes allowance, and it runs whether or
-// not any seat is a participant. The wire is schema 1, `PUT /api/connector/inventory`, agreed between Core and the
+// It's display metadata only. It never lists a participant or enrolls a seat, and it runs whether or not any
+// seat is a participant. The wire is schema 1, `PUT /api/connector/inventory`, agreed between Core and the
 // account: per origin, a list counts only when it was read whole, and a machine that couldn't be read is always listed,
 // so it's never taken for one that was removed.
-import { existsSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { getSelfHostId, resolvesToLocalHost } from "../hosts/fanout-contract.js";
 import { defaultHostRegistryPath, loadHostRegistry, type HostRegistryLoadResult, type HttpHostEntry } from "../hosts/hosts-registry-reader.js";
 import { remoteJsonRequest } from "../hosts/remote-daemon-http.js";
@@ -77,7 +77,10 @@ const text = (value: unknown): string | null => (typeof value === "string" ? val
 /** The registration list the inventory reports against. No hosts.yaml is a daemon with no registered hosts, an honest
  *  empty list. A file that's there but can't be read or parsed is unreadable: then nothing is sent. */
 export function loadInventoryRegistry(path: string = defaultHostRegistryPath()): HostRegistryLoadResult {
-  if (!existsSync(path)) return { ok: true, registry: { hosts: [], pullReceivers: [] } };
+  try { lstatSync(path); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, registry: { hosts: [], pullReceivers: [] } };
+    // Existing configuration that cannot be reached is unreadable, never an authoritative empty registration list.
+  }
   return loadHostRegistry(path);
 }
 
@@ -111,10 +114,25 @@ function seatOf(row: unknown, participants?: Map<string, { network: string; name
 
 /** One origin's rigs and seats through `get`, which reads that daemon's routes. `complete` only when the rig list and
  *  every rig's seats were read whole in time; a partial origin carries no rigs, since only a whole list counts. */
-async function readOrigin(get: (path: string) => Promise<DaemonReply>, budgetMs: number,
-  participants?: Map<string, { network: string; name: string }>): Promise<Pick<InventoryOrigin, "read" | "complete" | "why" | "rigs"> & { hostSelfId: string | null }> {
+async function readOrigin(get: (path: string, remainingMs: number) => Promise<DaemonReply>, budgetMs: number,
+  participants?: Map<string, { network: string; name: string }>, remoteTransport = false): Promise<Pick<InventoryOrigin, "read" | "complete" | "why" | "rigs"> & { hostSelfId: string | null }> {
   const until = Date.now() + budgetMs;
-  const summary = await get("/api/rigs/summary");
+  const expired = (): DaemonReply => remoteTransport ? { ok: false, read: "unreachable" } : { ok: true, status: 408, body: null };
+  const read = async (path: string): Promise<DaemonReply> => {
+    const left = until - Date.now();
+    if (left <= 0) return expired();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const reply = await Promise.race([get(path, left), new Promise<DaemonReply>((resolve) => {
+        timer = setTimeout(() => resolve(expired()), left);
+      })]);
+      // A late successful transport is still partial; it cannot make this origin authoritative.
+      return reply.ok && Date.now() >= until ? { ok: true, status: 408, body: null } : reply;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  const summary = await read("/api/rigs/summary");
   if (!summary.ok) return { read: summary.read, complete: false, why: summary.read === "auth-failed" ? "auth_failed" : "unreachable", hostSelfId: null };
   const list = summary.status === 200 && Array.isArray(summary.body) ? summary.body : null;
   if (!list) return { read: "ok", complete: false, why: "partial_read", hostSelfId: null };
@@ -124,7 +142,7 @@ async function readOrigin(get: (path: string) => Promise<DaemonReply>, budgetMs:
   for (const entry of list) {
     const rig = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
     if (!rig || typeof rig.id !== "string" || Date.now() >= until) { complete = false; break; }
-    const nodes = await get(`/api/rigs/${encodeURIComponent(rig.id)}/nodes`);
+    const nodes = await read(`/api/rigs/${encodeURIComponent(rig.id)}/nodes`);
     if (!nodes.ok || nodes.status !== 200 || !Array.isArray(nodes.body)) { complete = false; break; }
     const seats: InventorySeat[] = [];
     for (const row of nodes.body) {
@@ -140,9 +158,9 @@ async function readOrigin(get: (path: string) => Promise<DaemonReply>, budgetMs:
 }
 
 /** A registered http daemon's route, through the shared daemon-to-daemon transport the read-through uses. */
-function remoteGet(host: HttpHostEntry, deps: FleetInventoryReadDeps): (path: string) => Promise<DaemonReply> {
-  return async (path) => {
-    const res = await remoteJsonRequest(host, path, { method: "GET", timeoutMs: deps.timeoutMs ?? READ_TIMEOUT_MS,
+function remoteGet(host: HttpHostEntry, deps: FleetInventoryReadDeps): (path: string, remainingMs: number) => Promise<DaemonReply> {
+  return async (path, remainingMs) => {
+    const res = await remoteJsonRequest(host, path, { method: "GET", timeoutMs: Math.min(deps.timeoutMs ?? READ_TIMEOUT_MS, remainingMs),
       fetchImpl: deps.fetchImpl, env: deps.env, readFile: deps.readFile });
     if (res.ok) return { ok: true, status: res.status, body: res.payload };
     if (res.kind === "bearer" || (res.kind === "http" && (res.status === 401 || res.status === 403))) return { ok: false, read: "auth-failed" };
@@ -156,14 +174,14 @@ function withinCaps(snapshot: InventorySnapshot): { snapshot: InventorySnapshot;
   const seatsOf = (origins: InventoryOrigin[]) => origins.reduce((n, o) => n + (o.rigs ?? []).reduce((m, r) => m + r.seats.length, 0), 0);
   const size = (s: InventorySnapshot) => Buffer.byteLength(JSON.stringify(s));
   const origins = [...snapshot.origins];
-  let current = { ...snapshot, origins };
+  const withCoverage = () => ({ ...snapshot, origins, coverage: { ...snapshot.coverage, complete: origins.filter((o) => o.complete).length } });
+  let current = withCoverage();
   for (let i = origins.length - 1; i >= 0 && (seatsOf(origins) > INVENTORY_CAPS.seats || size(current) > INVENTORY_CAPS.bytes); i--) {
     const o = origins[i]!;
     if (!o.rigs) continue;
     origins[i] = { origin: o.origin, registration: o.registration, name: o.name, via: o.via, read: o.read, complete: false, why: "over_cap", observedAt: o.observedAt };
-    current = { ...snapshot, origins };
+    current = withCoverage();
   }
-  current = { ...current, coverage: { ...current.coverage, complete: origins.filter((o) => o.complete).length } };
   return { snapshot: current, seats: seatsOf(origins), bytes: size(current) };
 }
 
@@ -202,7 +220,7 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
       if (host.transport !== "http") {
         return { ...base, read: "unsupported-transport", complete: false, why: "unsupported_transport", observedAt: now() };
       }
-      const found = await readOrigin(remoteGet(host, deps), budget);
+      const found = await readOrigin(remoteGet(host, deps), budget, undefined, true);
       return { ...base, origin: host.hostId ?? found.hostSelfId, read: found.read, complete: found.complete, why: found.why,
         observedAt: now(), ...(found.rigs ? { rigs: found.rigs } : {}) };
     });
@@ -287,7 +305,7 @@ export class FleetInventoryExporter {
   /** The timer runs (`start`) until `stop`; a round can also be run directly, and only a stop ends its sends early. */
   private started = false;
   private stopRequested = false;
-  private kicked = false;
+  private readonly kicked = new Set<string>();
   private lastRound: FleetInventoryStatus["lastRound"] = null;
   private readonly due = new Map<string, Due>();
 
@@ -307,10 +325,10 @@ export class FleetInventoryExporter {
     await this.inFlight;
   }
 
-  /** Send soon to every installation not stopped, as after an enroll. */
-  kick(): void {
-    this.kicked = true;
-    if (this.started) { if (this.timer) clearTimeout(this.timer); this.schedule(0); }
+  /** Check due enrollments soon, preserving retry delays. An accepted enrollment may resume its own stopped entry. */
+  kick(installation?: string): void {
+    if (installation) this.kicked.add(installation);
+    if (this.started) this.schedule(0);
   }
 
   /** One round: a snapshot, sent to each installation that's due. Exposed for tests and the first send after enroll. */
@@ -320,12 +338,15 @@ export class FleetInventoryExporter {
       const at = this.now();
       const installations = this.deps.installations.list();
       for (const id of [...this.due.keys()]) if (!installations.some((i) => i.id === id)) this.due.delete(id);
-      const kicked = this.kicked;
-      this.kicked = false;
+      // Consume successful enrollment notifications after any older in-flight send has settled.
+      for (const id of this.kicked) {
+        if (this.due.get(id)?.state.state === "stopped") this.due.delete(id);
+      }
+      this.kicked.clear();
       const due = installations.filter((installation) => {
         const entry = this.entry(installation);
         if (entry.state.state === "stopped") return false;
-        return kicked || entry.nextAt <= at.getTime();
+        return entry.nextAt <= at.getTime();
       });
       if (due.length === 0) return;
       const built = await buildFleetInventory(this.deps);
@@ -351,18 +372,20 @@ export class FleetInventoryExporter {
   }
 
   private async send(installation: NetworkInstallation, snapshot: InventorySnapshot, sent: NonNullable<InventoryInstallationStatus["sent"]>): Promise<void> {
-    const at = this.now();
+    const sentAt = this.now().toISOString();
     const refreshMs = this.refreshMs(installation);
     let answer: { status: number; body: unknown; retryAfterSeconds: number | null };
     try {
       answer = await this.deps.installations.putInventory(installation, snapshot);
     } catch (error) {
+      const at = this.now();
       const code = error instanceof NetworkBindingError ? error.code : "local_error";
-      this.settle(installation, at, { state: "unavailable", reason: code, lastSentAt: at.toISOString(), sent }, refreshMs);
+      this.settle(installation, at, { state: "unavailable", reason: code, lastSentAt: sentAt, sent }, refreshMs);
       this.deps.log?.(`fleet inventory: ${installation.id} not delivered (${code})`);
       return;
     }
-    const base = { lastSentAt: at.toISOString(), sent };
+    const at = this.now();
+    const base = { lastSentAt: sentAt, sent };
     const ack = answer.status === 200 ? ackOf(answer.body) : null;
     if (ack) {
       const refreshSeconds = Math.max(REFRESH_FLOOR_SECONDS, ack.refreshSeconds);
@@ -422,7 +445,9 @@ export class FleetInventoryExporter {
 
   private schedule(ms: number): void {
     if (!this.started) return;
+    if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
+      this.timer = null;
       void this.round().catch((error) => this.deps.log?.(`fleet inventory round failed: ${(error as Error).message}`))
         .finally(() => this.schedule(this.opts.tickMs ?? TICK_MS));
     }, ms);

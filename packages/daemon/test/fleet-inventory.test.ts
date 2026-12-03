@@ -1,14 +1,14 @@
 // The fleet inventory export (schema 1): this daemon and its registered machines, read through their own routes and sent
 // whole to each enrolled account installation, with the account answering the way its connector route does.
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, renameSync, chmodSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
-import { NetworkBindingStore, type NetworkBinding } from "../src/domain/network/network-bindings.js";
-import { NetworkInstallationStore, type AccountFetch } from "../src/domain/network/network-installations.js";
+import { NetworkBindingStore, writePrivateToken, type NetworkBinding } from "../src/domain/network/network-bindings.js";
+import { NetworkInstallationStore, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import {
   buildFleetInventory, FleetInventoryExporter, INVENTORY_CAPS, loadInventoryRegistry,
   type FleetInventoryReadDeps, type InventorySnapshot,
@@ -34,7 +34,7 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "openrig-fleet-inventory-"));
   clock = Date.parse("2026-12-03T19:00:00.000Z");
 });
-afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); db.close(); rmSync(home, { recursive: true, force: true }); });
 
 /** A seat row as `/api/rigs/:rigId/nodes` serves it, with the fields the account never gets beside the ones it does. */
 function nodeRow(rig: string, i: number, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -335,19 +335,19 @@ it("reads this daemon through its own routes in process: the real app's rig summ
 
 it("the network routes: status carries the export's view, and an enroll asks for a send soon", async () => {
   const account = new Account();
-  let kicks = 0;
+  const kicks: string[] = [];
   const view = { running: true, lastRound: null, installations: [] };
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("rigRepo" as never, new RigRepository(db) as never);
-    c.set("fleetInventory" as never, { status: () => view, kick: () => { kicks++; } } as never);
+    c.set("fleetInventory" as never, { status: () => view, kick: (id: string) => { kicks.push(id); } } as never);
     await next();
   });
   app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000 }));
   const enroll = await app.request("/api/network/installations", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ code: "ec1.good", site: "https://account.example" }) });
   expect(enroll.status).toBe(201);
-  expect(kicks).toBe(1);
+  expect(kicks).toEqual([(await enroll.json() as { id: string }).id]);
   expect(((await (await app.request("/api/network/bindings")).json()) as { inventory: unknown }).inventory).toEqual(view);
 });
 
@@ -370,7 +370,7 @@ it("measures the snapshot on a realistic fleet: 48 and 1,000 seats", async () =>
       rigs.push({ id: `01M3E3V511X3WG2A8D9GXEJT${String(r).padStart(2, "0")}`, name: `rig-${r}`,
         nodes: Array.from({ length: Math.min(12, seats - r * 12) }, (_, i) => nodeRow(`01M3E3V511X3WG2A8D9GXEJT${String(r).padStart(2, "0")}`, i, {
           nodeId: `01M3E3V513RN8Z45GBB0MT${String(r).padStart(2, "0")}${String(i).padStart(2, "0")}`, logicalId: `dev${r}.impl${i}`,
-          canonicalSessionName: `dev${r}-impl${i}@v-openrig-build` })) });
+          canonicalSessionName: `dev${r}-impl${i}@example-project` })) });
     }
     return rigs;
   };
@@ -383,4 +383,191 @@ it("measures the snapshot on a realistic fleet: 48 and 1,000 seats", async () =>
   }
   console.log(`fleet inventory size: ${JSON.stringify(sizes)}`);
   expect(sizes[1000]!.bytes).toBeLessThanOrEqual(INVENTORY_CAPS.bytes);
+});
+
+
+function latch() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+for (const kind of ["unreadable parent", "dangling registry link"]) {
+  // Root can read chmod-0 directories; this physical permission case needs an unprivileged Unix process.
+  const privileged = (process.getuid?.() ?? 0) === 0;
+  it.skipIf(kind === "unreadable parent" && privileged)(`registry classification preserves unavailable data: ${kind}`, () => {
+    const dir = join(home, "registry");
+    mkdirSync(dir);
+    const file = join(dir, "hosts.yaml");
+    if (kind === "dangling registry link") symlinkSync(join(home, "absent-target"), file);
+    else { writeFileSync(file, "hosts: []"); chmodSync(dir, 0); }
+    let result;
+    try { result = loadInventoryRegistry(file); }
+    finally { chmodSync(dir, 0o700); }
+    expect(result.ok).toBe(false);
+  });
+}
+
+it("a stalled local inventory read finishes as partial within its origin budget", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(clock));
+  const finish = latch();
+  const pending = buildFleetInventory(readDeps({
+    originBudgetMs: 50,
+    readLocal: async () => { await finish.promise; return { status: 200, body: [] }; },
+  }));
+  await vi.advanceTimersByTimeAsync(51);
+  const observed = await Promise.race([pending, Promise.resolve(null)]);
+  finish.release();
+  await pending;
+  expect(observed).not.toBeNull();
+  if (!observed?.ok) throw new Error("snapshot not built");
+  expect(observed.snapshot.origins[0]).toMatchObject({ read: "ok", complete: false, why: "partial_read" });
+});
+
+it("a final seat read that finishes after its origin budget is never authoritative", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(clock));
+  const built = await buildFleetInventory(readDeps({
+    originBudgetMs: 50,
+    readLocal: async (path) => {
+      if (path === "/api/rigs/summary") return { status: 200, body: [{ id: "r", name: "r" }] };
+      await vi.advanceTimersByTimeAsync(51);
+      return { status: 200, body: [nodeRow("r", 1)] };
+    },
+  }));
+  if (!built.ok) throw new Error("snapshot not built");
+  expect(built.snapshot.origins[0]).toMatchObject({ read: "ok", complete: false, why: "partial_read" });
+  expect(built.snapshot.origins[0]).not.toHaveProperty("rigs");
+});
+
+it("an enrollment wake preserves another installation's required retry delay", async () => {
+  const account = new Account();
+  const { exp, store, installation } = await exporter(account);
+  account.answer = () => ({ status: 429, json: { reason: "too_soon" }, retryAfter: "120" });
+  await exp.round();
+  const nextAt = exp.status().installations.find((s) => s.installation === installation.id)!.nextAt;
+  await store.enroll(new NetworkBindingStore(db, home), { code: "other", site: "https://second.example" });
+  account.answer = () => ({ status: 200, json: ACK });
+  exp.kick();
+  await exp.round();
+  expect(exp.status().installations.find((s) => s.installation === installation.id)).toMatchObject({ state: "throttled", nextAt });
+  expect(account.puts).toHaveLength(2);
+});
+
+it("retry delays and accepted times start when the account answers", async () => {
+  const account = new Account();
+  const { exp } = await exporter(account);
+  const startedAt = new Date(clock).toISOString();
+  account.answer = () => { clock += 20_000; return { status: 429, json: { reason: "too_soon" }, retryAfter: "120" }; };
+  await exp.round();
+  expect(exp.status().installations[0]).toMatchObject({
+    state: "throttled", lastSentAt: startedAt, nextAt: new Date(clock + 120_000).toISOString(),
+  });
+  clock += 120_000;
+  account.answer = () => { clock += 20_000; return { status: 200, json: ACK }; };
+  await exp.round();
+  expect(exp.status().installations[0]).toMatchObject({
+    state: "accepted", lastAcceptedAt: new Date(clock).toISOString(), nextAt: new Date(clock + 300_000).toISOString(),
+  });
+});
+
+it("the byte cap includes the final coverage count", async () => {
+  const all = Array.from({ length: 10 }, (_, r) => ({
+    id: "r" + r, name: "rig-" + r, nodes: Array.from({ length: 100 }, (_, i) => nodeRow("r" + r, i)),
+  }));
+  const read = readDeps({
+    readLocal: routes([all[0]!]),
+    fetchImpl: remote(Object.fromEntries(all.slice(1).map((rig, i) => ["http://box" + i + ".test", routes([rig])]))),
+    loadRegistry: () => registry({ hosts: all.slice(1).map((_, i) => ({ id: "box" + i, hostId: "host-box" + i, transport: "http", url: "http://box" + i + ".test" })) }),
+  });
+  const first = await buildFleetInventory(read);
+  if (!first.ok) throw new Error("snapshot not built");
+  let extra = INVENTORY_CAPS.bytes + 1 - first.bytes;
+  expect(extra).toBeGreaterThan(0);
+  for (const rig of all) for (const row of rig.nodes) {
+    const n = Math.min(extra, 80);
+    row.canonicalSessionName = String(row.canonicalSessionName) + "x".repeat(n);
+    extra -= n;
+  }
+  expect(extra).toBe(0);
+  const built = await buildFleetInventory(read);
+  if (!built.ok) throw new Error("snapshot not built");
+  expect(built.bytes).toBeLessThanOrEqual(INVENTORY_CAPS.bytes);
+  expect(built.snapshot.origins.at(-1)).toMatchObject({ read: "ok", complete: false, why: "over_cap" });
+});
+
+it("an enrollment wake during a send leaves one timer and stop clears it", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(clock));
+  const account = new Account();
+  const { installation } = await enrolled(account);
+  const started = latch(), finish = latch();
+  const exp = new FleetInventoryExporter({
+    ...readDeps(),
+    installations: {
+      list: () => [installation],
+      putInventory: async () => { started.release(); await finish.promise; return { status: 200, body: ACK, retryAfterSeconds: null }; },
+    },
+  }, { startDelayMs: 10, tickMs: 1000 });
+  exp.start();
+  await vi.advanceTimersByTimeAsync(10);
+  await started.promise;
+  exp.kick();
+  await vi.advanceTimersByTimeAsync(0);
+  finish.release();
+  await vi.advanceTimersByTimeAsync(0);
+  const timers = vi.getTimerCount();
+  await exp.stop();
+  const remaining = vi.getTimerCount();
+  expect(timers).toBe(1);
+  expect(remaining).toBe(0);
+});
+
+
+it.each([false, true])("an accepted key recovery resumes its own stopped inventory (earlier send pending: %s)", async (pendingSend) => {
+  const account = new Account();
+  const entered = latch(), finish = latch();
+  if (pendingSend) {
+    const original = account.fetch;
+    Object.defineProperty(account, "fetch", { value: async (url: string, init: Parameters<AccountFetch>[1]) => {
+      const answer = await original(url, init);
+      if (new URL(url).pathname === "/api/connector/inventory" && init.headers.Authorization !== "Bearer " + KEY) {
+        entered.release();
+        await finish.promise;
+      }
+      return answer;
+    } });
+  }
+  const { exp, installation } = await exporter(account);
+  // No identities delivery has occurred: the same-code retry may renew this same account installation.
+  const keyFile = networkInstallationKeyFile(home, installation.id);
+  renameSync(keyFile, keyFile + ".fixture-before");
+  writePrivateToken(keyFile, "stale-test-key");
+  account.answer = () => account.puts.at(-1)?.auth === "Bearer " + KEY
+    ? { status: 200, json: ACK } : { status: 401, json: { reason: "not_enrolled" } };
+  const earlier = exp.round();
+  if (pendingSend) await entered.promise;
+  else await earlier;
+
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("rigRepo" as never, new RigRepository(db) as never);
+    c.set("fleetInventory" as never, exp as never);
+    await next();
+  });
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => SELF, accountTimeoutMs: 1000 }));
+  const response = await app.request("/api/network/installations", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code: "ec1.good", site: "https://account.example", replace: true }),
+  });
+  // This returns before the earlier slow inventory answer: native enrollment never waits on the exporter.
+  expect(response.status).toBe(201);
+  const renewed = await response.json() as { id: string; installationId: string };
+  expect(renewed).toMatchObject({ id: installation.id, installationId: installation.installationId });
+  finish.release();
+  await earlier;
+  await exp.round();
+  expect(exp.status().installations[0]).toMatchObject({ state: "accepted" });
+  expect(account.puts).toHaveLength(2);
 });
