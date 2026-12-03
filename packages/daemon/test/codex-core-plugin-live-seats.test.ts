@@ -6,6 +6,7 @@ import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 // in, the older one out); tmux and the process table are fixtures. The daemon test boots a daemon with a stand-in
 // `codex` on PATH and a real process standing in for a running seat.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -317,9 +318,9 @@ describe("#3385: a daemon start", () => {
     const home = path.join(root, "home"), codexHome = path.join(root, "codex-home"), bin = path.join(root, "bin"), live = path.join(root, "live");
     for (const dir of [home, codexHome, bin, live]) fs.mkdirSync(dir, { recursive: true });
     const calls = path.join(root, "codex-calls.jsonl");
-    // The daemon's `codex`: records each call. The running seat's `codex` is another file that only stays up.
+    // The daemon's `codex`: records each call. The running seat's `codex` is another file that says it's up and stays up.
     fs.writeFileSync(path.join(bin, "codex"), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nif(process.argv.includes('--help'))console.log('Usage: codex [OPTIONS]\\n  --no-daemon');else if(process.argv.includes('--version'))console.log('codex-cli 0.169.0');\n`, { mode: 0o700 });
-    fs.writeFileSync(path.join(live, "codex"), `#!${process.execPath}\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
+    fs.writeFileSync(path.join(live, "codex"), `#!${process.execPath}\nprocess.stdout.write("ready\\n");\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
     const instance = path.join(root, "instance");
     // The stand-in `codex` comes first; the suite's own PATH follows, so `ps` stays the one the suite chose (hosted macOS
     // runs the suite in a sandbox where the setuid /bin/ps can't start, and puts a nonprivileged copy first on PATH).
@@ -400,10 +401,13 @@ describe("#3385: a daemon start", () => {
 
     // The record changes while this process is alive; only its next launch uses the new home.
     const pane = spawn(path.join(f.live, "codex"), ["--stay"], {
-      env: { ...process.env, CODEX_HOME: f.codexHome }, stdio: "ignore",
+      env: { ...process.env, CODEX_HOME: f.codexHome }, stdio: ["ignore", "pipe", "ignore"],
     });
     processes.push(pane);
     await new Promise<void>((resolve, reject) => { pane.once("spawn", resolve); pane.once("error", reject); });
+    // "spawn" can come before Linux shows the new program's argv and environment in /proc (the exec closes the pipe
+    // Node waits on before it sets them), so read once the program itself has said it's running.
+    await once(pane.stdout!, "data");
     expect((await readNativeProcessLaunch(pane.pid!))?.env.CODEX_HOME).toBe(f.codexHome);
     first.db.prepare("UPDATE nodes SET env_json = ? WHERE id = 'node-1'").run(JSON.stringify({ CODEX_HOME: nextHome }));
     await closeComposedDaemon(first);

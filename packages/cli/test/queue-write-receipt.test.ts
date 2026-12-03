@@ -54,6 +54,7 @@ let requestPaths: string[] = [];
 type RouteEntry = { status: number; data: unknown } | Error;
 
 function makeDeps(routes: Record<string, RouteEntry | RouteEntry[]>): QueueDeps {
+  let lastCreate: Record<string, unknown> | undefined;
   const transitions: Array<{ transitionId: number; transitionNote: string | null; actorSession: string }> =
     [{ transitionId: 1, transitionNote: null, actorSession: "stub@rig" }];
   const pick = (key: string, fallback: { status: number; data: unknown }): RouteEntry => {
@@ -74,6 +75,18 @@ function makeDeps(routes: Record<string, RouteEntry | RouteEntry[]>): QueueDeps 
           if (entry) return entry;
         }
         if (p.endsWith("/transitions")) return { status: 200, data: transitions };
+        // #3269: a current daemon answers the by-sender read with this sender's row: the row this stub holds under the
+        // id, with the create fields it received (a daemon stores them unchanged), or the route's own 404.
+        // A daemon reports its host id unless a test says otherwise.
+        if (p === "/healthz") return { status: 200, data: { selfHostId: "h1" } };
+        const bySender = /^\/api\/queue\/by-sender\/([^?]+)\?/.exec(p);
+        if (bySender) {
+          const held = routes[`GET /api/queue/${bySender[1]}`];
+          const row = Array.isArray(held) ? held[0] : held;
+          if (!row || row instanceof Error || row.status !== 200) return { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
+          const stored = Object.fromEntries(["summary", "priority", "tier", "humanIntent", "humanAlert", "humanDetail", "humanQuestions", "evidenceRef", "targetRepo"].flatMap((k) => lastCreate && lastCreate[k] !== undefined ? [[k, lastCreate[k]]] : []));
+          return { status: 200, data: { ...(row.data as Record<string, unknown>), ...stored, senderQitemId: decodeURIComponent(bySender[1]!) } };
+        }
         const update = routes[`POST ${p}/update`];
         if (update) {
           const response = Array.isArray(update) ? update[0] : update;
@@ -82,6 +95,7 @@ function makeDeps(routes: Record<string, RouteEntry | RouteEntry[]>): QueueDeps 
         return { status: 200, data: {} };
       }),
       post: vi.fn(async (p: string, body: unknown) => {
+        if (p === "/api/queue/create") lastCreate = body as Record<string, unknown>;
         const response = pick(`POST ${p}`, { status: 500, data: { error: "unrouted" } });
         if (response instanceof Error) throw response;
         const transitionNote = body && typeof body === "object" ? (body as { transitionNote?: unknown }).transitionNote : undefined;
@@ -440,9 +454,11 @@ describe("queue write receipt (output.compact)", () => {
 
         const out = await run(baseArgv, {
           "POST /api/queue/create": new DaemonConnectionError("connection dropped", "ECONNRESET"),
+          // #3269: the read-back names this daemon as the sender, so it reads its host id first.
+          "GET /healthz": { status: 200, data: { selfHostId: "h1" } },
           [`GET /api/queue/${id}`]: { status: 200, data: recoveredRow },
         });
-        expect(requestPaths).toContain(`/api/queue/${id}`);
+        expect(requestPaths.some((path) => path.startsWith(`/api/queue/by-sender/${id}?`))).toBe(true);
         expect(out).toContain("  park: not confirmed");
         expect(out).not.toContain("park: confirmed");
         expect(out).toContain("wake: park request: no immediate terminal wake was requested; the returned row did not confirm the park");
@@ -451,9 +467,11 @@ describe("queue write receipt (output.compact)", () => {
         requestPaths = [];
         const json = JSON.parse(await run([...baseArgv, "--json"], {
           "POST /api/queue/create": new DaemonConnectionError("connection dropped", "ECONNRESET"),
+          // #3269: the read-back names this daemon as the sender, so it reads its host id first.
+          "GET /healthz": { status: 200, data: { selfHostId: "h1" } },
           [`GET /api/queue/${id}`]: { status: 200, data: recoveredRow },
         })) as Row;
-        expect(requestPaths).toContain(`/api/queue/${id}`);
+        expect(requestPaths.some((path) => path.startsWith(`/api/queue/by-sender/${id}?`))).toBe(true);
         expect(json.wake).toEqual({
           evidence: "suppressed",
           detail: "park request: no immediate terminal wake was requested; the returned row did not confirm the park",
@@ -482,7 +500,7 @@ describe("queue write receipt (output.compact)", () => {
           "POST /api/queue/create": postReply,
           [`GET /api/queue/${id}`]: { status: 200, data: recoveredRow },
         });
-        expect(requestPaths).toContain(`/api/queue/${id}`);
+        expect(requestPaths.some((path) => path.startsWith(`/api/queue/by-sender/${id}?`))).toBe(true);
         expect(out).toContain("  park: not confirmed");
         expect(out).not.toContain("park: confirmed");
         expect(out).toContain("wake: park request: no immediate terminal wake was requested; the returned row did not confirm the park");
@@ -493,7 +511,7 @@ describe("queue write receipt (output.compact)", () => {
           "POST /api/queue/create": postReply,
           [`GET /api/queue/${id}`]: { status: 200, data: recoveredRow },
         })) as Row;
-        expect(requestPaths).toContain(`/api/queue/${id}`);
+        expect(requestPaths.some((path) => path.startsWith(`/api/queue/by-sender/${id}?`))).toBe(true);
         expect(json).not.toHaveProperty("persisted");
         expect(json.wake).toEqual({
           evidence: "suppressed",

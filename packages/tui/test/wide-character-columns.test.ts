@@ -1,5 +1,6 @@
 import stringWidth from "string-width";
 import { describe, expect, it } from "vitest";
+import { alignedRow } from "../src/detail.js";
 import { demoSnapshot } from "../src/demo-data.js";
 import { renderScreen } from "../src/render.js";
 import { computeExplorerRows, createViewState } from "../src/state.js";
@@ -44,6 +45,11 @@ function driverTerm(screen: Screen): { index: number; column: number } {
   const line = screen.lines[index]!;
   return { index, column: stringWidth(line.slice(0, line.indexOf("term ▸"))) + 1 };
 }
+
+it.each(["开发", "Cafe\u0301", "👩‍💻"])("keeps the next detail column aligned after %s", name => {
+  const row = alignedRow([[name, 12], ["ready", 8]]);
+  expect(stringWidth(row.slice(0, row.indexOf("ready")))).toBe(13);
+});
 
 describe("rig table cells are sized in terminal columns", () => {
   it.each(UNICODE)("keeps the focus marker directly before term ▸ for %s", (summary) => {

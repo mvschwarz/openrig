@@ -457,7 +457,10 @@ your context, your compaction and your replacement — and it is the only thing 
   `--full` adds `closingTransition`: how it ended, who closed it and the closing note.
   `rig queue show`, `list`, `transitions`, `update` and `block` take `--host <id>` for a row on
   another host, as `create` and `handoff` do; `claim` doesn't, since only the destination seat
-  claims, on its own host. `rig queue artifact <qitemId>` (and MCP `rig_artifact_read`) returns the
+  claims, on its own host. A host no daemon can reach (a laptop) can receive rows by pull: the
+  sender's `hosts.yaml` names it with `queue_delivery: pull` and no address, the row waits there
+  staged (`rig queue staged`), and the laptop runs **`rig queue pull`** over its registered SSH
+  entries (`queue_pull: true`) from its own scheduler (docs/reference/queue-pull.md). `rig queue artifact <qitemId>` (and MCP `rig_artifact_read`) returns the
   exact commit pair from an `openrig.code-result/v1` manifest set as the row's `evidenceRef`.
   It names a handed-off row's successor. `rig queue create` advises when a row's scope doesn't
   resolve, and a custom blocker ID explains the wait in the waiting views (its progress gives no

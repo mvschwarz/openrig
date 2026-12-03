@@ -215,6 +215,21 @@ describe("rig host pair (OPR.0.4.6.MH1 FR-6)", () => {
     expect(fs.statSync(tokenPath).mode & 0o777).toBe(0o600);
   });
 
+  it("#3269: an id a pull receiver holds fails at PREFLIGHT — no token file written, target NEVER contacted", async () => {
+    const yaml = "hosts:\n  - id: vps-a\n    queue_delivery: pull\n";
+    fs.writeFileSync(path.join(dir, "hosts.yaml"), yaml);
+
+    const deps = fakeDeps({ poll: [] });
+    const { err, exitCode } = await capture(() => run(deps, ["pair", "vps-a:7433", "--id", "vps-a"]));
+    expect(exitCode).toBe(1);
+    expect(err.join("\n")).toContain("cannot pair as 'vps-a'");
+    expect(err.join("\n")).toContain("duplicate host id 'vps-a'");
+
+    expect(deps.postCalls()).toBe(0);
+    expect(fs.existsSync(path.join(dir, "secrets", "host-vps-a.token"))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, "hosts.yaml"), "utf8")).toBe(yaml);
+  });
+
   it("B1: a pre-existing token file at the derived path rejects the pair before target contact — file untouched", async () => {
     const secretsDir = path.join(dir, "secrets");
     const tokenPath = path.join(secretsDir, "host-vps-a.token");
