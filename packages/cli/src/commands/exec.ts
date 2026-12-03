@@ -1,7 +1,8 @@
 import { Command } from "commander";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../client.js";
 import { daemonStatusGuard, getDaemonStatus, getDaemonUrl } from "../daemon-lifecycle.js";
@@ -10,6 +11,7 @@ import { describeUsage, runAcpAssignment, type AcpOutcomeKind, type AcpQueue, ty
 import type { JsonRpcErrorObject } from "../acp/json-rpc-stdio.js";
 import { findRunProcesses, RUN_MARKER } from "../acp/run-processes.js";
 import { daemonAcpQueue, newId, processStart, runsDir } from "./acp.js";
+import { canonicalRunId } from "./run-id.js";
 import { realDeps } from "./daemon.js";
 import type { StatusDeps } from "./status.js";
 
@@ -138,6 +140,9 @@ type ExecState = "requested" | "started" | "finished" | "interrupted";
 /** A run's registry entry. `pid` is whichever process owns the run now: the requesting CLI until the connector records itself. */
 export interface ExecRun {
   runId: string;
+  /** The run id the record itself carries, i.e. the marker a running connector registered. The record's filename is
+   *  the selected identity used for paths; a lookup by another spelling keeps this for the liveness check. Not written. */
+  connectorId?: string;
   qitemId: string;
   harness: string;
   agent: string[];
@@ -177,8 +182,10 @@ type EndSlot = { by: "connector" | "settled"; ended: Partial<ExecRun> };
 let drafts = 0;
 /** Publishes `content` at `target` whole, and only if nothing is there: a hard link fails if the target exists. */
 function publishOnce(target: string, content: unknown): boolean {
-  const draft = `${target}.${process.pid}.${++drafts}.tmp`;
-  writeFileSync(draft, `${JSON.stringify(content)}\n`);
+  // A random name created exclusively (`wx`), so a pre-planted symlink at a predictable draft name can't redirect this
+  // write outside the runs directory; `drafts` is kept only so a same-process collision still differs.
+  const draft = join(dirname(target), `.${basename(target)}.${process.pid}.${++drafts}.${randomUUID()}.tmp`);
+  writeFileSync(draft, `${JSON.stringify(content)}\n`, { flag: "wx", mode: 0o600 });
   try {
     linkSync(draft, target);
     return true;
@@ -188,23 +195,34 @@ function publishOnce(target: string, content: unknown): boolean {
   } finally { rmSync(draft, { force: true }); }
 }
 
-export function readRun(runId: string): ExecRun | undefined {
+export function readRun(lookupId: string): ExecRun | undefined {
+  // The selected filename is the run's identity: it decides which record is read and every path written later, so an
+  // alias such as `./exec-ab`, `nested/x` or `../x` keeps its own record and slots. The connector id is the run id the
+  // record carries, which is the marker a running connector registered; liveness must match that, not the alias.
+  const runId = canonicalRunId(lookupId, runsDir());
+  if (runId === null) return undefined;
   const base = readJson(runPath(runId)) as ExecRun | undefined;
   if (!base || typeof base.state !== "string") return undefined;
+  const connectorId = typeof base.runId === "string" && base.runId.length > 0 ? base.runId : undefined;
+  const withIdentity = (run: ExecRun): ExecRun => (connectorId ? { ...run, runId, connectorId } : { ...run, runId });
   const start = readJson(slotPath(runId, "start")) as StartSlot | undefined;
-  if (start?.by === "settled") return { ...base, ...start.ended };
+  if (start?.by === "settled") return withIdentity({ ...base, ...start.ended });
   let run: ExecRun = start?.by === "connector"
     ? { ...base, state: "started", pid: start.pid, processStart: start.processStart, startedAt: start.startedAt }
     : base;
   const end = readJson(slotPath(runId, "end")) as EndSlot | undefined;
   if (end) run = { ...run, ...end.ended };
-  return run;
+  return withIdentity(run);
 }
 
 function writeRun(run: ExecRun): void {
-  const tmp = `${runPath(run.runId)}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(run)}\n`);
-  renameSync(tmp, runPath(run.runId));
+  const { connectorId, ...rest } = run;
+  // Keep the connector id on the record so the next lookup's liveness check still matches the marker it registered.
+  const persisted: ExecRun = connectorId ? { ...rest, runId: connectorId } : rest;
+  const target = runPath(run.runId);
+  const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${randomUUID()}.tmp`);
+  writeFileSync(tmp, `${JSON.stringify(persisted)}\n`, { flag: "wx", mode: 0o600 });
+  renameSync(tmp, target);
 }
 
 function topClaim(qitemId: string): { generation: number; runId?: string } | undefined {
@@ -239,7 +257,7 @@ type Liveness = "live" | "dead" | "unknown";
 async function liveness(run: ExecRun): Promise<Liveness> {
   if (run.endedAt) return "dead";
   if (run.state !== "requested" && run.processStart !== undefined && processStart(run.pid) === run.processStart) return "live";
-  const found = await findRunProcesses(run.runId, CONNECTOR_MARKER).catch(() => undefined);
+  const found = await findRunProcesses(run.connectorId ?? run.runId, CONNECTOR_MARKER).catch(() => undefined);
   return found === undefined ? "unknown" : found.length > 0 ? "live" : "dead";
 }
 
