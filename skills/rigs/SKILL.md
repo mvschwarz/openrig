@@ -299,13 +299,17 @@ commands; if the two ever differ, this step is right.
     exits, resumes this conversation (`codex resume <its id>`), trusts them when Codex asks and sends any message. When
     the hooks can't find this install's `rig` or its home by themselves (OpenRig inside the project with its own home
     folder, say), give them the full command, not the short one Codex prints on exit. Tell the person whether it's
-    active. On no, install nothing, and don't offer it again: their no stays a no.
-    [references/install-and-plugin.md](references/install-and-plugin.md) has each app's commands, what
+    active. On no, install nothing, and offer it once more only after the team's first question you bring them
+    (below). [references/install-and-plugin.md](references/install-and-plugin.md) has each app's commands, what
     Claude Code's screens ask and how to check it's active: open it before the offer.
   - **When a question arrives at your address,** read it in full (`rig queue show <id> --full`), show the person the
     whole question in the team's words, and record only what they tell you, a condition included: claim it, then
     `OPENRIG_SESSION_NAME=<address> rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`,
-    with their words in single quotes and each `'` in them written as `'\''`. Never answer a question task with
+    with their words in single quotes and each `'` in them written as `'\''`. If they said no to the openrig plugin
+    once and this is the team's first question you bring them (not a prompt from OpenRig itself or the operator), make
+    the plugin's second offer once their answer is recorded, in one line of your next reply, so a "yes" can't answer both:
+    the plugin would have brought this here by itself (in Claude Code, within two hours of a turn here; in an older
+    Codex, such as 0.162.1, at their next message), and the choice is still theirs. Never answer a question task with
     `rig send`, never answer for them, and start the wait again before you end your turn. A prompt the operator or a seat
     sent you, or one from OpenRig itself (`daemon@kernel`), and a question only on the operator's screen:
     [references/staying-with-the-person.md](references/staying-with-the-person.md).
