@@ -19,6 +19,7 @@ import { declaredCapabilities } from "./connection-contract.js";
 import { SeatHandoverPlanner, parseHandoverSource, SEAT_HANDOVER_SOURCE_CAPABILITIES, type SeatHandoverPlan, type SeatHandoverSource } from "./seat-handover-planner.js";
 import { discoverClaudeConversationRecords, discoverResumeToken } from "./agent-images/resume-token-discovery.js";
 import { resolveRebuildArtifacts } from "./session-source-rebuild-resolver.js";
+import { PACKET_PREDATES_RECAP_HINT } from "./rebuild-priming-chain.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, sep } from "node:path";
 import { keptGuidanceSeatLine, lstatLinkInfo, putBackSeatGuidance, readNodeStartupSnapshot, seatStartupTextFiles, type SeatStartupTextFile } from "./restore-guidance.js";
@@ -1705,7 +1706,12 @@ export class SeatHandoverService {
     const required = info.primedArtifacts.filter((artifact) => !artifact.optional);
     const history = info.primedArtifacts.filter((artifact) => artifact.optional);
     if (required.length > 0) {
-      lines.push("", "Priming artifacts (read each, in order):");
+      // #4324: a packet carrying the predates-recap hint may be read if needed;
+      // every other required artifact stays "read each", in the same order.
+      const hinted = required.some((artifact) => artifact.label.includes(PACKET_PREDATES_RECAP_HINT));
+      lines.push("", hinted
+        ? "Priming artifacts (in order; read each, except an item marked \"read if needed\", which you read only if you need it):"
+        : "Priming artifacts (read each, in order):");
       for (const artifact of required) lines.push(`- ${artifact.address} — ${artifact.label}`);
     }
     const newest = history[0];
