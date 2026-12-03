@@ -78,8 +78,8 @@ rig network enroll <code> --site <site URL> --replace
 ```
 
 Without `--replace`, a code for a network this OpenRig is already enrolled in is refused and isn't spent (see Several
-networks). With several enrollments at the site, name the one to replace with `--replace <network>`; a bare `--replace`
-lists them. With it, the replace first
+networks). With several enrollments at the site, name the one to replace with `--replace --network <network>`; a bare
+`--replace` lists them. With it, the replace first
 waits for any other change to this enrollment to finish, within the same 30 seconds; one that runs out of time while
 waiting says so and doesn't send the code. The account makes a new installation, with a new key, for the new code. Here,
 that key takes the old one's place and the bindings made through the old installation end, in one step:

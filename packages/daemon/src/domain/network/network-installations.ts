@@ -184,8 +184,8 @@ export class NetworkInstallationStore {
       const allowHttp = input.allowHttp === true ? 1 : 0;
       const named = typeof input.replace === "string" && input.replace.trim() !== "";
       if ((input.replace === true || named) && atSite.length > 0) {
-        const target = named ? this.select(input.replace, atSite, "--replace <network>")
-          : atSite.length === 1 ? atSite[0]! : this.selectionNeeded(atSite, "--replace <network>", `This OpenRig is enrolled in ${atSite.length} networks at ${site}.`);
+        const target = named ? this.select(input.replace, atSite, "--replace --network <network>")
+          : atSite.length === 1 ? atSite[0]! : this.selectionNeeded(atSite, "--replace --network <network>", `This OpenRig is enrolled in ${atSite.length} networks at ${site}.`);
         return inListTurn(target.id, async () => {
           const current = this.list().find((i) => i.id === target.id);
           if (!current) throw new NetworkBindingError("network_not_found", "That enrollment ended while this replacement waited. Enroll without --replace; the code wasn't sent.", 404);
@@ -266,11 +266,11 @@ export class NetworkInstallationStore {
     const atSite = this.list().filter((i) => i.site === site);
     const match = network ? atSite.find((i) => i.network?.id === network.id) : undefined;
     if (match) {
-      return new NetworkBindingError("already_enrolled", `This OpenRig is already enrolled in ${networkName(match)} at ${site} (${match.id}), the network this code is for. It's still connected; carry on with rig network connect. To swap that enrollment for a new one, run rig network enroll <code> --site ${site} --replace ${selector(match)}.`, 409);
+      return new NetworkBindingError("already_enrolled", `This OpenRig is already enrolled in ${networkName(match)} at ${site} (${match.id}), the network this code is for. It's still connected; carry on with rig network connect. To swap that enrollment for a new one, run rig network enroll <code> --site ${site} --replace --network ${selector(match)}.`, 409);
     }
     if (!network) {
       // The account didn't say which network: the code's network is one this OpenRig already has, which may be any here.
-      return new NetworkBindingError("already_enrolled", `The account says this OpenRig is already connected to this code's network.${atSite.length ? ` Enrolled here at ${site}: ${choices(atSite)}. To swap one of them for a new enrollment, run rig network enroll <code> --site ${site} --replace <network>.` : " No enrollment here holds it: if you removed it on this machine, remove it on the account page too, then enroll with a new code."}`, 409);
+      return new NetworkBindingError("already_enrolled", `The account says this OpenRig is already connected to this code's network.${atSite.length ? ` Enrolled here at ${site}: ${choices(atSite)}. To swap one of them for a new enrollment, run rig network enroll <code> --site ${site} --replace --network <network>.` :" No enrollment here holds it: if you removed it on this machine, remove it on the account page too, then enroll with a new code."}`, 409);
     }
     const which = `the network ${network.label ?? network.id}${network.handle ? ` (${network.handle})` : ""}`;
     return new NetworkBindingError("already_enrolled", `The account says this OpenRig is already connected to ${which}, but no enrollment here holds it. If you removed it on this machine, remove it on the account page too, then enroll with a new code.${atSite.length ? ` Enrolled here at ${site}: ${choices(atSite)}.` : ""}`, 409);

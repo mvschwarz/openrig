@@ -152,7 +152,7 @@ it("a code for a network this OpenRig already has is refused, naming that enroll
   expect(again.status).toBe(409);
   expect(again.data.error).toBe("already_enrolled");
   expect(again.data.message).toContain(`already enrolled in Alpha (hhalpha) at ${SITE} (${alpha.data.id})`);
-  expect(again.data.message).toContain("--replace hhalpha");
+  expect(again.data.message).toContain("--replace --network hhalpha");
   expect((await status()).installations).toHaveLength(1);
   expect(account.used.has("a.2")).toBe(false);
 });

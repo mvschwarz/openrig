@@ -291,6 +291,57 @@ it("with two networks: enroll names each, connect takes --network, status names 
   expect(posts.filter((p) => p.url.endsWith("/unenroll")).every((p) => (p.timeoutMs ?? 0) >= 45_000)).toBe(true);
 });
 
+it("--replace stays a plain flag: today's `enroll --replace <code>` keeps its code, and --network names which of several to replace", async () => {
+  // Each code is a new installation in its network; ending one always succeeds.
+  const networks: Record<string, { id: string; handle: string; label: string }> = {
+    "a.1": { id: "netalpha", handle: "hhalpha", label: "Alpha" }, "a.2": { id: "netalpha", handle: "hhalpha", label: "Alpha" },
+    "a.3": { id: "netalpha", handle: "hhalpha", label: "Alpha" }, "b.1": { id: "netbeta", handle: "hhbeta", label: "Beta" },
+  };
+  const ended: string[] = [];
+  app = routesWith(null, (async (url: string, init: { method: string; body: string; headers?: Record<string, string> }) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(init.body) as { code?: string; participants?: string[] };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    if (path === "/api/connector/enroll") {
+      const network = networks[body.code ?? ""];
+      return network ? reply(200, { installation: { id: `inst-${body.code}`, name: "lab" }, key: `oik1_${body.code}_key`, network }) : reply(400, { error: "code_not_current" });
+    }
+    if (path === "/api/connector/unenroll") { ended.push(init.headers?.Authorization ?? ""); return reply(200, { ok: true }); }
+    return reply(200, { participants: [], mcp: "https://account.example/mcp", rig: "" });
+  }) as never);
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const last = (spy: typeof out) => String(spy.mock.calls.at(-1)?.[0]);
+  const installationIds = async () => ((await (await app.request("/api/network/bindings")).json()) as { installations: Array<{ installationId: string }> })
+    .installations.map((i) => i.installationId);
+
+  // One enrollment, today's argument order: the word after --replace is the code, not a network.
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.1", ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--replace", "a.2", ...SITE]);
+  expect(process.exitCode).toBeUndefined();
+  expect(last(out)).toMatch(/^Enrolled at https:\/\/account\.example\/ in Alpha \(hhalpha\) as installation lab \(neti-[0-9a-f]{20}\)\nThe account ended the old installation/);
+  expect(ended).toEqual(["Bearer oik1_a.1_key"]);
+  expect(await installationIds()).toEqual(["inst-a.2"]);
+
+  // Two enrollments: a bare --replace lists them, naming --network; --network picks one, in either order.
+  await cli().parseAsync(["node", "rig", "network", "enroll", "b.1", ...SITE]);
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--replace", "a.3", ...SITE]);
+  expect(process.exitCode).toBe(1);
+  expect(last(err)).toMatch(/Name the network with --replace --network <network>: Alpha \(hhalpha\): hhalpha; Beta \(hhbeta\): hhbeta\. \(network_selection_needed\)$/);
+  process.exitCode = undefined;
+  await cli().parseAsync(["node", "rig", "network", "enroll", "--replace", "a.3", ...SITE, "--network", "hhalpha"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(ended).toEqual(["Bearer oik1_a.1_key", "Bearer oik1_a.2_key"]);
+  expect((await installationIds()).sort()).toEqual(["inst-a.3", "inst-b.1"]);
+
+  // --network alone is refused before anything is sent: a code enrolls in its own network.
+  const sent = posts.length;
+  await cli().parseAsync(["node", "rig", "network", "enroll", "a.3", ...SITE, "--network", "hhbeta"]);
+  expect(process.exitCode).toBe(1);
+  expect(last(err)).toBe("--network names the enrollment to replace, so it goes with --replace. A new code enrolls in the network it was made for.");
+  expect(posts.length).toBe(sent);
+});
+
 it("sends the operator bearer on its writes, so a daemon with one configured takes them", async () => {
   app = routesWith("op-secret");
   const out = vi.spyOn(console, "log").mockImplementation(() => {});

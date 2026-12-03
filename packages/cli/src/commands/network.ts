@@ -154,9 +154,15 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .option("--code-file <path>", "Read the one-time code from this file, so it stays out of shell history and process listings")
     .option("--code-stdin", "Read the one-time code from standard input")
     .option("--allow-http", "Accept a plain-http site: the installation key and tokens cross the network unencrypted")
-    .option("--replace [network]", "Replace this daemon's enrollment at the site, once the account accepts the new code (after a lost key or a removed installation). With several enrollments there, name the network to replace (its handle, id or label)")
+    .option("--replace", "Replace this daemon's enrollment at the site, once the account accepts the new code (after a lost key or a removed installation)")
+    .option("--network <network>", "With --replace, when this daemon is enrolled in several networks at the site: the one to replace (its handle, id or label)")
     .option("--json", "Print JSON")
-    .action(async (codeArgument: string | undefined, opts: { site: string; codeFile?: string; codeStdin?: boolean; allowHttp?: boolean; replace?: boolean | string; json?: boolean }) => {
+    .action(async (codeArgument: string | undefined, opts: { site: string; codeFile?: string; codeStdin?: boolean; allowHttp?: boolean; replace?: boolean; network?: string; json?: boolean }) => {
+      if (opts.network !== undefined && !opts.replace) {
+        console.error("--network names the enrollment to replace, so it goes with --replace. A new code enrolls in the network it was made for.");
+        process.exitCode = 1;
+        return;
+      }
       // Exactly one source. The code is read here and sent in the request body; no message names its value.
       const sources = [codeArgument !== undefined, opts.codeFile !== undefined, opts.codeStdin === true].filter(Boolean).length;
       if (sources !== 1) {
@@ -182,7 +188,8 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
       }
       const daemon = await client();
       if (!daemon) return;
-      const replace = typeof opts.replace === "string" ? opts.replace : opts.replace === true;
+      // The daemon takes the network to replace as `replace`'s value, and true for the one enrollment at the site.
+      const replace = opts.replace === true ? (opts.network ?? true) : false;
       const res = await daemon.post<Record<string, unknown>>("/api/network/installations", { code, site: opts.site, allowHttp: opts.allowHttp === true, replace },
         { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
       finish(res.status, res.data, opts.json, (i) => {
