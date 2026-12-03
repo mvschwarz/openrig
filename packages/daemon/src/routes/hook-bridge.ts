@@ -58,7 +58,7 @@ hookBridgeRoutes.post("/seat/:seatRef", async (c) => {
 
 /** The waiter's seat: authenticated like an activity hook, and naming the seat's current occupant. `recheck` runs the same
  *  checks again (the grant read afresh, the occupant), for a route that waits before it acts. */
-async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string; sessionName: string; generation: string | null; body: Record<string, unknown>;
+async function waiter(c: Context, pendingEvent?: "arm" | "prompt"): Promise<{ bridge: HookBridge; nodeId: string; sessionName: string; generation: string | null; body: Record<string, unknown>;
   recheck: () => Response | null } | Response> {
   const bridge = bridgeOf(c);
   const store = c.get("agentActivityStore" as never) as AgentActivityStore | undefined;
@@ -70,11 +70,20 @@ async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string;
   // A body that isn't a JSON object (null, an array, a number) names no seat: it's refused below, never a crash.
   const parsed = await c.req.json<unknown>().catch(() => null);
   const raw = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  const rememberPending = (nodeId: string, generation: string | null) => {
+    if (!pendingEvent || !generation) return;
+    const armId = typeof raw.armId === "string" ? raw.armId : null;
+    // A retry is not a new hook firing. Legacy callers without an arm ID keep the conservative fallback.
+    if (pendingEvent === "arm" && (raw.generationPending === true || !armId)) return;
+    bridge.recordPendingEvent({ nodeId, generation, event: pendingEvent, armId: pendingEvent === "arm" ? armId : null });
+  };
   // Synchronous: nothing is awaited between these checks and what the route does next.
   const authorize = (): Response | { nodeId: string; sessionName: string; generation: string | null; body: Record<string, unknown> } => {
     let body = raw;
-    if (principal.grant) {
-      const bound = bindToGrant(c, store, principal.grant, body);
+    const grant = principal.grant;
+    if (grant) {
+      const bound = bindToGrant(c, store, grant, body, false,
+        { retryAfterMs: 1000, onPending: () => rememberPending(grant.nodeId, grant.generation) });
       if ("refused" in bound) return bound.refused;
       body = bound.body;
     }
@@ -85,8 +94,20 @@ async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string;
       return c.json({ ok: false, code: "hook_bridge_seat_mismatch", error: "This waiter speaks for another seat." }, 403);
     }
     const generation = typeof body.generation === "string" ? body.generation : null;
-    const current = registry.currentOccupantTenure(target.nodeId)?.generationUuid ?? null;
-    if (generation !== current) return c.json({ ok: false, code: "hook_bridge_stale_occupant", stop: true, error: "This waiter's occupant was replaced." }, 409);
+    try {
+      const current = registry.currentOccupantTenure(target.nodeId)?.generationUuid ?? null;
+      if (generation !== current) {
+        // Registration remains the current-occupant boundary; an unregistered reservation may retry.
+        if (generation && !registry.isOccupantGenerationRegistered(target.nodeId, generation)) {
+          rememberPending(target.nodeId, generation);
+          return c.json({ ok: false, code: "hook_bridge_generation_pending", retryAfterMs: 1000,
+            error: "This waiter's launch hasn't registered its occupant yet." }, 409);
+        }
+        return c.json({ ok: false, code: "hook_bridge_stale_occupant", stop: true, error: "This waiter's occupant was replaced." }, 409);
+      }
+    } catch {
+      return c.json({ ok: false, code: "generation_resolver_error", error: "Occupant generation is unavailable." }, 503);
+    }
     return { nodeId: target.nodeId, sessionName: target.session, generation, body };
   };
   const admitted = authorize();
@@ -101,12 +122,22 @@ async function waiter(c: Context): Promise<{ bridge: HookBridge; nodeId: string;
 }
 
 hookBridgeRoutes.post("/arm", async (c) => {
-  const w = await waiter(c);
+  const w = await waiter(c, "arm");
   if (w instanceof Response) return w;
+  const refused = w.recheck();
+  if (refused) return refused;
   const pref = w.bridge.preference(w.nodeId);
   if (!pref?.desired) return c.json({ ok: true, stop: true, reason: "This seat isn't opted in to the hook bridge." });
+  let pendingOrder: "latest" | "unobserved" | undefined;
+  if (w.body.generationPending === true && w.generation !== null) {
+    const order = w.bridge.resumePendingArm(w.nodeId, w.generation, typeof w.body.armId === "string" ? w.body.armId : null);
+    if (order === "superseded" || (order === "unobserved" && pref.armedGeneration === w.generation)) {
+      return c.json({ ok: true, stop: true, reason: "A newer hook event was reported for this occupant." });
+    }
+    pendingOrder = order;
+  }
   const hookEvent = typeof w.body.hookEvent === "string" ? w.body.hookEvent : "unknown";
-  const { armId } = w.bridge.arm({ nodeId: w.nodeId, sessionName: w.sessionName, generation: w.generation, hookEvent,
+  const { armId } = w.bridge.arm({ nodeId: w.nodeId, sessionName: w.sessionName, generation: w.generation, hookEvent, pendingOrder,
     ...(typeof w.body.armId === "string" ? { armId: w.body.armId } : {}) });
   return c.json({ ok: true, armId, expireAfterSeconds: HOOK_BRIDGE_TIMEOUT_SECONDS - HOOK_BRIDGE_EXPIRE_MARGIN_SECONDS });
 });
@@ -125,20 +156,26 @@ hookBridgeRoutes.post("/poll", async (c) => {
 hookBridgeRoutes.post("/ack", async (c) => {
   const w = await waiter(c);
   if (w instanceof Response) return w;
+  const refused = w.recheck();
+  if (refused) return refused;
   if (typeof w.body.armId !== "string" || typeof w.body.batchId !== "string") return c.json({ ok: false, code: "invalid_hook_bridge", error: "armId and batchId required." }, 400);
   return c.json({ ok: true, ...w.bridge.ack(w.nodeId, w.sessionName, w.generation, w.body.armId, w.body.batchId) });
 });
 
 hookBridgeRoutes.post("/turn", async (c) => {
-  const w = await waiter(c);
+  const w = await waiter(c, "prompt");
   if (w instanceof Response) return w;
-  w.bridge.turnStarted(w.nodeId);
+  const refused = w.recheck();
+  if (refused) return refused;
+  w.bridge.turnStarted(w.nodeId, w.generation);
   return c.json({ ok: true });
 });
 
 hookBridgeRoutes.post("/expired", async (c) => {
   const w = await waiter(c);
   if (w instanceof Response) return w;
+  const refused = w.recheck();
+  if (refused) return refused;
   if (typeof w.body.armId !== "string") return c.json({ ok: false, code: "invalid_hook_bridge", error: "armId required." }, 400);
   w.bridge.expired(w.nodeId, w.sessionName, w.body.armId);
   return c.json({ ok: true });

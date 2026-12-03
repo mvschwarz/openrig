@@ -277,7 +277,7 @@ activityRoutes.get("/runner-channel", c => {
 /** A seat activity grant's post, bound to the grant. A post that names another seat, or claims a generation the grant
  *  wasn't issued for, is refused; so is a grant whose occupant was replaced (stale) or hasn't registered yet (pending).
  *  A refusal records nothing, so a missing event stays unknown. Otherwise the seat and generation come from the grant. */
-export function bindToGrant(c: Context, store: AgentActivityStore, grant: ActivityGrant, body: Record<string, unknown>, permissionRoute = false):
+export function bindToGrant(c: Context, store: AgentActivityStore, grant: ActivityGrant, body: Record<string, unknown>, permissionRoute = false, pendingRetry?: { retryAfterMs: number; onPending?: () => void }):
   { body: Record<string, unknown> } | { refused: Response } {
   const refuse = (status: 401 | 403 | 409 | 503, code: string, error: string) => ({ refused: c.json({ ok: false, code, error }, status) });
   // Read the grant again: it may have been revoked or reissued while the body arrived. Nothing is awaited from here to the
@@ -304,7 +304,7 @@ export function bindToGrant(c: Context, store: AgentActivityStore, grant: Activi
   if (claimedGeneration && claimedGeneration !== grant.generation) {
     return refuse(409, "activity_grant_stale", "This post claims a launch generation its grant wasn't issued for; nothing was recorded.");
   }
-  const standing = grantStandingRefusal(c, store, grant, "nothing was recorded.", revoked);
+  const standing = grantStandingRefusal(c, store, grant, "nothing was recorded.", revoked, pendingRetry);
   if (standing) return { refused: standing };
   const sessionName = claimedSession ?? store.resolveSession({ nodeId: grant.nodeId })?.sessionName ?? null;
   return { body: { ...body, nodeId: grant.nodeId, generation: grant.generation, ...(sessionName ? { sessionName } : {}) } };
@@ -313,7 +313,7 @@ export function bindToGrant(c: Context, store: AgentActivityStore, grant: Activi
 /** A grant speaks only while its launch generation occupies the seat: refused when its occupant was replaced (stale) or
  *  hasn't registered yet (pending). A `revoked` grant whose occupant wasn't replaced reads revoked: it was reissued for
  *  the same launch. `outcome` says what the refusal left undone. */
-function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: ActivityGrant, outcome: string, revoked = false): Response | null {
+function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: ActivityGrant, outcome: string, revoked = false, pendingRetry?: { retryAfterMs: number; onPending?: () => void }): Response | null {
   if (grant.runId) {
     let standing: ReturnType<ActivityGrantStore["standing"]> = "unverified";
     try { standing = new ActivityGrantStore(store.db).standing(grant.grantId); } catch { /* Unreadable authority is not a revoked run. */ }
@@ -340,7 +340,8 @@ function grantStandingRefusal(c: Context, store: AgentActivityStore, grant: Acti
   // Revoked, while its own generation still occupies the seat or hasn't registered yet: reissued after a lost response.
   if (revoked) return c.json({ ok: false, code: "activity_grant_revoked", error: `This activity grant was revoked; ${outcome}` }, 401);
   if (standing === "pending") {
-    return c.json({ ok: false, code: "activity_grant_pending", error: `This activity grant's launch hasn't registered its occupant yet; ${outcome}` }, 409);
+    pendingRetry?.onPending?.();
+    return c.json({ ok: false, code: "activity_grant_pending", ...(pendingRetry ? { retryAfterMs: pendingRetry.retryAfterMs } : {}), error: `This activity grant's launch hasn't registered its occupant yet; ${outcome}` }, 409);
   }
   return null;
 }

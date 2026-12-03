@@ -105,6 +105,8 @@ function render(sessionName, messages) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Bounded arm retry from ziadeh's #4258; a pending handover uses the same loop.
+const ARM_RETRY_MS = 2 * 60 * 1000;
 
 /** Write the batch and wait until the stream has taken all of it: a pipe write is asynchronous, so writing isn't
  *  flushing. True once written, false when the write failed. */
@@ -127,7 +129,16 @@ async function waiter({ hookEvent, out = process.stderr, deps = {} } = {}) {
   const call = (route, body) => post(route, body, deps);
   const now = deps.now ?? Date.now;
   const wait = deps.sleep ?? sleep;
-  const armed = await call("arm", { hookEvent });
+  // One identity per hook process, retained through its pending retries.
+  const requestedArmId = "arm-" + randomUUID();
+  const armBy = now() + ARM_RETRY_MS;
+  let generationPending = false;
+  let armed = await call("arm", { hookEvent, armId: requestedArmId });
+  while (armed && armed.ok !== true && !armed.stop && Number(armed.retryAfterMs) > 0 && now() < armBy) {
+    generationPending ||= armed.code === "hook_bridge_generation_pending" || armed.code === "activity_grant_pending";
+    await wait(Math.min(Number(armed.retryAfterMs), 5000, armBy - now()));
+    armed = await call("arm", { hookEvent, armId: requestedArmId, ...(generationPending ? { generationPending: true } : {}) });
+  }
   if (!armed || armed.ok !== true || armed.stop || typeof armed.armId !== "string") return 0;
   const armId = armed.armId;
   const deadline = now() + Number(armed.expireAfterSeconds ?? 7080) * 1000;
