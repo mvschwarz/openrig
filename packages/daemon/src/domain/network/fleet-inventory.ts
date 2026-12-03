@@ -1,7 +1,8 @@
 // The fleet inventory export: this daemon's registered machines, their rigs and their seats, sent as one whole snapshot
 // to each account installation it's enrolled at, so the account page shows them with honest freshness and coverage.
-// It's display metadata only. It never lists a participant or enrolls a seat, and it runs whether or not any
-// seat is a participant. The wire is schema 1, `PUT /api/connector/inventory`, agreed between Core and the
+// It's display metadata only. It never registers a participant or enrolls a seat, and it runs whether or not any
+// seat is a participant. A seat connected through an enrollment carries its participant name only in the copy sent to
+// that same enrollment (`snapshotFor`). The wire is schema 1, `PUT /api/connector/inventory`, agreed between Core and the
 // account: per origin, a list counts only when it was read whole, and a machine that couldn't be read is always listed,
 // so it's never taken for one that was removed.
 import { lstatSync } from "node:fs";
@@ -25,6 +26,11 @@ const CONCURRENCY = 4;
 /** The account's default cadence, and the floor this daemon keeps whatever the account asks. */
 const DEFAULT_REFRESH_SECONDS = 300;
 const REFRESH_FLOOR_SECONDS = 60;
+/** The longest wait this daemon takes between sends, whatever the account asks: a day keeps the next send's time a
+ *  real date, and an account that wants it less often can answer older_than_stored. */
+const REFRESH_CEILING_SECONDS = 86_400;
+/** How long `stop` waits for a send already in flight before letting shutdown go on. */
+const STOP_WAIT_MS = 1_000;
 /** An account that doesn't take the inventory is asked again this often. */
 const UNSUPPORTED_RETRY_MS = 3_600_000;
 /** The account's guard against a runaway sender: never sooner than this after a 429. */
@@ -69,8 +75,11 @@ export interface FleetInventoryReadDeps {
   originBudgetMs?: number;
 }
 
-export type InventoryBuild = { ok: true; snapshot: InventorySnapshot; seats: number; bytes: number }
-  | { ok: false; why: "instance_unknown" | "registry_unreadable" };
+/** A built snapshot, with each local participant seat's enrollment for the per-destination copies (`snapshotFor`). */
+export type InventoryBuild = { ok: true; snapshot: InventorySnapshot; seats: number; bytes: number; enrollments: ReadonlyMap<string, ParticipantEnrollment> }
+  | { ok: false; why: InventorySkip };
+/** Why a round sent nothing: no host id yet, an unreadable registry, or registrations alone over the byte cap. */
+export type InventorySkip = "instance_unknown" | "registry_unreadable" | "too_large";
 
 const text = (value: unknown): string | null => (typeof value === "string" ? value : null);
 
@@ -84,16 +93,47 @@ export function loadInventoryRegistry(path: string = defaultHostRegistryPath()):
   return loadHostRegistry(path);
 }
 
+/** The enrollment a seat's participant binding was made through: this daemon's id for it (`neti-…`) and the account's
+ *  installation id at the time. Only that enrollment's copy of the snapshot carries the seat's participant. */
+export interface ParticipantEnrollment { enrollment: string; account: string }
+
 /** The participant a local seat is connected as through an enrollment: the account's network (its rig, `n-<network>`,
- *  without the prefix) and the name. A `--hub` binding, or an account rig of another form, has none. */
-function participantsByNode(bindings: NetworkBinding[]): Map<string, { network: string; name: string }> {
-  const out = new Map<string, { network: string; name: string }>();
+ *  without the prefix), the name, and the enrollment it was made through. A `--hub` binding, or an account rig of
+ *  another form, has none. */
+function participantsByNode(bindings: NetworkBinding[]): Map<string, { network: string; name: string; through: ParticipantEnrollment }> {
+  const out = new Map<string, { network: string; name: string; through: ParticipantEnrollment }>();
   for (const binding of bindings) {
-    if (binding.state !== "active" || !binding.installationId || !binding.participantName || out.has(binding.nodeId)) continue;
+    if (binding.state !== "active" || !binding.installationId || !binding.accountInstallationId || !binding.participantName
+      || out.has(binding.nodeId)) continue;
     const rig = binding.hubSeat.slice(binding.hubSeat.lastIndexOf("@") + 1);
-    if (rig.startsWith("n-") && rig.length > 2) out.set(binding.nodeId, { network: rig.slice(2), name: binding.participantName });
+    if (rig.startsWith("n-") && rig.length > 2) {
+      out.set(binding.nodeId, { network: rig.slice(2), name: binding.participantName,
+        through: { enrollment: binding.installationId, account: binding.accountInstallationId } });
+    }
   }
   return out;
+}
+
+/** One destination's copy of the snapshot: a seat keeps `participant` only when its binding was made through this
+ *  enrollment (this daemon's id for it and the account's installation id both match). Every other seat, origin and count
+ *  is the same in every copy. The shared snapshot isn't changed, so a later send in the same round starts from it again. */
+export function snapshotFor(snapshot: InventorySnapshot, enrollments: ReadonlyMap<string, ParticipantEnrollment>,
+  installation: { id: string; installationId: string }): InventorySnapshot {
+  const ours = (node: string) => {
+    const through = enrollments.get(node);
+    return !!through && through.enrollment === installation.id && through.account === installation.installationId;
+  };
+  return {
+    ...snapshot,
+    origins: snapshot.origins.map((origin) => !origin.rigs ? origin : {
+      ...origin,
+      rigs: origin.rigs.map((rig) => ({ ...rig, seats: rig.seats.map((seat) => {
+        if (!seat.participant || ours(seat.node)) return seat;
+        const { participant: _other, ...rest } = seat;
+        return rest;
+      }) })),
+    }),
+  };
 }
 
 /** A row of `/api/rigs/:rigId/nodes`, as the account sees it. Null for a row with no node or seat id, which the origin
@@ -104,11 +144,11 @@ function seatOf(row: unknown, participants?: Map<string, { network: string; name
   if (typeof r.nodeId !== "string" || typeof r.logicalId !== "string") return null;
   const activity = r.activityState && typeof r.activityState === "object" ? text((r.activityState as Record<string, unknown>).display) : null;
   const service = r.nodeKind === "infrastructure" || (r.nodeKind === undefined && r.runtime === "terminal");
-  const participant = participants?.get(r.nodeId);
+  const found = participants?.get(r.nodeId);
   return {
     node: r.nodeId, seat: text(r.canonicalSessionName), logicalId: r.logicalId, kind: service ? "service" : "agent",
     runtime: text(r.runtime), state: text(r.sessionStatus), activity, lastActivityAt: text(r.lastActivityAt),
-    ...(participant ? { participant } : {}),
+    ...(found ? { participant: { network: found.network, name: found.name } } : {}),
   };
 }
 
@@ -198,8 +238,10 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
   const budget = deps.originBudgetMs ?? ORIGIN_BUDGET_MS;
   const namesSelf = (entry: { id: string; hostId?: string }) => entry.hostId === self || resolvesToLocalHost(entry.id, self);
 
-  const legs: Array<() => Promise<InventoryOrigin>> = [];
+  // A leg answers null when the entry turns out to be this daemon under another name: it's listed once, as the primary.
+  const legs: Array<() => Promise<InventoryOrigin | null>> = [];
   const participants = participantsByNode(deps.activeBindings());
+  const enrollments = new Map([...participants].map(([node, p]) => [node, p.through] as const));
   const local = async (path: string): Promise<DaemonReply> => {
     try {
       const res = await deps.readLocal(path);
@@ -221,6 +263,12 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
         return { ...base, read: "unsupported-transport", complete: false, why: "unsupported_transport", observedAt: now() };
       }
       const found = await readOrigin(remoteGet(host, deps), budget, undefined, true);
+      // An alias of this daemon (no hostId, but its seats say they're ours) is the primary, already listed.
+      if (!host.hostId && found.hostSelfId === self) return null;
+      // The address now answers as another machine: its seats aren't this registration's, so nothing of them counts.
+      if (host.hostId && found.hostSelfId && found.hostSelfId !== host.hostId) {
+        return { ...base, read: "ok", complete: false, why: "partial_read", observedAt: now() };
+      }
       return { ...base, origin: host.hostId ?? found.hostSelfId, read: found.read, complete: found.complete, why: found.why,
         observedAt: now(), ...(found.rigs ? { rigs: found.rigs } : {}) };
     });
@@ -232,19 +280,24 @@ export async function buildFleetInventory(deps: FleetInventoryReadDeps): Promise
   }
 
   const listed = legs.slice(0, INVENTORY_CAPS.origins);
-  const origins: InventoryOrigin[] = new Array(listed.length);
+  const read: Array<InventoryOrigin | null> = new Array(listed.length);
   let cursor = 0;
   const worker = async (): Promise<void> => {
     for (;;) {
       const i = cursor++;
       if (i >= listed.length) return;
-      origins[i] = await listed[i]!();
+      read[i] = await listed[i]!();
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, listed.length) }, () => worker()));
+  const origins = read.filter((o): o is InventoryOrigin => o !== null);
+  const aliases = read.length - origins.length;
   const snapshot: InventorySnapshot = { schema: INVENTORY_SCHEMA, instance: self, generatedAt: now(), primary: self,
-    coverage: { expected: legs.length, sent: origins.length, complete: 0 }, origins };
-  return { ok: true, ...withinCaps(snapshot) };
+    coverage: { expected: legs.length - aliases, sent: origins.length, complete: 0 }, origins };
+  const capped = withinCaps(snapshot);
+  // Registrations alone can outgrow the byte cap (very long ids), and they can't be cut without reading as removals.
+  if (capped.bytes > INVENTORY_CAPS.bytes) return { ok: false, why: "too_large" };
+  return { ok: true, ...capped, enrollments };
 }
 
 /** What the account answered, and when this daemon sends next. */
@@ -265,7 +318,7 @@ export interface InventoryInstallationStatus {
 
 export interface FleetInventoryStatus {
   running: boolean;
-  lastRound: { at: string; skipped?: "instance_unknown" | "registry_unreadable" } | null;
+  lastRound: { at: string; skipped?: InventorySkip } | null;
   installations: InventoryInstallationStatus[];
 }
 
@@ -298,7 +351,9 @@ const codeOf = (body: unknown): string | null => {
 
 /** The exporter the daemon runs: a round when an enrolled installation is due, one round at a time, on its own timer, off
  *  the queue and binding paths. With no enrollment it makes no call. An account that's down, slow or refusing never
- *  holds local work: each send is bounded by the account deadline, and the outcome is only recorded here for status. */
+ *  holds local work: each send is bounded by the account deadline, and the outcome is only recorded here for status.
+ *  Sends to the due installations go one at a time, by choice: a daemon has a few enrollments, so a slow site delays the
+ *  others' sends by at most its account deadline in a 300 s cycle, which isn't worth concurrent sends' extra state. */
 export class FleetInventoryExporter {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<void> | null = null;
@@ -317,12 +372,18 @@ export class FleetInventoryExporter {
     this.schedule(this.opts.startDelayMs ?? START_DELAY_MS);
   }
 
+  /** Stop the timer and any further sends. A send already waiting on the account isn't waited out (it can take the whole
+   *  account deadline, past the daemon's shutdown budget): stop waits for it only briefly, and it ends with the process. A
+   *  half-sent snapshot changes nothing at the account, which keeps whole snapshots only. */
   async stop(): Promise<void> {
     this.stopRequested = true;
     this.started = false;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    await this.inFlight;
+    if (!this.inFlight) return;
+    let waited: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([this.inFlight.catch(() => {}), new Promise<void>((resolve) => { waited = setTimeout(resolve, STOP_WAIT_MS); })]);
+    if (waited) clearTimeout(waited);
   }
 
   /** Check due enrollments soon, preserving retry delays. An accepted enrollment may resume its own stopped entry. */
@@ -338,9 +399,12 @@ export class FleetInventoryExporter {
       const at = this.now();
       const installations = this.deps.installations.list();
       for (const id of [...this.due.keys()]) if (!installations.some((i) => i.id === id)) this.due.delete(id);
-      // Consume successful enrollment notifications after any older in-flight send has settled.
+      // Consume successful enrollment notifications after any older in-flight send has settled. A renewed key resumes its
+      // own entry when an older send stopped it (401) or failed (an old key's request can still end in a 5xx); a
+      // Retry-After (429) is still the account's wait, and every other enrollment keeps its own.
       for (const id of this.kicked) {
-        if (this.due.get(id)?.state.state === "stopped") this.due.delete(id);
+        const state = this.due.get(id)?.state.state;
+        if (state === "stopped" || state === "unavailable") this.due.delete(id);
       }
       this.kicked.clear();
       const due = installations.filter((installation) => {
@@ -360,7 +424,12 @@ export class FleetInventoryExporter {
         seats: built.seats, bytes: built.bytes };
       for (const installation of due) {
         if (this.stopRequested) break;
-        await this.send(installation, built.snapshot, sent);
+        // The reads can take a while: an enrollment replaced or ended meanwhile is left for a fresh round, so an answer is
+        // never recorded against the account installation it no longer is.
+        const now = this.deps.installations.list().find((i) => i.id === installation.id);
+        if (!now || now.installationId !== installation.installationId) continue;
+        // Each destination's own copy: participants only for seats bound through that enrollment (ADDENDUM-2).
+        await this.send(installation, snapshotFor(built.snapshot, built.enrollments, installation), sent);
       }
     })();
     try { await this.inFlight; } finally { this.inFlight = null; }
@@ -388,7 +457,7 @@ export class FleetInventoryExporter {
     const base = { lastSentAt: sentAt, sent };
     const ack = answer.status === 200 ? ackOf(answer.body) : null;
     if (ack) {
-      const refreshSeconds = Math.max(REFRESH_FLOOR_SECONDS, ack.refreshSeconds);
+      const refreshSeconds = Math.min(REFRESH_CEILING_SECONDS, Math.max(REFRESH_FLOOR_SECONDS, ack.refreshSeconds));
       this.settle(installation, at, { ...base, state: "accepted", reason: null, lastAcceptedAt: at.toISOString(), refreshSeconds,
         staleAfterSeconds: ack.staleAfterSeconds }, refreshSeconds * 1000);
       return;

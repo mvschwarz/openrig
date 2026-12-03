@@ -88,7 +88,7 @@ function readDeps(over: Partial<FleetInventoryReadDeps> = {}): FleetInventoryRea
 /** The account's connector routes: the enroll exchange, and the inventory with a settable answer. */
 class Account {
   readonly paths: string[] = [];
-  readonly puts: Array<{ auth: string | undefined; body: InventorySnapshot }> = [];
+  readonly puts: Array<{ auth: string | undefined; body: InventorySnapshot; site: string }> = [];
   answer: () => { status: number; json: unknown; retryAfter?: string } = () => ({ status: 200, json: ACK });
   /** The inventory route can't be reached. */
   down = false;
@@ -98,7 +98,7 @@ class Account {
     if (this.down && path === "/api/connector/inventory") throw new Error("connect ECONNREFUSED");
     if (path === "/api/connector/enroll") return { status: 200, json: async () => ({ installation: { id: "inst-1", name: "lab" }, key: KEY }) };
     if (path === "/api/connector/inventory" && init.method === "PUT") {
-      this.puts.push({ auth: init.headers.Authorization, body: JSON.parse(init.body) as InventorySnapshot });
+      this.puts.push({ auth: init.headers.Authorization, body: JSON.parse(init.body) as InventorySnapshot, site: new URL(url).origin });
       const a = this.answer();
       return { status: a.status, json: async () => a.json, headers: { get: (name: string) => (name.toLowerCase() === "retry-after" ? a.retryAfter ?? null : null) } };
     }
@@ -294,7 +294,7 @@ it("an account that can't be reached never throws out of the round: it's recorde
 
 it("works with no participant at all, and a seat connected through an enrollment carries its network and name; a --hub binding or another account rig carries none", async () => {
   const binding = (nodeId: string, hubSeat: string, installationId: string | null) =>
-    ({ nodeId, hubSeat, installationId, participantName: hubSeat.split("@")[0], state: "active" }) as unknown as NetworkBinding;
+    ({ nodeId, hubSeat, installationId, accountInstallationId: installationId ? "inst-1" : null, participantName: hubSeat.split("@")[0], state: "active" }) as unknown as NetworkBinding;
   const built = await buildFleetInventory(readDeps({
     readLocal: routes([{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1), nodeRow("rig-a", 2), nodeRow("rig-a", 3)] }]),
     activeBindings: () => [binding("rig-a-node-1", "impl@n-net42", "neti-0123456789abcdef0123"), binding("rig-a-node-2", "impl2@hub-rig", null),
@@ -570,4 +570,117 @@ it.each([false, true])("an accepted key recovery resumes its own stopped invento
   await exp.round();
   expect(exp.status().installations[0]).toMatchObject({ state: "accepted" });
   expect(account.puts).toHaveLength(2);
+});
+
+it("each enrollment's copy carries participants only for seats bound through it, matched by enrollment and account installation, never by network id", async () => {
+  const account = new Account();
+  const { store, installation: a } = await enrolled(account);
+  const b = await store.enroll(new NetworkBindingStore(db, home), { code: "second", site: "https://second.example" });
+  const seatsRigs = [{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1), nodeRow("rig-a", 2), nodeRow("rig-a", 3)] }];
+  // Both networks have the same id string, and both enrollments the same account installation id: only the binding's
+  // own enrollment decides. node-3's binding is from an account installation that enrollment no longer has.
+  const binding = (nodeId: string, name: string, installationId: string, accountInstallationId: string) =>
+    ({ nodeId, hubSeat: `${name}@n-net42`, installationId, accountInstallationId, participantName: name, state: "active" }) as unknown as NetworkBinding;
+  const exp = new FleetInventoryExporter({ ...readDeps({ readLocal: routes(seatsRigs), activeBindings: () => [
+    binding("rig-a-node-1", "alpha", a.id, a.installationId), binding("rig-a-node-2", "beta", b.id, b.installationId),
+    binding("rig-a-node-3", "gamma", a.id, "inst-old")] }), installations: store });
+  await exp.round();
+
+  expect(account.puts.map((p) => p.site).sort()).toEqual(["https://account.example", "https://second.example"]);
+  const copy = (site: string) => account.puts.find((p) => p.site === site)!.body;
+  const participants = (body: InventorySnapshot) => body.origins[0]!.rigs![0]!.seats.map((s) => s.participant ?? null);
+  expect(participants(copy("https://account.example"))).toEqual([{ network: "net42", name: "alpha" }, null, null]);
+  expect(participants(copy("https://second.example"))).toEqual([null, { network: "net42", name: "beta" }, null]);
+  // Apart from participants the copies are identical: every seat, state, origin and count.
+  const strip = (body: InventorySnapshot) => JSON.stringify(body, (k, v) => (k === "participant" ? undefined : v));
+  expect(strip(copy("https://account.example"))).toBe(strip(copy("https://second.example")));
+  expect(copy("https://second.example").origins[0]!.rigs![0]!.seats).toHaveLength(3);
+});
+
+it("a registration whose address answers as another machine isn't read as that registration, and an alias of this daemon is listed once", async () => {
+  const other = routes([{ id: "rig-x", name: "x", nodes: [nodeRow("rig-x", 1, { hostSelfId: "host-b" })] }]);
+  const me = routes([{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1, { hostSelfId: SELF })] }]);
+  const built = await buildFleetInventory(readDeps({
+    fetchImpl: remote({ "http://box2.test": other, "http://alias.test": me }),
+    loadRegistry: () => registry({ hosts: [
+      { id: "box2", hostId: "host-a", transport: "http", url: "http://box2.test" },
+      { id: "alias", transport: "http", url: "http://alias.test" },
+    ] }),
+  }));
+  if (!built.ok) throw new Error("not built");
+  expect(built.snapshot.origins.map((o) => [o.origin, o.registration, o.read, o.complete, o.why, "rigs" in o])).toEqual([
+    [SELF, null, "ok", true, null, true],
+    ["host-a", "box2", "ok", false, "partial_read", false],
+  ]);
+  expect(built.snapshot.coverage).toEqual({ expected: 2, sent: 2, complete: 1 });
+});
+
+it("registrations alone over the byte cap send nothing, and say why", async () => {
+  const account = new Account();
+  const { exp } = await exporter(account, { loadRegistry: () => registry({ pullReceivers: [{ id: "p".repeat(130_000) }] }) });
+  await exp.round();
+  expect(account.puts).toHaveLength(0);
+  expect(exp.status()).toMatchObject({ lastRound: { skipped: "too_large" }, installations: [{ state: "unavailable", reason: "too_large" }] });
+});
+
+it("an enrollment replaced while the round read its machines isn't sent the old one's answer; the new one goes next round", async () => {
+  const account = new Account();
+  let replaced = false;
+  const { exp, installation } = await exporter(account, { readLocal: async (path) => {
+    if (!replaced) { replaced = true; db.prepare("UPDATE network_installations SET installation_id = 'inst-2' WHERE id = ?").run(installation.id); }
+    return routes([{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1)] }])(path);
+  } });
+  await exp.round();
+  expect(account.puts).toHaveLength(0);
+  expect(exp.status().installations[0]).toMatchObject({ state: "pending" });
+  await exp.round();
+  expect(account.puts).toHaveLength(1);
+  expect(exp.status().installations[0]).toMatchObject({ state: "accepted" });
+});
+
+it("an account's very long refreshSeconds is held to a day, so the next send stays a real time", async () => {
+  const account = new Account();
+  const { exp } = await exporter(account);
+  account.answer = () => ({ status: 200, json: { ...ACK, refreshSeconds: 1e13 } });
+  await exp.round();
+  expect(exp.status().installations[0]).toMatchObject({ state: "accepted", refreshSeconds: 86_400, nextAt: new Date(clock + 86_400_000).toISOString() });
+});
+
+it("a renewed key resumes an entry an older send left unavailable, and a plain wake doesn't", async () => {
+  const account = new Account();
+  const { exp, installation } = await exporter(account);
+  account.answer = () => ({ status: 503, json: { message: "down" } });
+  await exp.round();
+  expect(exp.status().installations[0]).toMatchObject({ state: "unavailable" });
+  account.answer = () => ({ status: 200, json: ACK });
+  exp.kick();
+  await exp.round();
+  expect(account.puts).toHaveLength(1);
+  exp.kick(installation.id);
+  await exp.round();
+  expect(account.puts).toHaveLength(2);
+  expect(exp.status().installations[0]).toMatchObject({ state: "accepted" });
+});
+
+it("stop doesn't wait out a send the account holds: shutdown goes on after a second", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(clock));
+  const account = new Account();
+  const { installation } = await enrolled(account);
+  const started = latch();
+  const exp = new FleetInventoryExporter({ ...readDeps(), installations: {
+    list: () => [installation],
+    putInventory: async () => { started.release(); return new Promise(() => {}); },
+  } }, { startDelayMs: 10, tickMs: 1000 });
+  exp.start();
+  await vi.advanceTimersByTimeAsync(10);
+  await started.promise;
+  let stopped = false;
+  const stopping = exp.stop().then(() => { stopped = true; });
+  await vi.advanceTimersByTimeAsync(999);
+  expect(stopped).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await stopping;
+  expect(stopped).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
 });
