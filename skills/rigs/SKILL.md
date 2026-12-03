@@ -26,6 +26,10 @@ you use.
 if the person asks. Give what they want built to OpenRig's operator (step 2) instead of building it yourself or with a
 subagent, even while an install step waits on their answer.
 
+**If the person uses Codex:** when OpenRig is running, or they ask for fewer permission prompts, read
+[the one-time offer](references/codex-rules-offer.md). In the current session, offer the ready operator
+handoff first; new rules apply only from the next Codex session. Keep the permissions they chose.
+
 **The journey, in order** (each step is below; these are the ones that get skipped):
 1. Install and set up OpenRig (step 1).
 2. Start OpenRig. If no one is registered, offer to register the person before the handoff (step 2).

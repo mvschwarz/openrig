@@ -275,6 +275,14 @@ describe("submission interruption and fencing", () => {
   });
 });
 
+it("records a typed reply as the answer to the question it names (#3556), with its answer_recorded event", async () => {
+  const f = await jobFixture(); const seq = f.bus.maxSeq();
+  expect((await f.send("/v1/answers/answer_named", { ...f.binding(), answer: { kind: "typed-reply", text: "Ship on Friday" } }, f.token)).status).toBe(200);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done",
+    humanAnswers: { q1: { kind: "typed-reply", text: "Ship on Friday", placement: "explicit", unansweredCount: 0 } } });
+  expect(f.bus.replayAll(seq).filter((e) => e.type === "queue.answer_recorded")).toEqual([expect.objectContaining({ questionId: "q1", complete: true })]);
+});
+
 it("keeps a committed return when audit append fails at close, and rejects a later changed-question repair without writing", async () => {
   const f = await jobFixture(); const sent = { ...f.binding(), answer: { kind: "typed-reply", text: "Keep these words" } };
   const original = f.log.record.bind(f.log);

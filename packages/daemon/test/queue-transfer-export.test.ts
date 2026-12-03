@@ -27,7 +27,7 @@ function seed() {
     INSERT INTO queue_transition_wakes VALUES (3, 'qitem-a', 'armed', 'timer', 'timer-a', NULL);
     INSERT INTO mission_control_actions (action_id, action_verb, qitem_id, actor_session, acted_at, reason, identity_provenance)
       VALUES ('action-a', 'note', 'qitem-a', 'a@demo@origin', '2', 'audit reason', 'transport:v1');
-    INSERT INTO queue_erased_ids VALUES ('qitem-erased', '2', 'delete'), ('qitem-unrelated', '2', 'delete');
+    INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-erased', '2', 'delete'), ('qitem-unrelated', '2', 'delete');
     INSERT INTO queue_erased_rigs VALUES ('rig-demo', 'demo', 'digest', '1', NULL), ('rig-other', 'other', 'digest', '1', NULL);`);
 }
 
@@ -91,7 +91,7 @@ it("selects only local endpoints and includes receipts for named rigs or IDs", (
 it.each([{ kind: "mission", name: "demo" }, { kind: "slice", name: "one" }] as const)(
   "includes only traceable erasure receipts when exporting a $kind", ({ kind, name }) => {
     seed();
-    db.exec("INSERT INTO queue_erased_ids VALUES ('qitem-a', '0', 'delete')");
+    db.exec("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-a', '0', 'delete')");
     const result = readQueueTransfer(db, { kind, names: [name] });
     expect(result.scope.qitemIds).toEqual(["qitem-a"]);
     expect(result.erasedIds.map(row => row.qitemId)).toEqual(["qitem-a"]);

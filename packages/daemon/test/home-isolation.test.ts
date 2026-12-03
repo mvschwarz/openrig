@@ -1,3 +1,4 @@
+import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 // An isolated OPENRIG_HOME that still carries the real HOME or CODEX_HOME is how an isolated test daemon
 // once rewrote the user's ~/.codex/config.toml. The daemon warns and still starts.
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -132,7 +133,7 @@ describe("daemon startup", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { createDaemon } = await import("../src/startup.js");
     const daemon = await createDaemon({ dbPath: process.env.OPENRIG_DB!, tmuxExec: async () => "", cmuxFactory: async () => { throw Error("fixture: no cmux"); } });
-    daemon.db.close();
+    await closeComposedDaemon(daemon);
     return warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("home isolation advisory"));
   }
 

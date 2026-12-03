@@ -10,6 +10,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { DaemonClient } from "../../cli/src/client.js";
 import { queueCommand } from "../../cli/src/commands/queue.js";
 import { runProgram } from "../../cli/src/cli-error.js";
@@ -44,6 +45,8 @@ function harness() {
     await next();
   });
   app.route("/api/queue", queueRoutes());
+  // #3269: a daemon reports its host id, which the CLI names as a lost create's sender when it reads it back.
+  app.get("/healthz", (c) => c.json({ healthy: true, selfHostId: FIXTURE_HOST }));
   const requests: Array<{ path: string; body: Record<string, unknown>; stderr: string[] }> = [];
   const pending: Promise<Response>[] = [];
   const stdout: string[] = [];
@@ -63,7 +66,9 @@ function harness() {
       if (gate) await gate;
       // A client abort does not undo an accepted server request. Deliberately
       // do not pass its signal to the server side of this simulated transport.
-      const response = await app.request(url, { ...init, signal: undefined });
+      // The CLI reaches its own daemon over loopback, as the daemon's node server reports it (#3269: a proven local
+      // create records this host as its sender).
+      const response = await app.request(url, { ...init, signal: undefined }, LOOPBACK_PEER);
       return corrupt ? new Response("{", { status: response.status }) : response;
     })();
     pending.push(server);
@@ -101,13 +106,20 @@ function harness() {
 
 const createArgs = ["create", "--destination", "reader@fixture", "--body", BODY, "--summary", "Retain assignment"];
 
+/** This fixture daemon's own host id. */
+const FIXTURE_HOST = "host-fixture";
+/** The env a request from a client on this machine carries through the daemon's node server. */
+const LOOPBACK_PEER = { incoming: { socket: { remoteAddress: "127.0.0.1" } } };
+
 describe("queue unknown-write reconciliation", () => {
   let h: ReturnType<typeof harness>;
   beforeEach(() => {
     vi.stubEnv("OPENRIG_SESSION_NAME", "writer@fixture");
+    setSelfHostId(FIXTURE_HOST);
     h = harness();
   });
   afterEach(async () => {
+    setSelfHostId(null);
     await Promise.all(h.pending);
     await new Promise<void>((resolve) => setImmediate(resolve));
     h.db.close();
@@ -175,7 +187,7 @@ describe("queue unknown-write reconciliation", () => {
         for await (const chunk of req) body += chunk;
         const response = await h.app.request(`http://queue.invalid${req.url}`, {
           method: req.method, headers: req.headers as Record<string, string>, body,
-        });
+        }, { incoming: req });
         res.writeHead(response.status, { "content-type": "application/json" });
         res.end(await response.text());
       })();
@@ -219,7 +231,7 @@ describe("queue unknown-write reconciliation", () => {
     const first = await h.run([...createArgs, "--no-nudge"]);
     expect(first.code).toBe(0);
     const id = h.rows()[0]!.qitem_id;
-    expect(first.stderr.join("\n")).toContain(`The create committed after all: row ${id}`);
+    expect(first.stderr.join("\n")).toContain(`An equal create from this sender is there: row ${id}`);
     expect(JSON.stringify(first.data)).toContain(id);
     expect(first.data.body).toBe(BODY);
     expect(h.rows()).toHaveLength(1);
@@ -302,14 +314,17 @@ describe("queue unknown-write reconciliation", () => {
     [true, "answers"], [false, "answers"], [true, "is lost too"], [false, "is lost too"],
   ] as const)("a committed create that loses headers is read back once (json=%s; the read-back %s)", async (json, readBack) => {
     let received = 0;
+    // #3269: the read-back reads this daemon's host id, then this sender's item by its id, then (a local row whose
+    // sender wasn't recorded) the row by its id. "Lost too" loses every read-back request before the retry.
+    let retrying = false;
     const server = createServer(async (req, res) => {
       received++;
       let body = "";
       for await (const chunk of req) body += chunk;
       const response = await h.app.request(`http://queue.invalid${req.url}`, {
         method: req.method, headers: req.headers as Record<string, string>, ...(body ? { body } : {}),
-      });
-      if (received === 1 || (received === 2 && readBack === "is lost too")) res.destroy();
+      }, { incoming: req });
+      if (received === 1 || (readBack === "is lost too" && !retrying)) res.destroy();
       else { res.writeHead(response.status, { "content-type": "application/json" }); res.end(await response.text()); }
     });
     try {
@@ -319,23 +334,26 @@ describe("queue unknown-write reconciliation", () => {
       if (!address || typeof address === "string") throw new Error("missing fixture address");
       h.networkEndpoint(`http://127.0.0.1:${address.port}`);
       const first = await h.run([...createArgs, "--no-nudge"], json);
-      expect(received).toBe(2);
+      // The create, then its read-back.
+      expect(received).toBeGreaterThanOrEqual(2);
       expect(h.rows()).toHaveLength(1);
       const id = h.rows()[0]!.qitem_id;
       expect(h.rows()[0]!.body).toBe(BODY);
       expect(first.stderr.join("\n")).toContain(id);
       if (readBack === "answers") {
         expect(first.code).toBe(0);
-        expect(first.stderr.join("\n")).toContain("The create committed after all");
+        expect(first.stderr.join("\n")).toContain("An equal create from this sender is there");
         if (json) expect(JSON.stringify(first.data)).toContain(id);
         return;
       }
       expect(first.code).toBe(1);
       const rendered = json ? JSON.stringify(first.data) : first.stderr.join("\n");
       expect(rendered).toContain("--id");
+      retrying = true;
+      const beforeRetry = received;
       const retry = await h.run([...createArgs, "--id", id, "--no-nudge"]);
       expect(retry.code).toBe(0);
-      expect(received).toBe(3);
+      expect(received).toBe(beforeRetry + 1);
       expect(h.rows()).toHaveLength(1);
       expect(rendered).not.toContain("The command was not delivered.");
       if (json) expect(first.data.error.consequence).toContain("UNKNOWN");

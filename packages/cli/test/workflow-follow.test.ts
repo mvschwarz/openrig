@@ -107,6 +107,17 @@ describe("workflow-follow (WF3 FR-1)", () => {
     expect(EXIT_WORKFLOW_FAILED).toBe(3);
   });
 
+  it("releases unsuccessful stream responses before falling back to polling", async () => {
+    const h = makeHarness({
+      traceResponses: [ACTIVE_SNAPSHOT, { status: 200, data: { instance: { instanceId: "WF1", status: "completed" } } }],
+      streams: [],
+    });
+    const cancel = vi.fn();
+    h.io.fetchImpl = async () => new Response(new ReadableStream({ cancel }), { status: 503 });
+    h.io.sleep = async () => { expect(cancel).toHaveBeenCalledTimes(2); };
+    expect(await followInstance(h.client, "WF1", { json: true, io: h.io, maxReconnects: 1 })).toBe(0);
+  });
+
   it("streams to completion and returns 0", async () => {
     const h = makeHarness({
       traceResponses: [ACTIVE_SNAPSHOT],

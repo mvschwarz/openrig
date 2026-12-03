@@ -113,6 +113,7 @@ interface SavedOutcome {
   outcome: "recorded" | "answered";
   unanswered: string[];
   message?: string;
+  unplaced?: boolean;
   notClosed?: boolean;
   code?: string;
 }
@@ -217,6 +218,9 @@ export function FeedCardQuestionAsk({
   );
   const [ownWordsOpen, setOwnWordsOpen] = useState(false);
   const [ownWordsText, setOwnWordsText] = useState("");
+  // The question the draft was started for (#3556), and the notice shown when it was answered while the person typed.
+  const [draftFor, setDraftFor] = useState<string | null>(null);
+  const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [lastOutcome, setLastOutcome] = useState<SavedOutcome | null>(() => cached?.lastOutcome ?? null);
   const [actionError, setActionError] = useState<ActionErrorSummary | null>(() => cached?.settled?.error ?? null);
   const [revisionLoadFailed, setRevisionLoadFailed] = useState(false);
@@ -289,6 +293,7 @@ export function FeedCardQuestionAsk({
   const totalQuestions = questions.length;
   const answeredCount = questions.filter((q) => ownAnswer(mergedAnswers, q.id) !== undefined).length;
   const allAnswered = totalQuestions > 0 && answeredCount === totalQuestions;
+  const openQuestions = questions.filter((q) => ownAnswer(mergedAnswers, q.id) === undefined);
   const askerLabel = askerSession ?? "the asker";
   const requestActorSession = recipientSession && isHumanSeatSessionRef(recipientSession) ? recipientSession : actorSession;
   const identityText = `Answering as human@host (unattributed)${recipientSession && recipientSession !== "human@host" ? ` on ${recipientSession}'s ask` : ""}`;
@@ -363,6 +368,36 @@ export function FeedCardQuestionAsk({
     saveSnapshot({ revision: nextRev ?? localRevision, settled: { refreshedItem: effectiveItem, fallbackState, error: opts?.errSummary ?? null } });
   }
 
+  /** The person's own words: to the first open question by name (#3556), or with closeAsk the whole request, closed now. */
+  function sendOwnWords(closeAsk: boolean) {
+    const trimmed = ownWordsText.trim();
+    if (!trimmed) return;
+    const firstOpen = questions.find((q) => ownAnswer(mergedAnswers, q.id) === undefined);
+    // Words go to the question they were typed for. If that one was answered meanwhile (here or elsewhere), send nothing
+    // and say so; the next Send goes to the question now first open. Send and close names no question, so it goes through.
+    const boundTo = draftFor ?? firstOpen?.id ?? null;
+    if (!closeAsk && questions.length > 1 && firstOpen && boundTo !== firstOpen.id) {
+      const was = questions.find((q) => q.id === boundTo)?.question ?? "The question you were answering";
+      setDraftFor(firstOpen.id);
+      setDraftNotice(`“${was}” was answered while you were typing, so nothing was sent. Check your words: Send now answers “${firstOpen.question}”.`);
+      return;
+    }
+    setDraftNotice(null);
+    submitAnswer(
+      "words",
+      `${closeAsk ? "close" : "words"}:${firstOpen?.id ?? ""}:${trimmed}:${effectiveRevision ?? "none"}`,
+      // A one-question ask's words keep their old path (they close it); only a several-question ask names the question.
+      closeAsk ? { decision: trimmed, closeAsk: true }
+        : { decision: trimmed, ...(firstOpen && questions.length > 1 ? { questionId: firstOpen.id } : {}) },
+      (prev) => (firstOpen ? { ...prev, [firstOpen.id]: { kind: "typed-reply", text: trimmed } } : prev),
+      () => {
+        setOwnWordsOpen(false);
+        setOwnWordsText("");
+        setDraftFor(null);
+      },
+    );
+  }
+
   function submitAnswer(
     source: "option" | "words" | "resend",
     signature: string,
@@ -426,10 +461,13 @@ export function FeedCardQuestionAsk({
             );
           }
           let updatedAnswers = mergedAnswers;
+          // Words that went back to the asker unplaced changed no answer (#3556). A reconciled retry returns the saved row,
+          // which is what was recorded: nothing is assumed on top of it.
+          const wentBackUnplaced = result.answer?.unplaced === true;
           if (closed?.humanAnswers) {
             updatedAnswers = normalizeHumanAnswers(closed.humanAnswers);
             setLocalAnswers(updatedAnswers);
-          } else {
+          } else if (!wentBackUnplaced && !result.reconciled) {
             updatedAnswers = applyOptimistic();
           }
           if (result.answer?.outcome !== "answered" && closedState && TERMINAL_STATES.has(closedState)) {
@@ -490,7 +528,9 @@ export function FeedCardQuestionAsk({
           const unknown = !code || (typeof typedErr.status === "number" && typedErr.status >= 500);
           const errSummary: ActionErrorSummary = { code, message: typedErr.message, source, unknown };
           setActionError(errSummary);
-          if (code === "qitem_already_terminal" || code === "decision_revision_changed" || (code === "answer_not_closed" && source !== "words")) {
+          // answer_not_closed refreshes whatever was sent: typed words that completed the set are recorded on the row (#3556),
+          // and words that would have closed the whole ask aren't, which the server's row shows either way.
+          if (code === "qitem_already_terminal" || code === "decision_revision_changed" || code === "answer_not_closed") {
             void refreshQueueRow({ code, details, errSummary });
           }
         },
@@ -595,24 +635,28 @@ export function FeedCardQuestionAsk({
       ? "Sending..."
       : allAnswered
         ? "All answered and recorded. Not sent yet."
-        : lastOutcome?.outcome === "recorded"
-          ? `Recorded. ${answeredCount} of ${totalQuestions} answered. Not sent yet.`
-          : answeredCount > 0
-            ? `${answeredCount} of ${totalQuestions} answered. Not sent yet.`
-            : revisionUnavailable
-              ? "Could not load request state. Answer in the TUI (rig tui) or retry."
-              : !hasRevision
-                ? "Loading request state..."
-                : totalQuestions === 1
-                  ? `Your answer goes to ${askerLabel} when answered.`
-                  : `Your answers go to ${askerLabel} when all ${totalQuestions} are answered.`;
+        : lastOutcome?.unplaced
+          ? `Not placed on a question. ${answeredCount} of ${totalQuestions} answered.`
+          : lastOutcome?.outcome === "recorded"
+            ? `Recorded. ${answeredCount} of ${totalQuestions} answered. Not sent yet.`
+            : answeredCount > 0
+              ? `${answeredCount} of ${totalQuestions} answered. Not sent yet.`
+              : revisionUnavailable
+                ? "Could not load request state. Answer in the TUI (rig tui) or retry."
+                : !hasRevision
+                  ? "Loading request state..."
+                  : totalQuestions === 1
+                    ? `Your answer goes to ${askerLabel} when answered.`
+                    : `Your answers go to ${askerLabel} when all ${totalQuestions} are answered.`;
   const errorLeadIn = actionError?.unknown
     ? "Outcome unknown — couldn't confirm whether your answer went through."
     : actionError?.code === "answer_not_closed" && actionError?.source !== "words"
       ? "Your choices are recorded."
-      : actionError?.source === "words"
-        ? "Not recorded or sent. Your text is still here."
-        : "Answer not recorded.";
+      : actionError?.code === "answer_not_closed" && allAnswered
+        ? "Your answers are recorded."
+        : actionError?.source === "words"
+          ? "Not recorded or sent. Your text is still here."
+          : "Answer not recorded.";
 
   return (
     <div data-testid={`feed-card-questions-${cardId}`} className="w-full space-y-3">
@@ -719,13 +763,24 @@ export function FeedCardQuestionAsk({
               rows={3}
               value={ownWordsText}
               disabled={controlsDisabled}
-              onChange={(e) => setOwnWordsText(e.target.value)}
+              onChange={(e) => {
+                setOwnWordsText(e.target.value);
+                if (!e.target.value.trim()) setDraftFor(null);
+                else if (draftFor === null) setDraftFor(openQuestions[0]?.id ?? null);
+              }}
               placeholder="Answer in your own words..."
               className="w-full px-2 py-1.5 bg-surface-container-lowest border border-outline font-body text-[12px] text-on-surface focus:outline-none focus:border-primary disabled:opacity-50"
             />
             <p className="font-mono text-[10px] text-on-surface-variant break-words">
-              Sends now and closes this request. Questions you haven&apos;t answered stay unanswered.
+              {openQuestions.length > 1
+                ? `Send answers “${openQuestions[0]?.question}” only; this request stays open until every question has an answer. Send and close answers it and closes the request now, with ${openQuestions.length - 1} question${openQuestions.length === 2 ? "" : "s"} unanswered.`
+                : "Sends now and closes this request."}
             </p>
+            {draftNotice ? (
+              <p data-testid={`feed-card-own-words-moved-${cardId}`} role="status" className="font-body text-[11px] leading-relaxed text-on-surface break-words">
+                {draftNotice}
+              </p>
+            ) : null}
             <div className="flex flex-col min-[360px]:flex-row min-[360px]:justify-end gap-1.5">
               <button
                 type="button"
@@ -736,25 +791,22 @@ export function FeedCardQuestionAsk({
               >
                 Cancel
               </button>
+              {openQuestions.length > 1 ? (
+                <button
+                  type="button"
+                  data-testid={`feed-card-own-words-send-close-${cardId}`}
+                  disabled={controlsDisabled || ownWordsText.trim().length === 0}
+                  onClick={() => sendOwnWords(true)}
+                  className={cn(ACTION_BTN_CLASS, "border border-primary text-primary hover:bg-surface-variant")}
+                >
+                  Send and close
+                </button>
+              ) : null}
               <button
                 type="button"
                 data-testid={`feed-card-own-words-send-${cardId}`}
                 disabled={controlsDisabled || ownWordsText.trim().length === 0}
-                onClick={() => {
-                  const trimmed = ownWordsText.trim();
-                  if (!trimmed) return;
-                  const firstOpen = questions.find((q) => ownAnswer(mergedAnswers, q.id) === undefined);
-                  submitAnswer(
-                    "words",
-                    `words:${trimmed}:${effectiveRevision ?? "none"}`,
-                    { decision: trimmed },
-                    (prev) => (firstOpen ? { ...prev, [firstOpen.id]: { kind: "typed-reply", text: trimmed } } : prev),
-                    () => {
-                      setOwnWordsOpen(false);
-                      setOwnWordsText("");
-                    },
-                  );
-                }}
+                onClick={() => sendOwnWords(false)}
                 className={cn(ACTION_BTN_CLASS, "bg-primary text-on-primary hover:opacity-90")}
               >
                 {mutation.isPending ? "Sending..." : "Send"}

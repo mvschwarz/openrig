@@ -253,7 +253,7 @@ export class HistoryQuery {
     const pattern = keywords.join("|");
 
     // Try rg first — use -e to avoid dash-led patterns being parsed as flags
-    const rgResult = await this.exec("rg", ["-i", "--no-filename", "-e", pattern, rigDir]);
+    const rgResult = await this.exec("rg", ["-i", "--no-filename", "--no-ignore", "-e", pattern, rigDir]);
 
     if (rgResult.exitCode === 0 || rgResult.exitCode === 1) {
       const excerpts = this.parseExcerpts(rgResult.stdout);
