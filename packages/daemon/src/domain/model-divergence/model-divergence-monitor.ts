@@ -22,7 +22,7 @@
 
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import { CANONICAL_MODEL_PINS } from "../spec-validation-advisory.js";
+import { CANONICAL_MODEL_PINS, isUnmappedClaudeSelector } from "../spec-validation-advisory.js";
 
 export interface PinnedSeat {
   nodeId: string;
@@ -129,9 +129,9 @@ export function formatProclamation(p: Omit<ModelDivergenceProclamation, "channel
 export class ModelDivergenceMonitor {
   /** Generations already given their one verdict (match or proclaimed divergence). */
   private readonly settled = new Set<string>();
-  /** r1 B8 finding — OBSERVABLE PENDING: consecutive no-signal polls per generation. Detection
-   *  silence is the failure class one layer under channel silence: a seat whose effective model
-   *  never reads must be VISIBLE as never-checked, not skipped by a bare continue forever. */
+  /** r1 B8 finding — OBSERVABLE PENDING: consecutive polls without a verdict per generation.
+   *  Detection silence is the failure class one layer under channel silence: a seat that can't be
+   *  checked must be VISIBLE as never-checked, not skipped by a bare continue forever. */
   private readonly pendingPolls = new Map<string, number>();
   private readonly pendingReasons = new Map<string, string>();
   private readonly pendingWarned = new Set<string>();
@@ -155,7 +155,7 @@ export class ModelDivergenceMonitor {
     this.timer = null;
   }
 
-  /** Pinned generations currently pending (no effective read yet) with their poll counts — the
+  /** Pinned generations currently pending (no verdict yet) with their poll counts and reason — the
    *  observable face of detection-pending (tests + any future status surface). */
   pendingSeats(): Array<{ key: string; polls: number; reason: string | null }> {
     return [...this.pendingPolls.entries()].map(([key, polls]) => ({ key, polls, reason: this.pendingReasons.get(key) ?? null }));
@@ -197,25 +197,18 @@ export class ModelDivergenceMonitor {
     if (this.settled.has(key)) return;
     const read = await this.deps.readEffectiveModel(seat, cycle);
     if (!read.ok) {
-      // PENDING, never assumed — and never invisible: past the threshold this generation is
-      // named ONCE as never-checked (r1 measured real codex rollouts whose signal sat outside
-      // the bounded read; without this line such a seat would be skipped silently forever).
-      const polls = (this.pendingPolls.get(key) ?? 0) + 1;
-      this.pendingPolls.set(key, polls);
-      this.pendingReasons.set(key, read.reason);
-      if (polls >= PENDING_VISIBILITY_POLLS && !this.pendingWarned.has(key)) {
-        this.pendingWarned.add(key);
-        this.warn(
-          `[model-divergence] ${seat.sessionName} (pin ${seat.pinnedModel}) has NO effective-model ` +
-          `read after ${polls} polls — this seat is pinned but UNCHECKED (${read.reason}). ` +
-          `A divergence here would currently be invisible.`,
-        );
-      }
+      this.markPending(key, seat, read.reason, "has NO effective-model read");
+      return;
+    }
+    const pins = read.pinReadings ?? [seat.pinnedModel];
+    // A selector with no fixed model id leaves nothing to expect, and the model that answered can't
+    // stand in for it (it may be a fallback): UNKNOWN, and the generation stays open.
+    if (seat.runtime === "claude-code" && pins.some(isUnmappedClaudeSelector)) {
+      this.markPending(key, seat, "pin has no fixed model id", `answered ${read.model} but has nothing to compare it with`);
       return;
     }
     this.pendingPolls.delete(key);
     this.pendingReasons.delete(key);
-    const pins = read.pinReadings ?? [seat.pinnedModel];
     if (pins.some((pin) => modelsMatch(pin, read.model, seat.runtime))) {
       this.settled.add(key);
       return;
@@ -229,6 +222,23 @@ export class ModelDivergenceMonitor {
     }
     if (!alreadyProclaimed) fired.push(await this.proclaim(seat, read.model, occurrenceId));
     this.settled.add(key);
+  }
+
+  /** PENDING, never assumed — and never invisible: past the threshold this generation is named
+   *  ONCE as unchecked (r1 measured real codex rollouts whose signal sat outside the bounded read;
+   *  without this line such a seat would be skipped silently forever). */
+  private markPending(key: string, seat: PinnedSeat, reason: string, state: string): void {
+    const polls = (this.pendingPolls.get(key) ?? 0) + 1;
+    this.pendingPolls.set(key, polls);
+    this.pendingReasons.set(key, reason);
+    if (polls >= PENDING_VISIBILITY_POLLS && !this.pendingWarned.has(key)) {
+      this.pendingWarned.add(key);
+      this.warn(
+        `[model-divergence] ${seat.sessionName} (pin ${seat.pinnedModel}) ${state} ` +
+        `after ${polls} polls — this seat is pinned but UNCHECKED (${reason}). ` +
+        `A divergence here would currently be invisible.`,
+      );
+    }
   }
 
   private async proclaim(seat: PinnedSeat, effectiveModel: string, occurrenceId: string): Promise<ModelDivergenceProclamation> {
@@ -299,8 +309,9 @@ export class ModelDivergenceMonitor {
  *  (spec-validation-advisory.ts) is the SINGLE mapping home — spec validation nudges pins
  *  toward canonical ids with it, and this detector canonicalizes the pinned string through the
  *  same data before comparing. Never add a second map here, and never token containment: an
- *  unknown alias or a fallback model canonicalizes to itself and still diverges. Raw
- *  pinned/effective strings travel untouched in any proclamation. */
+ *  unknown alias or a fallback model canonicalizes to itself and still diverges. (A Claude Code
+ *  selector with no fixed model id never reaches this verdict: the monitor reads it as unknown.)
+ *  Raw pinned/effective strings travel untouched in any proclamation. */
 export function modelsMatch(pinned: string, effective: string, runtime?: string | null): boolean {
   // Claude's [1m] selects the context window, not a different model. Other runtimes keep it literal.
   const modelId = (model: string) => runtime === "claude-code" ? model.trim().replace(/\[1m\]$/i, "") : model;
