@@ -559,7 +559,7 @@ function refuse(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, 
  *  was an earlier requester question of the same work and it's closed here, the wait that question recorded, and so on, to
  *  the first one still open. Each recorded wait must match the version its question recorded. Null when the walk ends
  *  anywhere else: a wait that wasn't blocked, a closed item that isn't one of this work's questions, an unreadable record,
- *  a loop, or too many steps. */
+ *  or a loop. */
 function firstOpenPriorWait(deps: NetworkRequestDeps, workId: string, destination: string, question: QueueItem): string | null {
   const seen = new Set([question.qitemId]);
   let asked = question;

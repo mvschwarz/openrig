@@ -1395,7 +1395,6 @@ describe("network connector", () => {
       expect(caught).toMatchObject({ kind: "unavailable", code, message: "Try again." });
     });
 
-
     it.each([8, 9])("a refused chain of %i earlier waits keeps its first open question", async (hops) => {
       const { binding, work, first } = await asked();
       hub.refuseCreate = (input) => input.requesterOf ? new HubError("unavailable", "Not confirmed yet.") : null;
