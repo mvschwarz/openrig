@@ -9,7 +9,7 @@
 // values THIS reproduction emits and the perturbation tests prove the identity fields are folded in
 // — but the DEFINITIVE correctness check is a byte-for-byte read-back of a real Codex `[hooks.state]`
 // after `/hooks`→"Trust all" (the QA VM proof). Until that read-back confirms them, the exact
-// key_source (resolved folder plus file name) and positional indices are PROVISIONAL. A mismatch is
+// key_source (the config file's resolved path) and positional indices are PROVISIONAL. A mismatch is
 // fail-safe (gate reappears + Layer-2 keystroke floor), never a false-trusted run.
 import { describe, it, expect, vi } from "vitest";
 import nodeFs from "node:fs";
@@ -30,8 +30,10 @@ const COMMAND = `node "${RELAY}"`;
 const EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest"] as const;
 
 // PIN TO VM READ-BACK (qa gate) — PROVISIONAL from open-source reproduction (PR #20321 / commits
-// 0452dca, ffcc9cc; codex-rs fingerprint.rs version_for_toml). Codex0.167.2 hooks/list confirms
-// the source folder is resolved, while the config file keeps its own name even when it is linked.
+// 0452dca, ffcc9cc; codex-rs fingerprint.rs version_for_toml). The fixture's keySource is the plain mock
+// path. This release keys by the config file's resolved path; how each Codex version spells a linked
+// file is unresolved (Codex 0.167.2 hooks/list was read as resolving the folder and keeping a linked
+// file's own name).
 const PROVISIONAL_FIXTURE: Record<(typeof EVENTS)[number], { key: string; hash: string }> = {
   SessionStart: {
     key: `${CONFIG}:session_start:0:0`,
@@ -359,13 +361,15 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
       makeAdapter(fs).ensureCodexActivityHooks();
       const written = fs._store[CONFIG]!;
       expect(() => parseToml(written)).not.toThrow();
-      const canonical = computeCodexHookTrust("SessionStart", { keySource: sources.parent, command: COMMAND, timeoutSec: 5 });
-      expect(parseToml(written)).toMatchObject({ hooks: { state: { [canonical.key]: { trusted_hash: canonical.hash } } } });
+      // The release keys trust by the config file's resolved path; a quoted hash there is updated in place.
+      const canonical = computeCodexHookTrust("SessionStart", { keySource: sources.file, command: COMMAND, timeoutSec: 5 });
+      expect(parseToml(written)).toMatchObject({ hooks: { state: { [canonical.key]: { trusted_hash: canonical.hash,
+        ...(source === "file" ? { enabled: false } : {}) } } } });
       expect(written).toContain(person);
     } finally { nativeRealpath.mockRestore(); }
   });
 
-  it("trusts inline source aliases while keeping conflicting enabled choices", () => {
+  it("trusts only the resolved config path and leaves choices under other spellings as they are", () => {
     const canonicalHome = nodePath.join("/resolved", "codex");
     const canonicalFile = nodePath.join("/storage", "source.toml");
     const parentSource = nodePath.join(canonicalHome, "config.toml");
@@ -385,14 +389,14 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
       if (!parsed || typeof parsed !== "object") throw new Error("missing hooks");
       const state: unknown = Reflect.get(parsed, "state");
       if (!state || typeof state !== "object") throw new Error("missing state");
-      for (const [index, source] of [CONFIG, parentSource, canonicalFile].entries()) {
-        for (const event of EVENTS) {
-          const { key, hash } = computeCodexHookTrust(event, { keySource: source, command: COMMAND, timeoutSec: 5 });
-          expect(Reflect.get(state, key)).toEqual({ trusted_hash: hash,
-            ...(event === "Stop" ? { enabled: index === 0 } : {}) });
-        }
+      for (const event of EVENTS) {
+        const { key, hash } = computeCodexHookTrust(event, { keySource: canonicalFile, command: COMMAND, timeoutSec: 5 });
+        expect(Reflect.get(state, key)).toEqual({ trusted_hash: hash });
       }
-      expect(Object.keys(state)).toHaveLength(12);
+      // One key per hook: a choice recorded under another spelling is neither trusted nor carried.
+      expect(Reflect.get(state, `${CONFIG}:stop:0:0`)).toEqual({ enabled: true });
+      expect(Reflect.get(state, `${parentSource}:stop:0:0`)).toEqual({ enabled: false });
+      expect(Object.keys(state)).toHaveLength(6);
       adapter.ensureCodexActivityHooks();
       expect(fakeFs._store[CONFIG]).toBe(config);
     } finally {
@@ -403,7 +407,7 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
   it.skipIf(process.platform === "win32").each([
     { json: false, linkedHome: false }, { json: true, linkedHome: false },
     { json: false, linkedHome: true }, { json: true, linkedHome: true },
-  ])("trusts source aliases without replacing links (JSON: $json, linked home: $linkedHome)", ({ json, linkedHome }) => {
+  ])("trusts only the resolved path without replacing links (JSON: $json, linked home: $linkedHome)", ({ json, linkedHome }) => {
     const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "codex-linked-trust-"));
     try {
       const home = nodePath.join(root, "home"); nodeFs.mkdirSync(home);
@@ -426,8 +430,8 @@ describe("OPR.0.4.3.33 — provisioning-seam coupling (ensureCodexActivityHooks 
       const states: unknown = Reflect.get(hooks, "state");
       if (!states || typeof states !== "object") throw new Error("missing trust table");
       const file = nodePath.join(selectedHome, json ? "hooks.json" : "config.toml");
-      const sources = [...new Set([file,
-        nodePath.join(nodeFs.realpathSync.native(home), nodePath.basename(file)), nodeFs.realpathSync.native(file)])];
+      // One key per hook: the file's resolved path, whichever of these layouts reaches it.
+      const sources = [nodeFs.realpathSync.native(file)];
       expect(Object.keys(states).sort()).toEqual(sources.flatMap(source =>
         ["permission_request", "session_start", "stop", "user_prompt_submit"].map(event => `${source}:${event}:0:0`)).sort());
       expect(nodeFs.lstatSync(nodePath.join(home, "config.toml")).isSymbolicLink()).toBe(true);
