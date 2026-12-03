@@ -258,7 +258,7 @@ export function validatePreRestore(
   return {
     blockers: blockers.filter(blocker => !keptBlocker(blocker)),
     warnings: [...warnings, ...blockers.filter(keptBlocker).map(blocker =>
-      `${blocker.code}: ${blocker.message} (restore keeps ${blocker.logicalId ?? "this drained pool agent"} down, so this doesn't block a restore)`)],
+      `${blocker.code}: ${blocker.message} (restore keeps ${blocker.logicalId ?? "this seat"} down, so this doesn't block a restore)`)],
   };
 }
 

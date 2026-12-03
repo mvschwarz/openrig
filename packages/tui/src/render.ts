@@ -569,9 +569,11 @@ function queueRows(snap: FleetSnapshot): FleetSnapshot["attention"] {
 }
 
 function recentWorkText(snap: FleetSnapshot, row: RecentTransitionSnap): string {
+  const recorded = row.summary?.trim() || row.bodyPreview?.trim();
+  if (recorded) return recorded;
   const qitem = queueRows(snap).find((candidate) => candidate.qitemId === row.qitemId);
   const work = qitem?.summary?.trim() || qitem?.body.split("\n").find((line) => line.trim())?.trim();
-  return row.summary?.trim() || row.bodyPreview?.trim() || work || "no work served";
+  return work || "no work served";
 }
 
 function agentDrillForSession(snap: FleetSnapshot, session: string): Action | undefined {
