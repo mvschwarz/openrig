@@ -1995,8 +1995,8 @@ Examples:
     .addHelpText("after", `
 Siblings are untouched. A dead seat is refused (use rig seat clean), except a
 seat that declares keep_alive: its stop is recorded, so it stays down. A seat
-that has never had a session (created without launching, or whose starts were
-all rolled back) has nothing to kill: its stop and reason are recorded, so
+that has never started (created without launching, or whose starts all ended
+before they were ready) has nothing to kill: its stop and reason are recorded, so
 restore, rig start, rig start --last, queued work and keep_alive leave it down
 until a start of it is ready. Start it explicitly with rig launch <rig> <seat>.
 Repeating the stop keeps the first record. An adopted

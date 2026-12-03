@@ -137,10 +137,14 @@ describe("a stop recorded before a seat's first start", () => {
       teaching: expect.stringContaining("stopped before its first start, so it starts only when started explicitly") });
     expect(classifyColdStartStop(db, b.id)).toEqual({ kind: "intentional", operator: "person@external", reason: "later", beforeFirstStart: true });
 
-    // keep_alive's relaunch refuses it under the lease.
+    // keep_alive's relaunch refuses it under the lease. The seat declares keep_alive, so the refusal is the stop's,
+    // not the missing declaration's.
+    db.prepare("UPDATE nodes SET keep_alive = 1 WHERE id = ?").run(b.id);
     const keepAlive = await setup.restoreOrchestrator.launchSingleNode(rigId(), "dev.b", { keepAlive: true });
-    expect(keepAlive).toMatchObject({ ok: false, code: "stop_requested" });
+    expect(keepAlive).toMatchObject({ ok: false, code: "stop_requested", message: "'dev.b' was asked to stop; it wasn't relaunched." });
     expect(launches).toEqual([a.id]);
+    expect(sessionsOf(b.id)).toEqual([]);
+    db.prepare("UPDATE nodes SET keep_alive = 0 WHERE id = ?").run(b.id);
 
     // The explicit start: the existing single-seat launch.
     const started = await post(`/api/rigs/${rigId()}/nodes/dev.b/launch`, {});
@@ -193,6 +197,46 @@ describe("a stop recorded before a seat's first start", () => {
     gone.add("dev-b@team");
     expect((await stop("dev-b@team")).body).toMatchObject({ ok: false, code: "session_not_live" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start WHERE node_id = ?").get(b.id)).toEqual({ n: 0 });
+  });
+
+  // A fresh launch whose startup fails is ended: its row is marked exited and the binding cleared
+  // (compensateFailedFreshLaunch). With no ready ever recorded for the seat, that row is a launch that ended before ready.
+  it("a failed first fresh launch, ended and marked exited, leaves the seat never started; a seat that started keeps its refusal", async () => {
+    running("dev.a");
+    const fresh = (seat: string) => post(`/api/seat/launch/${seat}`, { fresh: true, reason: "first start" });
+
+    // dev.b: stopped, then started explicitly, and that start failed. A repeated stop reports the first record. (Each
+    // seat's tmux session is absent before its launch, and the failed launch's own session is ended.)
+    const b = recorded("dev.b");
+    expect((await stop("dev-b@team")).body).toMatchObject({ ok: true, beforeFirstStart: true });
+    const recordedAt = stopBeforeStart(db, b.id)!.recordedAt;
+    failLaunch.add(b.id);
+    gone.add("dev-b@team");
+    expect((await fresh("dev-b@team")).body).toMatchObject({ ok: false });
+    expect(sessionsOf(b.id)).toEqual([{ status: "exited" }]);
+    expect(setup.sessionRegistry.getBindingForNode(b.id)).toBeNull();
+    expect((await stop("dev-b@team", { reason: "again" })).body).toMatchObject({ ok: true, beforeFirstStart: true, alreadyRecorded: true });
+    expect(stopBeforeStart(db, b.id)).toEqual({ reason: "later", operator: "person@external", recordedAt });
+
+    // dev.c: started explicitly with no stop, and that start failed: a stop now is a stop before its first start.
+    const c = recorded("dev.c");
+    failLaunch.add(c.id);
+    gone.add("dev-c@team");
+    expect((await fresh("dev-c@team")).body).toMatchObject({ ok: false });
+    expect(sessionsOf(c.id)).toEqual([{ status: "exited" }]);
+    expect((await stop("dev-c@team")).body).toMatchObject({ ok: true, beforeFirstStart: true });
+    expect((await stop("dev-c@team")).body).toMatchObject({ ok: true, beforeFirstStart: true, alreadyRecorded: true });
+
+    // dev.s started (ready); its next fresh launch failed the same way. It started, so its stop is refused as before.
+    const s = running("dev.s");
+    const ran = db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(s.id) as { id: string };
+    setup.sessionRegistry.updateStartupStatus(ran.id, "ready", new Date().toISOString());
+    failLaunch.add(s.id);
+    gone.add("dev-s@team");
+    expect((await fresh("dev-s@team")).body).toMatchObject({ ok: false });
+    expect(sessionsOf(s.id)).toEqual([{ status: "superseded" }, { status: "exited" }]);
+    expect((await stop("dev-s@team")).body).toMatchObject({ ok: false, code: "session_not_live" });
+    expect(stopBeforeStart(db, s.id)).toBeNull();
   });
 
   it("launches rolled back before they were ready leave a seat never started; an earlier adopted session doesn't", async () => {

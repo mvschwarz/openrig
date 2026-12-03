@@ -1401,7 +1401,7 @@ export class SeatLifecycleService {
       if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
         return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator);
       }
-      // Only rolled-back launches, none of which started: the seat has never started.
+      // No session of this seat ever reached ready, and none is current: the seat has never started.
       if (neverStarted(this.db, resolved.nodeId)) return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
       return {
         ok: false,
@@ -1429,6 +1429,9 @@ export class SeatLifecycleService {
     };
     const initial = selection();
     if (initial) return initial;
+    // The caller's own refusal, read after the lease and the probe, like the live stop's: a stop it withdrew isn't recorded.
+    const recordIfStillWanted = (seat: SeatDescriptor): StopSeatResult =>
+      input.recheck?.() ?? this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
     try {
       return await guard.lifecycle([expected.nodeId], async () => {
         const stale = selection();
@@ -1437,7 +1440,7 @@ export class SeatLifecycleService {
         if (expected.sessionId === null) {
           const current = this.resolveSeat(input.seatRef);
           if ("code" in current) return { ok: false, code: "selection_changed", message: "The selected seat changed." };
-          return this.recordStopBeforeFirstStart(this.describe(current), input.reason, input.operator);
+          return recordIfStillWanted(this.describe(current));
         }
         guard.checkInput(expected.nodeId);
         const resolved = this.resolveSeat(input.seatRef);
@@ -1454,7 +1457,7 @@ export class SeatLifecycleService {
           if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
             return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator, selection);
           }
-          if (neverStarted(this.db, resolved.nodeId)) return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
+          if (neverStarted(this.db, resolved.nodeId)) return recordIfStillWanted(seat);
           return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to stop.`, guidance: "A dead seat with stale records is returned to launchable with: rig seat clean" };
         }
         const recheck = input.recheck;

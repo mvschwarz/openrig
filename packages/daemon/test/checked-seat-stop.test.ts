@@ -293,4 +293,32 @@ describe("seat-stop.v1 checked stop", () => {
     expect(status(a.session.id)).toBe("running");
     expect(registry.getBindingForNode(a.node.id)).not.toBeNull();
   });
+
+  // A seat pool's drain passes its own condition as `recheck`. Read after the lease (a seat with no session) and after the
+  // probe (a launch rolled back before ready), a condition that no longer holds records no stop; an unchanged one records
+  // it, and a repeat keeps the first record.
+  it("records a stop before a first start only while the caller's recheck still allows it", async () => {
+    type Recheck = NonNullable<Parameters<SeatLifecycleService["stopSeat"]>[0]["recheck"]>;
+    const a = seat("dev.a");
+    repo.addNode(a.node.rigId, "dev.empty", { runtime: "claude-code" });
+    const rolled = seat("dev.rolled");
+    registry.updateStatus(rolled.session.id, "superseded");
+    onProbe = () => { throw new Error("can't find session: gone"); };
+    const withdrawn = { ok: false, code: "selection_changed", message: "fixture: the pool no longer drains this seat" } as const;
+    const checked = (name: string, review: unknown, recheck: Recheck) =>
+      service.stopSeat({ seatRef: name, reason: "operator requested pause", expected: review, recheck });
+    const stops = () => db.prepare("SELECT node_id FROM seat_stops_before_start ORDER BY node_id").all();
+    for (const name of ["dev.empty", rolled.name]) {
+      let asked = 0;
+      expect(await checked(name, expected(name), () => { asked++; return withdrawn; }), name).toEqual(withdrawn);
+      expect(asked, name).toBe(1);
+    }
+    expect(stops()).toEqual([]);
+    for (const name of ["dev.empty", rolled.name]) {
+      expect(await checked(name, expected(name), () => null), name).toMatchObject({ ok: true, beforeFirstStart: true });
+      expect(await checked(name, expected(name), () => null), name).toMatchObject({ ok: true, beforeFirstStart: true, alreadyRecorded: true });
+    }
+    expect(stops()).toHaveLength(2);
+    expect(commands.some(command => command.includes("kill-session"))).toBe(false);
+  });
 });

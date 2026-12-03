@@ -39,14 +39,16 @@ export function stoppedBeforeStartReason(logicalId: string, rigName: string): st
   return `${logicalId} was stopped before its first start, so restore leaves it down. Start it with: rig launch ${rigName} ${logicalId}`;
 }
 
-/** Whether the seat has never started: no session other than rolled-back launches, and none of its sessions ever reached
- *  a ready startup. That second fact is migration 207's record, kept whoever wrote ready and whatever the session reads
- *  now (an attention prompt or the reaper can overwrite it). Only such a seat's stop is recorded here; a seat that
- *  started keeps its session's own stop and refusals, and so does a database without that record. */
+/** Whether the seat has never started: none of its sessions ever reached a ready startup, and none is current. The first
+ *  fact is migration 207's record, kept whoever wrote ready and whatever the session reads now (an attention prompt or
+ *  the reaper can overwrite it), and 207 recorded every seat that had any session before it ran. So for a seat without
+ *  that record, a superseded or exited session is a launch that ended before ready: rolled back, or a failed fresh launch
+ *  whose shell was ended. Only such a seat's stop is recorded here; a seat that started keeps its session's own stop and
+ *  refusals, and so does a database without that record. */
 export function neverStarted(db: Database.Database, nodeId: string): boolean {
-  if (db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND status != 'superseded' LIMIT 1").get(nodeId)) return false;
   if (!tableExists(db, "seats_started")) return false;
-  return !db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(nodeId);
+  if (db.prepare("SELECT 1 FROM seats_started WHERE node_id = ?").get(nodeId)) return false;
+  return !db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND status NOT IN ('superseded', 'exited') LIMIT 1").get(nodeId);
 }
 
 /** Record the stop for a seat that has never started, under the caller's lifecycle lease. A stop already recorded is

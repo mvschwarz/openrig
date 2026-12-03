@@ -1193,13 +1193,15 @@ describe("seat-pool: a live agent whose session ended outside the pool (#3395 Pi
       expect(requestOf(w, sessionId)).toEqual({ status: "exited", flag: 0, attempt: null });
 
       // the next evaluation gives the slot back to `live`, and the gone check, which no longer reads it stopped on
-      // purpose, drains it: tmux finds the session absent
+      // purpose, drains it: tmux finds the session absent. This agent's session never reached ready and has ended, so
+      // the agent has never started, and its stop is recorded as one before its first start; nothing reaches tmux.
       const second = await w.cycle(job.jobId);
       expect(w.stopSeat).toHaveBeenCalledTimes(2);
       expect(second.drains).toEqual([
         expect.objectContaining({ slotNumber: 1, outcome: "returned", phase: "live", code: "drain_not_finished" }),
-        expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "absent" }) }),
+        expect.objectContaining({ slotNumber: 1, outcome: "drained", phase: "drained", stop: expect.objectContaining({ result: "stopped" }) }),
       ]);
+      expect(w.db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start WHERE node_id = ?").get(s1.nodeId)).toEqual({ n: 1 });
       expect(w.phases(m)).toEqual(["drained"]);
       expect(stop.effectsSent()).toEqual([]);
     } finally {
