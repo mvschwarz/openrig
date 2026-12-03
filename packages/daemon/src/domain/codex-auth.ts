@@ -303,16 +303,36 @@ export function authValidate(paths: CodexAuthPaths, name: string): AuthValidateR
   return { ok: true, name, path: target, mode: "600" };
 }
 
+/** `cli_auth_credentials_store` from a Codex home's config.toml (top-level keys only): the value, null when the file or
+ *  key is absent, undefined when the file can't be read. Codex keeps the login in auth.json only for the file store. */
+export function codexCredentialStore(codexHome: string): string | null | undefined {
+  let text: string;
+  try { text = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8"); } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+  }
+  for (const line of text.split("\n")) {
+    if (/^\s*\[/.test(line)) break; // top-level keys only
+    const match = line.match(/^\s*cli_auth_credentials_store\s*=\s*["']([^"']*)["']/);
+    if (match) return match[1]!;
+  }
+  return null;
+}
+
 export type AuthSaveResult =
-  | { ok: true; name: string; path: string; mode: string }
-  | { ok: false; reason: "invalid_profile" | "not_configured" | "unsafe_path" | "io_error" };
+  /** `replaced`: a profile of that name was there before, and this save replaced it. */
+  | { ok: true; name: string; path: string; mode: string; replaced: boolean }
+  /** `store`: with no active auth.json, the home's cli_auth_credentials_store when it names another store than the file. */
+  | { ok: false; reason: "invalid_profile" | "not_configured" | "unsafe_path" | "io_error"; store?: string };
 
 /** Snapshot the active auth file into a named profile (0600 file in the 0700 profile dir). Byte-copy
  *  via copyFileSync — contents never enter JS memory; result reports name/path/mode only. */
 export function authSave(paths: CodexAuthPaths, name: string): AuthSaveResult {
   if (!validateProfileName(name)) return { ok: false, reason: "invalid_profile" };
   const srcStat = lstatSafe(paths.activeAuth);
-  if (srcStat === null || !srcStat.isFile()) return { ok: false, reason: "not_configured" };
+  if (srcStat === null || !srcStat.isFile()) {
+    const store = codexCredentialStore(paths.codexHome);
+    return { ok: false, reason: "not_configured", ...(store && store !== "file" ? { store } : {}) };
+  }
   const target = path.join(paths.profileDir, `${name}.json`);
   // Refuse a symlinked profile-dir BEFORE mkdir/chmod so we never follow it out of CODEX_HOME or
   // mutate the outside target's mode.
@@ -329,10 +349,11 @@ export function authSave(paths: CodexAuthPaths, name: string): AuthSaveResult {
   // through an inode that lives outside CODEX_HOME).
   if (!realDirContained(paths.profileDir, paths.codexHome)) return { ok: false, reason: "unsafe_path" };
   if (!destReplaceable(target)) return { ok: false, reason: "unsafe_path" };
+  const replaced = lstatSafe(target) !== null;
   // Thread the earlier lstat so copyOntoFresh can confirm the opened fd is still the same inode
   // (dev/ino) it was checked as — a swap of the active auth in the check-then-use window fails safe.
   if (!copyOntoFresh(paths.activeAuth, target, { dev: srcStat.dev, ino: srcStat.ino })) return { ok: false, reason: "io_error" };
-  return { ok: true, name, path: target, mode: "600" };
+  return { ok: true, name, path: target, mode: "600", replaced };
 }
 
 export type AuthSwitchResult =
