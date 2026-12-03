@@ -52,6 +52,7 @@ import { claudeMcpArgs, readSeatClaudeMcp, type ClaudeMcp } from "./claude-mcp.j
 import { isLaunchWrapperRuntime, parseStoredLaunchWrapper } from "./launch-wrapper.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { readStandbyStop } from "./seat-standby.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
 
 // -- Row types for SQL results --
@@ -1112,6 +1113,8 @@ function buildInventoryItem(
   const stopConfirmed = row.intentionally_stopped === 1 && row.stop_attempt === null
     && (row.session_status === "exited" || row.session_status === "superseded") && row.binding_id === null;
   const standbyStopped = row.intentionally_stopped === 1 && row.session_status === "exited" && readStandbyStop(db, row.node_id) !== null;
+  // A stop recorded before the seat ever started. A shell still running from a failed start reads running.
+  const stoppedBeforeStart = sessionStatus !== "running" ? stopBeforeStart(db, row.node_id) : null;
   const lifecycleState = keepAliveIncident?.exhausted && sessionStatus !== "running" ? "attention_required"
     : externallyAttached && startupStatus !== "attention_required" && restoreOutcome !== "attention_required" ? "unknown" : deriveNodeLifecycleState({
     sessionStatus,
@@ -1144,7 +1147,8 @@ function buildInventoryItem(
     storedSessionStatus: row.session_status,
     ...(externallyAttached ? { externalAttachment: { liveness: "unknown" as const, ...lastOwnQueueAction(db, row.session_name) } } : {}),
     // An explicit down records a failed start's rolled-back session without changing its superseded status.
-    intentionallyStopped: stopConfirmed,
+    intentionallyStopped: stopConfirmed || stoppedBeforeStart !== null,
+    ...(stoppedBeforeStart ? { stoppedBeforeFirstStart: stoppedBeforeStart } : {}),
     ...(standbyStopped ? { standbyStopped: true as const } : {}),
     // #2940: a stop recorded but not confirmed yet (the session not yet gone, the daemon lost mid-stop, or a request
     // recorded on a row already exited or superseded that no probe has proven absent: its attempt is still set).

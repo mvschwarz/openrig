@@ -6,6 +6,7 @@ import { launchStatusIsRunning, type NarrowLaunchResult } from "./restore-orches
 import type { RuntimeAdapter } from "./runtime-adapter.js";
 import { automaticRestoreInProgress } from "./existing-rig-restore.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
 import type { RigEvent } from "./types.js";
 
 /**
@@ -248,6 +249,8 @@ export class KeepAliveSupervisor {
   private async superviseSeat(seat: Seat): Promise<void> {
     const latest = this.latestSession(seat.nodeId);
     if (!latest || latest.origin === "claimed" || this.attachedFromOutside(seat.nodeId)) return;
+    // A stop recorded before the seat ever started, with no start of it ready since: it stays down.
+    if (stopBeforeStart(this.db, seat.nodeId)) return;
     let budget = this.readBudget(seat.nodeId);
     if (latest.flag === 1) {
       // A seat stop or a rig down: the seat stays down, and its incident, if any, ends once the stop is confirmed. An
