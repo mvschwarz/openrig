@@ -111,8 +111,13 @@ export function recordClaudeCompactionReading(db: Database, input: { nodeId: str
       before = claudeContextTokens(row.current_usage);
       if (before !== null && typeof row.context_window_size === "number" && row.context_window_size > 0) windowTokens = row.context_window_size;
     }
-    db.prepare(`INSERT OR IGNORE INTO compaction_readings (node_id, source, event_seq, generation, observed_at, tokens_before, window_tokens, recorded_at)
-      VALUES (?, 'claude_session_start_compact', ?, ?, ?, ?, ?, ?)`).run(input.nodeId, input.eventSeq, input.generation, input.observedAt, before, windowTokens, recordedAt);
+    // A report made at the moment of one already settled shares that interval's after; it must not wait for a later sample.
+    const settled = db.prepare(`SELECT tokens_after, after_at, after_basis FROM compaction_readings WHERE node_id = ? AND source = 'claude_session_start_compact'
+      AND generation IS ? AND observed_at = ? AND tokens_after IS NOT NULL LIMIT 1`).get(input.nodeId, input.generation, input.observedAt) as
+      { tokens_after: number; after_at: string | null; after_basis: string | null } | undefined;
+    db.prepare(`INSERT OR IGNORE INTO compaction_readings (node_id, source, event_seq, generation, observed_at, tokens_before, window_tokens, tokens_after, after_at, after_basis, recorded_at)
+      VALUES (?, 'claude_session_start_compact', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(input.nodeId, input.eventSeq, input.generation, input.observedAt, before, windowTokens, settled?.tokens_after ?? null, settled?.after_at ?? null, settled?.after_basis ?? null, recordedAt);
   } catch { /* unknown */ }
 }
 
