@@ -22,15 +22,16 @@ import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js"
 import { SeatDeliveryGuard, resolveGuardTarget } from "../src/domain/seat-delivery-guard.js";
 import { HookBridge } from "../src/domain/hook-bridge.js";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
+import { makeNativeTmuxDir } from "./helpers/native-tmux-dir.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 
 const pexec = promisify(execFile);
 const SOCK = `openrig-claude-fence-${process.pid}`;
 const root = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-claude-fence-native-")));
-// Not under root: a socket path is limited to 104 bytes on macOS and 108 on Linux, and CI's TMPDIR is deep enough to pass
-// it (#4258). mkdtemp makes the directory 0700.
-const tmuxDir = fs.mkdtempSync("/tmp/openrig-tmux-");
+// Not under root, which can be too deep for a socket path: under an inherited TMUX_TMPDIR when the socket fits there
+// (the macOS CI sandbox takes sockets only under its own root), else under /tmp (#4258). mkdtemp makes it 0700.
+const tmuxDir = makeNativeTmuxDir(SOCK);
 const cleanEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxDir };
 delete cleanEnv.TMUX;
 delete cleanEnv.TMUX_PANE;
