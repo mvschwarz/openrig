@@ -541,6 +541,117 @@ describe("SessionRegistry — atom-B occupant tenures", () => {
   });
 });
 
+// A failed tenure mint must not leave the previous occupant's generation reading as current. The registration
+// still succeeds (a handover completes, as upstream pins), but the node's generation reads as UNKNOWN (null)
+// until a later registration mints. Only a db without the ledger (pre-060) registers with no mark.
+describe("SessionRegistry — tenure mint failure with the ledger present", () => {
+  let db: Database.Database;
+  let registry: SessionRegistry;
+  let warn: ReturnType<typeof vi.spyOn>;
+  const failMints = () => db.exec(
+    "CREATE TRIGGER fail_mint BEFORE INSERT ON occupant_tenures BEGIN SELECT RAISE(ABORT, 'mint refused'); END;",
+  );
+  const sessionCount = () => (db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE node_id = 'node-1'").get() as { c: number }).c;
+  beforeEach(() => {
+    db = createFullTestDb();
+    registry = new SessionRegistry(db);
+    seedRig(db);
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => { warn.mockRestore(); db.close(); });
+
+  it.each(["registerSession", "registerClaimedSession"] as const)(
+    "%s still registers, marks the session, and the generation reads as unknown, not the previous one", (verb) => {
+      registry.registerSession("node-1", "r01-dev1-impl");
+      expect(registry.currentOccupantTenure("node-1")).not.toBeNull();
+      failMints();
+      const s = verb === "registerSession"
+        ? registry.registerSession("node-1", "r01-dev1-impl", "fresh")
+        : registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+      expect(sessionCount()).toBe(2);
+      expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(1);
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+      expect(registry.currentOccupantGenerationForSession("r01-dev1-impl")).toBeNull();
+    });
+
+  it("the next successful registration mints and the generation is known again", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+    db.exec("DROP TRIGGER fail_mint");
+    registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+    expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 2, kind: "handover" });
+  });
+
+  it("a marked failure in the SAME second as the previous good mint still reads as unknown", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    const s = registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover");
+    const boot = (db.prepare("SELECT boot_at FROM occupant_tenures WHERE node_id = 'node-1'").get() as { boot_at: string }).boot_at;
+    db.prepare("UPDATE sessions SET created_at = ? WHERE node_id = 'node-1'").run(boot); // force a same-second tie
+    expect(registry.currentOccupantTenure("node-1")).toBeNull();
+    db.prepare("UPDATE sessions SET occupant_tenure_unknown = 0 WHERE id = ?").run(s.id);
+    expect(registry.currentOccupantTenure("node-1")).not.toBeNull(); // without the mark, the previous tenure reads as current
+  });
+
+  it("when the mark cannot be written either, the registration's DB write fails and rolls back", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    db.exec("CREATE TRIGGER fail_mark BEFORE UPDATE OF occupant_tenure_unknown ON sessions BEGIN SELECT RAISE(ABORT, 'mark refused'); END;");
+    expect(() => registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover")).toThrow(/mark refused/);
+    expect(sessionCount()).toBe(1);
+    const txn = db.transaction(() => {
+      const s = registry.registerSession("node-1", "r01-dev1-impl", "fresh");
+      registry.updateStatus(s.id, "running");
+    });
+    expect(() => txn()).toThrow(/mark refused/);
+    expect(sessionCount()).toBe(1);
+  });
+
+  it("a mark write that changes no row fails the registration and rolls back", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    db.exec("CREATE TRIGGER skip_mark BEFORE UPDATE OF occupant_tenure_unknown ON sessions BEGIN SELECT RAISE(IGNORE); END;");
+    expect(() => registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover")).toThrow(/changed 0 rows/);
+    expect(sessionCount()).toBe(1);
+  });
+
+  it("a mark write that reports a change but doesn't store the mark fails the registration", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    failMints();
+    db.exec("CREATE TRIGGER undo_mark AFTER UPDATE OF occupant_tenure_unknown ON sessions BEGIN UPDATE sessions SET occupant_tenure_unknown = 0 WHERE id = NEW.id; END;");
+    expect(() => registry.registerClaimedSession("node-1", "r01-dev1-impl", "handover")).toThrow(/unknown mark/);
+    expect(sessionCount()).toBe(1);
+  });
+
+  it("a mark that can't be READ on a migrated schema reads as unknown, not the previous generation", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    const prepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+      if (sql.includes("newest_session_mark")) throw new Error("disk I/O error");
+      return prepare(sql);
+    }) as typeof db.prepare);
+    try {
+      expect(registry.currentOccupantTenure("node-1")).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(registry.currentOccupantTenure("node-1")).not.toBeNull();
+  });
+
+  it("a db without migration 209 reads the newest tenure as before", () => {
+    registry.registerSession("node-1", "r01-dev1-impl");
+    db.exec("ALTER TABLE sessions DROP COLUMN occupant_tenure_unknown");
+    expect(registry.currentOccupantTenure("node-1")).toMatchObject({ generationOrdinal: 1 });
+  });
+
+  it("a db WITHOUT the ledger still registers with no mark (pre-060 behaviour kept)", () => {
+    db.exec("DROP TABLE occupant_tenures");
+    const s = registry.registerSession("node-1", "r01-dev1-impl");
+    expect((db.prepare("SELECT occupant_tenure_unknown AS u FROM sessions WHERE id = ?").get(s.id) as { u: number }).u).toBe(0);
+  });
+});
+
 // OPR.0.5.1 51-06 W2c — both live-seat mint verbs share one watchdog seam.
 // The normal launch hook is intentionally observed while the just-inserted
 // session is still `unknown`; NodeLauncher promotes it to running afterwards.
