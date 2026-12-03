@@ -65,7 +65,8 @@ Each enrollment has its own installation and key, and the others keep working wh
   network name.
 - With several enrollments, `connect` goes through the network you name with `--network <network>`: its handle, its
   id, or its label when only one network has that label. Without it, a seat goes back through the network it last
-  connected through, and a seat that hasn't connected through any of them is shown the list to choose from.
+  connected through, and a seat that hasn't connected through any of them is shown the list to choose from. `connect`
+  names the network it went through.
 - A seat is on one network at a time. `connect` never disconnects or moves a seat: disconnect it first.
 
 ### Enroll again after a lost key or a removed installation

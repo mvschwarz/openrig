@@ -203,7 +203,7 @@ it("with several networks, connect takes the named one, the seat's earlier one, 
   // Disconnected, the seat connects again through the network it used, with no selector.
   expect((await post(`/bindings/${named.data.id}/disconnect`, {})).status).toBe(200);
   const again = await connect("dev@lab", "dev2");
-  expect(again).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhbeta/mcp" } });
+  expect(again).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhbeta/mcp", network: { network: { handle: "hhbeta", label: "Beta" } } } });
 
   await enroll("g.1"); // a second "Beta"
   seat("other@lab");

@@ -57,7 +57,10 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
       if (body.hubUrl === undefined && body.token === undefined && body.participantName !== undefined) {
-        return c.json(await installations(c).connect(store(c), { session: body.session, name: body.participantName, network: body.network }), 201);
+        // With the enrollment it went through, as status shows it, so a choice made without a selector is visible.
+        const enrolled = installations(c);
+        const binding = await enrolled.connect(store(c), { session: body.session, name: body.participantName, network: body.network });
+        return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
       }
       return c.json(store(c).create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
     } catch (error) { return refused(c, error); }

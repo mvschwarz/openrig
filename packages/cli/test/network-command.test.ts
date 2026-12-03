@@ -264,6 +264,7 @@ it("with two networks: enroll names each, connect takes --network, status names 
   process.exitCode = undefined;
   await cli().parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--as", "alpha", "--network", "hhalpha"]);
   expect(process.exitCode).toBeUndefined();
+  expect(last(out)).toMatch(/^Connected netb-[0-9a-f]{20}  dev-impl@lab -> alpha@n-netalpha at https:\/\/account\.example\/n\/hhalpha\/mcp  in Alpha \(hhalpha\)  no contact yet\n/);
   await cli().parseAsync(["node", "rig", "network", "connect", "dev-qa@lab", "--as", "beta", "--network", "Beta"]);
   expect(last(out)).toContain("-> beta@n-netbeta at https://account.example/n/hhbeta/mcp");
 
