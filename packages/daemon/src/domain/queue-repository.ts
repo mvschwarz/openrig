@@ -666,6 +666,23 @@ export interface QueueCreateParkInput {
 }
 
 /** Tags to add to an existing row (`addTags`). */
+/** #1933 follow-up: clear a held row's own park-generated timer. Each `expect*` is the caller's read of the row; a
+ *  value that no longer holds writes nothing (`qitem_state_changed`). `expectWakeRef: null` expects no current wake. */
+export interface QueueClearParkTimerInput {
+  qitemId: string;
+  actorSession: string;
+  expectWakeRef?: string | null;
+  expectBlockedOn?: string | null;
+  expectDestination?: string | null;
+  identityProvenance?: string | null;
+  identityPrincipal?: string | null;
+  writerRuntime?: string;
+}
+
+export type QueueClearParkTimerResult =
+  | { cleared: true; item: QueueItem; wake: { kind: "timer"; ref: string }; jobEffect: "stopped" | "detached" | "already_ended"; transitionId: number }
+  | { cleared: false; item: QueueItem; reason: "no_timer" | "already_cleared" | "not_generated_timer"; wake: { kind: string; ref: string } | null };
+
 export interface QueueTagAddInput {
   qitemId: string;
   actorSession: string;
@@ -5024,6 +5041,93 @@ export class QueueRepository {
     return { item: this.getByIdOrThrow(input.qitemId), added: result.added };
   }
 
+  /**
+   * #1933 follow-up (OPR.0.7.29.1): deliberately clear a held row's own park-generated timer while the row stays held.
+   * The row keeps its state, owner, blocker, continuation and history; one attributed same-state transition is added,
+   * and only this row's current timer association ends, an episode that already fired or stopped included. The arm and
+   * fire records stay as evidence. A live generated job only this row holds stops in the same transaction; one that a
+   * `--wake-watchdog` attachment also holds keeps running for that row, and this row detaches. Every reader of the row's
+   * current wake honours the clear (current-park-arm.ts), so an `external:` hold then reads event-only; other blockers
+   * keep their meaning. Nothing is claimed, resolved, resumed or sent, and a wake already under way isn't recalled.
+   * An expectation that no longer holds writes nothing, and a stop that fails writes nothing and isn't reported as cleared.
+   */
+  clearParkTimer(input: QueueClearParkTimerInput): QueueClearParkTimerResult {
+    this.assertNotFenced(input.qitemId);
+    type Outcome = Omit<Extract<QueueClearParkTimerResult, { cleared: true }>, "item"> | Omit<Extract<QueueClearParkTimerResult, { cleared: false }>, "item">;
+    const txn = this.db.transaction((): { outcome: Outcome; persistedEvents: PersistedEvent[] } => {
+      const qitem = this.getById(input.qitemId);
+      if (!qitem) throw new QueueRepositoryError("qitem_not_found", `qitem ${input.qitemId} not found`);
+      if (qitem.state !== "blocked") {
+        throw new QueueRepositoryError("qitem_not_blocked",
+          `qitem ${input.qitemId} is ${qitem.state}, not held: only a held row has a park timer to clear; nothing was written`,
+          { currentState: qitem.state });
+      }
+      const changed = (field: string, expected: unknown, current: unknown): never => {
+        throw new QueueRepositoryError("qitem_state_changed",
+          `qitem ${input.qitemId}'s ${field} is ${JSON.stringify(current)}, not the expected ${JSON.stringify(expected)}; nothing was written`,
+          { field, expected, current });
+      };
+      if (input.expectBlockedOn != null && (qitem.blockedOn ?? null) !== input.expectBlockedOn) changed("blocker", input.expectBlockedOn, qitem.blockedOn ?? null);
+      if (input.expectDestination != null && qitem.destinationSession !== input.expectDestination) changed("owner", input.expectDestination, qitem.destinationSession);
+      const status = this.wakeRepo.getStatus(input.qitemId);
+      if (input.expectWakeRef !== undefined && (status?.ref ?? null) !== input.expectWakeRef) changed("current wake", input.expectWakeRef, status?.ref ?? null);
+      if (!status) {
+        const latest = this.wakeRepo.latestArm(input.qitemId);
+        const already = latest?.kind === "timer" && this.wakeRepo.retiredSince(input.qitemId, latest.transitionId);
+        return { outcome: { cleared: false, reason: already ? "already_cleared" : "no_timer", wake: null }, persistedEvents: [] };
+      }
+      // A timer arm is always this row's own --wake-after job; another row's job reaches it as a watchdog attachment,
+      // and a live qitem blocker is a dependency, not a timer. Those stay exactly as they are.
+      if (status.kind !== "timer") {
+        return { outcome: { cleared: false, reason: "not_generated_timer", wake: { kind: status.kind, ref: status.ref } }, persistedEvents: [] };
+      }
+      const armed = this.wakeRepo.latestArm(input.qitemId);
+      if (!armed || armed.ref !== status.ref) changed("current wake", status.ref, armed?.ref ?? null);
+      const jobState = (this.db.prepare("SELECT state FROM watchdog_jobs WHERE job_id = ?").get(status.ref) as { state: string } | undefined)?.state;
+      const shared = this.wakeRepo.findLiveQitemsByAttachedWatchdog(status.ref).some(({ qitemId }) => qitemId !== input.qitemId);
+      let jobEffect: "stopped" | "detached" | "already_ended";
+      if (jobState !== "active") jobEffect = "already_ended";
+      else if (shared) jobEffect = "detached";
+      else {
+        try { (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).markTerminal(status.ref, "park_timer_cleared"); }
+        catch (error) {
+          throw new QueueRepositoryError("timer_retirement_failed",
+            `qitem ${input.qitemId}'s timer ${status.ref} couldn't be stopped (${(error as Error).message}); nothing was written, and the timer still reads as before`,
+            { wakeRef: status.ref });
+        }
+        jobEffect = "stopped";
+      }
+      const effect = { stopped: "its job stopped", detached: "its job keeps running for the other rows attached to it",
+        already_ended: "its job had already ended" }[jobEffect];
+      const transition = this.transitionLog.append({
+        qitemId: input.qitemId,
+        state: "blocked",
+        actorSession: input.actorSession,
+        transitionNote: `park timer cleared: ${status.ref} (${effect}); still held on ${qitem.blockedOn ?? "its blocker"}, nothing resumed`,
+        identityProvenance: input.identityProvenance ?? null,
+        identityPrincipal: input.identityPrincipal ?? null,
+        writerRuntime: input.writerRuntime,
+      });
+      this.wakeRepo.recordRetirement({ transitionId: transition.transitionId, qitemId: input.qitemId,
+        armedTransitionId: armed!.transitionId, wakeRef: status.ref, jobEffect });
+      const persistedEvent = this.eventBus.persistWithinTransaction({
+        type: "queue.updated",
+        qitemId: input.qitemId,
+        fromState: "blocked",
+        toState: "blocked",
+        closureReason: null,
+        closureTarget: null,
+        actorSession: input.actorSession,
+        summary: qitem.summary ?? null,
+      });
+      return { outcome: { cleared: true, wake: { kind: "timer", ref: status.ref }, jobEffect, transitionId: transition.transitionId },
+        persistedEvents: [persistedEvent] };
+    });
+    const result = txn();
+    for (const event of result.persistedEvents) this.eventBus.notifySubscribers(event);
+    return { ...result.outcome, item: this.getByIdOrThrow(input.qitemId) } as QueueClearParkTimerResult;
+  }
+
   /** Notify subscribers of events persisted inside a caller's own transaction (updateWithinTransaction), after it commits. */
   notifyCommitted(events: readonly PersistedEvent[]): void {
     for (const event of events) this.eventBus.notifySubscribers(event);
@@ -5856,7 +5960,9 @@ export class QueueRepository {
 
   /** A shared timer can outlive its fenced origin, but its original message belongs to that row. */
   resolveSharedParkReminder(jobId: string): string | null {
-    if (!this.wakeRepo.findQitemsByGeneratedTimer(jobId).some(({ qitemId }) => this.transferFence(qitemId))) return null;
+    // #1933: an origin whose timer was deliberately cleared is no longer this job's park either.
+    if (!this.wakeRepo.findQitemsByGeneratedTimer(jobId).some(({ qitemId }) => this.transferFence(qitemId)
+      || this.wakeRepo.clearedTimer(qitemId, jobId))) return null;
     const local = this.wakeRepo.findLiveQitemsByAttachedWatchdog(jobId)
       .filter(({ qitemId }) => !this.transferFence(qitemId))
       .map(({ qitemId }) => qitemId).sort();

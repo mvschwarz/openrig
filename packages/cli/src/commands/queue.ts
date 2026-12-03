@@ -2334,6 +2334,48 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
       });
     });
 
+  // #1933 follow-up (OPR.0.7.29.1): clear a held row's own park timer while it stays held. The CLI reads the row first
+  // and sends that read as the clear's expectations, so a re-park or a change of blocker or owner in between writes
+  // nothing. The actor is the seat itself (X-OpenRig-Session), as for tag and update.
+  cmd
+    .command("clear-timer <qitemId>")
+    .description("Clear a HELD qitem's own park timer (the one --wake-after made) while it stays held: its owner, blocker, continuation and history stay, nothing is resumed or sent, and a hold on external:<event> then waits on that event alone. A timer only this qitem uses is stopped; one another qitem is attached to (--wake-watchdog) keeps running for that qitem. Other watchdogs are untouched, and a wake already sent isn't recalled.")
+    .option("--json", "JSON output for agents")
+    .action(async (qitemId: string, opts: { json?: boolean }) => {
+      if (!requireSeatSession("actor")) return;
+      await withClient(getDeps(), async (client) => {
+        const read = await client.get<{ blockedOn?: string | null; destinationSession?: string; parkWake?: { ref?: string } | null }>(
+          `/api/queue/${encodeURIComponent(qitemId)}`);
+        if (read.status >= 400 || !read.data) return printQueueItemResult(client, qitemId, opts.json ?? false, read.data, read.status);
+        const row = read.data;
+        const expectations = {
+          // A daemon without this change has no parkWake field; then only the blocker and owner are expected.
+          ...("parkWake" in row ? { expectWakeRef: row.parkWake?.ref ?? null } : {}),
+          ...(typeof row.blockedOn === "string" ? { expectBlockedOn: row.blockedOn } : {}),
+          ...(typeof row.destinationSession === "string" ? { expectDestination: row.destinationSession } : {}),
+        };
+        const res = await client.post<{ cleared?: boolean; reason?: string; jobEffect?: string; wake?: { kind?: string; ref?: string } | null;
+          item?: { blockedOn?: string | null } }>(`/api/queue/${encodeURIComponent(qitemId)}/clear-timer`, expectations);
+        if (res.status >= 400 || !res.data || typeof res.data.cleared !== "boolean") {
+          return printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
+        }
+        if (opts.json) { console.log(JSON.stringify(res.data)); return; }
+        const held = res.data.item?.blockedOn ?? row.blockedOn ?? "its blocker";
+        if (res.data.cleared) {
+          const effect = res.data.jobEffect === "stopped" ? "the timer is stopped"
+            : res.data.jobEffect === "detached" ? "the timer keeps running for the other qitems attached to it"
+            : "the timer had already ended";
+          console.log(`Cleared ${qitemId}'s park timer ${res.data.wake?.ref}: ${effect}. It stays held on ${held}; nothing was resumed or sent.`);
+        } else if (res.data.reason === "already_cleared") {
+          console.log(`Nothing to clear: ${qitemId}'s park timer was already cleared. It stays held on ${held}.`);
+        } else if (res.data.reason === "not_generated_timer") {
+          console.log(`Nothing to clear: ${qitemId} waits on ${res.data.wake?.kind} ${res.data.wake?.ref}, not a park timer of its own; it's left as it is.`);
+        } else {
+          console.log(`Nothing to clear: ${qitemId} has no park timer. It stays held on ${held}.`);
+        }
+      });
+    });
+
   // OPR.0.4.4.19 FR-6 — the first-class park affordance (C5 leg 1). One verb,
   // both blocker kinds: --on takes a qitem id (today's shipped blocked-on
   // usage, nothing new required) or a human-seat session (the leg-1 park —

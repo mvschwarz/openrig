@@ -516,6 +516,8 @@ export function queueRoutes(): Hono {
         : err.code === "qitem_not_claimable" ? 409
         : err.code === "qitem_fenced" ? 409
         : err.code === "qitem_not_in_progress" ? 409
+        // #1933: only a held row has a park timer to clear. A failed timer stop (timer_retirement_failed) stays 500.
+        : err.code === "qitem_not_blocked" ? 409
         : err.code === "qitem_already_terminal" ? 409
         : err.code === "relayed_answer_refused" ? 409
         // An update's expected state (--expect-state) no longer matches the row; nothing was written.
@@ -2002,6 +2004,37 @@ export function queueRoutes(): Hono {
     }
   });
 
+  // POST /:qitemId/clear-timer — #1933 follow-up: clear a held row's own park-generated timer while the row stays held.
+  // The body carries the caller's read of the row ({ expectWakeRef, expectBlockedOn, expectDestination }); one that no
+  // longer holds writes nothing (409 qitem_state_changed). The row keeps its state, owner, blocker, continuation and
+  // history, and nothing is resumed or sent. The actor is the transport-derived sender, as for update and tags.
+  app.post("/:qitemId/clear-timer", async (c) => {
+    const qitemId = c.req.param("qitemId");
+    const body = await c.req.json<{ expectWakeRef?: unknown; expectBlockedOn?: unknown; expectDestination?: unknown; actorSession?: string }>()
+      .catch(() => ({} as never));
+    const identity = requireSenderIdentity(c, { verb: "queue clear-timer", bodyClaim: body.actorSession });
+    if (!identity.ok) return identity.response;
+    const actorSession = identity.session;
+    { const held = switchCustody(c, actorSession); if (held) return held; }
+    const text = (value: unknown, nullable: boolean) => value === undefined || typeof value === "string" || (nullable && value === null);
+    if (!text(body.expectWakeRef, true) || !text(body.expectBlockedOn, false) || !text(body.expectDestination, false)) {
+      return c.json({ error: "invalid_expectation",
+        message: "expectWakeRef (or null for none), expectBlockedOn and expectDestination are strings; nothing was written" }, 400);
+    }
+    try {
+      return c.json(getRepo(c).clearParkTimer({
+        qitemId,
+        actorSession,
+        ...(body.expectWakeRef !== undefined ? { expectWakeRef: body.expectWakeRef as string | null } : {}),
+        ...(body.expectBlockedOn !== undefined ? { expectBlockedOn: body.expectBlockedOn as string } : {}),
+        ...(body.expectDestination !== undefined ? { expectDestination: body.expectDestination as string } : {}),
+        ...resolveQueueWriterIdentity(c, identity),
+      }));
+    } catch (err) {
+      return errorResponse(c, err);
+    }
+  });
+
   // POST /:qitemId/handoff — transactional close+create (local); cross-host
   // message-passing choreography when a registered hostId is enveloped
   // (OPR.0.4.6.MH3 FR-4, C2).
@@ -2837,6 +2870,9 @@ export function queueRoutes(): Hono {
       ...(transfer ? { transfer } : {}),
       ...(lateAnswer ? { lateAnswer } : {}),
       ...(waited ? { waited } : {}),
+      // #1933: a held row's current park wake (null when it has none), as the parked diagnosis reads it; what
+      // `rig queue clear-timer` expects to clear.
+      ...(item.state === "blocked" ? { parkWake: repo.getParkWakeStatus(qitemId) } : {}),
       // #2446: what a settling Mission Control act can be guarded with (expectedRevision).
       decisionRevision: repo.decisionRevision(item),
       // The answer rows returned to this row, read by their link rather than their text; empty when none came back here.
