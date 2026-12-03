@@ -2939,7 +2939,9 @@ export class PodRigInstantiator {
       // #3253: a refusal for the seat's limit says whether a retry may pass and why, also past this launcher.
       return { status: "failed", code: launchResult.code, error: launchResult.message,
         ...(launchResult.retryable !== undefined ? { retryable: launchResult.retryable } : {}),
-        ...(launchResult.processLimits ? { processLimits: launchResult.processLimits } : {}) };
+        ...(launchResult.processLimits ? { processLimits: launchResult.processLimits } : {}),
+        // #3870: a kept-pane takeover's failed session update, when its shell then couldn't start.
+        ...(launchResult.warnings?.length ? { warnings: launchResult.warnings } : {}) };
     }
     // #3253: a recovery that went on without the limit says so in the result, whatever happens after the terminal.
     const limitsNotice = launchResult.processLimits ? { processLimits: launchResult.processLimits } : {};
@@ -3322,7 +3324,9 @@ export class PodRigInstantiator {
       // #3253: a refusal for the seat's limit says whether a retry may pass and why, also past this launcher.
       return { status: "failed", code: launchResult.code, error: launchResult.message,
         ...(launchResult.retryable !== undefined ? { retryable: launchResult.retryable } : {}),
-        ...(launchResult.processLimits ? { processLimits: launchResult.processLimits } : {}) };
+        ...(launchResult.processLimits ? { processLimits: launchResult.processLimits } : {}),
+        // #3870: a kept-pane takeover's failed session update, when its shell then couldn't start.
+        ...(launchResult.warnings?.length ? { warnings: launchResult.warnings } : {}) };
     }
     const limitsNotice = launchResult.processLimits ? { processLimits: launchResult.processLimits } : {};
 

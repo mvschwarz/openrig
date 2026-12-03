@@ -12,6 +12,7 @@ import { resolveLegacyTopologyRigsRoot } from "../domain/user-settings/settings-
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
+import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import { readTopologyRoster } from "../domain/snapshot-capture.js";
 
 function getDeps(c: { get(key: never): unknown }): {
@@ -206,22 +207,29 @@ export function createRestoreCheckService(
     getRestoreInputs: (rigId: string) => {
       const rig = rigRepo.getRig(rigId);
       if (!rig) return { unavailable: `Rig ${rigId} no longer exists` };
-      const selected = snapshotRepo.selectRestoreUsable(rigId);
-      if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
-        // A current-state rehydrate takes its roster from the rig's recorded topology roster, so a member outside it
-        // is left as it is there too. A malformed roster stops that restore; restore-check then claims nothing about it.
-        let notRestoredNodeIds: string[] | undefined;
-        try {
-          const roster = readTopologyRoster(snapshotRepo.db, rigId);
-          if (roster) notRestoredNodeIds = rig.nodes.map((node) => node.id).filter((nodeId) => !roster.includes(nodeId));
-        } catch { notRestoredNodeIds = undefined; }
-        return {
-          currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
-          reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
-          ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
-        };
+      const poolState = readRestorePoolState(rigRepo.db, rig.nodes);
+      try {
+        const selected = snapshotRepo.selectRestoreUsable(rigId);
+        if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
+          // A current-state rehydrate takes its roster from the rig's recorded topology roster, so a member outside it
+          // is left as it is there too. A malformed roster stops that restore; restore-check then claims nothing about it.
+          let notRestoredNodeIds: string[] | undefined;
+          try {
+            const roster = readTopologyRoster(snapshotRepo.db, rigId);
+            if (roster) notRestoredNodeIds = rig.nodes.map((node) => node.id).filter((nodeId) => !roster.includes(nodeId));
+          } catch { notRestoredNodeIds = undefined; }
+          return {
+            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
+            poolState,
+            reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
+            ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
+          };
+        }
+        return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId),
+          poolState };
+      } catch (err) {
+        return { unavailable: err instanceof Error ? err.message : String(err), poolState };
       }
-      return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId) };
     },
     probeDaemonHealth: () => {
       // We're inside the daemon — if this route is responding, daemon is healthy

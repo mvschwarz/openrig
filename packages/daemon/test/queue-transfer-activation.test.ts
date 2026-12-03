@@ -10,6 +10,7 @@ import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
 import { mappingDigest } from "../src/domain/queue-transfer-mapping.js";
 import { transferSelection } from "../src/domain/queue-transfer-operation.js";
 import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
+import { queueTransferBodyDigest } from "../src/domain/queue-transfer-format.js";
 import { AUTHORIZATION_KIND, RECEIPT_KIND, authorizationDigest, parseAuthorization, parseReceipt, rowsDigest } from "../src/domain/queue-transfer-records.js";
 import { QueueTransferStaging } from "../src/domain/queue-transfer-staging.js";
 import { QueueTransitionLog } from "../src/domain/queue-transition-log.js";
@@ -170,6 +171,22 @@ it("reports a missing restored erased-ID marker without recreating it", () => {
   db.exec("DELETE FROM queue_erased_ids WHERE qitem_id = 'qitem-erased'");
   expect(replayTransfer(db, result)).toMatchObject({ restore: "incomplete", missingRows: ["qitem-erased"] });
   expect(db.prepare("SELECT 1 FROM queue_erased_ids").get()).toBeUndefined();
+});
+
+// #3269: an erased-id marker's origin goes with it; an archive from before origins were recorded reads as a NULL origin.
+it("carries an erased-ID marker's origin, and reads an archive without one as a NULL origin", () => {
+  const result = service.activate(stage("done", false, `INSERT INTO queue_erased_ids (qitem_id, erased_at, reason, origin_host_id)
+    VALUES ('qitem-erased', '2', 'erased', 'host-sender'), ('qitem-erased-old', '2', 'erased', NULL)`));
+  if (result?.status !== "activated") throw new Error("expected activation");
+  expect(db.prepare("SELECT qitem_id, origin_host_id FROM queue_erased_ids ORDER BY qitem_id").all()).toEqual([
+    { qitem_id: "qitem-erased", origin_host_id: "host-sender" }, { qitem_id: "qitem-erased-old", origin_host_id: null }]);
+  // The same archive as a build from before 207 would write it: no originHostId on its erased ids, resealed.
+  const { archive } = buildQueueTransfer(source, { kind: "host" });
+  const { digest, ...body } = JSON.parse(archive) as { digest: { value: string }; erasedIds: Array<Record<string, unknown>> };
+  expect(body.erasedIds.map((entry) => entry.originHostId)).toEqual(["host-sender", null]);
+  for (const entry of body.erasedIds) delete entry.originHostId;
+  const older = JSON.stringify({ ...body, digest: { ...digest, value: queueTransferBodyDigest(body as never) } });
+  expect(parseQueueTransfer(older).erasedIdRows.map((row) => row.originHostId ?? null)).toEqual([null, null]);
 });
 
 it.each(["queue_transitions", "queue_transition_wakes", "mission_control_actions"])("reports missing imported %s without rebuilding it", table => {

@@ -27,8 +27,11 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   in the handoff so the operator fits the team before anything starts.
 
 - **Then offer the openrig plugin for this app** (once, and once more only as below), unless this app already has it. **Ask it as its own question,
-  right after the goal's handover and the background wait (SKILL.md step 2): not in a list of optional extras, and not
-  together with joining or registering.** Never ask it before that handover, or in the same dialog as any other choice. A message that lists several choices,
+  once you've relayed the person's answers to the operator's first questions after the handover, or, if it asks none, once the
+  background wait is running (SKILL.md step 2): not
+  in a list of optional extras, and not together with joining, registering or the operator's questions.** If another
+  question to the person is open then, ask or relay it first and wait for the reply; then offer the plugin in your next
+  message, alone. Never ask it before that handover, or in the same dialog as any other choice. A message that lists several choices,
   numbered or not, counts as one dialog, so the offer is the only choice in its message. If your app asks with a choice
   dialog, give it a dialog of its own and list installing it first, since a dialog marks its first option; the person
   can still say no.
@@ -74,6 +77,9 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
     Its last line is the result, such as "Installed openrig. Plugin is now active.", or what to do next: if it says to
     run `/reload-plugins`, ask for that as its own short request. A no or a cancel installs nothing. The command doesn't
     start a turn for you, so ask them to send any message once it's done, such as "done", then check (below).
+    They can type it while you're working: Claude Code queues a command until your turn ends. Until its result shows
+    here or they say not now, end each message you send them with the command, relays included, since the team's
+    prompts can push it off their screen; never hold a relay for it.
     If it says `Marketplace "openrig-app" is already added from a different source`, an earlier install added the
     plugin from another folder, and Claude Code kept that one and installed nothing. Tell them, and ask which source
     to use before changing anything. To keep the one they have, they type `/plugin install openrig@openrig-app`. To use

@@ -368,11 +368,11 @@ describe("a stop recorded before a seat's first start", () => {
     const b = recorded("dev.b");
     const rig = setup.rigRepo.getRig(rigId())!;
     const held = new Set([b.id]);
-    const kept = buildRestorePlanPreview(rig, null, [], undefined, Date.now(), {}, undefined, undefined, held)
+    const kept = buildRestorePlanPreview(rig, null, [], undefined, Date.now(), {}, undefined, undefined, undefined, held)
       .nodes.find((node) => node.logicalId === "dev.b")!;
     expect(kept).toMatchObject({ intendedAction: "awaiting-decision", freshRequired: false,
       reason: "dev.b was stopped before its first start, so restore leaves it down. Start it with: rig launch team dev.b" });
-    const fresh = buildRestorePlanPreview(rig, null, [], ["dev.b"], Date.now(), {}, undefined, undefined, held)
+    const fresh = buildRestorePlanPreview(rig, null, [], ["dev.b"], Date.now(), {}, undefined, undefined, undefined, held)
       .nodes.find((node) => node.logicalId === "dev.b")!;
     expect(fresh.intendedAction).toBe("fresh-primed");
   });
