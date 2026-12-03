@@ -4,7 +4,7 @@ import { getDaemonVersion } from "./daemon-version.js";
 import { keepsClosureTarget } from "./queue-erasure.js";
 import { SelfHostIdentityStore } from "./seat-identity-store.js";
 import {
-  canonicalQueueJson, checkQueueTransferSize, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
+  canonicalQueueJson, checkQueueTransferSize, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_SHARED_ID_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
   QueueTransferError, sealQueueTransfer, type QueueTransferObject,
 } from "./queue-transfer-format.js";
 
@@ -188,6 +188,7 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
     const erasedRigs = projections.queue_erased_rigs === null ? [] : collect(`SELECT ${projections.queue_erased_rigs} FROM queue_erased_rigs
       WHERE ${wholeHost ? "1" : erasedRigPredicate} ORDER BY rig_id`,
     { names: JSON.stringify(selection.kind === "rig" ? selected : [...selectedRigs]) }, "queue_erased_rigs");
+    const format = erasedIds.some(row => selectedIds.has(String(row.qitemId))) ? QUEUE_TRANSFER_SHARED_ID_FORMAT : QUEUE_TRANSFER_FORMAT;
     for (const receipt of erasedIds) selectedIds.add(String(receipt.qitemId));
     if (selection.kind === "qitems" && selectedIds.size > 0) {
       const missing = names.filter(name => !selectedIds.has(name));
@@ -196,7 +197,7 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
     const scope = { kind: selection.kind, rigs: selection.kind === "rig" ? names : [],
       missions: selection.kind === "mission" ? names : [], slices: selection.kind === "slice" ? names : [],
       qitemIds: [...selectedIds].sort(), includeClosed: true, selectionShownAt: createdAt };
-    return { format: QUEUE_TRANSFER_FORMAT, transferId: `xfer-${randomUUID()}`, createdAt,
+    return { format, transferId: `xfer-${randomUUID()}`, createdAt,
       origin: { hostId: host.hostId, mintedAt: host.mintedAt, openrigVersion: getDaemonVersion(), schemaMigration: migration?.name ?? null },
       scope, rows, erasedIds, erasedRigs };
   })();
