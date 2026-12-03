@@ -57,7 +57,8 @@ SKILL.md step 1 has the install's short version, and step 2 the plugin offer's. 
   only when the team's first question reaches the person through your own check, once their answer to it is recorded:
   say the plugin would have brought it here by itself (in Claude Code, within two hours of a turn here; in an older
   Codex, such as 0.162.1, at their next message), and that the choice is still theirs. After a second no, don't offer
-  it again.
+  it again. After a setup they limited, a no isn't asked again: [writes-and-scope.md](writes-and-scope.md) says what to
+  tell them instead.
   - **First find the plugins folder of the OpenRig you're using:** the `rig doctor` you ran in step 1 names it. Its
     `daemon_dist` row says "Daemon dist found at `<folder>`", and the plugins folder is `<folder>/assets/plugins`: the
     package behind the `rig` that ran it, wherever it was installed (for a project's own `rig`, run `doctor` through
