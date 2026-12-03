@@ -2716,6 +2716,34 @@ describe("queue routes", () => {
     expect(await ids(`attention=1&handedOffFrom=${source}`)).toEqual([]);
   });
 
+  it("GET /api/queue/list applies an inclusive updatedSince with destination and state before the limit", async () => {
+    const seed = async (destinationSession: string, state: "pending" | "done", time: string, created: string) => {
+      const { qitemId } = await queueRepo.create({ sourceSession: "a@r", destinationSession, body: "time filter", nudge: false });
+      db.prepare("UPDATE queue_items SET ts_updated = ?, ts_created = ?, state = ? WHERE qitem_id = ?")
+        .run(`2026-12-01T05:00:00.${time}Z`, `2026-12-01T00:00:00.${created}Z`, state, qitemId);
+      return qitemId;
+    };
+    const at = await seed("b@r", "pending", "001", "001");
+    const after = await seed("b@r", "pending", "002", "002");
+    await seed("b@r", "pending", "000", "003");
+    await seed("b@r", "done", "003", "004");
+    await seed("c@r", "pending", "004", "005");
+
+    const params = new URLSearchParams({
+      destinationSession: "b@r", state: "pending", updatedSince: "2026-12-01T00:00:00.001-05:00",
+    });
+    const compact = await app.request(`/api/queue/list?${params}&compact=1&limit=1`);
+    expect(compact.headers.get("X-OpenRig-Truncated")).toBe("1");
+    expect(await compact.json()).toMatchObject([{ qitemId: after, tsUpdated: "2026-12-01T05:00:00.002Z" }]);
+
+    const full = await app.request(`/api/queue/list?${params}&limit=2`);
+    expect(full.headers.get("X-OpenRig-Truncated")).toBe("0");
+    expect(await full.json()).toMatchObject([
+      { qitemId: after, tsUpdated: "2026-12-01T05:00:00.002Z" },
+      { qitemId: at, tsUpdated: "2026-12-01T05:00:00.001Z" },
+    ]);
+  });
+
   it("GET /api/queue/list?sort=updated picks a bounded window by latest update, so an old item closed last is in it", async () => {
     const post = (path: string, session: string, body: Record<string, unknown>) => app.request(path, {
       method: "POST", headers: { "Content-Type": "application/json", "X-OpenRig-Session": session }, body: JSON.stringify(body),
