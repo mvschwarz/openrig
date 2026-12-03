@@ -555,9 +555,6 @@ function refuse(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, 
   return recorded;
 }
 
-/** How many recorded waits a refused question follows back to find its work's first one still open. */
-const PRIOR_WAIT_HOPS = 8;
-
 /** The wait a refused requester question's work goes back to: the wait the question recorded when it was asked or, when that
  *  was an earlier requester question of the same work and it's closed here, the wait that question recorded, and so on, to
  *  the first one still open. Each recorded wait must match the version its question recorded. Null when the walk ends
@@ -566,7 +563,8 @@ const PRIOR_WAIT_HOPS = 8;
 function firstOpenPriorWait(deps: NetworkRequestDeps, workId: string, destination: string, question: QueueItem): string | null {
   const seen = new Set([question.qitemId]);
   let asked = question;
-  for (let hop = 0; hop < PRIOR_WAIT_HOPS; hop++) {
+  // Each closed hop is a distinct requester question of this work. The seen set bounds the walk by those saved questions.
+  for (;;) {
     const prior = requesterPrior(asked.tags);
     const version = (asked.tags ?? []).find((tag) => tag.startsWith("network-requester-state:"));
     if (!prior || !version || prior.state !== "blocked" || !prior.blockedOn || seen.has(prior.blockedOn)) return null;
@@ -577,7 +575,6 @@ function firstOpenPriorWait(deps: NetworkRequestDeps, workId: string, destinatio
     seen.add(blocker.qitemId);
     asked = blocker;
   }
-  return null;
 }
 
 /** A refused requester question leaves its work on the wait it had before it asked, as the hub does: the first recorded

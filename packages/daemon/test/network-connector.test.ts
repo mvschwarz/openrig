@@ -1395,6 +1395,28 @@ describe("network connector", () => {
       expect(caught).toMatchObject({ kind: "unavailable", code, message: "Try again." });
     });
 
+
+    it.each([8, 9])("a refused chain of %i earlier waits keeps its first open question", async (hops) => {
+      const { binding, work, first } = await asked();
+      hub.refuseCreate = (input) => input.requesterOf ? new HubError("unavailable", "Not confirmed yet.") : null;
+      for (let n = 2; n <= hops + 1; n++) {
+        await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "qitem-depth-" + n, body: "Question " + n });
+      }
+      for (let n = 2; n <= hops; n++) {
+        repo.update({ qitemId: "qitem-depth-" + n, actorSession: OPENRIG_SENDER, state: "failed", resolution: "Earlier refusal" });
+      }
+      hub.refuseCreate = (input) => input.requesterOf ? new HubError("refused", "No second question.", "question_open") : null;
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById("qitem-depth-" + (hops + 1))!.state).toBe("failed");
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: "qr-q1" });
+      expect(unparks(work.qitemId)).toEqual([]);
+      hub.refuseCreate = null;
+      Object.assign(hub.items.get(first.hubQitemId)!, { state: "done", closureReason: "no-follow-on", resolution: "The answer." });
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "pending", blockedOn: null });
+      expect(unparks(work.qitemId)).toHaveLength(1);
+    });
+
     // Questions asked while the one before was still unconfirmed overlap: the second records the first's wait, and the third the
     // second's. Refused in either order, the work ends up waiting on the first, which is still open, and its answer releases it.
     it.each(["the second first", "the third first"] as const)("overlapping questions refused in either order (%s) leave the work waiting on the first", async (order) => {
