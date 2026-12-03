@@ -127,7 +127,7 @@ import { seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { pluginPathsOf } from "./claude-core-plugin-env.js";
 import { seatLaunchAdditionsForLaunch, systemPromptPendingNoteForNode, type SeatLaunchAdditions } from "./seat-launch-additions.js";
 import { resolveSeatKind, seatProcessOwner } from "./seat-kinds.js";
-import { SeatPoolSlotsRepository } from "./seat-pool-slots.js";
+import { readRestorePoolState } from "./seat-pool-slots.js";
 export { resolveActiveSnapshotSession } from "./active-occupant.js";
 export type { ActiveSnapshotSessionResolution } from "./active-occupant.js";
 
@@ -541,23 +541,7 @@ export class RestoreOrchestrator {
       // match is by logical id: a snapshot that saved the seat under an earlier node id still keeps it down.
       // The pool read runs on every restore, pool or not: a seat whose read fails is restored as an ordinary seat and named
       // in a warning, so that read alone doesn't fail the restore. Every other read here still fails it.
-      const slots = new SeatPoolSlotsRepository(this.db);
-      const drainedByLogicalId = new Map<string, string>();
-      const poolUnknown: string[] = [];
-      let poolReadError = "";
-      for (const current of this.rigRepo.getRig(rigId)?.nodes ?? []) {
-        let drained: boolean;
-        try {
-          drained = slots.isDrainedPoolNode(current.id);
-        } catch (err) {
-          poolUnknown.push(current.logicalId);
-          poolReadError = err instanceof Error ? err.message : String(err);
-          continue;
-        }
-        if (drained) drainedByLogicalId.set(current.logicalId, current.id);
-      }
-      const poolWarnings = poolUnknown.length === 0 ? [] : [`Restore: the seat pool read failed for ${poolUnknown.join(", ")} `
-        + `(${poolReadError}); restore treats ${poolUnknown.length === 1 ? "it" : "them"} as ordinary seats.`];
+      const { drainedByLogicalId, warnings: poolWarnings } = readRestorePoolState(this.db, this.rigRepo.getRig(rigId)?.nodes ?? []);
       const drainedLogicalIds = [...drainedByLogicalId.keys()];
       const checked = validatePreRestore(snapshot.data, {
         fsOps: opts?.fsOps,
@@ -571,17 +555,10 @@ export class RestoreOrchestrator {
         ...(opts?.cwdOverride ? { cwdOverride: opts.cwdOverride } : {}),
         currentStatuses: observed.currentStatuses,
         // A kept-down agent is not among the seats this restore resumes; it is compared as an agent outside it.
-        attachedLogicalIds: [...observed.attachedLogicalIds, ...drainedLogicalIds],
+        attachedLogicalIds: observed.attachedLogicalIds,
+        keptDownLogicalIds: drainedLogicalIds,
       });
-      // A seat this restore keeps down doesn't block the restore: its blocker is a caveat, as for any seat restore leaves.
-      const drainedSaved = new Set(snapshot.data.nodes.filter((node) => drainedByLogicalId.has(node.logicalId)).map((node) => node.id));
-      const keptBlocker = (blocker: RestoreValidationBlocker) =>
-        (!!blocker.nodeId && drainedSaved.has(blocker.nodeId)) || (!!blocker.logicalId && drainedByLogicalId.has(blocker.logicalId));
-      const validation = {
-        blockers: checked.blockers.filter((blocker) => !keptBlocker(blocker)),
-        warnings: [...poolWarnings, ...checked.warnings, ...checked.blockers.filter(keptBlocker).map((blocker) =>
-          `${blocker.code}: ${blocker.message} (restore keeps ${blocker.logicalId ?? "this drained pool agent"} down, so this doesn't block a restore)`)],
-      };
+      const validation = { blockers: checked.blockers, warnings: [...poolWarnings, ...checked.warnings] };
       const topology = resolveSnapshotRestoreTopology(snapshot.data);
       // A seat that is still a node of this rig but isn't in the snapshot's intended roster isn't started by this restore:
       // one claimed with rig bind or rig attach after the rig's topology was recorded, or one added or claimed after this

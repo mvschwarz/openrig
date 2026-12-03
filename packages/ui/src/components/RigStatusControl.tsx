@@ -53,7 +53,7 @@ export function RigStatusControl({ rigId, rigName }: { rigId: string; rigName: s
     >
       <span
         data-testid={`rig-status-badge-${rigId}`}
-        title={statusHelp[status.status]}
+        title={[statusHelp[status.status], ...(Array.isArray(status.warnings) ? status.warnings : [])].join("\n")}
         className={cn(
           "px-2 py-0.5 border font-mono text-[9px] uppercase tracking-wide inline-flex items-center gap-1.5",
           statusBadgeTone[status.status],
