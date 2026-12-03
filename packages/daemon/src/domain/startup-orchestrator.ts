@@ -28,7 +28,7 @@ import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch
 import { settleOwnStartupPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
-import { describeUnrunLaunch } from "./unrun-launch.js";
+import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
 import { observeClaudeResumeLaunch, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
@@ -903,9 +903,9 @@ export class StartupOrchestrator {
           errors.push(`Startup requires attention: ${readiness.reason ?? "unknown"}`);
           return this.fail(input, "attention_required", errors, undefined, isFreshLaunch || (forkContext ?? false), undefined, false, "readiness_check", hasPendingReadinessWork, undefined, readiness.code);
         }
-        // #4347: a launch line the pane's shell never ran says so, with the pane's last lines.
+        // #4347: a launch whose script is still present (its run unconfirmed) says so, with the pane's last lines.
         const unrun = await describeUnrunLaunch(this.tmuxAdapter, input.binding.tmuxSession, input.binding.tmuxPane);
-        errors.push(`Readiness timeout after ${readinessTimeoutMs / 1000}s — harness did not become interactive: ${readiness.reason ?? "unknown"}${unrun ? `. ${unrun}` : ""}`);
+        errors.push(withUnrunLaunch(`Readiness timeout after ${readinessTimeoutMs / 1000}s — harness did not become interactive: ${readiness.reason ?? "unknown"}`, unrun));
         return this.fail(input, forkContext ? "attention_required" : "failed", errors, undefined, forkContext ?? false, undefined, false, "readiness_check", hasPendingReadinessWork, undefined, readiness.code);
       }
     } catch (err) {

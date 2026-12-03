@@ -5,7 +5,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { TmuxAdapter, defaultTmuxFileOps } from "../src/adapters/tmux.js";
-import { describeUnrunLaunch } from "../src/domain/unrun-launch.js";
+import { describeUnrunLaunch, withUnrunLaunch } from "../src/domain/unrun-launch.js";
 
 const run = promisify(execFile);
 const quote = (s: string) => "'" + s.replaceAll("'", "'\"'\"'") + "'";
@@ -29,12 +29,27 @@ describe("describeUnrunLaunch (#4347)", () => {
     expect(capturePaneContent).toHaveBeenCalledWith("%3", 40);
   });
 
-  it("keeps the last five non-blank lines, shortens a long one, and says when the screen can't be read", async () => {
+  it("keeps the last five non-blank lines and shortens a long one", async () => {
     const lines = Array.from({ length: 8 }, (_, i) => `line ${i}`).concat("x".repeat(200));
     const said = await describeUnrunLaunch({ stagedLaunchUnread: () => true, capturePaneContent: async () => lines.join("\n") }, "s");
     expect(said).toContain(`The pane's last lines: "line 4" / "line 5" / "line 6" / "line 7" / "${"x".repeat(160)}…".`);
-    const unreadable = await describeUnrunLaunch({ stagedLaunchUnread: () => true, capturePaneContent: async () => { throw new Error("gone"); } }, "s");
-    expect(unreadable).toBe(`${PRESENT} The pane's screen couldn't be read. Look at the pane with rig capture s.`);
+  });
+
+  it("says the screen showed no text when the capture worked but was blank, and couldn't be read only when it failed", async () => {
+    // A pane showing nothing captures as blank lines (tmux prints one per row); that's a reading, not a failure.
+    const blank = await describeUnrunLaunch({ stagedLaunchUnread: () => true, capturePaneContent: async () => "\n\n   \n\n" }, "s");
+    expect(blank).toBe(`${PRESENT} The pane's screen showed no text. Look at the pane with rig capture s.`);
+    // capturePaneContent answers null when the capture failed (a missing pane or session included), or it may throw.
+    const unreadable = `${PRESENT} The pane's screen couldn't be read (the pane or its shell may have exited). Look at the pane with rig capture s.`;
+    expect(await describeUnrunLaunch({ stagedLaunchUnread: () => true, capturePaneContent: async () => null }, "s")).toBe(unreadable);
+    expect(await describeUnrunLaunch({ stagedLaunchUnread: () => true, capturePaneContent: async () => { throw new Error("gone"); } }, "s")).toBe(unreadable);
+  });
+
+  it("joins the diagnosis as another sentence, without doubling a period", () => {
+    expect(withUnrunLaunch("Waiting to confirm the new Claude process in this pane.", "Diagnosis.")).toBe("Waiting to confirm the new Claude process in this pane. Diagnosis.");
+    expect(withUnrunLaunch("readiness timeout", "Diagnosis.")).toBe("readiness timeout. Diagnosis.");
+    expect(withUnrunLaunch("Is it ready? ", "Diagnosis.")).toBe("Is it ready? Diagnosis.");
+    expect(withUnrunLaunch("readiness timeout", undefined)).toBe("readiness timeout");
   });
 
   it("says nothing when the script is gone, nothing was staged, or there's no session", async () => {
@@ -96,6 +111,11 @@ describe.skipIf(!hasTmux || process.platform === "win32")("a typed launch and it
       expect(said).toContain("bin/sh: No such file or directory");
       expect(said).toContain("Look at the pane with rig capture asking.");
       expect(await f.screen("asking")).not.toContain("LAUNCHED");
+      // The session is gone while its script is still there: tmux can't capture it, and the message says it may have exited.
+      await f.tm(["kill-session", "-t", "=asking"]);
+      expect(transport.stagedLaunchUnread("asking")).toBe(true);
+      expect(await describeUnrunLaunch(transport, "asking")).toBe(
+        `${PRESENT} The pane's screen couldn't be read (the pane or its shell may have exited). Look at the pane with rig capture asking.`);
 
       expect(await transport.sendShellCommand("plain", "echo LAUNCHED")).toEqual({ ok: true });
       await f.until("plain", "\nLAUNCHED");

@@ -3300,8 +3300,9 @@ describe("StartupOrchestrator", () => {
   });
 
   for (const unread of [true, false]) {
-    it(`#4347: a readiness timeout whose typed launch line the pane's shell ${unread ? "never ran says so, with the pane's last lines" : "read says only the timeout"}`, async () => {
-      const reason = "harness not interactive";
+    it(`#4347: a readiness timeout ${unread ? "whose launch script is still present says its run is unconfirmed, with the pane's last lines" : "whose launch script is gone says only the timeout"}`, async () => {
+      // A readiness reason that ends a sentence, as real ones do: the diagnosis follows without a doubled period.
+      const reason = "Waiting to confirm the new Claude process in this pane.";
       const screen = "Update now? [Y/n] /\nbash: bin/sh: No such file or directory\nready$ \n";
       const seed = seedSession();
       const stagedLaunchUnread = vi.fn(() => unread);
@@ -3313,7 +3314,7 @@ describe("StartupOrchestrator", () => {
       expect(typeof session).toBe("string");
       const timeout = `Readiness timeout after 0.1s — harness did not become interactive: ${reason}`;
       if (!result.ok) expect(result.errors).toEqual([unread
-        ? `${timeout}. OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script may have run and failed to remove itself. `
+        ? `${timeout} OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script may have run and failed to remove itself. `
           + `The pane's last lines: "Update now? [Y/n] /" / "bash: bin/sh: No such file or directory" / "ready$". Look at the pane with rig capture ${String(session)}.`
         : timeout]);
     });

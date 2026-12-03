@@ -14,7 +14,7 @@ import type { AppliedLaunchObservation } from "./permission-drift.js";
 import type { TmuxOptionDefaultsApplier } from "./tmux-option-defaults.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
-import { describeUnrunLaunch } from "./unrun-launch.js";
+import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { terminatePaneInPlace, type PaneTerminationResult } from "./pane-cutover.js";
 import type { NativeProcessLister } from "./native-process-lineage.js";
@@ -620,13 +620,14 @@ export class SuccessorSessionLauncher {
     if (!readiness.ready) {
       revokeRun();
       const attention = isAttentionRequiredReadinessCode(readiness.code);
-      // #4347: a launch line the pane's shell never ran says so, with the pane's last lines; an attention code means it ran.
+      // #4347: a launch whose script is still present (its run unconfirmed) says so, with the pane's last lines; an
+      // attention code means the agent ran.
       const unrun = attention ? undefined : await describeUnrunLaunch(this.tmuxAdapter, binding.tmuxSession, binding.tmuxPane);
       return {
         ok: false,
         ...passedInput,
         code: attention ? "successor_attention_required" : "successor_not_ready",
-        message: `Successor did not become a ready agent: ${readiness.reason ?? "readiness timeout"}${unrun ? `. ${unrun}` : ""}`,
+        message: withUnrunLaunch(`Successor did not become a ready agent: ${readiness.reason ?? "readiness timeout"}`, unrun),
         launched: true,
         ...(resumeToken ? { resumeToken, resumeType } : {}),
         ...appliedLaunch,

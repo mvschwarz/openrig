@@ -19,14 +19,25 @@ export async function describeUnrunLaunch(
   pane?: string | null,
 ): Promise<string | undefined> {
   if (!target || tmux.stagedLaunchUnread?.(target) !== true) return undefined;
+  // capturePaneContent answers null when the capture failed (a missing pane or session included); a pane that shows
+  // nothing still captures, as blank lines.
   let screen: string | null = null;
-  try { screen = (await tmux.capturePaneContent?.(pane || target, 40)) ?? null; } catch { /* unreadable: said below */ }
+  try { screen = (await tmux.capturePaneContent?.(pane || target, 40)) ?? null; } catch { screen = null; }
   const lines = (screen ?? "").split("\n").map((line) => line.trimEnd()).filter((line) => line.trim().length > 0)
     .slice(-TAIL_LINES).map((line) => line.length > LINE_CHARS ? `${line.slice(0, LINE_CHARS)}…` : line);
-  const shown = lines.length > 0
-    ? `The pane's last lines: ${lines.map((line) => JSON.stringify(line)).join(" / ")}.`
-    : "The pane's screen couldn't be read.";
+  const shown = screen === null
+    ? "The pane's screen couldn't be read (the pane or its shell may have exited)."
+    : lines.length > 0
+      ? `The pane's last lines: ${lines.map((line) => JSON.stringify(line)).join(" / ")}.`
+      : "The pane's screen showed no text.";
   return "OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's "
     + "shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script "
     + `may have run and failed to remove itself. ${shown} Look at the pane with rig capture ${target}.`;
+}
+
+/** `text` with the diagnosis after it as another sentence: a period only when `text` doesn't already end one. */
+export function withUnrunLaunch(text: string, unrun: string | undefined): string {
+  if (!unrun) return text;
+  const ended = text.trimEnd();
+  return `${ended}${/[.!?]$/.test(ended) ? "" : "."} ${unrun}`;
 }
