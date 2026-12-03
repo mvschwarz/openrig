@@ -269,7 +269,8 @@ export class NodeLauncher {
     });
     const openRigEnv = launchEnv(opts?.env);
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed", message: "The selected node or history changed before launch." };
+      return { ok: false, code: "selection_changed", message: "The selected node or history changed before launch.",
+        ...failedLaunchWarnings({ warnings: [...coreCopyNotes, ...cwdNotes] }) };
     }
     const tmuxResult = opts?.keepPane
       ? await this.takeOverPane(sessionName, opts.keepPane, sessionCwd, openRigEnv, node.id, node.runtime ?? null, opts.standby)
@@ -277,24 +278,27 @@ export class NodeLauncher {
       : opts?.processLimitsMode
         ? await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv, { processLimitsMode: opts.processLimitsMode })
         : await this.tmuxAdapter.createSession(sessionName, sessionCwd, openRigEnv);
+    // #4372: a failure after this point still reports the warnings collected before it.
+    const terminalWarnings = failedLaunchWarnings(tmuxResult).warnings ?? [];
     if (!tmuxResult.ok) {
       return { ok: false, code: tmuxResult.code, message: tmuxResult.message,
         ...(tmuxResult.retryable !== undefined ? { retryable: tmuxResult.retryable } : {}),
         ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
-        ...failedLaunchWarnings(tmuxResult) };
+        ...failedLaunchWarnings({ warnings: [...coreCopyNotes, ...cwdNotes, ...terminalWarnings] }) };
     }
     // A replacement during the awaited terminal creation must never receive
     // this attempt's new session row. The pane's present owner cannot be
     // proved after this await, so leave it for reconciliation rather than
     // killing a same-name replacement.
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during terminal creation. The terminal outcome needs inspection.",
+        ...failedLaunchWarnings({ warnings: [...coreCopyNotes, ...cwdNotes, ...terminalWarnings] }) };
     }
     // The kept pane's process has ended in place and a bare shell runs there; nothing has launched into it yet.
     if (opts?.keepPane) coreCopyNotes.push(...retireCoreCopies());
 
     // The session's own non-fatal warnings (#771: the parent-session identity cleanup).
-    const launchWarnings: string[] = [...coreCopyNotes, ...cwdNotes, ...(tmuxResult.warnings ?? [])];
+    const launchWarnings: string[] = [...coreCopyNotes, ...cwdNotes, ...terminalWarnings];
 
     // A one-off `rig up --env` value is on the first pane's command line and, because that is how
     // `new-session -e` works, in the session environment, which a respawned pane (a handover
@@ -315,7 +319,7 @@ export class NodeLauncher {
     // that same transaction rather than carrying an unexplained NULL forward.
     const paneObservation = opts?.keepPane ? { ok: true as const, pane: opts.keepPane } : await observeSolePane(this.tmuxAdapter, sessionName);
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed during pane observation. The terminal outcome needs inspection.", ...failedLaunchWarnings({ warnings: launchWarnings }) };
     }
 
     // 3a2. OPR.0.4.6.02 S1 — apply the daemon's tmux option defaults to the
@@ -332,6 +336,7 @@ export class NodeLauncher {
     // mechanism). Failures inside individual rotation ticks are silent
     // (best-effort); only the transcript directory not being writable
     // surfaces a launch warning.
+    const transcriptNotes: string[] = [];
     if (this.transcriptStore?.enabled) {
       const dirOk = this.transcriptStore.ensureTranscriptDir(rig.rig.name);
       if (dirOk) {
@@ -344,13 +349,14 @@ export class NodeLauncher {
           getTranscriptRotationOptionsFromEnv,
         );
       } else {
-        launchWarnings.push(`Transcript directory creation failed for rig ${rig.rig.name}`);
+        transcriptNotes.push(`Transcript directory creation failed for rig ${rig.rig.name}`);
+        launchWarnings.push(...transcriptNotes);
       }
     }
 
     // 4. DB transaction: session + binding + event (atomic)
     if (!selectedRegistrationAllowed()) {
-      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
+      return { ok: false, code: "selection_changed_after_creation", message: "The selected node or history changed before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings({ warnings: launchWarnings }) };
     }
     let persistedEvent: PersistedEvent;
     let createdSessionId: string | null = null;
@@ -389,7 +395,7 @@ export class NodeLauncher {
         });
       });
       const event = txn();
-      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings(tmuxResult) };
+      if (!event) return { ok: false, code: "selection_changed_after_creation", message: "The selected node gained another occupant before registration. The terminal outcome needs inspection.", ...failedLaunchWarnings({ warnings: launchWarnings }) };
       persistedEvent = event;
     } catch (err) {
       // DB failed — best-effort tmux cleanup
@@ -400,8 +406,9 @@ export class NodeLauncher {
         ok: false,
         code: "db_error",
         message: err instanceof Error ? err.message : String(err),
-        // #3870: a kept pane stays, so its takeover's warnings still describe it; a created session was just removed.
-        ...(opts?.keepPane ? failedLaunchWarnings(tmuxResult) : {}),
+        // #3870: a kept pane stays, so its takeover's warnings still describe it; a created session was just removed, so
+        // only the warnings that don't describe it remain (#4372).
+        ...failedLaunchWarnings({ warnings: opts?.keepPane ? launchWarnings : [...coreCopyNotes, ...cwdNotes, ...transcriptNotes] }),
       };
     }
 
