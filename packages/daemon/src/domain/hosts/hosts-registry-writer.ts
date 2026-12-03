@@ -20,7 +20,9 @@
 // re-running the add re-converges (add-time validation = load-time
 // validation, verbatim).
 
-import { existsSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { existsSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { createPrivateTextFile } from "../private-text-file.js";
 import { dirname, join } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 import {
@@ -60,9 +62,19 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 
   try {
     mkdirSync(dirname(path), { recursive: true });
-    const tmp = join(dirname(path), `.hosts.yaml.tmp-${process.pid}`);
-    writeFileSync(tmp, stringifyYaml({ hosts: allRegistryEntries(validated.registry) }), { mode: 0o600 });
-    renameSync(tmp, path);
+    const tmp = join(dirname(path), `.hosts.yaml.tmp-${process.pid}${process.platform === "win32" ? `-${randomUUID()}` : ""}`);
+    let created = false;
+    try {
+      const content = stringifyYaml({ hosts: allRegistryEntries(validated.registry) });
+      if (process.platform === "win32") createPrivateTextFile(tmp, content);
+      else writeFileSync(tmp, content, { mode: 0o600 });
+      created = true;
+      renameSync(tmp, path);
+    } finally {
+      if (process.platform === "win32" && created) {
+        try { unlinkSync(tmp); } catch { /* published, or retain owned private staging on cleanup failure */ }
+      }
+    }
   } catch (err) {
     return { ok: false, error: `failed to write host registry at ${path}: ${(err as Error).message}` };
   }
@@ -87,13 +99,13 @@ export function addHostEntry(rawEntry: Record<string, unknown>, path: string = d
 
 /** Fields an edit may touch, per transport (`pull`: an address-less pull receiver, #3269). id/transport never appear here. */
 const EDITABLE_FIELDS: Record<"ssh" | "http" | "pull", readonly string[]> = {
-  ssh: ["target", "user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
+  ssh: ["target", "user", "remoteShell", "rigPath", "notes", "queue_delivery", "queue_pull", "queue_pull_as"],
   http: ["url", "notes", "queue_delivery"],
   pull: ["notes"],
 };
 
 /** Optional editable fields an empty string CLEARS (drops the key). */
-const CLEARABLE_FIELDS = new Set(["user", "notes", "queue_delivery", "queue_pull", "queue_pull_as"]);
+const CLEARABLE_FIELDS = new Set(["user", "remoteShell", "rigPath", "notes", "queue_delivery", "queue_pull", "queue_pull_as"]);
 
 export type UpdateHostResult =
   | { ok: true; path: string; entry: RegistryEntry; previous: RegistryEntry }
