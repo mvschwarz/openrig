@@ -29,7 +29,7 @@ import { aggregateAttention } from "../domain/feed/attention-aggregator.js";
 import type { AttentionItem } from "../domain/feed/attention-aggregator.js";
 import { allRegistryEntries, loadHostRegistry, resolveHost, resolvePullReceiver } from "../domain/hosts/hosts-registry-reader.js";
 import { CUSTODY_VERIFIED_PREFIX } from "../domain/queue-stuck-sweep.js";
-import { LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, getStagedPull, itemOrigin, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
+import { LOCAL_CREATE_ORIGIN_DIGEST, ackStagedPulls, acceptPulledItem, attributeToEntry, decidePush, erasedFromSender, getStagedPull, itemOrigin, possibleMatchesUnderId, listStagedPulls, newLocalQitemId, pullPayloadDigest, byIdWriteTarget, recordItemOrigin, recordPushReceipt, rowCameFromAnotherHost, samePushDecision, senderLocalItem, type PushDecision, type PushSender, QUEUE_PULL_PROTOCOL, resolvePulledReference, stagePull, type PullAck, type StagedPullItem, type StagedPullPayload, type StagedPullState } from "../domain/queue-pull.js";
 import { eligibleQueueBindings, ineligibleBindingDetail, loadLearnedHostBindings } from "../domain/hosts/learned-host-bindings.js";
 import { getSelfHostId, resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { remoteJsonRequest } from "../domain/hosts/remote-daemon-http.js";
@@ -646,6 +646,11 @@ export function queueRoutes(): Hono {
    *  row; the report names those rows, so a person can check whether it is the same work. */
   function possibleDuplicateMessage(qitemId: string, rows: readonly string[], localId?: string): string {
     return `Another item with id ${qitemId} is already here (${rows.join(", ")}), and it can't be shown whether it came from the same sender. This one was delivered as its own row${localId && localId !== qitemId ? `, ${localId}` : ""}; it may be the same work.`;
+  }
+
+  /** #4345: rows under an item's id that a registry entry's declared hostId links to this item's sender: information only. */
+  function possibleMatchMessage(qitemId: string, rows: readonly string[], declaredHostId: string): string {
+    return `Item ${qitemId} is also here as ${rows.join(", ")}, and a registry entry declares hostId '${declaredHostId}' for one of the two senders. If that host's id changed, they may be the same work; a declared hostId doesn't prove it. Both rows stay as they are.`;
   }
 
   /** #3269: an item that arrived under another local id than the one its sender gave it. */
@@ -1332,12 +1337,17 @@ export function queueRoutes(): Hono {
         selfHostId: getSelfHostId(), digest: pushDigest, keepsId: lateAnswerRecipient !== undefined };
       // A reply or lineage id from a known sender names that sender's own item: through its receipt when the item moved to
       // another id here. A receipt whose item is gone links nothing (another row may hold the id), and the reply arrives
-      // without the link, named in a tag. Without a receipt the id is read as a local id, as before.
+      // without the link, named in a tag. So does a human update from another host replying to its own item that was erased
+      // here under its id (#4345): the erased-id marker names this sender, and no row under the id can be that item.
+      // Otherwise the id is read as a local id, as before (and a replyTo on anything but a human update is refused).
       let unresolvedReplyTo: string | null = null;
       if (createSender !== null) {
         const mapped = (id: string) => {
           const own = senderLocalItem(db, id, createSender, pushSender.provenLocal);
-          return !own ? id : own.present ? own.localQitemId : null;
+          // A gone item links nothing. One gone from under the sender's own id (its pushed row a pull adopted, #4345) is the
+          // erased case below: a replyTo on anything but a human update is still refused.
+          if (own) return own.present ? own.localQitemId : own.localQitemId !== id || body.humanIntent === "update" ? null : id;
+          return body.humanIntent === "update" && createSender !== getSelfHostId() && erasedFromSender(db, id, createSender) ? null : id;
         };
         if (typeof body.replyTo === "string" && body.replyTo) {
           const replyTo = mapped(body.replyTo);
@@ -1410,7 +1420,7 @@ export function queueRoutes(): Hono {
             if (!samePushDecision(decidePush(getRepo(c).db, createId, pushSender), decided!)) throw new PushDecisionChanged();
             possibleDuplicateOf = decided!.kind === "as-is" || decided!.kind === "reassign" ? decided!.possibleDuplicateOf : [];
             if (decided!.kind === "reassign") {
-              recordPushReceipt(getRepo(c).db, finalId!, createId, createSender, pushDigest);
+              recordPushReceipt(getRepo(c).db, finalId!, createId, createSender, pushDigest, new Date(), body.replyTo ?? null);
             } else if (decided!.kind === "as-is" && createSender !== null) {
               recordItemOrigin(getRepo(c).db, createId, createSender, (relayedBy && createSender === relayedBy) || createSender === mintedSender ? pushDigest
                 : pushSender.provenLocal ? LOCAL_CREATE_ORIGIN_DIGEST : null);
@@ -1465,6 +1475,21 @@ export function queueRoutes(): Hono {
         }
       }
       const scopeAdvisory = !(body.tags ?? []).includes(CROSS_HOST_TAG) ? createScopeAdvisory(c, responseItem.tags) : null;
+      // #4345: items pulled here under this id through an entry that declares this push's sender, from a sender that
+      // reported another id: named for information only.
+      // Information only: a failed read leaves the committed answer as it is.
+      let possibleMatchOf: string[] = [];
+      if (createId && createSender !== null && createSender !== getSelfHostId()) {
+        try {
+          const registryLoader = (c.get("hostRegistryLoader" as never) as (() => ReturnType<typeof loadHostRegistry>) | undefined) ?? loadHostRegistry;
+          const reg = registryLoader();
+          const pullEntries = reg.ok ? reg.registry.hosts.filter((h) => h.hostId === createSender).map((h) => h.id) : [];
+          possibleMatchOf = pullEntries.length === 0 ? []
+            : possibleMatchesUnderId(db, createId, responseItem.qitemId, { sender: createSender, pullEntries }).filter((id) => !possibleDuplicateOf.includes(id));
+        } catch {
+          possibleMatchOf = [];
+        }
+      }
       const advisories = [destinationAdvisory(c, responseItem.destinationSession), sharedChannelAskAdvisory(responseItem.destinationSession, body.humanIntent), scopeAdvisory,
         parkRequested ? parkWithoutWakeAdvisory(responseItem) : null,
         // A same-id retry returns the stored row unchanged: say the route wasn't kept only when that row has none.
@@ -1472,6 +1497,7 @@ export function queueRoutes(): Hono {
         personRouteNotTaken && responseItem.returnRoute === sourceSession
           ? { code: RETURN_ROUTE_OWN_ADDRESS, message: ownAddressRouteMessage(sourceSession, personRouteNotTaken) } : null,
         created === true && possibleDuplicateOf.length > 0 ? { code: "possible_duplicate", message: possibleDuplicateMessage(createId!, possibleDuplicateOf, finalId) } : null,
+        possibleMatchOf.length > 0 ? { code: "possible_match", message: possibleMatchMessage(createId!, possibleMatchOf, createSender!) } : null,
         // The item is here under another id than its sender's: say which, on the first delivery and on every retry.
         finalId !== createId && !(created === true && possibleDuplicateOf.length > 0)
           ? { code: "qitem_id_reassigned", message: reassignedMessage(createId!, finalId!, created === true) } : null].filter(Boolean);
@@ -1671,6 +1697,7 @@ export function queueRoutes(): Hono {
         originalSourceSession: rawSource as string,
         remoteQitemId: item.qitemId,
         digest: item.digest,
+        ...(fields.replyTo && !replyTo && fields.humanIntent === "update" ? { unresolvedReplyTo: fields.replyTo } : {}),
         create: {
           ...fields,
           returnRoute: undefined,
@@ -1695,7 +1722,21 @@ export function queueRoutes(): Hono {
         : null;
       const duplicate = result.outcome === "accepted" && result.possibleDuplicateOf
         ? { possibleDuplicate: { code: "possible_duplicate", message: possibleDuplicateMessage(item.qitemId, result.possibleDuplicateOf) } } : {};
-      return c.json({ ...result, ...duplicate, ...(finding ? { configFinding: finding } : {}) }, result.outcome === "conflict" ? 409 : 200);
+      // #4345: the entry's declared host's own item under this id, beside this one from a sender that reported another id:
+      // named for information only.
+      // Information only: a failed read leaves the committed answer as it is.
+      let matches: string[] = [];
+      if (mismatch && entry.hostId !== undefined && result.outcome !== "conflict") {
+        try {
+          matches = possibleMatchesUnderId(getRepo(c).db, item.qitemId, result.localQitemId, { declaredSender: entry.hostId })
+            .filter((id) => !(result.outcome === "accepted" && result.possibleDuplicateOf?.includes(id)));
+        } catch {
+          matches = [];
+        }
+      }
+      const match = matches.length > 0
+        ? { possibleMatchOf: matches, possibleMatch: { code: "possible_match", message: possibleMatchMessage(item.qitemId, matches, entry.hostId!) } } : {};
+      return c.json({ ...result, ...duplicate, ...match, ...(finding ? { configFinding: finding } : {}) }, result.outcome === "conflict" ? 409 : 200);
     } catch (err) {
       return errorResponse(c, err);
     }
