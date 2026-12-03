@@ -1011,6 +1011,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       if (!owned) continue; // A partial record is no ownership of the other relay keys.
       const holdsGrant = !!current && current.trusted_hash === owned && current.enabled === undefined && only(current, ["trusted_hash", "trusted_content_hash"]);
       const holdsMirror = !!current && current.trusted_hash === owned && current.enabled === false
+        && (current.trusted_content_hash === undefined || current.trusted_content_hash === record.contentHash)
         && only(current, ["trusted_hash", "trusted_content_hash", "enabled"]);
       if (mirrors[key] && !holdsMirror) { delete mirrors[key]; continue; }
       if (off.has(event) && !mirrors[key] && holdsGrant) {

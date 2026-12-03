@@ -149,6 +149,40 @@ describe("P1: the plugin relay mirrors the person's activity-hook choice", () =>
     expect(f.states()[relayKey("Stop")]).toMatchObject({ enabled: true });
   });
 
+  it.each(["normal", "restore"] as const)("#4355 a person's changed mirror content approval stays as edited (%s)", async (mode) => {
+    const f = fixture();
+    await withActivityHooks(f);
+    f.turnActivity("Stop", false);
+    await f.adapter().ensureCodexCorePlugin();
+    const key = relayKey("Stop");
+    f.setField(key, "trusted_content_hash", "sha256:" + "1".repeat(64));
+    const edited = f.states()[key];
+    f.turnActivity("Stop", true);
+    await f.adapter().ensureCodexCorePlugin(undefined, { upgradeOnly: mode === "restore" });
+    expect(f.states()[key]).toEqual(edited);
+    expect(f.owned()?.mirrors?.[key]).toBeUndefined();
+  });
+
+  it("#4355 OpenRig's content renewal updates the mirror record before it is undone", async () => {
+    const f = fixture();
+    await withActivityHooks(f);
+    f.turnActivity("Stop", false);
+    await f.adapter().ensureCodexCorePlugin();
+    // An owned earlier approval with the current bundle already installed: the interrupted-upgrade renewal path.
+    const previous = "sha256:" + "2".repeat(64);
+    for (const key of Object.keys(HASH)) f.setField(key, "trusted_content_hash", previous);
+    fs.writeFileSync(path.join(f.home, ".openrig-core-hook-trust.json"), JSON.stringify({ ...f.owned(), contentHash: previous }));
+    await f.adapter().ensureCodexCorePlugin();
+    const current = codexPluginContentHash(shipped);
+    expect(f.states()[relayKey("Stop")]).toMatchObject({ enabled: false, trusted_content_hash: current });
+    expect(f.owned()).toMatchObject({ contentHash: current, mirrors: { [relayKey("Stop")]: "Stop" } });
+    f.turnActivity("Stop", true);
+    await f.adapter().ensureCodexCorePlugin();
+    expect(f.states()[relayKey("Stop")]).not.toHaveProperty("enabled");
+    expect(f.states()[relayKey("Stop")]?.trusted_content_hash).toBe(current);
+    expect(f.owned()?.mirrors ?? {}).toEqual({});
+  });
+
   it("a disable held only in the parked-disables record (#4269) is recognized", async () => {
     const f = fixture();
     fs.writeFileSync(path.join(f.home, ".openrig-activity-hook-disables.json"), `${JSON.stringify({ schema: 1, disabledEvents: ["Stop"] }, null, 2)}\n`, { mode: 0o600 });
