@@ -14,6 +14,7 @@ describe("aliasModelPinAdvisory — names the canonical id for an alias pin", ()
 
   it.each([
     ["opus", "claude-opus-5-5"],
+    ["best", "claude-opus-5-5"],
     ["sonnet", "claude-sonnet-5-5"],
     ["haiku", "claude-haiku-5-5"],
   ])("names the canonical id for the %s alias (#4000)", (alias, canonical) => {
@@ -21,7 +22,7 @@ describe("aliasModelPinAdvisory — names the canonical id for an alias pin", ()
     expect(aliasModelPinAdvisory(canonical, "x")).toBeNull();
   });
 
-  it.each(["best", "default", "opusplan", " OpusPlan[1M] "])("says %s has no fixed model id, without naming one", (pin) => {
+  it.each(["default", "default[1m]", "opusplan", " OpusPlan[1M] "])("says %s has no fixed model id, without naming one", (pin) => {
     const adv = aliasModelPinAdvisory(pin, "pods.dev.members.driver");
     expect(adv).toContain("pods.dev.members.driver");
     expect(adv).toContain("no fixed model id");

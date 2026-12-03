@@ -379,7 +379,27 @@ describe("f7dfca0c — alias-pin false positives end AT THE DETECTOR via the one
 describe("Claude selectors the table doesn't map read unknown (#4000)", () => {
   const claude = (pinnedModel: string): PinnedSeat => ({ ...SEAT, runtime: "claude-code", pinnedModel });
 
-  it.each(["best", "default", "opusplan", " OPUSPLAN[1M] "])("%s is neither a match nor a divergence", async (pinnedModel) => {
+  it.each(["best", "best[1m]", " BEST "])("%s uses the same model as opus, so claude-opus-5-5 matches", async (pinnedModel) => {
+    const { monitor, sent, recorded } = makeMonitor({
+      listPinnedSeats: () => [claude(pinnedModel)],
+      readEffectiveModel: () => ({ ok: true, model: "claude-opus-5-5" }),
+    });
+    expect(await monitor.checkOnce()).toEqual([]);
+    expect(monitor.pendingSeats()).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(recorded).toEqual([]);
+  });
+
+  it.each(["best", "best[1m]"])("%s answered by another id is a divergence", async (pinnedModel) => {
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [claude(pinnedModel)],
+      readEffectiveModel: () => ({ ok: true, model: "claude-sonnet-5-5" }),
+    });
+    expect(await monitor.checkOnce()).toMatchObject([{ pinnedModel, effectiveModel: "claude-sonnet-5-5" }]);
+    expect(monitor.pendingSeats()).toEqual([]);
+  });
+
+  it.each(["default", "default[1m]", "opusplan", " OPUSPLAN[1M] "])("%s is neither a match nor a divergence", async (pinnedModel) => {
     let model = "claude-opus-5-5";
     const { monitor, sent, recorded } = makeMonitor({
       listPinnedSeats: () => [claude(pinnedModel)],

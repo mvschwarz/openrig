@@ -27,11 +27,13 @@
  *  Claude Code moves an alias. fable stays at claude-fable-5-1: Claude Code resolves it to Fable 5.1
  *  or Fable 5.2 depending on its version, and one entry can't follow both, so moving it would make a
  *  seat observed on claude-fable-5-1 compare as divergent. Other providers resolve some aliases to
- *  older models, which this map doesn't follow either. */
+ *  older models, which this map doesn't follow either. best isn't in the picker: Claude Code's
+ *  model-config page ("Model aliases") says it uses the same model as opus, so move the two together. */
 export const CANONICAL_MODEL_PINS: Record<string, string> = Object.assign(
   Object.create(null) as Record<string, string>,
   {
     opus: "claude-opus-5-5",
+    best: "claude-opus-5-5",
     fable: "claude-fable-5-1",
     sonnet: "claude-sonnet-5-5",
     haiku: "claude-haiku-5-5",
@@ -41,7 +43,7 @@ export const CANONICAL_MODEL_PINS: Record<string, string> = Object.assign(
 /** Claude Code selectors the map above leaves out because no one model id stands for them, with or
  *  without the `[1m]` context-window suffix. */
 export function isUnmappedClaudeSelector(pin: string): boolean {
-  return /^(?:best|default|opusplan)(?:\[1m\])?$/i.test(pin.trim());
+  return /^(?:default|opusplan)(?:\[1m\])?$/i.test(pin.trim());
 }
 
 /**
