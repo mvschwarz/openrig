@@ -188,6 +188,51 @@ const observation = (observedAt: string, source: CompactionSource, provenance: C
   tokensAfter: r?.tokens_after ?? null, afterAt: r?.after_at ?? null, afterBasis: r?.tokens_after == null ? null : r.after_basis ?? null,
 });
 
+/** The raw compact reports of a node as recorded (seq, generation, time, session id, the ownership stamp), kept per database
+ *  and node so a read costs one `max(seq)` and the events newer than the last read, not a scan of the node's whole history.
+ *  Only these raw rows are cached: grouping, dedup, provenance mapping, the current occupant and the readings join are
+ *  worked out again on every read. Events are append-only (AUTOINCREMENT) and agent.activity is never pruned, so an
+ *  entry is valid until the node's highest seq falls below what was read or its newest cached report is gone; then it
+ *  is dropped and rebuilt. Only the newest cached report is checked: an older one deleted while newer events remain would keep
+ *  being served, which cannot happen to an append-only log that is neither pruned nor erased. A restart starts cold, with one full scan per node. */
+type CompactReport = { seq: number; gen: string | null; at: string | null; ownership: string | null; sid: string | null };
+const COMPACT_CACHE_NODES = 256;
+let compactCaches = new WeakMap<Database, Map<string, { lastSeq: number; reports: CompactReport[] }>>();
+/** For tests: forget everything cached. */
+export function resetCompactionReadCache(): void { compactCaches = new WeakMap(); }
+/** For tests: how many nodes the cache holds for a database, or with a node, how many reports it holds for it. */
+export function compactionReadCacheSize(db: Database, nodeId?: string): number {
+  const cache = compactCaches.get(db);
+  return nodeId === undefined ? cache?.size ?? 0 : cache?.get(nodeId)?.reports.length ?? 0;
+}
+
+function compactReports(db: Database, nodeId: string): CompactReport[] {
+  let cache = compactCaches.get(db);
+  if (!cache) compactCaches.set(db, cache = new Map());
+  const top = (db.prepare("SELECT MAX(seq) AS m FROM events WHERE node_id = ? AND type = 'agent.activity'").get(nodeId) as { m: number | null }).m ?? 0;
+  let entry = cache.get(nodeId);
+  if (entry) {
+    const newest = entry.reports.at(-1);
+    if (top < entry.lastSeq || (newest && !db.prepare("SELECT 1 FROM events WHERE seq = ? AND node_id = ?").get(newest.seq, nodeId))) { cache.delete(nodeId); entry = undefined; }
+  }
+  if (!entry) {
+    if (cache.size >= COMPACT_CACHE_NODES) cache.delete(cache.keys().next().value!); // the oldest inserted: removed nodes cannot grow this without bound
+    entry = { lastSeq: 0, reports: [] };
+    cache.set(nodeId, entry);
+  }
+  if (top > entry.lastSeq) {
+    // Only a compact SessionStart can match, so the cheap text test runs before the JSON reads; the (node, type, seq) index bounds the scan.
+    const added = db.prepare(`SELECT seq, json_extract(payload, '$.activity.generation') AS gen, json_extract(payload, '$.activity.eventAt') AS at,
+        json_extract(payload, '$.activity.sessionOwnership') AS ownership, json_extract(payload, '$.activity.hookSessionId') AS sid FROM events
+      WHERE node_id = ? AND type = 'agent.activity' AND seq > ? AND instr(payload, 'compact') > 0
+        AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart' AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
+      ORDER BY seq ASC`).all(nodeId, entry.lastSeq) as CompactReport[];
+    entry.reports.push(...added);
+    entry.lastSeq = Math.max(top, added.at(-1)?.seq ?? 0); // an event that landed between the two statements is not read again next time
+  }
+  return entry.reports;
+}
+
 /** What the read surface serves for a seat: the runtime's observed compactions by occupant, or unknown. The current
  *  occupant is marked and listed first. It is the live generation plus any no-launch adoption continuation of it, the rule
  *  findCompactSessionStart uses; a report from before a real launch or handover stays with its own occupant. */
@@ -215,12 +260,7 @@ export function readObservedCompactions(db: Database, nodeId: string, runtime: s
     if (reader === "claude_session_start_compact") {
       const readings = new Map((db.prepare("SELECT event_seq, tokens_before, window_tokens, tokens_after, after_at, after_basis FROM compaction_readings WHERE node_id = ? AND event_seq IS NOT NULL")
         .all(nodeId) as Array<Reading & { event_seq: number }>).map((r) => [r.event_seq, r]));
-      // Only a compact SessionStart can match, so the cheap text test runs before the JSON reads; the (node, type, seq) index bounds the scan.
-      const events = db.prepare(`SELECT seq, json_extract(payload, '$.activity.generation') AS gen, json_extract(payload, '$.activity.eventAt') AS at,
-          json_extract(payload, '$.activity.sessionOwnership') AS ownership, json_extract(payload, '$.activity.hookSessionId') AS sid FROM events
-        WHERE node_id = ? AND type = 'agent.activity' AND instr(payload, 'compact') > 0
-          AND json_extract(payload, '$.activity.rawEvent') = 'SessionStart' AND json_extract(payload, '$.activity.rawSubtype') = 'compact'
-        ORDER BY seq ASC`).all(nodeId) as Array<{ seq: number; gen: string | null; at: string | null; ownership: string | null; sid: string | null }>;
+      const events = compactReports(db, nodeId);
       const seen = new Set<string>();
       for (const e of events) {
         if (!e.at || Number.isNaN(Date.parse(e.at))) continue;
