@@ -195,7 +195,7 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     // so a seat that ran the old path stopped at a Bash approval and then failed to load the module.
     const script = join(dirname(HOOK_SCRIPT), "restore-from-jsonl.mjs");
     expect(existsSync(script)).toBe(true);
-    expect(message).toContain(`"node ${script} --json"`);
+    expect(message).toContain(`"node '${script}' --json"`);
     expect(message).not.toContain("~/.claude/skills");
 
     // A marker that doesn't name its packet: the bridge points at the same folder.
