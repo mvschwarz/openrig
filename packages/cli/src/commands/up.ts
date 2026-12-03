@@ -326,7 +326,9 @@ wait expires, check rig ps before deciding what to do next.
       // blocked or unconfirmed probe keeps the status guard's own guidance below.
       if (opts.plan && (status.state === "stopped" || status.state === "stale")) {
         const fact = "rig up --plan asks the daemon for the plan, and no daemon is running for this OpenRig home. A preview doesn't start one, because starting a daemon also starts its kernel's agents.";
-        const how = "Start it with rig daemon start (its kernel's agents start too) or rig daemon start --no-kernel (no agents), then run the plan again. Or run rig up without --plan to start everything and launch.";
+        const how = "Start it with rig daemon start, as installation does: its kernel's agents start too, including the operator that helps the person "
+          + "choose and start a team. Then run the plan again. rig daemon start --no-kernel starts it with no agents, for automation or when the person "
+          + "asks for that. Or run rig up without --plan to start everything and launch.";
         if (opts.json) console.log(JSON.stringify({ ok: false, code: "daemon_not_running", error: fact, plan: true, changed: false, message: how }));
         else { console.error(fact); console.error(how); }
         process.exitCode = 1;
