@@ -709,6 +709,24 @@ describe("PL-slice-story-view-v0 SliceIndexer", () => {
       indexer.invalidate();
       expect(indexer.list()).toHaveLength(2);
     });
+
+    // /api/slices builds its listing inside a captured-roots operation and /api/missions/:id calls list() directly.
+    // With a cache key per kind of caller, each route rebuilt the listing the other had just cached, so opening a
+    // mission view and the slices view in turn paid a full rebuild every time.
+    it("a plain list() and a captured-roots list() share one cached listing while the roots are the same", () => {
+      writeSlice(slicesRoot, "x", { "README.md": "---\n---\n# X" });
+      const indexer = new SliceIndexer({ slicesRoot, dogfoodEvidenceRoot: null, db });
+      const captured = () => indexer.withCapturedRoots(indexer.captureConfiguredRoots(), () => indexer.list());
+      const first = captured();
+      expect(first).toHaveLength(1);
+      writeSlice(slicesRoot, "y", { "README.md": "---\n---\n# Y" });
+      // Served from the listing the captured read cached, not rebuilt: still 1.
+      expect(indexer.list()).toBe(first);
+      expect(captured()).toBe(first);
+      indexer.invalidate();
+      expect(indexer.list()).toHaveLength(2);
+      expect(captured()).toHaveLength(2);
+    });
   });
 
   // OPR.0.3.2.17 — SliceListEntry surfaces frontmatter `description`

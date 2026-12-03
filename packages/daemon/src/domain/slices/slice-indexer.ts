@@ -296,7 +296,7 @@ export interface SliceIndexerOpts {
 interface CachedListing {
   entries: SliceListEntry[];
   physicalPathsBySlicePath: ReadonlyMap<string, string>;
-  rootsKey: string | null;
+  rootsKey: string;
   expiresAt: number;
 }
 
@@ -311,7 +311,7 @@ interface CachedSlice {
 interface SliceIdAliases {
   nameById: Map<string, string>;
   idByName: Map<string, string>;
-  rootsKey: string | null;
+  rootsKey: string;
   expiresAt: number;
 }
 
@@ -617,7 +617,7 @@ export class SliceIndexer {
    *  under that root's captured physical target so reads never re-traverse a symlink alias. */
   physicalPathFor(publishedPath: string): string {
     const normalized = path.resolve(publishedPath);
-    const rootsKey = this.capturedRootsKey();
+    const rootsKey = this.rootsCacheKey();
     if (
       this.listingCache
       && this.listingCache.expiresAt > Date.now()
@@ -766,7 +766,7 @@ export class SliceIndexer {
     if (!this.isReady()) return [];
     if (this.batchDepth === 0) this.reconcileComposition();
     const now = Date.now();
-    const rootsKey = this.capturedRootsKey();
+    const rootsKey = this.rootsCacheKey();
     if (this.listingCache && this.listingCache.expiresAt > now && this.listingCache.rootsKey === rootsKey) {
       return this.listingCache.entries;
     }
@@ -856,7 +856,7 @@ export class SliceIndexer {
       this.reconcileComposition();
       const file = this.listingCache
         && this.listingCache.expiresAt > Date.now()
-        && this.listingCache.rootsKey === this.capturedRootsKey()
+        && this.listingCache.rootsKey === this.rootsCacheKey()
         ? null
         : cooperativeReadFile(this.db);
       if (!file) return { immediate: true as const, value: this.withMembershipBatch(fn) };
@@ -1274,14 +1274,16 @@ export class SliceIndexer {
     return locations.sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  private capturedRootsKey(): string | null {
-    if (this.resolvedRootsForOperation === null) return null;
+  /** The cache key for the roots in effect: the operation's captured snapshot, else the roots as they resolve now. A
+   *  plain read (`/api/missions/:id` calls list() directly) and a captured one (`/api/slices`) get the same key while the
+   *  roots are the same, so they share one cached listing; a key per kind of caller made each rebuild the other's. */
+  private rootsCacheKey(): string {
     return JSON.stringify(this.sliceRootResolutions().map((root) => [root.identity, root.physicalPath]));
   }
 
   private sliceIdAliases(): SliceIdAliases {
     const now = Date.now();
-    const rootsKey = this.capturedRootsKey();
+    const rootsKey = this.rootsCacheKey();
     if (this.idAliases && this.idAliases.expiresAt > now && this.idAliases.rootsKey === rootsKey) return this.idAliases;
     // Claims are counted over every physical slice folder in every mission, not just the
     // ones this indexer shows: a mission-scoped indexer must still see that another
@@ -1365,7 +1367,7 @@ export class SliceIndexer {
 
   private missionIdAliases(): MissionIdAliases {
     const now = Date.now();
-    const rootsKey = this.capturedRootsKey();
+    const rootsKey = this.rootsCacheKey();
     if (this.missionAliases && this.missionAliases.expiresAt > now && this.missionAliases.rootsKey === rootsKey) return this.missionAliases;
     const missionNames = new Set<string>();
     const missions: Array<{ name: string; missionPath: string; id: string | null }> = [];
