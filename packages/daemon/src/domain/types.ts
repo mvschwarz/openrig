@@ -1201,6 +1201,12 @@ export interface ImportSpec {
   version?: string;
 }
 
+/** #4314: the one stock spec a wrapper spec extends (`wraps:`), by the same kind of ref an import uses. */
+export interface WrapsSpec {
+  ref: string;
+  version?: string;
+}
+
 export interface StartupFile {
   /** Explicit per-seat role orientation; never inferred from the filename. */
   orientation?: "role";
@@ -1309,6 +1315,15 @@ export interface ProfileSpec {
     plugins: string[];
     runtimeResources: string[];
   };
+  /** #4314: selections a wrapper spec adds to this profile of its base (`adds.uses`); they are resolved in the wrapper's scope,
+   *  never merged into `uses`, so the base's own selections keep their meaning. */
+  adds?: {
+    skills: string[];
+    guidance: string[];
+    subagents: string[];
+    plugins: string[];
+    runtimeResources: string[];
+  };
   /**
    * Per-seat activity-detection tuning. `silenceWindowSeconds` is the
    * threshold below which terminal output reads as "terminal-active".
@@ -1326,6 +1341,8 @@ export interface AgentSpec {
   name: string;
   summary?: string;
   imports: ImportSpec[];
+  /** #4314: present on a wrapper spec: the one stock spec it extends. */
+  wraps?: WrapsSpec;
   defaults?: {
     runtime?: string;
     model?: string;

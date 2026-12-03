@@ -111,9 +111,11 @@ export function resolveProfileRuntimeResources(
   const profile = base.spec.profiles[profileName];
   if (!profile) return { ok: false, errors: [`Profile "${profileName}" not found in spec "${base.spec.name}"`] };
   const errors: string[] = [];
-  const selected = resolveProfileUses({ ...profile, uses: {
-    skills: [], guidance: [], subagents: [], plugins: [], runtimeResources: profile.uses.runtimeResources,
-  } }, buildResourcePool(base, imports), base.spec.name, errors);
+  const only = (uses: ProfileSpec["uses"]): ProfileSpec["uses"] => ({
+    skills: [], guidance: [], subagents: [], plugins: [], runtimeResources: uses.runtimeResources,
+  });
+  const selected = resolveSelections({ ...profile, uses: only(profile.uses), ...(profile.adds ? { adds: only(profile.adds) } : {}) },
+    buildPools(base, imports), base.spec.name, errors);
   return selected ? { ok: true, resources: selected.runtimeResources } : { ok: false, errors };
 }
 
@@ -164,12 +166,15 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
     return { ok: false, errors: [`Profile "${profileName}" not found in spec "${spec.name}". Available: ${Object.keys(spec.profiles).join(", ") || "(none)"}` ] };
   }
 
-  if (profile.uses.skills.some((ref) => typeof ref !== "string")) {
+  if ([...profile.uses.skills, ...(profile.adds?.skills ?? [])].some((ref) => typeof ref !== "string")) {
     return { ok: false, errors: [`Profile "${profileName}" has a non-string skill ID`] };
   }
 
   // 2. Build combined resource pool
-  const pool = buildResourcePool(baseSpec, importedSpecs);
+  const pools = buildPools(baseSpec, importedSpecs);
+  const { pool } = pools;
+  // #4314: a wrapper's profile also selects what it adds; the catalog and skill discovery see both lists.
+  const topologySkills = [...new Set([...profile.uses.skills, ...(profile.adds?.skills ?? [])])];
 
   // V0.3.0 daemon-skill-discovery (SC-29 #7): runtime + cwd must be
   // resolved BEFORE the pool is queried, so the filesystem skill scan
@@ -221,17 +226,22 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
     };
     // #1653: only skills the profile names can be selected, so look those up by folder. Scanning every skill on the
     // machine, once per member, froze the daemon on a large user folder; it now runs only for a name not found that way.
-    const wanted = new Set(profile.uses.skills.filter((ref) => !pool.skills.has(ref)));
+    // #4314: each selection is looked up where it will resolve: a stock selection in the stock spec's own pool, an addition in the
+    // wrapper's. A same-named resource the wrapper declares but does not select must not hide a discoverable stock skill.
+    const missing = (refs: readonly string[], target: ResourcePool) => refs.filter((ref) => !target.skills.has(ref));
+    const wanted = new Set([...missing(profile.uses.skills, pools.inherited), ...missing(profile.adds?.skills ?? [], pool)]);
     const named = findNamedSkillsForRuntime(discoveryPaths, wanted);
     const discovery = named.length === wanted.size ? { skills: named, rejected: [] } : discoverSkillsForRuntime(discoveryPaths, scanCache);
     for (const discovered of discovery.skills) {
-      if (pool.skills.has(discovered.id)) continue; // rig-local-wins
-      pool.skills.set(discovered.id, [{
-        effectiveId: discovered.id,
-        sourceSpec: "discovered",
-        sourcePath: discovered.path,
-        resource: discovered,
-      }]);
+      for (const target of new Set([pool, pools.inherited])) {
+        if (target.skills.has(discovered.id)) continue; // rig-local-wins
+        target.skills.set(discovered.id, [{
+          effectiveId: discovered.id,
+          sourceSpec: "discovered",
+          sourcePath: discovered.path,
+          resource: discovered,
+        }]);
+      }
     }
     // Index rejected skills by directory basename so a profile that
     // references the same name as a structurally-broken SKILL.md gets
@@ -251,7 +261,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   const catalogResult = resolveSkillLoadout({
     catalogRoot,
     ...(ctx.systemSkills !== undefined ? { systemSkills: ctx.systemSkills } : {}),
-    topologySkills: profile.uses.skills,
+    topologySkills,
     projectRoot: cwd,
     allowMissingTopology: true,
     scanCache,
@@ -263,14 +273,14 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
     : []);
 
   // 3. Resolve profile uses against the augmented pool
-  const selectedResult = resolveProfileUses(profile, pool, spec.name, errors, skippedTopology);
+  const selectedResult = resolveSelections(profile, pools, spec.name, errors, skippedTopology);
   if (errors.length > 0) {
     // Augment "skills: \"<id>\" not found in resource pool" errors
     // with the structural-rejection reason when the basename matches
     // a discovered-but-rejected SKILL.md directory. Operators see
     // exactly what to fix instead of a vague pool miss.
     const enhanced = errors.map((err) => {
-      const m = err.match(/^Profile uses skills: "([^"]+)" not found in resource pool$/);
+      const m = err.match(/^Profile (?:uses|adds) skills: "([^"]+)" not found in resource pool$/);
       if (!m) return err;
       const ref = m[1]!;
       const rejection = rejectedSkillsByBasename.get(ref);
@@ -483,6 +493,46 @@ interface PoolEntry {
 
 type ResourcePool = Record<ResourceCategory, Map<string, PoolEntry[]>>;
 
+/** `pool` is where a profile's own selections resolve. For a wrapper (#4314) the stock spec's selections resolve in `inherited`,
+ *  the stock spec's own pool, exactly as for the stock spec alone, so nothing the wrapper declares can change what they mean. */
+interface ResourcePools { pool: ResourcePool; inherited: ResourcePool }
+
+function buildPools(base: ResolvedAgentSpec, imports: ResolvedAgentSpec[]): ResourcePools {
+  const pool = buildResourcePool(base, imports);
+  const wrapped = base.wrapped;
+  return { pool, inherited: wrapped ? buildResourcePool(wrapped.base, wrapped.baseImports) : pool };
+}
+
+/** The same resource reached by two names: one origin, one copy. */
+function sameResource(a: QualifiedResource, b: QualifiedResource): boolean {
+  return a.sourcePath === b.sourcePath && (a.resource as { id: string }).id === (b.resource as { id: string }).id;
+}
+
+function resolveSelections(
+  profile: ProfileSpec,
+  pools: ResourcePools,
+  baseSpecName: string,
+  errors: string[],
+  skippedSkills: ReadonlySet<string> = new Set(),
+): ResolvedResources | null {
+  const inherited = resolveProfileUses(profile, pools.inherited, baseSpecName, errors, skippedSkills);
+  if (!profile.adds) return inherited;
+  const added = resolveProfileUses({ ...profile, uses: profile.adds }, pools.pool, baseSpecName, errors, skippedSkills, "Profile adds");
+  if (!inherited || !added) return null;
+  for (const cat of RESOURCE_CATEGORIES) {
+    for (const entry of added[cat]) {
+      if (inherited[cat].some((existing) => sameResource(existing, entry))) continue;
+      const clash = inherited[cat].find((existing) => existing.effectiveId === entry.effectiveId);
+      if (clash) {
+        errors.push(`Profile adds ${cat}: "${entry.effectiveId}" is ambiguous with the profile's own "${clash.effectiveId}" (declared in: ${clash.sourceSpec}, ${entry.sourceSpec}). Give the added resource its own id, or leave it out`);
+        continue;
+      }
+      inherited[cat].push(entry);
+    }
+  }
+  return errors.length > 0 ? null : inherited;
+}
+
 function buildResourcePool(base: ResolvedAgentSpec, imports: ResolvedAgentSpec[]): ResourcePool {
   const pool: ResourcePool = {
     skills: new Map(),
@@ -544,6 +594,7 @@ function resolveProfileUses(
   errors: string[],
   /** Skill references the managed catalog skipped for uncommitted content: reported there, never missing here. */
   skippedSkills: ReadonlySet<string> = new Set(),
+  label = "Profile uses",
 ): ResolvedResources | null {
   const result: ResolvedResources = {
     skills: [],
@@ -567,13 +618,13 @@ function resolveProfileUses(
       const entries = pool[cat].get(ref);
       if (!entries || entries.length === 0) {
         if (cat === "skills" && skippedSkills.has(ref)) continue;
-        errors.push(`Profile uses ${cat}: "${ref}" not found in resource pool`);
+        errors.push(`${label} ${cat}: "${ref}" not found in resource pool`);
         continue;
       }
       if (entries.length > 1) {
         // Ambiguous unqualified reference
         const sources = entries.map((e) => e.sourceSpec).join(", ");
-        errors.push(`Profile uses ${cat}: "${ref}" is ambiguous (declared in: ${sources}). Use a qualified id like "specname:${ref}"`);
+        errors.push(`${label} ${cat}: "${ref}" is ambiguous (declared in: ${sources}). Use a qualified id like "specname:${ref}"`);
         continue;
       }
       result[cat].push({

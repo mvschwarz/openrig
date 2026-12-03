@@ -32,6 +32,34 @@ describe("archive-only bundle behaviour", () => {
     expect(view.identity.generator).toEqual(generator);
   });
 
+  it("reads a member whose spec wraps a stock spec through the stock spec: its startup and selections, then the wrapper's additions (#4314)", () => {
+    const files = fixture();
+    files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
+    files.set("agents/mine/agent.yaml", "name: mine\nversion: '1'\nwraps:\n  ref: local:../worker\nresources:\n  guidance:\n  - {id: extra, path: extra.md}\nprofiles:\n  default:\n    adds:\n      uses:\n        guidance: [extra, worker:role]\n");
+    files.set("agents/mine/extra.md", "Extra guidance.");
+    const view = inspect(files);
+    if (view.state !== "generated") throw new Error(view.reason);
+    expect(view.team).toMatchObject([{ seat: "build.worker", agentRef: "local:agents/mine", runtime: "claude-code" }]);
+    // The stock spec's own startup file and selections are still told and run ...
+    expect(view.toldFiles).toEqual(expect.arrayContaining([expect.objectContaining({ pathOrRef: "agents/worker/brief.md", delivery: "send_text" })]));
+    expect(view.alsoRuns).toEqual(expect.arrayContaining([expect.objectContaining({ pathOrRef: "node hooks/done.mjs", kind: "hook_command" })]));
+    // ... the wrapper's own resource is added, and the stock guidance it names again is one resource.
+    const told = view.toldFiles.map((f) => f.pathOrRef);
+    expect(told).toContain("agents/mine/extra.md");
+    expect(told.filter((path) => path === "agents/worker/role.md")).toHaveLength(1);
+    // Nothing about the wrapper's own resource or the repeated guidance is unknown.
+    expect(view.unknownBeforeLaunch.map((u) => u.subject).filter((subject) => /extra|role|worker:|mine/.test(subject))).toEqual([]);
+  });
+
+  it("says the wrapped spec is unknown when the archive does not hold it, rather than showing nothing (#4314)", () => {
+    const files = fixture();
+    files.set("rig.yaml", files.get("rig.yaml")!.replace("local:agents/worker", "local:agents/mine"));
+    files.set("agents/mine/agent.yaml", "name: mine\nversion: '1'\nwraps:\n  ref: local:../gone\nprofiles: {}\n");
+    const view = inspect(files);
+    expect(view.state).toBe("generated");
+    if (view.state === "generated") expect(view.unknownBeforeLaunch.map((u) => u.reason).join(" ")).toContain("wrapped AgentSpec is not readable");
+  });
+
   it("reports literal URL domains without credentials or inferred traffic", () => {
     const view = inspect();
     expect(view.state === "generated" && view.outsideAddresses).toEqual([
