@@ -111,6 +111,8 @@ class FakeHub {
         const theirs = this.raceClose.get(id);
         if (theirs) { Object.assign(item, theirs); return; }
         Object.assign(item, { state: input.state, closureReason: input.closureReason, resolution: input.resolution });
+        // The close's own transition note, as the hub keeps it.
+        if (input.note) item.notes.push(input.note);
         for (const waiting of this.items.values()) if (waiting.state === "blocked" && waiting.blockedOn === id) {
           Object.assign(waiting, { state: this.beforeBlocks.get(waiting.qitemId) ?? "in-progress", blockedOn: null });
         }
@@ -199,11 +201,13 @@ describe("network connector", () => {
       summary: "From assistant@team via network hub: Summarize the release notes" });
     // Where it came from is read before the requester's own words.
     expect(local!.body!.split("\n")[0]).toBe("From assistant@team through the network hub https://hub.example/mcp, as alex@team (hub item hub-1).");
+    // The id the requester knows, beside this OpenRig's own, so a seat cites the one the requester can look up.
+    expect(local!.body!.split("\n")[1]).toBe(`The requester knows this work as hub-1: use that id when you mention it to them or anywhere outside this OpenRig, not ${local!.qitemId}.`);
     expect(local!.body).toContain("Summarize the release notes");
     // After the requester's words: what goes back to them, that sharing instructions apply, and how to answer, in that order.
     const after = local!.body!.split("\n---\n")[1]!.split("\n");
     expect(after).toEqual([
-      "The requester gets back only this item's progress (queued, picked up, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
+      "The requester gets back only this item's progress (queued, picked up, closed, an explicit wait on a requester question, or an outcome that isn't known) and your answer: the resolution you close it with, or without one, your own note on the close. The connector does not copy other notes, unrelated items or files to the hub.",
       "Put in your answer only what this seat's sharing instructions allow.",
       `Answer by closing this item with your result: rig queue update ${local!.qitemId} --state done --closure-reason no-follow-on --resolution "<your answer>".`,
       `If you need the requester's decision, ask with rig network request --requester-of ${local!.qitemId} --id <question-id> --body-file <question-file>. On a supporting hub this keeps this same work blocked on the question receipt. An unsupported hub writes no question or wait; keep the work open and report that limit. Never put the question only in a private note or substitute your own answer for the person's decision.`,
@@ -225,6 +229,9 @@ describe("network connector", () => {
     await repo.update({ qitemId: local!.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Three changes; none breaking." });
     expect(await pass(b.id)).toMatchObject({ resultsSent: 1 });
     expect(hub.items.get("hub-1")).toMatchObject({ state: "done", resolution: "Three changes; none breaking." });
+    // The close carries its own note, so "Not picked up yet" or the pickup isn't the item's last word; the pickup was
+    // already reported, so it isn't repeated.
+    expect(hub.items.get("hub-1")!.notes.at(-1)).toBe("Closed on the connected OpenRig.");
     await pass(b.id);
     expect(hub.closes).toBe(1);
     expect(runs("hub-1")).toHaveLength(1);
@@ -513,12 +520,14 @@ describe("network connector", () => {
 
     const second = bind();
     expect(second.id).not.toBe(first.id);
-    // r-picked's pickup goes out; r-done finished before the reconnect, so its result goes alone, with no late pickup note.
+    // r-picked's pickup goes out; r-done finished before the reconnect, so its result goes with no late pickup note, and
+    // its close says when it was picked up, so the earlier "Not picked up yet" isn't its last word.
     expect(await pass(second.id)).toMatchObject({ taken: 0, pickupsSent: 1, resultsSent: 1, unknown: 1 });
     for (const id of ["r-queued", "r-picked", "r-done"]) expect(runs(id)).toHaveLength(1);
     expect(runs("r-gone")).toHaveLength(0);
     expect(hub.items.get("r-picked")!.notes.at(-1)).toMatch(/^Picked up by the local seat at /);
-    expect(hub.items.get("r-done")).toMatchObject({ state: "done", resolution: "Finished before the reconnect.", notes: ["Queued for the connected local seat. Not picked up yet."] });
+    expect(hub.items.get("r-done")).toMatchObject({ state: "done", resolution: "Finished before the reconnect.",
+      notes: ["Queued for the connected local seat. Not picked up yet.", `Closed on the connected OpenRig. It was picked up at ${repo.getById(local("r-done").qitemId)!.claimedAt}.`] });
     expect(hub.items.get("r-gone")!.notes.at(-1)).toBe("This item's local record is gone, so whether it ran is unknown. It won't be run again.");
     expect(db.prepare("SELECT DISTINCT binding_id FROM network_receipts").all()).toEqual([{ binding_id: second.id }]);
     await pass(second.id);
@@ -758,10 +767,12 @@ describe("network connector", () => {
     repo.claim({ qitemId: local.qitemId, destinationSession: "dev-impl@lab" });
     await repo.update({ qitemId: local.qitemId, actorSession: "dev-impl@lab", state: "done", closureReason: "no-follow-on", resolution: "Finished before any note." });
     expect(await pass(b.id)).toMatchObject({ resultsSent: 1, pickupsSent: 0 });
-    expect(hub.items.get("hub-late")).toMatchObject({ state: "done", resolution: "Finished before any note.", notes: [] });
+    // No separate stage note; the close's own note says it was picked up, in the same call.
+    const closeNote = `Closed on the connected OpenRig. It was picked up at ${repo.getById(local.qitemId)!.claimedAt}.`;
+    expect(hub.items.get("hub-late")).toMatchObject({ state: "done", resolution: "Finished before any note.", notes: [closeNote] });
     // Its stages count as reported: a later pass sends nothing more.
     await pass(b.id);
-    expect(hub.items.get("hub-late")!.notes).toEqual([]);
+    expect(hub.items.get("hub-late")!.notes).toEqual([closeNote]);
     expect(hub.closes).toBe(1);
   });
 

@@ -46,8 +46,9 @@ export interface HubSession {
   claim(qitemId: string): Promise<void>;
   show(qitemId: string): Promise<HubItem>;
   note(qitemId: string, note: string): Promise<void>;
-  /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed. */
-  close(qitemId: string, input: { state: "done" | "failed"; closureReason: string | null; resolution: string }): Promise<void>;
+  /** Close the way the queue closes an item: done with a closure reason (no-follow-on, canceled or denied), or failed.
+   *  `note` is the close's own transition note, when it has one. */
+  close(qitemId: string, input: { state: "done" | "failed"; closureReason: string | null; resolution: string; note?: string }): Promise<void>;
   /** The team this participant may address. A member grant names its rig; an external grant may omit it. */
   team(rigId?: string): Promise<HubTeam>;
   /** Create an item for a peer under an id the caller chose. The hub answers a retry of one that landed with the stored
@@ -168,7 +169,8 @@ export const connectMcpHub: HubConnect = async (hubUrl, token, signal) => {
     note: async (qitemId, note) => { await call("rig_queue_update", { qitemId, note }); },
     block: async (qitemId, blockedOn) => { await call("rig_queue_update", { qitemId, state: "blocked", blockedOn }); },
     close: async (qitemId, input) => {
-      await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution });
+      await call("rig_queue_update", { qitemId, state: input.state, ...(input.closureReason ? { closureReason: input.closureReason } : {}), resolution: input.resolution,
+        ...(input.note ? { note: input.note } : {}) });
     },
     team: async (rigId) => {
       const team = await call("rig_team", rigId ? { rigId } : {});
