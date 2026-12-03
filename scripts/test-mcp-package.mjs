@@ -32,6 +32,9 @@ try {
   for (const name of fs.readdirSync(daemonAssets)) {
     if (/\.(cjs|d\.cts)$/.test(name)) fs.copyFileSync(path.join(daemonAssets, name), path.join(stage, "daemon/assets", name));
   }
+  const nativeRuntime = "plugins/openrig/hooks/scripts/windows-runtime.cjs";
+  fs.mkdirSync(path.dirname(path.join(stage, "daemon/assets", nativeRuntime)), { recursive: true });
+  fs.copyFileSync(path.join(daemonAssets, nativeRuntime), path.join(stage, "daemon/assets", nativeRuntime));
   fs.mkdirSync(path.join(stage, "tui"));
   fs.cpSync(path.join(root, "packages/tui/dist"), path.join(stage, "tui/dist"), { recursive: true });
   // Use the actual release import rewrite, including declaration imports, on the staged compiled bytes.

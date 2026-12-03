@@ -1,3 +1,4 @@
+import { fixtureCommand } from "./helpers/node-command-fixture.js";
 // Slice 15: the hook bridge's second mode, for a person's own conversation (Claude Code or Codex, not a seat). It reads the
 // return-route addresses OpenRig issued under the conversation's own key, polls their pending tasks with the installed
 // `rig`, and wakes the conversation with each new task and its sender as the daemon recorded it. A seat, a missing key,
@@ -7,9 +8,9 @@
 import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { realpathSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, win32, delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const require = createRequire(import.meta.url);
@@ -75,12 +76,24 @@ function recordReadyWatcher(args: string[], pid: number) {
   if (args[6]) writeFileSync(stateFile(args[6], "codex"), JSON.stringify({ pid, beat: Date.now(), codexPid: Number(args[4]), codexPidStart: args[5] }));
 }
 
-/** A stand-in `rig` at file: a shell script that prints `out` and, given a log, appends its arguments there. */
-const rigFile = (file: string, out = "[]", log?: string) => {
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `#!/bin/sh\n${log ? `echo "$*" >> '${log}'\n` : ""}echo '${out}'\n`, { mode: 0o755 });
-  return file;
-};
+const rigFile = (file: string, out = "[]", log?: string) => fixtureCommand(file,
+  `${log ? `require("fs").appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ") + "\\n");` : ""} console.log(${JSON.stringify(out)});`);
+
+function queueReader(rows: Record<string, string>, log: string, recorded = false) {
+  return `const args = process.argv.slice(2).join(" ");
+    require("fs").appendFileSync(${JSON.stringify(log)}, ${recorded ? 'process.argv[1] + " | " + ' : ""}args + "\\n");
+    const rows = ${JSON.stringify(rows)};
+    console.log(args.startsWith("queue list --tag ") ? rows.goals : args.startsWith("queue list --destination ") ? rows.pending : args.startsWith("queue transitions ") ? rows.transitions : "null");`;
+}
+
+function queueRecorder(sent: string, rejectResume = false) {
+  return `const fs = require("fs"); const dest = ${JSON.stringify(sent)} + "/" + fs.readdirSync(${JSON.stringify(sent)}).length;
+    if (${rejectResume} && process.argv.includes("--resume")) {
+      fs.writeFileSync(dest + ".rejected", "");
+      console.error("error: unexpected argument '--resume' found"); process.exit(2);
+    }
+    fs.writeFileSync(dest + ".queued", process.argv[6]);`;
+}
 
 describe("the conversation waiter (Claude Code)", () => {
   it("wakes with the question, the handed-over work its address belongs to, and its sender as the daemon recorded it", async () => {
@@ -348,16 +361,7 @@ describe("the Codex watcher", () => {
     const sent = join(data, "sent");
     mkdirSync(bin, { recursive: true });
     mkdirSync(sent, { recursive: true });
-    writeFileSync(join(bin, "codex"), [
-      "#!/bin/sh",
-      `n=$(ls '${sent}' | wc -l | tr -d ' ')`,
-      'for a in "$@"; do',
-      `  if [ "$a" = "--resume" ]; then echo rejected > '${sent}'/$n.rejected; printf "error: unexpected argument '--resume' found\\n\\n  tip: a similar argument exists: '--remote'\\n" >&2; exit 2; fi`,
-      "done",
-      // queue --thread <id> --message <text>
-      `printf '%s' "$5" > '${sent}'/$n.queued`,
-      "",
-    ].join("\n"), { mode: 0o755 });
+    fixtureCommand(join(bin, "codex"), queueRecorder(sent, true));
     const pending = [question()];
     const { rig } = fakeRig({ goals: [goal(codexKey)], pending });
     const waits: number[] = [];
@@ -489,33 +493,21 @@ describe("the `rig` OpenRig's home records (recordedRig, sessionRig's last place
     expect(bridge.sessionRig(env, join(data, "project"), () => "/usr/bin:/bin")).toEqual({ bin: node, binArgs: [entry], env });
     // Any `rig` a PATH or the project has comes first.
     const onLogin = rigFile(join(data, "login-bin", "rig"));
-    expect(bridge.sessionRig(env, join(data, "project"), () => join(data, "login-bin"))).toEqual({ bin: onLogin, env: { ...env, PATH: join(data, "login-bin") } });
+    const invocation = (file: string) => process.platform === "win32"
+      ? { bin: realpathSync.native(join(dirname(file), "node.exe")), binArgs: [realpathSync.native(join(basename(dirname(file)) === ".bin" ? dirname(dirname(file)) : join(dirname(file), "node_modules"), "rig", "entry.cjs"))] } : { bin: file };
+    expect(bridge.sessionRig(env, join(data, "project"), () => join(data, "login-bin"))).toEqual({ ...invocation(onLogin), env: { ...env, PATH: join(data, "login-bin") } });
     const local = rigFile(join(data, "project", "node_modules", ".bin", "rig"));
-    expect(bridge.sessionRig(env, join(data, "project"), () => null)).toEqual({ bin: local, env });
+    expect(bridge.sessionRig(env, join(data, "project"), () => null)).toEqual({ ...invocation(local), env });
   });
 
   it("Claude Code: the waiter reads OpenRig through it, and the task wakes the conversation", async () => {
     const log = join(data, "rig-calls.log");
     const rows = { goals: JSON.stringify([goal()]), pending: JSON.stringify([question()]),
       transitions: JSON.stringify(created("dev-build@starter", "transport:v1")) };
-    const node = join(data, "install", "bin", "node");
-    mkdirSync(dirname(node), { recursive: true });
-    // The recorded node, given the file to run first: it answers as rig would for the rest of its arguments.
-    writeFileSync(node, [
-      "#!/bin/sh",
-      'entry="$1"; shift',
-      `echo "$entry | $*" >> '${log}'`,
-      'case "$*" in',
-      `  "queue list --tag "*) echo '${rows.goals}' ;;`,
-      `  "queue list --destination "*) echo '${rows.pending}' ;;`,
-      `  "queue transitions "*) echo '${rows.transitions}' ;;`,
-      "  *) echo null ;;",
-      "esac",
-      "",
-    ].join("\n"), { mode: 0o755 });
+    const node = process.execPath;
     const entry = join(data, "install", "dist", "bin-wrapper.js");
     mkdirSync(dirname(entry), { recursive: true });
-    writeFileSync(entry, "");
+    writeFileSync(entry, queueReader(rows, log, true));
     record([node, entry]);
     const s = sink();
     const code = await bridge.conversationWaiter({ input, out: s.out,
@@ -593,17 +585,7 @@ describe("with no `rig` to run", () => {
     const rows = { goals: JSON.stringify([goal()]), pending: JSON.stringify([question()]),
       transitions: JSON.stringify(created("dev-build@starter", "transport:v1")) };
     mkdirSync(loginBin, { recursive: true });
-    writeFileSync(join(loginBin, "rig"), [
-      "#!/bin/sh",
-      `echo "$*" >> '${log}'`,
-      'case "$*" in',
-      `  "queue list --tag "*) echo '${rows.goals}' ;;`,
-      `  "queue list --destination "*) echo '${rows.pending}' ;;`,
-      `  "queue transitions "*) echo '${rows.transitions}' ;;`,
-      "  *) echo null ;;",
-      "esac",
-      "",
-    ].join("\n"), { mode: 0o755 });
+    fixtureCommand(join(loginBin, "rig"), queueReader(rows, log));
     const s = sink();
     const code = await bridge.conversationWaiter({ input, out: s.out,
       deps: { env: noRig(), alive: () => true, key: KEY, waiterMs: 15_000, loginPath: () => [loginBin, "/usr/bin", "/bin"].join(delimiter), ...clock() } });
@@ -663,17 +645,7 @@ describe("with no `rig` to run", () => {
       transitions: JSON.stringify(created("dev-build@starter", "transport:v1")) };
     const installRig = () => {
       mkdirSync(loginBin, { recursive: true });
-      writeFileSync(join(loginBin, "rig"), [
-        "#!/bin/sh",
-        `echo "$*" >> '${log}'`,
-        'case "$*" in',
-        `  "queue list --tag "*) echo '${rows.goals}' ;;`,
-        `  "queue list --destination "*) echo '${rows.pending}' ;;`,
-        `  "queue transitions "*) echo '${rows.transitions}' ;;`,
-        "  *) echo null ;;",
-        "esac",
-        "",
-      ].join("\n"), { mode: 0o755 });
+      fixtureCommand(join(loginBin, "rig"), queueReader(rows, log));
     };
     const loginPaths: string[] = [];
     const loginPath = () => { const p = [loginBin, "/usr/bin", "/bin"].join(delimiter); loginPaths.push(p); return p; };
@@ -705,7 +677,7 @@ describe("with no `rig` to run", () => {
     expect(loginPaths.length).toBeLessThanOrEqual(3);
   });
 
-  it("reads a login shell's PATH from after whatever its profile prints", () => {
+  it.skipIf(process.platform === "win32")("reads a login shell's PATH from after whatever its profile prints", () => {
     const shell = join(data, "fake-shell");
     writeFileSync(shell, ["#!/bin/sh", "echo 'Welcome to the lane'", "PATH='/opt/x/bin:/usr/bin'", 'eval "$2"', ""].join("\n"), { mode: 0o755 });
     expect(bridge.loginShellPath({ env: { SHELL: shell, PATH: "/usr/bin:/bin" } })).toBe("/opt/x/bin:/usr/bin");
@@ -895,7 +867,7 @@ describe("restart recovery:", () => {
     const bin = join(data, "bin");
     const log = join(data, "codex-calls.jsonl");
     mkdirSync(bin);
-    writeFileSync(join(bin, "codex"), `#!${process.execPath}\nrequire("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2))+"\\n");\n`, { mode: 0o755 });
+    fixtureCommand(join(bin, "codex"), `require("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");`);
     return { env: { ...env(), PATH: bin }, calls: () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((s) => JSON.parse(s)) : [] };
   };
   it.each([false, true])("quiet stop: an ended chat with routes=%s queues no stale recovery advice", async (routed) => {
@@ -1086,7 +1058,7 @@ describe("restart recovery:", () => {
   });
   it("W1 no-rig: a failed notice is attempted only once across two polls", async () => {
     const recorder = recordCodex();
-    const cli = join(recorder.env.PATH, "codex");
+    const cli = join(recorder.env.PATH, process.platform === "win32" ? "node_modules/codex/entry.cjs" : "codex");
     writeFileSync(cli, readFileSync(cli, "utf8") + "\nprocess.exit(1);\n");
     const child = started(77, oldServer);
     const c = clock(30_000);
@@ -1236,7 +1208,7 @@ describe("a large backlog and a long-lived conversation", () => {
     mkdirSync(sent, { recursive: true });
     // A stand-in `codex` that stores each message it's given (queue --thread <id> --message <text> --resume). Given one
     // argument past the kernel's limit, it never runs: execve refuses it with E2BIG.
-    writeFileSync(join(bin, "codex"), ["#!/bin/sh", `n=$(ls '${sent}' | wc -l | tr -d ' ')`, `printf '%s' "$5" > '${sent}'/$n.queued`, ""].join("\n"), { mode: 0o755 });
+    fixtureCommand(join(bin, "codex"), queueRecorder(sent));
     const pending = backlog();
     const { rig } = fakeRig({ goals: [goal(codexKey)], pending });
     expect(await bridge.codexWatch({ sessionId: SESSION, transcriptPath: "/rollout.jsonl", deps: {
@@ -1462,7 +1434,7 @@ describe("Claude Desktop's own OpenRig servers, named on a chat's first prompt",
   it("reads Desktop's config where Desktop keeps it", () => {
     expect(bridge.desktopConfigPath({ platform: "darwin", home: "/Users/person" })).toBe("/Users/person/Library/Application Support/Claude/claude_desktop_config.json");
     expect(bridge.desktopConfigPath({ platform: "win32", env: { APPDATA: "C:\\Users\\person\\AppData\\Roaming" }, home: "C:\\Users\\person" }))
-      .toBe(join("C:\\Users\\person\\AppData\\Roaming", "Claude", "claude_desktop_config.json"));
+      .toBe(win32.join("C:\\Users\\person\\AppData\\Roaming", "Claude", "claude_desktop_config.json"));
     expect(bridge.desktopConfigPath({ platform: "win32", env: {} })).toBeNull();
     expect(bridge.desktopConfigPath({ platform: "linux", env: {}, home: "/home/person" })).toBe("/home/person/.config/Claude/claude_desktop_config.json");
     expect(bridge.desktopConfigPath({ platform: "linux", env: { XDG_CONFIG_HOME: "/x" }, home: "/home/person" })).toBe("/x/Claude/claude_desktop_config.json");

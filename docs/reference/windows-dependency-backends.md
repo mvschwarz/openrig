@@ -6,7 +6,7 @@ shims, inspect process memory or reconstruct psmux commands.
 
 | Operation | Canonical implementation | Callers / policy |
 | --- | --- | --- |
-| Native executable and npm shim resolution | `domain/windows-command.ts` | Provider, Pi, community and ACP adapters delegate here. Runtime package allowlists and Pi's retained Node interpreter are explicit policy inputs. |
+| Native executable and npm shim resolution | `plugins/openrig/hooks/scripts/windows-runtime.cjs`, exported to daemon consumers by `domain/windows-command.ts` | Provider, Pi, community, ACP and standalone conversation hooks use one resolver. Runtime package allowlists and Pi's retained Node interpreter are explicit policy inputs. |
 | PowerShell helper executable | `domain/windows-executables.ts` | Native processes use the SystemRoot-qualified helper. `shell-bootstrap` is explicit for commands entered through multiple shell grammars or the remote SSH shell; those use the target shell's PATH. Interactive pane-shell selection remains separate. |
 | Owned process parameters/environment | `domain/windows-process-facts.ts` | Home-selector and terminal-marker projections use the same bounded PEB reader and owner/bitness checks. TUI re-exports the terminal projection; arbitrary environment values are never returned. |
 | Local control endpoint | `domain/local-control-endpoint.ts` | TUI and Herdr App share canonical path/alias identity and pipe construction. Each service retains its own namespace. |
@@ -59,6 +59,7 @@ New upstream consumers retain the same native dependency boundaries:
 
 | Capability | Canonical Windows implementation | Consumer rule |
 | --- | --- | --- |
+| Standalone Claude and Codex conversation hooks | `plugins/openrig/hooks/scripts/windows-runtime.cjs` | Ship the same executable lookup, native process census query and parser with the standalone plugin. A conversation key needs observable process identity. The installed daemon and plugin retain their own caller timeouts and error handling. |
 | OMP interactive launch | `adapters/omp-seat-protocol.ts`, `adapters/windows-launch.ts` | Use the same OMP arguments and environment allowlist on both platforms. Windows starts the resolved executable with structured arguments and the seat working directory. |
 | Claude activity and context hooks | `domain/claude-activity-hooks.ts` | The adapter and launch telemetry use the same literal command renderer and ownership parser. |
 | Saved Codex accounts | `domain/codex-auth.ts` | Profile discovery and switching resolve the same home and verify file privacy with the platform backend. |

@@ -269,7 +269,10 @@ function isReceivingAgent(env = process.env, run = spawnSync) {
   const self = (env.OPENRIG_SESSION_NAME || env.RIGGED_SESSION_NAME || "").trim();
   if (!self) return false;
   try {
-    const result = run("rig", ["config", "get", "agents.operator_session", "--json"], { env, encoding: "utf8", timeout: 3000 });
+    const { readPlatformEnv, resolveWindowsCommand } = require("./windows-runtime.cjs");
+    const [file, ...prefix] = process.platform === "win32"
+      ? resolveWindowsCommand(["rig"], readPlatformEnv(env, "PATH") ?? "", readPlatformEnv(env, "PATHEXT"), process.cwd()) : ["rig"];
+    const result = run(file, [...prefix, "config", "get", "agents.operator_session", "--json"], { env, encoding: "utf8", timeout: 3000 });
     if (result.status !== 0) return false;
     const value = JSON.parse(result.stdout).value;
     return typeof value === "string" && value.trim() === self;

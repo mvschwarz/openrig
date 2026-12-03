@@ -33,7 +33,7 @@ test('the package build makes the Codex root with no root plugin.json, and nothi
   const skills = files(join(shared, 'skills')).map(rel => `skills/${rel}`);
   assert.deepEqual(files(codex), [
     '.agents/plugins/marketplace.json', '.codex-plugin/plugin.json', 'LICENSE', 'assets/logo.svg',
-    'hooks/codex.json', 'hooks/scripts/claude-hook-bridge.cjs', ...skills,
+    'hooks/codex.json', 'hooks/scripts/claude-hook-bridge.cjs', 'hooks/scripts/windows-runtime.cjs', ...skills,
   ].sort(), 'no mcp.json (the person adds their own server with their address), no Claude or Cursor manifest, no Claude hooks');
 });
 
