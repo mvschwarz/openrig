@@ -1,4 +1,5 @@
 import { reportNativeContinuation } from "../domain/native-continuation-notice.js";
+import { recordPiCompactions } from "../domain/compaction-observations.js";
 import type { RunnerReceipt } from "../domain/outbox-handler.js";
 import { RunnerChannel, RunnerChannelError } from "../domain/runner-channel.js";
 import { runtimeSwitchActivityRole } from "./runtime-switch-custody.js";
@@ -28,6 +29,8 @@ import { runtimeRungInventory } from "../domain/activity-taxonomy.js";
 import { validateResumeToken, validateSessionFileFormat } from "../domain/resume-token-validation.js";
 import { loadCommunityHarnessPreset } from "../domain/community-harness-presets.js";
 import { claudeHookFromLaunchedProcess, type ClaudeLaunchedProcess, type NativeProcessLister } from "../domain/native-process-lineage.js";
+import { hookPidOf, launchFenceVerdict, observeHookClaude, type HookClaude } from "../domain/claude-launch-fence.js";
+import type { ClaudeLaunchFence } from "../domain/session-registry.js";
 import { transportSenderSession } from "./require-sender-identity.js";
 import { isClaudeRateLimitHook } from "../domain/provider/claude-interruption.js";
 import {
@@ -408,6 +411,11 @@ activityRoutes.post("/pi-usage", async (c) => {
   const result = store.record({
     seatSession: req.seat.sessionName, nodeId: req.seat.nodeId, generation: stringOrNull(req.body.generation), piSessionId: req.piSessionId, facts: valid,
   }, new Date().toISOString());
+  // #4219: the readings around each own compaction entry just posted (its usage row is the record; a runner that says the
+  // entry didn't finish is left uncounted). An inherited entry belongs to the parent session.
+  recordPiCompactions(req.db, { nodeId: req.seat.nodeId, piSessionId: req.piSessionId,
+    compactions: valid.filter((fact) => fact.kind === "compaction" && fact.origin === "own")
+      .map((fact) => ({ entryId: fact.entryId, entryTimestamp: fact.entryTimestamp, tokensBefore: fact.tokensBefore ?? null, completed: fact.completed ?? null })) }, new Date().toISOString());
   return c.json({ ok: true, ...result, rejected: facts.length - valid.length,
     // Only for a runner that looks up charges; otherwise the reply is unchanged.
     ...(req.body.wantCharged === true ? { charged: store.chargedEntryIds(req.piSessionId, valid.map((fact) => fact.entryId)) } : {}) });
@@ -731,7 +739,7 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
     let launchedProcess: ClaudeLaunchedProcess | null = null;
     const armed = runtime === "claude-code" && currentGeneration && source === "resume" && resumeLaunch
       && body.resumeLaunchFirst === true ? sessionRegistry.armedResumeLaunch(resolved.sessionId) : null;
-    const hookPid = typeof body.hookPid === "number" && Number.isInteger(body.hookPid) && body.hookPid > 0 ? body.hookPid : null;
+    const hookPid = hookPidOf(body);
     const tmux = c.get("tmuxAdapter" as never) as { getPanePid(target: string): Promise<number | null> } | undefined;
     if (armed && armed === resumeLaunch?.trim() && hookPid && tmux) {
       const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
@@ -741,87 +749,118 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
           listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
       }
     }
-    // A grant's post is decided again after that wait, as it was after the body arrived.
-    if (grant) {
-      const still = bindToGrant(c, store, grant, body);
-      if ("refused" in still) return still.refused;
-    }
-    // #1524 (a) for Codex, #2768 for Claude, synchronous with the write below (no await between them): a known earlier
-    // occupant's hook (its generation is registered for this node and isn't the current one) neither writes nor
-    // publishes. An absent or unregistered generation, no current tenure, or an unreadable ledger keep today's write.
-    // A no-launch adoption (reconcile, bind, self-attach) registers the live process again without replacing it, so
-    // an occupant followed only by adoptions is still current; a launch after it is what makes it earlier.
-    if (runtime === "codex" || runtime === "claude-code") {
-      let generationMismatch = false;
-      try {
-        const current = sessionRegistry.currentOccupantTenure(resolved.nodeId);
-        generationMismatch = !!generation && !!current && current.generationUuid !== generation
-          && sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation)
-          && !sessionRegistry.isOccupantContinuedByAdoption(resolved.nodeId, generation);
-      } catch { /* an unreadable ledger is no evidence of a mismatch */ }
-      if (generationMismatch) {
-        return c.json({
-          ok: false, code: "generation_mismatch", tokenPersisted: false,
-          error: `${runtime === "codex" ? "Codex" : "Claude"} session identity ignored: emitter is an earlier occupant of this seat.`,
-        }, 409);
+    // Everything from here to the identity write is synchronous: nothing is awaited between its checks and the write.
+    const finish = (): Response => {
+      // A grant's post is decided again after that wait, as it was after the body arrived.
+      if (grant) {
+        const still = bindToGrant(c, store, grant, body);
+        if ("refused" in still) return still.refused;
       }
-    }
-    // Codex sends an explicit transcript_path null for a thread it never persists (an internal thread), and also when it
-    // can't read a persisted conversation's rollout. Either way the saved pointer is kept, so an internal thread can't
-    // replace it. An absent key, an empty string or a malformed value keep today's write.
-    if (runtime === "codex") {
-      if (body.transcriptPathPresent === true && body.transcriptPath === null) {
+      // #1524 (a) for Codex, #2768 for Claude, synchronous with the write below (no await between them): a known earlier
+      // occupant's hook (its generation is registered for this node and isn't the current one) neither writes nor
+      // publishes. An absent or unregistered generation, no current tenure, or an unreadable ledger keep today's write.
+      // A no-launch adoption (reconcile, bind, self-attach) registers the live process again without replacing it, so
+      // an occupant followed only by adoptions is still current; a launch after it is what makes it earlier.
+      if (runtime === "codex" || runtime === "claude-code") {
+        let generationMismatch = false;
+        try {
+          const current = sessionRegistry.currentOccupantTenure(resolved.nodeId);
+          generationMismatch = !!generation && !!current && current.generationUuid !== generation
+            && sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation)
+            && !sessionRegistry.isOccupantContinuedByAdoption(resolved.nodeId, generation);
+        } catch { /* an unreadable ledger is no evidence of a mismatch */ }
+        if (generationMismatch) {
+          return c.json({
+            ok: false, code: "generation_mismatch", tokenPersisted: false,
+            error: `${runtime === "codex" ? "Codex" : "Claude"} session identity ignored: emitter is an earlier occupant of this seat.`,
+          }, 409);
+        }
+      }
+      // Codex sends an explicit transcript_path null for a thread it never persists (an internal thread), and also when it
+      // can't read a persisted conversation's rollout. Either way the saved pointer is kept, so an internal thread can't
+      // replace it. An absent key, an empty string or a malformed value keep today's write.
+      if (runtime === "codex") {
+        if (body.transcriptPathPresent === true && body.transcriptPath === null) {
+          return c.json({
+            ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "transcript_absent",
+            detail: "Codex reported no transcript for this thread, so the saved conversation pointer was kept.",
+          });
+        }
+      }
+      // #2702: a report from another runtime started inside the seat (reportedByAnotherRuntime) names a conversation the
+      // seat can't resume. It neither moves the seat's resume target nor is published as its identity.
+      if (reportedByAnotherRuntime(body)) {
         return c.json({
-          ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "transcript_absent",
-          detail: "Codex reported no transcript for this thread, so the saved conversation pointer was kept.",
+          ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "transcript_not_this_session",
+          detail: "This report's transcript belongs to another runtime started inside the seat, so the seat keeps its resume target.",
         });
       }
-    }
-    // #2702: a report from another runtime started inside the seat (reportedByAnotherRuntime) names a conversation the
-    // seat can't resume. It neither moves the seat's resume target nor is published as its identity.
-    if (reportedByAnotherRuntime(body)) {
-      return c.json({
-        ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "transcript_not_this_session",
-        detail: "This report's transcript belongs to another runtime started inside the seat, so the seat keeps its resume target.",
+      // #2341: a reserved occupant generation is registered only when its launch or handover commits. Until then, and
+      // after a failed handover, its Claude hooks don't move the seat's resume target, which stays the registered
+      // occupant's conversation. An absent generation, no current tenure or an unreadable ledger keep today's write.
+      if (runtime === "claude-code" && generation && !currentGeneration) {
+        let uncommitted = false;
+        try {
+          uncommitted = !!sessionRegistry.currentOccupantTenure(resolved.nodeId)
+            && !sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation);
+        } catch { /* an unreadable ledger is no evidence */ }
+        if (uncommitted) {
+          return c.json({
+            ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "generation_uncommitted",
+            detail: "This Claude's occupant generation isn't registered for the seat yet (a handover that hasn't committed), so the seat keeps its resume target.",
+          });
+        }
+      }
+      const persistHook = (type: string, token: string): boolean => {
+        if (runtime !== "claude-code") return sessionRegistry.updateResumeToken(resolved.sessionId, type, token, "hook");
+        return sessionRegistry.recordHookSessionIdentity(resolved.sessionId, type, token,
+          { source, currentGeneration, resumeLaunch, launchedProcess });
+      };
+      const tokenPersisted = validation.ok
+        && (persistHook(validation.resumeType, validation.token)
+          || sessionRegistry.resumeTokenMatches(resolved.sessionId, validation.resumeType, validation.token));
+      // SessionStart posts activity first. The accepted identity can be the first record of this conversation.
+      if (tokenPersisted) observeRemoteControl(c, store, body);
+      eventBus.emit({
+        type: "agent.session_identity",
+        rigId: resolved.rigId,
+        nodeId: resolved.nodeId,
+        sessionName: resolved.sessionName,
+        runtime: runtime ?? "codex",
+        sessionId,
+        provenance: "hook",
       });
-    }
-    // #2341: a reserved occupant generation is registered only when its launch or handover commits. Until then, and
-    // after a failed handover, its Claude hooks don't move the seat's resume target, which stays the registered
-    // occupant's conversation. An absent generation, no current tenure or an unreadable ledger keep today's write.
-    if (runtime === "claude-code" && generation && !currentGeneration) {
-      let uncommitted = false;
-      try {
-        uncommitted = !!sessionRegistry.currentOccupantTenure(resolved.nodeId)
-          && !sessionRegistry.isOccupantGenerationRegistered(resolved.nodeId, generation);
-      } catch { /* an unreadable ledger is no evidence */ }
-      if (uncommitted) {
-        return c.json({
-          ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: "generation_uncommitted",
-          detail: "This Claude's occupant generation isn't registered for the seat yet (a handover that hasn't committed), so the seat keeps its resume target.",
-        });
-      }
-    }
-    const persistHook = (type: string, token: string): boolean => {
-      if (runtime !== "claude-code") return sessionRegistry.updateResumeToken(resolved.sessionId, type, token, "hook");
-      return sessionRegistry.recordHookSessionIdentity(resolved.sessionId, type, token,
-        { source, currentGeneration, resumeLaunch, launchedProcess });
-    };
-    const tokenPersisted = validation.ok
-      && (persistHook(validation.resumeType, validation.token)
-        || sessionRegistry.resumeTokenMatches(resolved.sessionId, validation.resumeType, validation.token));
-    // SessionStart posts activity first. The accepted identity can be the first record of this conversation.
-    if (tokenPersisted) observeRemoteControl(c, store, body);
-    eventBus.emit({
-      type: "agent.session_identity",
-      rigId: resolved.rigId,
-      nodeId: resolved.nodeId,
-      sessionName: resolved.sessionName,
-      runtime: runtime ?? "codex",
-      sessionId,
-      provenance: "hook",
-    });
 
-    return c.json({ ok: true, sessionId, provenance: "hook", tokenPersisted });
+      return c.json({ ok: true, sessionId, provenance: "hook", tokenPersisted });
+    };
+    // #3766: a Claude seat restarted in place keeps its occupant generation, so on a fenced seat every identity report
+    // must come from the seat's canonical process (the one its latest launch published): the hook's nearest Claude is
+    // read here, then, under the seat's lease (behind a restart that is still publishing its process), the fence is read
+    // again and compared synchronously with the write. A stale or unproved report isn't persisted, and it can't count as
+    // persisted by matching the stored token. Unfenced seats, and other runtimes, keep the path above unchanged.
+    let fence: ClaudeLaunchFence | null = null;
+    try { fence = runtime === "claude-code" ? sessionRegistry.launchFence(resolved.nodeId) : null; } catch { /* unreadable: the path above */ }
+    if (!fence) return finish();
+    let seen: HookClaude = { nearest: undefined };
+    if (hookPid) {
+      const binding = sessionRegistry.getBindingForNode(resolved.nodeId);
+      seen = await observeHookClaude({ hookPid, fence, paneTarget: binding?.tmuxPane ?? binding?.tmuxSession, tmux,
+        listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
+    }
+    const fenced = (): Response => {
+      // A Claude started in the pane without OpenRig, once the canonical process is gone, is this launch's process.
+      if (seen.relaunch) { try { sessionRegistry.adoptRelaunchedClaude(resolved.nodeId, seen.relaunch); } catch { /* checked below */ } }
+      let current: ClaudeLaunchFence | null;
+      try { current = sessionRegistry.launchFence(resolved.nodeId); } catch { current = fence; }
+      const verdict = launchFenceVerdict(current, hookPid, seen.nearest);
+      if (!verdict.ok) {
+        return c.json({ ok: false, code: `identity_${verdict.code}`, tokenPersisted: false,
+          error: `Claude session identity not recorded: ${verdict.message}` }, 409);
+      }
+      return finish();
+    };
+    const lease = (c.get("tmuxAdapter" as never) as { deliveryGuard?: { exclusive<T>(nodeId: string, fn: () => T): Promise<T> } } | undefined)?.deliveryGuard;
+    return lease ? lease.exclusive(resolved.nodeId, fenced) : fenced();
   }
 
   // OPR.0.4.3.06 — startup proof ingestion. Mirrors session_identity: reuses

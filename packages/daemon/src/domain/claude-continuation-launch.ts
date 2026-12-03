@@ -7,31 +7,38 @@ import { ownClaudeSettings, type ClaudeSettingsSeat } from "../adapters/claude-s
 import { shellWords } from "../adapters/shell-quote.js";
 
 /** Transient argv/config selector only; no general environment values or positional startup input. */
-export interface ClaudeContinuationLaunch { args?: string[]; configDir?: string | null; warnings: string[] }
+export interface ClaudeContinuationLaunch { args?: string[]; configDir?: string | null; warnings: string[];
+  /** What the running launch had that isn't carried: each unmapped option by name (never its value), and "positional
+   *  startup input" for a prompt. */
+  dropped?: string[] }
 const exec = promisify(execFile);
 const identity = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--fork-session", "--from-pr"]);
 
 /** Parse arity from this executable's own help, rather than guessing future flags or replaying a positional prompt. */
-export function continuationArguments(argv: string[], help: string): { args: string[]; warnings: string[] } {
+export function continuationArguments(argv: string[], help: string): { args: string[]; warnings: string[]; dropped: string[] } {
   const options = new Map<string, { value: boolean; required: boolean; many: boolean }>();
   for (const line of help.split("\n")) {
     const syntax = /^  (-\S.*?)(?: {2,}|$)/.exec(line)?.[1];
     if (!syntax) continue;
     for (const [, flag] of syntax.matchAll(/(?:^|,\s+)(--?[A-Za-z][\w-]*)/g)) options.set(flag!, { value: /[<[]/.test(syntax), required: syntax.includes("<"), many: syntax.includes("...") });
   }
-  const args: string[] = [], warnings: string[] = [];
+  const args: string[] = [], warnings: string[] = [], dropped: string[] = [];
   const start = /^node(?:\.exe)?$/.test(basename(argv[0] ?? "")) ? 2 : 1;
   for (let n = start; n < argv.length; n++) {
     const arg = argv[n]!, flag = arg.split("=", 1)[0]!;
     const option = options.get(flag);
-    if (!option) { warnings.push(arg.startsWith("-") ? `Running option ${flag} could not be mapped; not carried.` : "A positional startup input was not replayed."); continue; }
+    if (!option) {
+      warnings.push(arg.startsWith("-") ? `Running option ${flag} could not be mapped; not carried.` : "A positional startup input was not replayed.");
+      dropped.push(arg.startsWith("-") ? flag : "positional startup input");
+      continue;
+    }
     const values: string[] = [];
     if (!arg.includes("=") && option.value) {
       while (n + 1 < argv.length && (!argv[n + 1]!.startsWith("-") || (option.required && values.length === 0))) { values.push(argv[++n]!); if (!option.many) break; }
     }
     if (!identity.has(flag)) args.push(arg, ...values);
   }
-  return { args, warnings: [...new Set(warnings)] };
+  return { args, warnings: [...new Set(warnings)], dropped: [...new Set(dropped)] };
 }
 
 export async function captureClaudeContinuation(pid: number, executable: string, comparePane?: (env: Readonly<Record<string, string>>) => Promise<string[] | null>): Promise<ClaudeContinuationLaunch> {

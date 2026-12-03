@@ -48,6 +48,7 @@ import { retireSeatCoreSkillCopies } from "./seat-skill-storage.js";
 import { planRuntimeSwitchMaterials, type RuntimeSwitchMaterials, type RuntimeSwitchMaterialsInput, type SwitchRuntime } from "./runtime-switch-materials.js";
 import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
+import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
 
 /**
  * Slice 16: switch one live seat between Codex and Claude Code, successor first (the
@@ -153,6 +154,9 @@ interface SwitchRow {
   confirmation_note: string | null; confirmed_at: string | null; successor_resume_type: string | null; successor_resume_token: string | null;
   committed_at: string | null; outcome: string | null; attention: string | null; deadline_at: string; created_at: string;
 }
+
+/** #3870: a committed switch's interim outcome once the seat's session holds the successor's seat-folder values. */
+const SEAT_FOLDER_ENV_COPIED = "committed: the seat's tmux session holds the successor's seat-folder values";
 
 /** What to do about a seat with no pane to switch. */
 const NO_PANE = "it has no bound tmux pane";
@@ -756,6 +760,7 @@ export class SeatRuntimeSwitchService {
   private async finishCommitted(row: Pick<SwitchRow, "id" | "node_id" | "canonical_session" | "staging_session" | "to_runtime" | "from_runtime" | "successor_generation">): Promise<{ ok: true } | { ok: false; message: string }> {
     const { db, tmuxAdapter: tmux } = this.deps;
     const problems: string[] = [];
+    const folderWarning = await this.successorFolderEnvNote(row);
     const retired = await this.retireStaging(row.staging_session, row.node_id, "Predecessor", row.from_runtime);
     if (!retired.ok) problems.push(`the ${row.from_runtime} predecessor couldn't be retired (${retired.message})`);
     const env = await tmux.setRuntimeSwitchEnvironment(row.canonical_session, row.to_runtime, row.successor_generation);
@@ -771,12 +776,53 @@ export class SeatRuntimeSwitchService {
     const at = this.now().toISOString();
     if (problems.length === 0) {
       db.prepare("UPDATE seat_runtime_switches SET phase = 'finished', outcome = ?, attention = NULL, updated_at = ? WHERE id = ? AND committed_at IS NOT NULL")
-        .run(`committed: the seat runs ${row.to_runtime}; the ${row.from_runtime} predecessor retired`, at, row.id);
+        .run(`committed: the seat runs ${row.to_runtime}; the ${row.from_runtime} predecessor retired${folderWarning ? `. ${folderWarning}` : ""}`, at, row.id);
       return { ok: true };
     }
-    const message = `${problems.join("; ")}.`;
+    // The folder note rides along without being a problem: a recovery may skip that step once the staging session is gone.
+    const message = `${problems.join("; ")}.${folderWarning ? ` ${folderWarning}` : ""}`;
     db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, at, row.id);
     return { ok: false, message };
+  }
+
+  /** #3870: copy the successor's seat-folder values to the seat's session, and return the note the finish reports, if any.
+   *  Runs before the staging session is retired, so its values can still be read. A copy that worked is recorded in the
+   *  row's outcome until the finish replaces it, so a later finish that finds the staging session gone (a recovery) knows
+   *  it was done. When it's gone, the note is the failure an earlier attempt noted in the attention, nothing after a
+   *  recorded copy, and otherwise that the copy couldn't be confirmed: the predecessor may have exited, taking the staging
+   *  session with it, before any finish ran (the daemon was down). Never a refusal or a hold. */
+  private async successorFolderEnvNote(row: Pick<SwitchRow, "id" | "canonical_session" | "staging_session">): Promise<string | undefined> {
+    const db = this.deps.db;
+    const folder = await this.recordSuccessorFolderEnv(row);
+    if (folder.ran) {
+      db.prepare("UPDATE seat_runtime_switches SET outcome = ?, updated_at = ? WHERE id = ?")
+        .run(folder.warning ? null : SEAT_FOLDER_ENV_COPIED, this.now().toISOString(), row.id);
+      return folder.warning;
+    }
+    const earlier = db.prepare("SELECT attention, outcome FROM seat_runtime_switches WHERE id = ?").get(row.id) as
+      { attention: string | null; outcome: string | null } | undefined;
+    const noted = seatFolderEnvWarningIn(earlier?.attention);
+    if (noted) return noted;
+    if (earlier?.outcome === SEAT_FOLDER_ENV_COPIED) return undefined;
+    return `Could not confirm that tmux session "${row.canonical_session}" holds the successor's seat-folder values: the staging `
+      + "session was already gone. A later restart in place or a new pane in that session may start with an earlier launch's folder.";
+  }
+
+  /** The seat's session takes the successor's seat-folder values, so a later bare respawn (a Codex restart in place) or a
+   *  new pane there doesn't start from the predecessor's folder. The values are the ones the staging launch used, read
+   *  from the staging session, whose environment its launch set (it holds the predecessor's pane only after the
+   *  exchange). A name the successor didn't get is unset. `ran` is false when the staging session is gone. */
+  private async recordSuccessorFolderEnv(row: Pick<SwitchRow, "canonical_session" | "staging_session">): Promise<{ ran: boolean; warning?: string }> {
+    const tmux = this.deps.tmuxAdapter;
+    const probe = await tmux.probeSession(row.staging_session).catch(() => ({ state: "unknown" as const }));
+    if (probe.state === "absent") return { ran: false };
+    const values: Record<string, string | undefined> = {};
+    try {
+      for (const name of SEAT_FOLDER_ENV_NAMES) values[name] = await tmux.getSessionEnv(row.staging_session, name);
+    } catch {
+      return { ran: true, warning: seatFolderEnvWarning(row.canonical_session, SEAT_FOLDER_ENV_NAMES) };
+    }
+    return { ran: true, warning: seatFolderEnvWarning(row.canonical_session, await recordSeatFolderEnvInSession(tmux, row.canonical_session, values)) };
   }
 
   /** Terminate and remove a staging session this switch created (holding either the uncommitted successor or, after the
@@ -817,7 +863,10 @@ export class SeatRuntimeSwitchService {
       for (const grant of pending) grants.revoke({ grantId: grant.grantId }, "interrupted_cutover_abandoned");
     }
     const at = () => this.now().toISOString();
-    const stuck = (message: string) => {
+    const stuck = (problem: string) => {
+      // #3870: a folder note an earlier finish left stays, since a later finish may no longer be able to redo that update.
+      const folderNote = seatFolderEnvWarningIn(row.attention);
+      const message = folderNote && !problem.includes(folderNote) ? `${problem} ${folderNote}` : problem;
       db.prepare("UPDATE seat_runtime_switches SET attention = ?, updated_at = ? WHERE id = ?").run(message, at(), row.id);
       return { ok: false as const, code: "runtime_switch_pending", message, switchId: row.id };
     };

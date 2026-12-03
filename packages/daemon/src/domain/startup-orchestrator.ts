@@ -28,9 +28,14 @@ import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch
 import { settleOwnStartupPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, STARTUP_UNCONFIRMED_REASON, waitForClaudeInputBox, type StartupSubmissionDiagnostic } from "./startup-submission-evidence.js";
 import type { AppliedLaunchObservation } from "./permission-drift.js";
 import { resolveReadinessTimeoutMs } from "./readiness-timeout.js";
+import { describeUnrunLaunch, withUnrunLaunch } from "./unrun-launch.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { shellQuote } from "../adapters/shell-quote.js";
-import { observeClaudeResumeLaunch, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { observeClaudePaneRuntime, observeClaudeResumeLaunch, processArgv, verifyClaudePaneRuntime, verifyPaneEmptyShell, type ClaudeLaunchedProcess, type NativeProcessLister } from "./native-process-lineage.js";
+import { readNativeProcessLaunch, type NativeProcessLaunch } from "./native-process-arguments.js";
+import { claudeVersion } from "./hook-bridge.js";
+import { isCustomLauncherScript, isVersionFile, launcherTarget, resolveClaudeLauncher, versionOfRunningFile } from "./claude-launch-record.js";
+import { readNativeExecutablePaths } from "./native-process-executable.js";
 import { rebindAndVerifyPaneIdentity } from "./seat-attention-reconciler.js";
 import { CommunityHarnessRuntimeAdapter, launchedCommunityHarness } from "../adapters/community-harness-runtime-adapter.js";
 import { join } from "node:path";
@@ -286,6 +291,11 @@ interface StartupOrchestratorDeps {
   /** Process observation for a Claude resume launch's own record of its process (#1077). */
   listProcesses?: NativeProcessLister;
   resolveClaudeFragments?: ResolveClaudeFragments;
+  /** #3766: a Claude launch's record reads the launched process's own command line and environment, and the selected
+   *  file's version (bounded). */
+  claudeLaunchIo?: { readLaunch(pid: number): Promise<NativeProcessLaunch | null>; readVersion(executable: string): Promise<string | null>;
+    /** The OS's file for a process, when the process table didn't name it. */
+    readExecutable?(pid: number): Promise<string | null> };
 }
 
 /**
@@ -318,6 +328,7 @@ export class StartupOrchestrator {
   private sessionTransport: SessionTransport;
   private readinessSettings: Pick<SettingsStore, "resolveOne">;
   private listProcesses: NativeProcessLister | undefined;
+  private claudeLaunchIo: NonNullable<StartupOrchestratorDeps["claudeLaunchIo"]>;
   private readonly resolveClaudeFragments?: ResolveClaudeFragments;
 
   constructor(deps: StartupOrchestratorDeps) {
@@ -331,6 +342,8 @@ export class StartupOrchestrator {
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.readinessSettings = deps.readinessSettings ?? new SettingsStore();
     this.listProcesses = deps.listProcesses;
+    this.claudeLaunchIo = deps.claudeLaunchIo ?? { readLaunch: readNativeProcessLaunch, readVersion: claudeVersion,
+      readExecutable: async (pid) => (await readNativeExecutablePaths([pid])).get(pid) ?? null };
     this.resolveClaudeFragments = deps.resolveClaudeFragments;
     this.appliedLaunchStore = new AppliedLaunchObservationStore(deps.db);
     this.sessionTransport = new SessionTransport({
@@ -358,6 +371,66 @@ export class StartupOrchestrator {
       const launched = await observeClaudeResumeLaunch({ target, tmux: this.tmuxAdapter, listProcesses: this.listProcesses, token });
       if (launched) this.sessionRegistry.recordResumeLaunchProcess(sessionId, token, launched);
     } catch { /* best-effort: without it a rotation stays unproved, as before */ }
+  }
+
+  /** #3766: a fresh launch of a seat whose launch fence applies (it was restarted in place, same occupant) publishes its
+   *  process for the fence, as the launch observes it (the pane's one stable foreground Claude, no resume token): its own
+   *  waiters and hooks are then admitted, and the earlier process's are not. An unfenced seat observes nothing here. */
+  private async recordClaudeFreshLaunch(nodeId: string, sessionId: string, target: string | null | undefined): Promise<void> {
+    try {
+      if (!target || !this.sessionRegistry.launchFence(nodeId)) return;
+      const observed = await verifyClaudePaneRuntime({ target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}) });
+      if (observed?.process.startedAt) this.sessionRegistry.recordFreshLaunchProcess(sessionId, { pid: observed.process.pid, startedAt: observed.process.startedAt });
+    } catch { /* unobserved: the fence stays pending, and the seat's delivery stays typed */ }
+  }
+
+  /** #3766: what this Claude launch started, for a later in-place restart's "running before": the launched process (the
+   *  pane's one stable foreground Claude; for a resume, the process its readiness pinned, seen once more), the
+   *  installation's launcher (the one the launch named, else the process's `claude` looked up on its own PATH; none when
+   *  only the selected file is known), the file it selected, and that file's version. The version is credited only when
+   *  that file is the one the process runs, unchanged since it started: an update landing between the launch and this
+   *  read would otherwise be recorded as the running version. startNode's launches (classic, managed, pod-aware restore,
+   *  fork) come through here; a handover's successor and a legacy node's restore don't yet. Unobserved, nothing is
+   *  recorded, and the version stays unknown. */
+  private async recordClaudeLaunch(sessionId: string, target: string | null | undefined, cwd: string | undefined,
+    launched: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean } | undefined,
+    pinned: ClaudeLaunchedProcess | undefined): Promise<void> {
+    try {
+      if (!target) return;
+      const observation = { target, tmux: this.tmuxAdapter, ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}),
+        ...(launched ? { selectedExecutable: launched.path, scriptLaunch: launched.isScript } : {}) };
+      const observed = pinned ? await observeClaudePaneRuntime(observation) : await verifyClaudePaneRuntime(observation);
+      if (!observed?.process.startedAt) return;
+      if (pinned && (observed.process.pid !== pinned.pid || observed.process.startedAt !== pinned.startedAt)) return;
+      const process = { pid: observed.process.pid, startedAt: observed.process.startedAt,
+        executablePath: observed.process.executablePath ?? await this.claudeLaunchIo.readExecutable?.(observed.process.pid).catch(() => null) ?? null };
+      let launcher: string | null;
+      let how: string;
+      let reconstructed = false;
+      let executable: string | null;
+      if (launched) {
+        // A launch that names only its executable (a kept pane's resolved file) names no launcher: never take the file for one.
+        launcher = launched.launcher && !isVersionFile(launched.launcher) ? launched.launcher : null;
+        how = launcher ? launched.launcherHow ?? "the launch's `claude`, found on its PATH"
+          : `the launch named only the file it runs (${launched.path}), not the installation's launcher`;
+        reconstructed = !!launcher && launched.launcherReconstructed === true;
+        executable = launched.path;
+      } else {
+        const launch = await this.claudeLaunchIo.readLaunch(process.pid).catch(() => null);
+        // No executable named: the classic launch typed a bare `claude` into the pane's shell.
+        const found = resolveClaudeLauncher({ argv: launch?.argv ?? processArgv(observed.process.command), env: launch?.env ?? null,
+          cwd: cwd ?? null, executablePath: process.executablePath, typed: "claude" });
+        ({ launcher, how } = found);
+        executable = launcher ? launcherTarget(launcher) : found.file;
+      }
+      // A custom wrapper isn't the file the process runs (it exec'd its Claude): the running version is that file's.
+      const read = executable && isCustomLauncherScript(executable) ? process.executablePath : executable;
+      // Its version counts only when the file is unchanged since the process started and across the version read.
+      const { version, note } = read ? await versionOfRunningFile(read, process, (file) => this.claudeLaunchIo.readVersion(file))
+        : { version: null, note: "the launch's file couldn't be established" };
+      this.sessionRegistry.recordClaudeLaunch(sessionId, { pid: process.pid, startedAt: process.startedAt, launcher,
+        launcherHow: how, ...(reconstructed ? { launcherReconstructed: true } : {}), executable, version, ...(note ? { versionNote: note } : {}), by: "startup", recordedAt: new Date().toISOString() });
+    } catch { /* unrecorded: a later restart reports the running version as unknown */ }
   }
 
   async startNode(input: StartupInput): Promise<StartupResult> {
@@ -768,6 +841,12 @@ export class StartupOrchestrator {
             launchedExecutable = launchResult.launchedExecutable;
             if (input.adapter.runtime === "claude-code" && launchResumeToken?.trim()) {
               await this.recordClaudeResumeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, launchResumeToken.trim(), launchResult.launchedProcess);
+            } else if (input.adapter.runtime === "claude-code") {
+              await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession);
+            }
+            if (input.adapter.runtime === "claude-code") {
+              await this.recordClaudeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, input.binding.cwd ?? undefined,
+                launchResult.launchedExecutable, launchResumeToken?.trim() ? launchResult.launchedProcess : undefined);
             }
             const notice = nonInterruptiveNotice(input.adapter.runtime, input.binding);
             if (notice) warnings.push(`${input.sessionName ?? input.nodeId}: ${notice}`);
@@ -902,7 +981,9 @@ export class StartupOrchestrator {
           errors.push(`Startup requires attention: ${readiness.reason ?? "unknown"}`);
           return this.fail(input, "attention_required", errors, undefined, isFreshLaunch || (forkContext ?? false), undefined, false, "readiness_check", hasPendingReadinessWork, undefined, readiness.code);
         }
-        errors.push(`Readiness timeout after ${readinessTimeoutMs / 1000}s — harness did not become interactive: ${readiness.reason ?? "unknown"}`);
+        // #4347: a launch whose script is still present (its run unconfirmed) says so, with the pane's last lines.
+        const unrun = await describeUnrunLaunch(this.tmuxAdapter, input.binding.tmuxSession, input.binding.tmuxPane);
+        errors.push(withUnrunLaunch(`Readiness timeout after ${readinessTimeoutMs / 1000}s — harness did not become interactive: ${readiness.reason ?? "unknown"}`, unrun));
         return this.fail(input, forkContext ? "attention_required" : "failed", errors, undefined, forkContext ?? false, undefined, false, "readiness_check", hasPendingReadinessWork, undefined, readiness.code);
       }
     } catch (err) {

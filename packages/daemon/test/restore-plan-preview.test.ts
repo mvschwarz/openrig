@@ -1,4 +1,5 @@
-import { describe, it, expect } from "vitest";
+import { readRestorePoolState, SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
+import { describe, it, expect, vi } from "vitest";
 import { buildRestorePlanPreview, collectPreviewSessionRows, type PreviewSessionRow, type RestorePermissionSeat } from "../src/domain/restore-plan-preview.js";
 import type { RigWithRelations, Snapshot } from "../src/domain/types.js";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -320,5 +321,36 @@ describe("restore plan permission per seat", () => {
     const seen: RestorePermissionSeat[] = [];
     buildRestorePlanPreview(rig, null, [row("n1")], undefined, NOW, {}, undefined, (seat) => { seen.push(seat); return { basis: "unknown", runtime: null, summary: "x" }; });
     expect(seen).toEqual([{ nodeId: "n1", logicalId: "dev.impl", seat: "dev-impl@test-rig", runtime: "claude-code" }]);
+  });
+});
+
+describe("whole-rig drained pool forecast", () => {
+  it.each([false, true])("keeps a drained logical identity down across node replacement, with fresh=%s", fresh => {
+    const rig = rigWith([{ id: "new-node", logicalId: "a", runtime: "claude-code" }]);
+    const rows = [row("old-node")];
+    const snapshot = { id: "snap", kind: "manual", createdAt: "now", data: {
+      nodes: [{ id: "old-node", logicalId: "a", runtime: "claude-code" }],
+      sessions: rows, activeSessionIdByNode: { "old-node": "s-old-node" },
+    } } as unknown as Snapshot;
+    const pool = { drainedByLogicalId: new Map([["a", "new-node"]]), warnings: [] };
+    const permission = vi.fn();
+    const forecast = buildRestorePlanPreview(rig, snapshot, rows, fresh ? ["a"] : undefined, NOW, {}, undefined, permission, pool).nodes[0]!;
+    expect(forecast).toMatchObject({ logicalId: "a", intendedAction: "kept-down", freshRequired: false, reason: "drained pool agent, not started" });
+    expect(forecast.runtimePrompt).toBeUndefined();
+    expect(permission).not.toHaveBeenCalled();
+    // Explicit single-seat history forecasts do not supply the whole-rig pool observation.
+    expect(buildRestorePlanPreview(rig, snapshot, rows, fresh ? ["a"] : undefined).nodes[0]!.intendedAction).toBe(fresh ? "fresh-primed" : "resume-original");
+  });
+
+  it("pool read failure retains the ordinary-seat forecast and apply's warning", () => {
+    const db = createFullTestDb();
+    const read = vi.spyOn(SeatPoolSlotsRepository.prototype, "isDrainedPoolNode").mockImplementation(() => { throw new Error("fixture read failed"); });
+    try {
+      const rig = rigWith([{ id: "n1", logicalId: "a", runtime: "claude-code" }]);
+      const pool = readRestorePoolState(db, rig.nodes);
+      const plan = buildRestorePlanPreview(rig, null, [row("n1")], undefined, NOW, {}, undefined, undefined, pool);
+      expect(plan.nodes[0]!.intendedAction).toBe("resume-original");
+      expect(plan.warnings).toEqual(["Restore: the seat pool read failed for a (fixture read failed); restore treats it as ordinary seats."]);
+    } finally { read.mockRestore(); db.close(); }
   });
 });

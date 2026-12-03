@@ -5,7 +5,7 @@
 
 import type { FourBlockReadModel, PrecheckResult } from "./provider-types.js";
 import type { UsageRefreshResult } from "./usage-windows.js";
-import type { RestartInPlaceResult } from "../seat-lifecycle-service.js";
+import type { CodexRestartInPlaceResult } from "../seat-lifecycle-service.js";
 import type { PeerReport } from "../seat-restart-in-place.js";
 import type { ClaudeSeatTokenRef } from "../claude-seat-token.js";
 import type { CredentialPrecedence } from "../claude-credential-precedence.js";
@@ -88,8 +88,8 @@ export type ProviderSwitchResult =
 export interface SeatRestart {
   /** Every gate, read-only: nothing is stopped. */
   /** `nodeId`: the seat this was selected as; a name that resolves to another seat then restarts nothing. */
-  plan(seat: string, nodeId?: string): Promise<RestartInPlaceResult>;
-  run(seat: string, reason: string, nodeId?: string): Promise<RestartInPlaceResult>;
+  plan(seat: string, nodeId?: string): Promise<CodexRestartInPlaceResult>;
+  run(seat: string, reason: string, nodeId?: string): Promise<CodexRestartInPlaceResult>;
 }
 
 /** A Claude seat's relaunch on the same conversation, in its own pane, by restore's own resume path, lent by the route for

@@ -74,7 +74,9 @@ async function post(route, body, { fetchImpl = fetch, env = process.env } = {}) 
   try {
     const res = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/api/hook-bridge/${route}`, { method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({ ...seat(env), ...body }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      // Its own pid: on a seat restarted in place the daemon reads this waiter's nearest Claude from it, and admits only
+      // the seat's current Claude launch (#3766).
+      body: JSON.stringify({ ...seat(env), hookPid: process.pid, ...body }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     const json = await res.json().catch(() => ({}));
     return { status: res.status, ...json };
   } catch { return null; }
@@ -105,7 +107,7 @@ function render(sessionName, messages) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// Bounded arm retry from ziadeh's #4258; a pending handover uses the same loop.
+/** How long a waiter keeps asking to arm while its seat answers "try again" (#3766, #4340). */
 const ARM_RETRY_MS = 2 * 60 * 1000;
 
 /** Write the batch and wait until the stream has taken all of it: a pipe write is asynchronous, so writing isn't
@@ -129,7 +131,8 @@ async function waiter({ hookEvent, out = process.stderr, deps = {} } = {}) {
   const call = (route, body) => post(route, body, deps);
   const now = deps.now ?? Date.now;
   const wait = deps.sleep ?? sleep;
-  // One identity per hook process, retained through its pending retries.
+  // One identity per hook process, retained through handover and in-place restart retries. After the bounded wait,
+  // a launch that never publishes exits 0; the seat's next turn starts another waiter.
   const requestedArmId = "arm-" + randomUUID();
   const armBy = now() + ARM_RETRY_MS;
   let generationPending = false;

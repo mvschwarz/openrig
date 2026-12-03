@@ -1,4 +1,5 @@
 import type { AgentActivityStore } from "./agent-activity-store.js";
+import { settleClaudeCompactionAfter } from "./compaction-observations.js";
 import { physicalSessionName } from "./session-registry.js";
 import Database from "better-sqlite3";
 import { join } from "node:path";
@@ -406,6 +407,8 @@ export class ContextUsageStore {
       usage.occupantGeneration ?? null,
       usage.configuredBudget?.tokens ?? null,
     );
+    // #4219: the first context reading after an observed compaction settles its `tokens_after`.
+    settleClaudeCompactionAfter(this.db, nodeId, usage);
   }
 
   /** Accepted runner events own current facts. The context table cannot revive a prior run or omitted component. */

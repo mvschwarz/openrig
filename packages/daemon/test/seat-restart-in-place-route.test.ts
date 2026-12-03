@@ -4,6 +4,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb, createTestApp } from "./helpers/test-app.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
+import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
 
 describe("POST /api/seat/restart{,-plan,-verify}/:seatRef", () => {
   let db: Database.Database;
@@ -33,12 +34,21 @@ describe("POST /api/seat/restart{,-plan,-verify}/:seatRef", () => {
     expect(await post("restart-verify")).toMatchObject({ status: 500, body: { code: "runtime_adapter_missing" } });
   });
 
-  it("the production Codex adapter satisfies the in-place surface; a non-Codex seat is refused 409", async () => {
+  it("the production Codex adapter satisfies the in-place surface; a seat of another runtime is refused 409", async () => {
     const codex = new CodexRuntimeAdapter({ tmux: {} as never, fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {} } });
     expect(typeof codex.buildResumeCommand).toBe("function");
     expect(typeof codex.verifyResumeInPane).toBe("function");
-    const { post } = app("claude-code", { codex });
+    const { post } = app("pi", { codex });
     expect(await post("restart-plan")).toMatchObject({ status: 409, body: { code: "not_codex" } });
+  });
+
+  it("#3766: a Claude seat goes to the Claude restart, which needs the Claude adapter's restart surface", async () => {
+    const { post } = app("claude-code");
+    expect(await post("restart-plan")).toMatchObject({ status: 500, body: { code: "runtime_adapter_missing" } });
+    // The production Claude adapter has the surface the lifecycle service checks for.
+    for (const method of ["restartSelections", "buildRestartCommand", "sendRestartCommand", "verifyRestartInPane"] as const) {
+      expect(typeof ClaudeCodeAdapter.prototype[method]).toBe("function");
+    }
   });
 
   it("verify with nothing restarted is a 409 refusal", async () => {

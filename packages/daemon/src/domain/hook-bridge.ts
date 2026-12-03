@@ -104,10 +104,10 @@ export class HookBridgeError extends Error {
 }
 
 /** A Claude executable's version from `<executable> --version`, or null. It runs off the daemon's event loop. */
-function claudeVersion(executable: string): Promise<string | null> {
+export function claudeVersion(executable: string, env?: Readonly<Record<string, string>>, cwd?: string | null): Promise<string | null> {
   return new Promise((resolve) => {
     try {
-      execFile(executable, ["--version"], { encoding: "utf8", timeout: 5000 }, (_error, stdout) => resolve(/(\d+\.\d+\.\d+)/.exec(`${stdout ?? ""}`)?.[1] ?? null));
+      execFile(executable, ["--version"], { encoding: "utf8", timeout: 5000, ...(env ? { env: { ...env } } : {}), ...(cwd ? { cwd } : {}) }, (_error, stdout) => resolve(/(\d+\.\d+\.\d+)/.exec(`${stdout ?? ""}`)?.[1] ?? null));
     } catch { resolve(null); }
   });
 }
@@ -161,7 +161,8 @@ export class HookBridge {
   // -- The seat's preference ------------------------------------------------------------------------------------------
 
   preference(nodeId: string): HookBridgePreference | null {
-    const row = this.db.prepare("SELECT desired, actor, reason, changed_at, armed_generation, armed_at FROM seat_hook_bridge WHERE node_id = ?")
+    // A row with no preference (desired NULL) exists only to hold a seat's launch fence (#3766): no preference.
+    const row = this.db.prepare("SELECT desired, actor, reason, changed_at, armed_generation, armed_at FROM seat_hook_bridge WHERE node_id = ? AND desired IS NOT NULL")
       .get(nodeId) as { desired: number; actor: string; reason: string; changed_at: string; armed_generation: string | null; armed_at: string | null } | undefined;
     return row ? { desired: row.desired === 1, actor: row.actor, reason: row.reason, changedAt: row.changed_at,
       armedGeneration: row.armed_generation, armedAt: row.armed_at } : null;
@@ -194,12 +195,14 @@ export class HookBridge {
 
   /** Whether this Claude launch adds the bridge's hooks: the seat opted in, and its Claude is one with `asyncRewake`
    *  (HOOK_BRIDGE_MIN_CLAUDE or later). Otherwise the launch is unchanged and delivery stays typed; the status says why. */
-  async launchWanted(nodeId: string, executable = "claude"): Promise<boolean> {
-    this.launchNotes.delete(nodeId);
+  async launchWanted(nodeId: string, executable = "claude", opts: { preview?: boolean } = {}): Promise<boolean> {
+    // A preview (a restart's plan) reads the selection without changing the note a launch records.
+    const notes = opts.preview ? new Map<string, string>() : this.launchNotes;
+    notes.delete(nodeId);
     if (this.preference(nodeId)?.desired !== true) return false;
     const version = await this.claudeVersionFor(executable);
     if (version && atLeast(version, HOOK_BRIDGE_MIN_CLAUDE)) return true;
-    this.launchNotes.set(nodeId, version
+    notes.set(nodeId, version
       ? `Claude Code ${version} is older than ${HOOK_BRIDGE_MIN_CLAUDE}, the first with the bridge's asyncRewake hooks: launched without them, delivery stays typed.`
       : `Claude Code's version couldn't be read (${executable} --version): launched without the bridge's hooks, delivery stays typed.`);
     return false;
@@ -474,6 +477,13 @@ export class HookBridge {
     return { armId };
   }
 
+  /** #3766: an in-place restart is about to stop the seat's Claude: its waiter's arm ends here, in memory (the persisted
+   *  arm is cleared with the fence). Until the replacement's own waiter arms, a send to the seat is typed. */
+  retireArm(nodeId: string): void {
+    const seat = this.seats.get(nodeId);
+    if (seat) seat.arm = null;
+  }
+
   /** A person submitted a prompt: a turn is running, so the bridge holds messages until the turn's Stop or StopFailure
    *  re-arms (or the turn bound passes). Claude Code also reports the input a wake delivered as a prompt (2.1.322): that first one after a
    *  hand-over is the woken turn itself, which stays woken, so messages still wait for its end (#3270 round 9). */
@@ -650,6 +660,14 @@ export class HookBridge {
       uncertain: { outboxIds: uncertain.map((r) => r.outbox_id), note: "Taken by a waiter that stopped without saying it handed them to Claude's hook: they may or may not have reached the seat. The bridge never resends them; a queue wake's own recovery may, saying delivery may repeat." },
       notDelivered: { outboxIds: notDelivered.map((r) => r.outbox_id), reasons: Object.fromEntries(notDelivered.map((r) => [r.outbox_id, r.reason ?? ""])),
         note: "Queued for an occupant of the seat who has gone: not typed into the seat's current occupant. Their sender isn't told; a fresh send reaches the current occupant." },
+      // #3766: a seat restarted in place admits only its current Claude launch's waiters (pending until it's published).
+      launchFence: (() => {
+        try {
+          const row = this.db.prepare("SELECT launch_fence, launch_fence_generation FROM seat_hook_bridge WHERE node_id = ?").get(nodeId) as
+            { launch_fence: string | null; launch_fence_generation: string | null } | undefined;
+          return row?.launch_fence ? { state: row.launch_fence, generation: row.launch_fence_generation } : null;
+        } catch { return null; }
+      })(),
       wakesSinceDaemonStart: seat?.wakes ?? 0,
       cost: "Each wake is one model turn on the seat's own login; a burst of messages to an idle seat can cost several.",
       bounds: { liveSeconds: HOOK_BRIDGE_LIVE_BOUND_MS / 1000, turnSeconds: HOOK_BRIDGE_TURN_BOUND_MS / 1000, hookTimeoutSeconds: HOOK_BRIDGE_TIMEOUT_SECONDS, minClaude: HOOK_BRIDGE_MIN_CLAUDE },
