@@ -4728,6 +4728,9 @@ export class SessionTransport {
       // Codex's box (#14): its rows with whitespace removed, as the verify reader compares them. A paste Codex shows only
       // as its `[Pasted Content N chars]` label counts Unicode scalars after newline normalization, as Codex 0.171's
       // paste_input.rs does. UTF-16 length would reject an owned paste containing an astral character.
+      // Owning that label applies only with the typing guard's input check off. With it on, a paste Codex would collapse
+      // (over 1000 scalars) is declined before it is pasted, and the guard never takes a Codex label as Enter authority:
+      // a label left from before the check was turned on gets no Enter, and the next message isn't typed.
       const box = codexInputBox(pane);
       if (box === null) return startupNoInputLine(pane, "codex") ? "unreadable" : "other";
       if (!box.text) return "clear";

@@ -467,6 +467,34 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
   });
 
 
+  it("Codex: a long leftover whose Enter the typing guard refuses gets no Enter, and the next message isn't typed", async () => {
+    // With the guard's input check on, a paste Codex would collapse is declined before it is pasted (draft-aware-delivery
+    // test: "retains a raw-fitting 1200-code-point envelope before Codex collapses it into an unowned label"). A label left
+    // by a send made with the check off is not the guard's to press: its refusal before the key stops the Enter.
+    const s = seat({ runtime: "codex", lost: 3 });
+    const text = "x".repeat(1001);
+    const label = "[Pasted Content 1001 chars]";
+    const capture = vi.mocked(s.tmux.capturePaneContent);
+    const original = capture.getMockImplementation()!;
+    capture.mockImplementation(async (...args) => {
+      const pane = await original(...args);
+      if (!s.state.composer) return pane;
+      const rows = s.state.composer.split("\n").map((row, i) => (i ? "  " : "› ") + row).join("\n");
+      return pane.replace(rows, "› " + label);
+    });
+    s.tmux.getPaneCursorPosition = async () => ({ x: 2 + (s.state.composer ? label.length : 0), y: 2, width: 80, height: 24 });
+    expect(await send(s, text)).toMatchObject({ submission: "unconfirmed" });
+    expect(s.state.pastes).toBe(1);
+    // The input check is turned on now: the guard refuses an Enter onto a Codex label before the key, as it does in the adapter.
+    s.at.adapterCheck = async () => { throw Object.assign(new Error("The input no longer contains only this delivery's staged text. Enter was not sent."), { code: "draft_input_changed" }); };
+    const enters = s.calls.filter((call) => call === "enter").length;
+    const second = await send(s, "Reply with the single word EPSILON.");
+    expect(s.calls.filter((call) => call === "enter")).toHaveLength(enters);
+    expect(s.submitted).toEqual([]);
+    expect(s.state.pastes).toBe(1);
+    expect(second).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
+  });
+
   it.each(["codex", "claude-code"])("%s: a still-staged owned message never absorbs the next send after retry exhaustion", async (runtime) => {
     const s = seat({ runtime, lost: 6 });
     expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
