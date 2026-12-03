@@ -46,6 +46,28 @@ interface Installation { id: string; site: string; installationId: string; name:
 
 const enrolled = (i: Installation) => `Enrolled at ${i.site} as installation ${i.name ?? i.installationId} (${i.id})`;
 
+/** What the fleet inventory export last did for one enrollment (the daemon's `inventory.installations` entry). */
+interface InventoryStatus {
+  installation: string; state: string; reason: string | null; lastAcceptedAt: string | null; nextAt: string | null;
+  sent: { origins: number; complete: number; expected: number; seats: number; bytes: number } | null;
+}
+
+/** One line under an enrollment: whether the account took the fleet inventory, and when it's sent next. */
+export function inventoryLine(s: InventoryStatus | undefined): string {
+  if (!s) return "";
+  const next = s.nextAt ? `; next ${s.nextAt}` : "";
+  const what = s.sent ? `${s.sent.origins} of ${s.sent.expected} machines (${s.sent.complete} read whole), ${s.sent.seats} seats` : "";
+  switch (s.state) {
+    case "pending": return "\n  fleet inventory: not sent yet";
+    case "accepted": return `\n  fleet inventory: accepted ${s.lastAcceptedAt}, ${what}${next}`;
+    case "older": return `\n  fleet inventory: the account already had a newer one${next}`;
+    case "unsupported": return `\n  fleet inventory: this account doesn't take it yet; asking again hourly${next}`;
+    case "stopped": return "\n  fleet inventory: stopped; the account no longer recognizes this installation (enroll again to resume)";
+    case "throttled": return `\n  fleet inventory: the account asked to wait${next}`;
+    default: return `\n  fleet inventory: ${s.state}${s.reason ? ` (${s.reason})` : ""}${next}`;
+  }
+}
+
 /** A secret read from a file the person named, trimmed. It must be a regular file; one others can read is used, with a
  *  note that names the file and never what's in it. */
 function readSecretFile(path: string, noteEnd: string): string {
@@ -223,11 +245,13 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .action(async (opts: { json?: boolean }) => {
       const daemon = await client();
       if (!daemon) return;
-      const res = await daemon.get<{ bindings: Binding[]; installations?: Installation[] }>("/api/network/bindings");
+      const res = await daemon.get<{ bindings: Binding[]; installations?: Installation[]; inventory?: { installations?: InventoryStatus[] } | null }>("/api/network/bindings");
       finish(res.status, res.data, opts.json, (d) => {
         const bindings = (d.bindings ?? []) as Binding[];
         const installations = (d.installations ?? []) as Installation[];
-        return [...installations.map(enrolled), ...(bindings.length ? bindings.map(line) : ["No seats are connected to a hub."])].join("\n");
+        const inventory = ((d.inventory as { installations?: InventoryStatus[] } | null | undefined)?.installations ?? []);
+        const withInventory = (i: Installation) => `${enrolled(i)}${inventoryLine(inventory.find((s) => s.installation === i.id))}`;
+        return [...installations.map(withInventory), ...(bindings.length ? bindings.map(line) : ["No seats are connected to a hub."])].join("\n");
       });
     });
 

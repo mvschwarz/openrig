@@ -3546,6 +3546,28 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   deps.selfNameDiscovery = () => discoverTailscaleSelfNames({ timeoutMs: 1500 });
   const { app, injectWebSocket } = createAppWithWebSocket(deps);
 
+  // The fleet inventory export: this daemon's own seats are read through its own routes, in process, so they're the
+  // same records a registered daemon serves over http. Started with the connector once the listener is up.
+  {
+    const { FleetInventoryExporter, loadInventoryRegistry } = await import("./domain/network/fleet-inventory.js");
+    const { NetworkInstallationStore } = await import("./domain/network/network-installations.js");
+    const { NetworkBindingStore } = await import("./domain/network/network-bindings.js");
+    const { getSelfHostId } = await import("./domain/hosts/fanout-contract.js");
+    const bindings = new NetworkBindingStore(db, OPENRIG_HOME);
+    deps.fleetInventory = new FleetInventoryExporter({
+      installations: new NetworkInstallationStore(db, OPENRIG_HOME, { selfHostId: getSelfHostId }),
+      activeBindings: () => bindings.active(),
+      loadRegistry: () => loadInventoryRegistry(),
+      readLocal: async (path) => {
+        const res = await app.request(path);
+        let body: unknown = null;
+        try { body = await res.json(); } catch { /* not JSON: the read is partial */ }
+        return { status: res.status, body };
+      },
+      log: (line) => console.log(`[network] ${line}`),
+    });
+  }
+
   return { app, db, deps, contextMonitor, eventLoopMonitor, injectWebSocket, wakeRecovery, walCheckpointer };
 }
 

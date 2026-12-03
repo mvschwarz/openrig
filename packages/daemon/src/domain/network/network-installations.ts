@@ -66,7 +66,7 @@ class NotSent extends NetworkBindingError {}
 interface Identities { participants: Array<{ name: string; state?: string; bearer?: string }>; mcp: string; rig: string }
 
 export type AccountFetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; redirect: "error"; signal: AbortSignal })
-  => Promise<{ status: number; json(): Promise<unknown> }>;
+  => Promise<{ status: number; json(): Promise<unknown>; headers?: { get(name: string): string | null } }>;
 
 /** How long one enroll, connect or disconnect may spend with the account in all, waiting for its turn included. */
 export const ACCOUNT_DEADLINE_MS = 30_000;
@@ -297,6 +297,15 @@ export class NetworkInstallationStore {
     });
   }
 
+  /** The fleet inventory snapshot (`fleet-inventory.ts`), whole, with this installation's key: the account's answer as it
+   *  came, with a 429's `Retry-After` in seconds. It lists no participant and changes nothing else at the account. A key
+   *  that's gone, or an account that can't be reached in time, throws as the other calls do. */
+  async putInventory(installation: NetworkInstallation, snapshot: unknown): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
+    const key = readPrivateToken(networkInstallationKeyFile(this.home, installation.id),
+      (file) => `The installation key for ${installation.id} isn't at ${file}.`);
+    return this.call(installation.site, "PUT", "/api/connector/inventory", key, snapshot, this.deadline());
+  }
+
   /** `accountRemoval` against this binding's enrollment as it is now. */
   removalOf(binding: NetworkBinding): ReturnType<typeof accountRemoval> {
     const now = binding.installationId ? this.list().find((i) => i.id === binding.installationId) : undefined;
@@ -368,7 +377,7 @@ export class NetworkInstallationStore {
     return body as Identities;
   }
 
-  private async call(site: string, method: string, path: string, key: string | null, payload: unknown, until: number): Promise<{ status: number; body: unknown }> {
+  private async call(site: string, method: string, path: string, key: string | null, payload: unknown, until: number): Promise<{ status: number; body: unknown; retryAfterSeconds: number | null }> {
     const left = until - Date.now();
     if (left <= 0) throw new NotSent("account_unavailable", `The account at ${site} wasn't reached in time: this command's time with the account ran out.`, 503);
     let res;
@@ -390,7 +399,9 @@ export class NetworkInstallationStore {
     }
     let body: unknown = null;
     try { body = await res.json(); } catch { /* no JSON body */ }
-    return { status: res.status, body };
+    // Whole seconds only; an HTTP date or anything else reads as no hint.
+    const retryAfter = res.headers?.get("retry-after")?.trim() ?? "";
+    return { status: res.status, body, retryAfterSeconds: /^\d{1,6}$/.test(retryAfter) ? Number(retryAfter) : null };
   }
 }
 
