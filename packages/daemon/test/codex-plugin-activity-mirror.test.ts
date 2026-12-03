@@ -163,6 +163,72 @@ describe("P1: the plugin relay mirrors the person's activity-hook choice", () =>
     expect(f.owned()?.mirrors?.[key]).toBeUndefined();
   });
 
+
+  it.each(["normal", "restore"] as const)("an enabled relay with a person's changed content approval is not mirrored (%s)", async (mode) => {
+    const f = fixture();
+    await withActivityHooks(f);
+    await f.adapter().ensureCodexCorePlugin();
+    f.setField(relayKey("Stop"), "trusted_content_hash", "sha256:" + "3".repeat(64));
+    const choice = { ...f.states()[relayKey("Stop")] };
+    f.turnActivity("Stop", false);
+    await f.adapter().ensureCodexCorePlugin(undefined, { upgradeOnly: mode === "restore" });
+    expect(f.states()[relayKey("Stop")]).toEqual(choice);
+    expect(f.owned()?.mirrors ?? {}).not.toHaveProperty(relayKey("Stop"));
+    f.turnActivity("Stop", true);
+    await f.adapter().ensureCodexCorePlugin(undefined, { upgradeOnly: mode === "restore" });
+    expect(f.states()[relayKey("Stop")]).toEqual(choice);
+  });
+
+  it.each(["matching", "absent"] as const)("an owned grant with a %s content approval still mirrors and is restored", async (approval) => {
+    const f = fixture();
+    await withActivityHooks(f);
+    await f.adapter().ensureCodexCorePlugin();
+    if (approval === "absent") f.setField(relayKey("Stop"), "trusted_content_hash", undefined);
+    f.turnActivity("Stop", false);
+    await f.adapter().ensureCodexCorePlugin();
+    expect(f.states()[relayKey("Stop")]?.enabled).toBe(false);
+    expect(f.owned()?.mirrors).toHaveProperty(relayKey("Stop"), "Stop");
+    f.turnActivity("Stop", true);
+    await f.adapter().ensureCodexCorePlugin();
+    expect(f.states()[relayKey("Stop")]).not.toHaveProperty("enabled");
+    expect(f.owned()?.mirrors ?? {}).not.toHaveProperty(relayKey("Stop"));
+  });
+
+  it.each(["unchanged", "concurrent edit"] as const)("content renewal uses the mirror-write rollback when ownership persistence fails (%s)", async (change) => {
+    const f = fixture();
+    await withActivityHooks(f);
+    f.turnActivity("Stop", false);
+    await f.adapter().ensureCodexCorePlugin();
+    const previous = "sha256:" + "2".repeat(64);
+    for (const key of Object.keys(HASH)) f.setField(key, "trusted_content_hash", previous);
+    const recordPath = path.join(f.home, ".openrig-core-hook-trust.json");
+    fs.writeFileSync(recordPath, JSON.stringify({ ...f.owned(), contentHash: previous }));
+    const before = fs.readFileSync(f.file, "utf8");
+    const ownedBefore = fs.readFileSync(recordPath, "utf8");
+    const rename = fs.renameSync;
+    vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(to) === recordPath) {
+        if (change === "concurrent edit") fs.appendFileSync(f.file, "\n# later native choice\n");
+        throw Object.assign(new Error("injected renewal record failure"), { code: "EACCES" });
+      }
+      return rename(from, to);
+    });
+    await expect(f.adapter().ensureCodexCorePlugin()).rejects.toThrow("injected renewal record failure");
+    expect(fs.readFileSync(recordPath, "utf8")).toBe(ownedBefore);
+    if (change === "concurrent edit") {
+      expect(fs.readFileSync(f.file, "utf8")).toContain("# later native choice");
+      return;
+    }
+    expect(fs.readFileSync(f.file, "utf8")).toBe(before);
+    vi.restoreAllMocks();
+    await f.adapter().ensureCodexCorePlugin();
+    expect(f.owned()).toMatchObject({ contentHash: codexPluginContentHash(shipped), mirrors: { [relayKey("Stop")]: "Stop" } });
+    f.turnActivity("Stop", true);
+    await f.adapter().ensureCodexCorePlugin();
+    expect(f.states()[relayKey("Stop")]).not.toHaveProperty("enabled");
+    expect(f.owned()?.mirrors ?? {}).not.toHaveProperty(relayKey("Stop"));
+  });
+
   it("#4355 OpenRig's content renewal updates the mirror record before it is undone", async () => {
     const f = fixture();
     await withActivityHooks(f);

@@ -567,8 +567,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       // A concurrent native choice wins: in this file, or in any layer the plan read (a layer appearing, changing,
       // disappearing or becoming unreadable counts).
       if (this.fs.readFile(configPath) !== before || !isDeepStrictEqual(readLayers(), currentLayers)) return;
-      if (content !== before) this.fs.writeFile(configPath, content);
-      recordOwnedCodexApproval(configPath, planned.approval);
+      this.writeCodexConfigWithOwnedApproval(configPath, before, content, planned.approval);
     };
     // First install grants declarations; Codex0.164 also requires full-bundle content approval. Existing declaration
     // choices are never rewritten. No cache files or native baseline files are rewritten here.
@@ -1009,9 +1008,11 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       const current = state[key];
       const owned = record.declarations[key];
       if (!owned) continue; // A partial record is no ownership of the other relay keys.
-      const holdsGrant = !!current && current.trusted_hash === owned && current.enabled === undefined && only(current, ["trusted_hash", "trusted_content_hash"]);
+      const contentApprovalMatches = current?.trusted_content_hash === undefined || current?.trusted_content_hash === record.contentHash;
+      const holdsGrant = !!current && current.trusted_hash === owned && current.enabled === undefined
+        && contentApprovalMatches && only(current, ["trusted_hash", "trusted_content_hash"]);
       const holdsMirror = !!current && current.trusted_hash === owned && current.enabled === false
-        && (current.trusted_content_hash === undefined || current.trusted_content_hash === record.contentHash)
+        && contentApprovalMatches
         && only(current, ["trusted_hash", "trusted_content_hash", "enabled"]);
       if (mirrors[key] && !holdsMirror) { delete mirrors[key]; continue; }
       if (off.has(event) && !mirrors[key] && holdsGrant) {
