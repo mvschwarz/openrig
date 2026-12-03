@@ -179,6 +179,13 @@ plan never asks for both; an earlier drain's unconfirmed stop can still be tried
 
   A drained agent keeps its node, its sessions and its history: nothing is removed. `rig up` leaves it stopped until
   the pool brings it back.
+
+  Whole-rig restore previews (including `--fresh`) show these agents as `kept-down`, with the drained-slot reason.
+  Human `rig up` and `rig restore status` name them; the JSON result keeps its existing `keptDown` entries.
+  They are not unresolved starts, and keeping them down does not make the rest of the restore partial.
+  A preview reads the current slot state: it does not freeze later pool changes or promise a future pool size.
+  Explicit single-seat and subset launches keep their existing semantics. This is separate from `rig start --last`'s
+  rig-level `keptDown`, which names rigs left down after a deliberate stop.
 - **Bringing a drained agent back.** A `drained` slot is eligible while it has no reuse hold. The add brings the
   lowest-numbered eligible slot back on its own node, under its own name, with its own sessions and stored settings,
   in the folder recorded in the snapshot it comes back from:

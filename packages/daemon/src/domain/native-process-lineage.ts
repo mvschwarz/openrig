@@ -979,6 +979,27 @@ export async function claudeHookFromLaunchedProcess(input: {
   } catch { return null; }
 }
 
+/** #3766 — the nearest Claude above `pid` (a hook's or a bridge waiter's own process) in `rows`, by pid and start time:
+ *  the first ancestor the #1077 rule above reads as Claude. The daemon reads the table itself; the hook only names its
+ *  own pid. Null only when the read shows the whole chain, up to init, with no Claude in it: the hook's Claude has exited
+ *  (whatever reaped the orphan, init or a subreaper). Undefined when the read can't say: the hook, or a parent its chain
+ *  names, isn't in it, the chain is longer than the walk goes, or the Claude's start time wasn't read. */
+export function nearestClaudeIn(rows: NativeProcessRow[], pid: number): ClaudeLaunchedProcess | null | undefined {
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  let current = byPid.get(pid);
+  if (!current) return undefined;
+  for (let hop = 0; hop < 16; hop++) {
+    if (current.ppid <= 1) return null;
+    const parent = byPid.get(current.ppid);
+    if (!parent) return undefined;
+    current = parent;
+    if (claudeExecutable(tokens(current.command)[0] ?? "") || /claude/i.test(current.executableName ?? "")) {
+      return current.startedAt ? { pid: current.pid, startedAt: current.startedAt } : undefined;
+    }
+  }
+  return undefined;
+}
+
 /** #1077 — the launch path's own record of the process it started to resume `token`: the pane's one
  *  foreground Claude naming that token, stable across two samples, observed right after the launch
  *  succeeded. A rotation counts only for this process. Null when it cannot be observed. */

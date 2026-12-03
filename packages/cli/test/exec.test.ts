@@ -44,7 +44,7 @@ function setup(body = "scenario:reply PONG", env: Record<string, string> = {}) {
     ...process.env, OPENRIG_HOME: home, OPENRIG_SESSION_NAME: SEAT, EXEC_QUEUE_FILE: queueFile,
     PATH: [join(home, "node_modules", ".bin"), dirname(process.execPath), process.env.PATH].join(delimiter), ...env,
   };
-  for (const name of ["FAKE_ACP_LOAD", "FAKE_ACP_MISSING", "FAKE_ACP_COMPANION_PID_FILE", "FAKE_ACP_COST", "FAKE_ACP_PROMPT_USAGE", "FAKE_ACP_IGNORE_EOF", "EXEC_TEST_CONNECTOR", "EXEC_TEST_WINNER", "EXEC_TEST_HOOK", "EXEC_TEST_STALL_MS", "OPENRIG_EXEC_CONNECTOR"]) if (!(name in env)) delete runEnv[name];
+  for (const name of ["FAKE_ACP_LOAD", "FAKE_ACP_MISSING", "FAKE_ACP_EXISTING_SESSION", "FAKE_ACP_COMPANION_PID_FILE", "FAKE_ACP_COST", "FAKE_ACP_PROMPT_USAGE", "FAKE_ACP_IGNORE_EOF", "EXEC_TEST_CONNECTOR", "EXEC_TEST_WINNER", "EXEC_TEST_HOOK", "EXEC_TEST_STALL_MS", "OPENRIG_EXEC_CONNECTOR"]) if (!(name in env)) delete runEnv[name];
   return { home, env: runEnv, queueFile };
 }
 type Home = ReturnType<typeof setup>;
@@ -95,6 +95,15 @@ function record(h: Home, runId: string, fields: Partial<ExecRun>): string {
 }
 
 describe("rig exec", () => {
+  it.skipIf(process.platform === "win32")("skips a non-executable adapter ahead of the installed one on PATH", async () => {
+    const h = setup();
+    writeFileSync(join(h.home, "claude-agent-acp"), "", { mode: 0o644 });
+    h.env.PATH = [h.home, h.env.PATH].join(delimiter);
+    const plan = await rig(h, ["run", "qitem-task", "--harness", "claude", "--plan"]);
+    expect(plan.code).toBe(0);
+    expect(plan.out).toContain(`0.101.0 at ${join(h.home, "node_modules", ".bin", "claude-agent-acp")}`);
+  });
+
   it("finds each harness's adapter and native versions, and names the install when it's missing", () => {
     const h = setup();
     const claude = resolveHarness(HARNESSES.claude!, { PATH: h.env.PATH });
@@ -411,5 +420,117 @@ describe("rig exec", () => {
     expect(run.outcome).toBe("missing");
     expect(run.summary).toContain("session sess-gone doesn't exist for this agent (session/load returned -32603 Internal error");
     expect(readFileSync(run.transcript, "utf8")).not.toContain("session/new");
+  }, 40_000);
+
+  it("reports a missing recorded session on --from-run without creating a fresh session", async () => {
+    const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_MISSING: "codex" });
+    const source = "exec-20261106000000-12345678";
+    record(h, source, {
+      state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "sess-gone", harness: "codex",
+      agent: [join(h.home, "node_modules", ".bin", "codex-acp")],
+    });
+    const runId = startedId((await rig(h, ["run", "qitem-task", "--from-run", source])).out)!;
+    const run = await ended(h, runId);
+    expect(run.outcome).toBe("missing");
+    expect(run.summary).toContain("session sess-gone doesn't exist for this agent (session/load returned -32603 Internal error");
+    expect(readFileSync(run.transcript, "utf8")).not.toContain("session/new");
+  }, 40_000);
+
+  it("lists only this rig's exec runs and resumes a recorded session on the same row", async () => {
+    const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_EXISTING_SESSION: "fake-session-1" });
+    expect(JSON.parse((await rig(h, ["history", "--json"])).out)).toEqual([]);
+    const firstId = startedId((await rig(h, ["run", "qitem-task", "--harness", "codex"])).out)!;
+    const first = await ended(h, firstId);
+    expect(first.sessionId).toBe("fake-session-1");
+    record(h, "exec-20261106000000-12345678", { self: "builder@elsewhere" });
+    record(h, "acp-20261106000000-12345678", {});
+    const resumed = await rig(h, ["run", "qitem-task", "--from-run", firstId, "--wait"]);
+    expect(resumed.code).toBe(0);
+    const runs: ExecRun[] = JSON.parse((await rig(h, ["history", "--json"])).out);
+    expect(runs.map((run) => run.runId)).toEqual([startedId(resumed.out), firstId]);
+    expect(runs[0]).toMatchObject({ resumedFrom: firstId, loadSession: first.sessionId, sessionId: first.sessionId, outcome: "completed", native: "unknown" });
+    expect(runs[0]?.cwd).toBe(first.cwd);
+    expect(runs[0]?.adapterVersion).toBeUndefined();
+    expect(readFileSync(runs[0]!.transcript, "utf8")).not.toContain("session/new");
+    expect(runs[1]).toEqual(first);
+  }, 40_000);
+
+  it("lists the named rig from a plain terminal", async () => {
+    const h = setup();
+    delete h.env.OPENRIG_SESSION_NAME;
+    delete h.env.RIGGED_SESSION_NAME;
+    const local = "exec-20261106000000-12345678";
+    record(h, local, {});
+    record(h, "exec-20261106000000-87654321", { self: "builder@elsewhere" });
+    record(h, "acp-20261106000000-12345678", {});
+    const missing = await rig(h, ["history"]);
+    expect(missing.code).toBe(1);
+    expect(missing.out).toContain("rig exec history --rig <name>");
+    const result = await rig(h, ["history", "--rig", "studio", "--json"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out).map((run: ExecRun) => run.runId)).toEqual([local]);
+  });
+
+  it.each([
+    { qitemId: "qitem-other" },
+    { self: "builder@elsewhere" },
+    { state: "started", endedAt: undefined },
+  ] satisfies Partial<ExecRun>[])("refuses a source run outside the permitted scope: %j", async (fields) => {
+    const h = setup();
+    const source = "exec-20261106000000-12345678";
+    record(h, source, { state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "known", ...fields });
+    const result = await rig(h, ["run", "qitem-task", "--from-run", source]);
+    expect(result.code).toBe(1);
+    expect(runIds(h)).toEqual([source]);
+  });
+
+  it("resumes under the current owner after the row changes seats within the rig", async () => {
+    const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_EXISTING_SESSION: "prior-session" });
+    const source = "exec-20261106000000-12345678";
+    record(h, source, {
+      self: "previous-owner@studio", state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "prior-session",
+      harness: "codex", agent: [join(h.home, "node_modules", ".bin", "codex-acp")],
+    });
+    const moved = join(h.home, "moved");
+    mkdirSync(moved);
+    const result = await rig(h, ["run", "qitem-task", "--from-run", source, "--cwd", moved, "--wait"]);
+    expect(result.code).toBe(0);
+    expect(await ended(h, startedId(result.out)!)).toMatchObject({
+      self: SEAT, resumedFrom: source, cwd: moved, sessionId: "prior-session", outcome: "completed",
+    });
+  }, 40_000);
+
+  it("quietly accepts matching selectors and names conflicting selectors without using them", async () => {
+    const h = setup();
+    const source = "exec-20261106000000-12345678";
+    const agent = ["recorded-agent", "acp"];
+    record(h, source, { state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "recorded-session", agent });
+    const args = ["run", "qitem-task", "--from-run", source, "--plan"];
+
+    const same = await rig(h, [...args, "--harness", "claude", "--load-session", "recorded-session", "--", ...agent]);
+    expect(same.code).toBe(0);
+    expect(same.out).not.toContain("Not used");
+    expect(same.out).toContain(`${JSON.stringify(agent)} for qitem-task in ${h.home}, continuing session recorded-session`);
+
+    const moved = join(h.home, "moved");
+    const conflict = await rig(h, [
+      ...args, "--harness", "different-harness", "--load-session", "another-session", "--cwd", moved, "--", "other-agent",
+    ]);
+    expect(conflict.code).toBe(0);
+    expect(conflict.out).toContain("Not used: --harness, explicit agent command, --load-session.");
+    expect(conflict.out).toContain(`${JSON.stringify(agent)} for qitem-task in ${moved}, continuing session recorded-session`);
+    expect(conflict.out).not.toContain("another-session");
+    expect(conflict.out).not.toContain("other-agent");
+    expect(runIds(h)).toEqual([source]);
+  }, 40_000);
+
+  it("does not claim another turn when the source run has no native session", async () => {
+    const h = setup();
+    const source = "exec-20261106000000-12345678";
+    record(h, source, { state: "finished", endedAt: "2026-11-06T00:00:01Z" });
+    const result = await rig(h, ["run", "qitem-task", "--from-run", source]);
+    expect(result.code).toBe(1);
+    expect(result.out).toContain("recorded native session");
+    expect(runIds(h)).toEqual([source]);
   }, 40_000);
 });

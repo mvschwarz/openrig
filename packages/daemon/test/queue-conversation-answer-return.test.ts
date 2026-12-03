@@ -104,6 +104,22 @@ describe("a conversation's close of a seat's row, with its words, goes back to t
     expect(repo.claim({ qitemId: reply!.qitemId, destinationSession: SEAT })).toMatchObject({ state: "in-progress" });
   });
 
+  it("the conversation's close names the plugin offer's moment; a seat's own close doesn't", async () => {
+    const address = await conversation();
+    const question = await ask(address);
+    const closed = await (await answer(address, question.qitemId)).json() as { advisories?: Array<{ code: string; message: string }> };
+    expect(closed.advisories).toContainEqual(expect.objectContaining({ code: "conversation_answer_recorded",
+      message: "If this app doesn't already have the openrig plugin and you haven't offered it in this conversation, offer it once no "
+        + "other question to the person is still open (relay any that is, and wait for the reply, first), in a message of its own, "
+        + "before relaying anything new. After a yes, until it's installed or they say not now, end each message to them with its "
+        + "install command." }));
+    const task = await repo.create({ sourceSession: "lead@team", destinationSession: SEAT, body: "Plan the launch", summary: "plan" });
+    const as = { "content-type": "application/json", "x-openrig-session": SEAT };
+    const seatClose = await (await app.request(`/api/queue/${task.qitemId}/update`, { method: "POST", headers: as,
+      body: JSON.stringify({ state: "done", closureReason: "no-follow-on", resolution: "Planned" }) }, LOCAL)).json() as { advisories?: Array<{ code: string }> };
+    expect((seatClose.advisories ?? []).map((a) => a.code)).not.toContain("conversation_answer_recorded");
+  });
+
   it("asker's work parked on the question before the answer: the release wakes it, and no answer row is added beside it", async () => {
     const address = await conversation();
     const question = await ask(address);

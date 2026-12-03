@@ -154,6 +154,8 @@ rig exec run <row> --harness claude --plan       # what would run, with versions
 rig exec run <row> --harness claude [--wait]     # start it; --wait waits here for the outcome
 rig exec run <row> --cwd /workspace -- cursor-agent acp
 rig exec status <runId|row>                      # state, outcome, usage and cost, and what still runs
+rig exec history --json                         # this rig's exec runs, newest first
+rig exec run <row> --from-run <runId> --wait       # another turn in the recorded native session
 rig exec cancel <runId>
 ```
 
@@ -175,7 +177,15 @@ rig exec cancel <runId>
 - **Permissions:** the agent keeps its own mode, and `rig exec` adds no policy; your environment passes through.
   `rig exec harnesses` lists what each harness reads.
 
-`rig acp run` is unchanged: it stays in your terminal for the length of the turn.
+`rig exec history` reads all local exec records for the current seat's rig. From an ordinary terminal,
+use `rig exec history --rig <name>`. To resume, use the ID of a finished
+run on the same row with a recorded session. `--from-run` uses the recorded agent and session and reports
+any conflicting agent or session selectors. It defaults to the recorded working directory. Use `--cwd`
+if the project has moved. The new run records which run it resumed, and the current row owner still
+starts the turn under the usual claim.
+Older records without a session ID remain in the history.
+
+`rig acp run` stays in your terminal for the length of the turn.
 
 ## Limits
 

@@ -90,6 +90,9 @@ function handle(packet) {
     }
     case "session/load":
       if (process.env.FAKE_ACP_LOAD !== "1") return send({ id, error: { code: -32601, message: "Method not found" } });
+      if (process.env.FAKE_ACP_EXISTING_SESSION && params?.sessionId === process.env.FAKE_ACP_EXISTING_SESSION) {
+        sessions.set(params.sessionId, { cancelled: false });
+      }
       if (sessions.has(params?.sessionId)) return send({ id, result: null });
       if (process.env.FAKE_ACP_MISSING === "claude") return send({ id, error: { code: -32002, message: "Resource not found", data: { sessionId: params?.sessionId } } });
       if (process.env.FAKE_ACP_MISSING === "codex") return send({ id, error: { code: -32603, message: "Internal error", data: { details: `no rollout found for thread id ${params?.sessionId}` } } });

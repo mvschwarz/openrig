@@ -1,7 +1,17 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { expect, it } from "vitest";
 import { readNativeProcessLaunch, readNativeProcessLaunches } from "../src/domain/native-process-arguments.js";
+
+/** Resolves once the process prints its first line. A spawn error, or its output closing before that, fails the wait
+ *  at once instead of leaving it to the test timeout. */
+function readyLine(child: ChildProcess): Promise<void> {
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.stdout!.once("data", () => resolve());
+    child.stdout!.once("close", () => reject(new Error(`process ${child.pid ?? "(not started)"} closed its output before saying it was running`)));
+  });
+}
 
 it("invalid process ids produce no launch captures", async () => {
   expect(await readNativeProcessLaunches([0, -1, NaN, 1.5, 2147483648])).toEqual(new Map());
@@ -16,7 +26,7 @@ it.runIf(process.platform === "linux" || process.platform === "darwin")("batch c
   try {
     // "spawn" can come before Linux shows the new program's argv and environment in /proc, so read once each child
     // has said it's running.
-    await Promise.all(children.map(child => once(child.stdout!, "data")));
+    await Promise.all(children.map(readyLine));
     const captures = await readNativeProcessLaunches([children[0]!.pid!, children[1]!.pid!, children[0]!.pid!, 2147483647]);
     expect(captures.size).toBe(2);
     for (const [index, child] of children.entries()) {
