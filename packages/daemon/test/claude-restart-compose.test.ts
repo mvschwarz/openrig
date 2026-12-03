@@ -7,7 +7,7 @@ import nodePath from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { composeClaudeRestartArguments, isHookBridgeHook, type OwnedSettingSelection } from "../src/domain/claude-restart-compose.js";
 import { continuationArguments } from "../src/domain/claude-continuation-launch.js";
-import { shellQuote } from "../src/adapters/shell-quote.js";
+import { managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 
 const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-restart-compose-"));
 afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -15,7 +15,7 @@ const script = nodePath.join(dir, "claude-hook-bridge.cjs");
 fs.writeFileSync(script, "");
 
 const node = process.execPath;
-const quoted = (mode: string) => [node, script, mode].map(shellQuote).join(" ");
+const quoted = (mode: string) => managedClaudeNodeCommand(node, script, mode);
 const waiter = { type: "command", command: quoted("waiter"), asyncRewake: true, timeout: 7200 };
 const turn = { type: "command", command: quoted("turn"), timeout: 5 };
 const bridgeHooks = { SessionStart: [{ hooks: [waiter] }], Stop: [{ hooks: [waiter] }], StopFailure: [{ hooks: [waiter] }], UserPromptSubmit: [{ hooks: [turn] }] };

@@ -1,3 +1,4 @@
+import { parseManagedClaudeNodeCommand } from "./claude-activity-hooks.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { basename } from "node:path";
@@ -120,7 +121,8 @@ function isEncodedLaunchPolicy(word: string): boolean {
  *  longer file name, isn't OpenRig's. */
 const isPermissionHookCommand = (hook: unknown): boolean => {
   if (!isObject(hook) || hook["type"] !== "command" || typeof hook["command"] !== "string") return false;
-  const words = shellWords(hook["command"]);
+  const parsed = parseManagedClaudeNodeCommand(hook["command"]);
+  const words = parsed ? [parsed.executable, ...parsed.args] : shellWords(hook["command"]);
   return words.length === 3 && /^node(?:js)?(?:\.exe)?$/.test(basename(words[0]!)) && basename(words[1]!) === PERMISSION_HOOK_SCRIPT
     && (words[2] === "team" || words[2] === "kernel" || isEncodedLaunchPolicy(words[2]!));
 };
