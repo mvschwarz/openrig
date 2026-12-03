@@ -2333,9 +2333,10 @@ export class SeatHandoverService {
         "handover",
         input.occupantGeneration,
       );
-      // #2985: adoption exists to register the generation the successor runs on (its hooks are held back until then).
-      // Minting it is best-effort elsewhere; here it is the point, so without it nothing is adopted (rollback).
-      if (input.recovered && this.sessionRegistry.currentOccupantTenure(input.node.id)?.generationUuid !== input.occupantGeneration) {
+      // A recovered or staged successor already runs with this reserved generation. Its hooks need that
+      // generation registered. If the best-effort mint failed, roll back before retiring the staged incumbent.
+      if ((input.recovered || previous)
+        && this.sessionRegistry.currentOccupantTenure(input.node.id)?.generationUuid !== input.occupantGeneration) {
         throw new Error("the successor's reserved occupant generation could not be registered; nothing was adopted");
       }
       // Keep the handover tenure/ready registration; only discovered successors are adopted.

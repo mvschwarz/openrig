@@ -29,7 +29,7 @@ import { ContextMonitor } from "../src/domain/context-monitor.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
 import { SeatLifecycleService } from "../src/domain/seat-lifecycle-service.js";
 import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
-import { autoScreen, binary, rotatedToken, rowsWith, token } from "./helpers/claude-sweeper-seat.js";
+import { autoScreen, binary, rotatedToken, rowsWith, startedAt, token } from "./helpers/claude-sweeper-seat.js";
 
 describe("Claude fresh in-place handover readiness", () => {
   let db: Database.Database;
@@ -149,7 +149,7 @@ describe("Claude fresh in-place handover readiness", () => {
     return { rig, node, sessionId };
   }
 
-  it.each(["idle", "unknown", "unreadable", "one-turn", "retirement-fails", "cleanup-untouched", "extra-window", "commit-fails",
+  it.each(["idle", "unknown", "unreadable", "one-turn", "retirement-fails", "cleanup-untouched", "extra-window", "commit-fails", "tenure-write-fails",
     "swap-lost-before", "swap-lost-after", "swap-lost-unreadable", "reverse-lost-after", "post-commit-failure", "interrupted-exchange",
     "unaccounted-stage", "transcript-moved"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
     const { rig, node, sessionId } = seedSeat({ runtime: "claude-code" });
@@ -223,7 +223,7 @@ describe("Claude fresh in-place handover readiness", () => {
     };
     const committed = mode === "one-turn" || mode === "retirement-fails" || mode === "cleanup-untouched"
       || mode === "extra-window" || mode === "transcript-moved" || mode === "post-commit-failure";
-    const commitFails = mode === "commit-fails" || mode === "reverse-lost-after";
+    const commitFails = mode === "commit-fails" || mode === "reverse-lost-after" || mode === "tenure-write-fails";
     let bWritten = false;
     let missing = false;
     const native: Pick<RuntimeAdapter, "runtime" | "launchHarness" | "checkReady"> = {
@@ -283,6 +283,7 @@ describe("Claude fresh in-place handover readiness", () => {
       expect(panes.get(seat)).toBe("%1");
       expect(observationStore.recordGeneration(oldGeneration, permission)).toBe(false);
       const incumbentGeneration = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
+      const incumbentSession = sessionRegistry.findResumeContextByName(seat)?.sessionId;
       expect(observationStore.recordGeneration(incumbentGeneration, permission)).toBe(true);
       const deferred = expect.stringContaining("OpenRig kept its openrig-core skill copies during the staged fork");
       if (skillCopy) {
@@ -294,7 +295,12 @@ describe("Claude fresh in-place handover readiness", () => {
         writeFileSync(join(projects, `${b}.jsonl`), JSON.stringify({ type: "user", sessionId: b }) + "\n");
         bWritten = true;
       }
-      if (commitFails) {
+      if (mode === "tenure-write-fails") {
+        db.exec(`
+          CREATE TEMP TRIGGER refuse_fixture_tenure BEFORE INSERT ON occupant_tenures
+          BEGIN SELECT RAISE(ABORT, 'fixture tenure write failed'); END;
+        `);
+      } else if (commitFails) {
         vi.spyOn(sessionRegistry, "registerClaimedSession").mockImplementationOnce(() => { throw new Error("fixture commit failure"); });
       }
       if (mode === "interrupted-exchange") {
@@ -315,6 +321,12 @@ describe("Claude fresh in-place handover readiness", () => {
       }
       const second = await handover.handover({ seatRef: seat, source: `fork:${seat}`, reason: "fork B to C" });
       expect(second.ok).toBe(committed && mode !== "post-commit-failure");
+      if (mode === "tenure-write-fails") {
+        expect(second).toMatchObject({ ok: false, code: "handover_commit_failed",
+          message: expect.stringContaining("reserved occupant generation could not be registered"),
+          guidance: expect.stringContaining("current conversation and seat binding were kept") });
+        expect(sessionRegistry.findResumeContextByName(seat)?.sessionId).toBe(incumbentSession);
+      }
       if (second.ok) expect(second).toMatchObject({ result: { sourceOutcome: { claudeFork: { successor: "stored" } } } });
       if (mode === "post-commit-failure") {
         expect(second).toMatchObject({ ok: false, guidance: expect.stringContaining("successor is already bound") });
@@ -367,26 +379,31 @@ describe("Claude fresh in-place handover readiness", () => {
   });
 
 
-  it.each(["abandon", "commit"] as const)("proves wrapped Claude readiness during and after a staged fork (%s)", async outcome => {
+  it.each(["abandon", "commit", "commit-with-neighbor"] as const)("proves wrapped Claude readiness during and after a staged fork (%s)", async outcome => {
     const { rig, node, sessionId } = seedSeat({ runtime: "claude-code" });
     if (!sessionId) throw new Error("No fixture session");
     const name = "dev-impl@seat-rig";
     const root = mkdtempSync(join(tmpdir(), "openrig-fork-readiness-"));
     const panes = new Map([[name, "%0"]]);
-    const slot = (target: string) => target.startsWith("%") ? target : panes.get(target);
+    let canonicalLayout: "single" | "neighbor-active" | "bound-missing" = "single";
+    const slot = (target: string) => target === name && canonicalLayout !== "single" ? "%9"
+      : target.startsWith("%") ? target : panes.get(target);
     const running = new Set<string>();
     const target = tmux();
     target.listSessions = async () => [];
     target.createSession = async (session) => { panes.set(session, "%1"); return { ok: true }; };
     target.listPanes = async (session) => {
       const id = panes.get(session);
-      return id ? [{ id, index: 0, cwd: root, width: 80, height: 24, active: true }] : [];
+      if (!id) return [];
+      const pane = (id: string, index: number, active: boolean) => ({ id, index, cwd: root, width: 80, height: 24, active });
+      if (session !== name || canonicalLayout === "single") return [pane(id, 0, true)];
+      return [...(canonicalLayout === "bound-missing" ? [] : [pane(id, 0, false)]), pane("%9", 1, true)];
     };
     target.setSessionEnv = async () => {};
     target.killSession = async (session) => { panes.delete(session); return { ok: true }; };
     target.finishLaunchBinding = () => {};
     target.getPaneCommand = async (value) => running.has(slot(value) ?? "") ? "sh" : "bash";
-    target.capturePaneContent = target.capturePaneScreen = async () => autoScreen;
+    target.capturePaneContent = target.capturePaneScreen = async (value) => slot(value) === "%9" ? "neighbor$ " : autoScreen;
     target.getPanePid = async (value) => slot(value) === "%0" ? 100 : 200;
     target.sendShellCommand = async (session) => {
       running.add(panes.get(session)!);
@@ -399,9 +416,11 @@ describe("Claude fresh in-place handover readiness", () => {
       panes.set(stagingSession, "%0");
       return { ok: true };
     };
+    let successorToken = rotatedToken;
+    let successorStartedAt = startedAt;
     const listProcesses = async () => [
       ...(running.has("%0") ? rowsWith({ command: `${binary} --session-id ${token}` }) : []),
-      ...(running.has("%1") ? rowsWith({ command: `${binary} --session-id ${rotatedToken}` })
+      ...(running.has("%1") ? rowsWith({ command: `${binary} --session-id ${successorToken}`, startedAt: successorStartedAt })
         .map(row => ({ ...row, pid: row.pid + 100, ppid: row.ppid === 1 ? 1 : row.ppid + 100, pgid: row.pgid + 100, tpgid: row.tpgid + 100 })) : []),
     ];
     let nextToken = token;
@@ -439,12 +458,25 @@ describe("Claude fresh in-place handover readiness", () => {
         runtimeAdapters: { "claude-code": adapter }, readinessTimeoutMs: 1, sleep: async () => {} });
 
       const fork = await handover.handover({ seatRef: name, source: `fork:${name}`, reason: "fixture fork" });
-      expect(fork.ok).toBe(outcome === "commit");
+      expect(fork.ok).toBe(outcome !== "abandon");
       const current = sessionRegistry.findResumeContextByName(name)!;
       sessionRegistry.updateStartupStatus(current.sessionId, "attention_required");
       await monitor.pollOnce();
       expect({ duringStage, afterStage: startupStatus(current.sessionId) }).toEqual({ duringStage: "ready", afterStage: "ready" });
       expect(await adapter.checkReady(bound())).toEqual({ ready: true });
+      if (outcome === "commit-with-neighbor") {
+        canonicalLayout = "neighbor-active";
+        expect(await adapter.checkReady(bound())).toEqual({ ready: true });
+        successorToken = token;
+        expect(await adapter.checkReady(bound())).toMatchObject({ ready: false });
+        successorToken = rotatedToken;
+        successorStartedAt = "Mon Oct 19 09:01:00 2026";
+        expect(await adapter.checkReady(bound())).toMatchObject({ ready: false });
+        successorStartedAt = startedAt;
+        canonicalLayout = "bound-missing";
+        expect(await adapter.checkReady(bound())).toMatchObject({ ready: false });
+        canonicalLayout = "single";
+      }
 
       // An occupant whose daemon restarted has no launch record. Continue must still prove the actual recorded token.
       db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'claude-code')")
