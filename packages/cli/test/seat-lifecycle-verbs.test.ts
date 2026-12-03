@@ -804,7 +804,11 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
       .commands.find((c) => c.name() === "restart")!;
     expect(restart.options.find((option) => option.long === "--verify")?.description).toContain("--keep-conversation");
     // What `rig seat restart --help` prints, with its line wrapping undone.
-    expect(restart.helpInformation().replace(/\s+/g, " ")).toContain("--verify With --keep-conversation, after a real tool-using turn: check whether the restarted seat can be reported as moved");
+    expect(restart.helpInformation().replace(/\s+/g, " ")).toContain("--verify With --keep-conversation: re-read the last restart's evidence, restarting nothing (Codex: after a real tool-using turn, check whether the restarted seat can be reported as moved)");
+    // #3766: the help covers a Claude Code seat's restart too.
+    const help = restart.helpInformation().replace(/\s+/g, " ");
+    expect(help).toContain("Restart one Codex or Claude Code seat in place");
+    expect(help).toContain("--restart-anyway Claude seats: restart even when the plan finds nothing to change");
   });
 
   it("prints the --no-daemon launch evidence and a named startup gate's kind", async () => {
@@ -928,6 +932,94 @@ describe("OPR.0.7.0.5 rig seat restart --keep-conversation", () => {
   });
 });
 
+
+describe("#3766 rig seat restart --keep-conversation, Claude seats", () => {
+  const plan = (over: Record<string, unknown> = {}) => ({
+    ok: true, runtime: "claude-code", planOnly: false, message: "The plan a restart would run.", fingerprint: "f1",
+    seat: { logicalId: "dev.claude", rigName: "r" }, sessionName: "dev-claude@r", pane: "%1", paneShape: "shell_backed",
+    conversation: { requested: "tok", proof: "argv", detail: "Named on its command line." },
+    process: { pid: 200, startedAt: "Mon Oct 12 21:00:00 2026", executable: "/usr/local/bin/claude" },
+    launcher: { launcher: "/usr/local/bin/claude", retained: false, target: "/usr/local/bin/claude", detail: "reconstructed" },
+    versions: { runningBefore: { value: null, detail: "Not recorded." }, target: { executable: "/usr/local/bin/claude", value: "2.1.300", detail: "Read now." } },
+    launch: { cwd: "/work", configDir: { value: null, detail: "Default." }, auth: { reference: "team-sub", kind: "subscription_token", detail: "By name." },
+      model: "opus", effort: null, permissionMode: "auto", options: ["--settings", "--model"], notCarried: ["--future"], wrapper: null },
+    settings: [{ name: "hook_bridge", result: "kept", detail: "No hook bridge, before or after." }],
+    savedNotApplied: [], change: { applies: true, reasons: [], unknown: ["the installation's launcher (reconstructed)"] },
+    activity: { state: "idle", detail: "Idle at the prompt." }, childProcesses: [], oldProcess: { pid: 200, startedAt: null },
+    couldNotSee: [], notVerified: ["Whether Claude saved the conversation."], warnings: [], ...over,
+  });
+  /** The daemon's answers, in order, to each POST. */
+  function sequenced(answers: Array<{ status: number; data: unknown } | Error>, calls: Array<{ path: string; body: unknown }>): StatusDeps {
+    const deps = makeDeps({ status: 200, data: {} }, calls);
+    deps.clientFactory = () => ({
+      post: vi.fn(async (path: string, body: unknown) => {
+        calls.push({ path, body });
+        const next = answers.shift();
+        if (!next) throw new Error("an unexpected extra POST");
+        if (next instanceof Error) throw next;
+        return next;
+      }),
+    }) as never;
+    return deps;
+  }
+
+  it("shows the plan, then sends the run with that plan's fingerprint, once", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = sequenced([{ status: 400, data: { ok: false, code: "plan_required", message: "m", plan: plan() } },
+      { status: 200, data: plan({ outcome: "restarted", message: "Restarted in place.", stop: { path: "forced", detail: "Claude didn't exit within 10.0 s of TERM; pid 201 was killed." } }) }], calls);
+    const output = await captureLogs(() => makeCommand(deps).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "new claude"]).then(() => undefined));
+    expect(calls).toEqual([
+      { path: "/api/seat/restart/dev%40r", body: { reason: "new claude", operator: undefined } },
+      { path: "/api/seat/restart/dev%40r", body: { reason: "new claude", operator: undefined, fingerprint: "f1" } },
+    ]);
+    const text = output.logs.join("\n");
+    expect(text).toContain("plan: dev.claude@r (dev-claude@r, pane %1, shell_backed).");
+    expect(text).toContain("Options sent: --settings --model.");
+    expect(text).toContain("Not carried: --future.");
+    expect(text).toContain("  - unknown: the installation's launcher (reconstructed)");
+    expect(text).toContain("restarted: dev.claude@r");
+    expect(text).toContain("Stop: forced. Claude didn't exit within 10.0 s of TERM; pid 201 was killed.");
+    expect(output.exitCode).toBeUndefined();
+  });
+
+  it("a lost reply to the run is reported as unknown, and is never sent a second time", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const deps = sequenced([{ status: 400, data: { ok: false, code: "plan_required", message: "m", plan: plan() } }, new DaemonTimeoutError("slow")], calls);
+    const output = await captureLogs(() => makeCommand(deps).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "x", "--json"]).then(() => undefined));
+    expect(calls).toHaveLength(2);
+    expect(output.exitCode).toBe(1);
+    expect(JSON.parse(output.logs.join("\n"))).toMatchObject({ code: "restart_outcome_unknown" });
+  });
+
+  it("--restart-anyway goes with the fingerprint; nothing_to_change exits 0; plan_changed exits 1 without a third POST", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const required = { status: 400, data: { ok: false, code: "plan_required", message: "m", plan: plan() } };
+    await captureLogs(() => makeCommand(sequenced([required, { status: 200, data: plan({ outcome: "restarted" }) }], calls)).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "x", "--restart-anyway"]).then(() => undefined));
+    expect(calls[1]!.body).toMatchObject({ fingerprint: "f1", restartAnyway: true });
+    const none = await captureLogs(() => makeCommand(sequenced([{ ...required }, { status: 200, data: plan({ outcome: "nothing_to_change",
+      change: { applies: false, reasons: [], unknown: [] } }) }], [])).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "x"]).then(() => undefined));
+    expect(none.exitCode).toBeUndefined();
+    expect(none.logs.join("\n")).toContain("Nothing to change.");
+    const changedCalls: Array<{ path: string; body: unknown }> = [];
+    const changed = await captureLogs(() => makeCommand(sequenced([{ ...required },
+      { status: 409, data: { ok: false, code: "plan_changed", message: "The seat changed since its plan was shown.", plan: plan({ fingerprint: "f2" }) } }], changedCalls)).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--reason", "x", "--json"]).then(() => undefined));
+    expect(changedCalls).toHaveLength(2);
+    expect(changed.exitCode).toBe(1);
+  });
+
+  it("--plan posts to restart-plan once and prints the plan", async () => {
+    const calls: Array<{ path: string; body: unknown }> = [];
+    const output = await captureLogs(() => makeCommand(sequenced([{ status: 200, data: plan() }], calls)).parseAsync([
+      "node", "rig", "seat", "restart", "dev@r", "--keep-conversation", "--plan"]).then(() => undefined));
+    expect(calls).toEqual([{ path: "/api/seat/restart-plan/dev%40r", body: {} }]);
+    expect(output.logs.join("\n")).toContain("Target version: 2.1.300. Read now.");
+  });
+});
 
 it("set-input-route posts the explicit seat choice and validates unsupported routes locally", async () => {
   const calls: Array<{ path: string; body: unknown }> = [];

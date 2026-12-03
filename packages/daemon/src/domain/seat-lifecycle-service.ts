@@ -1,3 +1,4 @@
+import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
 import { validateStatuslineThrottle } from "./claude-statusline-throttle.js";
 import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
@@ -62,6 +63,10 @@ import {
   CodexInPlaceRestart, type InPlaceCodexLauncher, type InPlaceRestartIo, type InPlaceRestartRefusal,
   type InPlaceRestartReport, type InPlaceRestartTarget, type InPlaceVerifyResult,
 } from "./seat-restart-in-place.js";
+import {
+  ClaudeInPlaceRestart, type ClaudeRestartIo, type ClaudeRestartRefusal, type ClaudeRestartReport, type ClaudeRestartTarget,
+  type ClaudeRestartVerifyResult, type InPlaceClaudeLauncher,
+} from "./claude-restart-in-place.js";
 import { CommunityHarnessRuntimeAdapter, seatAdapter } from "../adapters/community-harness-runtime-adapter.js";
 import { seatRecordedCommunityHarness, sessionCommunityHarnessSelect } from "./session-registry.js";
 import { seatLaunchAdditionsReport } from "./seat-launch-additions.js";
@@ -141,7 +146,11 @@ export interface SeatLifecycleDeps {
   activityOracle?: { declareOccupantSwap(nodeId: string, generation: string): void; getSeatState?(nodeId: string): ArbitratedSeatState | null };
   /** Test seams for the in-place restart's OS reads and stop timing; production uses the defaults. */
   inPlaceRestartIo?: Partial<InPlaceRestartIo>;
+  /** #3766: the Claude restart's process and file reads; injectable for tests. */
+  claudeRestartIo?: Partial<ClaudeRestartIo>;
   inPlaceRestartTiming?: Partial<PaneCutoverTiming>;
+  /** The hook bridge: a Claude in-place restart ends the seat's in-memory waiter arm before its stop (#3766). */
+  hookBridge?: { retireArm(nodeId: string): void } | null;
   inPlaceRestartDaemonStartedAt?: Date;
   /** Where a session's native transcript is (the context-usage store); without it native effort is NOT VERIFIED. */
   transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPath(threadId: string): string | null };
@@ -201,6 +210,7 @@ export interface SeatRefusal {
     | "attention_required"
     | "runtime_identity_unverified"
     | "not_codex"
+    | "not_claude"
     | "typing_guard_enabled"
     | "missing_effort"
     | "invalid_effort"
@@ -229,8 +239,10 @@ export interface SeatRefusal {
   processLimits?: SeatProcessLimitsProblem;
 }
 
-export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | SeatRefusal;
-export type VerifyRestartInPlaceResult = InPlaceVerifyResult | SeatRefusal;
+export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | ClaudeRestartReport | ClaudeRestartRefusal | SeatRefusal;
+/** The Codex restart's results only: what a caller that restarts Codex seats alone (the provider switch) gets. */
+export type CodexRestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | SeatRefusal;
+export type VerifyRestartInPlaceResult = InPlaceVerifyResult | ClaudeRestartVerifyResult | SeatRefusal;
 
 export interface SeatDescriptor {
   rigId: string;
@@ -426,6 +438,8 @@ export class SeatLifecycleService {
   private readonly occupantInvalidator: OccupantInvalidator | null;
   private readonly activityOracle: SeatLifecycleDeps["activityOracle"] | null;
   private readonly inPlaceRestartIo?: Partial<InPlaceRestartIo>;
+  private readonly claudeRestartIo?: Partial<ClaudeRestartIo>;
+  private readonly hookBridge?: { retireArm(nodeId: string): void } | null;
   private readonly inPlaceRestartTiming?: Partial<PaneCutoverTiming>;
   private readonly inPlaceRestartDaemonStartedAt?: Date;
   private readonly transcripts: SeatLifecycleDeps["transcripts"] | null;
@@ -452,6 +466,8 @@ export class SeatLifecycleService {
     this.occupantInvalidator = deps.occupantInvalidator ?? null;
     this.activityOracle = deps.activityOracle ?? null;
     this.inPlaceRestartIo = deps.inPlaceRestartIo;
+    this.claudeRestartIo = deps.claudeRestartIo;
+    this.hookBridge = deps.hookBridge;
     this.inPlaceRestartTiming = deps.inPlaceRestartTiming;
     this.inPlaceRestartDaemonStartedAt = deps.inPlaceRestartDaemonStartedAt;
     this.transcripts = deps.transcripts ?? null;
@@ -2348,7 +2364,12 @@ export class SeatLifecycleService {
    * needs input) and child processes are reported for the operator to judge, not refused. Identity, typing
    * guard, adopted sessions, unreadable tmux and settings drift are named refusals before any signal.
    */
-  async restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string }): Promise<RestartInPlaceResult> {
+  restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string; codexOnly: true }): Promise<CodexRestartInPlaceResult>;
+  restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
+    /** #3766, Claude seats: the plan the CLI showed, and whether to restart when there's nothing to change. */
+    fingerprint?: string | null; restartAnyway?: boolean }): Promise<RestartInPlaceResult>;
+  async restartInPlace(input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; nodeId?: string;
+    fingerprint?: string | null; restartAnyway?: boolean; codexOnly?: boolean }): Promise<RestartInPlaceResult> {
     if (!input.plan) {
       const required = this.requireReason(input.reason ?? "");
       if (required) return required;
@@ -2369,6 +2390,7 @@ export class SeatLifecycleService {
     if (input.nodeId !== undefined && resolved.nodeId !== input.nodeId) {
       return { ok: false, code: "seat_name_shared", message: `"${input.seatRef}" now names the seat in rig ${resolved.entry.rigName} (${resolved.entry.rigId}), not the one this restart was for; nothing was restarted.` };
     }
+    if (!input.codexOnly && this.seatRuntime(resolved) === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
@@ -2391,10 +2413,59 @@ export class SeatLifecycleService {
   async verifyRestartInPlace(input: { seatRef: string; expectAccount?: string | null }): Promise<VerifyRestartInPlaceResult> {
     const resolved = this.resolveSeat(input.seatRef);
     if ("code" in resolved) return resolved;
+    if (this.seatRuntime(resolved) === "claude-code") {
+      const claude = this.claudeRestarter();
+      if ("code" in claude) return claude;
+      const target = await this.claudeInPlaceTarget(resolved, input.seatRef);
+      return "code" in target ? target : claude.verify(target);
+    }
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     const target = await this.inPlaceTarget(resolved, input.seatRef);
     return "code" in target ? target : prepared.verify(target, { expectAccount: input.expectAccount ?? null });
+  }
+
+  private seatRuntime(resolved: ResolvedSeat): string | null {
+    const seat = this.describe(resolved);
+    return this.rigRepo.getRig(seat.rigId)?.nodes.find((candidate) => candidate.id === seat.nodeId)?.runtime ?? null;
+  }
+
+  /** #3766: a Claude seat's in-place restart. The plan is read-only; a restart takes the plan's fingerprint and runs
+   *  under the seat's lifecycle lease, where the plan is observed again and compared before any effect. */
+  private async restartClaudeInPlace(resolved: ResolvedSeat, input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null;
+    fingerprint?: string | null; restartAnyway?: boolean }, gone: <T>(r: T | SeatRefusal) => T | SeatRefusal): Promise<RestartInPlaceResult> {
+    const prepared = this.claudeRestarter();
+    if ("code" in prepared) return prepared;
+    if (input.plan) {
+      const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
+      return "code" in target ? target : prepared.plan(target);
+    }
+    // Recorded before waiting for the lease: a restart that ran meanwhile refuses this one.
+    const seenStartedSeq = prepared.latestStartedSeq(resolved.nodeId);
+    const run = async (): Promise<RestartInPlaceResult> => {
+      const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
+      if ("code" in target) return target;
+      return prepared.execute(target, { reason: input.reason ?? "", operator: input.operator ?? null, seenStartedSeq,
+        fingerprint: input.fingerprint ?? null, restartAnyway: input.restartAnyway === true });
+    };
+    const guard = this.tmuxAdapter.deliveryGuard;
+    return guard && !guard.ownsLifecycle(resolved.nodeId) ? guard.lifecycle([resolved.nodeId], run) : run();
+  }
+
+  private claudeRestarter(): ClaudeInPlaceRestart | SeatRefusal {
+    const adapter = this.runtimeAdapters["claude-code"] as (RuntimeAdapter & Partial<InPlaceClaudeLauncher>) | undefined;
+    if (!adapter?.buildRestartCommand || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.restartSelections) {
+      return { ok: false, code: "runtime_adapter_missing", message: "The Claude runtime adapter with in-place restart is unavailable in this daemon." };
+    }
+    const activity = this.activityOracle?.getSeatState ? this.activityOracle as { getSeatState(nodeId: string): ArbitratedSeatState | null } : null;
+    return new ClaudeInPlaceRestart({
+      db: this.db, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus, tmux: this.tmuxAdapter,
+      claude: adapter as InPlaceClaudeLauncher, activity, listProcesses: this.listProcesses,
+      ...(this.claudeRestartIo ? { io: this.claudeRestartIo } : {}),
+      ...(this.hookBridge ? { hookBridge: this.hookBridge } : {}),
+      ...(this.inPlaceRestartTiming ? { timing: this.inPlaceRestartTiming } : {}),
+      ...(this.inPlaceRestartDaemonStartedAt ? { daemonStartedAt: this.inPlaceRestartDaemonStartedAt } : {}),
+    });
   }
 
   private inPlaceRestarter(): CodexInPlaceRestart | SeatRefusal {
@@ -2410,13 +2481,43 @@ export class SeatLifecycleService {
     });
   }
 
-  /** The shared seat refusals, then the binding the relaunch is built from (the handover's posture rules). */
-  private async inPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<InPlaceRestartTarget | SeatRefusal> {
+  /** #3766: a Claude seat's target: the shared refusals, then its binding with the seat's own permission selection (which
+   *  decides the managed or classic launch shape, as for any launch of it). Saved choices are carried to be shown only. */
+  private async claudeInPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<ClaudeRestartTarget | SeatRefusal> {
+    const shared = await this.inPlaceSeat(resolved, seatRef, "claude-code");
+    if ("code" in shared) return shared;
+    const { seat, node, session, binding } = shared;
+    let applied: NodeBinding;
+    try {
+      applied = new NativePermissionStore(this.db).apply({ ...binding, cwd: node.cwd ?? ".",
+        ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}) }, "claude-code");
+    } catch (error) {
+      return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };
+    }
+    const savedEffort = resolveSeatEffort(node);
+    return {
+      seat, sessionId: session.id, sessionName: session.session_name,
+      // The saved permission selection as the Claude mode its next ordinary launch would start in.
+      saved: { model: node.model ?? null, effort: savedEffort.effective ?? null,
+        posture: (() => {
+          try {
+            const flag = claudePostureFlag(process.env, applied.launchPosture, applied.permissionMode);
+            return flag === "--dangerously-skip-permissions" ? "bypassPermissions" : flag.replace(/^--permission-mode /, "");
+          } catch { return applied.permissionMode ?? null; }
+        })() },
+      binding: applied,
+    };
+  }
+
+  /** The refusals every in-place restart shares: the seat's runtime, typing protection, a live launched session and its
+   *  bound pane. */
+  private async inPlaceSeat(resolved: ResolvedSeat, seatRef: string, runtime: "codex" | "claude-code"): Promise<SeatRefusal
+    | { seat: SeatDescriptor; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; session: LatestSessionRow; binding: NonNullable<ReturnType<SessionRegistry["getBindingForNode"]>> }> {
     const seat = this.describe(resolved);
     const node = this.rigRepo.getRig(seat.rigId)?.nodes.find((candidate) => candidate.id === seat.nodeId);
     if (!node) return { ok: false, code: "seat_not_found", message: `Seat "${seatRef}" no longer exists.`, guidance: SEAT_LOOKUP_GUIDANCE };
-    if (node.runtime !== "codex") {
-      return { ok: false, code: "not_codex", message: `Seat "${seatRef}" runs ${node.runtime ?? "an unknown runtime"}; in-place restart supports Codex seats only.` };
+    if (node.runtime !== runtime) {
+      return { ok: false, code: runtime === "codex" ? "not_codex" : "not_claude", message: `Seat "${seatRef}" runs ${node.runtime ?? "an unknown runtime"}; in-place restart supports Codex and Claude Code seats only.` };
     }
     if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) {
       return { ok: false, code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat; nothing was restarted." };
@@ -2443,6 +2544,14 @@ export class SeatLifecycleService {
     if (!binding?.tmuxSession || binding.tmuxSession !== session.session_name || !binding.tmuxPane) {
       return { ok: false, code: "session_not_live", message: `Seat "${seatRef}" has no bound tmux pane for session "${session.session_name}".` };
     }
+    return { seat, node, session, binding };
+  }
+
+  /** The shared seat refusals, then the binding the Codex relaunch is built from (the handover's posture rules). */
+  private async inPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<InPlaceRestartTarget | SeatRefusal> {
+    const shared = await this.inPlaceSeat(resolved, seatRef, "codex");
+    if ("code" in shared) return shared;
+    const { seat, node, session, binding } = shared;
     let permissionOverride: ReturnType<NativePermissionStore["launchOverride"]>;
     try {
       permissionOverride = new NativePermissionStore(this.db).launchOverride(node.id, "codex");

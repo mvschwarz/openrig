@@ -66,8 +66,9 @@ function successorDryRun(c: Context): (seat: string, home: string) => Promise<Pl
 
 function seatRestartOf(c: Context): SeatRestart {
   return {
-    plan: (seat, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, plan: true, ...(nodeId !== undefined ? { nodeId } : {}) }),
-    run: (seat, reason, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, reason, ...(nodeId !== undefined ? { nodeId } : {}) }),
+    // A provider switch restarts a Codex seat for its home's account; a Claude seat is refused as not_codex, as before #3766.
+    plan: (seat, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, plan: true, codexOnly: true, ...(nodeId !== undefined ? { nodeId } : {}) }),
+    run: (seat, reason, nodeId) => seatLifecycleService(c).restartInPlace({ seatRef: seat, reason, codexOnly: true, ...(nodeId !== undefined ? { nodeId } : {}) }),
   };
 }
 

@@ -68,6 +68,8 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
   let orchestrator: RestoreOrchestrator;
   let processes: NativeProcessRow[];
   let listProcesses: ReturnType<typeof vi.fn<() => Promise<NativeProcessRow[]>>>;
+  /** The OS's file for each pid, as the injected OS read reports it (default: none named). */
+  let osFiles: Map<number, string>;
 
   beforeEach(() => { setup(createFullTestDb()); });
 
@@ -79,6 +81,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     snapshotRepo = new SnapshotRepository(db);
     tmux = makeTmux();
     processes = [];
+    osFiles = new Map();
     listProcesses = vi.fn(async () => processes);
     const checkpointStore = new CheckpointStore(db);
     const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
@@ -89,6 +92,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       claudeResume: new ClaudeResumeAdapter(tmux as any),
       codexResume: new CodexResumeAdapter(tmux as any),
       listProcesses,
+      readExecutablePaths: async (pids) => new Map(pids.flatMap((pid) => osFiles.has(pid) ? [[pid, osFiles.get(pid)!] as [number, string]] : [])),
     });
   }
 
@@ -881,6 +885,73 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
         (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
         await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true });
         expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ claudeExecutable: fs.realpathSync(executable) }), expect.anything());
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
+    // #3766 (dev-review2's slice 03 must-fix): the kept pane's executable is the running Claude's resolved file, never the
+    // installation's launcher; the launcher is carried forward with it, from the running Claude's own launch record, else
+    // reconstructed from its command line (and labelled so).
+    it.each([true, false])("carries the installation's launcher forward with the kept pane's executable (recorded: %s)", async (recorded) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "continuation-launcher-"));
+      try {
+        const executable = path.join(root, "claude");
+        fs.writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        const live = liveDriver(rigId, nodeIds[0]!);
+        const startedAt = "Fri Oct 9 07:00:00 2026";
+        if (recorded) {
+          sessionRegistry.recordClaudeLaunch(live.id, { pid: 10, startedAt, launcher: "/home/u/.local/bin/claude", launcherHow: "the launch's `claude`, found on its PATH",
+            executable: "/home/u/.local/share/claude/versions/2.1.300", version: "2.1.300", by: "startup", recordedAt: "t" });
+        }
+        tmux.getPanePid.mockResolvedValue(10 as never);
+        processes = [{ pid: 10, ppid: 1, pgid: 10, tpgid: 10, command: `${executable} --session-id original`, executableName: "claude", startedAt }];
+        const adapter = readyAdapter("claude-code");
+        (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
+        await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true });
+        expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ claudeExecutable: fs.realpathSync(executable),
+          claudeLauncher: recorded ? { path: "/home/u/.local/bin/claude", how: "the launch's `claude`, found on its PATH", reconstructed: false }
+            : { path: executable, how: expect.stringContaining("reconstructed when the pane was kept"), reconstructed: true } }), expect.anything());
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+
+    // dev-review's re-check gap: a record with no launcher (the launch named only its file) has none to carry, and nothing
+    // is reconstructed in its place, though the command line names a link. The re-checks' shared must: a reconstruction
+    // from the plain file the running Claude runs as argv[0] (a Homebrew cask's) has none either.
+    it.each([
+      ["a record with no launcher", "none"],
+      ["a record naming a version file as its launcher (a backstop)", "version"],
+      ["no record, the running plain file as argv[0]", "unrecorded"],
+      // dev-review's gap D: a process listing doesn't name the OS's file (argv[0] and the OS's name are both `claude`), so
+      // the kept pane reads it from the OS, as production does.
+      ["no record, the running plain file as argv[0], its OS file read from the OS", "unrecorded-os-read"],
+    ] as const)("a kept pane carries no launcher: %s", async (_name, recordKind) => {
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "continuation-launcher-")));
+      try {
+        const cask = path.join(root, "Caskroom", "claude-code", "2.1.300", "claude");
+        fs.mkdirSync(path.dirname(cask), { recursive: true });
+        fs.writeFileSync(cask, "\x7fELF", { mode: 0o755 });
+        const link = path.join(root, "bin", "claude");
+        fs.mkdirSync(path.dirname(link));
+        fs.symlinkSync(cask, link);
+        const { rigId, nodeIds } = seedPodAwareRig();
+        seedSnapshot(rigId, nodeIds, { [nodeIds[0]!]: emptyStartupContext("claude-code") });
+        const live = liveDriver(rigId, nodeIds[0]!);
+        const startedAt = "Fri Oct 9 07:00:00 2026";
+        if (recordKind !== "unrecorded" && recordKind !== "unrecorded-os-read") {
+          sessionRegistry.recordClaudeLaunch(live.id, { pid: 10, startedAt, launcher: recordKind === "version" ? path.join(root, "versions", "2.1.300") : null,
+            launcherHow: "recorded", executable: cask, version: "2.1.300", by: "startup", recordedAt: "t" });
+        }
+        tmux.getPanePid.mockResolvedValue(10 as never);
+        const named = recordKind === "unrecorded" || recordKind === "unrecorded-os-read" ? cask : link;
+        if (recordKind === "unrecorded-os-read") osFiles.set(10, cask);
+        processes = [{ pid: 10, ppid: 1, pgid: 10, tpgid: 10, command: `${named} --session-id original`, executableName: "claude",
+          ...(recordKind === "unrecorded-os-read" ? {} : { executablePath: cask }), startedAt }];
+        const adapter = readyAdapter("claude-code");
+        (tmux as any).signalPaneProcess.mockImplementation(async () => { processes = []; return { ok: true }; });
+        await orchestrator.launchSingleNode(rigId, "dev.driver", { adapters: { "claude-code": adapter }, keepPane: true });
+        expect(adapter.launchHarness).toHaveBeenCalledWith(expect.objectContaining({ claudeExecutable: cask }), expect.anything());
+        expect(adapter.launchHarness.mock.calls[0]![0]).not.toHaveProperty("claudeLauncher");
       } finally { fs.rmSync(root, { recursive: true, force: true }); }
     });
 
