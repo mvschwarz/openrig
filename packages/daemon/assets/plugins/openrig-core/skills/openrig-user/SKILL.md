@@ -901,12 +901,15 @@ above.
 
 A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's own
 report that it took the prompt (#14). A Codex seat's is confirmed from its input box: OpenRig's own text
-still there gets Enter again, as below; otherwise the send keeps its earlier result, with no `submission`
-field, or reads `reported` when Codex reported a prompt by then. A Codex report never confirms a message still
-in the box: it may be an earlier queued message's. The JSON result's `submission` says `reported` (with
+still there gets Enter again, as below. A recognized empty box keeps the send's earlier result, with no `submission`
+field, or reads `reported` when Codex reported a prompt by then. A box it cannot read, or one showing different text,
+remains `unconfirmed`. Another queued message's report cannot confirm it. With `--verify`, only the input-box check's
+own before/after proof can verify that unconfirmed Codex send. The JSON result's `submission` says `reported` (with
 `verified: true`, except under `transport.verify_input_box` with `--verify`, whose own rule
 decides) or `unconfirmed` (the reason is in `warning`). An unconfirmed plain send reads `outcome: "rendered-unconfirmed"`. So does a `--verify` send, unless its own check verified that the text left the input box; then it reads `delivered`. If the first Enter never reached the seat, OpenRig pressed Enter again on
-its own message, at most twice, and the warning says so. An unconfirmed send, with or without `--verify`, prints
+its own message, at most twice, and the warning says so. If that earlier message still remains after those attempts,
+a later send stops before typing its new text, even under `transport.draft_delivery: deliver`. Its result says
+`sent: false` and names the earlier message; inspect it before retrying. An unconfirmed send, with or without `--verify`, prints
 `Typed into <seat>, unconfirmed: OpenRig couldn't confirm the agent took it.` instead of
 `Sent to <seat>`. A plain one still exits 0. The message may be there, so look with `rig capture` before
 any resend. `ownPasteSubmitted: true` means OpenRig first submitted its own earlier message that

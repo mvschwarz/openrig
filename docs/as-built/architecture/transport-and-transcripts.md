@@ -171,17 +171,21 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    refusal keeps its own result.
    Under `refuse`, text it can't attribute (a person's draft, or its own after a
    daemon restart) is refused as before, and the refusal says it may be OpenRig's earlier message.
+   If the attributed earlier message is still in the box after the bounded retries, the new message is not typed in either
+   draft-delivery mode. It returns `target_needs_input`, `sent: false` and `inputPhase: "not_reached"`; the earlier message
+   keeps its attribution for a later attempt. This also fixes that retry-exhaustion case on Claude Code seats.
    Audited prompt answers, managed compaction input and exact-text sends are unchanged.
    **Codex seats** (#14 on Codex) use the same memory and order, but are confirmed from the input box alone, as a seat
    whose hooks aren't known to report is. Codex reports UserPromptSubmit when it submits queued input, not when a busy
    seat takes a message into its queue (measured on Codex 0.171.0), so waiting for the report made a send to a busy
    Codex seat wait about 11 s and read unconfirmed though it was delivered. The box is read 200 ms after Enter: OpenRig's
-   own text still there gets the same guarded Enter, at most twice, and anything else keeps the send's earlier result
-   (no `submission` field), or `reported` when Codex reported a prompt by then. A report never confirms a message still
-   in the box, since it may be an earlier queued message's. OpenRig's own text is read
+   own text still there gets the same guarded Enter, at most twice. A recognized empty box keeps the send's earlier result
+   (no `submission` field), or `reported` when Codex reported a prompt by then. An unreadable or changed box remains
+   `unconfirmed`; transcript text and another queued message's report cannot confirm it. The optional input-box check
+   can still verify its own before/after evidence. OpenRig's own text is read
    with Codex's box reader (`codexInputBox`): the box's rows with whitespace removed equal the text, or Codex's
-   `[Pasted Content N chars]` label with N equal to the text's length counted both ways, with the same no-client-activity
-   rule. Codex 0.171 wraps a status line wider than the pane onto further rows (its default model, folder and thread name,
+   `[Pasted Content N chars]` label with N equal to Codex's Unicode scalar count after normalizing line endings, with the
+   same no-client-activity rule. Codex 0.171 wraps a status line wider than the pane onto further rows (its default model, folder and thread name,
    whose name is a seat's first input, doesn't fit an unattached seat's 80-column pane), so the footer reader accepts up to
    two wrapped rows, indented two columns, between the status line and its hint row (`codexFooterSeparator`). Before,
    that footer read as no input box, so a leftover was neither refused under `refuse` nor submitted first: the next

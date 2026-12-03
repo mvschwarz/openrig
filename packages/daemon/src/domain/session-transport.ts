@@ -3809,7 +3809,9 @@ export class SessionTransport {
     let ownLeftoverSubmitted = false;
     // Set once Enter went in on the leftover, confirmed or not, so a later cancellation doesn't say no input started.
     let ownLeftoverPressed = false;
+    let ownLeftoverStillStaged = false;
     const submitOwnLeftover = async (): Promise<boolean> => {
+      ownLeftoverStillStaged = false;
       const nodeId = sessionMeta.nodeId;
       const left = (runtime === "claude-code" || runtime === "codex") && nodeId ? this.ownLeftovers.get(nodeId) : undefined;
       const cancel = callerSignal(opts);
@@ -3830,6 +3832,7 @@ export class SessionTransport {
         const entered = await guardedEnter(left.text, stillOwn, cancelledNow);
         if (!entered.ok) {
           if (entered.changed) this.ownLeftovers.delete(nodeId);
+          else ownLeftoverStillStaged = await stillOwn();
           return false;
         }
         ownLeftoverPressed = true;
@@ -3841,7 +3844,13 @@ export class SessionTransport {
           enter: (staged, stillOwnText) => guardedEnter(staged, stillOwnText, cancelledNow),
         }) : undefined;
         if (!watch) await this.sleep(200);
-        if (submission?.state !== "reported" && await readOwn() !== "clear") return false;
+        if (submission?.state !== "reported") {
+          const remaining = await readOwn();
+          if (remaining !== "clear") {
+            ownLeftoverStillStaged = remaining === "full" || remaining === "collapsed";
+            return false;
+          }
+        }
         this.ownLeftovers.delete(nodeId);
         ownLeftoverSubmitted = true;
         return true;
@@ -4359,6 +4368,15 @@ export class SessionTransport {
       }
     }
 
+    // A known owned message that survived its bounded submission attempts must not absorb this message, even when
+    // ordinary draft delivery allows joining a person's draft. Its attribution remains for a later retry.
+    if (callerSignal(opts)?.aborted) return observe({ ...cancelledSend(), ...(waitMode ? waitEvidence : {}) });
+    if (ownLeftoverStillStaged) {
+      return observe({ ok: false, sessionName, reason: "target_needs_input", sent: false, inputPhase: "not_reached",
+        ...(waitMode ? waitEvidence : {}),
+        error: `OpenRig couldn't submit its earlier message in '${sessionName}'; it is still in the input box. This new message was not typed. Inspect the earlier message before retrying.` });
+    }
+
     // 3. Deliver ordinary messages as paste, audited prompt answers as key input.
     if (observed) observed.sentHash = hashSentText(text);
     // The caller's cancellation is checked once more at the adapter's last step before the paste (after its buffer
@@ -4564,7 +4582,7 @@ export class SessionTransport {
       } finally {
         promptSubmit.stop();
       }
-      this.noteOwnLeftover(sessionMeta.nodeId!, text, pastedAt, submission);
+      this.noteOwnLeftover(sessionMeta.nodeId!, text, pastedAt, submission, runtime === "codex" ? "codex" : "claude-code");
       const note = typedSubmissionNote(sessionName, { ...submission, harness: runtime === "codex" ? "Codex" : "Claude" });
       if (note) sendAdvisory = [sendAdvisory, note].filter(Boolean).join(" ");
     }
@@ -4612,10 +4630,13 @@ export class SessionTransport {
         // Enter, empty after, same process. A not-idle or unknown seat always reads unconfirmed.
         // #14: Claude's report that it took the message verifies it too, unless the setting's own rule applies; OpenRig's
         // text still in the box never does.
+        // A Codex box we couldn't read or attribute doesn't prove the message left it. Transcript text or an older
+        // prompt report cannot verify it; the optional input-box check still gets its own before/after proof.
         const stillStaged = submission?.state === "unconfirmed" && submission.staged;
+        const codexUnconfirmed = runtime === "codex" && submission?.state === "unconfirmed";
         const verified = !stillStaged && (inputBoxRuntime
           ? inputBox?.seat === "idle" && inputBox.before === "exact" && inputBox.after === "empty" && inputBox.sameProcess
-          : reported || postCount > preCount);
+          : !codexUnconfirmed && (reported || postCount > preCount));
         return observe({ ok: true, sessionName, ...interaction, ...submissionResult, verified, outcome: verified ? "delivered" : "rendered-unconfirmed", ...(sendAdvisory ? { warning: sendAdvisory } : {}), ...(waitMode ? { sent: true, ...waitEvidence } : {}) });
       } catch {
         if (observed && observed.post.state === "not_reached") {
@@ -4661,7 +4682,12 @@ export class SessionTransport {
     if (await reportedBeforeLook()) return { state: "reported", retries };
     for (;;) {
       let seen = await look();
-      if (watch.submitted && (runtime !== "codex" || !ownStillThere(seen))) return { state: "reported", retries };
+      if (runtime === "codex" && !ownStillThere(seen)) {
+        if (seen === "clear") return { state: watch.submitted ? "reported" : "clear", retries };
+        return result({ state: "unconfirmed", retries, staged: false,
+          reason: again(seen === "unreadable" ? "its input box couldn't be read" : "its input box did not confirm that this message was submitted") });
+      }
+      if (runtime !== "codex" && watch.submitted) return { state: "reported", retries };
       if (seen !== "full" && seen !== "collapsed" && !hooked()) return { state: "clear", retries };
       if (seen === "clear") {
         if (await watch.wait(STARTUP_SUBMIT_EVIDENCE_WAIT_MS)) return { state: "reported", retries };
@@ -4680,7 +4706,7 @@ export class SessionTransport {
       }
       const entered = await input.enter(text, async () => { const now = await look(); return now === "full" || now === "collapsed"; });
       if (!entered.ok && entered.changed) {
-        if (await watch.wait(STARTUP_SUBMIT_EVIDENCE_WAIT_MS)) return { state: "reported", retries };
+        if (runtime !== "codex" && await watch.wait(STARTUP_SUBMIT_EVIDENCE_WAIT_MS)) return { state: "reported", retries };
         return { state: "unconfirmed", retries, staged: false, reason: again("its input box changed before OpenRig could press Enter again") };
       }
       if (!entered.ok) return { state: "unconfirmed", retries, staged: true, reason: `the message is still in its input box, unsent, and pressing Enter on it again didn't go through (${entered.detail})` };
@@ -4700,14 +4726,15 @@ export class SessionTransport {
     let shown: "full" | "collapsed" | null;
     if (runtime === "codex") {
       // Codex's box (#14): its rows with whitespace removed, as the verify reader compares them. A paste Codex shows only
-      // as its `[Pasted Content N chars]` label is ours only when N is this text's length counted either way (an astral
-      // character would make the two disagree, and then it isn't read as ours).
+      // as its `[Pasted Content N chars]` label counts Unicode scalars after newline normalization, as Codex 0.171's
+      // paste_input.rs does. UTF-16 length would reject an owned paste containing an astral character.
       const box = codexInputBox(pane);
       if (box === null) return startupNoInputLine(pane, "codex") ? "unreadable" : "other";
       if (!box.text) return "clear";
       const label = CODEX_COLLAPSED_PASTE.exec(box.text);
+      const nativeCharacters = [...text.replace(/\r\n?/g, "\n")].length;
       shown = box.text === text.replace(/\s+/g, "") ? "full"
-        : label && Number(label[1]) === text.length && Number(label[1]) === [...text].length ? "collapsed" : null;
+        : label && Number(label[1]) === nativeCharacters ? "collapsed" : null;
       if (!shown) return "other";
     } else {
       const state = inspectStartupStagedText(pane, text, "claude-code");
@@ -4725,10 +4752,11 @@ export class SessionTransport {
     }
   }
 
-  /** #14: keep OpenRig's own text left in the box after its confirmation, for the next send to this occupant; any other
-   *  outcome means the box no longer holds an earlier leftover of ours either. */
-  private noteOwnLeftover(nodeId: string, text: string, pastedAt: number, submission: TypedSubmission): void {
-    if (submission.state === "unconfirmed" && submission.staged) {
+  /** #14: retain an unconfirmed paste for the next send to this occupant. A Codex read that couldn't identify the box
+   *  doesn't prove submission; recovery still requires a later owned-text read and the client-activity check. */
+  private noteOwnLeftover(nodeId: string, text: string, pastedAt: number, submission: TypedSubmission,
+    runtime: "claude-code" | "codex" = "claude-code"): void {
+    if (submission.state === "unconfirmed" && (submission.staged || runtime === "codex")) {
       this.ownLeftovers.set(nodeId, { occupant: this.currentOccupant(nodeId), text, pastedAt });
     } else {
       this.ownLeftovers.delete(nodeId);

@@ -414,4 +414,70 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(result).toMatchObject({ ok: true, submission: "unconfirmed" });
   });
 
+
+  it.each([
+    ["unreadable", false], ["unreadable", true], ["unrecognized", false], ["unrecognized", true],
+  ] as const)("Codex: an earlier prompt report cannot confirm a lost message with a %s composer, verify=%s", async (view, verify) => {
+    const s = seat({ runtime: "codex", lost: 3 });
+    const capture = vi.mocked(s.tmux.capturePaneContent);
+    const original = capture.getMockImplementation()!;
+    capture.mockImplementation(async (...args) => {
+      if (s.state.pastes > 0 && view === "unreadable") throw new Error("capture unavailable after paste");
+      const pane = await original(...args);
+      return s.state.pastes > 0
+        ? pane.replace(CODEX_0171_STATUS, CODEX_0171_STATUS + "\n  third status row\n  fourth status row")
+        : pane;
+    });
+    let earlier = true;
+    s.at.enter = () => { if (earlier) { earlier = false; s.hook("UserPromptSubmit"); } };
+    const result = await send(s, ENVELOPE, { verify });
+    expect(s.submitted).toEqual([]);
+    expect(s.calls.filter(call => call === "enter")).toHaveLength(1);
+    expect(result, JSON.stringify({ view, verify, actual: result })).toMatchObject({ ok: true, submission: "unconfirmed", verified: false, outcome: "rendered-unconfirmed" });
+    // Once the view recovers, the earlier paste is still attributed and can be submitted before the next message.
+    capture.mockImplementation(original);
+    s.state.lost = 0;
+    const later = await send(s, "Reply with the single word EPSILON.");
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(later).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+
+  it.each([
+    ["ASCII", "x".repeat(1001), 1001], ["astral Unicode", "x".repeat(1000) + "🚀", 1001],
+    ["normalized newlines", "x".repeat(1000) + "\r\nY", 1002],
+  ] as const)("Codex: its collapsed %s paste uses the native scalar character count for the retry", async (_kind, text, nativeCount) => {
+    const s = seat({ runtime: "codex", lost: 1 });
+    const capture = vi.mocked(s.tmux.capturePaneContent);
+    const original = capture.getMockImplementation()!;
+    const label = () => "[Pasted Content " + nativeCount + " chars]";
+    capture.mockImplementation(async (...args) => {
+      const pane = await original(...args);
+      if (!s.state.composer) return pane;
+      const rows = s.state.composer.split("\n").map((row, i) => (i ? "  " : "› ") + row).join("\n");
+      return pane.replace(rows, "› " + label());
+    });
+    s.tmux.getPaneCursorPosition = async () => ({
+      x: 2 + (s.state.composer ? label().length : 0), y: 2, width: 80, height: 24,
+    });
+    const result = await send(s, text);
+    expect(s.calls.filter(call => call === "enter")).toHaveLength(2);
+    expect(s.submitted).toEqual([text]);
+    expect(result).toMatchObject({ ok: true, submission: "reported", verified: true });
+  });
+
+
+  it.each(["codex", "claude-code"])("%s: a still-staged owned message never absorbs the next send after retry exhaustion", async (runtime) => {
+    const s = seat({ runtime, lost: 6 });
+    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.submitted, JSON.stringify({ runtime, calls: s.calls, submitted: s.submitted, actual: second })).toEqual([]);
+    expect(s.state.pastes).toBe(1);
+    expect(second).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
+    expect(second.error).toContain("earlier message");
+    const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
 });
