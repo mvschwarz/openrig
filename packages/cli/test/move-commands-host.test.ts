@@ -159,26 +159,55 @@ describe("rig auth --host", () => {
     ]);
   });
 
-  it("save runs on that machine with the exact home, and passes its lines on; it needs the home", async () => {
+  it("save runs on that machine with the exact home, and passes its lines on", async () => {
     reply = { ok: true, failedStep: "none", stdout: "codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: no\n", stderr: "", remoteExitCode: 0 };
     const res = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
     expect(ran).toEqual([{ host: "box-ssh", origin: ORIGIN, argv: ["rig", "auth", "save", "codex-2", "--runtime", "codex", "--codex-home", "/home/ubuntu/.codex"] }]);
     expect(res.out).toBe("codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: no");
     expect(res.err).toBe("[via host=box-ssh (box.local)]");
     expect(res.code).toBeUndefined();
-    ran = [];
-    const unnamed = await auth(["save", "codex-2", "--host", "box-ssh"]);
-    expect(unnamed.code).toBe(1);
-    expect(unnamed.err).toContain("save --host needs --codex-home");
-    expect(ran).toEqual([]);
   });
 
-  it("a lost connection during a save is an unknown outcome, with the list to check", async () => {
-    reply = { ok: false, failedStep: "ssh-unreachable", sshStderr: "Connection to box.local closed by remote host." };
-    const lost = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
-    expect(lost.code).toBe(1);
-    expect(lost.err).toContain("remote-outcome-unknown: the connection to host=box-ssh (box.local) failed or dropped, so whether rig auth save ran there is unknown");
-    expect(lost.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home /home/ubuntu/.codex (it shows the profile's name, not whether this save replaced one");
+  it("save without a home runs there with none named, so that machine resolves its own default; this machine's home never goes", async () => {
+    reply = { ok: true, failedStep: "none", stdout: "codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: yes\n", stderr: "", remoteExitCode: 0 };
+    const res = await auth(["save", "codex-2", "--host", "box-ssh"]);
+    expect(ran).toEqual([{ host: "box-ssh", origin: ORIGIN, argv: ["rig", "auth", "save", "codex-2", "--runtime", "codex"] }]);
+    expect(ran[0]!.argv.join(" ")).not.toContain(path.join(home, "default"));
+    // The home, the user and whether it replaced a profile come back as that machine reported them.
+    expect(res.out).toBe("codex_home: /home/ubuntu/.codex\nuser: ubuntu\nsaved_profile: codex-2\nreplaced_profile: yes");
+    expect(res.err).toBe("[via host=box-ssh (box.local)]");
+    expect(res.code).toBeUndefined();
+  });
+
+  it("a lost connection during a save is an unknown outcome, with a read to run that names only what was given", async () => {
+    const lostReply: CrossHostResult = { ok: false, failedStep: "ssh-unreachable", sshStderr: "Connection to box.local closed by remote host." };
+    reply = lostReply;
+    const named = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/home/ubuntu/.codex"]);
+    expect(named.code).toBe(1);
+    expect(named.err).toContain("remote-outcome-unknown: the connection to host=box-ssh (box.local) failed or dropped, so whether rig auth save ran there is unknown");
+    expect(named.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home /home/ubuntu/.codex (it lists the profile names in that home");
+    const unnamed = await auth(["save", "codex-2", "--host", "box-ssh"]);
+    expect(unnamed.code).toBe(1);
+    expect(unnamed.err).toContain("Check before repeating it: rig auth list --host box-ssh (it lists the profile names in that home");
+    const spaced = await auth(["save", "codex-2", "--host", "box-ssh", "--codex-home", "/srv/codex homes/a"]);
+    expect(spaced.err).toContain("Check before repeating it: rig auth list --host box-ssh --codex-home '/srv/codex homes/a' (");
+    for (const res of [named, unnamed, spaced]) {
+      expect(res.err).not.toContain("undefined");
+      // It doesn't call a repeat safe: the login may have changed, and a repeat replaces the profile.
+      expect(res.err).not.toContain("so it's safe");
+      expect(res.err).toContain("doesn't show whether this save ran, replaced a profile, or which login it holds");
+      expect(res.err).toContain("which may have changed since");
+    }
+    // The read it names is one this CLI runs: the same list, on the same machine, for the same home.
+    const cases: Array<[string, string[]]> = [[named.err, ["--codex-home", "/home/ubuntu/.codex"]], [unnamed.err, []]];
+    for (const [err, home] of cases) {
+      const words = /Check before repeating it: rig (auth list [^(]*?) \(/.exec(err)![1]!.split(" ");
+      ran = [];
+      reply = { ok: true, failedStep: "none", stdout: "codex-2\n", stderr: "", remoteExitCode: 0 };
+      const read = await auth(words.slice(1));
+      expect(read.code).toBeUndefined();
+      expect(ran).toEqual([{ host: "box-ssh", origin: ORIGIN, argv: ["rig", "auth", "list", "--runtime", "codex", ...home] }]);
+    }
   });
 
   it("refuses a remote switch that doesn't name the home, and runs nothing", async () => {

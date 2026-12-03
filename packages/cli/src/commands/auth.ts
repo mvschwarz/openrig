@@ -39,6 +39,11 @@ function accountName(): string {
   try { return userInfo().username; } catch { return "unknown"; }
 }
 
+/** A word a person can paste into a shell as it is: quoted only when it needs to be. */
+function shellWord(value: string): string {
+  return /^[\w./~:@%+=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 function fail(reason: string): void {
   console.error(`rig auth: ${reason}`);
   process.exitCode = 1;
@@ -69,11 +74,13 @@ export function authCommand(depsOverride?: AuthCommandDeps): Command {
     const seat = (env.OPENRIG_SESSION_NAME ?? env.RIGGED_SESSION_NAME)?.trim() || undefined;
     const origin = await originFor(seat, depsOverride?.host?.selfHostId ?? (() => localSelfHostId(realDeps())));
     const home = opts.codexHome ? ["--codex-home", opts.codexHome] : [];
+    // The read to run before repeating it names only what was given: without --codex-home, that machine's own default.
+    const homeFlag = opts.codexHome ? ` --codex-home ${shellWord(opts.codexHome)}` : "";
     await runOnSshHost(opts.host!, `auth ${verb}`, ["auth", verb, ...args, "--runtime", opts.runtime, ...home], {
       origin,
       // A switch or a save changes that home; status and list only read.
-      ...(verb === "switch" ? { changes: { check: `rig auth status --host ${opts.host} --codex-home ${opts.codexHome} (a switch copies the same saved profile again if repeated)` } } : {}),
-      ...(verb === "save" ? { changes: { check: `rig auth list --host ${opts.host} --codex-home ${opts.codexHome} (it shows the profile's name, not whether this save replaced one; repeating the save copies the home's active login again, so it's safe)` } } : {}),
+      ...(verb === "switch" ? { changes: { check: `rig auth status --host ${opts.host}${homeFlag} (a switch copies the same saved profile again if repeated)` } } : {}),
+      ...(verb === "save" ? { changes: { check: `rig auth list --host ${opts.host}${homeFlag} (it lists the profile names in that home; a name there doesn't show whether this save ran, replaced a profile, or which login it holds. A repeated save copies that home's login as it is then, which may have changed since, and replaces a profile of the same name)` } } : {}),
     }, depsOverride?.host);
   };
 
@@ -111,14 +118,12 @@ It copies the home's active login (auth.json) as it is now. It replaces a profil
 (replaced_profile). It starts no sign-in, activates nothing and restarts no seat: rig auth switch activates a profile.
 A home whose config.toml keeps the login in the OS keyring (cli_auth_credentials_store) has no auth.json to save.
 
-With --host, the save runs on that machine, over its SSH entry, as the entry's user, and saves that machine's login there;
-name the home with --codex-home (rig auth status --host <id> shows the home it would use). Only the command and its
-output cross the connection; the login stays on that machine.`)
+With --host, the save runs on that machine, over its SSH entry, as the entry's user, and saves that machine's login there.
+Without --codex-home it uses that user's default Codex home there (its CODEX_HOME, else ~/.codex), the home
+rig auth status --host <id> shows; --codex-home names another. Only the command and its output cross the connection;
+the login stays on that machine.`)
     .action(async (profile: string, opts: HomeOpts) => {
       if (!ensureRuntime(opts.runtime)) return;
-      if (opts.host && !opts.codexHome) {
-        return fail(`save --host needs --codex-home: name the home on ${opts.host} (rig auth status --host ${opts.host} shows the home it would use)`);
-      }
       if (opts.host) return onHost("save", [profile], opts);
       const home = paths(opts.codexHome);
       const r = authSave(home, profile);
