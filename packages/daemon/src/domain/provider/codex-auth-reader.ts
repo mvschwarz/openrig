@@ -6,9 +6,7 @@
 // token-class material (BR-6: no secret ever surfaces).
 
 import fs from "node:fs";
-import path from "node:path";
-import { userInfo } from "node:os";
-import { readPlatformEnv } from "../platform-env.js";
+import { resolveCodexHome } from "../codex-auth.js";
 
 export interface CodexSeatRow {
   seat: string;
@@ -39,28 +37,6 @@ export interface CodexAuthMetadata {
 }
 
 const SEAT_COLUMN_COUNT = 6;
-
-/** The account's home from the OS account database. Unlike os.homedir() this does not echo an
- *  empty $HOME back, so a HOME="" process still lands under the real home. Empty string when the
- *  OS reports no home at all: resolution then keeps the historical cwd-relative ".codex" rather
- *  than erroring. Mirrors the CLI's resolveCodexHome fallback (the daemon cannot import the CLI). */
-function accountHome(): string {
-  try { return userInfo().homedir ?? ""; } catch { return ""; }
-}
-
-function resolveCodexHome(env: NodeJS.ProcessEnv): { profileDir: string; registryPath: string } {
-  const selectedHome = readPlatformEnv(env, "HOME");
-  const selectedCodexHome = readPlatformEnv(env, "CODEX_HOME");
-  const home = selectedHome || accountHome();
-  const codexHome =
-    selectedCodexHome
-      ? selectedCodexHome
-      : path.join(home, ".codex");
-  return {
-    profileDir: path.join(codexHome, "auth-profiles"),
-    registryPath: path.join(codexHome, "auth-seat-registry.tsv"),
-  };
-}
 
 // Profile NAMES only — the *.json file contents (token-class) are never opened. Mirrors readSeats: a missing
 // folder means none saved; any other error is unreadable (the code only), with `profiles` still [].

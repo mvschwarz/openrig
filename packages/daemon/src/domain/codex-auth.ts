@@ -91,7 +91,7 @@ function isFile(p: string): boolean {
 }
 
 /** Octal permission string (e.g. "600") or null when the path is absent/unstatable. */
-function fileModeOctal(p: string): string | null {
+export function codexAuthFileMode(p: string): string | null {
   const st = lstatSafe(p);
   if (st === null) return null;
   // Keep the existing safety token in the API; on Windows it represents an
@@ -288,7 +288,7 @@ export interface AuthStatusResult {
 /** Report auth-file presence/mode/safety + profile count + login-state. NEVER reads token contents. */
 export function authStatus(paths: CodexAuthPaths, deps: CodexAuthDeps = {}): AuthStatusResult {
   const activeAuthPresent = isFile(paths.activeAuth);
-  const activeAuthMode = activeAuthPresent ? fileModeOctal(paths.activeAuth) : null;
+  const activeAuthMode = activeAuthPresent ? codexAuthFileMode(paths.activeAuth) : null;
   return {
     codexHome: paths.codexHome,
     codexHomePresent: isDir(paths.codexHome),
@@ -319,7 +319,7 @@ export function authValidate(paths: CodexAuthPaths, name: string): AuthValidateR
   if (!isSafeProfileFile(target, paths.profileDir) || !realDirContained(paths.profileDir, paths.codexHome)) {
     return { ok: false, reason: "unsafe_path" };
   }
-  if (fileModeOctal(target) !== "600") return { ok: false, reason: "unsafe_permissions" };
+  if (codexAuthFileMode(target) !== "600") return { ok: false, reason: "unsafe_permissions" };
   let content: string;
   try {
     if (process.platform === "win32") {
@@ -413,7 +413,7 @@ export function authSwitch(paths: CodexAuthPaths, name: string): AuthSwitchResul
   // (isFile() is false for a symlink, so the old isFile-gated check silently missed both cases).
   if (!destReplaceable(paths.activeAuth)) return { ok: false, reason: "unsafe_path" };
   if (isFile(paths.activeAuth)) {
-    const m = fileModeOctal(paths.activeAuth);
+    const m = codexAuthFileMode(paths.activeAuth);
     if (m !== null && m !== "600") return { ok: false, reason: "unsafe_permissions" };
   }
   try {
@@ -778,7 +778,7 @@ export interface SeatsReport {
 
 export function authSeatsReport(paths: CodexAuthPaths): SeatsReport {
   const present = isFile(paths.registryPath);
-  const mode = present ? fileModeOctal(paths.registryPath) : null;
+  const mode = present ? codexAuthFileMode(paths.registryPath) : null;
   let total = 0;
   let known = 0;
   let unknown = 0;

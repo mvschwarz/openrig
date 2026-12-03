@@ -1,3 +1,4 @@
+import { readPlatformEnv } from "../domain/platform-env.js";
 // One native OMP launch, shared by the runtime adapter (fresh, resume and fork) and the legacy resume adapter.
 
 import { randomUUID } from "node:crypto";
@@ -7,7 +8,7 @@ import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js
 import type { OmpSeatLocation } from "../domain/omp-seat-location.js";
 import { observeOmpApprovalMode, type AppliedLaunchObservation } from "../domain/permission-drift.js";
 import {
-  OMP_LAUNCH_CONFIG, buildOmpLaunchCommand, buildPendingOmpSeatState, ompSeatPaths,
+  OMP_LAUNCH_CONFIG, buildOmpLaunchCommand, buildWindowsOmpLaunch, buildPendingOmpSeatState, ompSeatPaths,
   parseOmpSeatState, type OmpSeatPaths, type OmpSeatState,
 } from "./omp-seat-protocol.js";
 
@@ -167,7 +168,7 @@ export class OmpSeatLauncher {
       // Not on the daemon's launch PATH: leave it to the pane's.
     }
     const selection = this.readPluginSelection(sessionName);
-    const bare = buildOmpLaunchCommand({
+    const launch = {
       ompCommand,
       paths,
       seatSkillsRoot: request.seatSkillsRoot,
@@ -182,19 +183,23 @@ export class OmpSeatLauncher {
       forkRef: request.forkRef,
       contextSidecarPath: this.deps.contextSidecarPath?.(this.location(sessionName).canonicalSession),
       nodeExecutable: this.deps.nodeExecutable,
-    });
+    } as const;
     // The seat launch environment puts the seat's identity and the paired `rig` in front; without it the pane's own
     // environment, which the node launcher already set, is what the command forwards.
     let command: string;
     try {
+      const native = this.tmux.isNativeWindows;
+      const bare = native ? "" : buildOmpLaunchCommand(launch);
       command = this.deps.seatLaunchEnvironment
         ? await this.deps.seatLaunchEnvironment.command(sessionName, bare, {
           nodeId: request.nodeId, generation: request.generation, runtime: "omp-tui", launchWrapper: request.launchWrapper,
-        }) : bare;
+          ...(native ? { nativeOmp: launch } : {}),
+        }) : native ? buildWindowsOmpLaunch(launch, readPlatformEnv(process.env, "PATH") ?? "",
+          readPlatformEnv(process.env, "PATHEXT"), {}) : bare;
     } catch {
       return { ok: false, reason: "send_failed", message: "OMP launch environment unavailable; no agent started." };
     }
-    // Always staged: /bin/sh runs it from a private script, whatever shell the pane has, and exec replaces that sh.
+    // The terminal backend stages the command in its native script format.
     const wanted = request.sessionFile ?? request.forkRef;
     const priorPane = wanted ? await this.tmux.capturePaneContent(sessionName, 40).catch(() => null) : null;
     if (request.beforeNativeDispatch && !request.beforeNativeDispatch()) {

@@ -1,3 +1,4 @@
+import { readPlatformEnv } from "./lib/codex-auth.js";
 import { execFile } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -100,7 +101,7 @@ export const defaultWakeRunner: WakeRunner = (cmd, args, opts) =>
 /** Default file locator for the size advisory: scan <Claude home>/projects/<cwd>/<token>.jsonl, where the Claude home is
  *  CLAUDE_CONFIG_DIR when this shell sets it, as it is for the wake's own `claude`, else ~/.claude. */
 export function defaultWakeFileLocator(token: string): { path: string; sizeBytes: number } | null {
-  const root = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
+  const root = join(readPlatformEnv(process.env, "CLAUDE_CONFIG_DIR") || join(homedir(), ".claude"), "projects");
   if (!existsSync(root)) return null;
   try {
     for (const d of readdirSync(root, { withFileTypes: true })) {

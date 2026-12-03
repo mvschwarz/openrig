@@ -3180,10 +3180,11 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   // the pane's. Unwrapped Pi found on neither stays bare "pi".
   const launchPath = process.env[PI_RUNNER_LAUNCH_PATH_ENV];
   const lookupEnv = launchPath
-    ? { ...process.env, PATH: [launchPath, process.env.PATH].filter(Boolean).join(nodePath.delimiter) } : process.env;
+    ? { ...process.env, PATH: [launchPath, readPlatformEnv(process.env, "PATH")].filter(Boolean).join(nodePath.delimiter) } : process.env;
+  const nativePi = !args.command && runtime === "pi" && process.platform === "win32";
   const mustResolve = Boolean(args.command || runtime === "omp" || args.launchWrapper?.length);
   let command: string = args.command ?? runtime;
-  if (mustResolve || launchPath) {
+  if (!nativePi && (mustResolve || launchPath)) {
     const resolved = resolveRuntimeExecutable(command, lookupEnv, undefined, process.platform, args.cwd);
     if (resolved.ok) command = resolved.path;
     else if (mustResolve) {
@@ -3223,9 +3224,9 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   const launchCredentialEvidence = args.openRouterCharge === true && runtime === "pi" ? credentialEvidence() : undefined;
 
   let prefix: string[] = [];
-  if (!args.command && runtime === "pi" && process.platform === "win32") {
+  if (nativePi) {
     try {
-      const resolved = resolveWindowsPiCommand(readPlatformEnv(process.env, "PATH") ?? "", process.execPath, args.cwd, readPlatformEnv(process.env, "PATHEXT"));
+      const resolved = resolveWindowsPiCommand(readPlatformEnv(lookupEnv, "PATH") ?? "", process.execPath, args.cwd, readPlatformEnv(process.env, "PATHEXT"));
       command = resolved.command;
       prefix = resolved.prefix;
     } catch {

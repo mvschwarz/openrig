@@ -70,7 +70,7 @@ function runShell(script: string) {
   return execFileSync(shell, shellArgs, { encoding: "utf8", windowsHide: true });
 }
 function settings(command: string) {
-  const args = runShell(`claude() { printf '%s\\0' "$@"; }; ${command}`).split("\0");
+  const args = argvOf(command);
   expect(args.filter(x => x === "--settings")).toHaveLength(1);
   return JSON.parse(args[args.indexOf("--settings") + 1]!);
 }
@@ -126,7 +126,7 @@ it.each([false, true])("legacy resume, explicit mode=%s: command keeps the exact
 it("keeps native deny/ask and hook settings while adding only this seat's restore reads", async () => {
   const { withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
   const f = fixture();
-  const original = { permissions: { allow: ["Read(./**)"], deny: [`Read(/${f.marker})`], ask: ["Read(//tmp/**)"] }, hooks: { PreToolUse: [] }, idleCompaction: false };
+  const original = { permissions: { allow: ["Read(./**)"], deny: [`Read(/${portablePath(f.marker)})`], ask: ["Read(//tmp/**)"] }, hooks: { PreToolUse: [] }, idleCompaction: false };
   const args = ["--settings", JSON.stringify(original)];
   const context = { openrigHome: f.home, session: "owner@rig", cwd: f.cwd, nativeSessionId: CHILD };
   const once = withManagedRestoreReads(args, context);
@@ -428,7 +428,7 @@ it("grants reads of packaged Markdown specs, including the role a restore map na
 
 /** The arguments a launch command passes to `claude`, in order. */
 function argvOf(command: string): string[] {
-  return execFileSync("/bin/sh", ["-c", `claude() { printf '%s\\0' "$@"; }; ${command}`], { encoding: "utf8" }).split("\0").slice(0, -1);
+  return runShell(`claude() { printf '%s\\0' "$@"; }; ${command}`).split("\0").slice(0, -1);
 }
 
 // A continuation keeps the running Claude's own arguments, so its captured --settings can predate a grant: a seat whose
@@ -446,7 +446,7 @@ it.each([
   const claudePermissions = rules ? { allow: ["Bash(git status:*)"], deny: [] } : undefined;
   const continuation = { args: [...captured, "--model", "opus"], warnings: [] };
   const expected = [`Read(/${spellings(workspaceRoot)[0]}/SPEC.md)`, `Read(/${spellings(topologyRoot)[0]}/rigs/rig/seats/owner/LEARNED.md)`,
-    `Read(/${f.marker})`, ...bundledSpecReads];
+    `Read(/${portablePath(f.marker)})`, ...bundledSpecReads];
   const granted = (argv: string[]) => {
     const at = argv.indexOf("--allowedTools"), end = argv.indexOf("--resume");
     expect(at, argv.join(" ")).toBeGreaterThan(-1);
