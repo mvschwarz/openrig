@@ -406,6 +406,15 @@ describe("rig exec", () => {
 
   it("a session the adapter says doesn't exist reads missing, and no fresh session is started", async () => {
     const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_MISSING: "codex" });
+    const runId = startedId((await rig(h, ["run", "qitem-task", "--harness", "codex", "--load-session", "sess-gone"])).out)!;
+    const run = await ended(h, runId);
+    expect(run.outcome).toBe("missing");
+    expect(run.summary).toContain("session sess-gone doesn't exist for this agent (session/load returned -32603 Internal error");
+    expect(readFileSync(run.transcript, "utf8")).not.toContain("session/new");
+  }, 40_000);
+
+  it("reports a missing recorded session on --from-run without creating a fresh session", async () => {
+    const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_MISSING: "codex" });
     const source = "exec-20261106000000-12345678";
     record(h, source, {
       state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "sess-gone", harness: "codex",
@@ -430,9 +439,51 @@ describe("rig exec", () => {
     expect(resumed.code).toBe(0);
     const runs: ExecRun[] = JSON.parse((await rig(h, ["history", "--json"])).out);
     expect(runs.map((run) => run.runId)).toEqual([startedId(resumed.out), firstId]);
-    expect(runs[0]).toMatchObject({ resumedFrom: firstId, loadSession: first.sessionId, sessionId: first.sessionId, outcome: "completed" });
+    expect(runs[0]).toMatchObject({ resumedFrom: firstId, loadSession: first.sessionId, sessionId: first.sessionId, outcome: "completed", native: "unknown" });
+    expect(runs[0]?.adapterVersion).toBeUndefined();
     expect(readFileSync(runs[0]!.transcript, "utf8")).not.toContain("session/new");
     expect(runs[1]).toEqual(first);
+  }, 40_000);
+
+  it("lists the named rig from a plain terminal", async () => {
+    const h = setup();
+    delete h.env.OPENRIG_SESSION_NAME;
+    delete h.env.RIGGED_SESSION_NAME;
+    const local = "exec-20261106000000-12345678";
+    record(h, local, {});
+    record(h, "exec-20261106000000-87654321", { self: "builder@elsewhere" });
+    record(h, "acp-20261106000000-12345678", {});
+    const missing = await rig(h, ["history"]);
+    expect(missing.code).toBe(1);
+    expect(missing.out).toContain("rig exec history --rig <name>");
+    const result = await rig(h, ["history", "--rig", "studio", "--json"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out).map((run: ExecRun) => run.runId)).toEqual([local]);
+  });
+
+  it.each([
+    { qitemId: "qitem-other" },
+    { self: "builder@elsewhere" },
+    { state: "started", endedAt: undefined },
+  ] satisfies Partial<ExecRun>[])("refuses a source run outside the permitted scope: %j", async (fields) => {
+    const h = setup();
+    const source = "exec-20261106000000-12345678";
+    record(h, source, { state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "known", ...fields });
+    const result = await rig(h, ["run", "qitem-task", "--from-run", source]);
+    expect(result.code).toBe(1);
+    expect(runIds(h)).toEqual([source]);
+  });
+
+  it("resumes under the current owner after the row changes seats within the rig", async () => {
+    const h = setup("scenario:reply PONG", { FAKE_ACP_LOAD: "1", FAKE_ACP_EXISTING_SESSION: "prior-session" });
+    const source = "exec-20261106000000-12345678";
+    record(h, source, {
+      self: "previous-owner@studio", state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "prior-session",
+      harness: "codex", agent: [join(h.home, "node_modules", ".bin", "codex-acp")],
+    });
+    const result = await rig(h, ["run", "qitem-task", "--from-run", source, "--wait"]);
+    expect(result.code).toBe(0);
+    expect(await ended(h, startedId(result.out)!)).toMatchObject({ self: SEAT, resumedFrom: source, sessionId: "prior-session", outcome: "completed" });
   }, 40_000);
 
   it("does not claim another turn when the source run has no native session", async () => {

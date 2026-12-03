@@ -539,7 +539,7 @@ Guide: rig context get reference/acp-agents.md`)
       const run: ExecRun = {
         runId, qitemId, harness: harness?.name ?? "acp", agent: invocation, cwd, self: seat,
         permissionsTo: opts.permissionsTo, loadSession, resumedFrom: source?.runId, pollMs: Math.max(1, Number(opts.pollSeconds) || 2) * 1000,
-        adapterVersion: source?.adapterVersion ?? resolved?.adapterVersion, native: source?.native ?? resolved?.native ?? "unknown", state: "requested", pid: process.pid,
+        adapterVersion: resolved?.adapterVersion, native: resolved?.native ?? "unknown", state: "requested", pid: process.pid,
         processStart: processStart(process.pid), requestedAt: now(),
         transcript: join(runsDir(), `${runId}.jsonl`), connectorLog: join(runsDir(), `${runId}.connector.log`),
       };
@@ -585,12 +585,13 @@ Guide: rig context get reference/acp-agents.md`)
   cmd
     .command("history")
     .description("List rig exec runs in the current rig, newest first")
+    .option("--rig <name>", "Rig whose local runs to list (defaults to the current seat's rig)")
     .option("--json", "JSON output")
-    .action((opts: { json?: boolean }) => {
+    .action((opts: { rig?: string; json?: boolean }) => {
       const seat = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME");
-      const rig = seat && sessionRigOf(seat);
+      const rig = opts.rig ?? (seat && sessionRigOf(seat));
       if (!rig) {
-        console.error("Run rig exec history from a seat in the rig you want to inspect.");
+        console.error("No current rig. Use rig exec history --rig <name> outside a managed seat.");
         process.exitCode = 1;
         return;
       }

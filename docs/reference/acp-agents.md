@@ -177,7 +177,8 @@ rig exec cancel <runId>
 - **Permissions:** the agent keeps its own mode, and `rig exec` adds no policy; your environment passes through.
   `rig exec harnesses` lists what each harness reads.
 
-`rig exec history` reads the local run registry from a seat in the rig. To resume, use the ID of a finished
+`rig exec history` reads all local exec records for the current seat's rig. From an ordinary terminal,
+use `rig exec history --rig <name>`. To resume, use the ID of a finished
 run on the same row with a recorded session. `--from-run` reuses its agent and working directory, and the
 new run records which run it resumed. The current row owner still starts the turn under the usual claim.
 Older records without a session ID remain in the history.
