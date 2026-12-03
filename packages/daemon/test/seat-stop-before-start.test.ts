@@ -375,5 +375,9 @@ describe("a stop recorded before a seat's first start", () => {
     const fresh = buildRestorePlanPreview(rig, null, [], ["dev.b"], Date.now(), {}, undefined, undefined, undefined, held)
       .nodes.find((node) => node.logicalId === "dev.b")!;
     expect(fresh.intendedAction).toBe("fresh-primed");
+    // A seat the pool also drained reads as the pool's: pool wording first.
+    const pooled = buildRestorePlanPreview(rig, null, [], undefined, Date.now(), {}, undefined, undefined,
+      { drainedByLogicalId: new Map([["dev.b", "x"]]), warnings: [] }, held).nodes.find((node) => node.logicalId === "dev.b")!;
+    expect(pooled).toMatchObject({ intendedAction: "kept-down", reason: "drained pool agent, not started" });
   });
 });
