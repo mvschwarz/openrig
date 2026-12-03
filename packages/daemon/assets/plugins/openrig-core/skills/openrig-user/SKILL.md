@@ -1062,7 +1062,9 @@ instead of improvising. Moving a seat to another home is a different change (`--
 successor there with a handover). A Claude seat moves differently; see the next section.
 
 1. **Save each login once, in that home:** `CODEX_HOME=<home> codex login` (the person signs in), then
-   `CODEX_HOME=<home> rig auth save <name>`. `rig auth list --codex-home <home>` lists them.
+   `rig auth save <name> --codex-home <home>`. `rig auth list --codex-home <home>` lists them. On another machine, sign in
+   there, then save from here with `--host <its SSH entry> --codex-home <home>`: the login stays on that machine. A save
+   replaces a profile of the same name and says so (`replaced_profile`).
 2. **Check:** `rig provider precheck --seat <seat> --to-account <name>` shows the home, what the seat is doing, and every
    peer on that home. A refusal says what's missing, and nothing changes.
 3. **Move:** `rig provider switch --seat <seat> --to-account <name>`. It saves the home's current login as

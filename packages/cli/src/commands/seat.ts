@@ -39,6 +39,9 @@ interface SeatStatusResponse {
   /** Slice 16: an open runtime switch, or one recovery stopped short of finishing. */
   runtimeSwitch?: { id: string; phase: string; from: string; to: string; committed: boolean; startedAt: string; attention: string | null; outcome: string | null };
   compaction?: { stage: string; detail: string };
+  /** #4219: compactions the runtime reported, by occupant; unknown for a runtime with no confirmed signal. */
+  observed_compactions?: ({ status: "unknown"; reason: string } | { status: "known"; reader: string; lowerBound?: string;
+    occupants: Array<{ occupantGeneration: string | null; current?: boolean; count: number; unresolvedCount?: number; foreignCount?: number }> }) & { managedAttemptContext?: { stage: string; detail: string } };
   /** #4003: launched by OpenRig, or adopted (claimed); absent from older daemons. */
   origin?: "launched" | "claimed" | null;
   current_occupant: string | null;
@@ -380,6 +383,18 @@ function printHuman(status: SeatStatusResponse): void {
     if (rules?.size_cut) console.log("  Suggested-rule evidence is incomplete because of size bounds.");
   }
   if (status.compaction) console.log(`Managed compaction (${status.compaction.stage}): ${status.compaction.detail}`);
+  const observed = status.observed_compactions;
+  if (observed?.status === "known") {
+    type Part = { count: number; unresolvedCount?: number; foreignCount?: number };
+    // The definite count first; the reports that could not be confirmed are named beside it, never added to it.
+    const part = (o: Part) => `${o.count === 0 ? "none" : o.count}${o.unresolvedCount ? `, ${o.unresolvedCount} unresolved` : ""}${o.foreignCount ? `, ${o.foreignCount} foreign` : ""}`;
+    const current = observed.occupants.find((o) => o.current), earlier = observed.occupants.filter((o) => !o.current && o.occupantGeneration !== null), unknownOccupant = observed.occupants.find((o) => !o.current && o.occupantGeneration === null);
+    console.log(`Observed compactions: current occupant ${current ? part(current) : "unknown"}`
+      + `${earlier.length ? `; earlier: ${earlier.map((o) => `${part(o)} (occupant ${o.occupantGeneration})`).join(", ")}` : ""}`
+      + `${observed.lowerBound ? ` (lower bound: ${observed.lowerBound})` : ""}; details in --json`);
+    if (unknownOccupant) console.log(`  unknown occupant: ${part(unknownOccupant)}`);
+  } else if (observed) console.log(`Observed compactions: unknown (${observed.reason})`);
+  if (observed?.managedAttemptContext) console.log(`  Managed attempt (${observed.managedAttemptContext.stage}, not counted above): ${observed.managedAttemptContext.detail}`);
   if (status.refocus) console.log(`Refocus: ${status.refocus.detail}`);
   const reason = sessionReason(status.session_reason);
   if (reason) console.log(`Reason: ${reason}`);
@@ -619,7 +634,7 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
     .option("--snapshot-id <id>", "Validate a reference returned by this list")
     .option("--history-session-id <id>", "Validate a reference returned by this list")
     .option("--json", "Print the daemon response as JSON")
-    .description("List or validate captured histories eligible for a resume attempt (read-only)")
+    .description("List captured resume choices and recorded OMP sessions, or validate a captured choice (read-only)")
     .action(async (opts: { rig: string; nodeId: string; snapshotId?: string; historySessionId?: string; json?: boolean }) => {
       if (!!opts.snapshotId !== !!opts.historySessionId) {
         console.error("Supply both --snapshot-id and --history-session-id to validate a history.");
@@ -635,10 +650,11 @@ export function seatCommand(depsOverride?: SeatDeps & { readStdin?: () => Promis
         : await client.get<Record<string, unknown>>(path, { headers: terminalAuthHeaders() });
       if (opts.json || response.status >= 400) console.log(JSON.stringify(response.data, null, 2));
       else {
-        const body = response.data as { snapshotId?: string; history?: { historySessionId: string; resumeType: string; tokenState: string }; histories?: Array<{ historySessionId: string; resumeType: string; tokenState: string }> };
+        const body = response.data as { snapshotId?: string | null; history?: { historySessionId: string; resumeType: string; tokenState: string }; histories?: Array<{ historySessionId: string; resumeType: string; tokenState: string }>; recordedHistories?: Array<{ historySessionId: string; resumeType: string }> };
         console.log(`Current snapshot: ${body.snapshotId ?? "none"}`);
         for (const item of body.history ? [body.history] : body.histories ?? []) console.log(`${item.historySessionId}  ${item.resumeType}  token: ${item.tokenState}`);
         if (!body.history && !body.histories?.length) console.log("No eligible captured histories.");
+        for (const item of body.recordedHistories ?? []) console.log(`${item.historySessionId}  ${item.resumeType}  recorded session (inspection only)`);
       }
       if (response.status >= 400) process.exitCode = response.status >= 500 ? 2 : 1;
     });
@@ -966,7 +982,7 @@ identity remains unverified; a version number alone cannot clear it.
   // Thin CLI over the daemon's SeatLifecycleService; refusals print message +
   // guidance + match list exactly as the daemon named them.
   const runLifecycleVerb = async (
-    path: "set-terminal-policy" | "set-model" | "set-startup-text" | "set-cwd" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
+    path: "set-terminal-policy" | "set-model" | "set-startup-text" | "set-cwd" | "set-launch-wrapper" | "record-runtime-home" | "set-effort" | "set-statusline-throttle" | "set-permissions" | "set-permissions-to" | "launch" | "launch-plan" | "continue" | "stop" | "clean" | "restart" | "restart-plan" | "restart-verify",
     seat: string,
     body: Record<string, unknown>,
     opts: { json?: boolean },
@@ -1052,7 +1068,7 @@ identity remains unverified; a version number alone cannot clear it.
       return;
     }
     if (restartFailed) process.exitCode = 1;
-    if (path === "launch" || path === "launch-plan" || path === "continue" || path === "restart" || path === "restart-plan" || path === "set-cwd") {
+    if (path === "launch" || path === "launch-plan" || path === "continue" || path === "restart" || path === "restart-plan" || path === "set-cwd" || path === "set-launch-wrapper") {
       for (const warning of (res.data["warnings"] as string[] | undefined) ?? []) console.warn(`Warning: ${warning}`);
     }
     if (res.status >= 400) {
@@ -1160,7 +1176,7 @@ identity remains unverified; a version number alone cannot clear it.
   cmd
     .command("set-effort")
     .argument("<seat>", "Canonical session name or logical seat ref")
-    .option("--effort <level>", "The runtime's own effort level (for example low, medium, high; Pi also accepts off, minimal, xhigh, max)")
+    .option("--effort <level>", "The runtime's own effort level (for example low, medium, high; Pi and OMP also accept off, minimal, xhigh, max)")
     .option("--clear", "Remove this seat's explicit choice and go back to its authored or default effort")
     .requiredOption("--reason <text>", "Audit reason recorded on the node.effort_changed event")
     .option("--operator <address>", "Operator recorded on the audit event")
@@ -1170,7 +1186,7 @@ identity remains unverified; a version number alone cannot clear it.
 Only this seat changes; its peers, model and account don't. The running process
 keeps its current effort until the seat's next managed continuation. Whether the
 native session then uses the level is a separate fact this command can't see.
-Works on Claude Code, Codex and Pi seats; Pi gets it as --thinking <level>. Levels
+Works on Claude Code, Codex, Pi and OMP seats; Pi and OMP get --thinking <level>. Levels
 are the runtime's own and are not translated; an unfamiliar one is saved with a warning.
 Examples:
   rig seat set-effort dev-impl@my-rig --effort high --reason "long refactor"
@@ -1579,7 +1595,7 @@ resume/successor launch reads it at call time. Examples:
   cmd
     .command("set-runtime")
     .argument("<seat>", "Canonical session name or logical seat ref")
-    .option("--runtime <runtime>", "codex, claude-code, pi, or an installed community harness (rig community-harness list)")
+    .option("--runtime <runtime>", "codex, claude-code, pi, omp, omp-tui, or an installed community harness (rig community-harness list)")
     .option("--reason <text>", "Why the seat moves; recorded with the switch")
     .option("--model <id>", "Target model; otherwise the seat's agent spec for the target, else the target's default")
     .option("--effort <level>", "Target effort, the target runtime's own level (not translated)")
@@ -1595,7 +1611,7 @@ resume/successor launch reads it at call time. Examples:
     .option("--note <text>", "With --confirm: what you'll do first")
     .option("--recover", "Finish an interrupted switch from its record")
     .option("--json", "JSON output for agents")
-    .description("Move a live Codex, Claude Code, Pi or community-harness seat to another runtime, successor first")
+    .description("Move a live Codex, Claude Code, Pi, OMP or community-harness seat to another runtime, successor first")
     .addHelpText("after", `
 The seat keeps its address, connections, queue rows and claims. Its successor
 starts on the target runtime beside the current occupant, reads a handover, and
@@ -1609,7 +1625,7 @@ later converge reports a deferred change_runtime); the source runtime's model,
 effort, Codex profile and native permission choice are cleared, not mapped; two
 processes run until cutover; messages sent to the seat during the switch are
 held, not typed, and need sending again afterwards.
-Codex, Claude Code, Pi and installed community-harness seats, single-pane seats only. --dry-run lists the details.
+Codex, Claude Code, Pi, OMP RPC (omp), the native OMP UI (omp-tui) and installed community-harness seats, single-pane seats only. --dry-run lists the details.
 A seat that has never started has no pane to switch: declare the other runtime for it in its rig spec and bring the team
 up again from that spec. That's a new generation of the seat, without this seat's edges, settings or queued work.
 --clear-account-home returns to configured member/rig/daemon/native selection; it does not restore historical credentials.
@@ -1754,6 +1770,50 @@ A seat can switch itself (its CLI may end when it retires; the daemon finishes).
       }
       for (const warning of (data["warnings"] as string[] | undefined) ?? []) console.warn(`Warning: ${warning}`);
       if (data["recoveryPending"] === true) process.exitCode = 1;
+    });
+
+  cmd
+    .command("set-launch-wrapper")
+    .argument("<seat>", "Canonical session name or logical seat ref")
+    .option("--argv-file <path>", "JSON array of wrapper argument strings")
+    .option("--clear", "Remove the seat's stored launch wrapper")
+    .requiredOption("--reason <text>", "Audit reason for the future launch wrapper")
+    .option("--operator <address>", "Operator recorded on the audit event when no session identity is present")
+    .option("--json", "JSON output for agents")
+    .description("Save or clear an existing seat's wrapper for its next launch or handover")
+    .addHelpText("after", `
+Saves only this seat's launch wrapper and an audit event. The running process is
+untouched; the saved wrapper is used on the next launch, resume, restore or runtime switch.
+Choose exactly one of --argv-file <path> or --clear. The file contains a JSON array
+of strings, such as ["/usr/local/bin/wrapper", "--flag"]. Its first argument must
+be an absolute executable path or a bare command on the daemon PATH. An empty
+array or --clear removes the stored wrapper, so later launches use no wrapper.
+Do not put credentials in the arguments: they are stored and recorded in the audit event.
+
+Example:
+  rig seat set-launch-wrapper dev@project --argv-file wrapper.json --reason "select launch environment"`)
+    .action(async (seat: string, opts: { argvFile?: string; clear?: boolean; reason: string; operator?: string; json?: boolean }) => {
+      if (Number(opts.argvFile !== undefined) + Number(opts.clear === true) !== 1) {
+        console.error("Choose exactly one of --argv-file <path> or --clear.");
+        process.exitCode = 1;
+        return;
+      }
+      let wrapper: unknown;
+      if (opts.argvFile !== undefined) {
+        try {
+          wrapper = JSON.parse(readFileSync(opts.argvFile, "utf8"));
+          if (!Array.isArray(wrapper) || !wrapper.every(arg => typeof arg === "string")) throw new Error("Expected an array of strings.");
+        } catch {
+          console.error(`Cannot read a JSON array of argument strings from ${opts.argvFile}.`);
+          process.exitCode = 1;
+          return;
+        }
+      }
+      const choice = opts.clear ? { clear: true } : { wrapper };
+      await runLifecycleVerb("set-launch-wrapper", seat, { ...choice, reason: opts.reason, operator: opts.operator }, opts, data => {
+        console.log(`Launch wrapper ${data["changed"] === false ? "unchanged" : data["to"] === null ? "cleared and audited" : "recorded and audited"}.`);
+        console.log("The next fresh launch or rebuild handover uses the saved wrapper. The running process is untouched.");
+      });
     });
 
   cmd

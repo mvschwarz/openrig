@@ -7,7 +7,7 @@ import { Hono } from "hono";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { ANSWER_NOT_RETURNED_PREFIX, QueueRepository } from "../src/domain/queue-repository.js";
+import { ANSWER_NOT_RETURNED_PREFIX, QueueRepository, UNPLACED_REPLY_KEPT_PREFIX } from "../src/domain/queue-repository.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
@@ -251,5 +251,63 @@ describe("a person's answer to an ask whose source names an unknown rig", () => 
     expect(f.repo.getById(qitemId)?.state).toBe("done");
     expect(f.rowsTo(NEAR)).toBe(1);
     expect(f.repo.listTransitions(qitemId).some((t) => (t.transitionNote ?? "").includes("references an unknown rig"))).toBe(false);
+  });
+});
+
+// #3556: words no question can take go back to the asker unplaced. When the asker's rig isn't known here, they're kept on
+// the ask instead: once, with who sent them and the ask's context, never as its answer.
+describe("unplaced words on an ask whose source names an unknown rig", () => {
+  const two = [
+    { id: "ship", question: "Ship it?", options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] },
+    { id: "when", question: "When?", options: [{ id: "today", label: "Today" }, { id: "monday", label: "Monday" }] },
+  ];
+  const keptNotes = (repo: QueueRepository, qitemId: string) =>
+    repo.listTransitions(qitemId).map((t) => t.transitionNote ?? "").filter((note) => note.startsWith(UNPLACED_REPLY_KEPT_PREFIX));
+
+  it("keeps words for an unknown question on the ask once, says so, and holds back no later answer", async () => {
+    const f = fixture();
+    const qitemId = await f.ask(FAR, two);
+    const res = await f.answer({ qitemId, questionId: "budget", decision: "Ten thousand" });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ createdQitemId: null, answer: { outcome: "recorded", unplaced: true, kept: true,
+      message: expect.stringContaining("weren't delivered; they're kept on") } });
+    expect(f.rowsTo(FAR)).toBe(0);
+    expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending" });
+    expect(f.repo.getById(qitemId)?.humanAnswers ?? {}).toEqual({});
+    expect(f.repo.keptAnswer(qitemId)).toBeNull();
+    const [note] = keptNotes(f.repo, qitemId);
+    expect(note).toContain(`${FAR} references an unknown rig`);
+    expect(note).toContain("Selected question: budget.");
+    expect(note).toContain("Open questions: ship: Ship it?; when: When?");
+    expect(note?.endsWith("\n\nTen thousand")).toBe(true);
+    expect(note).toMatch(/\nfrom: \S+\n/);
+
+    // An identical retry keeps nothing twice; a different second message is kept too.
+    expect((await f.answer({ qitemId, questionId: "budget", decision: "Ten thousand" })).status).toBe(200);
+    expect(keptNotes(f.repo, qitemId)).toHaveLength(1);
+    expect((await f.answer({ qitemId, questionId: "budget", decision: "Make that twelve" })).status).toBe(200);
+    const notes = keptNotes(f.repo, qitemId);
+    expect(notes).toHaveLength(2);
+    expect(notes[1]?.endsWith("\n\nMake that twelve")).toBe(true);
+
+    // The kept words aren't an answer: the person can still answer the questions.
+    expect((await f.answer({ qitemId, questionId: "ship", optionId: "yes" })).status).toBe(200);
+    expect(f.repo.getById(qitemId)?.humanAnswers).toEqual({ ship: "yes" });
+  });
+
+  it("keeps different words for a question of a complete set on the ask, leaving the set as it was", async () => {
+    const f = fixture();
+    const qitemId = await f.ask(FAR, two);
+    f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "ship", optionId: "yes" });
+    f.repo.recordHumanAnswer({ qitemId, actorSession: PERSON, questionId: "when", optionId: "today" });
+    const res = await f.answer({ qitemId, questionId: "when", decision: "Actually Monday" });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ answer: { unplaced: true, kept: true } });
+    expect(f.repo.getById(qitemId)).toMatchObject({ state: "pending", humanAnswers: { ship: "yes", when: "today" } });
+    expect(f.repo.keptAnswer(qitemId)).toBeNull();
+    expect(keptNotes(f.repo, qitemId)).toHaveLength(1);
+    expect(keptNotes(f.repo, qitemId)[0]?.endsWith("\n\nActually Monday")).toBe(true);
+    expect((await f.answer({ qitemId, questionId: "when", decision: "Actually Monday" })).status).toBe(200);
+    expect(keptNotes(f.repo, qitemId)).toHaveLength(1);
   });
 });

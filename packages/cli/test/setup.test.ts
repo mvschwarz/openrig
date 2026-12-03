@@ -382,7 +382,12 @@ describe("rig setup", () => {
     expect.soft(pluginIdx).toBeGreaterThan(waitIdx);
     expect.soft(out.indexOf("offer this app's openrig plugin")).toBe(-1);
     expect.soft(out).not.toMatch(/plugin offer is the exception/);
-    expect.soft(installingAgentReminderLines().join(" ")).toMatch(/after step 5's handover and wait, offer the plugin/);
+    // The closing reminder names the offer's own point, not the crowded moment right after the handover.
+    expect(installingAgentReminderLines().join(" ")).toContain("Then offer the plugin alone, unless this app has it: once the person's "
+      + "answers to the operator's first questions are relayed, other open questions first, or, if it asks none, once the wait is running.");
+    expect(installingAgentReminderLines().join(" ")).not.toMatch(/after step 5's handover and wait, offer the plugin/);
+    // An agent may read only setup's tail, so the reminder carries step 5's handover command, not only its number.
+    expect(installingAgentReminderLines().join(" ")).toContain("rig queue create --destination <it> --return-route auto");
   });
 
   it("ends on the installing agent's path, not the manual one, since an agent can read only setup's end (0.7.26 re-walk)", () => {
@@ -390,8 +395,9 @@ describe("rig setup", () => {
     const out = lines.join("\n");
     // A C4 leg's agent ran `rig setup | tail -40`, followed the manual path's rig send, and lost the return route.
     expect(out).toMatch(/Manual path \(without the operator\)[^\n]*no return route/);
-    expect(lines.slice(-2).join(" ")).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
-    expect(lines.slice(-2).join(" ")).toContain("read its SKILL.md with your file-read tool");
+    const reminder = lines.slice(-installingAgentReminderLines().length).join(" ");
+    expect(reminder).toContain("Installing agent: steps 1-5 above, with the rigs skill, are your path");
+    expect(reminder).toContain("read its SKILL.md with your file-read tool");
     expect(out.indexOf("Installing agent: steps 1-5")).toBeGreaterThan(out.indexOf("rig send dev-build@starter"));
   });
 
@@ -401,7 +407,7 @@ describe("rig setup", () => {
     program.addCommand(setupCommand(makeDeps()));
     const { logs } = await captureLogs(() => program.parseAsync(["node", "rig", "setup", "--dry-run"]));
     const out = logs.join("\n").split("\n");
-    expect(out.filter((l) => l.trim()).slice(-2)).toEqual(installingAgentReminderLines());
+    expect(out.filter((l) => l.trim()).slice(-installingAgentReminderLines().length)).toEqual(installingAgentReminderLines());
     const at = (s: string) => out.findIndex((l) => l.includes(s));
     const reminders = out.flatMap((l, i) => (l.includes("Installing agent: steps 1-5") ? [i] : []));
     expect(reminders).toHaveLength(2);

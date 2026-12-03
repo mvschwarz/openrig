@@ -1,3 +1,4 @@
+import { closeComposedDaemon } from "./helpers/close-composed-daemon.js";
 // #3385: an openrig-core upgrade waits while a Codex seat runs in that Codex home. Codex 0.169.0 checks a plugin hook
 // against the approvals its session started with, and a running session points its hooks at a newly installed version,
 // so `codex plugin add` under it turns its refocus and compaction hooks off until it restarts.
@@ -23,9 +24,24 @@ const OLDER = "0.0.1";
 
 const roots: string[] = [];
 const processes: ChildProcess[] = [];
+/** Shells started detached, each leading its own process group: ending the group ends what the shell started too. */
+const groups: ChildProcess[] = [];
+function endGroup(child: ChildProcess): void {
+  try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+}
+/** Resolves once the process prints its first line. A spawn error, or its output closing before that, fails the wait
+ *  at once instead of leaving it to the test timeout. */
+function readyLine(child: ChildProcess): Promise<void> {
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.stdout!.once("data", () => resolve());
+    child.stdout!.once("close", () => reject(new Error(`process ${child.pid ?? "(not started)"} closed its output before saying it was running`)));
+  });
+}
 afterEach(() => {
   vi.restoreAllMocks(); vi.unstubAllEnvs();
   for (const child of processes.splice(0)) child.kill("SIGKILL");
+  for (const child of groups.splice(0)) endGroup(child);
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -316,9 +332,9 @@ describe("#3385: a daemon start", () => {
     const home = path.join(root, "home"), codexHome = path.join(root, "codex-home"), bin = path.join(root, "bin"), live = path.join(root, "live");
     for (const dir of [home, codexHome, bin, live]) fs.mkdirSync(dir, { recursive: true });
     const calls = path.join(root, "codex-calls.jsonl");
-    // The daemon's `codex`: records each call. The running seat's `codex` is another file that only stays up.
+    // The daemon's `codex`: records each call. The running seat's `codex` is another file that says it's up and stays up.
     fs.writeFileSync(path.join(bin, "codex"), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nif(process.argv.includes('--help'))console.log('Usage: codex [OPTIONS]\\n  --no-daemon');else if(process.argv.includes('--version'))console.log('codex-cli 0.169.0');\n`, { mode: 0o700 });
-    fs.writeFileSync(path.join(live, "codex"), `#!${process.execPath}\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
+    fs.writeFileSync(path.join(live, "codex"), `#!${process.execPath}\nprocess.stdout.write("ready\\n");\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
     const instance = path.join(root, "instance");
     // The stand-in `codex` comes first; the suite's own PATH follows, so `ps` stays the one the suite chose (hosted macOS
     // runs the suite in a sandbox where the setuid /bin/ps can't start, and puts a nonprivileged copy first on PATH).
@@ -358,12 +374,12 @@ describe("#3385: a daemon start", () => {
     first.db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, ?, '[]', '[]', 'codex')")
       .run("node-1", JSON.stringify([{ category: "plugin", absolutePath: path.join(f.instance, "plugins", "openrig-core") }]));
     first.db.prepare("INSERT INTO bindings (id, node_id, tmux_session) VALUES ('binding-1', 'node-1', 'dev-impl@r')").run();
-    first.db.close();
+    await closeComposedDaemon(first);
     installed(f.codexHome, path.join(f.instance, "plugins"));
 
     // The seat's pane: a shell running the seat's Codex.
-    const pane = spawn("/bin/sh", ["-c", `"${path.join(f.live, "codex")}" --stay; exit 0`], { stdio: "ignore" });
-    processes.push(pane);
+    const pane = spawn("/bin/sh", ["-c", `"${path.join(f.live, "codex")}" --stay; exit 0`], { stdio: "ignore", detached: true });
+    groups.push(pane);
     await waitForChild(pane.pid!);
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const second = await startDaemon(f, () => pane.pid!);
@@ -373,16 +389,16 @@ describe("#3385: a daemon start", () => {
       const waits = log.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("[openrig] codex core plugin deferred: "));
       expect(waits).toHaveLength(1);
       expect(waits[0]).toContain("Codex seats running there: dev-impl@r.");
-    } finally { second.db.close(); }
+    } finally { await closeComposedDaemon(second); }
 
     // The seat's Codex has exited and its pane is back at a shell.
-    pane.kill("SIGKILL");
-    const shell = spawn("/bin/sh", ["-c", "sleep 600"], { stdio: "ignore" });
-    processes.push(shell);
+    endGroup(pane);
+    const shell = spawn("/bin/sh", ["-c", "sleep 600"], { stdio: "ignore", detached: true });
+    groups.push(shell);
     const third = await startDaemon(f, () => shell.pid!);
     try {
       expect(f.codexCalls().filter((args) => args[0] === "plugin").map((args) => args.slice(0, 2))).toEqual([["plugin", "add"]]);
-    } finally { third.db.close(); }
+    } finally { await closeComposedDaemon(third); }
   }, 120_000);
 
   it("a next-launch home change does not release the upgrade under a Codex still running in its original home", async () => {
@@ -399,19 +415,21 @@ describe("#3385: a daemon start", () => {
 
     // The record changes while this process is alive; only its next launch uses the new home.
     const pane = spawn(path.join(f.live, "codex"), ["--stay"], {
-      env: { ...process.env, CODEX_HOME: f.codexHome }, stdio: "ignore",
+      env: { ...process.env, CODEX_HOME: f.codexHome }, stdio: ["ignore", "pipe", "ignore"],
     });
     processes.push(pane);
-    await new Promise<void>((resolve, reject) => { pane.once("spawn", resolve); pane.once("error", reject); });
+    // "spawn" can come before Linux shows the new program's argv and environment in /proc (the exec closes the pipe
+    // Node waits on before it sets them), so read once the program itself has said it's running.
+    await readyLine(pane);
     expect((await readNativeProcessLaunch(pane.pid!))?.env.CODEX_HOME).toBe(f.codexHome);
     first.db.prepare("UPDATE nodes SET env_json = ? WHERE id = 'node-1'").run(JSON.stringify({ CODEX_HOME: nextHome }));
-    first.db.close();
+    await closeComposedDaemon(first);
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const second = await startDaemon(f, () => pane.pid!);
     try {
       expect(f.codexCalls().filter((args) => args[0] === "plugin")).toEqual([]);
       expect(cached(f.codexHome)).toEqual([OLDER]);
       expect(log.mock.calls.some((call) => String(call[0]).includes("Codex seats running there: dev-impl@r."))).toBe(true);
-    } finally { second.db.close(); }
+    } finally { await closeComposedDaemon(second); }
   }, 120_000);
 });

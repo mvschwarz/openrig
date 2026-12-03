@@ -197,7 +197,7 @@ export class CoreAppJob {
   }
   private input(binding: Binding, appId: string, answerId: string): MissionControlActionInput {
     return { verb: "answer", qitemId: binding.requestId, actorSession: binding.actor, identityProvenance: "claimed:v1", expectedRevision: binding.expectedRevision,
-      ...(binding.answer.kind === "option" ? { questionId: binding.questionId, optionId: binding.answer.optionId } : { decision: binding.answer.text }),
+      questionId: binding.questionId, ...(binding.answer.kind === "option" ? { optionId: binding.answer.optionId } : { decision: binding.answer.text }),
       auditNotes: { operationId: `core-app:${appId}:${answerId}`, app: { appId, actorAssurance: "app-attributed", answerId } } };
   }
   private binding(credential: CoreAppCredential, value: unknown): Binding {

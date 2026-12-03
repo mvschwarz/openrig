@@ -319,20 +319,14 @@ describe("Session routes", () => {
   // OPR.0.4.3.28 correction — INVERT fail-closed-on-unknown. A failed tmux liveness probe is
   // NOT positive evidence of a live seat, so the launch route no longer hard-503s; it PROCEEDS
   // to launch and surfaces a non-blocking liveness_probe_unknown warning (verify-no-squat).
-  it("POST .../launch does NOT 503 on tmux-probe-fail — launches with a liveness warning (OPR.0.4.3.28 inversion)", async () => {
-    const tmuxMock = {
-      createSession: vi.fn(async () => true),
-      hasSession: vi.fn(async () => { throw new Error("tmux unavailable"); }),
-      sendKeys: vi.fn(async () => {}),
-      capturePaneContent: vi.fn(async () => ""),
-      getPaneCommand: vi.fn(async () => null),
-      getSessionStatus: vi.fn(async () => null),
-      waitForReady: vi.fn(async () => true),
-      listSessions: vi.fn(async () => []),
-      startPipePane: vi.fn(async () => true),
-      killSession: vi.fn(async () => {}),
-    };
-    const { app, rigRepo, sessionRegistry } = createTestApp(db, { tmux: tmuxMock as any });
+  // The tmux double returns the real adapter's result shapes; only the liveness read is unknown.
+  async function launchWithUnknownLiveness(createSession: () => Promise<unknown>) {
+    const { tmux, listProcesses } = mockNativeRuntime(() => "claude-code");
+    tmux.hasSession = vi.fn(async () => { throw new Error("tmux unavailable"); });
+    tmux.createSession = vi.fn(createSession) as unknown as typeof tmux.createSession;
+    // The harness start after the terminal is the only stand-in: the route's session creation runs for real.
+    const freshLaunch = vi.fn(async () => ({ status: "launched" as const }));
+    const { app, rigRepo, sessionRegistry } = createTestApp(db, { tmux, listProcesses, freshLaunch, freshLaunchAvailable: () => true });
     const podRepo = new PodRepository(db);
     const rig = rigRepo.createRig("probe-fail-rig");
     const pod = podRepo.createPod(rig.id, "dev", "Development");
@@ -341,6 +335,8 @@ describe("Session routes", () => {
       podId: pod.id,
       agentRef: "local:agents/impl",
       profile: "default",
+      // A fresh relaunch: this route threads no runtime adapters into restore, so a resume would stop at awaiting-decision.
+      restorePolicy: "relaunch_fresh",
     });
     // Seed a running session + usable snapshot so launchNodeSubset reaches the probe
     const session = sessionRegistry.registerSession(node.id, "dev-impl@probe-fail-rig");
@@ -358,13 +354,33 @@ describe("Session routes", () => {
     const res = await app.request(`/api/rigs/${rig.id}/nodes/${encodeURIComponent("dev.impl")}/launch`, {
       method: "POST",
     });
-
+    // Always structured JSON, never a plain 500.
+    expect(res.headers.get("content-type") ?? "").toContain("application/json");
+    const body = await res.json();
     // No longer a hard 503 / target_liveness_unknown deny-by-default.
     expect(res.status).not.toBe(503);
-    const body = await res.json();
     expect(body.code).not.toBe("target_liveness_unknown");
     // The liveness uncertainty is surfaced as a non-blocking warning, never a block.
     expect((body.warnings ?? []).some((w: string) => w.includes("liveness_probe_unknown"))).toBe(true);
+    return { res, body, createSession: tmux.createSession, freshLaunch };
+  }
+
+  it("POST .../launch does NOT 503 on tmux-probe-fail — launches with a liveness warning (OPR.0.4.3.28 inversion)", async () => {
+    const { res, body, createSession, freshLaunch } = await launchWithUnknownLiveness(async () => ({ ok: true as const }));
+    expect(createSession).toHaveBeenCalled();
+    expect(freshLaunch).toHaveBeenCalled();
+    expect(res.ok).toBe(true);
+    expect(body.ok).toBe(true);
+    expect(body.launched).toEqual([expect.objectContaining({ logicalId: "dev.impl", status: "fresh-primed" })]);
+  });
+
+  it("POST .../launch on tmux-probe-fail whose session creation fails returns the failure and the liveness warning as JSON", async () => {
+    const { body, createSession, freshLaunch } = await launchWithUnknownLiveness(
+      async () => ({ ok: false as const, code: "session_create_failed", message: "tmux new-session failed" }));
+    expect(createSession).toHaveBeenCalled();
+    expect(freshLaunch).not.toHaveBeenCalled();
+    expect(body.ok).toBe(false);
+    expect(JSON.stringify(body.launched)).toContain("tmux new-session failed");
   });
 
   it("POST .../nodes/launch-subset returns no_usable_snapshot without snapshot", async () => {

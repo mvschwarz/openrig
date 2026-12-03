@@ -26,6 +26,7 @@ import { CODEX_NON_LOGIN_SHELL_OVERRIDE } from "./native-resume-probe.js";
 import { launchDirEnv } from "./seat-launch-environment.js";
 import { readNativeProcessLaunch } from "./native-process-arguments.js";
 import { shellWords } from "../adapters/shell-quote.js";
+import { codexCredentialStore } from "./codex-auth.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1292,18 +1293,7 @@ export function defaultInPlaceRestartIo(): InPlaceRestartIo {
     async readThreadEvidence(pid, startedAt, codexHome) {
       return new CodexThreadIdResolver({ codexHome }).resolveWithReadability(pid, startedAt);
     },
-    readCredentialStore(codexHome) {
-      let text: string;
-      try { text = fs.readFileSync(nodePath.join(codexHome, "config.toml"), "utf8"); } catch (error) {
-        return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
-      }
-      for (const line of text.split("\n")) {
-        if (/^\s*\[/.test(line)) break; // top-level keys only
-        const match = line.match(/^\s*cli_auth_credentials_store\s*=\s*["']([^"']*)["']/);
-        if (match) return match[1]!;
-      }
-      return null;
-    },
+    readCredentialStore: codexCredentialStore,
     statAuthFile(codexHome) {
       try { return { mtimeMs: fs.statSync(nodePath.join(codexHome, "auth.json")).mtimeMs }; } catch { return null; }
     },

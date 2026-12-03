@@ -23,7 +23,8 @@ import { accountRefUses, ProviderAccountRefsRepository, readAccountRefInput, typ
 import type { PlanCheck } from "../domain/provider/assignment-plan.js";
 import { checkMoveReport, credentialRefusal, findCredential, MOVE_REPORT_TAG, readMoveReport, renderMoveReport, type MoveReport } from "../domain/provider/subscription-move-report.js";
 import { QueueRepositoryError, type QueueRepository } from "../domain/queue-repository.js";
-import { requireSenderIdentity, resolveRecordedProvenance, transportSenderSession } from "./require-sender-identity.js";
+import { requireSenderIdentity, transportSenderSession } from "./require-sender-identity.js";
+import { resolveQueueWriterProvenance } from "./queue-writer-runtime.js";
 import { seatLifecycleService, runtimeSwitchService } from "./seat.js";
 import {
   readUsageAcrossHosts,
@@ -637,7 +638,7 @@ export function providerRoutes(opts: ProviderRoutesOptions = {}): Hono {
         tags: [MOVE_REPORT_TAG],
         // A report to a person's seat follows the queue's rule for human-routed items: it names its evidence.
         ...(typeof body.evidenceRef === "string" && body.evidenceRef.trim() ? { evidenceRef: body.evidenceRef.trim() } : {}),
-        identityProvenance: resolveRecordedProvenance(c, identity),
+        ...resolveQueueWriterProvenance(c, identity),
       });
       return c.json({ qitemId: item.qitemId, report: check.report }, 201);
     } catch (error) {

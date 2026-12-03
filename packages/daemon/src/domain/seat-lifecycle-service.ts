@@ -2,6 +2,8 @@ import { claudePostureFlag } from "../adapters/yolo-mode.js";
 import { earlierHandoverSuccessorQuery } from "../db/migrations/200_sessions_earlier_handover_origin.js";
 import { validateStatuslineThrottle } from "./claude-statusline-throttle.js";
 import { communityHarnessOf, isCommunityHarnessRuntime } from "./built-in-runtimes.js";
+import { communityLaunchWrapperCompatibility, isLaunchWrapperRuntime, sameLaunchWrapper, validateLaunchWrapper } from "./launch-wrapper.js";
+import { resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import { readClaudePermissionRules, validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { claudeAutoModeAdvisories, readClaudeAutoMode, validateClaudeAutoMode } from "./claude-auto-mode.js";
@@ -184,6 +186,10 @@ export interface SeatRefusal {
     | "cwd_persistence_failed"
     | "cwd_configuration_changed"
     | "cwd_destination_conflict"
+    | "invalid_launch_wrapper"
+    | "launch_wrapper_unsupported_runtime"
+    | "launch_wrapper_configuration_changed"
+    | "launch_wrapper_persistence_failed"
     | "missing_reason"
     | "permission_selection_refused"
     | "no_session"
@@ -266,6 +272,17 @@ interface SetCwdInput {
   expectedNodeId?: unknown;
   expectedCwd?: unknown;
 }
+
+export type SetLaunchWrapperResult =
+  | { ok: true; seat: SeatDescriptor; from: string[] | null; to: string[] | null; changed: boolean;
+      effect: "next_launch"; warnings: string[] }
+  | SeatRefusal;
+
+type SetLaunchWrapperInput = SeatSettingTarget & {
+  argv: unknown;
+  reason: string;
+  operator?: string | null;
+};
 
 export type SetPolicyResult =
   | { ok: true; seat: SeatDescriptor; from: string | null; to: string; launchPosture: "floor" | "full_bypass" | "auto"; changed: boolean; effect: string }
@@ -764,6 +781,65 @@ export class SeatLifecycleService {
     return { ok: true, seat, from, to, changed, effect: "next_launch", warnings };
   }
 
+  /** Save only this seat's wrapper and audit event; its running occupant is untouched. */
+  async setLaunchWrapper(input: SetLaunchWrapperInput): Promise<SetLaunchWrapperResult> {
+    const required = this.requireReason(input.reason);
+    if (required) return required;
+    const resolved = this.resolveSettingTarget(input);
+    if ("code" in resolved) return resolved;
+    const seat = this.describe(resolved);
+    const node = this.rigRepo.getRig(seat.rigId)?.nodes.find(candidate => candidate.id === seat.nodeId);
+    if (!node) return { ok: false, code: "seat_not_found", message: "The seat no longer exists.", guidance: SEAT_LOOKUP_GUIDANCE };
+    let argv: string[];
+    try {
+      argv = validateLaunchWrapper(input.argv);
+    } catch (error) {
+      return { ok: false, code: "invalid_launch_wrapper", message: (error as Error).message };
+    }
+    if (!isLaunchWrapperRuntime(node.runtime)) {
+      return { ok: false, code: "launch_wrapper_unsupported_runtime", message: "A launch wrapper requires a pi, codex, claude-code or supported community-harness seat." };
+    }
+    const from = node.launchWrapper ?? null;
+    const to = argv.length > 0 ? argv : null;
+    const changed = !sameLaunchWrapper(from, to);
+    let persisted: PersistedEvent | null = null;
+    try {
+      const refusal = this.db.transaction((): SeatRefusal | null => {
+        const current = this.resolveSettingTarget(input);
+        const currentNode = this.rigRepo.getRig(seat.rigId)?.nodes.find(candidate => candidate.id === node.id);
+        if ("code" in current || current.nodeId !== node.id || !currentNode
+          || currentNode.runtime !== node.runtime || !sameLaunchWrapper(currentNode.launchWrapper, from)) {
+          return { ok: false, code: "launch_wrapper_configuration_changed", message: "The seat's configuration changed; the launch wrapper was not changed." };
+        }
+        if (changed) {
+          if (!this.rigRepo.setNodeLaunchWrapper(node.id, to)) throw new Error("No node row was updated.");
+          persisted = this.eventBus.persistWithinTransaction({ type: "node.launch_wrapper_changed", rigId: seat.rigId,
+            nodeId: node.id, logicalId: seat.logicalId, from, to, reason: input.reason.trim(), operator: input.operator ?? null });
+        }
+        return null;
+      })();
+      if (refusal) return refusal;
+    } catch (error) {
+      return { ok: false, code: "launch_wrapper_persistence_failed", message: `The launch wrapper was not changed: ${(error as Error).message}` };
+    }
+    if (persisted) this.eventBus.notifySubscribers(persisted);
+    const warnings: string[] = [];
+    if (to) {
+      const compatibility = communityLaunchWrapperCompatibility(node.runtime);
+      if (compatibility === "incompatible") {
+        warnings.push(`The launch wrapper is saved for future launches and the running process is unchanged. With the current community preset "${node.runtime}" (runner without launch_wrapper: true), the next launch will reject it.`);
+      } else if (compatibility === "unknown") {
+        warnings.push(`The launch wrapper is saved for future launches and the running process is unchanged. The community preset "${node.runtime}" is unavailable or incompatible, so its launch-wrapper capability is unknown.`);
+      }
+      try {
+        resolveLaunchWrapperArgv(to, process.env.PATH ?? "", process.cwd());
+      } catch {
+        warnings.push(`The wrapper executable ${JSON.stringify(to[0])} is not on the daemon's PATH. The wrapper is saved anyway; the executable may be installed before the next launch.`);
+      }
+    }
+    return { ok: true, seat, from, to, changed, effect: "next_launch", warnings };
+  }
+
   /** The runtime home a seat's next launch uses, with the occupant, original conversation and revision a recording is
    *  made against (rig seat runtime-home). Read only. */
   runtimeHome(seatRef: string): ({ ok: true; seat: SeatDescriptor } & RuntimeHomeState) | SeatRefusal {
@@ -828,8 +904,8 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi") {
-      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${this.settingTargetLabel(input)}" runs ${runtime}; reasoning effort applies to claude-code, codex and pi seats only.` };
+    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi" && runtime !== "omp" && runtime !== "omp-tui") {
+      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${this.settingTargetLabel(input)}" runs ${runtime}; reasoning effort applies to claude-code, codex, pi, omp and omp-tui seats only.` };
     }
 
     const from = this.readEffort(seat.nodeId);
@@ -925,8 +1001,8 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi") {
-      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${seatRef}" runs ${runtime}; reasoning effort applies to claude-code, codex and pi seats only.` };
+    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi" && runtime !== "omp" && runtime !== "omp-tui") {
+      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${seatRef}" runs ${runtime}; reasoning effort applies to claude-code, codex, pi, omp and omp-tui seats only.` };
     }
     const saved = this.readEffort(seat.nodeId);
     if (!saved) {
@@ -943,6 +1019,9 @@ export class SeatLifecycleService {
     if (!session || TERMINAL_SESSION_STATUSES.has(session.status) || !target) {
       emitted = { state: "unknown", detail: "The seat has no running session, so no launch to read." };
       observed = { state: "not_verified", detail: "The seat has no running session." };
+    } else if (runtime === "omp" || runtime === "omp-tui") {
+      emitted = { state: "unknown", detail: "OMP effort is saved for the next managed continuation; launch argv has not been verified." };
+      observed = { state: "not_verified", detail: runtime === "omp-tui" ? "Use /effort in OMP to inspect or change this live session's level." : "OMP RPC does not report the effort applied to the live turn." };
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
     } else {

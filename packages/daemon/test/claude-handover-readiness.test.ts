@@ -96,7 +96,7 @@ describe("Claude fresh in-place handover readiness", () => {
 
   function tmux(): TmuxAdapter {
     return { hasSession, createSession, listPanes, killSession, respawnPane, setRemainOnExit, signalPaneProcess, isPaneDead, sendText, sendKeys, capturePaneScreen, getDefaultShell, getPaneCommand,
-      getSessionEnv: async () => undefined } as unknown as TmuxAdapter;
+      getSessionEnv: async () => undefined, setSessionEnv: async () => {}, unsetSessionEnv: async () => {} } as unknown as TmuxAdapter;
   }
 
   function codexAdapter(): RuntimeAdapter {

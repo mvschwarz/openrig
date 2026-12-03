@@ -32,6 +32,15 @@ these writes; an explicit project-only request doesn't cover them. If they decli
 remove the writes afterwards as a substitute for consent. Explain that setup has no project-only mode. A git worktree
 or project `.codex/config.toml` doesn't redirect these writes.
 
+**If they choose Codex hooks off:** with the intended `OPENRIG_HOME` selected, run
+`rig config set runtime.codex.hooks_enabled false` before the first daemon start.
+That records the choice for later commands and launches in this instance. A one-command
+`OPENRIG_RUNTIME_CODEX_HOOKS_ENABLED=false` prefix applies only to that process and
+a daemon it starts; a later `rig config get runtime.codex.hooks_enabled` without
+the prefix reads the file or default. Add `--with-source` to see whether that CLI
+process used its environment, the file or the default; it doesn't query the running
+daemon's effective value. Hooks off still leaves the independent writes above.
+
 **A seat limited to the project still needs OpenRig:** if the person wants the team's own access limited (for Codex, a
 `filesystem` list in place of the default, not `:minimal` alone), each seat sees only what that list names, and
 OpenRig adds nothing to it. The seat still has to run `rig` and reach the OpenRig home (`~/.openrig`, or their
