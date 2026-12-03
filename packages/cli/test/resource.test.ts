@@ -3,22 +3,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { resourceCommand } from "../src/commands/resource.js";
-import type { DaemonClient } from "../src/client.js";
 
-const home = mkdtempSync(join(tmpdir(), "rig-resource-"));
+let home: string;
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); rmSync(home, { recursive: true, force: true }); });
 
-it("keeps exact URLs and independent references scoped to a rig", async () => {
+function setup() {
+  home = mkdtempSync(join(tmpdir(), "rig-resource-"));
   vi.stubEnv("OPENRIG_HOME", home);
-  vi.stubEnv("OPENRIG_SESSION_NAME", "a@rig-one");
-  const get = vi.fn(async (path: string) => ({ status: path.endsWith("missing") ? 404 : 200, data: {} }));
-  const run = (...args: string[]) => resourceCommand({ get } as unknown as DaemonClient).parseAsync(args, { from: "user" });
+  vi.stubEnv("OPENRIG_SESSION_NAME", "");
+  vi.stubEnv("RIGGED_SESSION_NAME", "");
+  const get = vi.fn().mockResolvedValue({ status: 200, data: {} });
+  const factory = vi.fn(() => ({ get }));
+  const run = (...args: string[]) => resourceCommand(factory).parseAsync(args, { from: "user" });
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
-  await expect(run("link", "pr", "https://example.com/x", "qitem:missing")).rejects.toThrow("HTTP 404");
+  return { get, factory, log, run, list: () => JSON.parse(log.mock.lastCall![0]) };
+}
+
+it("keeps exact URLs and independent references scoped to a rig", async () => {
+  const { factory, log, run } = setup();
+  vi.stubEnv("OPENRIG_SESSION_NAME", "a@rig-one");
   await run("link", "pr", "https://example.com/x?b=2&a=1", "qitem:a");
   await run("link", "pr", "https://example.com/x?b=2&a=1", "workflow:b");
   await run("link", "pr", "https://example.com/x?a=1&b=2", "qitem:a");
-  get.mockRejectedValueOnce(new Error("offline"));
+  factory.mockClear();
   await run("unlink", "pr", "https://example.com/x?b=2&a=1", "qitem:a");
   await run("list", "--json");
   expect(JSON.parse(log.mock.lastCall![0])).toEqual(expect.arrayContaining([
@@ -29,4 +36,35 @@ it("keeps exact URLs and independent references scoped to a rig", async () => {
   vi.stubEnv("OPENRIG_SESSION_NAME", "a@rig-two");
   await run("list", "--json");
   expect(JSON.parse(log.mock.lastCall![0])).toEqual([]);
+  expect(factory).not.toHaveBeenCalled();
+});
+
+it("uses an explicit rig outside a seat and creates the client only when linking", async () => {
+  const { factory, run, list } = setup();
+  resourceCommand(factory);
+  expect(factory).not.toHaveBeenCalled();
+  await expect(run("list")).rejects.toThrow("--rig <name>");
+  await run("list", "--rig", "rig-one", "--json");
+  expect(list()).toEqual([]);
+  expect(factory).not.toHaveBeenCalled();
+  await run("--rig", "rig-one", "link", "pr", "https://example.com/x", "qitem:a");
+  expect(factory).toHaveBeenCalledOnce();
+  await run("--rig", "rig-one", "list", "--json");
+  expect(list()).toEqual([{ kind: "pr", url: "https://example.com/x", ref: "qitem:a" }]);
+});
+
+it.each([
+  [{ status: 404, data: { error: "qitem_not_found" } }, "not found on this daemon"],
+  [{ status: 404, data: "404 Not Found" }, "couldn't verify"],
+  [new Error("offline"), "couldn't verify"],
+])("keeps the exact link when lookup returns %j", async (response, outcome) => {
+  const { get, log, run, list } = setup();
+  if (response instanceof Error) get.mockRejectedValueOnce(response);
+  else get.mockResolvedValueOnce(response);
+  const url = "https://fixture-user:fixture-password@example.com/x";
+  await run("--rig", "rig-one", "link", "pr", url, "qitem:a");
+  expect(log.mock.lastCall![0]).toContain(outcome);
+  expect(log.mock.lastCall![0]).not.toContain("fixture-password");
+  await run("--rig", "rig-one", "list", "--json");
+  expect(list()).toEqual([{ kind: "pr", url, ref: "qitem:a" }]);
 });
