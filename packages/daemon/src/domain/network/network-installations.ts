@@ -175,52 +175,68 @@ export class NetworkInstallationStore {
     const code = typeof input.code === "string" ? input.code.trim() : "";
     if (!code || /\s/.test(code)) throw new NetworkBindingError("invalid_code", "Give the one-time code the account page shows.");
     const site = validSite(input.site, input.allowHttp === true);
-    const atSite = this.list().filter((i) => i.site === site);
     const instance = this.instance();
     const until = this.deadline();
-    const allowHttp = input.allowHttp === true ? 1 : 0;
-    const named = typeof input.replace === "string" && input.replace.trim() !== "";
-    if ((input.replace === true || named) && atSite.length > 0) {
-      const target = named ? this.select(input.replace, atSite, "--replace <network>")
-        : atSite.length === 1 ? atSite[0]! : this.selectionNeeded(atSite, "--replace <network>", `This OpenRig is enrolled in ${atSite.length} networks at ${site}.`);
-      return inListTurn(target.id, async () => {
-        const next = await this.exchange(site, code, instance, until);
-        return this.replace(bindings, this.get(target.id), next, allowHttp, instance, until);
-      });
-    }
-    if (named) throw new NetworkBindingError("network_not_found", `This OpenRig has no enrollment at ${site} to replace. Enroll without --replace.`, 404);
+    // Same-code retries can rekey one installation before identities delivery. Keep acceptance and key writes in order;
+    // distinct codes (including other networks) remain independent. Waiting spends the original command's deadline.
+    return inListTurn(`enroll:${JSON.stringify([site, instance, code])}`, async () => {
+      const atSite = this.list().filter((i) => i.site === site);
+      const allowHttp = input.allowHttp === true ? 1 : 0;
+      const named = typeof input.replace === "string" && input.replace.trim() !== "";
+      if ((input.replace === true || named) && atSite.length > 0) {
+        const target = named ? this.select(input.replace, atSite, "--replace <network>")
+          : atSite.length === 1 ? atSite[0]! : this.selectionNeeded(atSite, "--replace <network>", `This OpenRig is enrolled in ${atSite.length} networks at ${site}.`);
+        return inListTurn(target.id, async () => {
+          const current = this.list().find((i) => i.id === target.id);
+          if (!current) throw new NetworkBindingError("network_not_found", "That enrollment ended while this replacement waited. Enroll without --replace; the code wasn't sent.", 404);
+          const next = await this.exchange(site, code, instance, until);
+          const known = this.list().find((i) => i.site === site && i.installationId === next.installation.id);
+          if (known) {
+            const kept = this.keepRetry(known, next.key, next.network);
+            if (known.id === current.id) return kept;
+            throw new NetworkBindingError("already_enrolled",
+              `The account renewed ${networkName(known)} (${known.id}); its new key is kept here. ${networkName(current)} (${current.id}) wasn't replaced. Use a code for the network you want to replace.`, 409);
+          }
+          return this.replace(bindings, current, next, allowHttp, instance, until);
+        });
+      }
+      if (named) throw new NetworkBindingError("network_not_found", `This OpenRig has no enrollment at ${site} to replace. Enroll without --replace.`, 404);
 
-    await this.learnUnknown(bindings, atSite, until);
-    let next;
-    try {
-      next = await this.exchange(site, code, instance, until);
-    } catch (error) {
-      if (error instanceof AlreadyEnrolled) throw this.alreadyEnrolled(site, error.network);
-      throw error;
-    }
-    // The account's same-code retry answers with the installation this daemon already holds: its new key takes the place
-    // of the one here, so a key the account just gave is never thrown away.
-    const known = this.list().find((i) => i.site === site && i.installationId === next.installation.id);
-    if (known) {
-      const file = networkInstallationKeyFile(this.home, known.id);
-      const staged = `${file}.next`;
-      rmSync(staged, { force: true });
-      writePrivateToken(staged, next.key);
-      renameSync(staged, file);
-      this.recordNetwork(known.id, next.network && { ...next.network, explicit: true });
-      return this.get(known.id);
-    }
-    const id = this.opts.newId?.() ?? `neti-${randomBytes(10).toString("hex")}`;
-    const cleanup = writePrivateToken(networkInstallationKeyFile(this.home, id), next.key);
-    try {
-      this.db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(id, site, next.installation.id, next.installation.name, allowHttp, (this.opts.now?.() ?? new Date()).toISOString());
-    } catch (error) {
-      cleanup();
-      throw error;
-    }
-    this.recordNetwork(id, next.network && { ...next.network, explicit: true });
-    return this.get(id);
+      await this.learnUnknown(bindings, atSite, until);
+      let next;
+      try {
+        next = await this.exchange(site, code, instance, until);
+      } catch (error) {
+        if (error instanceof AlreadyEnrolled) throw this.alreadyEnrolled(site, error.network);
+        throw error;
+      }
+      // The account's same-code retry answers with the installation this daemon already holds: its new key takes the place
+      // of the one here, so a key the account just gave is never thrown away.
+      const known = this.list().find((i) => i.site === site && i.installationId === next.installation.id);
+      if (known) return this.keepRetry(known, next.key, next.network);
+      const id = this.opts.newId?.() ?? `neti-${randomBytes(10).toString("hex")}`;
+      const cleanup = writePrivateToken(networkInstallationKeyFile(this.home, id), next.key);
+      try {
+        this.db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+          .run(id, site, next.installation.id, next.installation.name, allowHttp, (this.opts.now?.() ?? new Date()).toISOString());
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+      this.recordNetwork(id, next.network && { ...next.network, explicit: true });
+      return this.get(id);
+    });
+  }
+
+  /** Keep a same-installation retry's accepted key, without ending bindings or a different selected enrollment. */
+  private keepRetry(installation: NetworkInstallation, key: string, network: EnrolledNetwork | null): NetworkInstallation {
+    const file = networkInstallationKeyFile(this.home, installation.id);
+    const staged = `${file}.next`;
+    rmSync(staged, { force: true });
+    writePrivateToken(staged, key);
+    renameSync(staged, file);
+    this.recordNetwork(installation.id, network && { ...network, explicit: true });
+    return this.get(installation.id);
   }
 
   /** Each enrollment given whose network isn't known yet, and that lists at least one name, sends its own list again (the
@@ -229,6 +245,8 @@ export class NetworkInstallationStore {
   private async learnUnknown(bindings: NetworkBindingStore, among: NetworkInstallation[], until: number): Promise<void> {
     const by = Math.min(until, Date.now() + Math.floor((this.opts.timeoutMs ?? ACCOUNT_DEADLINE_MS) / 3));
     for (const unknown of among.filter((i) => !i.network)) {
+      // Learning is optional: a busy enrollment keeps its turn without holding up another network's code.
+      if (listTurns.has(unknown.id)) continue;
       try {
         await inListTurn(unknown.id, async () => {
           const current = this.get(unknown.id);

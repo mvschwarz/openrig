@@ -22,7 +22,7 @@ const NETWORKS: Record<string, { handle: string; label: string }> = {
   netgamma: { handle: "hhgamma", label: "Beta" }, // the same label as netbeta: labels aren't unique
 };
 
-interface Install { id: string; key: string; network: string; instance: string; ended: boolean; names: Map<string, "connected" | "revoked"> }
+interface Install { id: string; code: string; delivered: boolean; key: string; network: string; instance: string; ended: boolean; names: Map<string, "connected" | "revoked"> }
 
 class FakeAccount {
   readonly codes = new Map([["a.1", "netalpha"], ["a.2", "netalpha"], ["b.1", "netbeta"], ["b.2", "netbeta"], ["g.1", "netgamma"]]);
@@ -49,17 +49,27 @@ class FakeAccount {
     const bearer = init.headers.Authorization?.replace(/^Bearer /, "") ?? "";
     if (path === "/api/connector/enroll" && init.method === "POST") {
       const network = this.codes.get(body.code!);
-      if (!network || this.used.has(body.code!)) return reply(409, { error: "code_not_current" });
-      if (this.live(network, body.instance!)) return reply(409, { error: "already_enrolled", ...(this.explicit ? { network: this.networkOf(network) } : {}) });
+      if (!network) return reply(409, { error: "code_not_current" });
+      const live = this.live(network, body.instance!);
+      if (live) {
+        if (live.code !== body.code || live.delivered) return reply(409, { error: "already_enrolled", ...(this.explicit ? { network: this.networkOf(network) } : {}) });
+        // Same-code retry before delivery rekeys the installation: only its newest key works.
+        this.installs.delete(live.key);
+        live.key = `key-retry-${++this.seq}-${"k".repeat(40)}`;
+        this.installs.set(live.key, live);
+        return reply(200, { installation: { id: live.id, name: "lab" }, key: live.key, ...(this.explicit ? { network: this.networkOf(network) } : {}) });
+      }
+      if (this.used.has(body.code!)) return reply(409, { error: "code_not_current" });
       this.used.add(body.code!);
       const n = ++this.seq;
-      const install: Install = { id: `inst-${n}`, key: `key-${n}-${"k".repeat(40)}`, network, instance: body.instance!, ended: false, names: new Map() };
+      const install: Install = { id: `inst-${n}`, code: body.code!, delivered: false, key: `key-${n}-${"k".repeat(40)}`, network, instance: body.instance!, ended: false, names: new Map() };
       this.installs.set(install.key, install);
       return reply(200, { installation: { id: install.id, name: "lab" }, key: install.key, ...(this.explicit ? { network: this.networkOf(network) } : {}) });
     }
     const install = this.installs.get(bearer);
     if (path === "/api/connector/identities" && init.method === "PUT") {
       if (!install || install.ended || install.instance !== body.instance) return reply(401, { error: "not_enrolled" });
+      install.delivered = true;
       const list = body.participants!;
       for (const [name] of install.names) if (!list.includes(name)) install.names.set(name, "revoked");
       const participants = list.map((name) => {
@@ -287,4 +297,152 @@ it("the migration keeps an enrollment from before it, allows two at a site, and 
   expect(() => insert.run("neti-00000000000000000004", SITE, "i4", "netalpha", null)).toThrow(/UNIQUE/);
   insert.run("neti-00000000000000000005", SITE, "i5", "netalpha", "2026-12-03T00:00:00Z");
   expect(db.prepare("SELECT count(*) AS n FROM network_installations").get()).toEqual({ n: 4 });
+});
+
+function rebuild(fetch: AccountFetch) {
+  app = new Hono();
+  app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
+  app.route("/api/network", networkRoutes({ home, accountFetch: fetch, selfHostId: () => "host-a", accountTimeoutMs: 1000 }));
+}
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+it("a replacement queued behind unenroll sends no code into an ended enrollment", async () => {
+  await enroll("a.1");
+  await enroll("b.1");
+  const started = gate(), finish = gate();
+  const original = account.fetch;
+  rebuild(async (url, init) => {
+    if (new URL(url).pathname.endsWith("/unenroll")) { started.release(); await finish.promise; }
+    return original(url, init);
+  });
+  const ending = unenroll("hhalpha");
+  await started.promise;
+  const replacing = enroll("a.2", { replace: "hhalpha" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  finish.release();
+
+  expect((await ending).status).toBe(200);
+  expect(await replacing).toMatchObject({ status: 404, data: { error: "network_not_found" } });
+  expect(account.used.has("a.2")).toBe(false);
+  expect((await status()).installations.map((i) => i.network?.handle)).toEqual(["hhbeta"]);
+  expect((await enroll("a.2")).status).toBe(201);
+});
+
+it("same-code recovery retries serialize rekeys and retain the account's last accepted key", async () => {
+  await enroll("a.1");
+  seat("a@lab");
+  const original = account.fetch, started = gate(), finish = gate();
+  let calls = 0, inflight = 0, max = 0;
+  rebuild(async (url, init) => {
+    const answer = await original(url, init);
+    if (new URL(url).pathname.endsWith("/enroll") && JSON.parse(init.body).code === "a.1" && answer.status === 200) {
+      // The first account transaction committed before the second request reads its generation.
+      // Hold only its response: these are not two transactions competing against the same generation.
+      inflight++;
+      max = Math.max(max, inflight);
+      if (++calls === 1) { started.release(); await finish.promise; }
+      inflight--;
+    }
+    return answer;
+  });
+  const one = enroll("a.1");
+  await started.promise;
+  const two = enroll("a.1");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  finish.release();
+
+  expect((await one).status).toBe(201);
+  expect((await two).status).toBe(201);
+  expect((await connect("a@lab", "a")).status).toBe(201);
+  expect(max).toBe(1);
+});
+
+it("an unknown enrollment's busy turn cannot stop another network's fresh code", async () => {
+  await enroll("a.1");
+  seat("a@lab");
+  await connect("a@lab", "a");
+  db.prepare("UPDATE network_installations SET network_id = NULL, network_handle = NULL, network_label = NULL").run();
+  const original = account.fetch, entered = gate(), finish = gate();
+  // Hold a legitimate participant operation ahead of the optional learning turn.
+  rebuild(async (url, init) => {
+    if (new URL(url).pathname.endsWith("/identities")) { entered.release(); await finish.promise; }
+    return original(url, init);
+  });
+  seat("a2@lab");
+  const busy = connect("a2@lab", "a2");
+  await entered.promise;
+  const second = enroll("b.1");
+  // Observe the queue after the 333 ms learning budget; this fake deliberately holds a real participant turn.
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const sent = account.calls.filter((call) => call === "POST /api/connector/enroll").length;
+  finish.release();
+  await busy;
+
+  expect((await second).status).toBe(201);
+  expect(sent).toBe(2);
+});
+
+it("a retry code for Beta cannot replace Alpha or strand Beta's current key", async () => {
+  const a = await enroll("a.1"), b = await enroll("b.1");
+  seat("a@lab");
+  seat("b@lab");
+  seat("b2@lab");
+  const ab = await connect("a@lab", "a", "hhalpha");
+  // Beta has not delivered an identities list, so its same-code retry may rekey.
+  const answer = await enroll("b.1", { replace: "hhalpha" });
+
+  expect(answer.status).toBe(409);
+  const now = await status();
+  expect(now.installations.find((i) => i.id === a.data.id)?.installationId).toBe(a.data.installationId);
+  expect(now.bindings.find((i) => i.id === ab.data.id)?.state).toBe("active");
+  expect(now.installations.find((i) => i.id === b.data.id)?.installationId).toBe(b.data.installationId);
+  expect((await connect("b2@lab", "b2", "hhbeta")).status).toBe(201);
+});
+
+it("a held enrollment response for Alpha does not serialize Beta's different code", async () => {
+  const original = account.fetch, accepted = gate(), finish = gate();
+  rebuild(async (url, init) => {
+    const answer = await original(url, init);
+    if (new URL(url).pathname.endsWith("/enroll") && JSON.parse(init.body).code === "a.1") { accepted.release(); await finish.promise; }
+    return answer;
+  });
+  const alpha = enroll("a.1");
+  await accepted.promise;
+  let betaFinished = false;
+  const beta = enroll("b.1").then((answer) => { betaFinished = true; return answer; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const before = betaFinished;
+  finish.release();
+
+  expect((await alpha).status).toBe(201);
+  expect((await beta).status).toBe(201);
+  expect(before).toBe(true);
+  expect((await status()).installations).toHaveLength(2);
+});
+
+it("a delivered same-code retry is refused without disturbing that network", async () => {
+  await enroll("a.1");
+  seat("a@lab");
+  seat("a2@lab");
+  await connect("a@lab", "a");
+
+  expect(await enroll("a.1")).toMatchObject({ status: 409, data: { error: "already_enrolled" } });
+  expect((await connect("a2@lab", "a2")).status).toBe(201);
+});
+
+it("a bare replacement with its own undelivered retry code keeps the renewed installation live", async () => {
+  const a = await enroll("a.1");
+  const again = await enroll("a.1", { replace: true });
+
+  expect(again.status).toBe(201);
+  expect(again.data.installationId).toBe(a.data.installationId);
+  expect(again.data.replaced).toBeUndefined();
+  expect(account.live("netalpha", "host-a")?.ended).toBe(false);
+  seat("a@lab");
+  expect((await connect("a@lab", "a")).status).toBe(201);
 });
