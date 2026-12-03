@@ -257,7 +257,11 @@ export function archiveAgedTerminalTransitions(
   if (activeColumns.has("identity_provenance") && !archiveColumns.has("identity_provenance")) {
     throw new Error("queue-retention: archive lacks identity_provenance; apply migrations before archiving");
   }
+  if (activeColumns.has("writer_runtime") && !archiveColumns.has("writer_runtime")) {
+    throw new Error("queue-retention: archive lacks writer_runtime; apply migrations before archiving");
+  }
   const identityColumn = activeColumns.has("identity_provenance") ? ", identity_provenance" : "";
+  const writerRuntimeColumn = activeColumns.has("writer_runtime") ? ", writer_runtime" : "";
   const carriesOwnerNotification = ["owner_notification_kind", "owner_notification_level"]
     .every((column) => activeColumns.has(column) && archiveColumns.has(column));
   // A row's principal moves with it (migration 140 gave both tables the column).
@@ -267,10 +271,10 @@ export function archiveAgedTerminalTransitions(
   const selectRows = db.prepare(
     `INSERT INTO queue_transitions_archive (
        transition_id, qitem_id, ts, state, transition_note,
-       actor_session, closure_reason, closure_target${identityColumn}${ownerInsert}, archived_at
+       actor_session, closure_reason, closure_target${identityColumn}${writerRuntimeColumn}${ownerInsert}, archived_at
      )
      SELECT transition_id, qitem_id, ts, state, transition_note,
-            actor_session, closure_reason, closure_target${identityColumn}${ownerSelect}, ?
+            actor_session, closure_reason, closure_target${identityColumn}${writerRuntimeColumn}${ownerSelect}, ?
        FROM queue_transitions
       WHERE qitem_id = ?`,
   );

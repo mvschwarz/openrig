@@ -11,7 +11,7 @@ not know exists.** So the point of what follows is not skill. It is recognition:
 lands, something rhymes, and you go check instead of building.
 
 Ninety-three top-level verbs ship (capability canon refreshed through
-`capability-delta-v0.7.26`). This marker describes the pack's teaching, not publication or live
+`capability-delta-v0.7.27`). This marker describes the pack's teaching, not publication or live
 adoption. Read this once for shape, and let it make you suspicious that a thing already exists.
 What changed in the installed version, and what to do about it, is one read away:
 `rig context get reference/whats-new.md`.
@@ -33,7 +33,10 @@ one command away. Your memory of the fleet is a claim about the past.
   *including the broken ones*. **The bare form is the question you usually want:** `--active`
   filters to running and **hides detached, exited and attention states** — which are exactly the
   cells you were scanning for. A seat whose tmux session is confirmed gone reads `detached`
-  (activity reason `session_missing`), and `rig ps --nodes` says to restore or relaunch it. Since 0.7.14 `rig ps` ends with connected
+  (activity reason `session_missing`), and `rig ps --nodes` says to restore or relaunch it. Since
+  0.7.27 `rig ps --nodes` exits 3, not 0, when it couldn't read some rig's seats, and with `--json`
+  prints an object with `skippedRigs` instead of the bare list: check for exit 3 before reading the
+  output as the whole fleet. Since 0.7.14 `rig ps` ends with connected
   assistants and their check-in line, and node reads take turns through their three synchronous
   steps. In the change's own tests, health checks and queue reads were no longer held behind a whole
   burst of them; a comparison under load didn't attribute a gain to it (`rig ps --nodes` showed no
@@ -143,7 +146,10 @@ unseen — which makes messages the one delivery channel that never gets skipped
   question waiting for a person is refused with `target_needs_input`, even when its screen
   can't be read, and so is one to a Claude seat whose hook just reported it running while its
   screen shows an MCP enablement menu, a question or a permission prompt: read it with
-  `rig capture` and get the question answered instead of retrying.
+  `rig capture` and get the question answered instead of retrying. Since 0.7.27 a Codex seat
+  stopped at Codex's command approval reads as a permission prompt (`permission_prompt`, not
+  `selection_prompt`) in `rig ps --nodes` and `rig seat status`, and a send to it is refused with
+  `target_needs_input` instead of landing in the approval.
   Claude's `AskUserQuestion` dialog is the exception: a `rig send` while it's open can become its
   answer, so capture the seat first.
   `--wait-for-idle N` waits before it takes the seat's delivery lease, so other sends and wakes to
@@ -168,13 +174,23 @@ unseen — which makes messages the one delivery channel that never gets skipped
   drain or a pending restore still holds it, and so does a seat whose typing guard is no longer
   draft-aware, or a message held for an earlier occupant: `rig seat held-messages <seat>` lists what
   stays held. A message only queued for the hook bridge survives a
-  daemon restart and is delivered once. One that the hook bridge handed back for typing can still
+  daemon restart and is delivered once. Since 0.7.27, on a Claude seat that uses the opt-in hook
+  bridge, a message that waits during the person's turn is delivered at the turn's end even when the
+  bridge's waiter reaches its own deadline mid-turn, up to 15 minutes from the turn's start, instead
+  of being typed into the running turn. After an interrupted turn or an API error ends it, such a
+  message can wait the rest of those 15 minutes; the next prompt ends the wait sooner, and the 15
+  minutes make typing allowed, not an exact delivery time. One that the hook bridge handed back for typing can still
   read `sending` after a daemon crash; it's never sent again, so if it didn't arrive, check the seat
   with `rig capture <seat>` and send it again. Since 0.7.26 a handoff to a seat where a person is
-  typing no longer arrives about a minute after they press Enter. A message typed to a Claude Code
-  seat can occasionally stay unsent in its input box while `rig send` reports it sent; with
-  `transport.draft_delivery: refuse`, later messages to that seat are then refused as if a person
-  were drafting there. Look with `rig capture <seat>` and press Enter in that pane.
+  typing no longer arrives about a minute after they press Enter. Since 0.7.27 a message typed to a
+  Claude Code seat counts as sent only when Claude reports taking it: if OpenRig's own text is still
+  in the box it presses Enter again, at most twice, and `rig send` prints `Typed into <seat>,
+  unconfirmed: …` instead of `Sent to <seat>` when it can't confirm (still exit 0). OpenRig's own
+  leftover text is submitted before the next message instead of joined to it. Such a message can
+  still occasionally sit unsent: look with `rig capture <seat>` and press Enter in that pane. Codex
+  seats aren't covered by the confirmation, and after a daemon restart OpenRig no longer knows that
+  leftover text is its own, so `transport.draft_delivery: refuse` holds later sends as if a person
+  were drafting.
   **Each send records one `transport.delivery_evidence` event**, best effort: what was admitted, what
   reached the input, what the screen check showed, and for which occupant. Read it as what was known
   about the delivery, not proof the agent read it; where the input landed can read unknown, and a
@@ -231,7 +247,8 @@ unseen — which makes messages the one delivery channel that never gets skipped
 - **`rig ask`** — search what was said or decided, across *every generation that ever sat in a
   seat*. It reaches back past a handover that erased your predecessor's context, and costs no
   runtime tokens. `--wake` asks a Claude or Codex seat itself; any other runtime (Pi, custom, or
-  none recorded) is refused before a wake starts.
+  none recorded) is refused before a wake starts. Since 0.7.27 a timed-out wake is reported as a
+  timeout, and the answer names the seat's own Claude home.
 - **`rig chatroom wait`** — block until a peer actually says something, instead of polling
   `capture` in a loop. Also `history`, `watch`, `topic` for a named thread that stays retrievable.
   Its `--timeout` is in seconds and ignores a suffix, so `2m` means 2 seconds. Poll timeouts,
@@ -440,7 +457,10 @@ your context, your compaction and your replacement — and it is the only thing 
   `--full` adds `closingTransition`: how it ended, who closed it and the closing note.
   `rig queue show`, `list`, `transitions`, `update` and `block` take `--host <id>` for a row on
   another host, as `create` and `handoff` do; `claim` doesn't, since only the destination seat
-  claims, on its own host. `rig queue artifact <qitemId>` (and MCP `rig_artifact_read`) returns the
+  claims, on its own host. A host no daemon can reach (a laptop) can receive rows by pull: the
+  sender's `hosts.yaml` names it with `queue_delivery: pull` and no address, the row waits there
+  staged (`rig queue staged`), and the laptop runs **`rig queue pull`** over its registered SSH
+  entries (`queue_pull: true`) from its own scheduler (docs/reference/queue-pull.md). `rig queue artifact <qitemId>` (and MCP `rig_artifact_read`) returns the
   exact commit pair from an `openrig.code-result/v1` manifest set as the row's `evidenceRef`.
   It names a handed-off row's successor. `rig queue create` advises when a row's scope doesn't
   resolve, and a custom blocker ID explains the wait in the waiting views (its progress gives no
@@ -476,9 +496,16 @@ your context, your compaction and your replacement — and it is the only thing 
   interval until an attempt is delivered or fails, and a shared one-shot timer attached with
   `--wake-watchdog` retires when its last attachment is consumed.
 - **`rig queue relay-answer <qitemId> --attributed-to <person> --channel <where> --text "<their
-  words>"`** — a person answered you somewhere else, but the question is another agent's ask: pass
-  their exact words back to it. It's always shown as relayed, never as the person's own answer or
-  as your decision. A structured ask needs `--question-id`, plus `--option-id` when they chose an
+  words>"`** — a person answered you somewhere else, but the question is another agent's ask
+  addressed to that person: pass their exact words back to it. An ordinary question addressed to your
+  own address (a conversation's return route, say) isn't relayed: record their answer by closing it with
+  `OPENRIG_SESSION_NAME=<your address> rig queue update <qitemId> --state done --closure-reason no-follow-on
+  --resolution '<their words>'`. A seat's permission ask there is decided with `rig seat decide-permission` instead.
+  Since 0.7.27, when a person answers one of the team's questions in their own conversation, the seat
+  that asked gets the answer: its work parked on that question is released, and otherwise the answer
+  and the person's exact words come back to it as a new task, so it can carry on. Permission and
+  pairing prompts work as before.
+  A relay is always shown as relayed, never as the person's own answer or as your decision. A structured ask needs `--question-id`, plus `--option-id` when they chose an
   option; add `--answered-at` only when you know it. A fully answered ask closes and returns to the
   agent that asked, and unanswered parts stay open. A later direct answer from the person corrects
   an identifiable question; an unplaceable reply is forwarded without changing an answer.
@@ -488,6 +515,18 @@ your context, your compaction and your replacement — and it is the only thing 
   delivery, the row's transitions are the receipt ledger; `undelivered` does not answer whether a
   person received the escalation. **`overdue` and `undelivered` are the two halves of "is anything
   silently stuck", and a rig can be clean on one and rotten on the other.**
+- **Stall findings go to the work's owner first** (since 0.7.27). A stall finding on claimed work
+  goes to its owner; if the owner doesn't answer within 30 minutes (or twice
+  `queue.wake_retry_interval_seconds`, when that's longer), it moves once to the owner's
+  orchestrator. A note, park, handoff or close on the task answers it. Working activity holds
+  claimed work off "stalled" for at most four hours, where before it had no limit, and a seat that
+  keeps reading its own queue isn't raised as stalled while it does, when OpenRig can't see its
+  activity. Work sent to a seat stopped on purpose says it waits in that seat's queue (its delivery
+  record starts `awaiting-pickup:`, not `unroutable:`), and recovery keeps the reason the seat was
+  stopped. If your hosts will run a mix of 0.7.26 and 0.7.27, upgrade the host the others report to
+  (the hub) first: in testing, a 0.7.26 hub with a 0.7.27 member raised extra false stall findings
+  for healthy work, and in either mixed pairing work completed at the member still appeared in
+  progress at the hub when the test ended.
 - **`queue.wake_human_rung`** — when a seat can't be woken, the last escalation step posts to a
   person: the default person (`rig gateway default <id>`), or the only one registered. With several
   registered and no default it reads `undeliverable:no-default-person` and posts to nobody.
@@ -535,7 +574,8 @@ you that is still running.
 - **`rig watchdog list` / `show` / `status` / `stop`** — did it fire, is it still live, did someone
   stop it. `list` defaults to active, compact, and 100; `--all --full` is the complete history.
   **Quiet skips are not recorded**, so a healthy idle job and a job that never ran look identical
-  in `status` — INDETERMINATE is the honest read until `show` says otherwise.
+  in `status` — INDETERMINATE is the honest read until `show` says otherwise. Since 0.7.27 a job
+  OpenRig can't use is logged once, with its repair, not on every pass.
 - **An alarm whose message has gone stale is worse than no alarm.** When the thread it refers to
   closes, kill it or rewrite it — a successor inheriting an escalation order with no thread
   attached is worse off than one with nothing.
@@ -577,7 +617,9 @@ relay is a reason to inspect the available routing, not to surrender judgment to
   `handoff` into an ungated next step of the same role with the seat closing its own packet,
   instead of resolving the role again. Without it, resolution is unchanged. When that role has
   `preferred_targets`, a same-role handoff that would move the seat closing its own packet to
-  another seat advises passing `--next-owner`.
+  another seat advises passing `--next-owner`. Since 0.7.27 `rig workflow project --next-owner` is
+  honoured for steps that depend on others; where the step being closed has more than one successor
+  without a gate, it fails with `next_owner_ambiguous` (exit 2) instead of ignoring the flag.
 - **`rig workflow status`** — which instances need attention, with reason and next action.
   Inspect the exact exception occurrence and packet: resolved overdue work is reconciled without
   closing an overdue sibling. Registered-human fallback reports missing or ambiguous selection
@@ -724,17 +766,41 @@ team's guidance has a new task carry its own route instead of picking up another
 to a conversation's own address reads as `conversation`, waiting for the conversation to read it,
 not "No live seat by this name". When a desktop app's conversation never hears its team, run
 `rig doctor` before fixing PATH by hand: it gives the exact line for the shell profile (below).
+**Since 0.7.27 more of the team's work keeps the person's route.** A task a seat creates without
+naming a route takes the route of the work it has in progress, when that's one route, so that part's
+permission prompts and result come back to the conversation; a seat's own address is never
+inherited, and when a seat names itself as the route while holding the conversation's work,
+`rig queue create` says so in a note. A seat that handed its routed work on in the last 60 minutes
+sends its prompts to that work's route, and recovery work the stuck-work sweep files keeps the
+stalled work's route. A Codex seat stopped at Codex's command approval reads as a permission prompt,
+and when its work came from the conversation each new approval reaches it as its own task, though of
+several that Codex queues from one parallel step, only the first does. A prompt answered in the seat's
+own terminal while OpenRig is still recording it, or whose record's response
+was lost, is withdrawn from the conversation by the openrig-core plugin instead of left there. A
+permission ask that reaches the conversation guides the person's agent to decide an action that an
+instruction they already gave clearly covers, recording their earlier words and telling them
+afterwards, and to read "stop asking" for what they mean: decide routine work under their words,
+offer `rig seat set-permissions` for the seat's later launches, or pause the work. When the person
+answers one of the team's questions there, the seat that asked gets the answer (`rig queue
+relay-answer` above). A message from a conversation's OpenRig address ends with a reply line a seat
+can use, `rig queue create --destination <address> … --verify`, instead of a `rig send` that can't
+reach a conversation, and a reply hint to a person also says how to ask them to decide. Work for a
+conversation that named itself as its route reads as waiting for that conversation
+(`awaiting-pickup:`), not as a broken address, and the stuck-work sweep waits for the conversation's
+own read instead of filing recovery work. The `rigs` skill is shorter and starts from its principles;
+an agent that just added it is told to read the file (Claude Code doesn't list a skills folder made
+after the session started), and `rig setup` ends with a reminder for the installing agent.
 Some questions and results still fail to arrive. Delivery to the person's own conversation, a
-team's questions included, isn't guaranteed: a team seat can send its result to the operator or
-another seat instead, including after a message tells it the conversation's address has no session.
-A seat's permission prompt can reach no one when its work has no return route to the conversation,
-for example after work passes between team seats, after a seat hands its work on, or when the
-stuck-work sweep assigns recovery work. That native permission-question route supports Claude Code
-team seats, not Codex team seats. If something seems late, list the tasks at the conversation's
-address and check the team's progress. Don't send the person to `tmux attach` a seat as the way to
-answer its questions: the journey brings most of them to their own conversation. A prompt that
-reached no one, or a Codex seat waiting at an approval (below), is still answered in that seat's
-terminal.
+team's questions included, still isn't guaranteed: a team seat can still send its result to another
+seat instead of the conversation. A seat's permission prompt reaches no one when its work has no
+route back to the person: for example, a task a seat creates while it has work in progress for two
+conversations, or a prompt more than 60 minutes after the seat handed its work on. A task whose route
+a seat set to its own address sends its prompts to that seat, not to the person. In the person's own
+Codex conversation, the openrig plugin's hooks must be loaded and trusted. If something seems late,
+list the tasks at the conversation's address and check the team's progress. Don't send the person to
+`tmux attach` a seat as the way to answer its questions: the journey brings most of them to their own
+conversation. A prompt that reached no one, or a Codex seat waiting at approvals (below), is still
+answered in that seat's terminal.
 
 `starter` and `factory` are built in: preview the team, inspect `rig up <team> --cwd . --plan`,
 and follow `docs/reference/getting-started.md`. `first-project` is starter's old name and still
@@ -823,11 +889,31 @@ not have to tear one down to change it, and you rarely have to start from nothin
   address its own request was issued, so answer such a question in that conversation, not as
   yourself; one whose entry names a seat still hears its own questions. A chat app on
   `rig mcp serve --front-door` checks the team every turn and says what a scheduled check needs;
-  there's still no push wake for plain chat. In Claude Desktop's plain chat on 0.7.26, the agent may
-  not mention a team question that's waiting: in one test a question pending for about five minutes
-  went unmentioned in the reply to the person's next, unrelated message, though OpenRig's MCP server
-  tells the agent to list its open items at the start of every turn. Whether Desktop's chat passes
-  those instructions to the model isn't known yet, so there, ask the agent to list its open tasks.
+  there's still no push wake for plain chat. Since 0.7.27 the front door's instructions fit in the
+  4,096 characters Claude Code shows a model, with the check for waiting items first, and before a
+  person agrees to a Claude Desktop scheduled check their agent mentions that Desktop turns on phone
+  notifications for scheduled tasks by default. In Claude Desktop's plain chat, the agent may still
+  not mention a team question that's waiting: in one 0.7.26 test a question pending for about five
+  minutes went unmentioned in the reply to the person's next, unrelated message, though OpenRig's MCP
+  server tells the agent to list its open items at the start of every turn. Whether Desktop's chat
+  passes those instructions to the model isn't known yet, so there, ask the agent to list its open
+  tasks. Since 0.7.27, in Claude Code, the openrig plugin reads Claude Desktop's MCP settings once, on
+  a chat's first prompt; when Desktop also runs an OpenRig server, it tells the agent that the team's
+  questions about work handed over through that server don't come back into the chat by themselves,
+  and that work handed over with the plugin's own tools does bring them back. In the person's own
+  Codex conversation, the plugin's chat wake recovers after a Codex server restart on the person's
+  next message, with no sign of recovery on screen before it; its helpers can briefly overlap, so a
+  task can rarely be submitted twice, and helpers left from 0.7.26 can overlap with new ones through
+  the upgrade. Setup may skip the optional chat-plugin offer, or leave the plugin installed but
+  inactive in the person's conversation: if it isn't active, the agent needs to check for the team's
+  replies itself. If the plugin says it found no `rig`, first find the OpenRig already installed (for
+  example, `command -v rig` in a terminal where `rig` works; `npm prefix -g` can name a different
+  install), then set `OPENRIG_RIG_BIN` to that file's full path in the environment the app starts
+  with (for Claude Code, the `env` block in `~/.claude/settings.json`). Don't install another copy
+  because the app can't find it: the plugin's `npm install -g` notice is for a machine without
+  OpenRig. In Claude Desktop's Code tab, the plugin's MCP connection can stay unavailable after the
+  app restarts or a new session opens; check that the plugin's tools are available before expecting
+  tasks and replies to come in.
 - **A Claude member can bring its own setup** in the rig spec: `agent_file`,
   `append_system_prompt_file`, `plugin_dirs` and `advisor` (an Advisor model). They're copied into
   that seat's own storage, never the project, so one seat in a shared repository can have its own
@@ -846,7 +932,10 @@ not have to tear one down to change it, and you rarely have to start from nothin
   made (`launch_result`), reopens one on resume (`resume`) or lets OpenRig name it
   (`names_conversation`); without those it stays launch-only. A conversation
   that's gone reads `missing`, never quietly replaced. A preset's `first_input: true` hands the
-  harness its first startup text through a private file named by `OPENRIG_FIRST_INPUT`. Examples for
+  harness its first startup text through a private file named by `OPENRIG_FIRST_INPUT`; since 0.7.27
+  that first input carries every startup text file, up to 100 KiB counted in UTF-8 bytes with
+  OpenRig's own identity text included, and a file that would pass that, and every file after it,
+  is left out whole with a warning, even the first. Examples for
   Cursor, Hermes and OpenClaw are in `docs/reference/community-harness-examples/`; OpenClaw's local
   and Gateway-client examples each resume a named conversation. A preset can declare `runner: true`
   (with `launch_result: true`) so activity follows its runner reports, recorded per launch. A runner seat's
@@ -931,6 +1020,19 @@ not have to tear one down to change it, and you rarely have to start from nothin
   only in a running rig, where another seat is live, and never revives a deliberate stop
   (`rig seat stop`, `rig down`, a removal), a failed start or a seat no longer in the spec
   (`docs/reference/rig-spec.md`, "Queue-driven cold start").
+- **`pool:` on a member** (runs since 0.7.27; `docs/reference/seat-pools.md`) — the pool moves
+  waiting work to free pool agents, adds agents named `<member>-s<n>` and stops idle ones, as its
+  block says, once a minute. **A `pool` block that did nothing before starts at the first 0.7.27
+  daemon start**, so it can move work or add agents before anyone stops it; rigs without one don't
+  change. To keep a pool off, stop its job: `rig watchdog list` shows each `seat-pool` job, and
+  `rig watchdog stop <job-id>` stops it. A stopped job stays stopped across launches, re-applies and
+  daemon starts, and can't be turned back on from the CLI. A pool agent still starting when you ran
+  `rig down` is stopped once it's up, `rig up` waits for the pool's calls still in flight after a
+  `rig down`, and a `rig up --existing` of the rig the daemon starts by itself joins the start-up
+  restore that kept a drained pool agent down. Limits: an agent whose session ended outside the pool
+  (it exited, or someone killed it) still counts toward the pool's `max`, so on `max: 1` nothing more
+  is added, and after an uncertain stop `rig up` can be refused with `rig_not_stopped`: run
+  `rig down`, then `rig up` again.
 - **Idle stop** (since 0.7.25; daemon settings, off by default) — `policies.seat_scale.enabled`,
   with the rigs listed in `policies.seat_scale.opt_in_rigs`, lets the daemon stop a provably idle
   seat to free its memory. `policies.seat_scale.observe` is on by default: until it's turned off, an
@@ -989,6 +1091,9 @@ not have to tear one down to change it, and you rarely have to start from nothin
   valid fallback the command refuses rather than strand the rows.
 - **`rig fork`** — take an existing shape and make a variant of it, rather than authoring a new one
   from nothing. Cheaper than it sounds, and the usual right answer when you want *almost* this.
+  Since 0.7.27 a fork carries the source seat's effort, advisor, launch wrapper, process limits and
+  environment, and for Claude its MCP and status-line settings. It refuses, exiting 1, when it can't
+  read the source seat's own launch settings, and names a process limit it couldn't carry.
 - **`rig archive` / `unarchive`** — get a finished rig out of your default view without losing
   anything about it.
 - **`rig attach`** — you are an agent or shell running *outside* any rig: put **yourself** under
@@ -1060,9 +1165,17 @@ version, from checking the environment to a useful report to the OpenRig team.
   Since 0.7.26, if `rig daemon start` ran out of its readiness wait while the daemon was still
   starting, the next `rig daemon start` finishes that start instead of refusing. `rig crash-cart`
   keeps a live or uncertain start reading unverified, and `rig daemon status` agrees with it after a
-  start a reboot interrupted. A daemon that systemd or launchd runs directly, rather than through
-  `rig daemon start`, isn't seen by `rig daemon stop` or `rig crash-cart`, and a `rig daemon start`
-  beside an enabled unit can fail on the port the unit holds: run one or the other, not both.
+  start a reboot interrupted. Since 0.7.27 a daemon that systemd or launchd runs directly, rather
+  than through `rig daemon start`, records itself, so `rig daemon stop`, `rig status` and
+  `rig crash-cart` see it, and on a held port it exits 69 before opening its database;
+  `docs/reference/getting-started.md` gives a sample unit and agent. Stop and start such a daemon
+  through its manager, so a `Restart=always` or `KeepAlive` setting doesn't start the old daemon again
+  (the release notes' "Before you upgrade" gives the steps). The unit and a `rig daemon start` beside
+  it still can't share the port: run one or the other. Under launchd, a start that exits 69 on a held
+  port is tried again after the job's throttle interval. `rig daemon start` and `rig daemon status`
+  say which bearer checks the running daemon started with, and `rig status`, `rig daemon start` and
+  `rig terminal` say to read a waiting seat with `rig capture` and, when its ask is in your queue,
+  answer it with `rig seat decide-permission`.
   Since 0.7.15 start gives the child it started a 180-second readiness budget, with a progress
   line about every 20 s: let it finish rather than starting again. Synchronous work can run past
   the budget, and it isn't a cure for a slow start. `rig config set daemon.start_readiness_wait_seconds <seconds>`
@@ -1115,12 +1228,23 @@ version, from checking the environment to a useful report to the OpenRig team.
   run in between; queue reads that need only a row's existence or state skip the waiting work, and
   the stuck-work sweep loads the people registry once per pass. `rig queue list` and
   `rig queue show` are faster again: most of 0.7.25's slowdown is gone, though some reads are still
-  slightly slower than on 0.7.24. So when someone asks whether 0.7.26 fixes a slow daemon, say what
-  changed, not that every stall is gone.
+  slightly slower than on 0.7.24. Since 0.7.27 `rig ps` looks up each seat's address once per read,
+  and each lookup is cheaper; the start-up and daily retention sweep archives in short steps, so the
+  daemon answers other requests while it runs; a queue event refreshes only the waits blocked on its
+  own task; runners redial the daemon with a growing, randomised delay, and the daemon sends a
+  keepalive on their idle streams (a runner of your own should skip the `: keepalive` comment lines,
+  as the runner contract says); and the context collector leaves an identical copy of its script
+  alone instead of rewriting it on every check, so a repository that tracks it stays clean. So when
+  someone asks whether 0.7.26 or 0.7.27 fixes a slow daemon, say what changed, not that every stall
+  is gone.
 - **`rig doctor`** — is the *installation* wired up correctly, or are you chasing a bug that is
   really a broken install. It checks Claude and Codex installs, and a login or configured provider
-  credential, the way setup does; it fails for a harness the person doesn't use, which they can
-  ignore. A pass is not "ready": local credential availability is not proof that a provider accepts
+  credential, the way setup does. Since 0.7.27 it checks only the runtimes chosen with
+  `rig setup --providers`; with no choice recorded it skips a runtime that isn't installed when the
+  other one is, so it can exit 0 on a machine with one runtime, and a version check that fails for
+  another reason says `version check failed`. On Windows it still reads a runtime that isn't installed
+  as a failed version check unless the recorded choice leaves that runtime out: record it with
+  `rig setup --providers`. A pass is not "ready": local credential availability is not proof that a provider accepts
   the credential or that an agent can work. `rig setup` and `rig doctor` also check that tmux
   can capture a pane, on a throwaway server (`tmux_capture`); no tmux version is refused. When the
   configured port's daemon belongs to another OS user (by `/healthz`'s `euid`), doctor warns and names the fix:
@@ -1531,7 +1655,8 @@ scheme, and nothing downstream can see it.
   Non-code work can name its actual artifact instead of inventing a commit. Evidence capture,
   policy acceptance, higher outcome judgment and publication remain separate decisions.
 - **`rig workspace doctor` / `validate`** — does the daemon agree with you about where the work
-  tree is, and which files are missing the frontmatter their kind requires.
+  tree is, and which files are missing the frontmatter their kind requires. Since 0.7.27, with
+  `--json`, either prints the daemon's error as JSON on stdout; the exit code is still 1.
 - **OpenRig Software Factory** — when a first team needs continuing reviewed work or one or two more seats in its running rig; covers queue-only and optional Workflow paths, context/work ownership, wake and token costs, permissions, and optional custom-rig authoring. Discover the bundled recipe with `rig context show skills/core/openrig-software-factory --json`, then load `rig context get skills/core/openrig-software-factory/SKILL.md`; use guidance compatible with the installed build.
 - **`rig context work-install --project … --mission … --slice … [--deliver]`** — resolves the ordered
   System World, topology, and Project World plan. Add `--runtime` to see the composed managed skill
@@ -1713,7 +1838,8 @@ reaching them is ordinary work rather than an escalation.
 - **Which machines exist and how each is reached is a declared registry** — read the entry rather
   than guessing a hostname, because entries do not all use the same transport.
 - **`rig file copy`** — move a file between hosts without hand-rolling `scp` and guessing the
-  address.
+  address. Since 0.7.27 `rig file copy dir/.` (or `.`) copies the folder's contents, not a folder
+  named after it.
 - **`rig gateway human list` / `show`** — discover registered humans and inspect configured,
   enabled, active, ready, reason, and next action. Use the returned `<entityId>@external`
   address; a username or kernel seat is not a human delivery address.
@@ -1850,11 +1976,12 @@ your circumstances is configuration, and the ones that are not, another agent ca
   `rig` command per call. Since 0.7.26 a Claude seat launched on 0.7.26 doesn't stop at a Read
   prompt for its own work and topology files (`SPEC.md`, `NOTES.md`, `PROGRESS.md`, `LEARNED.md`,
   its recap and restore maps) in a managed restore, and the team permission hook no longer asks about
-  read-only forms such as `rig compact --state`, `--plan` and `--dry-run`. A Claude seat already
-  running when you upgraded gets those Read grants at its next ordinary launch. Until then, and after
-  a restart that keeps its conversation or a provider switch, it can still stop at a Read prompt for
-  its own files during a managed restore: answer the prompt, and check when the seat was launched
-  before calling it a new failure. Codex team seats run
+  read-only forms such as `rig compact --state`, `--plan` and `--dry-run`. Since 0.7.27 a Claude
+  seat continued with its conversation (a restart that keeps it, or a provider switch) gets those
+  Read grants too. A Claude seat already running when you upgrade gets them only when it's next
+  launched, including a launch that keeps its conversation; until then it can still stop at a Read
+  prompt for its own files during a managed restore: answer the prompt, and check when the seat was
+  launched before calling it a new failure. Codex team seats run
   `workspace-write` with the workspace root and their pod's state folder writable. When Codex's
   own config check shows a default-sandbox seat is eligible, OpenRig turns its network access on
   (`network_access = false` keeps it off); if that check can't be read, the launch is left
@@ -1875,12 +2002,12 @@ your circumstances is configuration, and the ones that are not, another agent ca
   limit: Codex team seats are not yet asked before lifecycle commands. Since 0.7.24 `rig up` (and
   `--plan`), a seat's first `rig launch`, `rig grow` and `rig seat set-permissions` warn when a Codex
   seat's sandbox can't reach `rig`, the OpenRig home or node, or leaves network off, and say what
-  breaks; nothing is refused (`docs/reference/rig-spec.md`). On 0.7.26 a Codex seat whose
-  permissions turn network off can't reach the OpenRig daemon from its sandbox, so each `rig` call
-  that needs the daemon waits at a Codex approval in that seat's terminal, and after the first, those
-  approvals may not reach the person's conversation. Answer them in that terminal (`rig ps --nodes`
-  shows the waiting seat), or give the seat network access with its writes still limited to the
-  project.
+  breaks; nothing is refused (`docs/reference/rig-spec.md`). A Codex seat whose permissions turn
+  network off can't reach the OpenRig daemon from its sandbox, so each `rig` call that needs the
+  daemon waits at a Codex approval in that seat's terminal. Since 0.7.27 each new approval reaches the
+  person's conversation when the seat's work came from it, but of several that Codex queues from one
+  parallel step, only the first does. Answer them in that terminal (`rig ps --nodes` shows the
+  waiting seat), or give the seat network access with its writes still limited to the project.
 - **A team Claude Code seat's permission prompt also goes to a person through OpenRig** (since
   0.7.24; `openrig-core` 0.1.40's `PermissionRequest` hook). For up to a day it's an ask
   (`qitem-runner-permission-…`) with the exact action, to the person chosen for the seat

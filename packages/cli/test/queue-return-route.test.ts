@@ -34,6 +34,11 @@ describe("queue create --return-route", () => {
   });
   const create = (d: QueueDeps, extra: string[]) => queueCommand(d).parseAsync(["create", "--destination", "operator-agent@kernel",
     "--body", "Goal: add word counts", "--summary", "the goal", "--no-nudge", ...extra], { from: "user" });
+  // The receipt's answer advice is conditional: only a person's conversation gets the answer's return when it closes a question.
+  const answerLine = "If this address is the person's conversation, record their answer to a question that arrives there by closing it, with the "
+    + "same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): rig queue update <id> "
+    + "--state done --closure-reason no-follow-on --resolution '<their words>'";
+  const routeLines = () => stderr.filter(l => l.startsWith("Return route: ") || l.startsWith("If this address is the person's conversation"));
 
   it("auto needs no address of its own: it sends the request without a source and prints the issued address", async () => {
     await create(deps("conversation-3f2a9c1b7e44@kernel"), ["--return-route", "auto"]);
@@ -54,9 +59,11 @@ describe("queue create --return-route", () => {
       + "and its seats' prompts (not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending,in-progress, and put "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' in front of your other queue commands for this work. Where your app wakes you "
-      + "when a background command ends, start this wait in the background now, and again after you handle each task, with the openrig plugin "
+      + "when a background command ends, start this wait in the background now, and again after you handle each task (it ends on any pending "
+      + "task there, so claim each one it brings first; claiming isn't answering), with the openrig plugin "
       + "too (its hooks check only for two hours after each Claude Code turn): until "
       + "OPENRIG_SESSION_NAME='conversation-3f2a9c1b7e44@kernel' rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
+    expect(routeLines().at(-1)).toBe(answerLine);
   });
 
   // Slice 15: the record the openrig plugin's hooks read. Only an issued address on this host's daemon is recorded with the
@@ -164,15 +171,19 @@ describe("queue create --return-route", () => {
     expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: front@kernel@host-a is recorded with this work. It names a "
       + "conversation on another host, and the work's host sends prompts only to a route on its own host: this work's questions and its seats' "
       + "prompts follow their usual path."]);
+    expect(routeLines()).toHaveLength(1); // a route on another host gets no answer advice
     // Created here, with this host's route: the receipt is as before.
     stderr = [];
     await run(respond("front@kernel"), []);
     expect(stderr.filter(l => l.startsWith("Return route: "))).toEqual(["Return route: front@kernel. This work's questions and its seats' prompts "
       + "(not choice dialogs) come there as tasks. At each wake, before anything else, check that address first: "
       + "OPENRIG_SESSION_NAME='front@kernel' rig queue list --owned --state pending,in-progress. Where your app wakes you when a background "
-      + "command ends, start this wait in the background now, and again after you handle each task, with the openrig plugin too (its hooks "
+      + "command ends, start this wait in the background now, and again after you handle each task (it ends on any pending task there, so "
+      + "claim each one it brings first; claiming isn't answering), with the openrig plugin too (its hooks "
       + "check only for two hours after each Claude Code turn): until OPENRIG_SESSION_NAME='front@kernel' "
       + "rig queue list --owned --state pending --json 2>/dev/null | grep -q '\"qitemId\"'; do sleep 20; done"]);
+    // An ordinary seat naming itself gets the answer advice only under its condition: it isn't the person's conversation.
+    expect(routeLines().slice(1)).toEqual([answerLine]);
   });
 
   it("prints a host-qualified return route for a parked create", async () => {
@@ -196,6 +207,7 @@ describe("queue create --return-route", () => {
     expect(stderr.filter(line => line.startsWith("Return route: "))).toEqual(["Return route: front@kernel@host-a is recorded with this work. It names a "
       + "conversation on another host, and the work's host sends prompts only to a route on its own host: this work's questions and its seats' "
       + "prompts follow their usual path."]);
+    expect(routeLines()).toHaveLength(1);
   });
 
   it("a local create whose named route is a registered person's prints the daemon's reason and no route line", async () => {
@@ -221,5 +233,23 @@ describe("queue create --return-route", () => {
     await create(deps(null), ["--source", "front@kernel"]);
     expect(JSON.parse(JSON.stringify(posted[0]))).not.toHaveProperty("returnRoute");
     expect(stderr.some(l => l.startsWith("Return route:"))).toBe(false);
+  });
+
+  it("a route carried from the routed work you hold prints its own line and no answer advice", async () => {
+    const d: QueueDeps = { ...deps(null), clientFactory: () => ({
+      post: async (_url: string, body: Record<string, unknown>) => {
+        posted.push(body);
+        return { status: 201, data: { qitemId: "qitem-x", sourceSession: "dev-build@starter", destinationSession: body.destinationSession,
+          state: "pending", body: body.body, returnRoute: "conversation-5d1e8a2c9b30@team", returnRouteBasis: "inherited" } };
+      },
+    }) as unknown as ReturnType<QueueDeps["clientFactory"]> };
+    await create(d, ["--source", "dev-build@starter"]);
+    expect(routeLines()).toEqual(["Return route: conversation-5d1e8a2c9b30@team, carried from the routed work you hold. This work's questions "
+      + "and its seats' prompts (not choice dialogs) go to that conversation as tasks."]);
+  });
+
+  it("relay-answer's help sends an ordinary question at the person's own conversation to its close, and a permission ask to its decision", () => {
+    const relay = queueCommand(deps(null)).commands.find((c) => c.name() === "relay-answer")!;
+    expect(relay.description()).toContain("(an ordinary question addressed to the person's own conversation is closed there with rig queue update --resolution instead; a seat's permission ask there is decided with rig seat decide-permission)");
   });
 });

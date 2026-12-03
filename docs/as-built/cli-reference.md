@@ -935,7 +935,7 @@ It drives the maintained OpenShell reference; see the [OpenShell example](../ref
 | `rig auth` | — | — |
 | `rig auth status` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth list` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
-| `rig auth save <profile>` | — | `--runtime <runtime>` |
+| `rig auth save <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth switch <profile>` | — | `--runtime <runtime>`<br>`--codex-home <dir>`<br>`--host <id>` |
 | `rig auth sign-out` | — | `--runtime <runtime>`<br>`--profile <profile>`<br>`--codex-home <dir>`<br>`--json` |
 | `rig auth validate <profile>` | — | `--runtime <runtime>` |

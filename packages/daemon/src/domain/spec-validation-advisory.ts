@@ -20,10 +20,22 @@
  *  INHERITED Object.prototype member instead of undefined — the detector then threw mid-pass and
  *  the advisory fabricated a canonical id. With no prototype, every non-measured key reads
  *  undefined and both consumers' `?? `/null fallbacks behave. Keep this representation when
- *  extending the map; the suites pin the prototype and the behavior. */
+ *  extending the map; the suites pin the prototype and the behavior.
+ *
+ *  opus, sonnet and haiku are measured against Claude Code 2.1.322's `/model` picker on the Anthropic
+ *  API (test/fixtures/claude-model-2.1.322.txt): Opus 5.5, Sonnet 5.5, Haiku 5.5. Update them when
+ *  Claude Code moves an alias. fable stays at claude-fable-5-1: Claude Code resolves it to Fable 5.1
+ *  or Fable 5.2 depending on its version, and one entry can't follow both, so moving it would make a
+ *  seat observed on claude-fable-5-1 compare as divergent. Other providers resolve some aliases to
+ *  older models, which this map doesn't follow either. */
 export const CANONICAL_MODEL_PINS: Record<string, string> = Object.assign(
   Object.create(null) as Record<string, string>,
-  { fable: "claude-fable-5-1" },
+  {
+    opus: "claude-opus-5-5",
+    fable: "claude-fable-5-1",
+    sonnet: "claude-sonnet-5-5",
+    haiku: "claude-haiku-5-5",
+  },
 );
 
 /**
