@@ -95,6 +95,15 @@ function record(h: Home, runId: string, fields: Partial<ExecRun>): string {
 }
 
 describe("rig exec", () => {
+  it.skipIf(process.platform === "win32")("skips a non-executable adapter ahead of the installed one on PATH", async () => {
+    const h = setup();
+    writeFileSync(join(h.home, "claude-agent-acp"), "", { mode: 0o644 });
+    h.env.PATH = [h.home, h.env.PATH].join(delimiter);
+    const plan = await rig(h, ["run", "qitem-task", "--harness", "claude", "--plan"]);
+    expect(plan.code).toBe(0);
+    expect(plan.out).toContain(`0.101.0 at ${join(h.home, "node_modules", ".bin", "claude-agent-acp")}`);
+  });
+
   it("finds each harness's adapter and native versions, and names the install when it's missing", () => {
     const h = setup();
     const claude = resolveHarness(HARNESSES.claude!, { PATH: h.env.PATH });
