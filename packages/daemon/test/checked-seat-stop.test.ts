@@ -321,4 +321,25 @@ describe("seat-stop.v1 checked stop", () => {
     expect(stops()).toHaveLength(2);
     expect(commands.some(command => command.includes("kill-session"))).toBe(false);
   });
+
+  // A seat pool's own stop (startup.ts wires it so) records no stop before a first start: the pool's `drained` phase is
+  // its own hold, and the record would keep the agent down after the pool brings it back. It's refused as before.
+  it("records no stop before a first start for a caller that opts out, and refuses as before", async () => {
+    const a = seat("dev.a");
+    repo.addNode(a.node.rigId, "dev.empty", { runtime: "claude-code" });
+    const rolled = seat("dev.rolled");
+    registry.updateStatus(rolled.session.id, "superseded");
+    onProbe = () => { throw new Error("can't find session: gone"); };
+    const pool = (name: string, review?: unknown) => service.stopSeat({ seatRef: name, reason: "seat pool drain", operator: null,
+      ...(review !== undefined ? { expected: review } : {}), retryable: true, recordBeforeFirstStart: false });
+    expect(await pool(rolled.name, expected(rolled.name))).toMatchObject({ ok: false, code: "session_not_live" });
+    expect(await pool("dev.empty", expected("dev.empty"))).toMatchObject({ ok: false, code: "no_session" });
+    expect(await pool("dev.empty")).toMatchObject({ ok: false, code: "no_session" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 0 });
+    // The same seats, stopped by a person: recorded.
+    expect(await stop(rolled.name, expected(rolled.name))).toMatchObject({ ok: true, beforeFirstStart: true });
+    expect(await stop("dev.empty", expected("dev.empty"))).toMatchObject({ ok: true, beforeFirstStart: true });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 2 });
+    expect(commands.some(command => command.includes("kill-session"))).toBe(false);
+  });
 });

@@ -1363,9 +1363,13 @@ export class SeatLifecycleService {
   /** Stop one managed seat; an explicit expected tuple activates strict identity checks. `recheck` (in-process only, with
    *  `expected`) is the caller's own refusal, run at the final step before each effect, after the liveness probe.
    *  `retryable` (in-process only, with `expected`; a seat pool's own stop) puts this stop's request back after a failure
-   *  proven to have had no effect also when the session was already exited, so the caller can try again. */
+   *  proven to have had no effect also when the session was already exited, so the caller can try again.
+   *  `recordBeforeFirstStart: false` (in-process only; a seat pool's own stop) records no stop for a seat that has never
+   *  started: the seat is refused as before (`no_session`, or `session_not_live` for a session already gone), because a
+   *  pool's `drained` phase is its own hold and that record would hold the agent down after the pool brings it back. */
   async stopSeat(input: {
     seatRef: string; reason: string; operator?: string | null; expected?: unknown; recheck?: () => SeatRefusal | null; retryable?: boolean;
+    recordBeforeFirstStart?: boolean;
   }): Promise<StopSeatResult> {
     const required = this.requireReason(input.reason);
     if (required) return required;
@@ -1382,7 +1386,12 @@ export class SeatLifecycleService {
     const seat = this.describe(resolved);
 
     const session = this.latestSession(resolved.nodeId);
-    if (!session) return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
+    if (!session) {
+      if (input.recordBeforeFirstStart === false) {
+        return { ok: false, code: "no_session", message: `Seat "${input.seatRef}" has no session to stop (checked: latest sessions row for node ${seat.logicalId}).` };
+      }
+      return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
+    }
     if (session.origin === "claimed") {
       return this.earlierHandoverRefusal(resolved.nodeId, session, "stop refuses to kill it") ?? {
         ok: false,
@@ -1402,7 +1411,9 @@ export class SeatLifecycleService {
         return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator);
       }
       // No session of this seat ever reached ready, and none is current: the seat has never started.
-      if (neverStarted(this.db, resolved.nodeId)) return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
+      if (input.recordBeforeFirstStart !== false && neverStarted(this.db, resolved.nodeId)) {
+        return this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
+      }
       return {
         ok: false,
         code: "session_not_live",
@@ -1416,7 +1427,8 @@ export class SeatLifecycleService {
 
   /** Hold the existing lifecycle lease from selection validation through terminal and DB effects. */
   private async stopSeatChecked(
-    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null; retryable?: boolean }, expected: StopPrecondition,
+    input: { seatRef: string; reason: string; operator?: string | null; recheck?: () => SeatRefusal | null; retryable?: boolean;
+      recordBeforeFirstStart?: boolean }, expected: StopPrecondition,
   ): Promise<StopSeatResult> {
     const guard = this.tmuxAdapter.deliveryGuard;
     if (!guard) return { ok: false, code: "guard_unavailable", message: "Checked stop requires the delivery guard." };
@@ -1429,6 +1441,9 @@ export class SeatLifecycleService {
     };
     const initial = selection();
     if (initial) return initial;
+    if (expected.sessionId === null && input.recordBeforeFirstStart === false) {
+      return { ok: false, code: "no_session", message: "The selected seat has no session to stop." };
+    }
     // The caller's own refusal, read after the lease and the probe, like the live stop's: a stop it withdrew isn't recorded.
     const recordIfStillWanted = (seat: SeatDescriptor): StopSeatResult =>
       input.recheck?.() ?? this.recordStopBeforeFirstStart(seat, input.reason, input.operator);
@@ -1457,7 +1472,7 @@ export class SeatLifecycleService {
           if (this.holdsKeepAliveSeatDown(resolved.nodeId, session)) {
             return this.recordKeepAliveSeatDown(resolved, session, input.reason, input.operator, selection);
           }
-          if (neverStarted(this.db, resolved.nodeId)) return recordIfStillWanted(seat);
+          if (input.recordBeforeFirstStart !== false && neverStarted(this.db, resolved.nodeId)) return recordIfStillWanted(seat);
           return { ok: false, code: "session_not_live", message: `Session "${session.session_name}" is absent in tmux; there is nothing to stop.`, guidance: "A dead seat with stale records is returned to launchable with: rig seat clean" };
         }
         const recheck = input.recheck;
