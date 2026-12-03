@@ -1241,8 +1241,9 @@ A systemd user unit, `~/.config/systemd/user/openrig-daemon.service`. `ExecStart
 names your `node` (`command -v node`) and the daemon entry inside the installed
 CLI, `$(npm root -g)/@openrig/cli/daemon/dist/index.js` for a global npm install.
 The entry takes no arguments; its environment sets it up. If its arguments include
-`--help` or `--version`, it answers and exits 0; otherwise any argument stops it with
-exit 64. Either way it starts no daemon and opens no database.
+`--help` or `--version`, it answers and exits 0, starting no daemon. Any other
+argument is ignored with a warning on stderr, and the daemon starts from its
+environment as it would without it.
 
 ```ini
 [Unit]

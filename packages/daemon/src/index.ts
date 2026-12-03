@@ -610,15 +610,15 @@ const isDirectRun =
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
-// The entry takes no arguments: a help or version request is answered, and any other argument refused, before the
-// daemon starts or its database opens.
+// The entry takes no arguments: a help or version request is answered before the daemon starts or its database opens;
+// any other argument gets a warning that it was ignored, and the daemon starts as it would without it.
 const entryAnswer = isDirectRun ? daemonEntryArguments(process.argv.slice(2)) : null;
 
-if (entryAnswer) {
-  if (entryAnswer.stdout) process.stdout.write(entryAnswer.stdout);
-  if (entryAnswer.stderr) process.stderr.write(entryAnswer.stderr);
-  process.exitCode = entryAnswer.exitCode;
+if (entryAnswer?.exit) {
+  process.stdout.write(entryAnswer.stdout);
+  process.exitCode = 0;
 } else if (isDirectRun) {
+  if (entryAnswer) process.stderr.write(entryAnswer.stderr);
   // Before anything spawns: the tmux server this daemon starts passes its
   // environment to every seat, so drop the launching session's identity.
   const removed = removeParentSessionEnv(process.env);
