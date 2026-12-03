@@ -2,6 +2,7 @@
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { verifyClaudePaneProcess } from "../src/domain/native-process-lineage.js";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import type { ClaudeLaunchTarget } from "../src/domain/claude-managed-launch.js";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -474,6 +475,8 @@ describe("Claude fresh in-place handover readiness", () => {
     const { node, sessionId } = seedSeat({ runtime: "claude-code" });
     const fork = mode.startsWith("fork-");
     const stagedFork = mode === "fork-staged-resumes";
+    const launchWrapper = ["/fixture/grant-claude", "/fixture/seat-scratch", "--"];
+    if (stagedFork) rigRepo.setNodeLaunchWrapper(node.id, launchWrapper);
     const parentToken = "11111111-1111-4111-8111-111111111111";
     const missingConversation = mode === "fork-missing-conversation";
     if (fork && sessionId) sessionRegistry.updateResumeToken(sessionId, "claude_id", parentToken, "scrape");
@@ -627,8 +630,12 @@ describe("Claude fresh in-place handover readiness", () => {
     });
     const claude = new ClaudeCodeAdapter({ tmux: target, fsOps: { exists: () => false, readFile: fsError,
       writeFile: fsError, mkdirp: fsError, copyFile: fsError }, listProcesses, sleep: async () => {}, sessionIdFactory: () => successorToken,
-      ...(headerless || stagedFork ? { claudeManagedLaunch: { prepare: async () => ({ command: (args: readonly string[]) => `claude ${args.join(" ")}`,
-        assertCurrent: () => {}, configDir: "/fixture" }) } as never } : {}) });
+      ...(headerless || stagedFork ? { claudeManagedLaunch: {
+        prepare: async (request: ClaudeLaunchTarget) => ({
+          command: (args: readonly string[]) => [...(request.launchWrapper ?? []), "claude", ...args].join(" "),
+          assertCurrent: () => {}, configDir: "/fixture",
+        }),
+      } as never } : {}) });
     const reads: { elapsed: number; successorRuntimeStarted: boolean; result: ReadinessResult }[] = [];
     const readiness = vi.fn(async (binding) => {
       const result = await claude.checkReady(binding);
@@ -672,6 +679,10 @@ describe("Claude fresh in-place handover readiness", () => {
     observations.push({ mode, result, trace, reads, listProcessesCalls: listProcesses.mock.calls.length,
       sessions, respawn: respawnPane.mock.calls });
     if (fork) {
+      if (stagedFork) {
+        expect(forkCommand.startsWith("/fixture/grant-claude /fixture/seat-scratch -- claude ")).toBe(true);
+        expect(forkCommand).toContain(`--resume ${parentToken} --fork-session`);
+      }
       expect(packetPasted).toBe(false);
       expect(reads[0]).toMatchObject({ successorRuntimeStarted: true, result: { ready: false } });
       if (missingConversation) {
