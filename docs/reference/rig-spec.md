@@ -1770,6 +1770,8 @@ model's waiting rows to free pool agents, adds agents and drains idle ones. See 
 Set a member’s `runtime` to `omp-tui` to launch the stock `omp` terminal UI. Keep
 `runtime: omp` for the RPC runner, including its run-bound reporting and optional
 input channel. Each choice has its own state directory and resume-token type.
+`omp-tui` is new in 0.7.28 and hasn't been tested with OMP itself yet, so try it
+on a test rig first.
 
 The TUI loads OpenRig’s seat extension to report readiness, activity, context usage
 and the exact session file. It acknowledges a managed paste in its composer before

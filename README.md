@@ -55,6 +55,7 @@ Already have OpenRig? Use the tag that matches `rig --version`, or upgrade first
 
 If `rig seat set-runtime --help` lists `omp-tui`, you can tell the agent “Use Oh My Pi’s terminal UI for the reviewer.”
 That selects `runtime: omp-tui` for the reviewer. Other OMP seats use the RPC runner (`runtime: omp`) by default.
+`omp-tui` is new in 0.7.28 and hasn't been tested with OMP itself yet, so try it on a test rig first.
 
 Prefer to type the commands yourself? [Install it yourself ↓](#install-it-yourself)
 
@@ -253,7 +254,10 @@ user's home; changing `OPENRIG_HOME` alone does not isolate provider configurati
   `~/.codex/config.toml`). With hooks enabled, daemon startup ensures the OpenRig
   activity relay commands and their trust hashes when a Codex seat is already
   recorded; otherwise the first Codex launch does so. With hooks disabled, startup
-  can remove a stale OpenRig-managed hook block even without a Codex seat. Seat startup adds
+  can remove a stale OpenRig-managed hook block even without a Codex seat. If you
+  turned off one of OpenRig's activity hooks there (`enabled = false`), removing
+  them saves that choice in `.openrig-activity-hook-disables.json` in the same
+  folder, so the hook comes back turned off. Seat startup adds
   `trust_level = "trusted"` for the workspace; selected config resources can
   add MCP settings. Managed launches pass `-c check_for_update_on_startup=false`,
   which writes no config; a recognized update notice that still appears can be

@@ -8,10 +8,12 @@ Tell the person what you're about to run and why before you run it. Don't instal
 machine without a yes, and don't start a team, including `rig up`, without their yes to what it will start; a yes they
 already gave for that same launch counts, so don't ask twice. Starting OpenRig and a team writes files: Codex hooks and settings in
 `~/.codex/config.toml`, Claude Code workspace trust in `~/.claude.json`, discovery skills in `~/.claude/skills` and
-`~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, activity hooks in
-`.claude/settings.local.json` and a status line there unless the project already has its own, plus the team's skills
-and plugins. Unless a permission policy, a per-seat choice or (for Codex) a named profile applies, the kernel's own
-seats run with an operational default: Codex with `-s danger-full-access -a never`, and Claude Code with its file
+`~/.agents/skills`, and, in the repository, managed guidance in `AGENTS.md` or `CLAUDE.md`, plus the team's skills
+and plugins. A Claude Code seat that OpenRig starts gets its activity hooks and OpenRig's status line in its own launch
+settings, not the repository, and a status line the person already has takes precedence; a Claude session that's
+already running and joins inside tmux gets OpenRig's status line in `.claude/settings.local.json` unless that file
+already sets another one. Unless a permission policy, a per-seat choice or (for Codex) a named profile applies, the
+kernel's own seats run with an operational default: Codex with `-s danger-full-access -a never`, and Claude Code with its file
 tools, web fetches and operational commands, including reads under the home folder, allowed without asking. Say so
 before you start OpenRig ([the full list](https://github.com/mvschwarz/openrig#what-openrig-changes-on-your-machine)).
 
