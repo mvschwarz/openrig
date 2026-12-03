@@ -622,6 +622,7 @@ interface ValidateOptions {
  */
 export function isRelativeSafePath(p: string): boolean {
   if (!p || p.length === 0) return false;
+  if (/^[A-Za-z]:/.test(p)) return false;
   if (p.startsWith("/")) return false;
   if (p.includes("\\")) return false;
   const segments = p.split("/");

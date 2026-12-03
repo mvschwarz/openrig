@@ -838,4 +838,11 @@ describe("isRelativeSafePath", () => {
     expect(isRelativeSafePath("foo//bar")).toBe(false);
     expect(isRelativeSafePath(".")).toBe(false);
   });
+
+  it("rejects Windows drive-absolute and drive-relative paths", () => {
+    expect(isRelativeSafePath("C:/Windows/System32")).toBe(false);
+    expect(isRelativeSafePath("C:\\Windows")).toBe(false);
+    expect(isRelativeSafePath("C:relative")).toBe(false);
+    expect(isRelativeSafePath("c:/lower")).toBe(false);
+  });
 });
