@@ -156,6 +156,7 @@ describe("READ_THROUGH_ALLOWLIST matcher (arch P1 — the named closed set)", ()
       "/api/specs/library/:id/review",
       "/api/scopes/slice", // #3093 fleet Projects read-view
       "/api/queue/open-human-updates",
+      "/api/transcripts/:session/tail", // Talk: a paired seat's answer is its terminal transcript
     ]);
   });
 });

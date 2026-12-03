@@ -71,6 +71,9 @@ export const READ_THROUGH_ALLOWLIST = [
   // same GET discipline as the reads above (origin shape stays the law).
   "/api/scopes/slice",
   "/api/queue/open-human-updates",
+  // Talk: a paired seat's answer is its terminal transcript, read on its own machine (the read `rig transcript --host`
+  // already makes). Only the tail: the grep sibling stays local.
+  "/api/transcripts/:session/tail",
 ] as const;
 
 export function isReadThroughPath(path: string): boolean {

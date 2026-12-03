@@ -66,6 +66,29 @@ export interface RemoteJsonFailure {
   payload?: unknown;
   /** The answer exceeded the caller's `maxBytes` and wasn't read further (kind "network"). */
   tooLarge?: true;
+  /** For kind=network before any answer: the connection error's code (`ECONNREFUSED`, …), when it has one. */
+  causeCode?: string;
+}
+
+/** Connection errors that prove the request never reached the remote daemon: the connection was never made. The same list
+ *  as the CLI's `requestMayHaveArrived` (client.ts). A reset, an unreachable route or a lost interface on a socket that
+ *  may already have sent the request is left out, so it reads as an unknown outcome. */
+const NOT_CONNECTED_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EADDRNOTAVAIL", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_URL"]);
+
+/** True only when the request provably never reached the remote daemon, so a write it carried didn't happen there. A
+ *  timeout, a reset or an unreadable answer may have arrived, and a caller whose request writes must not read it as
+ *  "not done". */
+export function requestNeverConnected(result: RemoteJsonFailure): boolean {
+  if (result.kind === "bearer") return true;
+  return result.kind === "network" && result.status === undefined && result.outcome !== "indeterminate"
+    && result.causeCode !== undefined && NOT_CONNECTED_CODES.has(result.causeCode);
+}
+
+/** The connection error's code, from fetch's `cause` (undici) or the error itself. */
+function connectionCode(err: unknown): string | undefined {
+  const cause = (err as { cause?: { code?: unknown } } | null)?.cause;
+  const code = cause && typeof cause.code === "string" ? cause.code : (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : undefined;
 }
 
 export type RemoteJsonResult = { ok: true; status: number; payload: unknown } | RemoteJsonFailure;
@@ -140,7 +163,8 @@ export async function remoteJsonRequest(host: HttpHostEntry, path: string, opts:
   } catch (err) {
     clearTimeout(timer);
     if (controller.signal.aborted) return { ok: false, kind: "timeout", phase: "request", detail: "" };
-    return { ok: false, kind: "network", detail: (err as Error).message };
+    const causeCode = connectionCode(err);
+    return { ok: false, kind: "network", detail: (err as Error).message, ...(causeCode ? { causeCode } : {}) };
   }
 
   // A redirect the caller won't follow is classified on its status alone; its body is never read.

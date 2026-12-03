@@ -536,6 +536,22 @@ Detail reads remain separate; clients need not fetch every body just to label co
   or health, and the loud outcomes stay in `recentHistory`.
 - **`POST /api/transport/send`** takes `urgent: true`, the same as `rig send --urgent`. The daemon records who
   marked it from the sender identity, not from the body.
+- **A seat on another registered machine:** `POST /api/transport/send` and `POST /api/transport/capture` take
+  `host`, an http-registered host id from `hosts.yaml`. The daemon makes the same call `rig send --host` and
+  `rig capture --host` make, to that machine's own route, which decides delivery as it does for its own seats.
+  - **The send** is wrapped with the sender's origin (`member@rig@<this machine>`, from the sender identity, never the
+    body).
+  - **The answer** carries `host`, `session`, `stamp`, `sentLine` (the message's `Sent:` line, for finding it in the
+    seat's transcript) and `outcome`:
+    - the remote's own result under `remote` (`delivered`, or its outcome such as `retained`);
+    - `unconfirmed` (202): no answer after the request may have arrived. It may have been delivered, so read the seat
+      before sending again;
+    - `unavailable` (the machine wasn't reached), `auth-failed`, or `refused` (the machine's own error).
+  - **Refused before any connection:** an unknown host (404) or an ssh-registered one (409), and on a send to another
+    machine `expectedIdentity`, `submitOnly` and `deliveryId` (400).
+  - **The seat's reply:** read `GET /api/transcripts/<session>/tail?host=<id>`, which the read-through passes to that
+    machine.
+  - Without `host`, or with one naming this machine, both routes work as before.
 - **`POST /api/scope/approve`** is what `rig scope slice approve` and `rig scope mission approve` call. The body
   takes `scopeTier` (`slice` or `mission`), `scopePath`, and optionally `approvalScope` (`spec` or `delivery`, the
   default), `missionsRoot`, `onBehalfOf`, `reApprove`, `reason` and `lockedArtifacts`. The approver is the
