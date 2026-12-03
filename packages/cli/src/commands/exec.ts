@@ -471,17 +471,22 @@ Guide: rig context get reference/acp-agents.md`)
       const seat = readOpenRigEnv("OPENRIG_SESSION_NAME", "RIGGED_SESSION_NAME");
       let source: ExecRun | undefined;
       if (opts.fromRun !== undefined) {
-        if (opts.harness || agent.length || opts.loadSession || opts.cwd) {
-          console.error("--from-run uses the recorded agent, working directory and session; omit --harness, --cwd, --load-session and any explicit agent command.");
-          process.exitCode = 1;
-          return;
-        }
         const rig = seat && sessionRigOf(seat);
         source = execRunId.test(opts.fromRun) ? readRun(opts.fromRun) : undefined;
         if (!rig || !source || sessionRigOf(source.self) !== rig || source.qitemId !== qitemId || !source.endedAt || !source.sessionId) {
           console.error(`No finished rig exec run ${opts.fromRun} with a recorded native session for ${qitemId} in this rig.`);
           process.exitCode = 1;
           return;
+        }
+        const recordedAgent = source.agent;
+        const ignored = [
+          opts.harness !== undefined && opts.harness !== source.harness ? "--harness" : undefined,
+          agent.length > 0 && (agent.length !== recordedAgent.length || agent.some((arg, index) => arg !== recordedAgent[index]))
+            ? "explicit agent command" : undefined,
+          opts.loadSession !== undefined && opts.loadSession !== source.sessionId ? "--load-session" : undefined,
+        ].filter(Boolean);
+        if (ignored.length > 0) {
+          console.error(`Not used: ${ignored.join(", ")}. --from-run selected the recorded agent and native session.`);
         }
       }
       if (!source && Boolean(opts.harness) === Boolean(agent.length)) {
@@ -491,14 +496,14 @@ Guide: rig context get reference/acp-agents.md`)
       }
       const harnessName = source?.harness ?? opts.harness;
       const harness = harnessName && Object.hasOwn(HARNESSES, harnessName) ? HARNESSES[harnessName] : undefined;
-      if (opts.harness && !harness) {
+      if (!source && opts.harness && !harness) {
         console.error(`No harness ${opts.harness}; the named ones are ${Object.keys(HARNESSES).join(", ")}`);
         process.exitCode = 1;
         return;
       }
       const resolved = !source && harness ? resolveHarness(harness) : undefined;
       const invocation = source?.agent ?? (resolved?.command ? [resolved.command] : agent);
-      const cwd = source?.cwd ?? resolve(opts.cwd ?? process.cwd());
+      const cwd = opts.cwd !== undefined ? resolve(opts.cwd) : source?.cwd ?? process.cwd();
       const loadSession = source?.sessionId ?? opts.loadSession;
       const again = opts.again || source !== undefined;
       if (opts.plan) {

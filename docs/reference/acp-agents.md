@@ -179,8 +179,10 @@ rig exec cancel <runId>
 
 `rig exec history` reads all local exec records for the current seat's rig. From an ordinary terminal,
 use `rig exec history --rig <name>`. To resume, use the ID of a finished
-run on the same row with a recorded session. `--from-run` reuses its agent and working directory, and the
-new run records which run it resumed. The current row owner still starts the turn under the usual claim.
+run on the same row with a recorded session. `--from-run` uses the recorded agent and session and reports
+any conflicting agent or session selectors. It defaults to the recorded working directory. Use `--cwd`
+if the project has moved. The new run records which run it resumed, and the current row owner still
+starts the turn under the usual claim.
 Older records without a session ID remain in the history.
 
 `rig acp run` stays in your terminal for the length of the turn.

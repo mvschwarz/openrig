@@ -440,6 +440,7 @@ describe("rig exec", () => {
     const runs: ExecRun[] = JSON.parse((await rig(h, ["history", "--json"])).out);
     expect(runs.map((run) => run.runId)).toEqual([startedId(resumed.out), firstId]);
     expect(runs[0]).toMatchObject({ resumedFrom: firstId, loadSession: first.sessionId, sessionId: first.sessionId, outcome: "completed", native: "unknown" });
+    expect(runs[0]?.cwd).toBe(first.cwd);
     expect(runs[0]?.adapterVersion).toBeUndefined();
     expect(readFileSync(runs[0]!.transcript, "utf8")).not.toContain("session/new");
     expect(runs[1]).toEqual(first);
@@ -481,9 +482,37 @@ describe("rig exec", () => {
       self: "previous-owner@studio", state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "prior-session",
       harness: "codex", agent: [join(h.home, "node_modules", ".bin", "codex-acp")],
     });
-    const result = await rig(h, ["run", "qitem-task", "--from-run", source, "--wait"]);
+    const moved = join(h.home, "moved");
+    mkdirSync(moved);
+    const result = await rig(h, ["run", "qitem-task", "--from-run", source, "--cwd", moved, "--wait"]);
     expect(result.code).toBe(0);
-    expect(await ended(h, startedId(result.out)!)).toMatchObject({ self: SEAT, resumedFrom: source, sessionId: "prior-session", outcome: "completed" });
+    expect(await ended(h, startedId(result.out)!)).toMatchObject({
+      self: SEAT, resumedFrom: source, cwd: moved, sessionId: "prior-session", outcome: "completed",
+    });
+  }, 40_000);
+
+  it("quietly accepts matching selectors and names conflicting selectors without using them", async () => {
+    const h = setup();
+    const source = "exec-20261106000000-12345678";
+    const agent = ["recorded-agent", "acp"];
+    record(h, source, { state: "finished", endedAt: "2026-11-06T00:00:01Z", sessionId: "recorded-session", agent });
+    const args = ["run", "qitem-task", "--from-run", source, "--plan"];
+
+    const same = await rig(h, [...args, "--harness", "claude", "--load-session", "recorded-session", "--", ...agent]);
+    expect(same.code).toBe(0);
+    expect(same.out).not.toContain("Not used");
+    expect(same.out).toContain(`${JSON.stringify(agent)} for qitem-task in ${h.home}, continuing session recorded-session`);
+
+    const moved = join(h.home, "moved");
+    const conflict = await rig(h, [
+      ...args, "--harness", "different-harness", "--load-session", "another-session", "--cwd", moved, "--", "other-agent",
+    ]);
+    expect(conflict.code).toBe(0);
+    expect(conflict.out).toContain("Not used: --harness, explicit agent command, --load-session.");
+    expect(conflict.out).toContain(`${JSON.stringify(agent)} for qitem-task in ${moved}, continuing session recorded-session`);
+    expect(conflict.out).not.toContain("another-session");
+    expect(conflict.out).not.toContain("other-agent");
+    expect(runIds(h)).toEqual([source]);
   }, 40_000);
 
   it("does not claim another turn when the source run has no native session", async () => {
