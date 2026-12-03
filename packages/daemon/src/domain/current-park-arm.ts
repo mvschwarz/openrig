@@ -4,6 +4,7 @@ import type Database from "better-sqlite3";
  *  clear) ends that arm's currency exactly as leaving `blocked` does, so every reader of "the row's current wake"
  *  agrees. A later park that arms a new wake writes a newer arm, which is current again. A schema without the table
  *  (before its migration) has no retirements. */
+// Cached per database handle on the first call, so a call made before migration 208 ran on that handle caches `false`.
 const retirementTables = new WeakMap<Database.Database, boolean>();
 export function hasParkWakeRetirements(db: Database.Database | undefined): boolean {
   if (!db) return false;

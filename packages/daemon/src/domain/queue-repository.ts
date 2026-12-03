@@ -5088,19 +5088,14 @@ export class QueueRepository {
       }
       const armed = this.wakeRepo.latestArm(input.qitemId);
       if (!armed || armed.ref !== status.ref) changed("current wake", status.ref, armed?.ref ?? null);
-      const jobState = (this.db.prepare("SELECT state FROM watchdog_jobs WHERE job_id = ?").get(status.ref) as { state: string } | undefined)?.state;
-      const shared = this.wakeRepo.findLiveQitemsByAttachedWatchdog(status.ref).some(({ qitemId }) => qitemId !== input.qitemId);
+      // The same rule every park end uses (retireParkGeneratedTimer): a live timer no other row is attached to stops;
+      // a shared one only loses this row; an ended one is left as it is.
       let jobEffect: "stopped" | "detached" | "already_ended";
-      if (jobState !== "active") jobEffect = "already_ended";
-      else if (shared) jobEffect = "detached";
-      else {
-        try { (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).markTerminal(status.ref, "park_timer_cleared"); }
-        catch (error) {
-          throw new QueueRepositoryError("timer_retirement_failed",
-            `qitem ${input.qitemId}'s timer ${status.ref} couldn't be stopped (${(error as Error).message}); nothing was written, and the timer still reads as before`,
-            { wakeRef: status.ref });
-        }
-        jobEffect = "stopped";
+      try { jobEffect = this.retireParkGeneratedTimer(input.qitemId, "park_timer_cleared") ?? "already_ended"; }
+      catch (error) {
+        throw new QueueRepositoryError("timer_retirement_failed",
+          `qitem ${input.qitemId}'s timer ${status.ref} couldn't be stopped (${(error as Error).message}); nothing was written, and the timer still reads as before`,
+          { wakeRef: status.ref });
       }
       const effect = { stopped: "its job stopped", detached: "its job keeps running for the other rows attached to it",
         already_ended: "its job had already ended" }[jobEffect];
@@ -5829,13 +5824,15 @@ export class QueueRepository {
    * `--wake-watchdog` is theirs, may target other rows, and always survives.
    * Non-live jobs are left alone, so calling this twice is harmless.
    */
-  private retireParkGeneratedTimer(qitemId: string, reason: string): void {
+  private retireParkGeneratedTimer(qitemId: string, reason: string): "stopped" | "detached" | "already_ended" | null {
     const armed = this.wakeRepo.getStatus(qitemId);
-    if (armed?.kind !== "timer" || !armed.live) return;
+    if (armed?.kind !== "timer") return null;
+    if (!armed.live) return "already_ended";
     // An explicit --wake-watchdog attachment gives another continuation custody
     // of this same job. The timer row's exit cannot cancel that attachment.
-    if (this.wakeRepo.findLiveQitemsByAttachedWatchdog(armed.ref).length > 0) return;
+    if (this.wakeRepo.findLiveQitemsByAttachedWatchdog(armed.ref).length > 0) return "detached";
     (this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db)).markTerminal(armed.ref, reason);
+    return "stopped";
   }
 
   private propagateBlockerCompletion(input: {
