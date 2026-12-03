@@ -60,6 +60,11 @@ interface ClaudeForkStage {
   generation: string;
 }
 
+type ClaudeForkMovement =
+  | { kind: "original"; stagedPane: string }
+  | { kind: "exchanged"; canonicalPane: string; stagedPane: string }
+  | { kind: "unknown" };
+
 function readClaudeForkStage(raw: string | undefined): ClaudeForkStage | null {
   try {
     const value: unknown = JSON.parse(raw ?? "");
@@ -1056,23 +1061,7 @@ export class SeatHandoverService {
       mode: "fork", forkedFrom: input.source.ref ?? canonicalSession, forkId: token ? "captured" : "pending",
       claudeFork: { source: "reopened", successor: this.claudeForkStorage(node, token?.token) },
     } as const;
-    const swap = (canonicalPane: string, stagedPane: string) => this.tmuxAdapter.swapRuntimeSwitchPanes({
-      nodeId: node.id, canonicalSession, stagingSession, canonicalPane, stagedPane, allowOtherCanonicalPanes: true,
-    });
-    const readMovement = async () => {
-      try {
-        const [canonical, staged] = await Promise.all([
-          this.tmuxAdapter.listPanes(canonicalSession),
-          this.tmuxAdapter.listPanes(stagingSession, true),
-        ]);
-        const pane = canonical.find(candidate => candidate.active)?.id ?? canonical[0]?.id;
-        if (staged.length === 1) {
-          if (pane === predecessorPane && staged[0]?.id === successorPane) return "original";
-          if (pane === successorPane && staged[0]?.id === predecessorPane) return "exchanged";
-        }
-      } catch { /* A lost read cannot authorize a reverse exchange or cleanup. */ }
-      return "unknown";
-    };
+    const readMovement = () => this.readClaudeForkMovement(canonicalSession, stagingSession, predecessorPane, successorPane);
     const boundTo = (pane: string, expectedGeneration: string | undefined) => {
       const binding = this.sessionRegistry.getBindingForNode(node.id);
       return binding?.tmuxSession === canonicalSession && binding.tmuxPane === pane
@@ -1091,8 +1080,8 @@ export class SeatHandoverService {
       if (finishCommittedFork()) return committed;
       let movement = await readMovement();
       if (finishCommittedFork()) return committed;
-      if (!boundTo(predecessorPane, predecessorGeneration) || movement === "unknown") return unresolved;
-      if (movement === "exchanged") {
+      if (!boundTo(predecessorPane, predecessorGeneration) || movement.kind === "unknown") return unresolved;
+      if (movement.kind === "exchanged") {
         // The first swap may have moved the panes without updating the adapter's custody record.
         const adopted = await this.tmuxAdapter.adoptRuntimeSwitchStaging({
           nodeId: node.id, stagingSession, pane: predecessorPane, generations: [generation],
@@ -1100,11 +1089,16 @@ export class SeatHandoverService {
         if (finishCommittedFork()) return committed;
         if (!boundTo(predecessorPane, predecessorGeneration)) return unresolved;
         if (!adopted.ok) return unresolved;
-        try { await swap(successorPane, predecessorPane); } catch { /* Observe the effect below. */ }
+        try {
+          await this.tmuxAdapter.swapRuntimeSwitchPanes({
+            nodeId: node.id, canonicalSession, stagingSession, canonicalPane: successorPane, stagedPane: predecessorPane,
+            allowOtherCanonicalPanes: true, restoreClaudeFork: true,
+          });
+        } catch { /* Observe the effect below. */ }
         movement = await readMovement();
         if (finishCommittedFork()) return committed;
-        if (!boundTo(predecessorPane, predecessorGeneration) || movement === "unknown") return unresolved;
-        if (movement === "exchanged") {
+        if (!boundTo(predecessorPane, predecessorGeneration) || movement.kind === "unknown") return unresolved;
+        if (movement.kind === "exchanged") {
           return `The incumbent remains in "${stagingSession}" and the replacement remains in "${canonicalSession}". The reverse exchange did not move them.`;
         }
         // A lost reverse reply also leaves stale in-memory staging custody.
@@ -1149,7 +1143,10 @@ export class SeatHandoverService {
           } else if (afterTranscript.stat.size > beforeTranscript.stat.size) {
             movementWarning = `The previous Claude transcript grew during staging. It was last written at ${afterTranscript.stat.mtime.toISOString()}. Later turns may only be in "${afterTranscript.path}".`;
           }
-          return swap(predecessorPane, successorPane);
+          return this.tmuxAdapter.swapRuntimeSwitchPanes({
+            nodeId: node.id, canonicalSession, stagingSession, canonicalPane: predecessorPane, stagedPane: successorPane,
+            allowOtherCanonicalPanes: true,
+          });
         },
         afterCommit: finishCommittedFork,
         expectedPredecessor: { pane: predecessorPane, generation: predecessorGeneration },
@@ -1199,44 +1196,71 @@ export class SeatHandoverService {
     return warnings;
   }
 
+  private async readClaudeForkMovement(canonicalSession: string, stagingSession: string,
+    predecessorPane: string, successorPane: string | undefined): Promise<ClaudeForkMovement> {
+    try {
+      const [canonical, staged] = await Promise.all([
+        this.tmuxAdapter.listPanes(canonicalSession, true),
+        this.tmuxAdapter.listPanes(stagingSession, true),
+      ]);
+      const stagedPane = staged.length === 1 ? staged[0]?.id : undefined;
+      // A window can be linked into two sessions. A shared pane doesn't prove an exchange.
+      if (stagedPane && !canonical.some(({ id }) => id === stagedPane)) {
+        if (stagedPane === predecessorPane && successorPane && canonical.some(({ id }) => id === successorPane)) {
+          return { kind: "exchanged", canonicalPane: successorPane, stagedPane };
+        }
+        if (stagedPane !== predecessorPane && (!successorPane || stagedPane === successorPane)
+          && canonical.some(({ id }) => id === predecessorPane)) {
+          return { kind: "original", stagedPane };
+        }
+      }
+    } catch { /* A lost read cannot authorize a reverse exchange or cleanup. */ }
+    return { kind: "unknown" };
+  }
+
   /** Recover an interrupted exchange from existing pane ownership and the committed seat binding.
    *  Before commit the old pane goes back. After commit only the staged old pane is retired. */
   private async settleClaudeForkStage(nodeId: string, session: string, staging: string, sessionId: string): Promise<string | null> {
     const presence = await this.tmuxAdapter.probeSession(staging);
     if (presence.state === "absent") return null;
     if (presence.state !== "present") return "The staging session's presence could not be established.";
-    const [raw, successorPane, canonicalPanes, stagedPanes] = await Promise.all([
+    const [raw, successorPane] = await Promise.all([
       this.tmuxAdapter.getSessionEnv(staging, FORK_STAGE),
       this.tmuxAdapter.getSessionEnv(staging, FORK_STAGE_PANE),
-      this.tmuxAdapter.listPanes(session),
-      this.tmuxAdapter.listPanes(staging),
     ]);
     const stage = readClaudeForkStage(raw);
-    const canonicalPane = canonicalPanes.find((pane) => pane.active)?.id ?? canonicalPanes[0]?.id;
-    const stagedPane = stagedPanes.length === 1 ? stagedPanes[0]?.id : undefined;
-    const bound = this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane;
-    if (!stage || stage.canonical !== session || !canonicalPane || !stagedPane
+    if (!stage || stage.canonical !== session
       || (successorPane !== undefined && !/^%\d+$/.test(successorPane))) {
       return "The interrupted fork's stage or exact panes could not be verified.";
     }
+    const readMovement = () => this.readClaudeForkMovement(session, staging, stage.predecessorPane, successorPane);
+    const movement = await readMovement();
+    if (movement.kind === "unknown") return "The interrupted fork's stage or exact panes could not be verified.";
+    const { stagedPane } = movement;
+    const bound = this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane;
     const beforeCommit = sessionId === stage.predecessorSessionId && bound === stage.predecessorPane;
     const afterCommit = !!successorPane && bound === successorPane
       && this.sessionRegistry.currentOccupantTenure(nodeId)?.generationUuid === stage.generation;
-    const exchanged = !!successorPane && canonicalPane === successorPane && stagedPane === stage.predecessorPane;
-    const stagedOnly = canonicalPane === stage.predecessorPane && stagedPane !== stage.predecessorPane
-      && (!successorPane || stagedPane === successorPane);
-    if (!(beforeCommit && (stagedOnly || exchanged)) && !(afterCommit && exchanged)) {
+    if (!beforeCommit && !(afterCommit && movement.kind === "exchanged")) {
       return "The staging record no longer agrees with the seat binding and panes.";
     }
     const adopted = await this.tmuxAdapter.adoptRuntimeSwitchStaging({ nodeId, stagingSession: staging,
       pane: stagedPane, generations: [stage.generation] });
     if (!adopted.ok) return adopted.message ?? "Staging custody could not be recovered.";
     let retirePane = stagedPane;
-    if (beforeCommit && exchanged) {
-      const back = await this.tmuxAdapter.swapRuntimeSwitchPanes({ nodeId, stagingSession: staging,
-        canonicalSession: session, canonicalPane, stagedPane, allowOtherCanonicalPanes: true });
-      if (!back.ok) return back.message ?? "The interrupted exchange could not be reversed.";
-      retirePane = canonicalPane;
+    if (beforeCommit && movement.kind === "exchanged") {
+      try {
+        await this.tmuxAdapter.swapRuntimeSwitchPanes({ nodeId, stagingSession: staging, canonicalSession: session,
+          canonicalPane: movement.canonicalPane, stagedPane, allowOtherCanonicalPanes: true, restoreClaudeFork: true });
+      } catch { /* Observe the effect below. */ }
+      const restored = await readMovement();
+      if (restored.kind !== "original" || this.sessionRegistry.getBindingForNode(nodeId)?.tmuxPane !== stage.predecessorPane) {
+        return "The interrupted exchange could not be verified as reversed.";
+      }
+      const recovered = await this.tmuxAdapter.adoptRuntimeSwitchStaging({ nodeId, stagingSession: staging,
+        pane: restored.stagedPane, generations: [stage.generation] });
+      if (!recovered.ok) return recovered.message ?? "Staging custody could not be recovered.";
+      retirePane = restored.stagedPane;
     }
     const retired = await this.successorLauncher.retireStagedClaudePane(staging, retirePane);
     return retired.ok ? null : retired.message;

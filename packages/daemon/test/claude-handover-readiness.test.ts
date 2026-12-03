@@ -151,7 +151,8 @@ describe("Claude fresh in-place handover readiness", () => {
 
   it.each(["idle", "unknown", "unreadable", "one-turn", "retirement-fails", "cleanup-untouched", "extra-window", "commit-fails", "tenure-write-fails",
     "swap-lost-before", "swap-lost-after", "swap-lost-unreadable", "reverse-lost-after", "post-commit-failure", "interrupted-exchange",
-    "unaccounted-stage", "transcript-moved"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
+    "unaccounted-stage", "transcript-moved", "neighbor-active-before-exchange", "recorded-stage-other-window",
+    "neighbor-unreadable-membership", "neighbor-active-after-exchange"] as const)("keeps the incumbent across A → B → C (%s)", async mode => {
     const { rig, node, sessionId } = seedSeat({ runtime: "claude-code" });
     const seat = "dev-impl@seat-rig";
     const a = "11111111-1111-4111-8111-111111111111";
@@ -169,6 +170,10 @@ describe("Claude fresh in-place handover readiness", () => {
     const stageEnv = new Map<string, string>();
     const retired: string[] = [];
     let locationUnreadable = false;
+    let neighborActive = false;
+    const unreadableMembership = mode === "swap-lost-unreadable" || mode === "neighbor-unreadable-membership";
+    const lostForwardReply = mode === "swap-lost-after" || mode === "neighbor-active-after-exchange" || unreadableMembership;
+    const recordedStage = mode === "interrupted-exchange" || mode === "recorded-stage-other-window";
     const stageHasNeighbor = () => mode === "extra-window" && paneCounter === 2;
     const target = tmux();
     target.listSessions = async () => [...panes.keys()].map(name => ({ name, windows: 1, created: "", attached: false }));
@@ -181,10 +186,14 @@ describe("Claude fresh in-place handover readiness", () => {
       return { ok: true };
     };
     target.listPanes = async (name, allWindows) => {
-      if (locationUnreadable) throw new Error("fixture tmux observation unavailable");
+      if (locationUnreadable && name === seat) throw new Error("fixture tmux observation unavailable");
       const id = panes.get(name);
       if (mode === "cleanup-untouched" && paneCounter > 1 && name !== seat && id === "%1") return [];
-      const pane = (id: string) => ({ id, index: 0, cwd: "/project", width: 80, height: 24, active: true });
+      const pane = (id: string, active = true) => ({ id, index: 0, cwd: "/project", width: 80, height: 24, active });
+      if (id && name === seat && neighborActive) {
+        if (mode === "recorded-stage-other-window") return allWindows ? [pane("%98"), pane(id)] : [pane("%98")];
+        return [pane("%98"), pane(id, false)];
+      }
       return !id ? [] : [pane(id), ...(allWindows && name !== seat && stageHasNeighbor() ? [pane("%99")] : [])];
     };
     target.listWindows = async () => [
@@ -200,12 +209,13 @@ describe("Claude fresh in-place handover readiness", () => {
       expect(panes.get(stagingSession)).toBe(stagedPane);
       const forward = paneCounter === 2 && stagedPane === "%2";
       const lost = { ok: false as const, code: "runtime_switch_target_changed", message: "fixture exchange reply lost" };
-      if (forward && mode === "swap-lost-before") return lost;
+      if (forward && (mode === "swap-lost-before" || mode === "neighbor-active-before-exchange")) return lost;
       panes.set(canonicalSession, stagedPane);
       panes.set(stagingSession, canonicalPane);
-      if (forward && mode === "swap-lost-unreadable") locationUnreadable = true;
-      if (forward && (mode === "swap-lost-after" || mode === "swap-lost-unreadable")
-        || paneCounter === 2 && stagedPane === "%1" && mode === "reverse-lost-after") return lost;
+      if (forward && unreadableMembership) locationUnreadable = true;
+      if (forward && mode === "neighbor-active-after-exchange") neighborActive = true;
+      if (forward && lostForwardReply || paneCounter === 2 && stagedPane === "%1"
+        && (mode === "reverse-lost-after" || mode === "neighbor-active-after-exchange")) return lost;
       return { ok: true };
     };
     target.killSession = async (name) => {
@@ -291,7 +301,7 @@ describe("Claude fresh in-place handover readiness", () => {
         expect(readFileSync(skillCopy.file, "utf8")).toBe(skillCopy.bytes);
         expect(readFileSync(skillCopy.manifest, "utf8")).toBe(skillCopy.manifestBytes);
       }
-      if (committed || commitFails || mode.startsWith("swap-lost-")) {
+      if (committed || commitFails || lostForwardReply || mode === "swap-lost-before" || mode === "neighbor-active-before-exchange") {
         writeFileSync(join(projects, `${b}.jsonl`), JSON.stringify({ type: "user", sessionId: b }) + "\n");
         bWritten = true;
       }
@@ -303,11 +313,13 @@ describe("Claude fresh in-place handover readiness", () => {
       } else if (commitFails) {
         vi.spyOn(sessionRegistry, "registerClaimedSession").mockImplementationOnce(() => { throw new Error("fixture commit failure"); });
       }
-      if (mode === "interrupted-exchange") {
+      neighborActive = mode === "neighbor-active-before-exchange" || mode === "neighbor-unreadable-membership"
+        || mode === "recorded-stage-other-window";
+      if (recordedStage) {
         const recorded = sessionRegistry.findResumeContextByName(seat);
         if (!recorded) throw new Error("No committed fixture fork");
-        panes.set(seat, "%2");
-        panes.set(`openrig-fork-${node.id.toLowerCase()}`, "%1");
+        if (mode === "interrupted-exchange") panes.set(seat, "%2");
+        panes.set(`openrig-fork-${node.id.toLowerCase()}`, mode === "interrupted-exchange" ? "%1" : "%2");
         paneCounter = 2;
         stageEnv.set("OPENRIG_HANDOVER_FORK_STAGE", JSON.stringify({
           canonical: seat, predecessorSessionId: recorded.sessionId, predecessorPane: "%1", generation: "fixture-reserved",
@@ -344,10 +356,10 @@ describe("Claude fresh in-place handover readiness", () => {
       if (mode === "extra-window") expect(second).toMatchObject({ result: { sideEffects: {
         departingProcess: "not-touched", stagingCleanup: { state: "leftover", detail: expect.stringMatching(/%99.*neighbor/) },
       } } });
-      if (mode === "swap-lost-unreadable") {
+      if (unreadableMembership) {
         expect(second).toMatchObject({ ok: false, guidance: expect.stringContaining("both panes were left running") });
         expect([...panes.values()]).toContain("%1");
-      } else if (mode.startsWith("swap-lost-") || mode === "reverse-lost-after") {
+      } else if (lostForwardReply || mode === "swap-lost-before" || mode === "neighbor-active-before-exchange" || mode === "reverse-lost-after") {
         expect(second).toMatchObject({ ok: false, guidance: expect.stringContaining("current conversation and seat binding were kept") });
       }
       if (mode === "unaccounted-stage") {
@@ -366,9 +378,9 @@ describe("Claude fresh in-place handover readiness", () => {
       }
       expect(sessionRegistry.getBindingForNode(node.id)?.tmuxPane).toBe(committed ? "%2" : "%1");
       if (!committed) expect(sessionRegistry.currentOccupantTenure(node.id)?.generationUuid).toBe(incumbentGeneration);
-      expect(panes.get(seat)).toBe(committed || mode === "swap-lost-unreadable" ? "%2" : "%1");
-      expect(retired).toEqual(mode === "interrupted-exchange" ? ["%0", "%2", "%3"]
-        : mode === "cleanup-untouched" || mode === "extra-window" || mode === "swap-lost-unreadable" || mode === "post-commit-failure"
+      expect(panes.get(seat)).toBe(committed || unreadableMembership ? "%2" : "%1");
+      expect(retired).toEqual(recordedStage ? ["%0", "%2", "%3"]
+        : mode === "cleanup-untouched" || mode === "extra-window" || unreadableMembership || mode === "post-commit-failure"
           ? ["%0"] : ["%0", committed ? "%1" : "%2"]);
       expect(sendText).not.toHaveBeenCalled();
       expect(respawnPane).not.toHaveBeenCalled();
