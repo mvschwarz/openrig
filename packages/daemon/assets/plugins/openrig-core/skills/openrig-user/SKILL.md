@@ -48,7 +48,7 @@ Use when you need to ask a quick question or give a teammate context that does n
 carry handoff semantics. **NOT for durable work.** NOT for state that must survive
 across turns. The message lands in the target's pane; there is no durable queue
 record. The CLI prints `Sent to ...`, or `Typed into <seat>, unconfirmed: …` when it can't confirm a
-Claude Code seat took it (and `Verified: yes/no` with `--verify`). For an unconfirmed one, look with
+Claude Code or Codex seat took it (and `Verified: yes/no` with `--verify`). For an unconfirmed one, look with
 `rig capture <seat>` before any resend (below); otherwise read
 the receipt and move on.
 
@@ -899,10 +899,12 @@ The legacy `Verified: yes/no` line is preserved verbatim (parser/test
 compatibility). A new `Delivery: <outcome>` line carries the named outcome
 above.
 
-A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's
-own report that it took the prompt (#14). The JSON result's `submission` says `reported` (with
+A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's own
+report that it took the prompt (#14). A Codex seat's is confirmed from its input box: OpenRig's own text
+still there gets Enter again, as below; otherwise the send keeps its earlier result, with no `submission`
+field, unless Codex reported taking it first. The JSON result's `submission` says `reported` (with
 `verified: true`, except under `transport.verify_input_box` with `--verify`, whose own rule
-decides) or `unconfirmed` (the reason is in `warning`). An unconfirmed plain send reads `outcome: "rendered-unconfirmed"`. So does a `--verify` send, unless its own check verified that the text left the input box; then it reads `delivered`. If the first Enter never reached Claude, OpenRig pressed Enter again on
+decides) or `unconfirmed` (the reason is in `warning`). An unconfirmed plain send reads `outcome: "rendered-unconfirmed"`. So does a `--verify` send, unless its own check verified that the text left the input box; then it reads `delivered`. If the first Enter never reached the seat, OpenRig pressed Enter again on
 its own message, at most twice, and the warning says so. An unconfirmed send, with or without `--verify`, prints
 `Typed into <seat>, unconfirmed: OpenRig couldn't confirm the agent took it.` instead of
 `Sent to <seat>`. A plain one still exits 0. The message may be there, so look with `rig capture` before

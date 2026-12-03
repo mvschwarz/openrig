@@ -2,6 +2,9 @@
 // input box, where transport.draft_delivery refuse then took it for a person's draft and refused every later send. A send
 // now counts as taken on Claude's own UserPromptSubmit report (#4096's watch); without one, OpenRig's own text still in
 // the box gets the guarded Enter again, and the next send recognizes a leftover of its own and submits it first.
+// A Codex seat gets the same (#14 on Codex): its box is read with Codex's reader, and its report is its openrig-core
+// hooks' UserPromptSubmit when they run. Before, the next message was pasted onto the leftover and both reached Codex as
+// one turn.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -12,6 +15,10 @@ import { EventBus } from "../src/domain/event-bus.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
 
 const SEAT = "dev-impl@my-rig";
+// Codex 0.171.0's footer in an 80-column pane with no client attached (captured on a TEST lane): the status line wraps.
+const CODEX_0171_STATUS = "  gpt-5.1-codex default · ~/project · OpenRig-generated identity context (not a\n  project task): d…";
+const CODEX_0171_HINT_EMPTY = "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view";
+const CODEX_0171_HINT_TYPED = "                                                       ⚠ 1 warning · f2 to view";
 // A seven-line message in OpenRig's envelope, as the #14 reports sent: Claude draws it as one collapsed label.
 const ENVELOPE = ["From: dev-lead@my-rig", "To: dev-impl@my-rig", "---", "line one of the message", "line two", "line three",
   "Reply with the single word DELTA.", "---", "↩ Reply: rig send dev-lead@my-rig \"...\""].join("\n");
@@ -51,6 +58,8 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     const at: { capture?: (lines: number | undefined) => void; enter?: () => void; adapterCheck?: () => Promise<void> } = {};
     // Claude 2.1.330 draws a multi-line paste as `[Pasted text #N +M lines]`, M the paste's newline count.
     const drawn = () => state.label || state.composer;
+    // Codex draws the input itself, its first row after `› ` and later rows indented two columns, or its placeholder.
+    const codexRows = () => state.composer ? state.composer.split("\n").map((row, i) => (i ? "  " : "› ") + row) : ["› Ask Codex to do anything"];
     const tmux = {
       hasSession: async () => true,
       probeSession: async () => ({ state: "present" as const }),
@@ -64,7 +73,7 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
         calls.push(`paste:${text.split("\n")[0]}`);
         state.composer += text;
         state.pastes++;
-        state.label = text.includes("\n") && !draft ? `[Pasted text #${state.pastes} +${text.split("\n").length - 1} lines]` : "";
+        state.label = runtime !== "codex" && text.includes("\n") && !draft ? `[Pasted text #${state.pastes} +${text.split("\n").length - 1} lines]` : "";
         return { ok: true as const };
       }),
       // As TmuxAdapter.sendKeys runs: its awaited checks (the pane read, a caller's beforeKeys, the guard's input read),
@@ -84,12 +93,17 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
         }
         return { ok: true as const };
       }),
-      // The box row is row 2, with the cursor after what it draws, as the draft reader reads a Claude frame.
+      // The box row is row 2, with the cursor after what it draws, as the draft reader reads a Claude frame. A Codex seat
+      // draws Codex 0.171's frame in an 80-column pane: the input's rows, a blank row, and the default status line (model,
+      // folder, thread name) wrapped onto two rows above the hint row, as an unattached seat's pane shows it.
       capturePaneContent: vi.fn(async (_target: string, lines?: number) => {
         at.capture?.(lines);
+        if (runtime === "codex") return `• Previous turn\n\n${codexRows().join("\n")}\n\n${CODEX_0171_STATUS}\n${state.composer ? CODEX_0171_HINT_TYPED : CODEX_0171_HINT_EMPTY}\n`;
         return `● Previous turn\n${"─".repeat(40)}\n❯ ${drawn()}\n${"─".repeat(40)}\n  ⏵⏵ accept edits on (shift+tab to cycle)\n`;
       }),
-      getPaneCursorPosition: async () => ({ x: 2 + drawn().length, y: 2, width: 100000, height: 60 }),
+      getPaneCursorPosition: async () => runtime === "codex"
+        ? { x: 2 + (state.composer ? codexRows().at(-1)!.length - 2 : 0), y: 2 + codexRows().length - 1, width: 80, height: 24 }
+        : { x: 2 + drawn().length, y: 2, width: 100000, height: 60 },
     } as unknown as TmuxAdapter;
     // One transport, as the daemon has: what it remembers of its own leftover lasts from one send to the next.
     const setting: { deliver?: boolean } = {};
@@ -221,11 +235,52 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(result).toMatchObject({ ok: true, verified: true, outcome: "delivered", submission: "reported" });
   });
 
-  it("a Codex seat is unchanged: one Enter, no confirmation", async () => {
+  // Before #14 on Codex: "a Codex seat is unchanged: one Enter, no confirmation". It now has the same confirmation.
+  it("Codex: a lost Enter on OpenRig's message gets one more Enter, and Codex's report confirms it", async () => {
     const s = seat({ runtime: "codex", lost: 1 });
+    const result = await send(s, ENVELOPE);
+    expect(s.calls).toEqual(["paste:From: dev-lead@my-rig", "enter", "enter"]);
+    expect(s.submitted).toEqual([ENVELOPE]);
+    expect(result).toMatchObject({ ok: true, submission: "reported", verified: true, outcome: "delivered" });
+  });
+
+  it("Codex: under transport.draft_delivery refuse, the next send submits OpenRig's own leftover first, then delivers, as two turns", async () => {
+    const s = seat({ runtime: "codex", lost: 3 });
+    expect(await send(s, ENVELOPE, undefined, () => false)).toMatchObject({ submission: "unconfirmed" });
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => false);
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(second).toMatchObject({ ok: true, ownPasteSubmitted: true, submission: "reported" });
+    expect(second.warning).toContain("OpenRig first submitted its own earlier message");
+  });
+
+  it("Codex: in the default deliver mode, OpenRig's own leftover is submitted first rather than joined", async () => {
+    const s = seat({ runtime: "codex", lost: 3 });
+    await send(s, ENVELOPE, undefined, () => true);
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(second).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  it("Codex: a person's draft under refuse is still refused, with nothing typed", async () => {
+    const s = seat({ runtime: "codex", draft: "I am still typing a message" });
+    const result = await send(s, "hello", undefined, () => false);
+    expect(result).toMatchObject({ ok: false, reason: "target_needs_input", sent: false });
+    expect(s.calls).toEqual([]);
+  });
+
+  it("Codex: OpenRig's own text with a terminal client active since the paste isn't taken for OpenRig's: no more Enter", async () => {
+    const s = seat({ runtime: "codex", lost: 1, reports: false, clientActivity: () => Date.now() + 5_000 });
     const result = await send(s, "hello there");
     expect(s.calls).toEqual(["paste:hello there", "enter"]);
-    expect(result.submission).toBeUndefined();
+    expect(s.submitted).toEqual([]);
+    expect(result.submission).not.toBe("reported");
+  });
+
+  it("Codex: a seat whose hooks report nothing still gets one more Enter on its staged text", async () => {
+    const s = seat({ runtime: "codex", lost: 1, reports: false });
+    await send(s, "hello there");
+    expect(s.calls).toEqual(["paste:hello there", "enter", "enter"]);
+    expect(s.submitted).toEqual(["hello there"]);
   });
   it("a lost Enter while submitting OpenRig's leftover uses the same confirmation and bounded retries", async () => {
     const s = seat({ lost: 4 });

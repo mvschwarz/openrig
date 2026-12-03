@@ -321,8 +321,8 @@ A task created on another host (--host) doesn't bring the seat's questions back 
 
 The two-step send pattern (paste text, wait, submit Enter) is handled
 automatically. A typed message to a Claude Code seat counts as sent when Claude
-reports taking it (for a seat whose hooks don't report, when its input box no
-longer shows the message). If OpenRig's own text is still in the box, it
+reports taking it (for a Codex seat, or a seat whose hooks don't report, when
+its input box no longer shows the message). If OpenRig's own text is still in the box, it
 presses Enter again, at most twice, and --verify's check can send one more
 guarded Enter. When OpenRig can't confirm, a send reads "Typed
 into <seat>, unconfirmed: …" instead of "Sent to <seat>"; a plain send still

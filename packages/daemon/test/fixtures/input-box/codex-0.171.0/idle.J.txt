@@ -1,0 +1,24 @@
+                                                                                
+  ## R14 c2 lost send DLV-c2M1-6e563e07                                       
+                                                                           
+  ## ↩ Reply: rig send <unknown sender> "..."From: fixture@r14              
+  To: p-seat@r14                                                             
+  Sent: 12-03 05:42Z                                                        
+                                                                                
+  ## Queue handoff: qitem-20261203054213-19081a90 - check your queue. Summary:
+  R14 c2 handoff DLV-c2M2-6e563e07                                             
+                                                                               
+  ↩ No reply by rig send: fixture@r14 has no session.                           
+                                                                               
+                                                                              
+• ok DLV-c2M1-6e563e07                                                       
+  └ Tip: Use /feedback to send logs to the maintainers when something looks off.
+                                                                             
+  Worked for <1s • 05:42                                                        
+                                    
+     
+› Ask Codex to do anything                                                     
+                              
+  gpt-5.1-codex default · ~/i14/work · OpenRig-generated identity context (not a
+  project task): p-…                                 
+  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view

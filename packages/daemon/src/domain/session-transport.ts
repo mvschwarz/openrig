@@ -86,10 +86,11 @@ const INPUT_BOX_READ_DEADLINE_MS = 500;
 // Enter, the input box is looked at: OpenRig's own message still there means the Enter never reached Claude.
 const SUBMIT_REPORT_FIRST_LOOK_MS = 1000;
 
-/** Where a typed message to a Claude seat stands after its Enter (#14). `reported`: Claude reported taking a prompt.
- *  `clear`: its input box reads empty and its hooks aren't known to report, as before. `unconfirmed`: neither, and
+/** Where a typed message to a Claude or Codex seat stands after its Enter (#14). `reported`: the seat reported taking a
+ *  prompt. `clear`: its input box reads empty, and it's a Codex seat or one whose hooks aren't known to report. `unconfirmed`: neither, and
  *  `staged` says OpenRig's own text is still in the box. `retries`: how many more Enters went onto that text. */
-type TypedSubmission = { state: "reported" | "clear"; retries: number } | { state: "unconfirmed"; retries: number; staged: boolean; reason: string };
+type TypedSubmission = ({ state: "reported" | "clear"; retries: number } | { state: "unconfirmed"; retries: number; staged: boolean; reason: string })
+  & { harness?: "Claude" | "Codex" };
 type GuardedEnter = (staged: string, stillOwn: () => Promise<boolean>, cancelled?: () => boolean) => Promise<{ ok: true } | { ok: false; changed?: true; detail: string }>;
 
 /** What a typed message's confirmation adds to its result's warning (#14): nothing when Claude took it at once. */
@@ -100,7 +101,7 @@ function typedSubmissionNote(sessionName: string, submission: TypedSubmission): 
   }
   if (submission.retries === 0) return undefined;
   return submission.state === "reported"
-    ? `The first Enter didn't reach '${sessionName}'; OpenRig pressed Enter again on its own message, and Claude reported taking it.`
+    ? `The first Enter didn't reach '${sessionName}'; OpenRig pressed Enter again on its own message, and ${submission.harness ?? "Claude"} reported taking it.`
     : `The first Enter didn't reach '${sessionName}'; OpenRig pressed Enter again on its own message, and its input box now reads empty.`;
 }
 
@@ -1622,7 +1623,11 @@ const CODEX_HINT_ROW = /(?:^|\s)\? for shortcuts(?:\s|$)|⚠ \d+ warnings? · f2
 // hint row under it. A one-item row, or one with no hint row, still needs the path shape above.
 const CODEX_CHOSEN_STATUS_LINE = /^ {2}[^\s·›»❯>][^·]* · \S/;
 // Codex shows a long paste as this label until it is submitted. Matched on the normalized body.
-const CODEX_COLLAPSED_PASTE = /^\[PastedContent\d+chars\]$/;
+const CODEX_COLLAPSED_PASTE = /^\[PastedContent(\d+)chars\]$/;
+// A status line's wrapped rows under its first (#14): Codex 0.171 indents each by the footer's two columns, and none is
+// empty or a prompt. At most this many: a wrap past them, or a chosen status line that wraps, stays unrecognized.
+const CODEX_STATUS_CONTINUATION_ROW = /^ {2}[^\s›»❯>]/;
+const CODEX_STATUS_LINE_WRAPPED_ROWS = 2;
 
 /** The supported status/path + optional hint footer ends at the visible bottom.
  * Share only its boundary: capture's placeholder heuristic is not close authority. */
@@ -1632,11 +1637,18 @@ function codexFooterSeparator(lines: string[], allowNativePath = false): number 
   let footerStart = last;
   while (footerStart > 0 && lines[footerStart - 1]!.trim()) footerStart--;
   const footer = lines.slice(footerStart, last + 1);
-  const chosenStatusLine = footer.length === 2 && CODEX_CHOSEN_STATUS_LINE.test(footer[0]!) && !CODEX_HINT_ROW.test(footer[0]!)
-    && !composerNumberedChoicePattern(composerPromptClassForRuntime("codex")).test(footer[0]!.trimStart());
-  if (last < 0 || footer.length > 2
-    || !(CODEX_STATUS_LINE.test(footer[0]!) || (allowNativePath && CODEX_NATIVE_STATUS_LINE.test(footer[0]!)) || chosenStatusLine)
-    || !footer.slice(1).every((row) => CODEX_HINT_ROW.test(row))) return -1;
+  // The hint row is the footer's last; rows between it and the status line's first are that line's own wrapped rows
+  // (#14): Codex 0.171 wraps a status line wider than the pane over the rows its area allows, so an unattached seat's
+  // 80-column pane draws the default model, folder and thread name (OpenRig's first input) on two rows.
+  let hints = 0;
+  while (hints < footer.length - 1 && CODEX_HINT_ROW.test(footer[footer.length - 1 - hints]!)) hints++;
+  const numbered = composerNumberedChoicePattern(composerPromptClassForRuntime("codex"));
+  const wrapped = footer.slice(1, footer.length - hints);
+  const chosenStatusLine = hints === 1 && wrapped.length === 0 && CODEX_CHOSEN_STATUS_LINE.test(footer[0]!)
+    && !CODEX_HINT_ROW.test(footer[0]!) && !numbered.test(footer[0]!.trimStart());
+  if (last < 0 || hints > 1 || wrapped.length > CODEX_STATUS_LINE_WRAPPED_ROWS || (wrapped.length > 0 && hints !== 1)
+    || !wrapped.every((row) => CODEX_STATUS_CONTINUATION_ROW.test(row) && !numbered.test(row.trimStart()))
+    || !(CODEX_STATUS_LINE.test(footer[0]!) || (allowNativePath && CODEX_NATIVE_STATUS_LINE.test(footer[0]!)) || chosenStatusLine)) return -1;
   const separator = footerStart - 1;
   return separator >= 1 && !lines[separator]!.trim() ? separator : -1;
 }
@@ -3799,12 +3811,12 @@ export class SessionTransport {
     let ownLeftoverPressed = false;
     const submitOwnLeftover = async (): Promise<boolean> => {
       const nodeId = sessionMeta.nodeId;
-      const left = runtime === "claude-code" && nodeId ? this.ownLeftovers.get(nodeId) : undefined;
+      const left = (runtime === "claude-code" || runtime === "codex") && nodeId ? this.ownLeftovers.get(nodeId) : undefined;
       const cancel = callerSignal(opts);
       if (!nodeId || !left || cancel?.aborted) return false;
       const readOwn = async () => this.ownTypedText(sessionName, await this.runStage("session_transport.submit_confirm_capture",
         () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)).catch(() => null),
-        left.text, left.pastedAt);
+        left.text, left.pastedAt, runtime === "codex" ? "codex" : "claude-code");
       const stillOwn = async () => {
         const seen = await readOwn();
         return seen === "full" || seen === "collapsed";
@@ -3825,7 +3837,7 @@ export class SessionTransport {
         // Claude takes it or its box is clear; another lost Enter must not turn our text into an unrecognised draft.
         // Its retries read the caller's cancellation too, so a cancel after this Enter presses no more.
         const submission = watch ? await this.confirmTypedSubmission({
-          sessionName, readTarget, text: left.text, pastedAt: left.pastedAt, watch,
+          sessionName, readTarget, runtime: runtime === "codex" ? "codex" : "claude-code", text: left.text, pastedAt: left.pastedAt, watch,
           enter: (staged, stillOwnText) => guardedEnter(staged, stillOwnText, cancelledNow),
         }) : undefined;
         if (!watch) await this.sleep(200);
@@ -4498,10 +4510,12 @@ export class SessionTransport {
             : "prompt-override: answer sent as unbracketed input; no input box was recognized on the screen, so Enter was sent without confirming the staged answer."].filter(Boolean).join(" ");
       }
 
-      // #14: Claude's own report that it took this message, watched from just before the Enter (#4096's watch). A typed
-      // message only: an audited prompt answer and managed compaction's own input keep their rules. Observation only:
-      // a watch that can't be set up leaves the send as before.
-      if (runtime === "claude-code" && !promptOverride && !opts?.preserveInput && !opts?.typedExactly && sessionMeta.nodeId && this.eventBus) {
+      // #14: the runtime's own report that it took this message, watched from just before the Enter (#4096's watch): Claude's
+      // UserPromptSubmit hook. A Codex seat is confirmed from its input box, and its report counts only if it comes first
+      // (`confirmTypedSubmission`). A typed message only: an audited prompt answer and managed compaction's own input keep
+      // their rules.
+      // Observation only: a watch that can't be set up leaves the send as before.
+      if ((runtime === "claude-code" || runtime === "codex") && !promptOverride && !opts?.preserveInput && !opts?.typedExactly && sessionMeta.nodeId && this.eventBus) {
         try { promptSubmit = watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, sessionMeta.nodeId, sessionName); }
         catch { /* sent as before */ }
       }
@@ -4544,14 +4558,14 @@ export class SessionTransport {
     let submission: TypedSubmission | undefined;
     if (promptSubmit) {
       try {
-        submission = await this.confirmTypedSubmission({ sessionName, readTarget, text, pastedAt, watch: promptSubmit, enter: guardedEnter });
+        submission = await this.confirmTypedSubmission({ sessionName, readTarget, runtime: runtime === "codex" ? "codex" : "claude-code", text, pastedAt, watch: promptSubmit, enter: guardedEnter });
       } catch (error) {
         submission = { state: "unconfirmed", retries: 0, staged: false, reason: `OpenRig couldn't observe it (${error instanceof Error ? error.message : String(error)})` };
       } finally {
         promptSubmit.stop();
       }
       this.noteOwnLeftover(sessionMeta.nodeId!, text, pastedAt, submission);
-      const note = typedSubmissionNote(sessionName, submission);
+      const note = typedSubmissionNote(sessionName, { ...submission, harness: runtime === "codex" ? "Codex" : "Claude" });
       if (note) sendAdvisory = [sendAdvisory, note].filter(Boolean).join(" ");
     }
     if (ownLeftoverSubmitted) sendAdvisory = ["OpenRig first submitted its own earlier message, which was still in the seat's input box; this one went after it.", sendAdvisory].filter(Boolean).join(" ");
@@ -4618,30 +4632,35 @@ export class SessionTransport {
     return observe({ ok: true, sessionName, ...interaction, ...submissionResult, ...confirmed, ...(sendAdvisory ? { warning: sendAdvisory } : {}), ...(waitMode ? { sent: true, ...waitEvidence } : {}) });
   }
 
-  /** After a typed message's Enter to a Claude seat (#14). Claude's own report confirms it. Without one, the input box is
-   *  looked at: an empty box waits for the report (a paste drawn late, its Enter lost, #4096), and OpenRig's own text
+  /** After a typed message's Enter to a Claude or Codex seat (#14). Claude's own report confirms it; a Codex seat, or one
+   *  whose hooks don't report, is confirmed from its input box. Without a report, the input box is looked at: an empty box waits for the report (a paste drawn late, its Enter lost, #4096), and OpenRig's own text
    *  still there gets the guarded Enter again, at most STARTUP_SUBMIT_RETRIES times. Nothing is ever typed again. */
-  private async confirmTypedSubmission(input: { sessionName: string; readTarget: string; text: string; pastedAt: number;
-    watch: PromptSubmitWatch; enter: GuardedEnter }): Promise<TypedSubmission> {
-    const { sessionName, readTarget, text, pastedAt, watch } = input;
+  private async confirmTypedSubmission(input: { sessionName: string; readTarget: string; runtime: "claude-code" | "codex"; text: string;
+    pastedAt: number; watch: PromptSubmitWatch; enter: GuardedEnter }): Promise<TypedSubmission> {
+    const { sessionName, readTarget, runtime, text, pastedAt, watch } = input;
+    const harness = runtime === "codex" ? "Codex" : "Claude";
+    const result = (r: TypedSubmission): TypedSubmission => ({ ...r, harness });
     const look = async () => this.ownTypedText(sessionName,
       await this.runStage("session_transport.submit_confirm_capture",
-        () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)).catch(() => null), text, pastedAt);
+        () => this.tmuxAdapter.capturePaneContent(readTarget, STARTUP_SUBMIT_CAPTURE_LINES)).catch(() => null), text, pastedAt, runtime);
     let retries = 0;
     const again = (what: string) => retries ? `${what}, after OpenRig pressed Enter again on its own message` : what;
     // A seat whose hooks aren't known to report gets one look, as a fresh start's does: only OpenRig's own text still in
     // the box changes anything there, and no report is waited for.
-    const firstLook = () => watch.hooked ? SUBMIT_REPORT_FIRST_LOOK_MS : 200;
+    // Codex reports UserPromptSubmit only when queued input is submitted, not when a busy seat takes it into its queue, so a
+    // Codex seat is confirmed from its box alone, as a seat without reporting hooks is; a report that arrives first counts.
+    const hooked = () => runtime !== "codex" && watch.hooked;
+    const firstLook = () => hooked() ? SUBMIT_REPORT_FIRST_LOOK_MS : 200;
     if (await watch.wait(firstLook())) return { state: "reported", retries };
     for (;;) {
       let seen = await look();
       if (watch.submitted) return { state: "reported", retries };
-      if (seen !== "full" && seen !== "collapsed" && !watch.hooked) return { state: "clear", retries };
+      if (seen !== "full" && seen !== "collapsed" && !hooked()) return { state: "clear", retries };
       if (seen === "clear") {
         if (await watch.wait(STARTUP_SUBMIT_EVIDENCE_WAIT_MS)) return { state: "reported", retries };
         seen = await look();
         if (watch.submitted) return { state: "reported", retries };
-        if (seen === "clear") return { state: "unconfirmed", retries, staged: false, reason: again("its input box reads empty, but Claude didn't report taking it") };
+        if (seen === "clear") return result({ state: "unconfirmed", retries, staged: false, reason: again(`its input box reads empty, but ${harness} didn't report taking it`) });
       }
       if (seen !== "full" && seen !== "collapsed") {
         if (await watch.wait(STARTUP_SUBMIT_EVIDENCE_WAIT_MS)) return { state: "reported", retries };
@@ -4668,12 +4687,27 @@ export class SessionTransport {
    *  same shape included) or `unreadable`. `full` and `collapsed` also need no writable client active since the paste,
    *  the draft-aware guard's rule for a late label (#1871/#2429): the text compare ignores whitespace so a wrapped row
    *  still matches, so a person's edit of only spaces or line breaks reads the same, and a label shows no text at all. */
-  private async ownTypedText(sessionName: string, pane: string | null, text: string, pastedAt: number): Promise<"full" | "collapsed" | "clear" | "other" | "unreadable"> {
+  private async ownTypedText(sessionName: string, pane: string | null, text: string, pastedAt: number,
+    runtime: "claude-code" | "codex" = "claude-code"): Promise<"full" | "collapsed" | "clear" | "other" | "unreadable"> {
     if (!pane?.trim()) return "unreadable";
-    const state = inspectStartupStagedText(pane, text, "claude-code");
-    if (state === "clear") return "clear";
-    const shown = state === "staged" ? "full" : startupOwnCollapsedPaste(pane, text, "claude-code") ? "collapsed" : null;
-    if (!shown) return startupNoInputLine(pane, "claude-code") ? "unreadable" : "other";
+    let shown: "full" | "collapsed" | null;
+    if (runtime === "codex") {
+      // Codex's box (#14): its rows with whitespace removed, as the verify reader compares them. A paste Codex shows only
+      // as its `[Pasted Content N chars]` label is ours only when N is this text's length counted either way (an astral
+      // character would make the two disagree, and then it isn't read as ours).
+      const box = codexInputBox(pane);
+      if (box === null) return startupNoInputLine(pane, "codex") ? "unreadable" : "other";
+      if (!box.text) return "clear";
+      const label = CODEX_COLLAPSED_PASTE.exec(box.text);
+      shown = box.text === text.replace(/\s+/g, "") ? "full"
+        : label && Number(label[1]) === text.length && Number(label[1]) === [...text].length ? "collapsed" : null;
+      if (!shown) return "other";
+    } else {
+      const state = inspectStartupStagedText(pane, text, "claude-code");
+      if (state === "clear") return "clear";
+      shown = state === "staged" ? "full" : startupOwnCollapsedPaste(pane, text, "claude-code") ? "collapsed" : null;
+      if (!shown) return startupNoInputLine(pane, "claude-code") ? "unreadable" : "other";
+    }
     if (typeof this.tmuxAdapter.lastClientActivity !== "function") return "other";
     try {
       const last = await this.tmuxAdapter.lastClientActivity(sessionName);
