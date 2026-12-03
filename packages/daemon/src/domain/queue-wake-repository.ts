@@ -34,6 +34,8 @@ export interface QueueWakeRecord {
 }
 
 export interface ParkWakeStatus {
+  /** Identity of this park, stable through fire/stop but changed by a later arm. Absent on a legacy inferred blocker. */
+  armedTransitionId?: number;
   kind: ParkWakeKind;
   ref: string;
   phase: ParkWakePhase;
@@ -179,6 +181,7 @@ export class QueueWakeRepository {
     return {
       kind,
       ref: armed.wake_ref,
+      armedTransitionId: armed.transition_id,
       phase: fired ? "fired" : "armed",
       live: fired && !repeating && !heldBack ? false : this.isLive(kind, armed.wake_ref),
       deliveryStatus: fired?.delivery_status ?? null,
@@ -368,19 +371,30 @@ export class QueueWakeRepository {
    *  them; any other job the retiring occupant registered still stops. */
   currentParkTimerIds(): string[] {
     if (!this.available) return [];
-    return readWithCurrentParkBoundary(boundary => this.db.prepare(
-      `SELECT w.wake_ref
+    const candidates = readWithCurrentParkBoundary(boundary => this.db.prepare(
+      `SELECT DISTINCT w.wake_ref, w.wake_kind, w.qitem_id
          FROM ${this.localWakes} w
          JOIN queue_items q ON q.qitem_id = w.qitem_id
          JOIN watchdog_jobs j ON j.job_id = w.wake_ref
-        WHERE w.phase = 'armed' AND w.wake_kind = 'timer'
+        WHERE w.phase = 'armed' AND (w.wake_kind = 'timer' OR (w.wake_kind = 'watchdog' AND EXISTS (
+            SELECT 1 FROM ${this.localWakes} generated WHERE generated.wake_ref = w.wake_ref AND generated.wake_kind = 'timer'
+          )))
           AND q.state = 'blocked' AND j.state = 'active' AND j.target_session = q.destination_session
           AND w.transition_id = (
             SELECT MAX(a.transition_id) FROM ${this.localWakes} a
              WHERE a.qitem_id = w.qitem_id AND a.phase = 'armed'
           )
           ${boundary}`,
-    ).all(), this.db).map((row) => (row as { wake_ref: string }).wake_ref);
+    ).all(), this.db) as Array<{ wake_ref: string; wake_kind: string; qitem_id: string }>;
+    // A clear can leave the generating arm retired while another row still uses the job. Apply the same live
+    // attachment rule as delivery (including consumed one-shots), once per shared job, rather than stopping it on swap.
+    const attached = new Map<string, Set<string>>();
+    return [...new Set(candidates.filter(row => {
+      if (row.wake_kind === "timer") return true;
+      if (!attached.has(row.wake_ref)) attached.set(row.wake_ref,
+        new Set(this.findLiveQitemsByAttachedWatchdog(row.wake_ref).map(item => item.qitemId)));
+      return attached.get(row.wake_ref)!.has(row.qitem_id);
+    }).map(row => row.wake_ref))];
   }
 
   private isLive(kind: ParkWakeKind, ref: string): boolean {

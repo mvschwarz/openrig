@@ -5,6 +5,10 @@
 // wake" then agrees, so an external: hold reads event-only. Nothing is claimed, resolved, resumed or sent.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
+import { Hono } from "hono";
+import { WatchdogPolicyEngine } from "../src/domain/watchdog-policy-engine.js";
+import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
+import { queueRoutes } from "../src/routes/queue.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
@@ -232,7 +236,7 @@ describe("#1933: clear a held row's own park-generated timer while it stays held
     expect(repo.getParkWakeStatus(qitemId)).toMatchObject({ kind: "timer", ref: jobId, live: true });
   });
 
-  it.each(["status", "receipt targets", "generated timers", "owed one-shot", "swap timers", "waiting view", "queue-only rows"])(
+  it.each(["status", "receipt targets", "generated timers", "owed one-shot", "waiting view", "queue-only rows"])(
     "every current-wake reader agrees after a clear: %s no longer reads the cleared arm", async (reader) => {
       const { qitemId, jobId } = await parkedWithTimer();
       const readsArm = () => {
@@ -241,7 +245,6 @@ describe("#1933: clear a held row's own park-generated timer while it stays held
           case "receipt targets": return wakeRepo.findBlockedQitemsByWatchdog(jobId, true).some((r) => r.qitemId === qitemId);
           case "generated timers": return wakeRepo.findCurrentQitemsByGeneratedTimer(jobId).some((r) => r.qitemId === qitemId);
           case "owed one-shot": return wakeRepo.hasOwedOneShotParkWake(jobId);
-          case "swap timers": return wakeRepo.currentParkTimerIds().includes(jobId);
           case "queue-only rows": return wakeRepo.findCurrentParkRowsByWatchdog(jobId, OWNER).includes(qitemId);
           default: return readWaitingView(db, qitemId)?.nextBackstop.mechanism === `watchdog:${jobId}`;
         }
@@ -275,4 +278,157 @@ describe("#1933: clear a held row's own park-generated timer while it stays held
   it("a missing row is not found", () => {
     expect(() => clear("qitem-missing")).toThrow(QueueRepositoryError);
   });
+
+  it("a stale clear cannot retire a newer repeating arm that reused the same watchdog job", async () => {
+    const blocker = await item();
+    const qitemId = await item();
+    repo.update({ qitemId, actorSession: OWNER, state: "blocked", blockedOn: blocker,
+      wakeAfterSeconds: 60, wakeMaxSeconds: 3600, transitionNote: "continuation: first wait" });
+    const first = wakeRepo.latestArm(qitemId)!;
+    const observed = { expectWakeRef: first.ref, expectBlockedOn: blocker, expectDestination: OWNER,
+      expectArmTransitionId: first.transitionId };
+    repo.update({ qitemId, actorSession: OWNER, state: "blocked", blockedOn: blocker,
+      wakeAfterSeconds: 120, wakeMaxSeconds: 3600, transitionNote: "continuation: a newer wait" });
+    const newer = wakeRepo.latestArm(qitemId)!;
+    expect(newer.ref).toBe(first.ref);
+    expect(newer.transitionId).toBeGreaterThan(first.transitionId);
+    const history = transitions(qitemId);
+    expect(() => repo.clearParkTimer({ qitemId, actorSession: OWNER, ...observed } as never))
+      .toThrow(expect.objectContaining({ code: "qitem_state_changed" }));
+    expect(transitions(qitemId)).toEqual(history);
+    expect(job(first.ref).state).toBe("active");
+    expect(repo.currentParkContinuation(qitemId)).toBe("a newer wait");
+  });
+
+  it("the current-arm history fallback still excludes a deliberately cleared timer", async () => {
+    const { qitemId, jobId } = await parkedWithTimer();
+    const keeper = await item();
+    repo.update({ qitemId: keeper, actorSession: OWNER, state: "blocked",
+      blockedOn: "external:keeper", wakeWatchdogId: jobId, transitionNote: "keeps the job live" });
+    clear(qitemId);
+    expect(job(jobId).state).toBe("active");
+    db.exec("ALTER TABLE queue_transitions RENAME TO unavailable_queue_transitions");
+    expect(wakeRepo.findBlockedQitemsByWatchdog(jobId, true).map(row => row.qitemId)).toEqual([keeper]);
+  });
+
+  it("a retirement record failure rolls back the job stop as well as the clear transition", async () => {
+    const { qitemId, jobId } = await parkedWithTimer();
+    const history = transitions(qitemId);
+    vi.spyOn(QueueWakeRepository.prototype, "recordRetirement").mockImplementation(() => {
+      throw new Error("retirement record unavailable");
+    });
+    expect(() => clear(qitemId)).toThrow("retirement record unavailable");
+    vi.restoreAllMocks();
+    expect(transitions(qitemId)).toEqual(history);
+    expect(job(jobId).state).toBe("active");
+    expect(repo.getParkWakeStatus(qitemId)).toMatchObject({ kind: "timer", ref: jobId, live: true });
+  });
+
+  it.each(["{", "null", "[]", "0", "false", '"not an object"'])(
+    "the HTTP clear rejects malformed or non-object input without clearing anything: %s", async (body) => {
+      const { qitemId, jobId } = await parkedWithTimer();
+      const history = transitions(qitemId);
+      const app = new Hono();
+      app.use("*", async (c, next) => {
+        c.set("queueRepo" as never, repo as never);
+        c.set("eventBus" as never, bus as never);
+        await next();
+      });
+      app.route("/api/queue", queueRoutes());
+      const response = await app.request("/api/queue/" + qitemId + "/clear-timer", {
+        method: "POST", headers: { "content-type": "application/json", "x-openrig-session": OWNER }, body,
+      }, { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
+      expect(response.status).toBe(400);
+      expect(transitions(qitemId)).toEqual(history);
+      expect(job(jobId).state).toBe("active");
+      expect(repo.getParkWakeStatus(qitemId)).toMatchObject({ kind: "timer", ref: jobId });
+    },
+  );
+
+
+  it("a seat swap keeps a shared generated timer after its generating row clears", async () => {
+    const { qitemId, jobId } = await parkedWithTimer();
+    const keeper = await item();
+    repo.update({ qitemId: keeper, actorSession: OWNER, state: "blocked", blockedOn: "external:keeper", wakeWatchdogId: jobId });
+    db.prepare("UPDATE watchdog_jobs SET registered_by_generation_uuid = ? WHERE job_id = ?").run("retiring", jobId);
+    clear(qitemId);
+    expect(jobs.dropArmedByRegisteringGeneration("retiring", () => true, repo.currentParkTimerIds())).toBe(0);
+    expect(job(jobId).state).toBe("active");
+    expect(wakeRepo.findLiveQitemsByAttachedWatchdog(jobId).map(r => r.qitemId)).toEqual([keeper]);
+  });
+
+
+  it.each([0, -1, 1.5, "1", true, {}, Number.MAX_SAFE_INTEGER + 1])("the HTTP clear rejects invalid arm identity %j before mutation", async (arm) => {
+    const { qitemId, jobId } = await parkedWithTimer();
+    const history = transitions(qitemId);
+    const app = new Hono<any>();
+    app.use("*", async (c, next) => { c.set("queueRepo", repo); c.set("eventBus", bus); await next(); });
+    app.route("/api/queue", queueRoutes());
+    const response = await app.request("/api/queue/" + qitemId + "/clear-timer", {
+      method: "POST", headers: { "content-type": "application/json", "x-openrig-session": OWNER },
+      body: JSON.stringify({ expectArmTransitionId: arm }),
+    }, { incoming: { socket: { remoteAddress: "127.0.0.1" } } });
+    expect(response.status).toBe(400);
+    expect(transitions(qitemId)).toEqual(history);
+    expect(job(jobId).state).toBe("active");
+  });
+
+  it("the arm expectation remains valid when that same arm fires before the clear", async () => {
+    const { qitemId, jobId } = await parkedWithTimer();
+    const armed = repo.getParkWakeStatus(qitemId)!;
+    repo.recordWatchdogWakeAttempt(jobId, "verified");
+    expect(repo.getParkWakeStatus(qitemId)?.armedTransitionId).toBe(armed.armedTransitionId);
+    expect(repo.clearParkTimer({ qitemId, actorSession: OWNER, expectWakeRef: jobId,
+      expectArmTransitionId: armed.armedTransitionId })).toMatchObject({ cleared: true, jobEffect: "already_ended" });
+    expect(wakes(qitemId).map(w => [w.phase, w.delivery_status])).toEqual([["armed", null], ["fired", "verified"]]);
+  });
+
+
+  it("a clear before scheduler dispatch starts no delivery", async () => {
+    const { qitemId, jobId } = await parkedWithTimer();
+    const snapshot = jobs.getByIdOrThrow(jobId);
+    const deliveries: unknown[] = [];
+    const engine = new WatchdogPolicyEngine({
+      jobsRepo: jobs, historyLog: new WatchdogHistoryLog(db), eventBus: bus,
+      now: () => new Date(Date.now() + 601_000),
+      deliver: async request => { deliveries.push(request); return { status: "ok" }; },
+      resolvePreDeliveryTerminalReason: ({ jobId }) => repo.resolveWatchdogPreDeliveryTerminalReason(jobId),
+      onWakeAttempt: ({ jobId, deliveryStatus }) => repo.recordWatchdogWakeAttempt(jobId, deliveryStatus),
+    });
+    clear(qitemId);
+    await engine.evaluate(snapshot);
+    expect(deliveries).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(repo.getById(qitemId)?.state).toBe("blocked");
+    expect(repo.getParkWakeStatus(qitemId)).toBeNull();
+  });
+
+  it("a delivery already dispatched when cleared retains its actual receipt without reviving the timer or resuming work", async () => {
+    const { qitemId, jobId } = await parkedWithTimer();
+    let entered!: () => void;
+    let finish!: (value: { status: "ok" }) => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const result = new Promise<{ status: "ok" }>(resolve => { finish = resolve; });
+    const deliveries: unknown[] = [];
+    const engine = new WatchdogPolicyEngine({
+      jobsRepo: jobs, historyLog: new WatchdogHistoryLog(db), eventBus: bus,
+      now: () => new Date(Date.now() + 601_000),
+      deliver: async request => { deliveries.push(request); entered(); return await result; },
+      resolvePreDeliveryTerminalReason: ({ jobId }) => repo.resolveWatchdogPreDeliveryTerminalReason(jobId),
+      onWakeAttempt: ({ jobId, deliveryStatus }) => repo.recordWatchdogWakeAttempt(jobId, deliveryStatus),
+    });
+    const evaluation = engine.evaluate(jobs.getByIdOrThrow(jobId));
+    await started;
+    expect(clear(qitemId)).toMatchObject({ cleared: true, jobEffect: "stopped" });
+    finish({ status: "ok" });
+    await evaluation;
+    expect(deliveries).toHaveLength(1);
+    expect(db.prepare("SELECT outcome, delivery_status FROM watchdog_history WHERE job_id = ?").all(jobId))
+      .toEqual([expect.objectContaining({ outcome: "sent", delivery_status: "ok" })]);
+    expect(job(jobId)).toEqual({ state: "terminal", terminal_reason: "park_timer_cleared" });
+    expect(repo.getById(qitemId)?.state).toBe("blocked");
+    expect(repo.getParkWakeStatus(qitemId)).toBeNull();
+    expect(sent).toEqual([]);
+  });
+
 });

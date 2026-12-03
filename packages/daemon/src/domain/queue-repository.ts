@@ -672,6 +672,8 @@ export interface QueueClearParkTimerInput {
   qitemId: string;
   actorSession: string;
   expectWakeRef?: string | null;
+  /** The arm identity, since a repeating timer can reuse its job id on a later park. */
+  expectArmTransitionId?: number | null;
   expectBlockedOn?: string | null;
   expectDestination?: string | null;
   identityProvenance?: string | null;
@@ -5071,6 +5073,9 @@ export class QueueRepository {
       if (input.expectDestination != null && qitem.destinationSession !== input.expectDestination) changed("owner", input.expectDestination, qitem.destinationSession);
       const status = this.wakeRepo.getStatus(input.qitemId);
       if (input.expectWakeRef !== undefined && (status?.ref ?? null) !== input.expectWakeRef) changed("current wake", input.expectWakeRef, status?.ref ?? null);
+      if (input.expectArmTransitionId !== undefined && (status?.armedTransitionId ?? null) !== input.expectArmTransitionId) {
+        changed("current arm", input.expectArmTransitionId, status?.armedTransitionId ?? null);
+      }
       if (!status) {
         const latest = this.wakeRepo.latestArm(input.qitemId);
         const already = latest?.kind === "timer" && this.wakeRepo.retiredSince(input.qitemId, latest.transitionId);

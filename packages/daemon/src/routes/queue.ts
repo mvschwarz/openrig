@@ -2010,22 +2010,29 @@ export function queueRoutes(): Hono {
   // history, and nothing is resumed or sent. The actor is the transport-derived sender, as for update and tags.
   app.post("/:qitemId/clear-timer", async (c) => {
     const qitemId = c.req.param("qitemId");
-    const body = await c.req.json<{ expectWakeRef?: unknown; expectBlockedOn?: unknown; expectDestination?: unknown; actorSession?: string }>()
-      .catch(() => ({} as never));
-    const identity = requireSenderIdentity(c, { verb: "queue clear-timer", bodyClaim: body.actorSession });
+    let body: unknown;
+    try { body = await c.req.json<unknown>(); }
+    catch { return c.json({ error: "invalid_json", message: "Expected a JSON object; nothing was written" }, 400); }
+    if (!isObjectRecord(body)) {
+      return c.json({ error: "invalid_json", message: "Expected a JSON object; nothing was written" }, 400);
+    }
+    const identity = requireSenderIdentity(c, { verb: "queue clear-timer", bodyClaim: typeof body.actorSession === "string" ? body.actorSession : undefined });
     if (!identity.ok) return identity.response;
     const actorSession = identity.session;
     { const held = switchCustody(c, actorSession); if (held) return held; }
     const text = (value: unknown, nullable: boolean) => value === undefined || typeof value === "string" || (nullable && value === null);
-    if (!text(body.expectWakeRef, true) || !text(body.expectBlockedOn, false) || !text(body.expectDestination, false)) {
+    const arm = body.expectArmTransitionId;
+    if (!text(body.expectWakeRef, true) || !text(body.expectBlockedOn, false) || !text(body.expectDestination, false)
+      || !(arm === undefined || arm === null || (typeof arm === "number" && Number.isSafeInteger(arm) && arm > 0))) {
       return c.json({ error: "invalid_expectation",
-        message: "expectWakeRef (or null for none), expectBlockedOn and expectDestination are strings; nothing was written" }, 400);
+        message: "expectWakeRef (or null for none), expectBlockedOn and expectDestination are strings; expectArmTransitionId is a positive safe integer or null; nothing was written" }, 400);
     }
     try {
       return c.json(getRepo(c).clearParkTimer({
         qitemId,
         actorSession,
         ...(body.expectWakeRef !== undefined ? { expectWakeRef: body.expectWakeRef as string | null } : {}),
+        ...(arm !== undefined ? { expectArmTransitionId: arm as number | null } : {}),
         ...(body.expectBlockedOn !== undefined ? { expectBlockedOn: body.expectBlockedOn as string } : {}),
         ...(body.expectDestination !== undefined ? { expectDestination: body.expectDestination as string } : {}),
         ...resolveQueueWriterIdentity(c, identity),

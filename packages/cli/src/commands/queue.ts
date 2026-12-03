@@ -2344,20 +2344,26 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
     .action(async (qitemId: string, opts: { json?: boolean }) => {
       if (!requireSeatSession("actor")) return;
       await withClient(getDeps(), async (client) => {
-        const read = await client.get<{ blockedOn?: string | null; destinationSession?: string; parkWake?: { ref?: string } | null }>(
+        const read = await client.get<{ blockedOn?: string | null; destinationSession?: string; parkWake?: { ref?: string; armedTransitionId?: number } | null }>(
           `/api/queue/${encodeURIComponent(qitemId)}`);
         if (read.status >= 400 || !read.data) return printQueueItemResult(client, qitemId, opts.json ?? false, read.data, read.status);
         const row = read.data;
         const expectations = {
           // A daemon without this change has no parkWake field; then only the blocker and owner are expected.
           ...("parkWake" in row ? { expectWakeRef: row.parkWake?.ref ?? null } : {}),
+          ...(row.parkWake?.armedTransitionId !== undefined ? { expectArmTransitionId: row.parkWake.armedTransitionId } : {}),
           ...(typeof row.blockedOn === "string" ? { expectBlockedOn: row.blockedOn } : {}),
           ...(typeof row.destinationSession === "string" ? { expectDestination: row.destinationSession } : {}),
         };
         const res = await client.post<{ cleared?: boolean; reason?: string; jobEffect?: string; wake?: { kind?: string; ref?: string } | null;
           item?: { blockedOn?: string | null } }>(`/api/queue/${encodeURIComponent(qitemId)}/clear-timer`, expectations);
-        if (res.status >= 400 || !res.data || typeof res.data.cleared !== "boolean") {
+        if (res.status >= 400) {
           return printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
+        }
+        if (!res.data || typeof res.data.cleared !== "boolean") {
+          console.error(`The clear-timer response for ${qitemId} has no boolean cleared field; the result is unknown.`);
+          process.exitCode = 1;
+          return;
         }
         if (opts.json) { console.log(JSON.stringify(res.data)); return; }
         const held = res.data.item?.blockedOn ?? row.blockedOn ?? "its blocker";
