@@ -6,7 +6,7 @@
 // a port the OS picks, with a token made for this run; the hooks reach it by OPENRIG_URL as a seat's hooks do.
 //
 // Observation only: the server's fetch is wrapped to record each hook request, the daemon's answer, and which stub the
-// hook ran under at that moment (walked up from the hook's pid with ps). Nothing the product checks is replaced.
+// hook ran under when it was answered (walked up from the hook's pid with ps). Nothing the product checks is replaced.
 import { describe, it, expect, afterAll, beforeAll } from "vitest";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -167,8 +167,11 @@ beforeAll(async () => {
     const watched = url.pathname.startsWith("/api/hook-bridge/") || url.pathname === "/api/activity/hooks";
     const body = watched ? await request.clone().json().catch(() => null) as Record<string, unknown> | null : null;
     const hookPid = typeof body?.hookPid === "number" ? body.hookPid : null;
-    const under = hookPid ? stubAbove(parseTable((await pexec("ps", PS_ARGS, { env: cleanEnv })).stdout), hookPid) : null;
     const response = await currentApp.fetch(request);
+    // The stub above the hook once the daemon has answered, the moment `at` records (the hook is still waiting for this
+    // reply). Read before the answer, a Claude stopped while the request was in flight would still show above a hook the
+    // daemon, reading its own table later, found orphaned and told to stop.
+    const under = hookPid ? stubAbove(parseTable((await pexec("ps", PS_ARGS, { env: cleanEnv })).stdout), hookPid) : null;
     if (watched && body) {
       const out = await response.clone().json().catch(() => ({})) as Record<string, unknown>;
       seen.push({ at: Date.now(), route: url.pathname.replace(/^\/api\//, ""), hookPid, under, family: typeof body.eventFamily === "string" ? body.eventFamily : null,
