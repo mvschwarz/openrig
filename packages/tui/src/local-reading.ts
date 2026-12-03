@@ -28,17 +28,20 @@ export function readLocal(cliEntry: string | undefined, request: LocalRequest): 
 
 export class LocalReadingController {
   readonly state: LocalReadingState = { request: { op: "roots" }, busy: false, selected: 0, scroll: 0, result: {} };
-  private history: Array<{ request: LocalRequest; selected: number; scroll: number }> = [];
+  private history: Array<{ request: LocalRequest; selected: number; scroll: number; entry: LocalEntry }> = [];
   private generation = 0;
   constructor(private read: (request: LocalRequest) => Promise<LocalResult>, private changed: () => void) {}
-  async load(request = this.state.request) {
+  async load(request = this.state.request, entry?: LocalEntry) {
     const generation = ++this.generation;
     Object.assign(this.state, { request, busy: true, result: {} }); this.changed();
     let result: LocalResult;
     try { result = await this.read(request); }
     catch (error) { result = { error: error instanceof Error ? error.message : String(error) }; }
     if (generation !== this.generation) return;
-    if (result.entries) this.state.selected = Math.max(0, Math.min(this.state.selected, result.entries.length - 1));
+    if (result.entries) {
+      const index = entry ? result.entries.findIndex(item => item.root === entry.root && item.path === entry.path && item.label === entry.label) : -1;
+      this.state.selected = index >= 0 ? index : Math.max(0, Math.min(this.state.selected, result.entries.length - 1));
+    }
     Object.assign(this.state, { busy: false, result }); this.changed();
   }
   close() { this.generation++; }
@@ -47,9 +50,13 @@ export class LocalReadingController {
     if (key === "escape") {
       const previous = this.history.pop();
       if (!previous) { this.close(); return false; }
-      Object.assign(s, previous); await this.load(); return true;
+      const { entry, ...position } = previous;
+      Object.assign(s, position); await this.load(s.request, entry); return true;
     }
-    if (key === "r") { await this.load(); return true; }
+    if (key === "r") {
+      if (!s.busy) await this.load(s.request, s.result.entries?.[s.selected]);
+      return true;
+    }
     if (["up", "down", "pageup", "pagedown"].includes(key) || key.startsWith("select:")) {
       const delta = (key.includes("up") ? -1 : 1) * (key.startsWith("page") ? 10 : 1);
       if (s.result.entries) s.selected = Math.max(0, Math.min(s.result.entries.length - 1,
@@ -60,7 +67,7 @@ export class LocalReadingController {
     if (key === "enter" && !s.busy) {
       const entry = s.result.entries?.[s.selected];
       if (entry) {
-        this.history.push({ request: s.request, selected: s.selected, scroll: s.scroll });
+        this.history.push({ request: s.request, selected: s.selected, scroll: s.scroll, entry });
         s.selected = 0; s.scroll = 0;
         const request: LocalRequest = { op: entry.kind === "directory" ? "list" : "read", root: entry.root, path: entry.path };
         if (entry.error) { this.generation++; s.request = request; s.result = { error: entry.error, source: entry.source }; this.changed(); }
