@@ -14,6 +14,8 @@
 import fs from "node:fs";
 import nodePath from "node:path";
 import { fileStartsWithShebang } from "./claude-managed-launch.js";
+import { readPlatformEnv } from "./platform-env.js";
+import { findWindowsExecutable, resolveWindowsCommand } from "./windows-command.js";
 
 export interface ClaudeLaunchRecord {
   /** The launched Claude: the record applies to this process only. */
@@ -57,13 +59,16 @@ export function parseClaudeLaunchRecord(json: string | null | undefined): Claude
 /** The file a launcher selects now (symlinks followed), when it is an executable file; null otherwise. */
 export function launcherTarget(launcher: string): string | null {
   try {
+    if (process.platform === "win32" && nodePath.extname(launcher).toLowerCase() === ".cmd") {
+      return resolveWindowsCommand([launcher], "", undefined, undefined, { nodeExecutable: process.execPath })[1] ?? null;
+    }
     fs.accessSync(launcher, fs.constants.X_OK);
     if (!fs.statSync(launcher).isFile()) return null;
     return fs.realpathSync(launcher);
   } catch { return null; }
 }
 
-export const SCRIPT_RUNTIMES = /^(?:node|nodejs|bun)$/;
+export const SCRIPT_RUNTIMES = /^(?:node|nodejs|bun)(?:\.exe)?$/i;
 
 /** A native installer's version-specific file (`…/claude/versions/2.1.300`): what a launcher selects, never the
  *  installation's launcher. Relaunching it keeps that version after an update. */
@@ -175,6 +180,10 @@ export function resolveClaudeLauncher(input: { argv: readonly string[]; env: Rea
 
 /** `name` looked up on a process's own PATH (relative entries against its folder), as its shell would. */
 function onPath(name: string, env: Readonly<Record<string, string>> | null, cwd: string | null): string | null {
+  if (process.platform === "win32" && env) {
+    const search = readPlatformEnv(env, "PATH");
+    return search === undefined ? null : findWindowsExecutable(name, search, readPlatformEnv(env, "PATHEXT"), cwd ?? undefined).selected ?? null;
+  }
   if (env?.PATH === undefined) return null;
   for (const dir of env.PATH.split(nodePath.delimiter)) {
     const absolute = dir && nodePath.isAbsolute(dir) ? dir : dir && cwd ? nodePath.resolve(cwd, dir) : null;
@@ -188,5 +197,5 @@ function onPath(name: string, env: Readonly<Record<string, string>> | null, cwd:
 /** Whether a launcher's target is a script rather than Claude itself: a custom wrapper, whose own choice of Claude (and
  *  version) is kept. An npm install's entry script (`cli.js`) is Claude itself. */
 export function isCustomLauncherScript(target: string): boolean {
-  return !/(?:^|\/)cli\.m?js$/.test(target) && fileStartsWithShebang(target);
+  return !/^cli\.m?js$/.test(nodePath.basename(target)) && fileStartsWithShebang(target);
 }
