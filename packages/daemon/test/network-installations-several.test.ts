@@ -1,0 +1,290 @@
+// One OpenRig enrolled in several networks at one account site, through the daemon's real network routes, against an
+// account that keeps one installation per network and machine: a code is for one network; a second code for a network
+// this machine already has is refused as already enrolled (and the code isn't spent); the participant list answers the
+// network's rig (`n-<id>`) and MCP front (`<site>/n/<handle>/mcp`); and unenroll ends an installation and its names.
+import { afterEach, beforeEach, expect, it } from "vitest";
+import Database from "better-sqlite3";
+import { Hono } from "hono";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { migrate } from "../src/db/migrate.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
+import { answeredNetwork, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
+import { networkRoutes } from "../src/routes/network.js";
+
+const SITE = "https://account.example/";
+const NETWORKS: Record<string, { handle: string; label: string }> = {
+  netalpha: { handle: "hhalpha", label: "Alpha" },
+  netbeta: { handle: "hhbeta", label: "Beta" },
+  netgamma: { handle: "hhgamma", label: "Beta" }, // the same label as netbeta: labels aren't unique
+};
+
+interface Install { id: string; key: string; network: string; instance: string; ended: boolean; names: Map<string, "connected" | "revoked"> }
+
+class FakeAccount {
+  readonly codes = new Map([["a.1", "netalpha"], ["a.2", "netalpha"], ["b.1", "netbeta"], ["b.2", "netbeta"], ["g.1", "netgamma"]]);
+  readonly used = new Set<string>();
+  readonly installs = new Map<string, Install>();
+  /** Whether answers carry the explicit `network` field (older accounts don't). */
+  explicit = true;
+  unenrollOffered = true;
+  down = false;
+  readonly calls: string[] = [];
+  private seq = 0;
+
+  live(network: string, instance: string): Install | undefined {
+    return [...this.installs.values()].find((i) => i.network === network && i.instance === instance && !i.ended);
+  }
+  networkOf(id: string) { return { id, ...NETWORKS[id]! }; }
+
+  readonly fetch: AccountFetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    this.calls.push(`${init.method} ${path}`);
+    if (this.down) throw new Error("connect ECONNREFUSED");
+    const body = JSON.parse(init.body) as { code?: string; instance?: string; participants?: string[] };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    const bearer = init.headers.Authorization?.replace(/^Bearer /, "") ?? "";
+    if (path === "/api/connector/enroll" && init.method === "POST") {
+      const network = this.codes.get(body.code!);
+      if (!network || this.used.has(body.code!)) return reply(409, { error: "code_not_current" });
+      if (this.live(network, body.instance!)) return reply(409, { error: "already_enrolled", ...(this.explicit ? { network: this.networkOf(network) } : {}) });
+      this.used.add(body.code!);
+      const n = ++this.seq;
+      const install: Install = { id: `inst-${n}`, key: `key-${n}-${"k".repeat(40)}`, network, instance: body.instance!, ended: false, names: new Map() };
+      this.installs.set(install.key, install);
+      return reply(200, { installation: { id: install.id, name: "lab" }, key: install.key, ...(this.explicit ? { network: this.networkOf(network) } : {}) });
+    }
+    const install = this.installs.get(bearer);
+    if (path === "/api/connector/identities" && init.method === "PUT") {
+      if (!install || install.ended || install.instance !== body.instance) return reply(401, { error: "not_enrolled" });
+      const list = body.participants!;
+      for (const [name] of install.names) if (!list.includes(name)) install.names.set(name, "revoked");
+      const participants = list.map((name) => {
+        const fresh = install.names.get(name) !== "connected";
+        install.names.set(name, "connected");
+        return { name, state: "connected", ...(fresh ? { bearer: `bear-${install.network}-${name}` } : {}) };
+      });
+      const handle = NETWORKS[install.network]!.handle;
+      // As the account answers today: the rig is read from a participant's seat, so it's '' when the list is empty.
+      return reply(200, { participants, mcp: `https://account.example/n/${handle}/mcp`, rig: list.length ? `n-${install.network}` : "",
+        ...(this.explicit ? { network: this.networkOf(install.network) } : {}) });
+    }
+    if (path === "/api/connector/unenroll" && init.method === "POST") {
+      if (!this.unenrollOffered) return reply(404, { error: "not_found" });
+      if (!install) return reply(401, { error: "not_enrolled" });
+      install.ended = true; // idempotent: an ended installation answers ok too
+      for (const [name] of install.names) install.names.set(name, "revoked");
+      return reply(200, { ok: true });
+    }
+    return reply(404, { error: "not_found" });
+  };
+}
+
+let db: Database.Database;
+let home: string;
+let rigs: RigRepository;
+let account: FakeAccount;
+let app: Hono;
+let seq = 0;
+beforeEach(() => {
+  db = new Database(":memory:");
+  migrate(db, ALL_MIGRATIONS);
+  rigs = new RigRepository(db);
+  home = mkdtempSync(join(tmpdir(), "openrig-network-several-"));
+  account = new FakeAccount();
+  app = new Hono();
+  app.use("*", async (c, next) => { c.set("rigRepo" as never, rigs as never); await next(); });
+  app.route("/api/network", networkRoutes({ home, accountFetch: account.fetch, selfHostId: () => "host-a", accountTimeoutMs: 1000 }));
+});
+afterEach(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
+
+function seat(session: string): string {
+  const rig = rigs.listRigs().find((r) => r.name === "lab") ?? rigs.createRig("lab");
+  const node = rigs.addNode(rig.id, `n${++seq}`, { runtime: "claude-code" });
+  db.prepare("INSERT INTO sessions (id, node_id, session_name, status) VALUES (?, ?, ?, 'running')").run(`s${seq}`, node.id, session);
+  return node.id;
+}
+const post = async (path: string, body: unknown) => {
+  const res = await app.request(`/api/network${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  return { status: res.status, data: await res.json() as Record<string, any> };
+};
+const enroll = (code: string, extra: Record<string, unknown> = {}) => post("/installations", { code, site: SITE, ...extra });
+const connect = (session: string, name: string, network?: string) => post("/bindings", { session, participantName: name, ...(network ? { network } : {}) });
+const unenroll = (ref: string) => post(`/installations/${encodeURIComponent(ref)}/unenroll`, {});
+const status = async () => (await (await app.request("/api/network/bindings")).json()) as {
+  bindings: Array<{ id: string; state: string; stateReason: string | null; hubUrl: string; accountRemoval: string | null; network: { enrollment: string; network: { id: string; handle: string | null; label: string | null } | null } | null }>;
+  installations: Array<{ id: string; installationId: string; network: { id: string; handle: string | null; label: string | null } | null }> };
+
+it("reads a network from an explicit field, or from the rig and MCP front of an older answer", () => {
+  expect(answeredNetwork({ network: { id: "netx", handle: "hx", label: "X" }, rig: "n-other" })).toEqual({ id: "netx", handle: "hx", label: "X", explicit: true });
+  expect(answeredNetwork({ rig: "n-netx", mcp: "https://a.example/n/hx/mcp" })).toEqual({ id: "netx", handle: "hx", label: null, explicit: false });
+  expect(answeredNetwork({ rig: "acct", mcp: "https://a.example/mcp" })).toBeNull();
+  expect(answeredNetwork(null)).toBeNull();
+});
+
+it("a second network enrolls beside the first; each keeps its own key, and status names both", async () => {
+  const alpha = await enroll("a.1");
+  expect(alpha).toMatchObject({ status: 201, data: { network: { id: "netalpha", handle: "hhalpha", label: "Alpha" } } });
+  const beta = await enroll("b.1");
+  expect(beta).toMatchObject({ status: 201, data: { network: { id: "netbeta", handle: "hhbeta", label: "Beta" } } });
+  expect(beta.data.id).not.toBe(alpha.data.id);
+  expect(existsSync(networkInstallationKeyFile(home, alpha.data.id))).toBe(true);
+  expect(existsSync(networkInstallationKeyFile(home, beta.data.id))).toBe(true);
+  expect((await status()).installations.map((i) => i.network?.label)).toEqual(["Alpha", "Beta"]);
+});
+
+it("a code for a network this OpenRig already has is refused, naming that enrollment and how to replace it; nothing is added", async () => {
+  const alpha = await enroll("a.1");
+  const again = await enroll("a.2");
+  expect(again.status).toBe(409);
+  expect(again.data.error).toBe("already_enrolled");
+  expect(again.data.message).toContain(`already enrolled in Alpha (hhalpha) at ${SITE} (${alpha.data.id})`);
+  expect(again.data.message).toContain("--replace hhalpha");
+  expect((await status()).installations).toHaveLength(1);
+  expect(account.used.has("a.2")).toBe(false);
+});
+
+it("an enrollment whose network isn't known yet learns it from its own list before a new code goes, and a failure there doesn't stop the enroll", async () => {
+  account.explicit = false; // an account from before networks were named in its answers
+  const legacy = await enroll("a.1");
+  expect(legacy.data.network).toBeNull();
+  seat("a@lab");
+  // Its own first list already names it, from the rig and MCP front of the answer.
+  expect((await connect("a@lab", "a")).status).toBe(201);
+  expect((await status()).installations[0]!.network).toEqual({ id: "netalpha", handle: "hhalpha", label: null });
+
+  // Forget it, as an enrollment from before this change would be: the next enroll re-sends its list first (its one name).
+  db.prepare("UPDATE network_installations SET network_id = NULL, network_handle = NULL, network_label = NULL WHERE id = ?").run(legacy.data.id);
+  account.calls.length = 0;
+  const beta = await enroll("b.1");
+  expect(beta.status).toBe(201);
+  expect(account.calls).toEqual(["PUT /api/connector/identities", "POST /api/connector/enroll"]);
+  const [first, second] = (await status()).installations;
+  expect(first!.network).toEqual({ id: "netalpha", handle: "hhalpha", label: null });
+  expect([...account.installs.values()].find((i) => i.network === "netalpha")!.names.get("a")).toBe("connected");
+  // An older account's enroll answer doesn't name the network, and an enrollment with no names is never sent an empty
+  // list to learn it (it would read back no rig anyway): it stays not yet known, and the next enroll still goes ahead.
+  expect(second!.network).toBeNull();
+  account.calls.length = 0;
+
+  // An enrollment that can't be asked (its key is gone) stays not yet known too, and the new enroll still goes ahead.
+  db.prepare("UPDATE network_installations SET network_id = NULL, network_handle = NULL WHERE id = ?").run(first!.id);
+  rmSync(networkInstallationKeyFile(home, first!.id));
+  const gamma = await enroll("g.1");
+  expect(gamma.status).toBe(201);
+  expect(account.calls).toEqual(["POST /api/connector/enroll"]);
+  const after = (await status()).installations;
+  expect(after.find((i) => i.id === first!.id)!.network).toBeNull();
+  expect(after.find((i) => i.id === second!.id)!.network).toBeNull();
+});
+
+it("with several networks, connect takes the named one, the seat's earlier one, or lists the choices; a label two networks share isn't enough", async () => {
+  await enroll("a.1");
+  await enroll("b.1");
+  seat("dev@lab");
+  const unnamed = await connect("dev@lab", "dev");
+  expect(unnamed).toMatchObject({ status: 409, data: { error: "network_selection_needed" } });
+  expect(unnamed.data.message).toContain("Alpha (hhalpha): hhalpha; Beta (hhbeta): hhbeta");
+  const named = await connect("dev@lab", "dev", "Beta");
+  expect(named).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhbeta/mcp" } });
+  // Disconnected, the seat connects again through the network it used, with no selector.
+  expect((await post(`/bindings/${named.data.id}/disconnect`, {})).status).toBe(200);
+  const again = await connect("dev@lab", "dev2");
+  expect(again).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhbeta/mcp" } });
+
+  await enroll("g.1"); // a second "Beta"
+  seat("other@lab");
+  const label = await connect("other@lab", "other", "Beta");
+  expect(label).toMatchObject({ status: 409, data: { error: "network_selection_needed" } });
+  expect(await connect("other@lab", "other", "hhgamma")).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhgamma/mcp" } });
+  expect(await connect("other@lab", "x", "nope")).toMatchObject({ status: 404, data: { error: "network_not_found" } });
+});
+
+it("one enrollment keeps today's connect, with no selector", async () => {
+  await enroll("a.1");
+  seat("dev@lab");
+  expect(await connect("dev@lab", "dev")).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhalpha/mcp" } });
+});
+
+it("unenroll ends one network: its seats disconnect and its installation ends at the account; the other network keeps working", async () => {
+  const alpha = await enroll("a.1");
+  await enroll("b.1");
+  seat("a@lab"); seat("b@lab");
+  const ab = await connect("a@lab", "a", "hhalpha");
+  const bb = await connect("b@lab", "b", "hhbeta");
+  const out = await unenroll("hhalpha");
+  expect(out).toMatchObject({ status: 200, data: { account: "confirmed", endedBindings: [{ id: ab.data.id, localSession: "a@lab", participantName: "a" }] } });
+  expect(out.data.endedAt).toEqual(expect.any(String));
+  expect(existsSync(dirname(networkInstallationKeyFile(home, alpha.data.id)))).toBe(false);
+  const now = await status();
+  expect(now.installations.map((i) => i.network?.handle)).toEqual(["hhbeta"]);
+  expect(now.bindings.find((b) => b.id === ab.data.id)).toMatchObject({ state: "disconnected", accountRemoval: "confirmed" });
+  expect(now.bindings.find((b) => b.id === bb.data.id)).toMatchObject({ state: "active", network: { network: { handle: "hhbeta" } } });
+  const betaInstall = [...account.installs.values()].find((i) => i.network === "netbeta")!;
+  expect(betaInstall.ended).toBe(false);
+  expect(betaInstall.names.get("b")).toBe("connected");
+
+  // Re-enroll the same network with a new code: nothing else moves.
+  const back = await enroll("a.2");
+  expect(back).toMatchObject({ status: 201, data: { network: { handle: "hhalpha" } } });
+  expect((await status()).bindings.find((b) => b.id === bb.data.id)!.state).toBe("active");
+});
+
+it("an unenroll the account can't confirm still ends it here, says so, and names the account page", async () => {
+  await enroll("a.1");
+  seat("a@lab");
+  const ab = await connect("a@lab", "a");
+  account.down = true;
+  const out = await unenroll("hhalpha");
+  expect(out).toMatchObject({ status: 200, data: { account: "unconfirmed" } });
+  expect(out.data.accountProblem).toContain("couldn't be reached");
+  expect((await status()).bindings.find((b) => b.id === ab.data.id)).toMatchObject({ state: "disconnected", accountRemoval: "unconfirmed" });
+  account.down = false;
+  account.unenrollOffered = false;
+  await enroll("b.1");
+  const older = await unenroll("hhbeta");
+  expect(older).toMatchObject({ status: 200, data: { account: "unconfirmed" } });
+  expect(older.data.accountProblem).toContain("doesn't offer ending an installation");
+});
+
+it("with several networks, a bare --replace lists the choices, and a named one replaces only that network", async () => {
+  await enroll("a.1");
+  await enroll("b.1");
+  seat("a@lab"); seat("b@lab");
+  const ab = await connect("a@lab", "a", "hhalpha");
+  const bb = await connect("b@lab", "b", "hhbeta");
+  expect(await enroll("a.2", { replace: true })).toMatchObject({ status: 409, data: { error: "network_selection_needed" } });
+  // The owner removed the Alpha installation on the account page, so a new Alpha code is accepted.
+  [...account.installs.values()].find((i) => i.network === "netalpha")!.ended = true;
+  const replaced = await enroll("a.2", { replace: "hhalpha" });
+  expect(replaced).toMatchObject({ status: 201, data: { network: { handle: "hhalpha" }, replaced: { oldAccount: "confirmed", endedBindings: [{ id: ab.data.id }] } } });
+  const now = await status();
+  expect(now.bindings.find((b) => b.id === bb.data.id)!.state).toBe("active");
+  expect(now.installations).toHaveLength(2);
+});
+
+it("the credential sweep removes an ended enrollment's leftover key folder and keeps the active ones", async () => {
+  const alpha = await enroll("a.1");
+  const beta = await enroll("b.1");
+  await unenroll("hhalpha");
+  const leftover = networkInstallationKeyFile(home, alpha.data.id);
+  mkdirSync(dirname(leftover), { recursive: true });
+  writeFileSync(leftover, "old");
+  const swept = new NetworkBindingStore(db, home).sweepCredentials();
+  expect(swept.removed).toContain(alpha.data.id);
+  expect(existsSync(dirname(leftover))).toBe(false);
+  expect(existsSync(networkInstallationKeyFile(home, beta.data.id))).toBe(true);
+});
+
+it("the migration keeps an enrollment from before it, allows two at a site, and keeps one active row per network", () => {
+  const insert = db.prepare("INSERT INTO network_installations (id, site, installation_id, name, allow_http, created_at, network_id, ended_at) VALUES (?, ?, ?, NULL, 0, 't', ?, ?)");
+  insert.run("neti-00000000000000000001", SITE, "i1", null, null);
+  insert.run("neti-00000000000000000002", SITE, "i2", null, null);
+  insert.run("neti-00000000000000000003", SITE, "i3", "netalpha", null);
+  expect(() => insert.run("neti-00000000000000000004", SITE, "i4", "netalpha", null)).toThrow(/UNIQUE/);
+  insert.run("neti-00000000000000000005", SITE, "i5", "netalpha", "2026-12-03T00:00:00Z");
+  expect(db.prepare("SELECT count(*) AS n FROM network_installations").get()).toEqual({ n: 4 });
+});

@@ -463,6 +463,14 @@ export class NetworkBindingStore {
     let names: string[];
     try { names = readdirSync(join(this.home, "network-secrets")); } catch { return swept; }
     for (const name of names.sort()) {
+      // An installation key whose enrollment ended (or whose row is gone) is no longer used: its folder goes too.
+      if (/^neti-[0-9a-f]{20}$/.test(name)) {
+        const live = this.db.prepare("SELECT 1 FROM network_installations WHERE id = ? AND ended_at IS NULL").get(name);
+        if (!live) {
+          try { rmSync(join(this.home, "network-secrets", name), { recursive: true, force: true }); swept.removed.push(name); } catch { swept.failed.push(name); }
+        }
+        continue;
+      }
       if (!/^netb-[0-9a-f]{20}$/.test(name)) continue;
       if (this.get(name)?.state !== "active") this.db.prepare("UPDATE network_bindings SET credential_cleanup_pending = 1 WHERE id = ?").run(name);
       try { this.sweepSecretFiles(name); if (this.get(name)?.state !== "active") swept.removed.push(name); } catch { swept.failed.push(name); }
