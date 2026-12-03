@@ -376,6 +376,90 @@ describe("f7dfca0c — alias-pin false positives end AT THE DETECTOR via the one
 });
 
 
+describe("Claude selectors the table doesn't map read unknown (#4000)", () => {
+  const claude = (pinnedModel: string): PinnedSeat => ({ ...SEAT, runtime: "claude-code", pinnedModel });
+
+  it.each(["best", "default", "opusplan", " OPUSPLAN[1M] "])("%s is neither a match nor a divergence", async (pinnedModel) => {
+    let model = "claude-opus-5-5";
+    const { monitor, sent, recorded } = makeMonitor({
+      listPinnedSeats: () => [claude(pinnedModel)],
+      readEffectiveModel: () => ({ ok: true, model }),
+    });
+    expect(await monitor.checkOnce()).toEqual([]);
+    model = "claude-sonnet-5-5";
+    expect(await monitor.checkOnce()).toEqual([]);
+    expect(monitor.pendingSeats()).toEqual([{ key: "n1:gen-1", polls: 2, reason: "pin has no fixed model id" }]);
+    expect(sent).toEqual([]);
+    expect(recorded).toEqual([]);
+  });
+
+  it("never takes the expected id from the model that answered: the generation stays open for a full-id pin", async () => {
+    let pinnedModel = "opusplan";
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [claude(pinnedModel)],
+      readEffectiveModel: () => ({ ok: true, model: "claude-sonnet-5-5" }),
+    });
+    expect(await monitor.checkOnce()).toEqual([]);
+    pinnedModel = "claude-opus-5-5";
+    expect(await monitor.checkOnce()).toMatchObject([{ pinnedModel, effectiveModel: "claude-sonnet-5-5" }]);
+    expect(monitor.pendingSeats()).toEqual([]);
+  });
+
+  it("a mapped alias expects the table's id even when another id of the same family answers first", async () => {
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [claude("opus")],
+      readEffectiveModel: () => ({ ok: true, model: "claude-opus-4-8" }),
+    });
+    expect(await monitor.checkOnce()).toMatchObject([{ pinnedModel: "opus", effectiveModel: "claude-opus-4-8" }]);
+  });
+
+  it.each(["opus", "opusplan", "claude-opus-5-5"])("%s with no model observation from the current occupant is unknown, not a divergence", async (pinnedModel) => {
+    const reason = "no model record from the current occupant yet";
+    const { monitor, sent, recorded } = makeMonitor({
+      listPinnedSeats: () => [claude(pinnedModel)],
+      readEffectiveModel: () => ({ ok: false, reason }),
+    });
+    expect(await monitor.checkOnce()).toEqual([]);
+    expect(monitor.pendingSeats()).toEqual([{ key: "n1:gen-1", polls: 1, reason }]);
+    expect(sent).toEqual([]);
+    expect(recorded).toEqual([]);
+  });
+
+  it("names the unchecked seat once, saying the pin has no fixed model id and what answered", async () => {
+    const warnings: string[] = [];
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [claude("opusplan")],
+      readEffectiveModel: () => ({ ok: true, model: "claude-sonnet-5-5" }),
+      warn: (message) => { warnings.push(message); },
+    });
+    for (let i = 0; i < PENDING_VISIBILITY_POLLS + 2; i++) await monitor.checkOnce();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("pin has no fixed model id");
+    expect(warnings[0]).toContain("answered claude-sonnet-5-5");
+    expect(warnings[0]).toContain("UNCHECKED");
+    expect(warnings[0]).not.toContain("NO effective-model read");
+  });
+
+  it("compares normally when the reader supplies resolved readings of the pin", async () => {
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [claude("default")],
+      readEffectiveModel: () => ({ ok: true, model: "claude-sonnet-5-5", pinReadings: ["claude-opus-5-5"] }),
+    });
+    expect(await monitor.checkOnce()).toHaveLength(1);
+  });
+
+  it("leaves other runtimes and unrecognised pins as they were", async () => {
+    const { monitor } = makeMonitor({
+      listPinnedSeats: () => [
+        { ...SEAT, nodeId: "n-codex", runtime: "codex", pinnedModel: "default" },
+        { ...claude("constructor"), nodeId: "n-unknown" },
+      ],
+      readEffectiveModel: () => ({ ok: true, model: "claude-opus-5-5" }),
+    });
+    expect((await monitor.checkOnce()).map((p) => p.nodeId)).toEqual(["n-codex", "n-unknown"]);
+  });
+});
+
 describe("Claude context-window pins", () => {
   it.each([
     ["claude-opus-5-5[1m]", "claude-opus-5-5"],

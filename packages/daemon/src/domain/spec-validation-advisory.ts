@@ -38,15 +38,26 @@ export const CANONICAL_MODEL_PINS: Record<string, string> = Object.assign(
   },
 );
 
+/** Claude Code selectors the map above leaves out because no one model id stands for them, with or
+ *  without the `[1m]` context-window suffix. */
+export function isUnmappedClaudeSelector(pin: string): boolean {
+  return /^(?:best|default|opusplan)(?:\[1m\])?$/i.test(pin.trim());
+}
+
 /**
- * If `pin` is a known alias form, return a named advisory stating the canonical id; else null.
+ * If `pin` is a known alias form, return a named advisory stating the canonical id; if it is a
+ * selector with no fixed model id, say so; else null.
  * `where` locates the pin in the spec (e.g. "pods.dev.members.driver").
  */
 export function aliasModelPinAdvisory(pin: unknown, where: string): string | null {
   if (typeof pin !== "string" || pin.trim() === "") return null;
+  if (isUnmappedClaudeSelector(pin)) {
+    return `${where}: model pin "${pin}" is a Claude Code selector with no fixed model id — ` +
+      `pin a full model id to have it checked (on a Claude Code seat the divergence check reads unknown).`;
+  }
   const canonical = CANONICAL_MODEL_PINS[pin.trim().toLowerCase()];
   if (!canonical) return null;
   return `${where}: model pin "${pin}" is an alias form — pin the canonical id "${canonical}" ` +
     `(5.3 prefers canonical pins at the source; the runtime detector canonicalizes known aliases ` +
-    `through this same map, but an unmeasured alias still proclaims divergence).`;
+    `through this same map, but an unrecognised alias still proclaims divergence).`;
 }

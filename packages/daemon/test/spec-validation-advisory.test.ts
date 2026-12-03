@@ -21,6 +21,14 @@ describe("aliasModelPinAdvisory — names the canonical id for an alias pin", ()
     expect(aliasModelPinAdvisory(canonical, "x")).toBeNull();
   });
 
+  it.each(["best", "default", "opusplan", " OpusPlan[1M] "])("says %s has no fixed model id, without naming one", (pin) => {
+    const adv = aliasModelPinAdvisory(pin, "pods.dev.members.driver");
+    expect(adv).toContain("pods.dev.members.driver");
+    expect(adv).toContain("no fixed model id");
+    expect(adv).toContain("full model id");
+    expect(adv).not.toMatch(/claude-[a-z]+-\d/);
+  });
+
   it("case/whitespace-insensitive on the alias", () => {
     expect(aliasModelPinAdvisory("  Fable ", "x")).toContain('"claude-fable-5-1"');
   });
