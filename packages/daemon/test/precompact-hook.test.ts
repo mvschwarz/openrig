@@ -186,6 +186,17 @@ describe("precompact-hook.mjs (slice 27 custom message append)", () => {
     const message = JSON.parse(stdout).systemMessage as string;
     expect(message).toContain(`it writes under ${packets}`);
     expect(message).not.toContain("/tmp/claude-compaction-restore");
+    // The marker carries this text, and the restore request says to follow it: the skill's map-first protocol, with the packet a
+    // lookup, never "read every touched file in full", which sent a restoring seat to files its read grants don't cover.
+    expect(marker.restoreInstruction).toContain(`Pre-compaction restore seed packet prepared at ${marker.outputDir}`);
+    expect(message).toContain("read your restore map and its ranked reading list. This packet is a lookup");
+    expect(message).not.toContain("read those files in full");
+    // It names the packet script beside the hook, which every install has; ~/.claude/skills has no copy on a managed seat,
+    // so a seat that ran the old path stopped at a Bash approval and then failed to load the module.
+    const script = join(dirname(HOOK_SCRIPT), "restore-from-jsonl.mjs");
+    expect(existsSync(script)).toBe(true);
+    expect(message).toContain(`"node ${script} --json"`);
+    expect(message).not.toContain("~/.claude/skills");
 
     // A marker that doesn't name its packet: the bridge points at the same folder.
     delete marker.outputDir;
