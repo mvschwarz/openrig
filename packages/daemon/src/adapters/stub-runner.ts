@@ -290,6 +290,29 @@ export function resolveStubActivityEndpoint(env: NodeJS.ProcessEnv): { baseUrl: 
   return baseUrl && token ? { baseUrl, token } : null;
 }
 
+/** Activity POSTs go out one at a time, in the order the stub emits them, as a real runtime's hooks run one after
+ *  another: each is sent once the one before it has settled, and its 1.5 s bound starts when it's sent. Separate
+ *  concurrent requests could reach the daemon out of order (a SessionStart landing after the turn's Stop), and a
+ *  bound started before a long synchronous step (a compaction) could expire before the request was even sent.
+ *  Fire-and-forget for the caller: it never blocks the script, and a failed POST doesn't stop the ones after it. */
+export function orderedActivityPoster(url: string, token: string, fetchImpl: typeof fetch): (payload: Record<string, unknown>) => void {
+  let previous: Promise<void> = Promise.resolve();
+  return (payload) => {
+    previous = previous.then(async () => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1500);
+      try {
+        await fetchImpl(url, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+      } catch { /* best-effort: the next event still goes */ } finally { clearTimeout(timeout); }
+    });
+  };
+}
+
 /** The loud stderr line both the stub runner AND the shipped precompact hook emit when
  *  OPENRIG_TEST_CLOCK_NOW is active. A leaked test-clock var silently FREEZES production
  *  timestamps; this makes any leak visible in seat logs (safety, per review-r1's
@@ -332,6 +355,9 @@ export async function runStubRunner(args: StubRunnerArgs): Promise<void> {
   const transcriptPath = nodePath.join(args.cwd, ".openrig", "stub", "transcript.jsonl");
   const identity: StubActivityIdentity = { sessionName: args.sessionName, nodeId: process.env.OPENRIG_NODE_ID };
   const endpoint = resolveStubActivityEndpoint(process.env);
+  const postInOrder = endpoint && typeof fetch === "function"
+    ? orderedActivityPoster(new URL("/api/activity/hooks", endpoint.baseUrl).toString(), endpoint.token, fetch)
+    : null;
   const io: StubRunnerIO = {
     // eslint-disable-next-line no-console
     mirrorLine: (line) => console.log(line),
@@ -354,17 +380,7 @@ export async function runStubRunner(args: StubRunnerArgs): Promise<void> {
       injectClockNow: process.env.OPENRIG_TEST_CLOCK_NOW,
     }),
     fireRefocus: () => fireRefocus(nodePath.resolve(import.meta.dirname, "../../assets/plugins/openrig-core/hooks/scripts/refocus.cjs"), args.cwd, process.env, args.launchId),
-    postActivity: (payload) => {
-      if (!endpoint || typeof fetch !== "function") return;
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 1500);
-      fetch(new URL("/api/activity/hooks", endpoint.baseUrl).toString(), {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${endpoint.token}` },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      }).catch(() => { /* best-effort — never blocks the loop */ }).finally(() => clearTimeout(timeout));
-    },
+    postActivity: (payload) => postInOrder?.(payload),
     die: (code) => {
       // Record the honest exited sidecar so the daemon sees the seat die (never a stale
       // ready), print the EXIT marker, then terminate — no graceful idle, no Stop.
