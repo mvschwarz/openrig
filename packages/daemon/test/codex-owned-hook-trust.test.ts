@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { parse } from "smol-toml";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import { codexPluginContentHash, codexLegacyPluginTrustPath, planOwnedCodexContentApproval, recordOwnedCodexApproval } from "../src/domain/codex-owned-plugin-trust.js";
+import { codexPluginContentHash, codexLegacyPluginTrustPath, planOwnedCodexContentApproval, recordOwnedCodexApproval, readOwnedCodexRecord, writeOwnedCodexRecord } from "../src/domain/codex-owned-plugin-trust.js";
 
 const shipped = path.resolve(import.meta.dirname, "../assets/plugins/openrig-core");
 const roots: string[] = [];
@@ -483,4 +483,27 @@ it.each(["user config", "other layer"])("a choice recorded in the %s while the r
   expect(injected).toBe(true);
   expect(fs.readFileSync(f.file, "utf8")).toBe(where === "user config" ? decline(earlier.config) : earlier.config);
   expect(fs.readFileSync(recordPath(f), "utf8")).toBe(earlier.record);
+});
+
+it("shared owned-record I/O uses private files and consumes an empty record", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owned-hook-record-")); roots.push(root);
+  const file = path.join(root, "choices.json");
+  writeOwnedCodexRecord(file, '{"schema":1,"disabledEvents":["Stop"]}');
+  expect(readOwnedCodexRecord(file)).toBe('{"schema":1,"disabledEvents":["Stop"]}');
+  if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  writeOwnedCodexRecord(file, undefined);
+  expect(fs.existsSync(file)).toBe(false);
+  expect(() => writeOwnedCodexRecord(file, undefined)).not.toThrow();
+  expect(fs.readdirSync(root)).toEqual([]);
+});
+
+it("a failed owned-record rename preserves the saved choice and removes its temporary", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owned-hook-record-")); roots.push(root);
+  const file = path.join(root, "choices.json");
+  writeOwnedCodexRecord(file, "original");
+  const rename = vi.spyOn(fs, "renameSync").mockImplementationOnce(() => { throw new Error("injected record rename failure"); });
+  try { expect(() => writeOwnedCodexRecord(file, "replacement")).toThrow("injected record rename failure"); }
+  finally { rename.mockRestore(); }
+  expect(readOwnedCodexRecord(file)).toBe("original");
+  expect(fs.readdirSync(root)).toEqual(["choices.json"]);
 });

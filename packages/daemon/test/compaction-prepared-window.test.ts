@@ -419,6 +419,25 @@ describe("#2682: a completed map holds its attempt until the window", () => {
     expect(restarted.getPreparationState(seat)).toMatchObject({ attemptId, status: "compact-sent" });
   });
 
+  it.each(["recorded", "missing", "invalid"])("a restart preserves the preparation and only uses a trustworthy start for queue grace (%s)", async (clock) => {
+    const f = await fixture();
+    const startedAt = f.now();
+    const id = await preparedBy(f, "draft");
+    const file = f.recordPath();
+    const record = f.readRecord(file);
+    if (clock === "missing") delete record.startedAt;
+    if (clock === "invalid") record.startedAt = "unknown";
+    writeFileSync(file, JSON.stringify(record));
+
+    f.advance(45 * 60_000);
+    f.draft("still typing");
+    const restarted = f.daemon();
+    await restarted.maybeAutoCompact(sample(60));
+    expectPrepared(f, id, restarted);
+    expect(restarted.pickupCompaction(seat)).toEqual(
+      clock === "recorded" ? { stage: "compaction-preparing", since: startedAt } : null);
+  });
+
   // Case 8c
   it("case 8c: a held record more than 6 h old is picked up by a restarted daemon and retired at once; no request to a busy seat, one at an idle seat", async () => {
     const f = await fixture();

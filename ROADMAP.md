@@ -6,9 +6,9 @@ This isn't a schedule or a promise: we release often, and an item ships when a g
 To see what's being worked on, by release and theme, open the [OpenRig roadmap board](https://github.com/users/mvschwarz/projects/1).
 Issues labelled `good first issue` are also listed on the [contribute page](https://github.com/mvschwarz/openrig/contribute).
 
-## Released in 0.7.21
+## Released in 0.7.27
 
-[0.7.21 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.21): OpenRig 0.7.21 is a patch of ordinary team fixes. An agent can find a team's declared entry point when the team has no single lead. The daemon narrows one source of stalls when reading a mission's execution view. A seat pool's agents stay out of exports, and a bad pool block is named where you will see it. A Pi seat's posted usage feeds the context lane. It also fixes a run of smaller daemon, CLI, terminal, scope and skill problems. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
+[0.7.27 is published](https://github.com/mvschwarz/openrig/releases/tag/v0.7.27): OpenRig 0.7.27 is a patch aimed at three things, building on 0.7.26: a person's first team getting to a useful result in their own Claude Code or Codex conversation, a busy daemon that keeps answering, and stalled work reaching an owner who can act on it first. Known issues says what can still fall short. Seat pools now run: if you gave any rig member a `pool` block, read "Before you upgrade" first. See its release notes for what shipped, known limits, upgrade instructions and contributor credits.
 
 ## How to help
 
@@ -34,8 +34,6 @@ tie. Feel free to coordinate on the issue first.
 
 ## Reliability and everyday use
 
-- **Draft-aware delivery** (#48): automated sends wait while someone is typing in a seat, or a seat can be set to
-  inbox-only.
 - **A host-aware resource budget for seats** (#80).
 - **Predictable `rig up` over a stopped rig with the same name.**
 - **Codex seats that leave a repository's tracked `AGENTS.md` alone** (related: #64).

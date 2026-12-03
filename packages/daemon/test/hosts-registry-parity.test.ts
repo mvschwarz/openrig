@@ -16,8 +16,9 @@ import {
   validateHostRegistry as daemonValidate,
   resolveHost,
   resolvePlacementHost,
+  resolvePullReceiver as daemonResolvePullReceiver,
 } from "../src/domain/hosts/hosts-registry-reader.js";
-import { validateHostRegistry as cliValidate, addHostEntry as cliAddHostEntry, updateHostEntry as cliUpdateHostEntry, removeHostEntry as cliRemoveHostEntry } from "../../cli/src/host-registry.js";
+import { validateHostRegistry as cliValidate, resolvePullReceiver as cliResolvePullReceiver, addHostEntry as cliAddHostEntry, updateHostEntry as cliUpdateHostEntry, removeHostEntry as cliRemoveHostEntry } from "../../cli/src/host-registry.js";
 import { addHostEntry as daemonAddHostEntry, updateHostEntry as daemonUpdateHostEntry, removeHostEntry as daemonRemoveHostEntry } from "../src/domain/hosts/hosts-registry-writer.js";
 
 const SRC = "/fixture/hosts.yaml";
@@ -81,6 +82,26 @@ const SHARED_FIXTURES: Array<{ label: string; parsed: unknown; ok: boolean }> = 
   { label: "valid: ssh target as user@host", parsed: { hosts: [{ id: "x", transport: "ssh", target: "admin@vm-a.local" }] }, ok: true },
   { label: "valid: ssh target as an IPv6 literal", parsed: { hosts: [{ id: "x", transport: "ssh", target: "admin@[::1]" }] }, ok: true },
   { label: "valid: ssh host alias with a user", parsed: { hosts: [{ id: "x", transport: "ssh", target: "box", user: "admin" }] }, ok: true },
+  // #3269 queue delivery by pull: the address-less pull receiver, queue_delivery on transport entries,
+  // and the ssh-only queue_pull / queue_pull_as opt-in.
+  { label: "valid: pull receiver (no transport, no address)", parsed: { hosts: [{ id: "laptop", hostId: "host-1234abcd", queue_delivery: "pull", notes: "home" }] }, ok: true },
+  { label: "valid: pull receivers mixed with transport entries", parsed: { hosts: [{ id: "laptop", queue_delivery: "pull" }, { id: "vm-a", transport: "ssh", target: "a" }, { id: "phone", queue_delivery: "pull" }] }, ok: true },
+  { label: "valid: queue_delivery pull on an http entry", parsed: { hosts: [{ id: "vps", transport: "http", url: "http://vps:7433", queue_delivery: "pull" }] }, ok: true },
+  { label: "valid: ssh entry with queue_delivery, queue_pull and queue_pull_as", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", queue_delivery: "pull", queue_pull: true, queue_pull_as: "laptop" }] }, ok: true },
+  { label: "valid: queue_pull false is dropped", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", queue_pull: false }] }, ok: true },
+  { label: "invalid: pull receiver with a target", parsed: { hosts: [{ id: "laptop", queue_delivery: "pull", target: "laptop.local" }] }, ok: false },
+  { label: "invalid: pull receiver with a url", parsed: { hosts: [{ id: "laptop", queue_delivery: "pull", url: "http://laptop" }] }, ok: false },
+  { label: "invalid: pull receiver with bearer_file", parsed: { hosts: [{ id: "laptop", queue_delivery: "pull", bearer_file: "/t" }] }, ok: false },
+  { label: "invalid: pull receiver with queue_pull", parsed: { hosts: [{ id: "laptop", queue_delivery: "pull", queue_pull: true }] }, ok: false },
+  { label: "invalid: queue_pull on an http entry", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", queue_pull: true }] }, ok: false },
+  { label: "invalid: queue_pull_as without queue_pull", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", queue_pull_as: "me" }] }, ok: false },
+  { label: "invalid: non-boolean queue_pull", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", queue_pull: "yes" }] }, ok: false },
+  { label: "invalid: reserved queue_pull_as", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", queue_pull: true, queue_pull_as: "local" }] }, ok: false },
+  { label: "invalid: path-bearing queue_pull_as", parsed: { hosts: [{ id: "s", transport: "ssh", target: "s", queue_pull: true, queue_pull_as: "../x" }] }, ok: false },
+  { label: "invalid: queue_delivery other than pull", parsed: { hosts: [{ id: "h", transport: "http", url: "http://h", queue_delivery: "push" }] }, ok: false },
+  { label: "invalid: no transport and no queue_delivery", parsed: { hosts: [{ id: "x", target: "x" }] }, ok: false },
+  { label: "invalid: id shared by a transport entry and a pull receiver", parsed: { hosts: [{ id: "laptop", transport: "ssh", target: "a" }, { id: "laptop", queue_delivery: "pull" }] }, ok: false },
+  { label: "invalid: reserved pull receiver id", parsed: { hosts: [{ id: "host", queue_delivery: "pull" }] }, ok: false },
 ];
 
 describe("hosts-registry reader — CLI/daemon validator parity (shared fixtures)", () => {
@@ -93,8 +114,28 @@ describe("hosts-registry reader — CLI/daemon validator parity (shared fixtures
       if (d.ok && c.ok) {
         expect(d.registry).toEqual(c.registry); // and the same normalized shape
       }
+      if (!d.ok && !c.ok) {
+        expect(d.error).toBe(c.error); // and the same refusal text
+      }
     });
   }
+
+  it("resolvePullReceiver agrees across twins (#3269)", () => {
+    const parsed = { hosts: [
+      { id: "vm-a", hostId: "host-aaaa", transport: "ssh", target: "a" },
+      { id: "vps", hostId: "host-vvvv", transport: "http", url: "http://vps", queue_delivery: "pull" },
+      { id: "laptop", hostId: "host-llll", queue_delivery: "pull" },
+      { id: "phone", hostId: "host-aaaa", queue_delivery: "pull" },
+    ] };
+    const d = daemonValidate(parsed, SRC);
+    const c = cliValidate(parsed, SRC);
+    if (!d.ok || !c.ok) throw new Error("fixture must validate");
+    for (const token of ["vm-a", "vps", "host-vvvv", "laptop", "host-llll", "phone", "host-aaaa", "nope"]) {
+      expect(daemonResolvePullReceiver(d.registry, token), token).toEqual(cliResolvePullReceiver(c.registry, token));
+    }
+    expect(daemonResolvePullReceiver(d.registry, "host-llll")?.id).toBe("laptop");
+    expect(daemonResolvePullReceiver(d.registry, "host-aaaa")).toBeNull();
+  });
 });
 
 describe("hosts-registry writer twins — update/remove byte parity (issue #2128)", () => {
@@ -140,6 +181,34 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
   });
 
+  it("#3269: pull receivers and queue fields through add/edit/remove → identical yaml bytes out, receivers kept", () => {
+    const pathA = join(dirA, "hosts.yaml");
+    const pathB = join(dirB, "hosts.yaml");
+    seedBoth(pathA, pathB);
+
+    const steps: Array<[string, (p: string) => { ok: boolean }, (p: string) => { ok: boolean }]> = [
+      ["add pull receiver", (p) => cliAddHostEntry({ id: "laptop", hostId: "host-1234abcd", queue_delivery: "pull" }, p), (p) => daemonAddHostEntry({ id: "laptop", hostId: "host-1234abcd", queue_delivery: "pull" }, p)],
+      ["unrelated add", (p) => cliAddHostEntry({ id: "vm-c", transport: "ssh", target: "c" }, p), (p) => daemonAddHostEntry({ id: "vm-c", transport: "ssh", target: "c" }, p)],
+      ["ssh queue_pull", (p) => cliUpdateHostEntry("vm-a", { queue_pull: true, queue_pull_as: "me" }, p), (p) => daemonUpdateHostEntry("vm-a", { queue_pull: true, queue_pull_as: "me" }, p)],
+      ["http queue_delivery", (p) => cliUpdateHostEntry("h1", { queue_delivery: "pull" }, p), (p) => daemonUpdateHostEntry("h1", { queue_delivery: "pull" }, p)],
+      ["receiver notes", (p) => cliUpdateHostEntry("laptop", { notes: "home" }, p), (p) => daemonUpdateHostEntry("laptop", { notes: "home" }, p)],
+      ["unrelated remove", (p) => cliRemoveHostEntry("vm-c", p), (p) => daemonRemoveHostEntry("vm-c", p)],
+    ];
+    for (const [label, cli, daemon] of steps) {
+      expect(cli(pathA).ok, label).toBe(true);
+      expect(daemon(pathB).ok, label).toBe(true);
+      expect(readFileSync(pathB, "utf8"), label).toBe(readFileSync(pathA, "utf8"));
+      const loaded = loadHostRegistry(pathB);
+      expect(loaded.ok && loaded.registry.pullReceivers?.map((r) => r.id), label).toEqual(["laptop"]);
+    }
+
+    expect(cliRemoveHostEntry("laptop", pathA).ok).toBe(true);
+    expect(daemonRemoveHostEntry("laptop", pathB).ok).toBe(true);
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+    const loaded = loadHostRegistry(pathB);
+    expect(loaded.ok && loaded.registry.pullReceivers).toEqual([]);
+  });
+
   it("identical refusal verdicts: unknown id / fixed id / fixed transport / unknown field / no changes — same error text", () => {
     const pathA = join(dirA, "hosts.yaml");
     const pathB = join(dirB, "hosts.yaml");
@@ -152,6 +221,10 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
       ["unknown field", () => cliUpdateHostEntry("vm-a", { targets: "x" }, pathA), () => daemonUpdateHostEntry("vm-a", { targets: "x" }, pathB)],
       ["no changes", () => cliUpdateHostEntry("vm-a", {}, pathA), () => daemonUpdateHostEntry("vm-a", {}, pathB)],
       ["remove unknown", () => cliRemoveHostEntry("nope", pathA), () => daemonRemoveHostEntry("nope", pathB)],
+      // #3269: a pull receiver edits its notes only, and queue_pull stays on ssh entries.
+      ["add pull receiver", () => cliAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathA), () => daemonAddHostEntry({ id: "vm-a", queue_delivery: "pull" }, pathB)],
+      ["queue_pull on http", () => cliUpdateHostEntry("h1", { queue_pull: true }, pathA), () => daemonUpdateHostEntry("h1", { queue_pull: true }, pathB)],
+      ["queue_pull_as alone", () => cliUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathA), () => daemonUpdateHostEntry("vm-a", { queue_pull_as: "me" }, pathB)],
     ];
     for (const [label, cli, daemon] of PAIRS) {
       const a = cli();
@@ -162,6 +235,23 @@ describe("hosts-registry writer twins — update/remove byte parity (issue #2128
         .toBe((a as { error: string }).error.replaceAll(pathA, "<path>"));
     }
     // nothing was written by any refusal
+    expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
+
+    // #3269: the same refusals on a pull receiver.
+    expect(cliAddHostEntry({ id: "laptop", queue_delivery: "pull" }, pathA).ok).toBe(true);
+    expect(daemonAddHostEntry({ id: "laptop", queue_delivery: "pull" }, pathB).ok).toBe(true);
+    const RECEIVER_PAIRS: Array<[string, () => { ok: boolean; error?: string }, () => { ok: boolean; error?: string }]> = [
+      ["clear queue_delivery", () => cliUpdateHostEntry("laptop", { queue_delivery: "" }, pathA), () => daemonUpdateHostEntry("laptop", { queue_delivery: "" }, pathB)],
+      ["fixed transport", () => cliUpdateHostEntry("laptop", { transport: "ssh" }, pathA), () => daemonUpdateHostEntry("laptop", { transport: "ssh" }, pathB)],
+    ];
+    for (const [label, cli, daemon] of RECEIVER_PAIRS) {
+      const a = cli();
+      const b = daemon();
+      expect(a.ok, label).toBe(false);
+      expect(b.ok, label).toBe(false);
+      expect((b as { error: string }).error.replaceAll(pathB, "<path>"), label)
+        .toBe((a as { error: string }).error.replaceAll(pathA, "<path>"));
+    }
     expect(readFileSync(pathB, "utf8")).toBe(readFileSync(pathA, "utf8"));
   });
 });

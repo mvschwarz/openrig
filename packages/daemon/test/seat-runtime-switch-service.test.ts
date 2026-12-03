@@ -2,10 +2,17 @@ import { ActivityGrantStore } from "../src/domain/activity-grants.js";
 import { piAccountStateRoot, piAccountSwitchStateRoot } from "../src/domain/pi-account-state.js";
 import { piSeatPaths } from "../src/adapters/pi-runner-protocol.js";
 import { PiRuntimeAdapter } from "../src/adapters/pi-runtime-adapter.js";
+import { OmpTuiRuntimeAdapter } from "../src/adapters/omp-tui-runtime-adapter.js";
+import { OmpSeatLauncher } from "../src/adapters/omp-seat-launch.js";
+import { ompSeatLocation } from "../src/domain/omp-seat-location.js";
+import { ompFiles } from "./helpers/omp-files.js";
+import { createHash } from "node:crypto";
+import { withCommunityHarnessResolver } from "../src/adapters/community-harness-runtime-adapter.js";
 import { providerRoutes } from "../src/routes/provider.js";
 // Slice 16: a live seat moves between Codex and Claude Code, successor first. Real repositories on an in-memory
 // database; tmux and the runtime adapters are fakes that keep which pane each session holds, so the exchange, the
-// rollback and the retirement are observable. Nothing native runs here; the native cases are named in the PR.
+// rollback and the retirement are observable. The OMP regressions below use the real adapter and on-disk state.
+// No native runtime runs here; separate stock-binary probes exercise OMP itself.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
@@ -21,10 +28,16 @@ import { RigTeardownOrchestrator } from "../src/domain/rig-teardown.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { DiscoveryRepository } from "../src/domain/discovery-repository.js";
 import { EventBus } from "../src/domain/event-bus.js";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { activityRoutes } from "../src/routes/activity.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { DefaultOccupantInvalidator } from "../src/domain/occupant-invalidator.js";
 import { NativePermissionStore } from "../src/domain/native-permission-store.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
+import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { CheckpointStore } from "../src/domain/checkpoint-store.js";
+import { NodeLauncher } from "../src/domain/node-launcher.js";
+import { RestoreOrchestrator } from "../src/domain/restore-orchestrator.js";
 import { SeatRuntimeSwitchService, runtimeSwitchSummary } from "../src/domain/seat-runtime-switch-service.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
@@ -87,18 +100,23 @@ describe("live seat runtime switch", () => {
   });
   let fakeTmux: ReturnType<typeof tmux>;
 
+  // Community harness presets this test writes, standing in for what an install puts on disk.
+  let presetsDir: string;
+
   const adapter = (runtime: string): RuntimeAdapter => ({
     runtime,
     launchHarness: vi.fn(async () => ({ ok: true, resumeToken: runtime === "codex" ? "0198b1f0-0000-7000-8000-000000000001" : "11111111-2222-4333-8444-555555555555",
       resumeType: runtime === "codex" ? "codex_id" : "claude_id" })),
     checkReady,
+    guidanceFileFor: () => ({ file: path.join(home, runtime, "AGENTS.md") }),
+    prepareInput: () => async () => {},
     project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
     deliverStartup: vi.fn(async () => ({ delivered: [], failed: [] })),
   }) as unknown as RuntimeAdapter;
 
   const service = (overrides: Partial<ConstructorParameters<typeof SeatRuntimeSwitchService>[0]> = {}) => new SeatRuntimeSwitchService({
     db, rigRepo, sessionRegistry, discoveryRepo: new DiscoveryRepository(db), eventBus, tmuxAdapter: fakeTmux as unknown as TmuxAdapter, queueRepo,
-    runtimeAdapters: { codex: adapter("codex"), "claude-code": adapter("claude-code"), pi: adapter("pi") },
+    runtimeAdapters: { codex: adapter("codex"), "claude-code": adapter("claude-code"), pi: adapter("pi"), omp: adapter("omp"), "omp-tui": adapter("omp-tui") },
     occupantInvalidator: new DefaultOccupantInvalidator({ enforcer: { invalidateOccupant: vi.fn() }, contextUsage: { invalidateOccupantSidecar: vi.fn() }, queue: queueRepo }),
     activityOracle: { declareOccupantSwap }, openrigHome: home, readinessTimeoutMs: 1000, confirmPollMs: 1000,
     sleep: async (ms) => { clock += ms; await onSleep?.(); }, now: () => new Date(clock),
@@ -121,6 +139,7 @@ describe("live seat runtime switch", () => {
   beforeEach(async () => {
     db = createFullTestDb();
     home = fs.mkdtempSync(path.join(os.tmpdir(), "runtime-switch-"));
+    presetsDir = path.join(home, "community-harnesses");
     rigRepo = new RigRepository(db);
     sessionRegistry = new SessionRegistry(db);
     eventBus = new EventBus(db);
@@ -144,6 +163,219 @@ describe("live seat runtime switch", () => {
     predecessorGeneration = sessionRegistry.currentOccupantTenure(node.id)!.generationUuid;
   });
   afterEach(() => { db.close(); fs.rmSync(home, { recursive: true, force: true }); });
+
+  // Only tmux and the external OMP process are simulated here. The adapter, launch state, switch journal,
+  // projection and receipt verification all use their production code and actual files.
+  it.each(["success", "missing-handover", "wrong-hash", "replaced-process", "missing-activation"])(
+    "switches with the real OMP adapter and verifies receipts: %s", async scenario => {
+      const project = path.join(home, "project"); fs.mkdirSync(project);
+      const sharedGuidance = path.join(project, "AGENTS.md"); fs.writeFileSync(sharedGuidance, "Operator project guidance\n");
+      db.prepare("UPDATE nodes SET cwd = ? WHERE id = ?").run(project, nodeId);
+      const makeLauncher = () => new OmpSeatLauncher({ tmux: fakeTmux as unknown as TmuxAdapter, fsOps: ompFiles,
+        stateRoot: path.join(home, "state", "omp-tui"), seatExtensionPath: "/seat.js", sleep: async () => {},
+        seatLocation: session => ompSeatLocation(db, session), contextSidecarPath: session => path.join(home, `${session}.context.json`),
+      });
+      const launcher = makeLauncher();
+      let writerPid = 902;
+      let writerStart = "2020-01-01T00:00:00Z";
+      const processes = vi.fn(async () => [{ pid: writerPid, ppid: 901, command: "omp", startedAt: writerStart }]);
+      const target = new OmpTuiRuntimeAdapter({ tmux: fakeTmux as unknown as TmuxAdapter, fsOps: ompFiles, launcher,
+        sleep: async () => {}, listProcesses: processes });
+      const originalPaths = launcher.paths(SEAT);
+      fs.mkdirSync(originalPaths.agentDir, { recursive: true });
+      fs.writeFileSync(path.join(originalPaths.agentDir, "auth.json"), "original seat credentials");
+      fs.writeFileSync(originalPaths.statePath, "original seat state");
+      let staging = "";
+      let started = false;
+      Object.assign(fakeTmux, {
+        getPanePid: async () => 901,
+        hasSession: async (session: string) => panes.has(session),
+        sendShellCommand: async (session: string, command: string) => {
+          staging = session;
+          expect(session).not.toBe(SEAT);
+          const files = launcher.paths(session);
+          expect(files.statePath).not.toBe(originalPaths.statePath);
+          expect(command).toContain(`${SEAT}.context.json`);
+          const pending = JSON.parse(fs.readFileSync(files.statePath, "utf8"));
+          const sessionFile = path.join(files.sessionsDir, "conversation.jsonl"); fs.writeFileSync(sessionFile, "{}");
+          fs.writeFileSync(files.statePath, JSON.stringify({ ...pending, ready: true, pid: 902, nodeId, generation: openSwitch()!.successor_generation, sessionFile,
+            sessionId: "omp-conversation", auth: "ok", inputProtocol: 1 }));
+          started = true;
+          return { ok: true };
+        },
+      });
+      fakeTmux.getPaneCommand.mockImplementation(async () => started ? "omp" : "zsh");
+      let last: { session: string; text: string; requestId: string; sha256: string } | undefined;
+      fakeTmux.sendText.mockImplementation(async (session, text) => {
+        typed.push({ target: session, text });
+        const files = launcher.paths(session);
+        const state = JSON.parse(fs.readFileSync(files.statePath, "utf8"));
+        const request = JSON.parse(fs.readFileSync(`${files.statePath}.input.json`, "utf8"));
+        const sha256 = createHash("sha256").update(text).digest("hex");
+        expect(request).toMatchObject({ launchId: state.launchId, sha256 });
+        expect(request.id).toBeTruthy();
+        last = { session, text, requestId: request.id, sha256 };
+        if ((session === staging && scenario === "missing-handover") || (session === SEAT && scenario === "missing-activation")) return { ok: true };
+        fs.writeFileSync(files.statePath, JSON.stringify({ ...state,
+          launchId: scenario === "replaced-process" ? "another-process" : state.launchId,
+          inputReceipt: { sequence: (state.inputReceipt?.sequence ?? 0) + 1, requestId: request.id,
+            sha256: scenario === "wrong-hash" ? "wrong" : sha256 },
+        }));
+        return { ok: true };
+      });
+      const svc = service({ runtimeAdapters: { "omp-tui": target } });
+      fakeTmux.sendKeys.mockImplementation(async () => {
+        expect(last).toBeDefined();
+        expect(target.readSeatState(last!.session)?.inputReceipt).toMatchObject({ requestId: last!.requestId, sha256: last!.sha256 });
+        if (last!.text.includes("--confirm")) {
+          const row = openSwitch()!;
+          svc.confirm({ seatRef: SEAT, switchId: row.id, actorSession: SEAT, generation: row.successor_generation, note: "Ready" });
+        }
+        return { ok: true };
+      });
+      const result = await svc.setRuntime({ seatRef: SEAT, runtime: "omp-tui", model: "openrouter/fixture", reason: "Use stock OMP" });
+      expect(fs.readFileSync(sharedGuidance, "utf8")).toBe("Operator project guidance\n");
+      expect(fs.readFileSync(path.join(launcher.paths(staging).agentDir, "AGENTS.md"), "utf8")).toContain("openrig");
+      expect(fs.readFileSync(path.join(originalPaths.agentDir, "auth.json"), "utf8")).toBe("original seat credentials");
+      expect(fs.readFileSync(originalPaths.statePath, "utf8")).toBe("original seat state");
+      expect(JSON.parse(fs.readFileSync(`${launcher.paths(staging).statePath}.input.json`, "utf8"))).toEqual({});
+      if (["missing-handover", "wrong-hash", "replaced-process"].includes(scenario)) {
+        expect(result).toMatchObject({ ok: false, committed: false });
+        expect(fakeTmux.sendKeys).not.toHaveBeenCalled();
+        expect(nodeRow().runtime).toBe("codex");
+        expect(launcher.paths(SEAT)).toEqual(originalPaths);
+        return;
+      }
+      expect(result).toMatchObject({ ok: true, changed: true, recoveryPending: scenario === "missing-activation" });
+      expect(fakeTmux.sendKeys).toHaveBeenCalledTimes(scenario === "success" ? 2 : 1);
+      expect(nodeRow().runtime).toBe("omp-tui");
+      // Reconstruct the launcher as after a daemon restart: no in-memory aliases may be needed.
+      const restartedLauncher = makeLauncher();
+      const restarted = new OmpTuiRuntimeAdapter({ tmux: fakeTmux as unknown as TmuxAdapter, fsOps: ompFiles,
+        launcher: restartedLauncher, sleep: async () => {}, listProcesses: processes,
+        boundPaneForSession: session => session === SEAT ? sessionRegistry.getBindingForNode(nodeId)?.tmuxPane ?? null : null });
+      expect(restartedLauncher.paths(SEAT)).toEqual(launcher.paths(staging));
+      expect(restarted.readSessionFile(SEAT)).toMatchObject({ ok: true, sessionFile: expect.stringContaining(staging) });
+      if (scenario === "success") {
+        const received = restarted.prepareInput(SEAT, "Next operator message");
+        await fakeTmux.sendText(SEAT, "Next operator message");
+        await received();
+        await fakeTmux.sendKeys();
+        sessionRegistry.registerClaimedSession(nodeId, SEAT, "adopt");
+        expect(restartedLauncher.paths(SEAT)).toEqual(originalPaths);
+        processes.mockImplementationOnce(async () => {
+          // A second adoption while the daemon is checking the first cannot inherit its proof.
+          sessionRegistry.registerClaimedSession(nodeId, SEAT, "adopt");
+          return [{ pid: writerPid, ppid: 901, command: "omp", startedAt: writerStart }];
+        });
+        expect(await restarted.readLiveSessionFile(SEAT)).toMatchObject({ ok: false });
+        expect(restartedLauncher.paths(SEAT)).toEqual(originalPaths);
+        const binding = sessionRegistry.getBindingForNode(nodeId)!;
+        expect(await restarted.checkReady({ ...binding, cwd: project })).toMatchObject({ ready: true });
+        expect(makeLauncher().paths(SEAT)).toEqual(launcher.paths(staging));
+        // The durable storage proof does not prove the sidecar's writer is still alive during an identity read.
+        processes.mockResolvedValueOnce([{ pid: writerPid, ppid: 901, command: "omp", startedAt: writerStart }]).mockResolvedValueOnce([]);
+        expect(await restarted.readLiveSessionFile(SEAT, undefined, binding.tmuxPane!)).toMatchObject({ ok: false });
+        // Reusing the address and pane with a replacement process cannot expose the previous writer's files.
+        writerPid = 903;
+        sessionRegistry.registerClaimedSession(nodeId, SEAT, "adopt");
+        expect(await restarted.readLiveSessionFile(SEAT)).toMatchObject({ ok: false });
+        expect(restartedLauncher.paths(SEAT)).toEqual(originalPaths);
+        expect(restarted.readSessionFile(SEAT)).toMatchObject({ ok: false });
+        expect(() => restarted.prepareInput(SEAT, "operator message")).toThrow();
+        // A reused PID beneath the right pane is still a different process if it started after cutover.
+        writerPid = 902;
+        writerStart = new Date(clock + 10_000).toISOString();
+        const sidecar = launcher.paths(staging).statePath;
+        fs.writeFileSync(sidecar, JSON.stringify({ ...JSON.parse(fs.readFileSync(sidecar, "utf8")), updatedAt: writerStart }));
+        expect(await restarted.readLiveSessionFile(SEAT)).toMatchObject({ ok: false });
+        expect(restartedLauncher.paths(SEAT)).toEqual(originalPaths);
+        sessionRegistry.registerSession(nodeId, SEAT);
+        expect(ompSeatLocation(db, SEAT).storageSession).toBe(SEAT);
+      }
+    });
+
+  it("refuses linked private OMP guidance before launch without changing the project", async () => {
+    const project = path.join(home, "project"); fs.mkdirSync(project);
+    const shared = path.join(project, "AGENTS.md"); fs.writeFileSync(shared, "Operator guidance");
+    db.prepare("UPDATE nodes SET cwd = ? WHERE id = ?").run(project, nodeId);
+    const launcher = new OmpSeatLauncher({ tmux: fakeTmux as unknown as TmuxAdapter, fsOps: ompFiles,
+      stateRoot: path.join(home, "state/omp"), seatExtensionPath: "/seat.js", seatLocation: session => ompSeatLocation(db, session) });
+    const target = new OmpTuiRuntimeAdapter({ tmux: fakeTmux as unknown as TmuxAdapter, fsOps: ompFiles, launcher });
+    const launch = vi.spyOn(target, "launchHarness");
+    fakeTmux.createSession.mockImplementation(async session => {
+      panes.set(session, "%5");
+      const agentDir = launcher.paths(session).agentDir; fs.mkdirSync(agentDir, { recursive: true });
+      fs.symlinkSync(shared, path.join(agentDir, "AGENTS.md"));
+      return { ok: true };
+    });
+    expect(await service({ runtimeAdapters: { "omp-tui": target } }).setRuntime({ seatRef: SEAT, runtime: "omp-tui", reason: "Try switch" }))
+      .toMatchObject({ ok: false, committed: false, message: expect.stringContaining("link") });
+    expect(launch).not.toHaveBeenCalled();
+    expect(fs.readFileSync(shared, "utf8")).toBe("Operator guidance");
+    expect(sessionRegistry.getBindingForNode(nodeId)).toMatchObject({ tmuxPane: "%0" });
+  });
+
+  it.each([["codex", "omp"], ["omp", "codex"], ["omp", "omp-tui"], ["omp-tui", "omp"], ["codex", "omp-tui"], ["omp-tui", "codex"], ["claude-code", "omp-tui"], ["omp-tui", "claude-code"]])("switches %s to %s only after successor confirmation", async (from, to) => {
+    db.prepare("UPDATE nodes SET runtime = ? WHERE id = ?").run(from, nodeId);
+    const svc = service(); successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: to!, reason: "Use stock runtime" }))
+      .toMatchObject({ ok: true, changed: true, from, to, recoveryPending: false });
+    expect(nodeRow().runtime).toBe(to);
+    if (to === "omp") {
+      const base = path.join(home, "state", "omp");
+      expect(piAccountStateRoot(db, base, SEAT, "omp")).toBe(piAccountSwitchStateRoot(base, openSwitch()!.successor_generation));
+    }
+    expect(sessionRegistry.getBindingForNode(nodeId)).toMatchObject({ tmuxSession: SEAT, tmuxPane: "%5" });
+  });
+
+  it.each([
+    ["relaunch_fresh", "relaunch_fresh", "resume_if_possible", "relaunch_fresh"],
+    ["relaunch_fresh", "resume_if_possible", "resume_if_possible", "relaunch_fresh"],
+    ["resume_if_possible", "relaunch_fresh", "resume_if_possible", "resume_if_possible"],
+    ["resume_if_possible", "resume_if_possible", "resume_if_possible", "resume_if_possible"],
+    ["resume_if_possible", "resume_if_possible", "relaunch_fresh", "relaunch_fresh"],
+    ["relaunch_fresh", "relaunch_fresh", "checkpoint_only", "checkpoint_only"],
+  ])("declared policy survives a planned and committed runtime switch then restore: %s (predecessor %s, spec %s)", async (policy, savedPolicy, specPolicy, expectedPolicy) => {
+    const project = path.join(home, "project"), agentDir = path.join(home, "agents", "impl");
+    fs.mkdirSync(project, { recursive: true }); fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, "agent.yaml"), `name: impl
+version: "1.0.0"
+defaults:
+  lifecycle:
+    restore_policy: ${specPolicy}
+profiles:
+  default:
+    uses:
+      skills: []
+`);
+    db.prepare("UPDATE nodes SET cwd = ?, agent_ref = ?, profile = 'default', resolved_spec_name = 'impl', restore_policy = ? WHERE id = ?").run(project, `path:${agentDir}`, policy, nodeId);
+    db.prepare("UPDATE sessions SET restore_policy = ? WHERE node_id = ?").run(savedPolicy, nodeId);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'codex')").run(nodeId);
+    const svc = service();
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Keep member lifecycle", dryRun: true })).toMatchObject({ ok: true, dryRun: true });
+    successorConfirms(svc);
+    const switched = await svc.setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Keep member lifecycle" });
+    expect(switched, JSON.stringify(switched)).toMatchObject({ ok: true, changed: true });
+    const rigId = rigRepo.getNode(nodeId)!.rigId;
+    const successor = sessionRegistry.getSessionsForRig(rigId).find(row => row.status === "running")!;
+    const afterSwitch = { node: rigRepo.getNode(nodeId)!.restorePolicy, session: successor.restorePolicy };
+    const snapshotRepo = new SnapshotRepository(db), checkpointStore = new CheckpointStore(db);
+    const snapshotCapture = new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, checkpointStore });
+    const snap = snapshotCapture.captureSnapshot(rigId, "auto-pre-down");
+    for (const row of sessionRegistry.getSessionsForRig(rigId)) sessionRegistry.updateStatus(row.id, "exited");
+    panes.clear(); db.prepare("DELETE FROM bindings WHERE node_id = ?").run(nodeId);
+    const restoreTmux = { ...fakeTmux, hasSession: async () => false, getPanePid: async () => 1234, getPaneCommand: async () => "claude" } as unknown as TmuxAdapter;
+    const resume = vi.fn(async () => ({ ok: true as const }));
+    const orch = new RestoreOrchestrator({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture, checkpointStore,
+      nodeLauncher: new NodeLauncher({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter: restoreTmux }), tmuxAdapter: restoreTmux,
+      claudeResume: { canResume: () => true, resume } as never, codexResume: { canResume: () => false } as never,
+      listProcesses: async () => [{ pid: 1234, ppid: 1, command: "zsh" }, { pid: 1235, ppid: 1234, command: `claude --resume ${successor.resumeToken}` }] });
+    const restored = await orch.restore(snap.id, { adapters: { "claude-code": adapter("claude-code") } });
+    expect({ afterSwitch, status: restored.ok ? restored.result.nodes[0]?.status : "failed" }).toEqual({
+      afterSwitch: { node: expectedPolicy, session: expectedPolicy }, status: expectedPolicy !== "resume_if_possible" ? "fresh-primed" : "resumed" });
+    expect(resume).toHaveBeenCalledTimes(expectedPolicy === "resume_if_possible" ? 1 : 0);
+  });
 
   it.each(["pi", "codex", "claude-code"])("switches %s to Pi only after confirmation and selects durable isolated state", async from => {
     db.prepare("UPDATE nodes SET runtime = ?, model = 'mistral/devstral', effort_choice = 'max', codex_config_profile = NULL WHERE id = ?").run(from, nodeId);
@@ -578,6 +810,7 @@ describe("live seat runtime switch", () => {
       { setting: "codex config profile", value: "fast" }, { setting: "native permission choice", value: "codex:full_bypass" }]));
     expect(plan.costs.join(" ")).toMatch(/new conversation.*isn't converted/);
     expect(plan.costs.join(" ")).toMatch(/deferred change_runtime/);
+    expect(plan.costs.join(" ")).toContain("OMP RPC (omp) and the native OMP UI (omp-tui)");
     expect(openSwitch()).toBeUndefined();
     expect(fakeTmux.createSession).not.toHaveBeenCalled();
     expect(nodeRow().runtime).toBe("codex");
@@ -918,6 +1151,161 @@ describe("live seat runtime switch", () => {
     expect(grants.standing(old.grantId)).toBe("current");
   });
 
+  it("a community harness target is staged through its installed preset's adapter", async () => {
+    // A preset installed on this daemon defines `cursor`; the switch must reach it even though no seat has run it yet.
+    const community = { ...adapter("cursor"), runtime: "cursor" } as unknown as RuntimeAdapter;
+    const builtIns = { codex: adapter("codex"), "claude-code": adapter("claude-code"), pi: adapter("pi") };
+    const withResolver = withCommunityHarnessResolver(builtIns as Record<string, RuntimeAdapter>, {
+      tmux: fakeTmux as unknown as TmuxAdapter,
+      presetsDir: () => presetsDir,
+    });
+    // The resolver only knows presets it can load, so a real one goes on disk for this case.
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "cursor.yaml"),
+      "format: 1\nname: cursor\ncommand: node C:/fixture/cursor.mjs\nmaintainer: test\nlaunch_result: true\n", "utf8");
+
+    const result = await service({ runtimeAdapters: withResolver }).setRuntime({ seatRef: SEAT, runtime: "cursor", reason: "limit", dryRun: true });
+    expect(result).toMatchObject({ ok: true, dryRun: true, changed: true, from: "codex", to: "cursor" });
+    expect(community.runtime).toBe("cursor");
+  });
+
+  it.each([
+    ["community:cursor-token", "community:other"],
+    ["community:cursor bad", "community:cursor"],
+  ])("does not record an unusable community conversation (%s, %s)", async (token, type) => {
+    const community = { ...adapter("cursor"), runtime: "cursor",
+      launchHarness: vi.fn(async () => ({ ok: true, resumeToken: token, resumeType: type })) } as unknown as RuntimeAdapter;
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "cursor.yaml"),
+      "format: 1\nname: cursor\ncommand: node C:/fixture/cursor.mjs\nmaintainer: test\nlaunch_result: true\nresume: true\n", "utf8");
+    const svc = service({ runtimeAdapters: { codex: adapter("codex"), cursor: community } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "cursor", reason: "Check reported identity" })).toMatchObject({ ok: true, changed: true });
+    expect(db.prepare("SELECT resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId))
+      .toMatchObject({ resume_type: null, resume_token: null });
+  });
+
+  it.each([false, true])("uses the rig's recorded source root before the project cwd (install root=%s)", async installed => {
+    const sourceRoot = path.join(home, "source-rig"), project = path.join(home, "project");
+    for (const [root, model] of [[sourceRoot, "source-model"], [project, "project-model"]]) {
+      fs.mkdirSync(path.join(root!, "agents", "impl"), { recursive: true });
+      fs.writeFileSync(path.join(root!, "rig.yaml"), "version: \"0.2\"\nname: seat-rig\npods: []\n");
+      fs.writeFileSync(path.join(root!, "agents", "impl", "agent.yaml"),
+        `name: impl\nversion: "1.0.0"\ndefaults:\n  runtime: claude-code\n  model: ${model}\nprofiles:\n  default:\n    uses:\n      skills: []\n`);
+    }
+    const rigId = (db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(nodeId) as { rig_id: string }).rig_id;
+    rigRepo.setRigStartupLayers(rigId, { root: installed ? project : sourceRoot });
+    db.prepare("UPDATE rigs SET install_root = ? WHERE id = ?").run(installed ? sourceRoot : null, rigId);
+    db.prepare("UPDATE nodes SET cwd = ?, agent_ref = 'local:agents/impl', profile = 'default', resolved_spec_name = 'impl' WHERE id = ?").run(project, nodeId);
+    db.prepare("INSERT INTO node_startup_context (node_id, projection_entries_json, resolved_files_json, startup_actions_json, runtime) VALUES (?, '[]', '[]', '[]', 'codex')").run(nodeId);
+    const result = await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "Read original rig", dryRun: true });
+    expect(result).toMatchObject({ ok: true, dryRun: true, settings: { model: { value: "source-model", source: "agent_spec" } } });
+  });
+
+  it("a pi-rpc staged hook keeps the launcher's community session-file resume at commit", async () => {
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "senpi.yaml"),
+      "format: 1\nname: senpi\ncommand: node /fixture/senpi.mjs\nmaintainer: test\nprotocol: pi-rpc\nresume: true\n");
+    const nativeId = "11111111-2222-4333-8444-555555555555";
+    const sessionFile = path.join(home, "native-session.jsonl");
+    fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", id: nativeId })}\n`);
+    const community = { ...adapter("senpi"), runtime: "senpi",
+      launchHarness: vi.fn(async () => ({ ok: true, resumeToken: sessionFile, resumeType: "community:senpi" })) } as unknown as RuntimeAdapter;
+    const svc = service({ runtimeAdapters: { codex: adapter("codex"), senpi: community } });
+    const hooks = new Hono();
+    hooks.use("*", async (c, next) => {
+      c.set("agentActivityStore" as never, new AgentActivityStore({ db, eventBus }) as never);
+      c.set("activityHookToken" as never, "fixture" as never);
+      c.set("sessionRegistry" as never, sessionRegistry as never);
+      c.set("eventBus" as never, eventBus as never);
+      await next();
+    });
+    hooks.route("/api/activity", activityRoutes);
+    onSleep = async () => {
+      const row = openSwitch();
+      if (row?.phase !== "preparing" || !handoverTyped()) return;
+      // PiRunner's real session_identity payload names the preset and keeps native id and file separate.
+      const response = await hooks.request("/api/activity/hooks", { method: "POST",
+        headers: { "content-type": "application/json", "x-openrig-activity-token": "fixture" },
+        body: JSON.stringify({ eventFamily: "session_identity", hookEvent: "SessionStart", sessionName: SEAT,
+          nodeId, runtime: "senpi", generation: row.successor_generation, sessionId: nativeId, sessionFile }) });
+      expect(await response.json()).toMatchObject({ ok: true, ignored: "staged_successor", tokenPersisted: false });
+      expect(db.prepare("SELECT successor_resume_type, successor_resume_token FROM seat_runtime_switches WHERE id = ?").get(row.id))
+        .toMatchObject({ successor_resume_type: "senpi", successor_resume_token: nativeId });
+      svc.confirm({ seatRef: SEAT, switchId: row.id, note: "Ready", actorSession: SEAT, generation: row.successor_generation });
+    };
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "senpi", reason: "Resume the native conversation" }))
+      .toMatchObject({ ok: true, changed: true, from: "codex", to: "senpi" });
+    expect(db.prepare("SELECT agent_app, resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1").get(nodeId))
+      .toMatchObject({ agent_app: "senpi", resume_type: "community:senpi", resume_token: sessionFile });
+  });
+
+  it.each(["openrig-build-upgrade-1a2b3c4d", "launcher-native-ref-7"])("a switch to a community harness commits the harness and its conversation, and back is accepted (%s)", async nativeRef => {
+    // The successor must carry the harness on its session and the preset's own conversation type, or a relaunch, a
+    // restore, or a switch back can't resolve any of it. This exercises the commit, which nothing covered before.
+    const builtIns = { codex: adapter("codex"), "claude-code": adapter("claude-code"), pi: adapter("pi") };
+    const withResolver = withCommunityHarnessResolver(builtIns as Record<string, RuntimeAdapter>, {
+      tmux: fakeTmux as unknown as TmuxAdapter, presetsDir: () => presetsDir });
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "cursor.yaml"),
+      "format: 1\nname: cursor\ncommand: node C:/fixture/cursor.mjs\nmaintainer: test\nlaunch_result: true\nresume: true\n", "utf8");
+    // The harness's launcher reports its conversation as `community:cursor`, the type the built-in validator doesn't know.
+    const community = { ...adapter("cursor"), runtime: "cursor",
+      launchHarness: vi.fn(async () => ({ ok: true, resumeToken: nativeRef, resumeType: "community:cursor" })) } as unknown as RuntimeAdapter;
+
+    const svc = service({ runtimeAdapters: { ...withResolver, cursor: community } });
+    successorConfirms(svc);
+    expect(await svc.setRuntime({ seatRef: SEAT, runtime: "cursor", reason: "Move to the harness" }))
+      .toMatchObject({ ok: true, changed: true, from: "codex", to: "cursor" });
+
+    const committed = db.prepare("SELECT agent_app, resume_type, resume_token FROM sessions WHERE node_id = ? ORDER BY created_at DESC, id DESC LIMIT 1")
+      .get(nodeId) as { agent_app: string | null; resume_type: string | null; resume_token: string | null };
+    expect(committed.agent_app).toBe("cursor");
+    expect(committed.resume_type).toBe("community:cursor");
+    expect(committed.resume_token).toBe(nativeRef);
+
+    // Back to a built-in is accepted now that the successor's selection names the harness, and its token is a built-in's.
+    const back = { ...adapter("codex"), runtime: "codex",
+      launchHarness: vi.fn(async () => ({ ok: true, resumeToken: "0198b1f0-0000-7000-8000-000000000001", resumeType: "codex_id" })) } as unknown as RuntimeAdapter;
+    const svcBack = service({ runtimeAdapters: { ...withResolver, codex: back } });
+    onSleep = () => {
+      const open = openSwitch();
+      if (open?.phase !== "preparing" || !handoverTyped()) return;
+      svcBack.confirm({ seatRef: SEAT, switchId: open.id, note: "back to codex", actorSession: SEAT, generation: open.successor_generation });
+    };
+    const backResult = await svcBack.setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Back to a built-in" });
+    expect(backResult).toMatchObject({ ok: true, changed: true, from: "cursor", to: "codex" });
+  });
+
+  it("a community harness target with an unreadable preset is still refused before any successor starts", async () => {
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "broken.yaml"), "format: 1\nname: broken\n", "utf8");
+    const builtIns = { codex: adapter("codex"), "claude-code": adapter("claude-code"), pi: adapter("pi") };
+    const withResolver = withCommunityHarnessResolver(builtIns as Record<string, RuntimeAdapter>, {
+      tmux: fakeTmux as unknown as TmuxAdapter,
+      presetsDir: () => presetsDir,
+    });
+    expect(await service({ runtimeAdapters: withResolver }).setRuntime({ seatRef: SEAT, runtime: "broken", reason: "x", dryRun: true }))
+      .toMatchObject({ ok: false, code: "runtime_target_unavailable" });
+  });
+
+  it("#4047: a community seat can still switch when a newer session lost its harness selection", async () => {
+    fs.mkdirSync(presetsDir, { recursive: true });
+    fs.writeFileSync(path.join(presetsDir, "cursor.yaml"), "format: 1\nname: cursor\ncommand: node C:/fixture/cursor.mjs\nmaintainer: test\n", "utf8");
+    db.prepare("UPDATE nodes SET runtime = 'cursor' WHERE id = ?").run(nodeId);
+    const launched = (db.prepare("SELECT id FROM sessions WHERE node_id = ?").get(nodeId) as { id: string }).id;
+    sessionRegistry.recordCommunityHarnessSelection(launched, "cursor");
+    sessionRegistry.updateStatus(launched, "superseded");
+    // A restore launch that couldn't tell the harness left a newer row, without the selection, as the seat's occupant.
+    sessionRegistry.updateStatus(sessionRegistry.registerSession(nodeId, SEAT).id, "running");
+    const builtIns = { codex: adapter("codex"), "claude-code": adapter("claude-code"), pi: adapter("pi") };
+    const withResolver = withCommunityHarnessResolver(builtIns as Record<string, RuntimeAdapter>, {
+      tmux: fakeTmux as unknown as TmuxAdapter, presetsDir: () => presetsDir });
+    const result = await service({ runtimeAdapters: withResolver }).setRuntime({ seatRef: SEAT, runtime: "codex", reason: "Back to a built-in", dryRun: true });
+    expect((result as { code?: string }).code, JSON.stringify(result)).toBeUndefined();
+    expect(result).toMatchObject({ ok: true, dryRun: true, from: "cursor", to: "codex" });
+  });
+
   it("without a confirmation in time nothing changes: the current occupant keeps the seat and its claim, and the staged successor is retired", async () => {
     const claimed = await queueRepo.create({ sourceSession: "orch-lead@seat-rig", destinationSession: SEAT, body: "review" });
     queueRepo.claim({ qitemId: claimed.qitemId, destinationSession: SEAT });
@@ -956,6 +1344,13 @@ describe("live seat runtime switch", () => {
     expect(openSwitch()).toMatchObject({ phase: "abandoned" });
   });
 
+  it.each(["omp", "omp-tui"])("previews the selected %s runtime without staging a pane", async runtime => {
+    const preview = await service().setRuntime({ seatRef: SEAT, runtime, reason: "preview", dryRun: true });
+    expect(preview).toMatchObject({ ok: true, dryRun: true, from: "codex", to: runtime });
+    expect(nodeRow().runtime).toBe("codex");
+    expect(db.prepare("SELECT COUNT(*) AS count FROM seat_runtime_switches").get()).toEqual({ count: 0 });
+  });
+
   describe("what can't switch is said before anything stops", () => {
     it("the same runtime with settings names the existing setters; without settings nothing changes", async () => {
       expect(await service().setRuntime({ seatRef: SEAT, runtime: "codex", reason: "x", model: "gpt-6" }))
@@ -974,10 +1369,21 @@ describe("live seat runtime switch", () => {
         message: expect.stringMatching(/it has no bound tmux pane/),
         guidance: expect.stringMatching(/start it first.*never started.*declare the other runtime.*rig spec.*doesn't carry this seat's edges, settings or queued work/s) });
     });
-    it("a seat on another runtime", async () => {
-      db.prepare("UPDATE nodes SET runtime = 'omp' WHERE id = ?").run(nodeId);
+    it("a seat on an unsupported runtime", async () => {
+      db.prepare("UPDATE nodes SET runtime = 'unknown' WHERE id = ?").run(nodeId);
       expect(await service().setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x", dryRun: true }))
-        .toMatchObject({ ok: false, code: "runtime_switch_unsupported", message: expect.stringMatching(/only Codex, Claude Code and Pi seats can change runtime/) });
+        .toMatchObject({ ok: false, code: "runtime_switch_unsupported", message: expect.stringMatching(/only Codex, Claude Code, Pi, OMP and community-harness seats can change runtime/) });
+    });
+    it("a community harness target whose preset this daemon doesn't have", async () => {
+      // The runtime name alone doesn't prove a preset is installed: an unknown name and an uninstalled harness both refuse.
+      expect(await service().setRuntime({ seatRef: SEAT, runtime: "cursor", reason: "x", dryRun: true }))
+        .toMatchObject({ ok: false, code: "runtime_target_unavailable" });
+    });
+    it("a source seat on a community harness only switches once its preset is installed", async () => {
+      db.prepare("UPDATE nodes SET runtime = 'cursor' WHERE id = ?").run(nodeId);
+      // No preset loaded, so nothing resolves this harness: the seat isn't switched as if it were a built-in one.
+      expect(await service().setRuntime({ seatRef: SEAT, runtime: "codex", reason: "x", dryRun: true }))
+        .toMatchObject({ ok: false, code: "runtime_switch_unsupported" });
     });
     it("a target this daemon can't start", async () => {
       expect(await service({ runtimeAdapters: { codex: adapter("codex") } }).setRuntime({ seatRef: SEAT, runtime: "claude-code", reason: "x", dryRun: true }))

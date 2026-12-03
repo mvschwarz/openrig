@@ -12,7 +12,7 @@
 //     re-validated on handoff — it was already accepted on the source row
 //     (guard fix shape, point 2).
 
-import { describe, it, expect, afterEach } from "vitest";
+import { afterAll, beforeAll, describe, it, expect, afterEach, vi } from "vitest";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { createDb } from "../src/db/connection.js";
@@ -30,7 +30,8 @@ import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js"
 const REGISTRY: HostRegistry = {
   hosts: [{ id: "vps-b", transport: "http", url: "http://vps-b:7433", bearer_env: "MH3B" }],
 };
-process.env["MH3B"] = "remote-token";
+beforeAll(() => { vi.stubEnv("MH3B", "remote-token"); });
+afterAll(() => { vi.unstubAllEnvs(); });
 
 // The fake PL-007 authority: source rig "rig-a" declares exactly one repo.
 const FAKE_RIG_REPO = {

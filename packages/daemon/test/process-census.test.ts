@@ -1,9 +1,12 @@
 // OPR.0.5.3.10 mini-req 3 — the census contract: coalescing, freshness reuse,
 // honest failure. Deterministic (injected lister + clock).
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { ProcessCensus } from "../src/domain/process-census.js";
+import { readProcessTable } from "../src/domain/process-table.js";
+import { restoreProc, serveFakeProc } from "./helpers/fake-proc.js";
 
 const ROWS = [{ pid: 1, ppid: 0, command: "init" }];
+afterEach(() => { restoreProc(); });
 
 describe("ProcessCensus", () => {
   it("coalesces concurrent callers onto ONE in-flight enumeration", async () => {
@@ -28,6 +31,38 @@ describe("ProcessCensus", () => {
     expect(list).toHaveBeenCalledTimes(1);
     t = 1001;
     await census.list();
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes once for concurrent identity rechecks and retries after a failed recheck", async () => {
+    const list = vi.fn(async () => ROWS);
+    const census = new ProcessCensus({ list, now: () => 0 });
+    await census.list();
+    list.mockRejectedValueOnce(new Error("process list unavailable"));
+    const checks = await Promise.allSettled([census.listFresh(), census.listFresh()]);
+    expect(checks.map(check => check.status)).toEqual(["rejected", "rejected"]);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(await census.list()).toEqual(ROWS);
+    expect(list).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["succeeds", "fails"])("keeps the forced census when an older identity recheck %s late", async outcome => {
+    let finishEarlier!: () => void;
+    const newerRows = [{ pid: 2, ppid: 1, command: "omp" }];
+    const list = vi.fn(async () => newerRows).mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finishEarlier = () => outcome === "succeeds" ? resolve(ROWS) : reject(new Error("earlier census failed"));
+    }));
+    const census = new ProcessCensus({ list, now: () => 0 });
+    const earlier = census.listFresh();
+    await Promise.resolve();
+    expect(list).toHaveBeenCalledTimes(1);
+    const forced = census.list({ fresh: true });
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(await forced).toBe(newerRows);
+    finishEarlier();
+    if (outcome === "succeeds") expect(await earlier).toBe(ROWS);
+    else await expect(earlier).rejects.toThrow("earlier census failed");
+    expect(await census.list()).toBe(newerRows);
     expect(list).toHaveBeenCalledTimes(2);
   });
 
@@ -63,5 +98,22 @@ describe("ProcessCensus", () => {
     // A NEW cycle fetches again (stale window).
     await census.cycleLister()();
     expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it("fresh read bypasses an earlier in-flight shared readProcessTable() snapshot", async () => {
+    const startedAt = "Fri Oct  2 20:00:00 2026";
+    serveFakeProc([
+      { pid: 10, ppid: 1, pgid: 10, tpgid: 20, name: "zsh", startedAt, command: "zsh" },
+      { pid: 20, ppid: 10, pgid: 20, tpgid: 20, name: "claude", startedAt, command: "claude --session-id A" },
+    ]);
+    const inFlight = readProcessTable();
+    serveFakeProc([
+      { pid: 10, ppid: 1, pgid: 10, tpgid: 21, name: "zsh", startedAt, command: "zsh" },
+      { pid: 21, ppid: 10, pgid: 21, tpgid: 21, name: "claude", startedAt, command: "claude --session-id B" },
+    ]);
+    const census = new ProcessCensus({ freshnessMs: 0 });
+    const [staleRows, freshRows] = await Promise.all([inFlight, census.list({ fresh: true })]);
+    expect(staleRows.map((row) => row.pid)).toEqual([10, 20]);
+    expect(freshRows.map((row) => row.pid)).toEqual([10, 21]);
   });
 });

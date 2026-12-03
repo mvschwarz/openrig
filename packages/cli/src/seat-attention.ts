@@ -9,7 +9,7 @@ import { attentionReason, questionReason, servesQuestion, type NodeEntry } from 
 export interface SeatAttention {
   seat: string;
   reason: string;
-  /** The daemon serves a live question for this seat (needs-input), so a person can answer it there. Otherwise the
+  /** The daemon serves a live question for this seat (needs-input). Otherwise the
    *  flag is broader: a failed or gated startup, a recorded error, a held message or a missing required file. */
   waitingOnPerson: boolean;
 }
@@ -98,7 +98,7 @@ export async function checkKernelAttention(client: DaemonClient): Promise<Attent
 /** One line per seat that needs attention, then one line per reason a check couldn't be made. */
 export function attentionLines(check: AttentionCheck, where: "tile" | "pane"): string[] {
   const lines = check.attention.map(({ seat, reason, waitingOnPerson }) => waitingOnPerson
-    ? `${seat} is waiting on a person: ${reason}. Answer it in its ${where === "tile" ? "tile" : "terminal"}, or read it with: rig capture ${seat}`
+    ? `${seat} is waiting on a person: ${reason}. Read it with: rig capture ${seat}. Only a prompt with no ask is answered in its ${where === "tile" ? "tile" : "terminal"}: if its ask (qitem-runner-permission-…) is in your queue, answer that with rig seat decide-permission instead.`
     : `${seat} needs attention: ${reason}. Look at it ${where === "tile" ? "in its tile " : ""}with: rig capture ${seat}`);
   const byWhy = new Map<string, string[]>();
   for (const { seat, why } of check.unknown) byWhy.set(why, [...(byWhy.get(why) ?? []), seat]);

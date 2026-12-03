@@ -51,7 +51,7 @@ export function parseStatus(raw: string): ProgressStatus {
 // Indexer-aligned row matcher: optional indent, optional `- `/`* ` bullet,
 // `[ x ~]` indicator, then the row text.
 const ROW_RE = /^(\s*)(?:[-*]\s+)?\[([ xX~])\]\s+(.+?)\s*$/;
-const HEADING_RE = /^(#{1,6})\s+(.+?)\s*$/;
+const HEADING_RE = /^ {0,3}(#{1,6})\s+(.+?)\s*$/;
 
 /** Index of the first body line (after any leading YAML frontmatter). */
 function bodyStartIndex(lines: string[]): number {
@@ -77,7 +77,7 @@ function progressLines(lines: string[]): string[] {
       comment = !line.includes("-->");
       return "";
     }
-    const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)\r?$/);
     if (match) {
       const marker = match[1]![0]!;
       const length = match[1]!.length;
@@ -120,7 +120,7 @@ export function setCurrentState(content: string, value: string): ProgressEditRes
   const start = matches[0]! + 1;
   let end = start;
   while (end < lines.length) {
-    const heading = visible[end]!.match(/^ {0,3}(#{1,6})\s+(.+?)\s*$/);
+    const heading = visible[end]!.match(HEADING_RE);
     if (heading && heading[1]!.length <= 2) break;
     end++;
   }
@@ -155,7 +155,9 @@ export function addProgressRow(
     });
   }
   const newRow = `- [${statusIndicator(opts.status)}] ${text}`;
-  const lines = content.split("\n");
+  // Split on CRLF only for a CRLF document so mixed endings round-trip untouched.
+  const newline = content.includes("\r\n") && !/(?<!\r)\n/.test(content) ? "\r\n" : "\n";
+  const lines = content.split(newline);
   const start = bodyStartIndex(lines);
   const visible = progressLines(lines);
 
@@ -173,7 +175,7 @@ export function addProgressRow(
     const head = lines.slice(0, end);
     const suffix = lines.slice(end);
     const rebuilt = [...head, "", `## ${section}`, "", newRow, "",
-      ...(suffix.some(line => line.trim() !== "") ? suffix : [])].join("\n");
+      ...(suffix.some(line => line.trim() !== "") ? suffix : [])].join(newline);
     return { content: rebuilt, changed: true };
   }
 
@@ -203,7 +205,7 @@ export function addProgressRow(
     if (visible[i]!.trim() !== "") insertAt = i + 1;
   }
   lines.splice(insertAt, 0, newRow);
-  return { content: lines.join("\n"), changed: true };
+  return { content: lines.join(newline), changed: true };
 }
 
 /**

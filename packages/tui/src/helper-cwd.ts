@@ -6,8 +6,7 @@ export function helperCwd(): string | undefined {
   try {
     const cwd = process.cwd();
     // Node can return a cached cwd even after the directory is deleted.
-    statSync(cwd);
-    return cwd;
+    return statSync(cwd).isDirectory() ? cwd : homedir();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" || code === "ENOTDIR" ? homedir() : undefined;

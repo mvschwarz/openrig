@@ -4,22 +4,27 @@
 // the ONE bounded consumer of the shipped parked derivation: ONE rig-level
 // supervisor job per rig (anchor `parked-owner-consumer@<rigName>`), diagnosing
 // the WHOLE rig through the same derivation `rig parked` serves and sending ONE
-// wake to the first eligible parked owner per evaluation. The S01 ladder owns
-// retries/escalation; the watchdog engine owns scheduling.
+// wake to the first eligible parked or activity-unknown owner per evaluation.
+// The S01 ladder owns retries/escalation; the watchdog engine owns scheduling.
 //
 // Row notes describe attempts and preserve positive prompt-refusal recovery. They
 // do not veto an undelivered reminder. Recorded success and actual prompt holds
 // still apply. A typed quota refusal waits for admission or obligation changes while existing recovery keeps custody.
-// The engine owns cadence; attempts rotate eligible owners.
+// The engine owns cadence; attempts rotate eligible owners. After a reminder was typed and
+// sent to the occupant running as an owner, that owner gets no other one for
+// context.owner_min_interval_s (an hour by default); the next one names every obligation
+// still open, with the ones new since the last.
 //
 // One-oracle law (mini-req 2): the parked verdict, held-health classification,
 // indeterminate arm, and obligation join all come from diagnoseRigParked — this
 // module re-derives nothing and never reads raw per-runtime evidence.
 
 import { createHash, randomUUID } from "node:crypto";
+import { parse as parseYaml } from "yaml";
 import type { Policy, PolicyJob, PolicyEvaluation } from "./types.js";
 import { BACKGROUND_SHELL_GRACE_MINUTES } from "../queue-pickup.js";
-import { deliveryReachedSeat, type WatchdogHistoryEntry } from "../watchdog-history-log.js";
+import { deliveryReachedSeat, historyRecordedAt, type WatchdogHistoryEntry } from "../watchdog-history-log.js";
+import { runSyncSiteWhenSlow } from "../sync-site-wrap.js";
 
 /** Structural view of the shipped SeatParkedDiagnosis (parked-query.ts). */
 export interface ParkedSeatDiagnosisView {
@@ -55,6 +60,14 @@ export interface ParkedOwnerConsumerDeps {
   history: {
     listForJob: (jobId: string, limit: number) => WatchdogHistoryEntry[];
     countForJob: (jobId: string) => number;
+    /** The job's newest send to one seat that was typed and submitted (status `ok`, result `accepted`) to that
+     *  occupant generation, however many other rows came after it. Without it, the owner's minimum interval finds no
+     *  earlier reminder and holds nothing back. */
+    latestAcceptedSendTo?: (jobId: string, targetSession: string, occupantGeneration: string) => WatchdogHistoryEntry | null;
+    /** Whether the job recorded an attempt to one seat refused at a prompt after the given history row, to that occupant
+     *  or to one the attempt didn't record. Without it, a refusal is looked for only on the seat's open rows and the
+     *  last reminder's. */
+    refusedAttemptSince?: (jobId: string, targetSession: string, afterHistoryId: string, occupantGeneration: string | null) => boolean;
   };
   /** The durable row-side surfaces (queue repository, adapter-wired). */
   rows: {
@@ -67,6 +80,9 @@ export interface ParkedOwnerConsumerDeps {
     listOpenIds: (destinationSession: string) => string[];
     /** Existing delivery/recovery ownership; does not change the parked diagnosis. */
     recoveryOwnsWake?: (qitemId: string) => boolean;
+    /** The same answer as recoveryOwnsWake for all of a seat's rows at once, the ids it owns: one read pass for the
+     *  whole set instead of one per row. Preferred when present. */
+    recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
   };
   /** Optional attempt provenance; the transport still binds the actual recipient. */
   occupantGeneration?: (sessionName: string) => string | null;
@@ -88,10 +104,12 @@ export interface ParkedOwnerConsumerDeps {
   backgroundShellGraceMs?: number;
   /** A delivered reminder whose rows are still pending and unclaimed past PARKED_OWNER_ESCALATE_AFTER_MS: tell someone who can
    *  act, once per episode. Returns who was told; nothing is held, refused or re-sent to the seat. */
-  escalateUnclaimed?: (input: { seat: string; qitemIds: string[]; deliveredAt: string; episodeKey: string }) => Promise<string[]>;
+  escalateUnclaimed?: (input: { seat: string; qitemIds: string[]; deliveredAt: string; episodeKey: string; nextReminderAt?: string }) => Promise<string[]>;
 }
 
 export const PARKED_OWNER_POLICY_NAME = "parked-owner-consumer";
+/** The slow-operations site of one evaluation. */
+export const PARKED_OWNER_EVALUATE_SITE = "parked_owner.evaluate";
 /** A seat that just handed work off or asked a person has only started waiting (#1933): its first reminder waits
  *  until its arbitrated waiting state has been unchanged this long. A seat at a prompt gets no grace. */
 export const PARKED_OWNER_IDLE_GRACE_MS = 5 * 60_000;
@@ -108,6 +126,49 @@ export function rigFromAnchor(targetSession: string): string {
   return targetSession.startsWith(`${PARKED_OWNER_POLICY_NAME}@`)
     ? targetSession.slice(PARKED_OWNER_POLICY_NAME.length + 1)
     : targetSession;
+}
+
+/** The job context key: the minimum seconds between this job's reminders to one owner. A number sets it for every
+ *  owner; an object (owner session -> seconds) sets it per owner, the others keeping the default. 0 turns it off. */
+export const OWNER_MIN_INTERVAL_KEY = "owner_min_interval_s";
+/** The minimum interval of an owner the job's context doesn't set. */
+export const DEFAULT_OWNER_MIN_INTERVAL_S = 3600;
+
+/** An interval in the words the reminder uses: hours when it is whole hours, minutes when whole minutes. */
+export function intervalWords(seconds: number): string {
+  if (seconds % 3600 === 0) return `every ${seconds / 3600} h`;
+  if (seconds % 60 === 0) return `every ${seconds / 60} min`;
+  return `every ${seconds} s`;
+}
+
+const validInterval = (seconds: unknown): seconds is number => typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0;
+
+/** The valid part of context.owner_min_interval_s: a number of seconds that is not negative, or an object keeping
+ *  only such entries; anything else is not set (null). */
+function ownerMinIntervalSetting(context: Record<string, unknown> | null | undefined): number | Record<string, number> | null {
+  const raw = context?.[OWNER_MIN_INTERVAL_KEY];
+  if (validInterval(raw)) return raw;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const kept = Object.entries(raw).filter((entry): entry is [string, number] => validInterval(entry[1]));
+  return kept.length === 0 ? null : Object.fromEntries(kept);
+}
+
+/** One owner's minimum interval in seconds (0: none), from the job's context or the default. */
+export function ownerMinInterval(context: Record<string, unknown> | null | undefined, owner: string): number {
+  const setting = ownerMinIntervalSetting(context);
+  if (typeof setting === "number") return setting;
+  return setting !== null && Object.hasOwn(setting, owner) ? setting[owner]! : DEFAULT_OWNER_MIN_INTERVAL_S;
+}
+
+/** The spec the daemon ensures for a rig's job. The ensure rewrites the spec on every start, so an operator's
+ *  owner_min_interval_s in the prior spec is carried over (only its valid part); everything else is the default. */
+export function parkedOwnerSpecYaml(rigName: string, priorSpecYaml?: string | null): string {
+  const spec = `policy: ${PARKED_OWNER_POLICY_NAME}\ntarget:\n  session: ${makeRigAnchor(rigName)}\ncontext:\n  rig: ${rigName}\n`;
+  let prior: unknown = null;
+  try { prior = priorSpecYaml ? parseYaml(priorSpecYaml) : null; } catch { /* an unreadable prior spec keeps nothing */ }
+  const context = prior !== null && typeof prior === "object" ? (prior as { context?: unknown }).context : null;
+  const kept = ownerMinIntervalSetting(context !== null && typeof context === "object" ? context as Record<string, unknown> : null);
+  return kept === null ? spec : `${spec}  ${OWNER_MIN_INTERVAL_KEY}: ${JSON.stringify(kept)}\n`;
 }
 
 // ── The row-note contract (stable prefixes; parsed here and queried by the S01
@@ -218,54 +279,135 @@ export function openPromptRefusals(transitions: RowTransitionView[]): Array<{ ke
 export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Policy {
   return {
     name: PARKED_OWNER_POLICY_NAME,
+    // Each synchronous stretch of the evaluation is named, so one that holds the loop shows up as a site, not a bare
+    // gap: the rig's diagnosis with the delivery bookkeeping, then each seat (no await inside: the diagnosis read, the
+    // delivery-boundary recheck and the reserve). The loop takes a turn between seats (#4065). A delivered reminder's
+    // notice (#3651) is decided in its seat's stretch and awaited right after it, before the next seat is read, so
+    // every later seat's recheck reads the rows as the notice left them.
     async evaluate(job: PolicyJob): Promise<PolicyEvaluation> {
       const rigName = rigFromAnchor(job.target.session);
-      const d = deps.diagnoseRig(rigName);
-      if (!d) {
+      const start = runSyncSiteWhenSlow(PARKED_OWNER_EVALUATE_SITE, () => {
+        const d = deps.diagnoseRig(rigName);
+        if (!d) return null;
+
+        // Missing telemetry or note writes cannot prevent a current input attempt.
+        let recent: WatchdogHistoryEntry[] = [];
+        try { recent = deps.history.listForJob(job.jobId, 25); } catch { /* telemetry is not admission */ }
+        const latestRows = new Set<string>();
+        for (const e of recent) {
+          if (e.outcome === "skipped" || e.outcome === "terminal" || !e.deliveryStatus) continue;
+          const n = e.evaluationNotes ?? {};
+          const key = typeof n["episodeKey"] === "string" ? n["episodeKey"] : null;
+          const primary = typeof n["primaryRow"] === "string" ? n["primaryRow"] : null;
+          if (!key || !primary || latestRows.has(primary)) continue;
+          latestRows.add(primary);
+          if (deliveryReachedSeat(e.deliveryStatus)) {
+            try {
+              if (!deps.rows.listTransitions(primary).some(t => t.transitionNote === `${DELIVERED_PREFIX} ${key}`))
+                deps.rows.appendNote(primary, `${DELIVERED_PREFIX} ${key}`);
+            } catch { /* absent bookkeeping cannot prove a delivered reminder */ }
+            continue;
+          }
+          const reason = String(n["deliveryReason"] ?? e.deliveryStatus);
+          // The parked policy retries after its own stage clears; the generic wake ladder must not interrupt restore.
+          if (reason.includes(PARKED_OWNER_COMPACTION_PENDING)) continue;
+          try {
+            const recorded = deps.rows.listTransitions(primary).some(t =>
+              (t.transitionNote?.startsWith(REFUSED_PREFIX) || t.transitionNote?.startsWith(FAILED_PREFIX)) && keyOfNote(t.transitionNote!) === key);
+            if (recorded) continue;
+            if (isRefusedInteractive(reason)) {
+              deps.rows.appendNote(primary, `${REFUSED_PREFIX} ${key}; ${reason}`);
+            } else {
+              const typedNoInput = n["deliveryInputPhase"] === "not_reached" && n["deliveryCode"] === "retained_quota_full";
+              const terminal = n["deliveryInputPhase"] === "not_reached" && n["deliveryCode"] === "terminal_seat";
+              const admission = typedNoInput ? QUOTA_NO_INPUT : terminal ? TERMINAL_NO_INPUT : "; detail:";
+              deps.rows.appendNote(primary, `${FAILED_PREFIX} ${key}${admission} ${reason}`);
+              const uncertain = n["deliveryInputPhase"] === "attempted" || n["deliveryInputPhase"] === "written";
+              deps.rows.recordNudgeResult(primary, `${uncertain ? "indeterminate: parked-owner wake delivery" : NUDGE_FAIL_PREFIX}${typedNoInput ? QUOTA_NO_INPUT : terminal ? TERMINAL_NO_INPUT : ""} — ${reason}`);
+            }
+          } catch { /* reporting failure is not permission to lose the next message */ }
+        }
+        return { d, recent };
+      });
+      if (!start) {
         return { action: "skip", reason: "indeterminate-not-parked", notes: { rig: rigName } };
       }
+      const { d, recent } = start;
 
-      // Missing telemetry or note writes cannot prevent a current input attempt.
-      let recent: WatchdogHistoryEntry[] = [];
-      try { recent = deps.history.listForJob(job.jobId, 25); } catch { /* telemetry is not admission */ }
-      const latestRows = new Set<string>();
-      for (const e of recent) {
-        if (e.outcome === "skipped" || e.outcome === "terminal" || !e.deliveryStatus) continue;
-        const n = e.evaluationNotes ?? {};
-        const key = typeof n["episodeKey"] === "string" ? n["episodeKey"] : null;
-        const primary = typeof n["primaryRow"] === "string" ? n["primaryRow"] : null;
-        if (!key || !primary || latestRows.has(primary)) continue;
-        latestRows.add(primary);
-        if (deliveryReachedSeat(e.deliveryStatus)) {
+      // The owner's minimum interval runs from its newest reminder that was typed and sent (the transport accepted the
+      // submit, whether or not the screen confirmed it) to the occupant running as that owner now, timed from when that
+      // send returned (the history row recorded then). An attempt that may or may not have been sent, a failed one, a
+      // refused one, one to an earlier occupant, or one with no recorded occupant starts nothing: an unknown occupant
+      // earns no quiet time.
+      const lastReminder = (owner: string, generation: string | null):
+        { at: number; historyId: string; obligations: string[]; episodeKey: string | null; primaryRow: string | null } | null => {
+        if (generation === null) return null;
+        let e: WatchdogHistoryEntry | null = null;
+        try { e = deps.history.latestAcceptedSendTo?.(job.jobId, owner, generation) ?? null; } catch { /* unknown history holds no reminder back */ }
+        const sentAt = e ? historyRecordedAt(e.historyId) : null;
+        if (!e || sentAt === null || e.deliveryTargetSession !== owner || e.deliveryStatus !== "ok"
+          || e.evaluationNotes?.["deliveryFact"] !== "accepted" || e.evaluationNotes?.["occupantGeneration"] !== generation) return null;
+        const named = e.evaluationNotes?.["obligations"];
+        const key = typeof e.evaluationNotes?.["episodeKey"] === "string" ? e.evaluationNotes["episodeKey"] as string : null;
+        const row = e.evaluationNotes?.["primaryRow"];
+        return { at: sentAt, historyId: e.historyId, obligations: Array.isArray(named) ? named.filter((id): id is string => typeof id === "string") : [],
+          episodeKey: key, primaryRow: typeof row === "string" ? row : null };
+      };
+
+      // A refusal for this agent newer than its last accepted reminder is a return to ability: the attempt met a prompt,
+      // the ladder closed that refusal once the prompt cleared, and the owner can take the reminder now. The interval
+      // doesn't hold it back; before the interval existed, that scan sent. Only this agent's own refusal counts: the
+      // episode is keyed by the seat, and the reserve behind it by the occupant it was sent to.
+      const refusedSince = (rows: string[], at: number, owner: string, generation: string | null,
+        generationOf: (t: RowTransitionView | undefined) => string | null): boolean => {
+        for (const id of rows) {
           try {
-            if (!deps.rows.listTransitions(primary).some(t => t.transitionNote === `${DELIVERED_PREFIX} ${key}`))
-              deps.rows.appendNote(primary, `${DELIVERED_PREFIX} ${key}`);
-          } catch { /* absent bookkeeping cannot prove a delivered reminder */ }
-          continue;
+            const transitions = deps.rows.listTransitions(id);
+            for (const t of transitions) {
+              if (!t.transitionNote?.startsWith(REFUSED_PREFIX) || !(Number.isFinite(Date.parse(t.ts)) && Date.parse(t.ts) > at)) continue;
+              const key = keyOfNote(t.transitionNote);
+              if (!key || !key.startsWith(`${owner}|`)) continue;
+              const prior = generationOf(transitions.find(r => r.transitionNote?.startsWith(RESERVE_PREFIX) && keyOfNote(r.transitionNote) === key));
+              if (generation === null || prior === null || prior === generation) return true;
+            }
+          } catch { /* unreadable history holds nothing back */ }
         }
-        const reason = String(n["deliveryReason"] ?? e.deliveryStatus);
-        // The parked policy retries after its own stage clears; the generic wake ladder must not interrupt restore.
-        if (reason.includes(PARKED_OWNER_COMPACTION_PENDING)) continue;
+        return false;
+      };
+
+      // An attempt to this owner refused at a prompt, recorded after its last accepted reminder, to the occupant running
+      // now (or to one the attempt didn't record): the history is where the refusal is recorded first, and the row note
+      // made from it lands only while the row that carried it is open.
+      const refusedAttemptSince = (owner: string, afterHistoryId: string, generation: string | null): boolean => {
+        try { return deps.history.refusedAttemptSince?.(job.jobId, owner, afterHistoryId, generation) === true; } catch { return false; }
+      };
+
+      // A delivered reminder's rows still pending and unclaimed past the bound go to someone who can act, once per
+      // episode: the escalated note is written on `noteRow` and looked for on every row in `readRows` (the rows the
+      // reminder named, which may since have been claimed or closed).
+      const escalateIfDue = async (seat: string, episodeKey: string, deliveredAt: string, unclaimed: string[],
+        readRows: string[], noteRow: string, nextReminderAt?: string): Promise<{ episodeKey: string; failure: string } | undefined> => {
+        if (!deps.escalateUnclaimed || unclaimed.length === 0
+          || (deps.now?.() ?? Date.now()) - Date.parse(deliveredAt) < PARKED_OWNER_ESCALATE_AFTER_MS) return undefined;
+        const escalated = (row: string) => {
+          try { return deps.rows.listTransitions(row).some(t => t.transitionNote?.startsWith(`${ESCALATED_PREFIX} ${episodeKey} `)); }
+          catch { return false; }
+        };
+        if ([...new Set([noteRow, ...readRows])].some(escalated)) return undefined;
         try {
-          const recorded = deps.rows.listTransitions(primary).some(t =>
-            (t.transitionNote?.startsWith(REFUSED_PREFIX) || t.transitionNote?.startsWith(FAILED_PREFIX)) && keyOfNote(t.transitionNote!) === key);
-          if (recorded) continue;
-          if (isRefusedInteractive(reason)) {
-            deps.rows.appendNote(primary, `${REFUSED_PREFIX} ${key}; ${reason}`);
-          } else {
-            const typedNoInput = n["deliveryInputPhase"] === "not_reached" && n["deliveryCode"] === "retained_quota_full";
-            const terminal = n["deliveryInputPhase"] === "not_reached" && n["deliveryCode"] === "terminal_seat";
-            const admission = typedNoInput ? QUOTA_NO_INPUT : terminal ? TERMINAL_NO_INPUT : "; detail:";
-            deps.rows.appendNote(primary, `${FAILED_PREFIX} ${key}${admission} ${reason}`);
-            const uncertain = n["deliveryInputPhase"] === "attempted" || n["deliveryInputPhase"] === "written";
-            deps.rows.recordNudgeResult(primary, `${uncertain ? "indeterminate: parked-owner wake delivery" : NUDGE_FAIL_PREFIX}${typedNoInput ? QUOTA_NO_INPUT : terminal ? TERMINAL_NO_INPUT : ""} — ${reason}`);
-          }
-        } catch { /* reporting failure is not permission to lose the next message */ }
-      }
+          const told = await deps.escalateUnclaimed({ seat, qitemIds: unclaimed, deliveredAt, episodeKey, ...(nextReminderAt ? { nextReminderAt } : {}) });
+          if (told.length > 0) deps.rows.appendNote(noteRow, `${ESCALATED_PREFIX} ${episodeKey} to ${told.join(", ")}`);
+        } catch (error) {
+          // Nothing is marked escalated, so a later pass tries again; this pass's notes say why it didn't land.
+          return { episodeKey, failure: (error as { code?: string }).code ?? (error instanceof Error ? error.name : typeof error) };
+        }
+        return undefined;
+      };
 
       const closures: string[] = [];
-      const skipped: Array<{ seat: string; why: string; primaryRow?: string; obligations?: string[]; episodeKey?: string; refusalReason?: string;
-        escalationFailure?: { episodeKey: string; failure: string } }> = [];
+      type SkippedSeat = { seat: string; why: string; primaryRow?: string; obligations?: string[]; episodeKey?: string; refusalReason?: string;
+        escalationFailure?: { episodeKey: string; failure: string }; nextReminderAt?: string };
+      const skipped: SkippedSeat[] = [];
       // Rotate after the latest physical delivery selection, including retained input. A single
       // cursor from history cannot lose an owner's turn just because a bounded window filled.
       const lastTarget = recent.find(e => e.deliveryStatus && e.deliveryTargetSession)?.deliveryTargetSession;
@@ -273,208 +415,250 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
       const next = ordered.findIndex(seat => seat.sessionName === lastTarget) + 1;
       const seats = [...ordered.slice(next), ...ordered.slice(0, next)];
 
+      let seatIndex = 0;
       for (const seat of seats) {
-        // #3315: first, so it holds whatever else the seat reads as (a seat on a lost server often reads indeterminate):
-        // no reservation and no transition per scan for a seat whose terminal server does not answer; the first scan
-        // after it answers again sends the reminder.
-        if (deps.terminalServerUnreachable?.(seat.sessionName)) {
-          skipped.push({ seat: seat.sessionName, why: "terminal-server-unreachable" });
-          continue;
-        }
-        if (seat.parked === "indeterminate") {
-          skipped.push({ seat: seat.sessionName, why: "indeterminate-not-parked" });
-          continue;
-        }
-        const knownRows = [
-          ...seat.obligations.items.map((r) => r.qitemId),
-          ...seat.obligations.held.map((h) => h.qitemId),
-        ].filter((v, i, a) => a.indexOf(v) === i);
-
-        if (seat.parked === false) {
-          // The episode ends when the seat reads not-parked: close every open
-          // reserve key on the seat's rows, durably, on this pass (bounded —
-          // one close note per open key, never a write per clean scan).
-          for (const qitemId of knownRows) {
-            try {
-              for (const key of openKeysOnRow(deps.rows.listTransitions(qitemId))) {
-                if (deps.rows.appendNote(qitemId, `${CLOSE_PREFIX} ${key} (no longer observed parked)`).ok && !closures.includes(key)) closures.push(key);
-              }
-            } catch { /* best-effort closure of old prompt-refusal records */ }
-          }
-          continue;
-        }
-
-        // Whole diagnosis inherited: open items PLUS unhealthy HELD rows.
-        const ids = [
-          ...seat.obligations.items.map((r) => r.qitemId),
-          ...seat.obligations.held.filter((h) => h.healthy === false).map((h) => h.qitemId),
-        ]
-          .filter((v, i, a) => a.indexOf(v) === i)
-          .sort();
-        if (ids.length === 0) {
-          skipped.push({ seat: seat.sessionName, why: "no-park-driving-obligation" });
-          continue;
-        }
-
-        // S16 composition: usage-limit parks belong to S16's timed wake.
-        const niReason = seat.activity.needsInput.reason ?? "";
-        if (/usage.?limit/i.test(niReason)) {
-          skipped.push({ seat: seat.sessionName, why: "usage-limit-defer-s16" });
-          continue;
-        }
-
-        // Leave this wake unreserved: the existing next pass can remind the owner after restore/audit.
-        if (deps.hasPendingPostCompactStage?.(seat.sessionName)) {
-          skipped.push({ seat: seat.sessionName, why: "managed-compaction-pending" });
-          continue;
-        }
-
-        // #2661 (b): the turn is over but a shell the owner started still runs (a CI watch, a test suite). It is working
-        // in the background, up to a ceiling, so a forgotten shell still gets its reminder. Unreserved, as above.
-        const shell = seat.activity.backgroundWork?.observedAt ? Date.parse(seat.activity.backgroundWork.observedAt) : Number.NaN;
-        const shellGraceMs = deps.backgroundShellGraceMs ?? BACKGROUND_SHELL_GRACE_MINUTES * 60_000;
-        if (seat.activity.needsInput.count === 0 && Number.isFinite(shell) && (deps.now?.() ?? Date.now()) - shell < shellGraceMs) {
-          skipped.push({ seat: seat.sessionName, why: "background-shell" });
-          continue;
-        }
-
-        // A seat idle for moments has just handed off or asked someone, not got stuck holding work. The diagnosis says
-        // how long its waiting state has been unchanged; with no start known, the reminder goes as before. A seat at a
-        // prompt gets no grace: this attempt's refusal is what alerts whoever can clear the prompt.
-        const waitingSince = seat.activity.since ? Date.parse(seat.activity.since) : Number.NaN;
-        if (seat.activity.needsInput.count === 0 && Number.isFinite(waitingSince)
-          && (deps.now?.() ?? Date.now()) - waitingSince < PARKED_OWNER_IDLE_GRACE_MS) {
-          skipped.push({ seat: seat.sessionName, why: "waiting-grace" });
-          continue;
-        }
-
-        // B1 — the delivery-boundary recheck: re-read the seat's open rows NOW;
-        // an obligation closed after diagnosis must not be named or woken.
-        const fresh = new Set(deps.rows.listOpenIds(seat.sessionName));
-        const namedIds = ids.filter((id) => fresh.has(id) && !deps.rows.recoveryOwnsWake?.(id));
-        if (namedIds.length === 0) {
-          skipped.push({ seat: seat.sessionName, why: ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake" });
-          continue;
-        }
-
-        const idsHash = idsHashOf(namedIds);
-        const primaryRow = namedIds[0]!;
-        const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
-        let transitions: RowTransitionView[] = [];
-        try { transitions = deps.rows.listTransitions(primaryRow); } catch { /* missing history cannot prove success or refusal */ }
-        const matches = (key: string) => key.startsWith(`${seat.sessionName}|${idsHash}#`);
-        const generationOf = (t: RowTransitionView | undefined) => t?.transitionNote?.match(/; generation ([^;\s]+);/)?.[1] ?? null;
-        // A queue-only seat: nothing is typed, its open rows are the reminder. Held once per obligation set and occupant,
-        // with no nudge result (each row keeps its own) and no failure code the no-input recovery would read. Once held,
-        // the unchanged hold is quiet (below), not a history row every scan.
-        if (deps.isQueueOnlySeat?.(seat.sessionName) === true && deps.isTerminalSeat?.(seat.sessionName) !== true) {
-          const held = `${HELD_PREFIX} ${seat.sessionName}|${idsHash}${generation === null ? "" : `; generation ${generation}`}${QUEUE_ONLY_NO_INPUT}`;
-          if (transitions.some(t => t.transitionNote?.startsWith(held))) {
-            skipped.push({ seat: seat.sessionName, why: "queue-only-seat-unchanged" });
-            continue;
-          }
-          try {
-            deps.rows.appendNote(primaryRow, `${held} The seat takes OpenRig's reminders only in its queue (typing guard queue-only); its open rows are the reminder. No input was written.`);
-          } catch { /* the rows stay open and listed */ }
-          skipped.push({ seat: seat.sessionName, why: "queue-only-seat" });
-          continue;
-        }
-        const reserve = [...transitions].reverse().find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && matches(keyOfNote(t.transitionNote) ?? ""));
-        const refused = openPromptRefusals(transitions).find(({ key }) => {
-          const prior = generationOf(transitions.find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && keyOfNote(t.transitionNote) === key));
-          return matches(key) && (generation === null || prior === null || prior === generation);
-        });
-        if (refused) {
-          skipped.push({ seat: seat.sessionName, why: "destination-refused-interactive-prompt", primaryRow,
-            obligations: namedIds, episodeKey: refused.key, refusalReason: refused.note });
-          continue;
-        }
-        const lastKey = reserve && keyOfNote(reserve.transitionNote!);
-        const delivered = reserve && generation !== null && generationOf(reserve) === generation
-          && transitions.some(t => t.transitionNote === `${DELIVERED_PREFIX} ${lastKey}`)
-          && !transitions.some(t => (t.transitionNote?.startsWith(FAILED_PREFIX) || t.transitionNote?.startsWith(REFUSED_PREFIX)) && keyOfNote(t.transitionNote!) === lastKey);
-        if (delivered && !changedSince(deps.rows.listTransitions, namedIds, seat.sessionName, reserve)) {
-          // Delivered, the seat idle and nothing changed: the reminder doesn't repeat. Rows still unclaimed past the bound
-          // go to someone who can act, once for this episode.
-          const deliveredAt = transitions.find(t => t.transitionNote === `${DELIVERED_PREFIX} ${lastKey}`)?.ts;
-          let escalationFailure: { episodeKey: string; failure: string } | undefined;
-          const unclaimed = seat.obligations.items.filter(r => r.state === "pending" && namedIds.includes(r.qitemId)).map(r => r.qitemId);
-          if (deps.escalateUnclaimed && deliveredAt && unclaimed.length > 0
-            && (deps.now?.() ?? Date.now()) - Date.parse(deliveredAt) >= PARKED_OWNER_ESCALATE_AFTER_MS
-            && !transitions.some(t => t.transitionNote?.startsWith(`${ESCALATED_PREFIX} ${lastKey} `))) {
-            try {
-              const told = await deps.escalateUnclaimed({ seat: seat.sessionName, qitemIds: unclaimed, deliveredAt, episodeKey: lastKey! });
-              if (told.length > 0) deps.rows.appendNote(primaryRow, `${ESCALATED_PREFIX} ${lastKey} to ${told.join(", ")}`);
-            } catch (error) {
-              // Nothing is marked escalated, so a later pass tries again; this pass's notes say why it didn't land.
-              escalationFailure = { episodeKey: lastKey!, failure: (error as { code?: string }).code ?? (error instanceof Error ? error.name : typeof error) };
+        // Let the event loop take a turn between seats (the #2649 pattern): this evaluate diagnoses a whole rig, and
+        // without real I/O between seats it held the loop for the whole rig. Seat order and every per-seat rule are
+        // unchanged; the delivery-time recheck of open rows (below) already reads current state.
+        if (seatIndex++ > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        const step = runSyncSiteWhenSlow(PARKED_OWNER_EVALUATE_SITE,
+          (): PolicyEvaluation | { entry: SkippedSeat; notice: () => Promise<SkippedSeat["escalationFailure"]> } | undefined => {
+            // #3315: first, so it holds whatever else the seat reads as (a seat on a lost server often reads indeterminate):
+            // no reservation and no transition per scan for a seat whose terminal server does not answer; the first scan
+            // after it answers again sends the reminder.
+            if (deps.terminalServerUnreachable?.(seat.sessionName)) {
+              skipped.push({ seat: seat.sessionName, why: "terminal-server-unreachable" });
+              return undefined;
             }
-          }
-          skipped.push({ seat: seat.sessionName, why: "unchanged-since-last-wake", ...(escalationFailure ? { escalationFailure } : {}) });
-          continue;
-        }
-        let retentionState: string | null = null;
-        try { retentionState = deps.retentionState?.(seat.sessionName) ?? null; } catch { /* unknown is not evidence that admission recovered */ }
-        const encodedRetentionState = Buffer.from(retentionState ?? "unknown").toString("base64url");
-        const open = lastKey != null && openKeysOnRow(transitions).includes(lastKey);
-        const sameGeneration = generation === null || generationOf(reserve) === null || generationOf(reserve) === generation;
-        const quotaFailed = open && sameGeneration && transitions.some(t => t.transitionNote?.startsWith(FAILED_PREFIX)
-          && keyOfNote(t.transitionNote) === lastKey && t.transitionNote.startsWith(`${FAILED_PREFIX} ${lastKey}${QUOTA_NO_INPUT}`));
-        const priorRetentionState = reserve?.transitionNote?.match(/; retention-state ([^;\s]+);/)?.[1];
-        if (quotaFailed && reserve && (retentionState === null || priorRetentionState === encodedRetentionState)
-          && !changedSince(deps.rows.listTransitions, namedIds, seat.sessionName, reserve)) {
-          // The existing row failure/recovery keeps custody. Do not recreate attempts or row notes every tick.
-          skipped.push({ seat: seat.sessionName, why: "retention-quota-unchanged" });
-          continue;
-        }
-        const terminal = deps.isTerminalSeat?.(seat.sessionName) === true;
-        if (terminal && open && sameGeneration && transitions.some(t => t.transitionNote?.startsWith(FAILED_PREFIX)
-          && keyOfNote(t.transitionNote) === lastKey && t.transitionNote.startsWith(`${FAILED_PREFIX} ${lastKey}${TERMINAL_NO_INPUT}`))) {
-          skipped.push({ seat: seat.sessionName, why: "terminal-seat" });
-          continue;
-        }
-        const episodeKey = `${seat.sessionName}|${idsHash}#${randomUUID()}`;
-        let noted = false;
-        try {
-          noted = deps.rows.appendNote(primaryRow,
-            `${RESERVE_PREFIX} ${episodeKey}; ${generation === null ? "" : `generation ${generation}; `}retention-state ${encodedRetentionState}; obligations ${namedIds.join(",")}`).ok;
-        } catch { /* the current row, not the receipt write, governs the wake */ }
-        if (!noted && !deps.rows.listOpenIds(seat.sessionName).includes(primaryRow)) {
-          skipped.push({ seat: seat.sessionName, why: "obligation-closed-between-derive-and-wake" });
-          continue;
-        }
+            const knownRows = [
+              ...seat.obligations.items.map((r) => r.qitemId),
+              ...seat.obligations.held.map((h) => h.qitemId),
+            ].filter((v, i, a) => a.indexOf(v) === i);
 
-        if (terminal) {
-          const reason = "Automated reminders cannot be consumed by a terminal seat; route it to an agent seat. No input was written.";
-          try { deps.rows.appendNote(primaryRow, `${FAILED_PREFIX} ${episodeKey}${TERMINAL_NO_INPUT} ${reason}`); } catch { /* keep the obligation visible if reporting is unavailable */ }
-          try { deps.rows.recordNudgeResult(primaryRow, `failed:terminal-seat: ${reason}`); } catch { /* no reporting failure permits terminal input */ }
-          skipped.push({ seat: seat.sessionName, why: "terminal-seat" });
-          continue;
-        }
+            if (seat.parked === false) {
+              // The episode ends when the seat reads not-parked: close every open
+              // reserve key on the seat's rows, durably, on this pass (bounded —
+              // one close note per open key, never a write per clean scan).
+              for (const qitemId of knownRows) {
+                try {
+                  for (const key of openKeysOnRow(deps.rows.listTransitions(qitemId))) {
+                    if (deps.rows.appendNote(qitemId, `${CLOSE_PREFIX} ${key} (no longer observed parked)`).ok && !closures.includes(key)) closures.push(key);
+                  }
+                } catch { /* best-effort closure of old prompt-refusal records */ }
+              }
+              return undefined;
+            }
 
-        const message =
-          `You are parked (arbitrated: idle at prompt) while holding ${namedIds.length} open ` +
-          `obligation${namedIds.length === 1 ? "" : "s"}: ${namedIds.join(", ")}. ` +
-          `Resume the work or update each row honestly (close, park-with-wake, or hand off). ` +
-          `If you're waiting on a person's answer, don't ask again; hold the row with rig queue block <id> --on <who> --wake-after <duration> ` +
-          `(a hold on a person also needs --summary and --evidence-ref unless the row has them). ` +
-          `After a recorded delivery to this occupant, this check waits for your rows to change. An interrupted or unconfirmed attempt may repeat; interactive-prompt recovery stays with the wake-or-escalate ladder. ` +
-          `Held rows stay listed in rig view show held; for a claimed in-progress row, the wake-or-escalate ladder also retries a failed wake.`;
-        return {
-          action: "send",
-          target: { session: seat.sessionName },
-          message,
-          notes: {
-            episodeKey,
-            episodeSeat: seat.sessionName,
-            idsHash,
-            primaryRow,
-            obligations: namedIds,
-            evidence: Number.isFinite(shell) && seat.activity.needsInput.count === 0 ? "arbitrated-idle-at-prompt; background-shell-past-ceiling" : "arbitrated-idle-at-prompt",
-            episodeClosures: closures,
-            skippedSeats: skipped,
-          },
-        };
+            // Whole diagnosis inherited: open items PLUS unhealthy HELD rows.
+            const ids = [
+              ...seat.obligations.items.map((r) => r.qitemId),
+              ...seat.obligations.held.filter((h) => h.healthy === false).map((h) => h.qitemId),
+            ]
+              .filter((v, i, a) => a.indexOf(v) === i)
+              .sort();
+            if (ids.length === 0) {
+              skipped.push({ seat: seat.sessionName, why: "no-park-driving-obligation" });
+              return undefined;
+            }
+
+            // S16 composition: usage-limit parks belong to S16's timed wake.
+            const niReason = seat.activity.needsInput.reason ?? "";
+            if (/usage.?limit/i.test(niReason)) {
+              skipped.push({ seat: seat.sessionName, why: "usage-limit-defer-s16" });
+              return undefined;
+            }
+
+            // Leave this wake unreserved: the existing next pass can remind the owner after restore/audit.
+            if (deps.hasPendingPostCompactStage?.(seat.sessionName)) {
+              skipped.push({ seat: seat.sessionName, why: "managed-compaction-pending" });
+              return undefined;
+            }
+
+            // #2661 (b): the turn is over but a shell the owner started still runs (a CI watch, a test suite). It is working
+            // in the background, up to a ceiling, so a forgotten shell still gets its reminder. Unreserved, as above.
+            const shell = seat.activity.backgroundWork?.observedAt ? Date.parse(seat.activity.backgroundWork.observedAt) : Number.NaN;
+            const shellGraceMs = deps.backgroundShellGraceMs ?? BACKGROUND_SHELL_GRACE_MINUTES * 60_000;
+            if (seat.activity.needsInput.count === 0 && Number.isFinite(shell) && (deps.now?.() ?? Date.now()) - shell < shellGraceMs) {
+              skipped.push({ seat: seat.sessionName, why: "background-shell" });
+              return undefined;
+            }
+
+            // A seat idle for moments has just handed off or asked someone, not got stuck holding work. The diagnosis says
+            // how long its waiting state has been unchanged; with no start known, the reminder goes as before. A seat at a
+            // prompt gets no grace: this attempt's refusal is what alerts whoever can clear the prompt.
+            // Unknown activity does not establish a recent idle handoff, so it gets no waiting-state grace.
+            const waitingSince = seat.activity.since ? Date.parse(seat.activity.since) : Number.NaN;
+            if (seat.parked === true && seat.activity.needsInput.count === 0 && Number.isFinite(waitingSince)
+              && (deps.now?.() ?? Date.now()) - waitingSince < PARKED_OWNER_IDLE_GRACE_MS) {
+              skipped.push({ seat: seat.sessionName, why: "waiting-grace" });
+              return undefined;
+            }
+
+            // B1 — the delivery-boundary recheck: re-read the seat's open rows NOW;
+            // an obligation closed after diagnosis must not be named or woken.
+            const fresh = new Set(deps.rows.listOpenIds(seat.sessionName));
+            const stillOpen = ids.filter((id) => fresh.has(id));
+            const owned = deps.rows.recoveryOwnedAmong?.(stillOpen)
+              ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
+            const namedIds = stillOpen.filter((id) => !owned.has(id));
+            if (namedIds.length === 0) {
+              skipped.push({ seat: seat.sessionName, why: ids.some(id => fresh.has(id)) ? "recovery-already-owns-wake" : "obligation-closed-between-derive-and-wake" });
+              return undefined;
+            }
+
+            const idsHash = idsHashOf(namedIds);
+            const primaryRow = namedIds[0]!;
+            const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
+            let transitions: RowTransitionView[] = [];
+            try { transitions = deps.rows.listTransitions(primaryRow); } catch { /* missing history cannot prove success or refusal */ }
+            const matches = (key: string) => key.startsWith(`${seat.sessionName}|${idsHash}#`);
+            const generationOf = (t: RowTransitionView | undefined) => t?.transitionNote?.match(/; generation ([^;\s]+);/)?.[1] ?? null;
+            // A queue-only seat: nothing is typed, its open rows are the reminder. Held once per obligation set and occupant,
+            // with no nudge result (each row keeps its own) and no failure code the no-input recovery would read. Once held,
+            // the unchanged hold is quiet (below), not a history row every scan.
+            if (deps.isQueueOnlySeat?.(seat.sessionName) === true && deps.isTerminalSeat?.(seat.sessionName) !== true) {
+              const held = `${HELD_PREFIX} ${seat.sessionName}|${idsHash}${generation === null ? "" : `; generation ${generation}`}${QUEUE_ONLY_NO_INPUT}`;
+              if (transitions.some(t => t.transitionNote?.startsWith(held))) {
+                skipped.push({ seat: seat.sessionName, why: "queue-only-seat-unchanged" });
+                return undefined;
+              }
+              try {
+                deps.rows.appendNote(primaryRow, `${held} The seat takes OpenRig's reminders only in its queue (typing guard queue-only); its open rows are the reminder. No input was written.`);
+              } catch { /* the rows stay open and listed */ }
+              skipped.push({ seat: seat.sessionName, why: "queue-only-seat" });
+              return undefined;
+            }
+            const reserve = [...transitions].reverse().find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && matches(keyOfNote(t.transitionNote) ?? ""));
+            const refused = openPromptRefusals(transitions).find(({ key }) => {
+              const prior = generationOf(transitions.find(t => t.transitionNote?.startsWith(RESERVE_PREFIX) && keyOfNote(t.transitionNote) === key));
+              return matches(key) && (generation === null || prior === null || prior === generation);
+            });
+            if (refused) {
+              skipped.push({ seat: seat.sessionName, why: "destination-refused-interactive-prompt", primaryRow,
+                obligations: namedIds, episodeKey: refused.key, refusalReason: refused.note });
+              return undefined;
+            }
+            const lastKey = reserve && keyOfNote(reserve.transitionNote!);
+            const delivered = reserve && generation !== null && generationOf(reserve) === generation
+              && transitions.some(t => t.transitionNote === `${DELIVERED_PREFIX} ${lastKey}`)
+              && !transitions.some(t => (t.transitionNote?.startsWith(FAILED_PREFIX) || t.transitionNote?.startsWith(REFUSED_PREFIX)) && keyOfNote(t.transitionNote!) === lastKey);
+            if (delivered && !changedSince(deps.rows.listTransitions, namedIds, seat.sessionName, reserve)) {
+              // Delivered, the seat idle and nothing changed: the reminder doesn't repeat. Rows still unclaimed past the bound
+              // go to someone who can act, once for this episode.
+              const deliveredAt = transitions.find(t => t.transitionNote === `${DELIVERED_PREFIX} ${lastKey}`)?.ts;
+              const unclaimed = seat.obligations.items.filter(r => r.state === "pending" && namedIds.includes(r.qitemId)).map(r => r.qitemId);
+              const entry: SkippedSeat = { seat: seat.sessionName, why: "unchanged-since-last-wake" };
+              skipped.push(entry);
+              return deliveredAt ? { entry, notice: () => escalateIfDue(seat.sessionName, lastKey!, deliveredAt, unclaimed, namedIds, primaryRow) } : undefined;
+            }
+            let retentionState: string | null = null;
+            try { retentionState = deps.retentionState?.(seat.sessionName) ?? null; } catch { /* unknown is not evidence that admission recovered */ }
+            const encodedRetentionState = Buffer.from(retentionState ?? "unknown").toString("base64url");
+            const open = lastKey != null && openKeysOnRow(transitions).includes(lastKey);
+            const sameGeneration = generation === null || generationOf(reserve) === null || generationOf(reserve) === generation;
+            const quotaFailed = open && sameGeneration && transitions.some(t => t.transitionNote?.startsWith(FAILED_PREFIX)
+              && keyOfNote(t.transitionNote) === lastKey && t.transitionNote.startsWith(`${FAILED_PREFIX} ${lastKey}${QUOTA_NO_INPUT}`));
+            const priorRetentionState = reserve?.transitionNote?.match(/; retention-state ([^;\s]+);/)?.[1];
+            if (quotaFailed && reserve && (retentionState === null || priorRetentionState === encodedRetentionState)
+              && !changedSince(deps.rows.listTransitions, namedIds, seat.sessionName, reserve)) {
+              // The existing row failure/recovery keeps custody. Do not recreate attempts or row notes every tick.
+              skipped.push({ seat: seat.sessionName, why: "retention-quota-unchanged" });
+              return undefined;
+            }
+            const terminal = deps.isTerminalSeat?.(seat.sessionName) === true;
+            if (terminal && open && sameGeneration && transitions.some(t => t.transitionNote?.startsWith(FAILED_PREFIX)
+              && keyOfNote(t.transitionNote) === lastKey && t.transitionNote.startsWith(`${FAILED_PREFIX} ${lastKey}${TERMINAL_NO_INPUT}`))) {
+              skipped.push({ seat: seat.sessionName, why: "terminal-seat" });
+              return undefined;
+            }
+            // The owner's minimum interval: nothing is reserved until it ends, and the next reminder names every obligation
+            // still open, the ones opened since the last reminder included. Only a reminder typed and sent to this occupant counts.
+            // A seat at a prompt is not held: this attempt's refusal is what alerts whoever can clear the prompt. The last
+            // reminder's rows still unclaimed past the bound are escalated as when nothing changed.
+            const minIntervalS = ownerMinInterval(job.context, seat.sessionName);
+            const last = minIntervalS === 0 ? null : lastReminder(seat.sessionName, generation);
+            if (!terminal && last && seat.activity.needsInput.count === 0
+              && (deps.now?.() ?? Date.now()) - last.at < minIntervalS * 1000
+              // The rows the reminder named are read too: a refusal recorded on one of them still counts after it closes.
+              && !refusedSince([...new Set([...knownRows, ...last.obligations])], last.at, seat.sessionName, generation, generationOf)
+              // A refused attempt since then counts from the history, whatever row carried it: that row may have closed, also
+              // before the refusal could be noted on it.
+              && !refusedAttemptSince(seat.sessionName, last.historyId, generation)) {
+              const unclaimed = seat.obligations.items.filter(r => r.state === "pending" && last.obligations.includes(r.qitemId)
+                && namedIds.includes(r.qitemId)).map(r => r.qitemId);
+              const nextReminderAt = new Date(last.at + minIntervalS * 1000).toISOString();
+              const entry: SkippedSeat = { seat: seat.sessionName, why: "owner-min-interval", nextReminderAt };
+              skipped.push(entry);
+              const lastEpisodeKey = last.episodeKey;
+              return lastEpisodeKey && unclaimed.length > 0
+                ? { entry, notice: () => escalateIfDue(seat.sessionName, lastEpisodeKey, new Date(last.at).toISOString(), unclaimed,
+                  [...(last.primaryRow ? [last.primaryRow] : []), ...last.obligations], unclaimed[0]!, nextReminderAt) }
+                : undefined;
+            }
+            const newSinceLastWake = last ? namedIds.filter(id => !last.obligations.includes(id)) : [];
+
+            const episodeKey = `${seat.sessionName}|${idsHash}#${randomUUID()}`;
+            let noted = false;
+            try {
+              noted = deps.rows.appendNote(primaryRow,
+                `${RESERVE_PREFIX} ${episodeKey}; ${generation === null ? "" : `generation ${generation}; `}retention-state ${encodedRetentionState}; obligations ${namedIds.join(",")}`).ok;
+            } catch { /* the current row, not the receipt write, governs the wake */ }
+            if (!noted && !deps.rows.listOpenIds(seat.sessionName).includes(primaryRow)) {
+              skipped.push({ seat: seat.sessionName, why: "obligation-closed-between-derive-and-wake" });
+              return undefined;
+            }
+
+            if (terminal) {
+              const reason = "Automated reminders cannot be consumed by a terminal seat; route it to an agent seat. No input was written.";
+              try { deps.rows.appendNote(primaryRow, `${FAILED_PREFIX} ${episodeKey}${TERMINAL_NO_INPUT} ${reason}`); } catch { /* keep the obligation visible if reporting is unavailable */ }
+              try { deps.rows.recordNudgeResult(primaryRow, `failed:terminal-seat: ${reason}`); } catch { /* no reporting failure permits terminal input */ }
+              skipped.push({ seat: seat.sessionName, why: "terminal-seat" });
+              return undefined;
+            }
+
+            const observation = seat.parked === "indeterminate"
+              ? "Your activity is unknown, and you hold"
+              : "You are parked (arbitrated: idle at prompt) while holding";
+            const message =
+              `${observation} ${namedIds.length} open ` +
+              `obligation${namedIds.length === 1 ? "" : "s"}: ${namedIds.join(", ")}. ` +
+              `Resume the work or update each row honestly (close, park-with-wake, or hand off). ` +
+              `If you're waiting on a person's answer to a question you sent them as a row, don't ask again: read that question first ` +
+              `(rig queue show <question id>), and if it's answered, carry on with their words; otherwise hold the row on that question with ` +
+              `rig queue block <id> --on <question id> --wake-after <duration>, so their answer resumes it and the timer is only a backstop. ` +
+              `Hold on a person's own address (--on <who>) only to ask a registered person you haven't asked yet; that hold also needs ` +
+              `--summary and --evidence-ref unless the row has them. ` +
+              `After a recorded delivery to this occupant, this check waits for your rows to change. An interrupted or unconfirmed attempt may repeat; interactive-prompt recovery stays with the wake-or-escalate ladder. ` +
+              `Held rows stay listed in rig view show held; for a claimed in-progress row, the wake-or-escalate ladder also retries a failed wake.` +
+              (!last ? "" :
+                ` This check reminds you at most once ${intervalWords(minIntervalS)}; this reminder covers the eligible items listed here` +
+                ` since the last one at ${new Date(last.at).toISOString()}` +
+                (newSinceLastWake.length > 0 ? `, new since then: ${newSinceLastWake.join(", ")}` : "") + ".");
+            return {
+              action: "send",
+              target: { session: seat.sessionName },
+              message,
+              notes: {
+                episodeKey,
+                episodeSeat: seat.sessionName,
+                idsHash,
+                primaryRow,
+                obligations: namedIds,
+                // The occupant this reminder goes to: its interval is that occupant's, never a successor's.
+                ...(generation === null ? {} : { occupantGeneration: generation }),
+                ...(last ? { ownerMinIntervalS: minIntervalS, newSinceLastWake } : {}),
+                evidence: seat.parked === "indeterminate" ? "activity-unknown; reminder-fail-open"
+                  : Number.isFinite(shell) && seat.activity.needsInput.count === 0
+                    ? "arbitrated-idle-at-prompt; background-shell-past-ceiling" : "arbitrated-idle-at-prompt",
+                episodeClosures: closures,
+                skippedSeats: skipped,
+              },
+            };
+          });
+        if (step === undefined) continue;
+        if ("action" in step) return step;
+        const escalationFailure = await step.notice();
+        if (escalationFailure) step.entry.escalationFailure = escalationFailure;
       }
 
       if (closures.length > 0) {

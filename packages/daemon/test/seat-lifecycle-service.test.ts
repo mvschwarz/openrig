@@ -4,7 +4,11 @@
 // the real NodeLauncher, so the committed RED models the runtime relation, not a
 // fixture of the author's imagination.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import type Database from "better-sqlite3";
+import * as communityPresets from "../src/domain/community-harness-presets.js";
+import * as launchEnvironment from "../src/domain/seat-launch-environment.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -12,6 +16,7 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { TmuxAdapter, type TmuxResult } from "../src/adapters/tmux.js";
 import { SeatLifecycleService, claimedSessionRoutes } from "../src/domain/seat-lifecycle-service.js";
+import { sessionsEarlierHandoverOriginSchema } from "../src/db/migrations/200_sessions_earlier_handover_origin.js";
 import { PsProjectionService } from "../src/domain/ps-projection.js";
 import { getNodeInventory } from "../src/domain/node-inventory.js";
 import { Reconciler } from "../src/domain/reconciler.js";
@@ -129,7 +134,24 @@ describe("SeatLifecycleService", () => {
   }
 
   describe("setLaunchWrapper", () => {
-    afterEach(() => vi.restoreAllMocks());
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      fs.rmSync(path.join(communityPresets.communityHarnessesDir(), "community-cli.yaml"), { recursive: true, force: true });
+    });
+
+    function installCommunityPreset(declarations = "") {
+      const dir = communityPresets.communityHarnessesDir();
+      expect(path.basename(path.dirname(dir))).toMatch(/^\.openrig-test-fixture-home-/);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "community-cli.yaml"),
+        `format: 1\nname: community-cli\ncommand: community-cli\nmaintainer: Example Maintainer\n${declarations}`);
+    }
+
+    function communitySeat() {
+      const rig = rigRepo.createRig("wrappers");
+      return rigRepo.addNode(rig.id, "dev", { runtime: "community-cli" });
+    }
 
     function storedWrapper(nodeId: string) {
       return (db.prepare("SELECT launch_wrapper FROM nodes WHERE id = ?").get(nodeId) as { launch_wrapper: string | null }).launch_wrapper;
@@ -163,16 +185,17 @@ describe("SeatLifecycleService", () => {
         }
       });
       const argv = ["/missing/wrapper", "--flag", "space and 'quotes'"];
+      const warnings = ["The wrapper executable \"/missing/wrapper\" is not on the daemon's PATH. The wrapper is saved anyway; the executable may be installed before the next launch."];
       const input = { seatRef: sessionName, argv, reason: "  select environment  ", operator: "operator@wrappers" };
       expect(await service.setLaunchWrapper(input)).toEqual({ ok: true,
         seat: { rigId: rig.id, rigName: "wrappers", logicalId: "dev.impl", nodeId: node.id },
-        from: null, to: argv, changed: true, effect: "next_launch" });
+        from: null, to: argv, changed: true, effect: "next_launch", warnings });
       expect(storedWrapper(node.id)).toBe(JSON.stringify(argv));
-      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, from: argv, to: argv, changed: false });
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, from: argv, to: argv, changed: false, warnings });
       expect(await service.setLaunchWrapper({ ...input, argv: [] })).toMatchObject({
-        ok: true, from: argv, to: null, changed: true, effect: "next_launch" });
+        ok: true, from: argv, to: null, changed: true, effect: "next_launch", warnings: [] });
       expect(storedWrapper(node.id)).toBeNull();
-      expect(await service.setLaunchWrapper({ ...input, argv: [] })).toMatchObject({ ok: true, changed: false, from: null, to: null });
+      expect(await service.setLaunchWrapper({ ...input, argv: [] })).toMatchObject({ ok: true, changed: false, from: null, to: null, warnings: [] });
       expect(eventsOfType(db, "node.launch_wrapper_changed")).toEqual([
         { type: "node.launch_wrapper_changed", rigId: rig.id, nodeId: node.id, logicalId: "dev.impl",
           from: null, to: argv, reason: "select environment", operator: "operator@wrappers" },
@@ -216,9 +239,81 @@ describe("SeatLifecycleService", () => {
 
     it.each(["pi", "codex", "claude-code", "community-cli"])("supports a stored %s seat by immutable node ID", async runtime => {
       const rig = rigRepo.createRig("wrappers"), node = rigRepo.addNode(rig.id, "dev", { runtime });
-      expect(await service.setLaunchWrapper({ nodeId: node.id, argv: ["wrapper"], reason: "select environment" }))
-        .toMatchObject({ ok: true, changed: true, to: ["wrapper"], effect: "next_launch" });
-      expect(storedWrapper(node.id)).toBe(JSON.stringify(["wrapper"]));
+      if (runtime === "community-cli") installCommunityPreset();
+      const lookup = vi.spyOn(communityPresets, "loadCommunityHarnessPreset");
+      expect(await service.setLaunchWrapper({ nodeId: node.id, argv: [process.execPath], reason: "select environment" }))
+        .toMatchObject({ ok: true, changed: true, to: [process.execPath], effect: "next_launch", warnings: [] });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify([process.execPath]));
+      expect(lookup).toHaveBeenCalledTimes(runtime === "community-cli" ? 1 : 0);
+    });
+
+    it.each(["", "launch_wrapper: false\n"])("saves and warns for an incompatible community runner (%j), even on an unchanged save", async capability => {
+      installCommunityPreset(`runner: true\nlaunch_result: true\n${capability}`);
+      const node = communitySeat();
+      const input = { nodeId: node.id, argv: [process.execPath], reason: "select environment" };
+      const warnings = ['The launch wrapper is saved for future launches and the running process is unchanged. With the current community preset "community-cli" (runner without launch_wrapper: true), the next launch will reject it.'];
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: true, to: input.argv, warnings });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify(input.argv));
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toHaveLength(1);
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: false, warnings });
+      expect(eventsOfType(db, "node.launch_wrapper_changed")).toHaveLength(1);
+    });
+
+    it.each([
+      { label: "wrapper-capable runner", declarations: "runner: true\nlaunch_result: true\nlaunch_wrapper: true\n" },
+      { label: "ordinary non-runner", declarations: "" },
+    ])("saves without warnings for a $label community preset", async ({ declarations }) => {
+      installCommunityPreset(declarations);
+      const node = communitySeat();
+      expect(await service.setLaunchWrapper({ nodeId: node.id, argv: [process.execPath], reason: "select environment" }))
+        .toMatchObject({ ok: true, changed: true, to: [process.execPath], warnings: [] });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify([process.execPath]));
+    });
+
+    it.each(["missing", "invalid", "unreadable"])("saves with a capability-unknown note for a %s community preset", async state => {
+      if (state === "invalid") installCommunityPreset("runner: invalid\n");
+      if (state === "unreadable") {
+        fs.mkdirSync(path.join(communityPresets.communityHarnessesDir(), "community-cli.yaml"), { recursive: true });
+      }
+      const node = communitySeat();
+      const input = { nodeId: node.id, argv: [process.execPath], reason: "select environment" };
+      const warnings = ['The launch wrapper is saved for future launches and the running process is unchanged. The community preset "community-cli" is unavailable or incompatible, so its launch-wrapper capability is unknown.'];
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: true, warnings });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify(input.argv));
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: false, warnings });
+    });
+
+    it.each([false, true])("clears a community wrapper without checking the preset or PATH (preset installed=%s)", async installed => {
+      if (installed) installCommunityPreset("runner: true\nlaunch_result: true\n");
+      const node = communitySeat();
+      rigRepo.setNodeLaunchWrapper(node.id, ["missing-wrapper"]);
+      const lookup = vi.spyOn(communityPresets, "loadCommunityHarnessPreset");
+      const resolve = vi.spyOn(launchEnvironment, "resolveLaunchWrapperArgv");
+      const input = { nodeId: node.id, argv: [], reason: "clear environment" };
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: true, to: null, warnings: [] });
+      expect(storedWrapper(node.id)).toBeNull();
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: false, warnings: [] });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it("saves with a PATH warning when the bare executable cannot be resolved", async () => {
+      const { node, sessionName } = seatFixture("wrappers", "dev.impl");
+      vi.stubEnv("PATH", communityPresets.communityHarnessesDir());
+      const argv = ["openrig-missing-launch-wrapper-fixture", "--flag"];
+      const input = { seatRef: sessionName, argv, reason: "install wrapper later" };
+      const warnings = ["The wrapper executable \"openrig-missing-launch-wrapper-fixture\" is not on the daemon's PATH. The wrapper is saved anyway; the executable may be installed before the next launch."];
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: true, to: argv, warnings });
+      expect(storedWrapper(node.id)).toBe(JSON.stringify(argv));
+      expect(await service.setLaunchWrapper(input)).toMatchObject({ ok: true, changed: false, warnings });
+    });
+
+    it("saves without a PATH warning when the bare executable resolves", async () => {
+      const { sessionName } = seatFixture("wrappers", "dev.impl");
+      vi.stubEnv("PATH", path.dirname(process.execPath));
+      const argv = [path.basename(process.execPath), "--flag"];
+      expect(await service.setLaunchWrapper({ seatRef: sessionName, argv, reason: "select environment" }))
+        .toMatchObject({ ok: true, changed: true, to: argv, warnings: [] });
     });
 
     it("rolls back the wrapper if its audit cannot be persisted", async () => {
@@ -587,6 +682,27 @@ describe("SeatLifecycleService", () => {
         .toEqual({ intentionally_stopped: 1, stop_attempt: "earlier-attempt" });
     });
 
+    it("keeps an operator's request on a session already exited when the stop fails before any effect, as before: only a pool's own stop (`retryable`) puts it back there", async () => {
+      const stopped = seatFixture("no-effect-exited", "dev.qa");
+      seatFixture("no-effect-exited", "dev.impl");
+      sessionRegistry.updateStatus(stopped.session.id, "exited");
+      vi.spyOn(tmux.adapter, "killSession").mockImplementationOnce(async () =>
+        ({ ok: false, code: "tmux_error", message: "refused before detach", stopPhase: "none" }));
+      const refused = await service.stopSeat({ seatRef: stopped.sessionName, reason: "pause review" });
+      expect(refused).toMatchObject({ ok: false, code: "tmux_probe_failed" });
+      const kept = db.prepare("SELECT status, intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(stopped.session.id) as
+        { status: string; intentionally_stopped: number; stop_attempt: string | null };
+      expect(kept).toMatchObject({ status: "exited", intentionally_stopped: 1 });
+      expect(kept.stop_attempt).not.toBeNull();
+
+      // The registry puts it back on that exited row only when asked to.
+      const prev = { flag: 0, attempt: null };
+      expect(sessionRegistry.revertStopRequest(stopped.session.id, kept.stop_attempt!, prev)).toBe(false);
+      expect(sessionRegistry.revertStopRequest(stopped.session.id, kept.stop_attempt!, prev, { retryable: true })).toBe(true);
+      expect(db.prepare("SELECT intentionally_stopped, stop_attempt FROM sessions WHERE id = ?").get(stopped.session.id))
+        .toEqual({ intentionally_stopped: 0, stop_attempt: null });
+    });
+
     it("keeps the request on an uncertain failure (the stop got past the first effect)", async () => {
       const stopped = seatFixture("uncertain", "dev.qa");
       seatFixture("uncertain", "dev.impl");
@@ -757,10 +873,13 @@ describe("SeatLifecycleService", () => {
     expect(sessionRegistry.getBindingForNode(a.node.id)).not.toBeNull();
   });
 
-  // #2440 records a launched handover's successor as launched from 0.7.9; one handed over earlier keeps origin=claimed.
+  // #2440 records a launched handover's successor as launched from 0.7.9; one handed over earlier keeps origin=claimed
+  // until migration 200 records it as launched at upgrade. Its successor is registered in the handover's own commit.
   function recordHandover(nodeId: string, outcome: string | null) {
     db.prepare("UPDATE nodes SET continuity_outcome = ?, handover_result = 'complete', handover_at = ? WHERE id = ?")
       .run(outcome, "2026-11-01T10:00:00.000Z", nodeId);
+    db.prepare("UPDATE sessions SET created_at = '2026-11-01 10:00:00' WHERE node_id = ?").run(nodeId);
+    db.prepare("UPDATE occupant_tenures SET kind = 'handover', boot_at = '2026-11-01 10:00:00' WHERE node_id = ?").run(nodeId);
   }
 
   it.each(["fresh", "forked", "rebuilt"])("a seat handed over (%s) before 0.7.9 is refused as that case, never pointed at rig unclaim", async (outcome) => {
@@ -778,6 +897,22 @@ describe("SeatLifecycleService", () => {
       expect(result.guidance).not.toContain("rig unclaim");
     }
     expect(tmux.killed).toEqual([]);
+  });
+
+  it("after the upgrade (#4003), a seat handed over before 0.7.9 stops in one step, like any seat OpenRig launched", async () => {
+    const seat = seatFixture("s5-rig", "dev.handed", { origin: "claimed" });
+    recordHandover(seat.node.id, "fresh");
+    db.exec(sessionsEarlierHandoverOriginSchema.sql);
+    const result = await service.stopSeat({ seatRef: seat.sessionName, reason: "idle seat" });
+    expect(result).toMatchObject({ ok: true });
+    expect(tmux.killed).toEqual([seat.sessionName]);
+    // A session adopted after a launched handover is not its successor, and keeps the adopted routes.
+    const later = seatFixture("s5-rig", "dev.later", { origin: "claimed" });
+    db.prepare("UPDATE nodes SET continuity_outcome = 'fresh', handover_result = 'complete', handover_at = ? WHERE id = ?")
+      .run("2026-11-01T10:00:00.000Z", later.node.id);
+    db.exec(sessionsEarlierHandoverOriginSchema.sql);
+    expect(await service.stopSeat({ seatRef: later.sessionName, reason: "x" }))
+      .toMatchObject({ ok: false, code: "claimed_session", guidance: expect.stringContaining("rig unclaim") });
   });
 
   it("an adopted seat with no handover, or a discovered one, still points at rig unclaim", async () => {

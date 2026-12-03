@@ -19,7 +19,7 @@ export interface HumanQuestion {
 export interface TypedHumanReply {
   kind: "typed-reply";
   text: string;
-  placement: "first-unanswered";
+  placement: "first-unanswered" | "explicit";
   /** Other question slots still empty immediately after this reply's placement. */
   unansweredCount: number;
 }
@@ -29,7 +29,8 @@ export type HumanAnswers = Record<string, string | TypedHumanReply>;
 
 /** The outcome of recording one clicked answer (QueueRepository.recordHumanAnswer). */
 export type RecordHumanAnswerResult =
-  | { status: "recorded"; answers: HumanAnswers; complete: boolean; questions: HumanQuestion[] }
+  /** questionId: the question this answer went under (typed words with no question named take the first unanswered one). */
+  | { status: "recorded"; answers: HumanAnswers; complete: boolean; questions: HumanQuestion[]; questionId?: string }
   /** answerOnRecord: the decision is no longer pending, and this asked human's clicked answer is the one it holds.
    *  decidedForThem: it was decided on this asked human's behalf, inside their mode's decision room.
    *  answeredBy: another person's committed answer is the ask's answer; nothing of this person's was recorded. */
@@ -92,6 +93,7 @@ function ownAnswer(answers: HumanAnswers, questionId: string): string | TypedHum
 }
 
 export function describeTypedReplyPlacement(question: HumanQuestion, reply: TypedHumanReply): string {
+  if (reply.placement === "explicit") return `Typed reply to ${JSON.stringify(question.question)}`;
   return `Whole typed reply, automatically placed under first unanswered question ${JSON.stringify(question.question)}; ${reply.unansweredCount} question${reply.unansweredCount === 1 ? "" : "s"} left unanswered`;
 }
 

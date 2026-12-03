@@ -283,6 +283,13 @@ interface HostInfraCheckResult {
 // --- Service ---
 
 const DAEMON_HEALTHY_PATTERN = /^Daemon running\b/m;
+/** A seat attached from an outside program (rig attach) counts as it did while its record read running: restore leaves it
+ *  attached, so a routine poll, the startup-context check and the recovery count have nothing to bring back for it. The
+ *  seat's own readiness line still says restore leaves it as it is. */
+function runningOrAttached(node: Pick<NodeInventoryEntry, "sessionStatus">): boolean {
+  return node.sessionStatus === "running" || node.sessionStatus === "attached";
+}
+
 export class RestoreCheckService {
   private deps: RestoreCheckDeps;
 
@@ -373,7 +380,7 @@ export class RestoreCheckService {
       let notRestored: ReadonlySet<string> | undefined;
       let restoreRoster: Set<string> | null | undefined;
       const allReady = nodes.length > 0 && nodes.every((node) =>
-        Boolean(node.canonicalSessionName) && node.sessionStatus === "running" && node.startupStatus === "ready"
+        Boolean(node.canonicalSessionName) && runningOrAttached(node) && node.startupStatus === "ready"
       );
       if (!opts.recoveryOnly || !allReady) {
         const preconditions = this.checkRestorePreconditions(rig, nodes);
@@ -485,8 +492,11 @@ export class RestoreCheckService {
       const input = this.deps.getRestoreInputs(rig.rigId);
       if ("unavailable" in input) throw new Error(input.unavailable);
       if ("currentStateRehydrate" in input) {
-        const { ok, blockers } = input.currentStateRehydrate;
+        const { ok, blockers, awaitingDecision, noSeatStarts } = input.currentStateRehydrate;
         const recorded = this.deps.getMaterializedRoster?.(rig.rigId) ?? null;
+        const waiting = !awaitingDecision?.length ? ""
+          : noSeatStarts ? ` It would start no seat; every seat would wait for a decision: ${awaitingDecision.join("; ")}.`
+          : ` It would not start every seat: ${awaitingDecision.join("; ")}.`;
         return {
           snapshot: null,
           ...(input.notRestoredNodeIds ? { notRestored: new Set(input.notRestoredNodeIds) } : {}),
@@ -495,7 +505,7 @@ export class RestoreCheckService {
             check,
             status: ok ? "yellow" : "red",
             evidence: ok
-              ? `${input.reason}; restore inputs not inspected. Current-state rehydrate is eligible to attempt: ordinary rig up would capture current state. This does not validate that future snapshot or prove native continuity.`
+              ? `${input.reason}; restore inputs not inspected. Current-state rehydrate is eligible to attempt: ordinary rig up would capture current state. This does not validate that future snapshot or prove native continuity.${waiting}`
               : `${input.reason}; current-state rehydrate is not eligible: ${blockers.join("; ")}`,
             remediation: "Inspect the rig's persisted state before choosing manual recovery",
             remediationSafe: true,
@@ -506,6 +516,7 @@ export class RestoreCheckService {
         fsOps: { exists: this.deps.exists },
         servicesRecord: input.servicesRecord,
         currentRuntimes: Object.fromEntries(inventory.map((current) => [current.logicalId, current.runtime])),
+        currentRestorePolicies: Object.fromEntries(inventory.map(current => [current.logicalId, current.restorePolicy])),
         currentCodexProfiles: Object.fromEntries(inventory.filter((current) => current.codexConfigProfile !== undefined)
           .map((current) => [current.logicalId, current.codexConfigProfile!])),
         // the shared-conversation report names the seats a restore would resume by their current record, as it names
@@ -1037,7 +1048,7 @@ export class RestoreCheckService {
     { check: CheckEntry } | { unknownChecks: CheckEntry[] } {
     const session = node.canonicalSessionName ?? node.logicalId;
     const check = `seat.${session}.startup-context`;
-    const runningReady = node.sessionStatus === "running" && node.startupStatus === "ready";
+    const runningReady = runningOrAttached(node) && node.startupStatus === "ready";
 
     if (!node.nodeId) {
       return {
@@ -1230,8 +1241,8 @@ export class RestoreCheckService {
       };
     }
 
-    // Current Claude activity hooks are selected as a runtime resource and
-    // delivered by ClaudeCodeAdapter: settings in the seat CWD, relay in instance state.
+    // Current Claude activity hooks are selected as a runtime resource. Managed
+    // launches compose them in session settings, with the relay in instance state.
     // Do not require the retired internal control-plane shell hooks on public installs.
     const startup = node.nodeId ? this.deps.getStartupContext(node.nodeId) : null;
     if (startup?.status === "ok" && !startup.projectionEntries.some((entry) => (
@@ -1259,12 +1270,19 @@ export class RestoreCheckService {
           remediationSafe: false,
         };
       }
-      if (!this.deps.exists(relayPath) || !this.deps.exists(settingsPath)) {
+      if (!this.deps.exists(relayPath)) {
         return {
           check: `seat.${session}.hooks`, status: "yellow",
-          evidence: `Claude activity hook delivery is incomplete: expected relay ${relayPath} and settings ${settingsPath}`,
-          remediation: "Relaunch the seat to project its selected Claude activity hooks",
+          evidence: `Claude activity hooks are selected, but the relay is unavailable at ${relayPath}`,
+          remediation: "Relaunch the seat to stage its selected Claude activity relay",
           remediationSafe: false,
+        };
+      }
+      if (!this.deps.exists(settingsPath)) {
+        return {
+          check: `seat.${session}.hooks`, status: "yellow",
+          evidence: "Claude activity hooks are selected for launch and the relay is present. This check has no project-local settings to inspect and has not verified native hook execution.",
+          remediation: "",
         };
       }
       let settings: unknown;
@@ -1297,8 +1315,8 @@ export class RestoreCheckService {
       }
       return {
         check: `seat.${session}.hooks`, status: "yellow",
-        evidence: `Claude activity-hook settings at ${settingsPath} are missing relay entries for: ${missingEvents.join(", ")}`,
-        remediation: "Relaunch the seat to project its selected Claude activity hooks",
+        evidence: `No usable project-local relay entry in ${settingsPath} for ${missingEvents.join(", ")}. This check cannot verify hooks supplied in launch settings.`,
+        remediation: "",
         remediationSafe: false,
       };
     }
@@ -1818,7 +1836,7 @@ export class RestoreCheckService {
       const nodeChecks = input.checks.filter((check) => check.check.startsWith(`seat.${session}.`));
       const hasBlocking = nodeChecks.some((check) => check.status === "red");
       const hasCaveat = nodeChecks.some((check) => check.status === "yellow");
-      const runningReady = Boolean(node.canonicalSessionName) && node.sessionStatus === "running" && node.startupStatus === "ready";
+      const runningReady = Boolean(node.canonicalSessionName) && runningOrAttached(node) && node.startupStatus === "ready";
       if (runningReady) runningReadyNodes += 1;
       if (hasBlocking) blockedNodes += 1;
       else if (hasCaveat) caveatNodes += 1;

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { demoSnapshot } from "../src/demo-data.js";
 import { parseCommand } from "../src/grammar.js";
-import { healthDetailLines, healthListLines, healthSummaryLine } from "../src/health/health-model.js";
+import { healthDetailLines, healthListLines, healthRecordsForScope, healthSummaryLine } from "../src/health/health-model.js";
 import { resolveEscapeAction } from "../src/input.js";
 import { renderScreen } from "../src/render.js";
 import { createViewState } from "../src/state.js";
@@ -70,6 +70,18 @@ afterEach(() => {
 });
 
 describe("fleet/system health TUI", () => {
+  it("orders findings of equal priority by observation time, with undated findings last", () => {
+    const snap = healthSnapshot();
+    const base = { ...snap.health!.records[0]!, status: "indeterminate" as const };
+    snap.health!.records = [
+      { ...base, id: "c-earlier", lastObservedAt: "2026-09-04T12:00:00Z" },
+      { ...base, id: "b-unknown", lastObservedAt: null },
+      { ...base, id: "z-latest", lastObservedAt: "2026-09-05T12:00:00Z" },
+    ];
+    expect(healthRecordsForScope(snap, { kind: "instance", local: true }).map(row => row.id))
+      .toEqual(["z-latest", "c-earlier", "b-unknown"]);
+  });
+
   it.each([129, 89, 58])("makes active severity, type counts, and indeterminate totals self-defining at content width %i", (width) => {
     const snap = healthSnapshot();
     snap.health!.records.push(record({

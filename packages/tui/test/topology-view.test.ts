@@ -248,6 +248,13 @@ describe("box opacity is a CLASS invariant, not a draw-order artifact (pm kickba
     };
   }
 
+  it("keeps a delegating root ahead of its collaborators in the pod", async () => {
+    const { layoutGraph } = await import("../src/topology/layout.js");
+    const graph = crossingGraph();
+    graph.edges.push({ id: "e4", source: "nC", target: "nA", label: "collaborates_with" });
+    expect(layoutGraph(graph, 140).placed.map(({ node }) => node.id)).toEqual(["nA", "nB", "nC"]);
+  });
+
   it("an edge corridor crossing an intermediate box never paints inside it — hatchet AND braille", async () => {
     const { renderGraphStyle } = await import("../src/topology/render-graph.js");
     for (const style of ["hatchet", "braille", "braille-fallback"] as const) {
@@ -301,6 +308,19 @@ describe("Phase-3 live-glyph honesty (the states the fleet GENUINELY serves)", (
     // No activity word served: the screen fallback remains.
     expect(seat(null, false)).toMatchObject({ glyph: "●", token: "actIdle" });
     expect(seat(undefined, null)).toMatchObject({ glyph: "●", token: "actIdle" });
+  });
+
+  it("reads the served activity decision before the older activity word: its display, and needs-input by count", async () => {
+    const { statusGlyph } = await import("../src/topology/glyphs.js");
+    const seat = (display: string, count = 0) => statusGlyph({
+      logicalId: "dev.impl", podNamespace: "dev", runtime: "synth", model: null, status: "running", nodeKind: "agent",
+      startupStatus: "ready", contextUsedPercentage: null, agentActivity: { state: "idle" }, terminalActive: true,
+      activityState: { display, needsInput: { count } },
+    });
+    expect(seat("working")).toMatchObject({ glyph: "●", token: "actActive" });
+    expect(seat("idle")).toMatchObject({ glyph: "●", token: "actIdle" });
+    expect(seat("unknown")).toMatchObject({ glyph: "○", token: "actDetached" });
+    expect(seat("needs-input", 1)).toMatchObject({ glyph: "◐", token: "actAttention" });
   });
 });
 

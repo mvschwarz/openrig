@@ -6,12 +6,12 @@ import { SessionRegistry, sessionCommunityHarnessSelect, sessionCommunityRunnerS
 import { COMMUNITY_HARNESS_RUNG_INVENTORY, COMMUNITY_RUNNER_RUNG_INVENTORY, runtimeRungInventory } from "../src/domain/activity-taxonomy.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { StartupOrchestrator, getLatestStartupFailedEvent, isRecoverableStartupFailure, type StartupInput, type StartupResult } from "../src/domain/startup-orchestrator.js";
+import { StartupOrchestrator, COMMUNITY_FIRST_INPUT_BUDGET_BYTES, getLatestStartupFailedEvent, isRecoverableStartupFailure, type StartupInput, type StartupResult } from "../src/domain/startup-orchestrator.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
-import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile, ProjectionResult, StartupDeliveryResult, ReadinessResult } from "../src/domain/runtime-adapter.js";
+import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile, ProjectionResult, StartupDeliveryResult, ReadinessResult, PreparedInput } from "../src/domain/runtime-adapter.js";
 import { resolveConcreteHint } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan } from "../src/domain/projection-planner.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -169,6 +169,40 @@ describe("StartupOrchestrator", () => {
     };
   }
 
+  it("uses snapshot actions rather than newer live overrides on fresh-primed restore", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "snapshot text" });
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "newer text" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { snapshotStartupActions: true, startupActions: [old] }));
+    expect(result.ok).toBe(true);
+    const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
+    expect(sent).toContain("snapshot text");
+    expect(sent).not.toContain("newer text");
+  });
+
+  it("allows an empty replay plan even when a live override exists", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "original" });
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "new" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [] }));
+    expect(result.ok).toBe(true);
+    expect(result.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("stale")]));
+  });
+
+  it("starts with source text when an override overlaps resolved actions", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "original" });
+    const other = { ...old, value: "replacement" };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: other.value }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [old, other] }));
+    expect(result.ok).toBe(true);
+    expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("stale") ]));
+    expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(expect.arrayContaining(["original", "replacement"]));
+  });
+
   it.each([false, true])("revokes its exact run grant on later readiness failure, replacement=%s", async replace => {
     const seed = seedSession();
     db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(seed.nodeId);
@@ -201,6 +235,151 @@ describe("StartupOrchestrator", () => {
       binding: { ...makeBinding(), nodeId: seed.nodeId, tmuxPane: "%1" } }));
     expect(result.startupStatus).toBe("attention_required");
     expect(grants.get(grant.grantId)?.revokedAt).not.toBeNull();
+  });
+
+  describe("OMP native input acknowledgement", () => {
+    const sources = ["initial_identity", "restore_preload", "post_launch_file", "after_files", "after_ready"] as const;
+
+    function ompStartup(source: typeof sources[number], prepareInput?: RuntimeAdapter["prepareInput"]) {
+      const seed = seedSession();
+      db.prepare("UPDATE nodes SET runtime = 'omp-tui' WHERE id = ?").run(seed.nodeId);
+      const file = (name: string, required = true): ResolvedStartupFile => ({
+        path: name, absolutePath: `/tmp/${name}`, ownerRoot: "/tmp", deliveryHint: "send_text", required,
+        appliesOn: ["fresh_start", "restore"],
+      });
+      // Model the adapter's required/optional handling: a failed optional file is swallowed and the
+      // adapter tries the next file. The orchestrator must still hold every later native input.
+      const deliverStartup: RuntimeAdapter["deliverStartup"] = vi.fn(async (files, _binding, send) => {
+        const result: StartupDeliveryResult = { delivered: 0, failed: [] };
+        for (const entry of files) {
+          try { await send!(`file:${entry.path}`); result.delivered++; }
+          catch (error) { if (entry.required) result.failed.push({ path: entry.path, error: String(error) }); }
+        }
+        return result;
+      });
+      const adapter = mockAdapter({ runtime: "omp-tui", prepareInput, deliverStartup,
+        launchHarness: vi.fn(async () => ({ ok: true })) });
+      const first = makeAction({ type: "send_text", value: "first action", phase: source === "after_files" ? "after_files" : "after_ready" });
+      const later = makeAction({ value: "/later action", phase: source === "after_ready" ? "after_ready" : "after_files", idempotent: false });
+      const input = makeInput(seed, {
+        adapter,
+        ...(source === "restore_preload" ? { isRestore: true, resumeToken: "/tmp/saved.jsonl", resumeType: "omp_session" } : {}),
+        resolvedStartupFiles: source === "post_launch_file" ? [file("optional.md", false), file("required.md")]
+          : source === "initial_identity" || source === "restore_preload" ? [file("role.md"), file("extra.md")] : [],
+        startupActions: [
+          ...(source === "initial_identity" ? [makeIdentityAction()] : source === "post_launch_file" ? [] : [first]),
+          later, makeAction({ value: "/last action" }),
+        ],
+      });
+      return { seed, input, adapter };
+    }
+
+    it.each(sources)("waits for the %s receipt before Enter and follows with later input only after it arrives", async source => {
+      const calls: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const waits: Array<ReturnType<typeof vi.fn>> = [];
+      const cancels: Array<ReturnType<typeof vi.fn>> = [];
+      const prepareInput = vi.fn((_session: string, _text: string): PreparedInput => {
+        calls.push("prepare");
+        const first = waits.length === 0;
+        const wait = vi.fn(async () => {
+          calls.push("receive");
+          if (first) {
+            await gate;
+            return "OMP normalized tabs or line endings in the staged text.";
+          }
+        });
+        const cancel = vi.fn();
+        waits.push(wait); cancels.push(cancel);
+        return Object.assign(wait, { cancel });
+      });
+      vi.mocked(tmux.sendText).mockImplementation(async () => { calls.push("paste"); return { ok: true }; });
+      vi.mocked(tmux.sendKeys).mockImplementation(async () => { calls.push("enter"); return { ok: true }; });
+      const { input } = ompStartup(source, prepareInput);
+      const pending = createOrchestrator({ readFile: file => `read:${file}` }).startNode(input);
+      await vi.waitFor(() => expect(waits[0]).toHaveBeenCalledOnce());
+      expect(calls).toEqual(["prepare", "paste", "receive"]);
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      release();
+      expect(await pending).toMatchObject({ ok: true, startupStatus: "ready", warnings: expect.arrayContaining([expect.stringContaining("normalized")]) });
+      expect(calls.slice(0, 4)).toEqual(["prepare", "paste", "receive", "enter"]);
+      expect(prepareInput.mock.calls).toEqual(vi.mocked(tmux.sendText).mock.calls);
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(prepareInput.mock.calls.length);
+      for (const cancel of cancels) expect(cancel).toHaveBeenCalledOnce();
+    });
+
+    it.each(sources)("leaves an uncertain %s visible for attention without submitting or replaying later work", async source => {
+      const cancel = vi.fn();
+      const receipt = Object.assign(vi.fn(async () => { throw new Error("native receipt timed out"); }), { cancel });
+      const { input, seed } = ompStartup(source, vi.fn(() => receipt));
+      const orchestrator = createOrchestrator({ readFile: file => `read:${file}` });
+      const result = await orchestrator.startNode(input);
+      expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      if (!result.ok) expect(result.errors.join(" ")).toContain("native receipt timed out");
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(orchestrator.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+      expect(sessionRegistry.getSessionsForRig(seed.rigId).find(session => session.id === seed.sessionId)?.startupStatus).toBe("attention_required");
+    });
+
+    it.each(["paste-result", "paste-throw", "enter-result", "enter-throw"] as const)("holds later actions after an uncertain %s failure", async failure => {
+      const cancel = vi.fn();
+      const receipt = Object.assign(vi.fn(async () => {}), { cancel });
+      if (failure === "paste-result") vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: false, code: "tmux_error", message: "partial paste" });
+      if (failure === "paste-throw") vi.mocked(tmux.sendText).mockRejectedValueOnce(new Error("partial paste"));
+      if (failure === "enter-result") vi.mocked(tmux.sendKeys).mockResolvedValueOnce({ ok: false, code: "tmux_error", message: "partial submit" });
+      if (failure === "enter-throw") vi.mocked(tmux.sendKeys).mockRejectedValueOnce(new Error("partial submit"));
+      const { input, seed } = ompStartup("after_files", vi.fn(() => receipt));
+      const orchestrator = createOrchestrator();
+      const result = await orchestrator.startNode(input);
+      expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(failure.startsWith("enter") ? 1 : 0);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(orchestrator.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+    });
+
+    it("does not paste when the OMP adapter has no acknowledgement capability", async () => {
+      const { input } = ompStartup("after_ready");
+      expect(await createOrchestrator().startNode(input)).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("settles the native held-message receipt before marking startup ready (acknowledged=%s)", async acknowledged => {
+      const cancel = vi.fn();
+      const received = Object.assign(vi.fn(async () => { if (!acknowledged) throw new Error("notice receipt timed out"); }), { cancel });
+      const prepareInput = vi.fn(() => received);
+      const { input, seed } = ompStartup("after_ready", prepareInput);
+      cancel.mockImplementation(() => sessionRegistry.getSessionsForRig(seed.rigId)[0]?.startupStatus);
+      input.startupActions = [];
+      db.exec(outboxEntriesSchema.sql); db.exec(seatDeliveryGuardSchema.sql);
+      const outbox = new OutboxHandler(db);
+      outbox.retain({ outboxId: "held-omp-startup", senderSession: "planner@test-rig", destinationSession: "r01-impl", body: "Do not replay this work" },
+        { nodeId: seed.nodeId, session: "r01-impl", occupant: null, pane: null });
+      const heldBefore = outbox.getById("held-omp-startup");
+      const result = await createOrchestrator().startNode(input);
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready", warnings: expect.arrayContaining([expect.stringContaining("1 held message")]) });
+      expect(prepareInput).toHaveBeenCalledWith("r01-impl", expect.stringContaining("1 held message"));
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(acknowledged ? 1 : 0);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(cancel).toHaveReturnedWith("pending");
+      if (!acknowledged) expect(result.warnings).toContainEqual(expect.stringContaining("Held-message notice submission unconfirmed: notice receipt timed out"));
+      expect(outbox.getById("held-omp-startup")).toEqual(heldBefore);
+    });
+
+    it.each([true, false])("treats an empty OMP plan as preserved context only during contained replay (preserve=%s)", async preserveStartupContext => {
+      const { input, adapter } = ompStartup("after_ready");
+      input.startupActions = [];
+      input.preserveStartupContext = preserveStartupContext;
+      if (preserveStartupContext) { input.isRestore = true; input.resumeToken = "/tmp/saved.jsonl"; input.resumeType = "omp_session"; }
+      expect(await createOrchestrator().startNode(input)).toMatchObject({ ok: true, startupStatus: "ready" });
+      expect(adapter.project).toHaveBeenCalledTimes(preserveStartupContext ? 0 : 1);
+    });
   });
 
   it("community contract: launch surfaces undelivered startup files without placing or pasting them", async () => {
@@ -1064,6 +1243,20 @@ describe("StartupOrchestrator", () => {
     expect(orch.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
   });
 
+  it.each([
+    ["alone", undefined],
+    ["beside this start's other notes", ["AGENTS.md is untracked"]],
+  ] as const)("keeps the launch notes of a launch kept for attention, such as rules not applied (%s)", async (_case, projected) => {
+    const seed = seedSession(); const orch = createOrchestrator();
+    const adapter = mockAdapter({
+      ...(projected ? { project: vi.fn(async () => ({ projected: ["core"], skipped: [], failed: [], warnings: [...projected] })) } : {}),
+      launchHarness: vi.fn(async () => ({ ok: false, recovery: "attention_required", error: "Hook review", warnings: ["the seat's recorded Claude rules were not applied to this relaunch"] })),
+    });
+    const result = await orch.startNode(makeInput(seed, { adapter }));
+    expect(result.startupStatus).toBe("attention_required");
+    expect(result.warnings).toEqual([...(projected ?? []), expect.stringMatching(/: the seat's recorded Claude rules were not applied to this relaunch$/)]);
+  });
+
   it("records a role binding before launch succeeds and preserves it on exact resume", async () => {
     const seed = seedSession();
     const orch = createOrchestrator();
@@ -1894,9 +2087,12 @@ describe("StartupOrchestrator", () => {
         launchResultRoot: () => nodePath.join(dir, "state", "launch-results"),
         tmux: { hasSession: async () => true, getPaneCommand: async () => "node", sendShellCommand: shell } });
       const delivery = vi.spyOn(adapter, "deliverStartup");
-      const files: ResolvedStartupFile[] = ["first", "second"].map(name => ({ path: `${name}.md`, absolutePath: `/${name}.md`,
-        ownerRoot: "/", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }));
-      const orchestrator = createOrchestrator({ readFile: path => path === "/first.md" ? "first role\n'quoted' $literal\n" : "second role" });
+      // second.txt has no explicit hint (auto resolves to send_text); empty.md reads empty and stays out of the folded input.
+      const files: ResolvedStartupFile[] = [["first.md", "send_text"], ["second.txt", "auto"], ["empty.md", "send_text"]].map(([name, deliveryHint]) => ({
+        path: name!, absolutePath: `/${name}`, ownerRoot: "/", deliveryHint: deliveryHint as ResolvedStartupFile["deliveryHint"],
+        required: true, appliesOn: ["fresh_start"] }));
+      const contents: Record<string, string> = { "/first.md": "first role\n'quoted' $literal\n", "/second.txt": "second role", "/empty.md": "" };
+      const orchestrator = createOrchestrator({ readFile: path => contents[path] ?? "" });
       const result = await orchestrator.startNode(makeInput(seed, { adapter, includeDurableObligations: true, resolvedStartupFiles: files,
           startupActions: [makeAction({ type: "startup_proof", value: "authenticated" }), makeIdentityAction(), makeAction({ value: "later action" })] }));
       expect(result.ok).toBe(!assisted && !uncertain);
@@ -1905,18 +2101,114 @@ describe("StartupOrchestrator", () => {
       const first = firstInput ? content : typed[0];
       expect(first).toContain("OpenRig-generated identity context");
       expect(first).toContain("first role\n'quoted' $literal\n");
+      // A launch-time first input carries every send_text file in order; other routes fold only the first.
+      if (firstInput) expect(first!.indexOf("first role")).toBeLessThan(first!.indexOf("second role"));
+      expect(first!.includes("second role")).toBe(firstInput);
       expect(first).toContain("read durable obligations with rig queue list");
       expect(first).toContain("startup orientation challenge");
       expect(typed).toHaveLength(uncertain ? 0 : firstInput ? 1 : 2);
       if (!uncertain) {
         expect(typed.at(-1)).toBe("later action");
-        expect(delivery.mock.calls.flatMap(([files]) => files.map(file => file.path))).toEqual(["second.md"]);
+        expect(delivery.mock.calls.flatMap(([files]) => files.map(file => file.path))).toEqual(firstInput ? ["empty.md"] : ["second.txt", "empty.md"]);
       }
       const records = db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_first_input_passed'").all(seed.nodeId) as { payload: string }[];
       expect(records).toHaveLength(firstInput ? 1 : 0);
       if (firstInput) expect(JSON.parse(records[0]!.payload)).toMatchObject({ path, submission: "unconfirmed" });
       else expect(path).toBeUndefined();
     } finally { nodeFs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  // #3562: the launch-time first input folds every send_text file, so it stops at a size budget an argument-based launcher
+  // can take (Linux refuses one exec argument of 128 KiB). A file that doesn't fit is left out whole, with the files after it.
+  describe("a community harness's launch-time first input stays within its size budget", () => {
+    type Composed = { prompt: string; remainingFiles: ResolvedStartupFile[]; overBudget?: ResolvedStartupFile[] };
+    const bytes = (text: string) => Buffer.byteLength(text, "utf8");
+    const BUDGET = 100 * 1024;
+    const compose = (files: [string, string][], opts: { challenge?: string; foldAll?: boolean } = {}): Composed => {
+      const contents = Object.fromEntries(files.map(([name, text]) => [`/${name}`, text]));
+      const orchestrator = createOrchestrator({ readFile: (path: string) => contents[path] ?? "" });
+      const resolved: ResolvedStartupFile[] = files.map(([name]) => ({ path: name, absolutePath: `/${name}`, ownerRoot: "/",
+        deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }));
+      return (orchestrator as never as { composeInitialSessionPrompt: (...args: unknown[]) => Composed }).composeInitialSessionPrompt(
+        { binding: { tmuxSession: "dev-impl@my-rig" }, isRestore: false }, makeIdentityAction(), resolved,
+        opts.challenge ?? "startup orientation challenge", true, { foldAllSendText: opts.foldAll ?? true });
+    };
+    // Everything in the input but one file's own text: the identity block, its blank line, the obligations and challenge.
+    const room = (challenge?: string) => BUDGET - (bytes(compose([["probe.md", "x"]], { challenge }).prompt) - 1);
+
+    it("is 100 KiB of UTF-8", () => {
+      expect(COMMUNITY_FIRST_INPUT_BUDGET_BYTES).toBe(BUDGET);
+    });
+
+    it("folds a file that brings the input to exactly the budget, and leaves one a byte larger out whole, with the files after it", () => {
+      const exact = compose([["a.md", "a".repeat(room())], ["b.md", "b"]]);
+      expect(bytes(exact.prompt)).toBe(BUDGET);
+      expect(exact.prompt).toContain("a".repeat(room()));
+      expect(exact.remainingFiles.map(file => file.path)).toEqual(["b.md"]);
+      expect(exact.overBudget?.map(file => file.path)).toEqual(["b.md"]);
+
+      const over = compose([["a.md", "a".repeat(room() + 1)], ["b.md", "b"]]);
+      expect(over.prompt).not.toContain("aaaa");
+      expect(over.prompt).toContain("OpenRig-generated identity context");
+      expect(over.remainingFiles.map(file => file.path)).toEqual(["a.md", "b.md"]);
+      expect(over.overBudget?.map(file => file.path)).toEqual(["a.md", "b.md"]);
+      expect(bytes(over.prompt)).toBeLessThanOrEqual(BUDGET);
+    });
+
+    it("counts UTF-8 bytes, not characters", () => {
+      const text = "é".repeat(Math.floor(room() / 2)) + (room() % 2 ? "a" : "");
+      expect(bytes(text)).toBe(room());
+      expect(compose([["u.md", text]]).overBudget).toBeUndefined();
+      expect(compose([["u.md", `${text}é`]]).overBudget?.map(file => file.path)).toEqual(["u.md"]);
+      expect(`${text}é`.length).toBeLessThan(BUDGET);
+    });
+
+    it("counts the obligations and the challenge that follow the files", () => {
+      const file: [string, string] = ["a.md", "a".repeat(room())];
+      expect(compose([file]).overBudget).toBeUndefined();
+      expect(compose([file], { challenge: "startup orientation challenge, one byte longer" }).overBudget?.map(f => f.path)).toEqual(["a.md"]);
+    });
+
+    it("leaves the typed first-file route unchanged: it has no argument to fit", () => {
+      const typed = compose([["big.md", "a".repeat(BUDGET + 1)], ["b.md", "b"]], { foldAll: false });
+      expect(typed.prompt).toContain("a".repeat(BUDGET + 1));
+      expect(typed.overBudget).toBeUndefined();
+      expect(typed.remainingFiles.map(file => file.path)).toEqual(["b.md"]);
+    });
+
+    it("at launch, folds files in order until one doesn't fit, warns which didn't, and hands those to the not-delivered path", async () => {
+      const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "first-input-budget-"));
+      try {
+        nodeFs.writeFileSync(nodePath.join(dir, "synth.yaml"),
+          "format: 1\nname: synth\ncommand: synth\nmaintainer: Example\nnames_conversation: true\nfirst_input: true\nstartup_assisted: false\n");
+        const seed = seedSession();
+        db.prepare("UPDATE nodes SET runtime='synth' WHERE id=?").run(seed.nodeId);
+        let content: string | undefined;
+        const shell = vi.fn(async (_session: string, command: string, beforeInput?: () => void) => {
+          beforeInput?.();
+          const path = /OPENRIG_FIRST_INPUT='([^']+)'/.exec(command)?.[1];
+          if (path) content = nodeFs.readFileSync(path, "utf8");
+          return { ok: true as const };
+        });
+        const adapter = new CommunityHarnessRuntimeAdapter("synth", { presetsDir: () => dir,
+          launchResultRoot: () => nodePath.join(dir, "state", "launch-results"),
+          tmux: { hasSession: async () => true, getPaneCommand: async () => "node", sendShellCommand: shell } });
+        const delivery = vi.spyOn(adapter, "deliverStartup");
+        const texts: Record<string, string> = { "/one.md": "1".repeat(60 * 1024), "/two.md": "2".repeat(60 * 1024), "/three.md": "three" };
+        const files: ResolvedStartupFile[] = ["one.md", "two.md", "three.md"].map(name => ({ path: name, absolutePath: `/${name}`,
+          ownerRoot: "/", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }));
+        const orchestrator = createOrchestrator({ readFile: path => texts[path] ?? "" });
+        const result = await orchestrator.startNode(makeInput(seed, { adapter, includeDurableObligations: true, resolvedStartupFiles: files,
+          startupActions: [makeAction({ type: "startup_proof", value: "authenticated" }), makeIdentityAction()] }));
+        expect(result.ok).toBe(true);
+        expect(content).toContain(texts["/one.md"]);
+        expect(content).not.toContain("22222");
+        expect(content).not.toContain("three");
+        expect(bytes(content!)).toBeLessThanOrEqual(BUDGET);
+        expect(delivery.mock.calls.flatMap(([left]) => left.map(file => file.path))).toEqual(["two.md", "three.md"]);
+        expect((result.warnings ?? []).join(" ")).toContain("two.md, three.md didn't fit");
+      } finally { nodeFs.rmSync(dir, { recursive: true, force: true }); }
+    });
   });
 
   it.each([
@@ -2624,7 +2916,9 @@ describe("StartupOrchestrator", () => {
     }
   });
 
-  it.each(["available", "error", "timeout"] as const)("persists the real Claude launch probe on startup_failed with geometry=%s (#1480)", async geometry => {
+  // A resume whose conversation came back to Claude's login refusal waits for its person to sign in: attention_required with
+  // the sign-in step, never "Harness launch failed", and the real probe still persisted.
+  it.each(["available", "error", "timeout"] as const)("persists the real Claude launch probe on startup_failed with geometry=%s (#1480), the resume waiting for sign-in", async geometry => {
     const missingGeometry = geometry !== "available";
     const seed = seedSession();
     const content = "❯ fixture-private-startup-prompt\n● Login expired · Please run /login\n\n❯";
@@ -2649,9 +2943,11 @@ describe("StartupOrchestrator", () => {
       status: "failed", code: "login_required", loginRefusal: { message: "Login expired · Please run /login", row: "response" },
       capture: { lines: 4, bytes: Buffer.byteLength(content), sha256: createHash("sha256").update(content).digest("hex"), columns: missingGeometry ? null : 100, rows: missingGeometry ? null : 30 },
     };
-    expect(result).toMatchObject({ ok: false, startupStatus: "failed",
-      errors: ["Harness launch failed: Claude resume failed: timed out waiting for Claude to become active"], probe });
-    expect(sessionRegistry.getSessionsForRig(seed.rigId).find(s => s.id === seed.sessionId)?.startupStatus).toBe("failed");
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required", evidence: "● Login expired · Please run /login",
+      errors: ["Harness launch requires attention: The resumed Claude conversation's latest reply is Claude's login refusal "
+        + "(\"Login expired · Please run /login\"). If this seat isn't signed in, open its terminal and run /login there. The conversation "
+        + "was kept, and nothing was typed into it."], probe });
+    expect(sessionRegistry.getSessionsForRig(seed.rigId).find(s => s.id === seed.sessionId)?.startupStatus).toBe("attention_required");
     const events = db.prepare("SELECT payload FROM events WHERE type = 'node.startup_failed'").all() as { payload: string }[];
     expect(events).toHaveLength(1);
     expect(JSON.parse(events[0]!.payload)).toMatchObject({ rigId: seed.rigId, nodeId: seed.nodeId, sessionId: seed.sessionId,

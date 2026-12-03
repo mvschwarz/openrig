@@ -1,6 +1,7 @@
 import { FRESHNESS_THRESHOLD_MS } from "./context-usage-store.js";
 import { ActivityGrantStore, type ActivityGrant } from "./activity-grants.js";
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
+import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { validateSessionFileFormat } from "./resume-token-validation.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { AGENT_RUNNER_HOSTED_PI_RPC, SessionRegistry, physicalSessionName, recordedRunner, sessionCommunityRunnerSelect } from "./session-registry.js";
@@ -729,7 +730,7 @@ export class AgentActivityStore {
     if (!row) return null;
     // OMP identity is node-scoped so a reused session name on another node can
     // never receive this seat's resume token. Other runtimes keep main's lookup.
-    const sessionRow = (row.runtime === "omp"
+    const sessionRow = ((row.runtime === "omp" || row.runtime === "omp-tui")
       ? this.db.prepare("SELECT id FROM sessions WHERE session_name = ? AND node_id = ? ORDER BY id DESC LIMIT 1").get(row.session_name, row.node_id)
       : this.db.prepare("SELECT id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1").get(row.session_name)) as { id: string } | undefined;
     if (!sessionRow) return null;
@@ -763,6 +764,22 @@ export class AgentActivityStore {
   }
 }
 
+/** Whether this occupant's runtime hooks have already reported, read from the node's retained activity. Only a hook
+ *  stamped with a generation `fromThisOccupant` accepts counts: an unstamped one can't be told from a previous
+ *  occupant's. The source-ordering window doesn't apply: later historical hooks must not hide this occupant's report. */
+export function occupantRuntimeHookRecorded(db: Database.Database, nodeId: string, fromThisOccupant: (generation: string) => boolean): boolean {
+  // SQLite streams DISTINCT generations in seq order through the existing node/type/seq index, so a match can stop early.
+  const rows = db.prepare(`SELECT DISTINCT json_extract(payload, '$.activity.generation') AS generation
+    FROM events WHERE node_id = ? AND type = 'agent.activity'
+      AND json_valid(payload) AND json_extract(payload, '$.activity.evidenceSource') = 'runtime_hook'
+      AND json_type(payload, '$.activity.generation') = 'text'
+    ORDER BY seq DESC`).iterate(nodeId) as IterableIterator<{ generation: string }>;
+  for (const row of rows) {
+    if (fromThisOccupant(row.generation)) return true;
+  }
+  return false;
+}
+
 /** The activity a runtime hook event means, before freshness or generation checks. The one mapping behind
  *  ingest, the send gate and the wake ladder. `seatRuntime` is the managed seat's runtime: runtime_error is
  *  an OMP runner signal, and a hook claiming OMP on another runtime's seat must not escalate it. OpenRig's hosted
@@ -770,10 +787,13 @@ export class AgentActivityStore {
  *  no session file; a preset's own runner (`runner: true`) only records it (harness-runner-contract). */
 export function hookEventState(rawEvent: string | null | undefined, rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false, piRpc = false): AgentActivity["state"] {
   if (rawEvent === "UserPromptSubmit" || rawEvent === "PreToolUse" || rawEvent === "active") return "running";
+  // A community preset's own hook script posts PostToolUse as a working beat (`activity_hooks`). No built-in hook
+  // config sends it, and a built-in runtime keeps reading it as noise.
+  if (rawEvent === "PostToolUse") return isCommunityHarnessRuntime(seatRuntime) ? "running" : "unknown";
   if (rawEvent === "PermissionRequest") return seatRuntime === "codex" ? "unknown" : "needs_input";
   if (rawEvent === "PermissionPromptConfirmed") return "needs_input";
   if (rawEvent === "Notification") {
-    if (rawSubtype === "permission_prompt" || rawSubtype === "elicitation_dialog" || ((seatRuntime === "omp" || piRpc) && rawSubtype === "runtime_error")) return "needs_input";
+    if (rawSubtype === "permission_prompt" || rawSubtype === "elicitation_dialog" || ((seatRuntime === "omp" || seatRuntime === "omp-tui" || piRpc) && rawSubtype === "runtime_error")) return "needs_input";
     return rawSubtype === "idle_prompt" ? "idle" : "unknown";
   }
   // The runner posts Stop when its child process exits: nothing is at a prompt, so it isn't idle.
@@ -796,7 +816,7 @@ export function hookPrecedes(a: { eventAt?: string | null; sourceSequence?: numb
  *  `<runtime>_exited` means the same only on a session recorded as launched for a runner; any other seat keeps its
  *  existing reading. */
 export function isRunnerExit(rawSubtype: string | null | undefined, seatRuntime: string | null, communityRunner = false): boolean {
-  return (seatRuntime === "pi" || seatRuntime === "omp" || (communityRunner && !!seatRuntime))
+  return (seatRuntime === "pi" || seatRuntime === "omp" || seatRuntime === "omp-tui" || (communityRunner && !!seatRuntime))
     && rawSubtype === `${seatRuntime}_exited`;
 }
 

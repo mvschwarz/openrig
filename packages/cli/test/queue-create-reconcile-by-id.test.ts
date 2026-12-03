@@ -8,6 +8,7 @@ import path from "node:path";
 import type { QueueDeps } from "../src/commands/queue.js";
 import { createProgram } from "../src/index.js";
 import { DaemonClient, DaemonResponseError, DaemonTimeoutError, SENDER_IDENTITY_HEADER, senderIdentityHeaders } from "../src/client.js";
+import { CREATE_FIELDS_COMPARED_ON_THEIR_OWN, CREATE_FIELDS_NOT_STORED_AS_SENT, CREATE_FIELDS_STORED_IN_ANOTHER_FORM, readBackFieldsOf } from "../src/commands/queue.js";
 import { getDaemonUrl } from "../src/daemon-lifecycle.js";
 
 vi.mock("../src/daemon-lifecycle.js", async () => {
@@ -32,7 +33,7 @@ const REMOTE_ROW = { ...ROW, sourceSession: "lead@rig-a@host-a" };
 const FORWARD_UNKNOWN = { status: 502, data: { error: "remote_queue_write_failed", failureClass: "unreachable", outcome: "indeterminate" } };
 
 type Reply = { status: number; data: unknown } | Error;
-type Call = { base: string; method: "get" | "post"; path: string; options?: { timeoutMs?: number; headers?: Record<string, string> } };
+type Call = { base: string; method: "get" | "post"; path: string; options?: { timeoutMs?: number; headers?: Record<string, string> }; body?: unknown };
 
 function makeDeps(posts: Reply[], gets: Record<string, Reply>): { deps: QueueDeps; calls: Call[] } {
   // --verify reads the row once and reports what it holds, without waiting.
@@ -54,10 +55,22 @@ function makeDeps(posts: Reply[], gets: Record<string, Reply>): { deps: QueueDep
         senderIdentity: async () => ({ session: senderIdentityHeaders()[SENDER_IDENTITY_HEADER], originUnknown: false }),
         get: vi.fn(async (p: string, options?: Call["options"]) => {
           calls.push({ base, method: "get", path: p, options });
+          // #3269: a current daemon answers the by-sender read with this sender's row: the row this fixture holds under
+          // the id, as created with this file's --summary and the default priority, or the route's own 404.
+          const bySender = /^\/api\/queue\/by-sender\/([^?]+)\?/.exec(p);
+          if (bySender && gets[`${base}${p}`] === undefined) {
+            const held = gets[`${base}/api/queue/${bySender[1]}`];
+            if (held && !(held instanceof Error) && held.status === 200) {
+              return { status: 200, data: { summary: "s", priority: "routine", ...(held.data as Record<string, unknown>), senderQitemId: decodeURIComponent(bySender[1]!) } };
+            }
+            return { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } };
+          }
+          // A daemon reports its host id unless a test says otherwise.
+          if (p === "/healthz" && gets[`${base}${p}`] === undefined) return { status: 200, data: { selfHostId: "host-a" } };
           return answer(gets[`${base}${p}`], { status: 404, data: { error: "not_found" } });
         }),
-        post: vi.fn(async (p: string, _body: unknown, options?: Call["options"]) => {
-          calls.push({ base, method: "post", path: p, options });
+        post: vi.fn(async (p: string, body: unknown, options?: Call["options"]) => {
+          calls.push({ base, method: "post", path: p, options, body });
           return answer(posts.shift(), { status: 500, data: { error: "unrouted" } });
         }),
       }) as unknown as ReturnType<QueueDeps["clientFactory"]>,
@@ -101,7 +114,9 @@ describe("a queue create that got no answer is read back once by its ID", () => 
   }
 
   const posts = (calls: Call[]) => calls.filter((c) => c.method === "post");
-  const readBacks = (calls: Call[]) => calls.filter((c) => c.method === "get" && c.path === `/api/queue/${ID}`);
+  // A read-back: this sender's item by its id (#3269), or the row by its id from a daemon without that route.
+  const readBacks = (calls: Call[]) => calls.filter((c) => c.method === "get" && (c.path === `/api/queue/${ID}` || c.path.startsWith(`/api/queue/by-sender/${ID}?`)));
+  const plainReads = (calls: Call[]) => calls.filter((c) => c.method === "get" && c.path === `/api/queue/${ID}`);
 
   it.each([
     ["an explicit host", "dev@rig-b", ["--host", "vps-b"]],
@@ -150,7 +165,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     }, ["--verify"]);
     expect(error).toBeNull();
     expect(posts(calls)).toHaveLength(1);
-    expect(readBacks(calls)).toHaveLength(0);
+    expect(plainReads(calls)).toHaveLength(0);
     expect(JSON.parse(stdout.join("\n"))).toMatchObject({ persisted: true, delivery: { outcome: "indeterminate" } });
   });
 
@@ -199,7 +214,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(error).toBeNull();
     expect(posts(calls)).toHaveLength(1);
     expect(readBacks(calls)).toEqual([expect.objectContaining({ base: LOCAL, options: expect.objectContaining({ timeoutMs: expect.any(Number) }) })]);
-    expect(stderr.join("\n")).toContain(`committed after all: row ${ID}`);
+    expect(stderr.join("\n")).toContain(`An equal create from this sender is there: row ${ID}`);
     expect(JSON.parse(stdout.join("\n"))).toMatchObject({ qitemId: ID });
     expect(process.exitCode ?? 0).toBe(0);
   });
@@ -210,7 +225,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(posts(calls)).toHaveLength(1);
     expect(readBacks(calls)).toHaveLength(1);
     const all = stderr.join("\n");
-    expect(all).toContain(`No row ${ID} yet`);
+    expect(all).toContain(`No row for ${ID} from this sender yet`);
     expect(all).toContain("may still commit");
     expect(all).toContain("The write outcome is INDETERMINATE");
   });
@@ -223,15 +238,204 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(error).toBeNull();
     expect(posts(calls)).toHaveLength(1);
     expect(readBacks(calls)).toEqual([expect.objectContaining({ base: REMOTE, options: expect.objectContaining({ headers: { Authorization: `Bearer ${AUTH_VALUE}` } }) })]);
-    expect(stderr.join("\n")).toContain(`committed after all: row ${ID} on host 'vps-b'`);
+    expect(stderr.join("\n")).toContain(`An equal create from this sender is there: row ${ID} on host 'vps-b'`);
     expect(process.exitCode ?? 0).toBe(0);
     expect([...stdout, ...stderr].join("\n")).not.toContain(AUTH_VALUE);
+  });
+
+  // #3269: the destination may keep this create under its own id, when another sender's work holds this one there.
+  describe("a create the destination keeps under its own id", () => {
+    const MOVED = "qitem-20261201120000-fedcba9876543210";
+    const BY_SENDER = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a`;
+    const bySenderCalls = (calls: Call[]) => calls.filter((c) => c.method === "get" && c.path.startsWith(`/api/queue/by-sender/${ID}`));
+    beforeEach(() => fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`));
+
+    it("after a lost answer, reads back this sender's own item by the id it sent, and takes that row", async () => {
+      const { calls, error } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+        [BY_SENDER]: { status: 200, data: { ...REMOTE_ROW, summary: "s", priority: "routine", qitemId: MOVED, senderQitemId: ID } },
+      });
+      expect(error).toBeNull();
+      expect(bySenderCalls(calls)).toEqual([expect.objectContaining({ base: REMOTE })]);
+      expect(plainReads(calls)).toHaveLength(0);
+      expect(stderr.join("\n")).toContain(`An equal create from this sender is there: row ${MOVED} on host 'vps-b' (this create was sent as ${ID})`);
+      expect(process.exitCode ?? 0).toBe(0);
+    });
+
+    it("never takes another sender's row with this id, even with equal content: the outcome stays unknown", async () => {
+      const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+        [BY_SENDER]: { status: 404, data: { error: "qitem_not_found", rowUnderId: "another-sender" } },
+        [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW },
+      });
+      expect(plainReads(calls)).toHaveLength(0);
+      const all = stderr.join("\n");
+      expect(all).toContain(`No row for ${ID} from this sender on host 'vps-b' can be shown: a row with this ID there is another sender's work`);
+      expect(process.exitCode).toBe(2);
+    });
+
+    it("a remote row whose sender wasn't recorded is never taken for this create, even with equal content: the outcome stays unknown", async () => {
+      const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+        [BY_SENDER]: { status: 404, data: { error: "qitem_not_found", rowUnderId: "cross-host-unrecorded" } },
+        [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW },
+      });
+      expect(plainReads(calls)).toHaveLength(0);
+      expect(stderr.join("\n")).toContain("work whose sender wasn't recorded, not shown to be this create");
+      expect(process.exitCode).toBe(2);
+    });
+
+    it("this sender's item that arrived and is no longer there says so, never 'may still commit'", async () => {
+      await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+        [BY_SENDER]: { status: 404, data: { error: "qitem_not_found", localQitemId: MOVED } },
+      });
+      const all = stderr.join("\n");
+      expect(all).toContain(`arrived on host 'vps-b' as ${MOVED}, which is no longer there`);
+      expect(all).not.toContain("may still commit");
+    });
+
+    it("another seat's item on the same sender host is never taken for this create: the source decides", async () => {
+      const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+        [BY_SENDER]: { status: 200, data: { ...REMOTE_ROW, sourceSession: "other-seat@rig-a@host-a", senderQitemId: ID } },
+      });
+      expect(plainReads(calls)).toHaveLength(0);
+      const all = stderr.join("\n");
+      expect(all).toContain("isn't this create (its source differs)");
+      expect(all).not.toContain("committed after all");
+      expect(process.exitCode).toBe(2);
+    });
+
+    it("a success under another id prints it, keeps the sent id in --json, and verifies delivery on that row", async () => {
+      const moved = { ...REMOTE_ROW, qitemId: MOVED, senderQitemId: ID,
+        advisories: [{ code: "qitem_id_reassigned", message: `This host already held ${ID} for other work, so this item arrived as ${MOVED}.` }] };
+      const { calls, error } = await run("dev@rig-b@vps-b", [{ status: 201, data: moved }], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+        [`${REMOTE}/api/queue/${MOVED}`]: { status: 200, data: { ...moved, lastNudgeResult: "verified" } },
+      }, ["--verify"]);
+      expect(error).toBeNull();
+      expect(calls.filter((c) => c.method === "get" && c.path === `/api/queue/${MOVED}`).length).toBeGreaterThan(0);
+      expect(stderr.join("\n")).toContain(`Note: This host already held ${ID} for other work, so this item arrived as ${MOVED}.`);
+      expect(JSON.parse(stdout.join("\n"))).toMatchObject({ qitemId: MOVED, senderQitemId: ID, persisted: true, delivery: { outcome: "verified" } });
+    });
+  });
+
+  // #3269 (advisor-lead, round 3): without the sender the daemon recorded, nothing is confirmed by equal fields.
+  it("a local create whose daemon's host id can't be read stays unknown, even with an equal row under the id", async () => {
+    const { calls, error } = await run("dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)], {
+      [`${LOCAL}/healthz`]: { status: 503, data: {} },
+      [`${LOCAL}/api/queue/by-sender/${ID}?sender=unknown`]: { status: 404, data: { error: "qitem_not_found", rowUnderId: "sender-unrecorded" } },
+      [`${LOCAL}/api/queue/${ID}`]: { status: 200, data: ROW },
+    });
+    expect(error).not.toBeNull();
+    expect(plainReads(calls)).toHaveLength(0);
+    const all = stderr.join("\n");
+    expect(all).toContain("This CLI couldn't read this daemon's host id, so it can't name this create's sender");
+    expect(all).not.toContain("committed after all");
+  });
+
+  // Maintainer review 7338519382 (optional): a daemon with no host id is named as such, apart from an id that couldn't be
+  // read.
+  it.each([
+    ["a local create", "dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)], false],
+    ["a forwarded create", "dev@rig-b@vps-b", [FORWARD_UNKNOWN], true],
+  ] as const)("%s whose daemon reports no host id says so, not that its host id couldn't be read", async (_label, destination, replies, forwarded) => {
+    if (forwarded) fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`);
+    await run(destination, [...replies], {
+      [`${LOCAL}/healthz`]: { status: 200, data: {} },
+      ...(forwarded ? { [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW } } : {}),
+    });
+    const all = stderr.join("\n");
+    expect(all).toContain("This daemon reports no host id, so no sender was recorded for this create.");
+    expect(all).not.toContain("couldn't read this daemon's host id");
+  });
+
+  // #3269 (advisor-lead, round 4): one rule. A lost create is reported as there only on positive proof for this exact
+  // write: the by-sender route names this sender's item, and every field this create sent that the daemon stores
+  // unchanged is equal. Every other answer leaves the outcome unknown, with the retry by the same id.
+  describe("read-back after a lost create: every answer shape", () => {
+    const BY_SENDER_READ = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a`;
+    const SENT = { ...REMOTE_ROW, summary: "s", priority: "routine", senderQitemId: ID };
+    beforeEach(() => fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`));
+    it.each<[string, Reply, "there" | "unknown", string]>([
+      ["200 naming this sender's item, every field equal", { status: 200, data: SENT }, "there", `An equal create from this sender is there: row ${ID}`],
+      ["200 naming another seat's item on the same sender host", { status: 200, data: { ...SENT, sourceSession: "other@rig-a@host-a" } }, "unknown", "isn't this create (its source differs)"],
+      ["200 with a stored field this create sent differently (its digest would differ)", { status: 200, data: { ...SENT, priority: "urgent" } }, "unknown", "isn't this create (its priority differs)"],
+      ["200 naming an item that arrived by pull", { status: 200, data: { ...SENT, tags: ["pulled-from:vps-a"] } }, "unknown", "arrived by pull"],
+      ["200 that doesn't name this create's id", { status: 200, data: { ...SENT, senderQitemId: "qitem-other" } }, "unknown", "doesn't name it"],
+      ["a clean plain-text 404 (a daemon from before the route)", new DaemonResponseError(404, "404 Not Found"), "unknown", "matches this create's destination, source and body"],
+      ["the route's 404: a row whose sender wasn't recorded", { status: 404, data: { error: "qitem_not_found", rowUnderId: "sender-unrecorded" } }, "unknown", "work whose sender wasn't recorded"],
+      ["the route's 404: no row yet", { status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } }, "unknown", "may still commit"],
+      ["a 404 whose body is malformed", new DaemonResponseError(404, "{\"error\": "), "unknown", "unreadable answer (HTTP 404)"],
+      ["a 404 whose body was lost", new DaemonResponseError(404, ""), "unknown", "unreadable answer (HTTP 404)"],
+      ["a JSON 404 that isn't the route's own", { status: 404, data: { error: "not_found" } }, "unknown", "answered 404"],
+      ["409: this sender has more than one item under the id", { status: 409, data: { error: "sender_item_ambiguous", localQitemIds: [ID, "qitem-x"] } }, "unknown", "more than one item"],
+      ["5xx", { status: 503, data: { error: "busy" } }, "unknown", "answered 503"],
+    ])("%s", async (_label, answer, outcome, note) => {
+      const { calls, error } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], {
+        [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } },
+        [BY_SENDER_READ]: answer,
+        [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW },
+      });
+      const all = stderr.join("\n");
+      expect(all).toContain(note);
+      if (outcome === "there") {
+        expect(error).toBeNull();
+        expect(process.exitCode ?? 0).toBe(0);
+      } else {
+        expect(all).not.toContain("An equal create from this sender is there");
+        expect(process.exitCode).toBe(2);
+      }
+      // Never sent again.
+      expect(posts(calls)).toHaveLength(1);
+    });
+  });
+
+  // #3269 (advisor-lead, round 5): the compared fields are derived from the request this CLI sends, never listed by hand.
+  describe("every field the create request sends that the daemon stores unchanged is compared", () => {
+    const BY_SENDER_READ = `${REMOTE}/api/queue/by-sender/${ID}?sender=host-a`;
+    const EXTRA = ["--priority", "urgent", "--tier", "deep", "--expires-at", "2026-12-31T00:00:00.000Z"];
+    beforeEach(() => fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`));
+    const lostAnswer = (answer: Reply) => run("dev@rig-b@vps-b", [FORWARD_UNKNOWN],
+      { [`${LOCAL}/healthz`]: { status: 200, data: { selfHostId: "host-a" } }, [BY_SENDER_READ]: answer }, EXTRA);
+    const sentRequest = async () => {
+      const { calls } = await lostAnswer({ status: 404, data: { error: "qitem_not_found", rowUnderId: "none" } });
+      return posts(calls)[0]!.body as Record<string, unknown>;
+    };
+
+    it("derives them from the request: expiresAt, priority, tier and summary among them; the rest is classified", async () => {
+      const request = await sentRequest();
+      const { fields } = readBackFieldsOf(request);
+      expect(Object.keys(fields)).toEqual(expect.arrayContaining(["expiresAt", "priority", "tier", "summary"]));
+      const classified = new Set<string>([...CREATE_FIELDS_COMPARED_ON_THEIR_OWN, ...CREATE_FIELDS_NOT_STORED_AS_SENT, ...CREATE_FIELDS_STORED_IN_ANOTHER_FORM]);
+      for (const key of Object.keys(request).filter((k) => request[k] !== undefined)) {
+        expect(classified.has(key) || key in fields).toBe(true);
+      }
+    });
+
+    it("each compared field that differs on the stored row leaves the outcome unknown, naming it; all equal is the match", async () => {
+      const { fields } = readBackFieldsOf(await sentRequest());
+      const stored = { ...REMOTE_ROW, ...fields, senderQitemId: ID };
+      for (const key of Object.keys(fields)) {
+        stderr.length = 0;
+        process.exitCode = undefined;
+        const value = fields[key];
+        await lostAnswer({ status: 200, data: { ...stored, [key]: typeof value === "string" ? `${value}-other` : null } });
+        expect(stderr.join("\n")).toContain(`isn't this create (its ${key} differs)`);
+      }
+      stderr.length = 0;
+      process.exitCode = undefined;
+      const { error } = await lostAnswer({ status: 200, data: stored });
+      expect(error).toBeNull();
+      expect(stderr.join("\n")).toContain(`An equal create from this sender is there: row ${ID}`);
+    });
   });
 
   it("a cross-host create whose host this CLI can't read stays INDETERMINATE and says why", async () => {
     const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN]);
     expect(posts(calls)).toHaveLength(1);
-    expect(readBacks(calls)).toHaveLength(0);
+    expect(plainReads(calls)).toHaveLength(0);
     const all = stderr.join("\n");
     expect(all).toContain("couldn't read the row back from host 'vps-b'");
     expect(all).toContain("The write outcome is INDETERMINATE");
@@ -252,7 +456,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(readBacks(calls)).toHaveLength(1);
     const all = stderr.join("\n");
     expect(all).not.toContain("committed after all");
-    expect(all).toContain(`Row ${ID} exists but isn't this create (its ${field} differs)`);
+    expect(all).toContain(`isn't this create (its ${field} differs)`);
     expect(all).toContain("Don't reuse this ID for other work");
     expect(all).toContain("The write outcome is INDETERMINATE");
   });
@@ -262,8 +466,56 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       { [`${LOCAL}/api/queue/${ID}`]: { status: 200, data: { ...ROW, lastNudgeResult: "retained:typing_guard" } } }, ["--verify"]);
     expect(error).toBeNull();
     expect(posts(calls)).toHaveLength(1);
-    expect(stderr.join("\n")).toContain(`committed after all: row ${ID}`);
+    expect(stderr.join("\n")).toContain(`An equal create from this sender is there: row ${ID}`);
     expect(JSON.parse(stdout.join("\n"))).toMatchObject({ qitemId: ID, persisted: true, delivery: expect.any(Object) });
+    // Only a blocked create's read-back is flagged recovered; this create's --verify output stays as on main.
+    expect(JSON.parse(stdout.join("\n")).delivery).not.toHaveProperty("recovered");
+  });
+
+  // A same-body retry of a blocked create whose reply was lost: the row read back may be an earlier attempt's, with that
+  // attempt's Slack receipt. --verify keeps the gateway fields as recorded and says the row was recovered, not created now.
+  const SLACK_ROW = { ...ROW, state: "blocked", blockedOn: "external:deploy", destinationClass: "gateway-routable",
+    deliveryOutcome: "posted", lastNudgeResult: "gateway-owned:posted" };
+
+  it("create --verify reports a blocked create recovered by read-back as recovered, possibly from an earlier attempt", async () => {
+    const { calls, error } = await run("dev@rig-b", [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)],
+      { [`${LOCAL}/api/queue/${ID}`]: { status: 200, data: SLACK_ROW } }, ["--blocked-on", "external:deploy", "--verify"]);
+    expect(error).toBeNull();
+    expect(posts(calls)).toHaveLength(1);
+    expect(stderr.join("\n")).toContain(`An equal create from this sender is there: row ${ID}`);
+    const { delivery } = JSON.parse(stdout.join("\n")) as { delivery: Record<string, unknown> };
+    expect(delivery).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true, recovered: true });
+    expect(delivery.detail).toContain("read back by its ID after the create's reply was lost");
+    expect(delivery.detail).toContain("may come from an earlier attempt with this ID");
+    expect(delivery.detail).not.toMatch(/retry/i);
+    expect(delivery.nextAction).toBe(`rig queue show ${ID} --json`);
+  });
+
+  it.each(["dev@rig-b", "reader@external"])("create --verify keeps a recovered blocked create's recorded receipt for %s when the next receipt read fails", async (destination) => {
+    // The read-back answers with the row; the receipt read after it fails.
+    let reads = 0;
+    const gets: Record<string, Reply> = {};
+    Object.defineProperty(gets, `${LOCAL}/api/queue/${ID}`, { get: () => (++reads === 1
+      ? { status: 200, data: { ...SLACK_ROW, destinationSession: destination } }
+      : { status: 503, data: { error: "unavailable" } }) });
+    const { calls, error } = await run(destination, [new DaemonTimeoutError(`Request to ${LOCAL}/api/queue/create timed out after 5000ms`)],
+      gets, ["--blocked-on", "external:deploy", "--verify"]);
+    expect(error).toBeNull();
+    expect(posts(calls)).toHaveLength(1);
+    expect(reads).toBe(2);
+    const { delivery } = JSON.parse(stdout.join("\n")) as { delivery: Record<string, unknown> };
+    expect(delivery).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true, recovered: true, refreshFailed: true,
+      nextAction: `rig queue show ${ID} --json` });
+    expect(delivery.detail).toContain("may come from an earlier attempt with this ID");
+    expect(delivery.detail).toContain("couldn't be read again (delivery receipt could not be read: receipt lookup returned HTTP 503)");
+  });
+
+  it("create --verify reports the same blocked create answered directly without the recovered note", async () => {
+    await run("dev@rig-b", [{ status: 201, data: { ...SLACK_ROW, parkWarning: null } }],
+      { [`${LOCAL}/api/queue/${ID}`]: { status: 200, data: SLACK_ROW } }, ["--blocked-on", "external:deploy", "--verify"]);
+    const { delivery } = JSON.parse(stdout.join("\n")) as { delivery: Record<string, unknown> };
+    expect(delivery).toMatchObject({ receiptSource: "gateway", outcome: "posted", connectorAccepted: true, nextAction: null });
+    expect(delivery).not.toHaveProperty("recovered");
   });
 
   it("a create whose response body was lost after its headers is read back too", async () => {
@@ -271,7 +523,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(error).toBeNull();
     expect(posts(calls)).toHaveLength(1);
     expect(readBacks(calls)).toHaveLength(1);
-    expect(stderr.join("\n")).toContain(`committed after all: row ${ID}`);
+    expect(stderr.join("\n")).toContain(`An equal create from this sender is there: row ${ID}`);
     expect(process.exitCode ?? 0).toBe(0);
   });
 
@@ -286,17 +538,18 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(readBacks(calls)).toHaveLength(1);
     const all = stderr.join("\n");
     expect(all).not.toContain("committed after all");
-    expect(all).toContain(`Row ${ID} on host 'vps-b' exists but isn't this create (its source differs)`);
+    expect(all).toContain(`isn't this create (its source differs)`);
     expect(process.exitCode).toBe(2);
   });
 
   it("a forwarded create whose forwarding daemon's host id can't be read stays unknown", async () => {
     fs.writeFileSync(path.join(home, "hosts.yaml"), `hosts:\n  - id: vps-b\n    transport: http\n    url: ${REMOTE}\n`);
-    const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW } });
+    const { calls } = await run("dev@rig-b@vps-b", [FORWARD_UNKNOWN], { [`${REMOTE}/api/queue/${ID}`]: { status: 200, data: REMOTE_ROW },
+      [`${LOCAL}/healthz`]: { status: 503, data: {} } });
     expect(posts(calls)).toHaveLength(1);
     const all = stderr.join("\n");
     expect(all).not.toContain("committed after all");
-    expect(all).toContain("couldn't read this daemon's host id");
+    expect(all).toContain("This CLI couldn't read this daemon's host id, so it can't name this create's sender");
     expect(process.exitCode).toBe(2);
   });
 
@@ -313,7 +566,7 @@ describe("a queue create that got no answer is read back once by its ID", () => 
     expect(readBacks(calls)).toHaveLength(1);
     const all = stderr.join("\n");
     if (created) {
-      expect(all).toContain(`committed after all: row ${ID}`);
+      expect(all).toContain(`An equal create from this sender is there: row ${ID}`);
       expect(process.exitCode ?? 0).toBe(0);
     } else {
       expect(all).not.toContain("committed after all");
@@ -343,8 +596,10 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       } catch (err) { error = err; }
       return { requests, error };
     }
+    // A daemon from before #3269's by-sender route: its path answers a plain-text 404, and the read by id follows.
     const lostCreate = (selfHostId: string, stored: string) => (method: string, url: URL): Response => {
       if (url.pathname === "/healthz") return Response.json({ selfHostId });
+      if (url.pathname.startsWith("/api/queue/by-sender/")) return new Response("404 Not Found", { status: 404 });
       if (method === "POST") throw new TypeError("connection lost");
       return Response.json({ ...ROW, sourceSession: stored });
     };
@@ -356,30 +611,70 @@ describe("a queue create that got no answer is read back once by its ID", () => 
       });
       afterEach(() => { vi.mocked(getDaemonUrl).mockReturnValue(LOCAL); });
 
-      it("reads back as created when that daemon stored the sender with this host's id", async () => {
+      it("an older daemon that stored the sender with this host's id shows the matching row, and the outcome stays unknown", async () => {
         const { requests, error } = await runReal(lostCreate("host-b", "lead@rig-a@host-a"));
         expect(requests.filter((r) => r.method === "POST")).toEqual([expect.objectContaining({ sender: "lead@rig-a@host-a" })]);
-        expect(error).toBeNull();
-        expect(stderr.join("\n")).toContain(`committed after all: row ${ID}`);
+        // #3269: a daemon without the by-sender route never confirms a lost create (a mixed-version limit).
+        expect(error).not.toBeNull();
+        expect(stderr.join("\n")).toContain(`Row ${ID} there matches this create's destination, source and body`);
+      });
+
+      it("a daemon with the by-sender route never gives its own row under this id to a create sent straight to it", async () => {
+        // host-b holds its own local row under the id with this destination and body; the create from host-a was lost.
+        const senders: Array<string | null> = [];
+        const reply = (method: string, url: URL): Response => {
+          if (url.pathname === "/healthz") return Response.json({ selfHostId: "host-b" });
+          if (method === "POST") throw new TypeError("connection lost");
+          if (url.pathname.startsWith("/api/queue/by-sender/")) {
+            senders.push(url.searchParams.get("sender"));
+            return Response.json({ error: "qitem_not_found", rowUnderId: "sender-unrecorded" }, { status: 404 });
+          }
+          return Response.json({ ...ROW, sourceSession: "lead@rig-a@host-a" });
+        };
+        const { requests, error } = await runReal(reply);
+        expect(error).not.toBeNull();
+        // Read back as host-a's item, never as the target's own.
+        expect(senders).toEqual(["host-a"]);
+        expect(requests.filter((r) => r.method === "GET" && r.path === `/api/queue/${ID}`)).toEqual([]);
+        expect(stderr.join("\n")).not.toContain("committed after all");
+      });
+
+      it("a create sent straight to another host never takes that host's earlier item from this host as its own", async () => {
+        // host-b already holds an item host-a's daemon forwarded under this id, with the same fields; this direct create
+        // has no relayed sender there, so nothing names it.
+        const reply = (method: string, url: URL): Response => {
+          if (url.pathname === "/healthz") return Response.json({ selfHostId: "host-b" });
+          if (method === "POST") throw new TypeError("connection lost");
+          if (url.pathname.startsWith("/api/queue/by-sender/")) return Response.json({ ...ROW, sourceSession: "lead@rig-a@host-a", senderQitemId: ID });
+          return Response.json({ ...ROW, sourceSession: "lead@rig-a@host-a" });
+        };
+        const { requests, error } = await runReal(reply);
+        expect(error).not.toBeNull();
+        expect(requests.filter((r) => r.method === "GET" && r.path === `/api/queue/${ID}`)).toEqual([]);
+        const all = stderr.join("\n");
+        expect(all).toContain("This create was sent straight to another host's daemon, which recorded no sender for it.");
+        // A retry there isn't matched to this create: check first.
+        expect(all).toContain("a retry may deliver it again: check that host first");
+        expect(all).not.toContain("committed after all");
       });
 
       it("isn't this create when the stored source names another origin host", async () => {
         const { requests, error } = await runReal(lostCreate("host-b", "lead@rig-a@host-c"));
         expect(requests.filter((r) => r.method === "POST")).toHaveLength(1);
         expect(error).not.toBeNull();
-        expect(stderr.join("\n")).toContain(`Row ${ID} exists but isn't this create (its source differs)`);
+        expect(stderr.join("\n")).toContain(`isn't this create (its source differs)`);
       });
     });
 
     it.each([
       ["names its own host", "lead@rig-a@host-a"],
       ["has stray spaces", " lead@rig-a "],
-    ])("a local create from a seat whose session name %s reads back as created: the daemon stores the bare seat", async (_case, session) => {
+    ])("a local create from a seat whose session name %s matches the bare seat an older daemon stores; the outcome stays unknown", async (_case, session) => {
       vi.stubEnv("OPENRIG_SESSION_NAME", session);
       const { requests, error } = await runReal(lostCreate("host-a", "lead@rig-a"));
       expect(requests.filter((r) => r.method === "POST")).toHaveLength(1);
-      expect(error).toBeNull();
-      expect(stderr.join("\n")).toContain(`committed after all: row ${ID}`);
+      expect(error).not.toBeNull();
+      expect(stderr.join("\n")).toContain(`Row ${ID} there matches this create's destination, source and body`);
     });
   });
 });
