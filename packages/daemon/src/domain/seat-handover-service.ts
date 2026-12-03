@@ -1059,21 +1059,65 @@ export class SeatHandoverService {
     const swap = (canonicalPane: string, stagedPane: string) => this.tmuxAdapter.swapRuntimeSwitchPanes({
       nodeId: node.id, canonicalSession, stagingSession, canonicalPane, stagedPane, allowOtherCanonicalPanes: true,
     });
-    let exchanged = false;
-    const discard = async () => {
-      if (launch.activityGrantId) new ActivityGrantStore(this.db).revoke({ grantId: launch.activityGrantId }, "fork_cutover_abandoned");
-      if (exchanged) {
-        const back = await swap(successorPane, predecessorPane);
-        if (!back.ok) return `The incumbent conversation is still running in "${stagingSession}". The pane exchange could not be rolled back: ${back.message}`;
-        exchanged = false;
-      }
-      const retired = await this.successorLauncher.retireStagedClaudePane(stagingSession, successorPane);
-      return retired.ok ? unchanged : `${unchanged} Check staging session "${stagingSession}": ${retired.message}`;
+    const readMovement = async () => {
+      try {
+        const [canonical, staged] = await Promise.all([
+          this.tmuxAdapter.listPanes(canonicalSession),
+          this.tmuxAdapter.listPanes(stagingSession, true),
+        ]);
+        const pane = canonical.find(candidate => candidate.active)?.id ?? canonical[0]?.id;
+        if (staged.length === 1) {
+          if (pane === predecessorPane && staged[0]?.id === successorPane) return "original";
+          if (pane === successorPane && staged[0]?.id === predecessorPane) return "exchanged";
+        }
+      } catch { /* A lost read cannot authorize a reverse exchange or cleanup. */ }
+      return "unknown";
+    };
+    const boundTo = (pane: string, expectedGeneration: string | undefined) => {
+      const binding = this.sessionRegistry.getBindingForNode(node.id);
+      return binding?.tmuxSession === canonicalSession && binding.tmuxPane === pane
+        && this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid === expectedGeneration;
+    };
+    const finishCommittedFork = () => {
+      const binding = this.sessionRegistry.getBindingForNode(node.id);
+      if (!binding || !boundTo(successorPane, generation)) return false;
+      launch.finishFork?.({ ...binding, cwd: node.cwd ?? "", launchGeneration: generation });
+      return true;
     };
     let discoveredId: string | undefined;
     const abandon = async () => {
+      const unresolved = `The pane exchange or seat binding could not be verified; both panes were left running. Inspect "${canonicalSession}" and "${stagingSession}".`;
+      const committed = `The successor is already bound. Inspect "${stagingSession}" for the previous conversation.`;
+      if (finishCommittedFork()) return committed;
+      let movement = await readMovement();
+      if (finishCommittedFork()) return committed;
+      if (!boundTo(predecessorPane, predecessorGeneration) || movement === "unknown") return unresolved;
+      if (movement === "exchanged") {
+        // The first swap may have moved the panes without updating the adapter's custody record.
+        const adopted = await this.tmuxAdapter.adoptRuntimeSwitchStaging({
+          nodeId: node.id, stagingSession, pane: predecessorPane, generations: [generation],
+        });
+        if (finishCommittedFork()) return committed;
+        if (!boundTo(predecessorPane, predecessorGeneration)) return unresolved;
+        if (!adopted.ok) return unresolved;
+        try { await swap(successorPane, predecessorPane); } catch { /* Observe the effect below. */ }
+        movement = await readMovement();
+        if (finishCommittedFork()) return committed;
+        if (!boundTo(predecessorPane, predecessorGeneration) || movement === "unknown") return unresolved;
+        if (movement === "exchanged") {
+          return `The incumbent remains in "${stagingSession}" and the replacement remains in "${canonicalSession}". The reverse exchange did not move them.`;
+        }
+        // A lost reverse reply also leaves stale in-memory staging custody.
+        const restored = await this.tmuxAdapter.adoptRuntimeSwitchStaging({
+          nodeId: node.id, stagingSession, pane: successorPane, generations: [generation],
+        });
+        if (finishCommittedFork()) return committed;
+        if (!boundTo(predecessorPane, predecessorGeneration) || !restored.ok) return unresolved;
+      }
       if (discoveredId) this.discoveryRepo.markVanished([discoveredId]);
-      return discard();
+      if (launch.activityGrantId) new ActivityGrantStore(this.db).revoke({ grantId: launch.activityGrantId }, "fork_cutover_abandoned");
+      const retired = await this.successorLauncher.retireStagedClaudePane(stagingSession, successorPane);
+      return retired.ok ? unchanged : `${unchanged} Check staging session "${stagingSession}": ${retired.message}`;
     };
     let result: SeatHandoverResult;
     let movementWarning: string | undefined;
@@ -1105,22 +1149,17 @@ export class SeatHandoverService {
           } else if (afterTranscript.stat.size > beforeTranscript.stat.size) {
             movementWarning = `The previous Claude transcript grew during staging. It was last written at ${afterTranscript.stat.mtime.toISOString()}. Later turns may only be in "${afterTranscript.path}".`;
           }
-          const swapped = await swap(predecessorPane, successorPane);
-          exchanged = swapped.ok;
-          return swapped;
+          return swap(predecessorPane, successorPane);
         },
+        afterCommit: finishCommittedFork,
         expectedPredecessor: { pane: predecessorPane, generation: predecessorGeneration },
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      // A post-commit failure cannot authorize switching the published binding back.
-      if (this.sessionRegistry.getBindingForNode(node.id)?.tmuxPane === successorPane) {
-        return fail(message, `The successor is already bound. The previous conversation remains in "${stagingSession}".`);
-      }
-      return fail(message, await abandon());
+      return fail(message, await abandon().finally(() => launch.finishFork?.()));
     }
     if (!result.ok) {
-      const guidance = await abandon();
+      const guidance = await abandon().finally(() => launch.finishFork?.());
       return { ...result, guidance };
     }
     if ("result" in result) {
@@ -1701,6 +1740,8 @@ export class SeatHandoverService {
     cleanup: (() => Promise<void>) | null;
     /** The staged pane moves only after these validation reads and immediately before commit. */
     beforeCommit?: () => Promise<{ ok: true } | { ok: false; message?: string }>;
+    /** Adopt staged launch evidence immediately after the canonical binding commits, before any await. */
+    afterCommit?: () => void;
     expectedPredecessor?: { pane: string; generation: string | undefined };
     /** #2861 item 2: records the failed attempt of a composer-launched successor (returns whether it was recorded). */
     recordFailure?: (failureCode: string) => boolean;
@@ -1837,6 +1878,7 @@ export class SeatHandoverService {
       expectedPredecessor: input.expectedPredecessor,
     });
     if (!committed.ok) return fail(committed);
+    input.afterCommit?.();
     this.tmuxAdapter.deliveryGuard?.rebindLifecycle(input.node.id);
     // The seat's tmux session now names the occupant this handover committed, as a runtime switch's commit does,
     // so a later pane or relaunch there starts as it, not as the predecessor. The running successor already has its

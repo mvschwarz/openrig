@@ -58,6 +58,8 @@ export interface NodeBinding extends Binding {
   runtimeSwitchFrom?: { runtime: string; session: string; pane: string; generation: string };
   /** The canonical Claude occupant that stays bound while a native fork starts beside it. */
   claudeForkFrom?: { session: string; pane: string; generation: string };
+  /** A transient fork binding has its own launch evidence until the canonical binding commits. */
+  stagedClaudeFork?: true;
   /** OPR.0.7.0.13: where this seat's skills go, its own storage outside the project (the plugin there is already on the
    *  seat's CLAUDE_CODE_PLUGIN_DIRS). Absent = the project, as before. Only the Claude adapter reads it. */
   seatSkillsRoot?: string;
@@ -323,6 +325,9 @@ export interface RuntimeAdapter {
   captureForkIdentity?(
     binding: NodeBinding, parentToken: string,
   ): Promise<{ resumeToken: string; resumeType: string } | null>;
+
+  /** Discard an abandoned fork's launch evidence, or adopt it at the committed binding. */
+  finishStagedClaudeFork?(staged: NodeBinding, committed?: NodeBinding): void;
 
   /** Check if the runtime harness is responsive and ready. `options.resumeToken` is the seat's recorded conversation,
    *  passed by a caller that holds the real binding (its pane) and has no launch to ask: the Claude adapter then

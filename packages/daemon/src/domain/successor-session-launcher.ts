@@ -474,6 +474,7 @@ export class SuccessorSessionLauncher {
   }): Promise<{ ok: true; activityGrantId?: string; tmuxPane: string; resumeToken?: string; resumeType?: string; appliedLaunch?: AppliedLaunchObservation; notes?: string[];
       resumeProvenance?: "launcher" | "passed";
       recheckReady?: () => Promise<ReadinessResult>;
+      finishFork?: (committed?: NodeBinding) => void;
       /** #3253: the staged successor started without the seat's requested process limit (the request stays stored). */
       processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice }
     | { ok: false; code: string; message: string;
@@ -495,6 +496,7 @@ export class SuccessorSessionLauncher {
     // #3253: the staging launch's own warning (a limit it went ahead without) reaches the switch's result, also when
     // the successor then fails, a later step throwing included.
     let limitsNotice: { processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice } = {};
+    let finishFork: ((committed?: NodeBinding) => void) | undefined;
     try {
       const created = await this.tmuxAdapter.createSession(input.stagingSession, input.node.cwd ?? undefined, env,
         { processLimitsMode: "recovery" });
@@ -513,13 +515,21 @@ export class SuccessorSessionLauncher {
       const adapter = this.adapterFor(input.node.runtime);
       const binding = successorBinding(input.node, input.stagingSession, pane, input.node.cwd ?? undefined,
         input.occupantGeneration, input.staged.binding);
+      if (input.forkSource && adapter) {
+        binding.stagedClaudeFork = true;
+        finishFork = (committed) => adapter.finishStagedClaudeFork?.(binding, committed);
+      }
       const started = await this.startAgent(input.node, input.stagingSession, pane, input.node.cwd ?? undefined,
         input.forkSource, input.occupantGeneration, { ...input.staged, canonicalSession: input.canonicalSession }, binding, adapter);
-      if (!started.ok) return { ...started, ...limitsNotice };
+      if (!started.ok) {
+        finishFork?.();
+        return { ...started, ...limitsNotice };
+      }
       const notes = [...(started.notes ?? []), ...(created.warnings ?? [])];
       return { ...started, tmuxPane: pane, ...(notes.length ? { notes } : {}), ...limitsNotice,
-        ...(input.forkSource && adapter ? { recheckReady: () => adapter.checkReady(binding) } : {}) };
+        ...(input.forkSource && adapter ? { recheckReady: () => adapter.checkReady(binding), finishFork } : {}) };
     } catch (err) {
+      finishFork?.();
       return { ok: false, code: "successor_launch_failed", message: (err as Error).message, ...limitsNotice };
     }
   }
@@ -530,11 +540,18 @@ export class SuccessorSessionLauncher {
     | { ok: false; message: string; process: { state: "not-touched" | "unknown" | "ended-graceful" | "ended-forced"; detail?: string } }
   > {
     let process: { state: "not-touched" | "unknown" | "ended-graceful" | "ended-forced"; detail?: string } = { state: "not-touched" };
+    const checkStaging = async () => {
+      const panes = await this.tmuxAdapter.listPanes(session, true);
+      if (!panes.some(candidate => candidate.id === pane)) return "The staging pane changed before cleanup.";
+      const others = panes.filter(candidate => candidate.id !== pane);
+      if (!others.length) return null;
+      const windows = await this.tmuxAdapter.listWindows(session);
+      const listed = windows.map(window => `${window.index} (${window.name})`).join(", ");
+      return `The staging session also holds panes ${others.map(candidate => candidate.id).join(", ")} in its windows${listed ? ` ${listed}` : ""}. The session was left in place.`;
+    };
     try {
-      const panes = await this.tmuxAdapter.listPanes(session);
-      if (panes.length !== 1 || panes[0]?.id !== pane) {
-        return { ok: false, message: "The staging pane changed before cleanup.", process };
-      }
+      const existing = await checkStaging();
+      if (existing) return { ok: false, message: existing, process };
       const terminal = await this.tmuxAdapter.paneTerminal?.(pane);
       if (terminal && terminal.sessionName !== session) return { ok: false, message: "The staging pane moved before cleanup.", process };
       process = { state: "unknown" };
@@ -543,8 +560,18 @@ export class SuccessorSessionLauncher {
       const ended = exit && { state: exit.path === "forced" ? "ended-forced" : "ended-graceful", detail: exit.detail } as const;
       if (ended) process = ended;
       if (!terminated.ok || !ended) return { ok: false, message: terminated.ok ? "The process outcome is unknown." : terminated.message, process };
-      const removed = await this.tmuxAdapter.killSession(session);
-      if (!removed.ok) return { ok: false, message: removed.message ?? "The staging session could not be removed.", process };
+      const ensureSolePane = async () => {
+        const problem = await checkStaging();
+        if (problem) throw new Error(problem);
+      };
+      // With the guard, recheck after its own identity reads and before each destructive effect.
+      // A local unguarded adapter still checks all windows immediately before the call.
+      if (!this.tmuxAdapter.deliveryGuard) await ensureSolePane();
+      const removed = await this.tmuxAdapter.killSession(session, this.tmuxAdapter.deliveryGuard ? ensureSolePane : undefined, pane);
+      if (!removed.ok) {
+        const changed = removed.code === "guard_target_changed" ? await checkStaging() : null;
+        return { ok: false, message: changed ?? removed.message ?? "The staging session could not be removed.", process };
+      }
       this.tmuxAdapter.finishLaunchBinding(session);
       return { ok: true, process: ended };
     } catch (error) {
