@@ -1342,11 +1342,11 @@ For anything that watches the daemon, and for a script that starts it with
   (`transport.retry_attempts`, `transport.retry_base_ms` and
   `transport.retry_cap_ms` change those numbers). All of it stays inside the
   call's own time limit: 5 seconds unless the command sets another. A write that
-  may have reached the daemon is never sent again, and a read that timed out
-  isn't tried again. A command that finds no daemon when it starts still stops
-  with the check above; the retry covers a daemon that stops answering partway
-  through. A refused connection can therefore take up to the call's time limit to
-  end as `daemon_unreachable`. Each retry prints a line on
+  may have reached the daemon is never sent again. Attempts and waits share that
+  one time limit: once it runs out, the call stops instead of starting a new
+  retry window. A command that finds no daemon when it starts still stops with
+  the check above. A refused connection can therefore take up to the call's
+  time limit to end as `daemon_unreachable`. Each retry prints a line on
   stderr such as `[openrig] Daemon request retry: attempt 2/6, waiting 734ms.`,
   and when the attempts or the time run out, a line such as
   `[openrig] Gave up after 3 attempts over 5s; the last error follows.` comes

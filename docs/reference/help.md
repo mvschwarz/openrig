@@ -127,8 +127,9 @@ A line such as `[openrig] Daemon request retry: attempt 2/6, waiting 734ms.` mea
 because it never reached the daemon (as when the daemon is restarting), or because a read's network route to the daemon
 was unreachable. It keeps trying within the call's own time limit; when the attempts or the time run out, a line such as
 `[openrig] Gave up after 3 attempts over 5s; the last error follows.` comes before the error. A write that may have
-reached the daemon is never sent again, and a read that timed out isn't tried again. The limits, and how to turn it
-off, are in [Run the daemon under a supervisor](getting-started.md#run-the-daemon-under-a-supervisor).
+reached the daemon is never sent again. Attempts and waits share that one time limit: once it runs out, the call stops
+instead of starting a new retry window. The limits, and how to turn it off, are in
+[Run the daemon under a supervisor](getting-started.md#run-the-daemon-under-a-supervisor).
 
 Inside Claude Code's Bash sandbox, CLI daemon requests use the supplied HTTP(S) proxy for the configured daemon
 endpoint, including when the sandbox's loopback `NO_PROXY` would select a direct connection. The proxy's host and
