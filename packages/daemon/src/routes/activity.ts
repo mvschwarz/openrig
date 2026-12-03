@@ -1,4 +1,5 @@
 import { reportNativeContinuation } from "../domain/native-continuation-notice.js";
+import { recordPiCompactions } from "../domain/compaction-observations.js";
 import type { RunnerReceipt } from "../domain/outbox-handler.js";
 import { RunnerChannel, RunnerChannelError } from "../domain/runner-channel.js";
 import { runtimeSwitchActivityRole } from "./runtime-switch-custody.js";
@@ -407,6 +408,11 @@ activityRoutes.post("/pi-usage", async (c) => {
   const result = store.record({
     seatSession: req.seat.sessionName, nodeId: req.seat.nodeId, generation: stringOrNull(req.body.generation), piSessionId: req.piSessionId, facts: valid,
   }, new Date().toISOString());
+  // #4219: the readings around each own compaction entry just posted (its usage row is the record; a runner that says the
+  // entry didn't finish is left uncounted). An inherited entry belongs to the parent session.
+  recordPiCompactions(req.db, { nodeId: req.seat.nodeId, piSessionId: req.piSessionId,
+    compactions: valid.filter((fact) => fact.kind === "compaction" && fact.origin === "own")
+      .map((fact) => ({ entryId: fact.entryId, entryTimestamp: fact.entryTimestamp, tokensBefore: fact.tokensBefore ?? null, completed: fact.completed ?? null })) }, new Date().toISOString());
   return c.json({ ok: true, ...result, rejected: facts.length - valid.length,
     // Only for a runner that looks up charges; otherwise the reply is unchanged.
     ...(req.body.wantCharged === true ? { charged: store.chargedEntryIds(req.piSessionId, valid.map((fact) => fact.entryId)) } : {}) });

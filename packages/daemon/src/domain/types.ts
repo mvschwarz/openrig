@@ -770,6 +770,10 @@ export interface AgentActivity {
   turnId?: string | null;
   /** Native Claude hook actor: null is the main session; absent means an older or unrecognized relay. */
   hookAgentId?: string | null;
+  /** A Claude SessionStart(compact) only (#4219): the native session id the hook came from, and whether it was the seat's
+   *  own session when recorded. "unknown" when either id was missing; never inferred later. Absent on older events. */
+  hookSessionId?: string | null;
+  sessionOwnership?: "own" | "foreign" | "unknown";
   /** Recorded on a hook for a session launched for a community runner (its launch fact, not the hook's claim). */
   communityRunner?: boolean;
   /** That runner is OpenRig's hosted Pi-protocol runner for a `protocol: pi-rpc` preset (its launch fact). */
