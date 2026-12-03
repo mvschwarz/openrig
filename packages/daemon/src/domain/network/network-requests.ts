@@ -77,6 +77,7 @@ function requesterWaitVersion(work: { state: string; blockedOn?: string | null; 
   return `network-requester-state:${sha256(JSON.stringify([work.state, work.blockedOn ?? null, work.destinationSession]))}`;
 }
 const PRIOR_WAIT = "network-requester-prior:";
+const REQUESTER_WAIT_NOTE = "Waiting on the requester's explicit answer through the network question receipt.";
 function requesterPriorTag(work: Pick<QueueItem, "state" | "blockedOn">): string {
   return `${PRIOR_WAIT}${work.state}:${work.blockedOn ?? ""}`;
 }
@@ -405,7 +406,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         if (work && !LOCAL_CLOSED.has(work.state) && work.destinationSession === session && work.blockedOn !== requestId
           && firstWaitVersion === requesterWaitVersion(work)) {
           return deps.queueRepo.updateWithinTransaction({ qitemId: work.qitemId, actorSession: session, state: "blocked", blockedOn: requestId,
-            transitionNote: "Waiting on the requester's explicit answer through the network question receipt." }).persistedEvents;
+            transitionNote: REQUESTER_WAIT_NOTE }).persistedEvents;
         }
         return [];
       })();
@@ -563,11 +564,12 @@ type PriorState = { state: "blocked"; blockedOn: string } | { state: "in-progres
  *  the version its question recorded. Null when the walk ends anywhere else: a closed item that isn't one of this work's
  *  refused questions (an answered one released the work, or would have), any other state, an unreadable record, or a
  *  loop. */
-function firstOpenPriorState(deps: NetworkRequestDeps, workId: string, destination: string, question: QueueItem): PriorState | null {
+function firstOpenPriorState(deps: NetworkRequestDeps, workId: string, destination: string, question: QueueItem, ownWaits: ReadonlySet<string>): PriorState | null {
   const seen = new Set([question.qitemId]);
   let asked = question;
   // Each closed hop is a distinct refused requester question of this work. The seen set bounds the walk by those saved questions.
   for (;;) {
+    if (!ownWaits.has(asked.qitemId)) return null;
     const prior = requesterPrior(asked.tags);
     const version = (asked.tags ?? []).find((tag) => tag.startsWith("network-requester-state:"));
     if (!prior || !version || requesterWaitVersion({ ...prior, destinationSession: destination }) !== version) return null;
@@ -595,7 +597,14 @@ function restoreRequesterWait(deps: NetworkRequestDeps, receipt: RequestRow, que
     const events = deps.db.transaction(() => {
       const work = deps.queueRepo.getById(workId);
       if (!work || !session || work.state !== "blocked" || work.blockedOn !== question.qitemId || work.destinationSession !== session) return [];
-      const earlier = firstOpenPriorState(deps, workId, work.destinationSession, question);
+      // The same blocker can be an owner's later wait. A claim/unclaim ended the network's park even if they
+      // then blocked on this question again; only the uninterrupted park carrying our own wait may be restored.
+      const ownWaits = new Set<string>();
+      for (const transition of deps.queueRepo.listTransitions(workId).reverse()) {
+        if (transition.state !== "blocked") break;
+        if (transition.transitionNote === REQUESTER_WAIT_NOTE && transition.wake?.kind === "blocker") ownWaits.add(transition.wake.ref);
+      }
+      const earlier = firstOpenPriorState(deps, workId, work.destinationSession, question, ownWaits);
       if (!earlier) return [];
       const refused = `The network hub refused the requester question ${question.qitemId}${error.code ? ` (${error.code})` : ""}, so this work`;
       return deps.queueRepo.updateWithinTransaction(earlier.state === "blocked"

@@ -1540,6 +1540,67 @@ describe("network connector", () => {
       return asking;
     };
 
+
+    const withdrawClaimAndWait = (workId: string, questionId: string) => {
+      repo.claim({ qitemId: workId, destinationSession: "dev-impl@lab" });
+      repo.unclaim(workId, "dev-impl@lab", "The owner returned this work to the queue.");
+      repo.update({ qitemId: workId, actorSession: "dev-impl@lab", state: "blocked", blockedOn: questionId });
+    };
+
+    it("a refused question never revives a claim its owner withdrew before re-blocking on the same question", async () => {
+      const { binding, work } = await questioned();
+      const input = { requesterOf: work.qitemId, requestId: "withdrawn-question", body: "Which audience?" };
+      hub.refuseCreate = item => item.requesterOf ? new HubError("unavailable", "Unknown transport outcome.") : null;
+      expect((await originateNetworkRequest(deps, binding, input)).state).toBe("unknown");
+      withdrawClaimAndWait(work.qitemId, input.requestId);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", claimedAt: null, closureRequiredAt: null });
+      hub.refuseCreate = item => item.requesterOf ? new HubError("refused", "The requester is gone.", "requester_gone") : null;
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "pending", blockedOn: null, claimedAt: null, closureRequiredAt: null });
+      expect(lastNote(work.qitemId)).not.toContain("as it was when the question was asked");
+    });
+
+    it.each(["the first first", "the second first"] as const)("a withdrawn claim is not revived through a newer refused question (%s)", async order => {
+      const { binding, work } = await questioned();
+      hub.refuseCreate = input => input.requesterOf ? new HubError("unavailable", "Unknown transport outcome.") : null;
+      const first = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "withdrawn-q1", body: "First question" });
+      withdrawClaimAndWait(work.qitemId, first.localQitemId);
+      const second = await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "withdrawn-q2", body: "Second question" });
+      const chosen = order === "the first first" ? first : second;
+      hub.refuseCreate = input => input.qitemId === chosen.hubQitemId
+        ? new HubError("refused", "The requester is gone.", "requester_gone")
+        : input.requesterOf ? new HubError("refused", "Not now.") : null;
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "blocked", blockedOn: order === "the first first" ? second.localQitemId : first.localQitemId, claimedAt: null });
+      hub.refuseCreate = input => input.requesterOf ? new HubError("refused", "The requester is gone.", "requester_gone") : null;
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "pending", blockedOn: null, claimedAt: null, closureRequiredAt: null });
+    });
+
+    it("an in-progress state that already had no claim before asking remains in progress", async () => {
+      const { binding, work } = await questioned(false);
+      repo.update({ qitemId: work.qitemId, actorSession: "dev-impl@lab", state: "in-progress" });
+      const wakes = wakesFor(work.qitemId);
+      hub.refuseCreate = input => input.requesterOf ? new HubError("refused", "The requester is gone.", "requester_gone") : null;
+      await originateNetworkRequest(deps, binding, { requesterOf: work.qitemId, requestId: "unclaimed-progress", body: "Which audience?" });
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "in-progress", blockedOn: null, claimedAt: null });
+      expect(wakesFor(work.qitemId)).toEqual(wakes);
+    });
+
+    it("a note-only update during the question does not end the original wait", async () => {
+      const { binding, work } = await questioned();
+      const input = { requesterOf: work.qitemId, requestId: "noted-question", body: "Which audience?" };
+      hub.refuseCreate = item => item.requesterOf ? new HubError("unavailable", "Unknown transport outcome.") : null;
+      expect((await originateNetworkRequest(deps, binding, input)).state).toBe("unknown");
+      repo.update({ qitemId: work.qitemId, actorSession: "dev-impl@lab", transitionNote: "Keep this continuation after the question." });
+      const wakes = wakesFor(work.qitemId);
+      hub.refuseCreate = item => item.requesterOf ? new HubError("refused", "The requester is gone.", "requester_gone") : null;
+      await runNetworkBindingPass(deps, binding);
+      expect(repo.getById(work.qitemId)).toMatchObject({ state: "in-progress", blockedOn: null, claimedAt: work.claimedAt });
+      expect(wakesFor(work.qitemId)).toEqual(wakes);
+      expect(repo.listTransitions(work.qitemId).some(t => t.transitionNote === "Keep this continuation after the question.")).toBe(true);
+    });
+
     it.each(["requester_gone", "qitem_closed"])("a first question the hub refuses (%s) puts in-progress work back in progress with its claim, and stages no wake", async (code) => {
       const { binding, work } = await questioned();
       const wakes = wakesFor(work.qitemId);
