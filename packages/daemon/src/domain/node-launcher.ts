@@ -281,7 +281,7 @@ export class NodeLauncher {
       return { ok: false, code: tmuxResult.code, message: tmuxResult.message,
         ...(tmuxResult.retryable !== undefined ? { retryable: tmuxResult.retryable } : {}),
         ...(tmuxResult.processLimits ? { processLimits: tmuxResult.processLimits } : {}),
-        ...("warnings" in tmuxResult && tmuxResult.warnings?.length ? { warnings: tmuxResult.warnings } : {}) };
+        ...failedLaunchWarnings(tmuxResult) };
     }
     // A replacement during the awaited terminal creation must never receive
     // this attempt's new session row. The pane's present owner cannot be
@@ -492,6 +492,12 @@ export class NodeLauncher {
     }
     return failed;
   }
+}
+
+/** #3870: a failed kept-pane takeover's warnings. Reads the field without `in`, so a result that isn't an object can't throw. */
+function failedLaunchWarnings(result: unknown): { warnings?: string[] } {
+  const warnings = (result as { warnings?: unknown } | null | undefined)?.warnings;
+  return Array.isArray(warnings) && warnings.length ? { warnings } : {};
 }
 
 function compactEnv(input: Record<string, string | undefined>): Record<string, string> {
