@@ -1497,6 +1497,27 @@ function emitQueueListFilterError(res: { error: string; message: string }, json:
   process.exitCode = 1;
 }
 
+function queueTimeInterpretation(input: string): string {
+  // Date.parse accepts both ISO strings and legacy dates. V8 ignores parenthesized comments.
+  let commentDepth = 0;
+  const text = input.replace(/[()]|[^()]+/g, (part) => {
+    if (part === "(") commentDepth += 1;
+    if (part === ")") commentDepth = Math.max(0, commentDepth - 1);
+    return part === "(" || part === ")" || commentDepth > 0 ? " " : part;
+  }).trim();
+  const dateOnly = input === text && /^(?:\d{4}|[+-]\d{6})(?:-\d{2}(?:-\d{2})?)?$/.test(text);
+  const hasZone = /(?:\dZ\b|:\d{2}(?:\.\d+)?\s*[+-]\d{1,4}(?::\d{2})?(?![\d:]))/i.test(text)
+    || /\d.*\b(?:Z|UT|UTC|GMT|[ECMP][SD]T)\b/is.test(text);
+  const readAs = dateOnly
+    ? "read it as midnight UTC"
+    : hasZone ? "" : `read it as host local time (${Intl.DateTimeFormat().resolvedOptions().timeZone})`;
+  // Compare just the spelled calendar day. A valid offset may cross a UTC day boundary.
+  const day = /^(?<date>(?:\d{4}|[+-]\d{6})-\d{2}-\d{2})(?=T|\s|$)/i.exec(text)?.groups?.date;
+  const dayMs = day ? Date.parse(`${day}T00:00:00Z`) : NaN;
+  const normalized = day && Number.isFinite(dayMs) && !new Date(dayMs).toISOString().startsWith(`${day}T`);
+  return [readAs, normalized ? "normalized the calendar date" : ""].filter(Boolean).join(" and ");
+}
+
 const QUEUE_HOST_OPTION_HELP =
   "OPR.0.4.6.MH3: route this queue write to a REGISTERED remote host (see rig host ls). EXPLICIT-ONLY — queue verbs never follow the persisted 'rig host select' selection. Equivalent to the host-qualified destination form member@rig@<host>.";
 
@@ -2705,18 +2726,23 @@ Examples:
       }
       let updatedSinceMs: number | undefined;
       if (opts.updatedSince !== undefined) {
-        const withExplicitOffset = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
-        updatedSinceMs = withExplicitOffset.test(opts.updatedSince) ? Date.parse(opts.updatedSince) : NaN;
+        updatedSinceMs = Date.parse(opts.updatedSince);
         if (Number.isNaN(updatedSinceMs)) {
           emitQueueListFilterError({
             error: "updated_since_invalid",
-            message: "--updated-since requires an ISO-8601 time with Z or a numeric offset, such as 2026-12-01T00:00:00Z",
+            message: "--updated-since requires a parseable date or time, such as 2026-12-01T00:00:00Z",
           }, useJson);
           return;
         }
       }
       // Normalize once so this host and a daemon in another timezone compare against the same instant.
       const updatedSince = updatedSinceMs === undefined ? undefined : new Date(updatedSinceMs).toISOString();
+      if (opts.updatedSince !== undefined && updatedSince !== undefined) {
+        const interpretation = queueTimeInterpretation(opts.updatedSince);
+        if (interpretation) {
+          console.error(`--updated-since ${JSON.stringify(opts.updatedSince)}. The CLI ${interpretation}. Using ${updatedSince}.`);
+        }
+      }
       const tags = [...new Set(orderedTags)];
       const deps = getDeps();
       const remote = remoteHostOf(opts.host);

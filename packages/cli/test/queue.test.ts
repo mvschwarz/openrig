@@ -2533,7 +2533,7 @@ describe("rig queue CLI", () => {
     expect(process.exitCode).toBeUndefined();
   });
 
-  it.each(["", " ", "yesterday", "2026-12-01T05:00:00", "2026-12-01", "December 1 2026 05:00 GMT"])("list --updated-since rejects %j before a daemon read", async (time) => {
+  it.each(["", " ", "yesterday"])("list --updated-since rejects %j before a daemon read", async (time) => {
     const { deps, calls } = makeDeps();
     const program = createProgram({ queueDeps: deps });
     program.exitOverride();
@@ -2541,6 +2541,36 @@ describe("rig queue CLI", () => {
     expect(calls).toEqual([]);
     expect(JSON.parse(logs.join("\n"))).toMatchObject({ error: "updated_since_invalid" });
     expect(process.exitCode).toBe(1);
+  });
+
+  it.each([
+    ["2026-12-01", "2026-12-01T00:00:00.000Z", /midnight UTC/],
+    ["2026-12-01T05:00:00", "2026-12-01T13:00:00.000Z", /host local time.*America\/Los_Angeles/],
+    ["December 1 2026 05:00 GMT", "2026-12-01T05:00:00.000Z", null],
+    ["December 1 2026 05:00 (GMT)", "2026-12-01T13:00:00.000Z", /host local time/],
+    ["GMT December 1 2026 05:00", "2026-12-01T13:00:00.000Z", /host local time/],
+    ["2026-12-01 ", "2026-12-01T08:00:00.000Z", /host local time/],
+    ["December 1 2026 05:00 -0800", "2026-12-01T13:00:00.000Z", null],
+    ["2026-02-30T00:00:00Z", "2026-03-02T00:00:00.000Z", /normalized.*calendar date/],
+    ["2026-02-30T00:00:00", "2026-03-02T08:00:00.000Z", /host local time.*normalized.*calendar date/],
+    ["2026-12-01T23:00:00-05:00", "2026-12-02T04:00:00.000Z", null],
+  ])("list --updated-since accepts %j and reports its interpretation on stderr", async (time, instant, notice) => {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    const route = `/api/queue/list?updatedSince=${encodeURIComponent(instant)}&limit=100`;
+    const { deps, calls } = makeDeps({ routes: { [`GET ${route}`]: { status: 200, data: [] } } });
+    const program = createProgram({ queueDeps: deps });
+    program.exitOverride();
+    await program.parseAsync(["node", "rig", "queue", "list", "--all", "--all-rigs", "--full", "--updated-since", time, "--json"]);
+    expect(calls.map((call) => call.path)).toEqual([route]);
+    expect(logs).toEqual(["[]"]);
+    if (notice) {
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatch(notice);
+      expect(errors[0]).toContain(instant);
+    } else {
+      expect(errors).toEqual([]);
+    }
+    expect(process.exitCode).toBeUndefined();
   });
 
   it.each([
