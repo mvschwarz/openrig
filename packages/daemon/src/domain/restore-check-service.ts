@@ -241,6 +241,7 @@ export interface RestoreCheckDeps {
     | { snapshot: Pick<Snapshot, "id" | "kind" | "data">; servicesRecord: RigServicesRecord | null;
       poolState?: ReturnType<typeof readRestorePoolState> }
     | { currentStateRehydrate: CurrentStateRehydrateEligibility; reason: string;
+      poolState?: ReturnType<typeof readRestorePoolState>;
       /** The members outside the rig's recorded roster, which a current-state rehydrate leaves as they are. */
       notRestoredNodeIds?: string[] }
     | { unavailable: string };
@@ -498,6 +499,8 @@ export class RestoreCheckService {
     try {
       const input = this.deps.getRestoreInputs(rig.rigId);
       if ("unavailable" in input) throw new Error(input.unavailable);
+      const keptDownLogicalIds = new Set(input.poolState?.drainedByLogicalId.keys() ?? []);
+      const poolWarnings = input.poolState?.warnings ?? [];
       if ("currentStateRehydrate" in input) {
         const { ok, blockers, awaitingDecision, noSeatStarts } = input.currentStateRehydrate;
         const recorded = this.deps.getMaterializedRoster?.(rig.rigId) ?? null;
@@ -506,14 +509,18 @@ export class RestoreCheckService {
           : ` It would not start every seat: ${awaitingDecision.join("; ")}.`;
         return {
           snapshot: null,
+          keptDownLogicalIds,
           ...(input.notRestoredNodeIds ? { notRestored: new Set(input.notRestoredNodeIds) } : {}),
           roster: recorded ? new Set(recorded) : null,
           check: {
             check,
             status: ok ? "yellow" : "red",
-            evidence: ok
+            evidence: [
+              ok
               ? `${input.reason}; restore inputs not inspected. Current-state rehydrate is eligible to attempt: ordinary rig up would capture current state. This does not validate that future snapshot or prove native continuity.${waiting}`
               : `${input.reason}; current-state rehydrate is not eligible: ${blockers.join("; ")}`,
+              ...poolWarnings,
+            ].join("; "),
             remediation: "Inspect the rig's persisted state before choosing manual recovery",
             remediationSafe: true,
           },
@@ -522,7 +529,7 @@ export class RestoreCheckService {
       const validation = validatePreRestore(input.snapshot.data, {
         fsOps: { exists: this.deps.exists },
         servicesRecord: input.servicesRecord,
-        keptDownLogicalIds: [...(input.poolState?.drainedByLogicalId.keys() ?? [])],
+        keptDownLogicalIds: [...keptDownLogicalIds],
         currentRuntimes: Object.fromEntries(inventory.map((current) => [current.logicalId, current.runtime])),
         currentRestorePolicies: Object.fromEntries(inventory.map(current => [current.logicalId, current.restorePolicy])),
         currentCodexProfiles: Object.fromEntries(inventory.filter((current) => current.codexConfigProfile !== undefined)
@@ -541,13 +548,13 @@ export class RestoreCheckService {
       const leftBlockers = validation.blockers.filter((blocker) => SEAT_STARTUP_BLOCKERS.has(blocker.code) && !!blocker.nodeId && leftNodeIds.has(blocker.nodeId));
       const blockers = validation.blockers.filter((blocker) => !leftBlockers.includes(blocker));
       const warnings = [
-        ...(input.poolState?.warnings ?? []),
+        ...poolWarnings,
         ...validation.warnings,
         ...leftBlockers.map((blocker) => `${blocker.code}: ${blocker.message} (restore doesn't launch this seat, so this doesn't block a restore)`),
       ];
       return {
         snapshot: { id: input.snapshot.id, kind: input.snapshot.kind },
-        keptDownLogicalIds: new Set(input.poolState?.drainedByLogicalId.keys() ?? []),
+        keptDownLogicalIds,
         roster,
         notRestored: new Set(inventory.flatMap((current) => current.nodeId && !roster.has(current.nodeId) ? [current.nodeId] : [])),
         check: {

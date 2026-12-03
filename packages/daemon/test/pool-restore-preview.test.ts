@@ -191,4 +191,68 @@ describe("pool preflight status parity",()=>{
       expect(preflight.evidence).toContain("Required startup file is missing for worker:");
     } finally {f.db.close();}
   });
+
+  function currentState(f:ReturnType<typeof fixture>,kind:"missing"|"old") {
+    if(kind==="missing") f.db.prepare("DELETE FROM snapshots WHERE rig_id=?").run(f.rig.id);
+    // Current-state rehydrate needs persisted, non-exited work after volatile terminal loss.
+    for(const row of f.sessionRegistry.getSessionsForRig(f.rig.id).filter(row=>row.nodeId===f.model.id)) f.sessionRegistry.markSuperseded(row.id);
+    const current=f.sessionRegistry.registerSession(f.model.id,"worker@pool-truth");
+    f.sessionRegistry.updateStatus(current.id,"running");
+  }
+
+  it.each(["missing","old"] as const)("current-state rehydrate keeps drained startup-file errors as caveats: %s snapshot",async kind=>{
+    const f=fixture("drained");
+    try {
+      missingStartup(f,[f.agent.id]);currentState(f,kind);
+      const status=await request(f.app,`/api/rigs/${f.rig.id}/status`);
+      const check=await request(f.app,"/api/restore-check?rig=pool-truth&noQueue=true&noHooks=true");
+      const preflight=check.checks.find((c:any)=>c.check.endsWith(".restore-preconditions"));
+      expect(preflight.status).toBe("yellow");
+      expect(preflight.evidence).toContain("restore inputs not inspected");
+      expect(preflight.evidence).toContain("does not validate that future snapshot");
+      expect(status.status).not.toBe("blocked");
+      const applied=await request(f.app,"/api/up",{sourceRef:"pool-truth"});
+      expect(applied.rigResult).toBe("fully_restored");
+      expect(applied.keptDown).toEqual([{nodeId:f.agent.id,logicalId:"worker-s1",reason:"drained pool agent, not started"}]);
+    }finally{f.db.close();}
+  });
+
+  it.each(["missing","old"] as const)("current-state rehydrate preserves non-pool startup errors: %s snapshot",async kind=>{
+    const f=fixture("non-pool");
+    try{missingStartup(f,[f.agent.id]);currentState(f,kind);expect((await request(f.app,`/api/rigs/${f.rig.id}/status`)).status).toBe("blocked");}
+    finally{f.db.close();}
+  });
+
+  it.each(["missing","old"] as const)("current-state rehydrate preserves another seat's errors: %s snapshot",async kind=>{
+    const f=fixture("drained");
+    try{missingStartup(f,[f.model.id,f.agent.id]);currentState(f,kind);expect((await request(f.app,`/api/rigs/${f.rig.id}/status`)).status).toBe("blocked");}
+    finally{f.db.close();}
+  });
+
+  it.each(["missing","old"] as const)("current-state failed pool read stays ordinary and names its warning: %s snapshot",async kind=>{
+    const f=fixture("drained");
+    try{
+      missingStartup(f,[f.agent.id]);currentState(f,kind);f.db.exec("DROP TABLE seat_pool_slots");
+      const status=await request(f.app,`/api/rigs/${f.rig.id}/status`);
+      const check=await request(f.app,"/api/restore-check?rig=pool-truth&noQueue=true&noHooks=true");
+      const preflight=check.checks.find((c:any)=>c.check.endsWith(".restore-preconditions"));
+      expect(status.status).toBe("blocked");
+      expect(status.warnings.some((s:string)=>s.includes("seat pool read failed"))).toBe(true);
+      expect(preflight.evidence).toContain("seat pool read failed");
+    }finally{f.db.close();}
+  });
+
+  it.each(["missing","old"] as const)("current-state rehydrate keeps a genuine eligibility error: %s snapshot",async kind=>{
+    const f=fixture("drained");
+    try{
+      currentState(f,kind);
+      f.db.prepare("DELETE FROM node_startup_context WHERE node_id=?").run(f.model.id);
+      f.db.prepare("UPDATE nodes SET runtime='claude-code' WHERE id=?").run(f.model.id);
+      const check=await request(f.app,"/api/restore-check?rig=pool-truth&noQueue=true&noHooks=true");
+      const preflight=check.checks.find((c:any)=>c.check.endsWith(".restore-preconditions"));
+      expect(preflight.status).toBe("red");
+      expect(preflight.evidence).toContain("current-state rehydrate is not eligible");
+    }finally{f.db.close();}
+  });
+
 });

@@ -207,6 +207,7 @@ export function createRestoreCheckService(
     getRestoreInputs: (rigId: string) => {
       const rig = rigRepo.getRig(rigId);
       if (!rig) return { unavailable: `Rig ${rigId} no longer exists` };
+      const poolState = readRestorePoolState(rigRepo.db, rig.nodes);
       const selected = snapshotRepo.selectRestoreUsable(rigId);
       if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
         // A current-state rehydrate takes its roster from the rig's recorded topology roster, so a member outside it
@@ -218,12 +219,13 @@ export function createRestoreCheckService(
         } catch { notRestoredNodeIds = undefined; }
         return {
           currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
+          poolState,
           reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
           ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
         };
       }
       return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId),
-        poolState: readRestorePoolState(rigRepo.db, rig.nodes) };
+        poolState };
     },
     probeDaemonHealth: () => {
       // We're inside the daemon — if this route is responding, daemon is healthy
