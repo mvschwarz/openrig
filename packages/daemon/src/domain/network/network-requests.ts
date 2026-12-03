@@ -35,6 +35,8 @@ export interface NetworkRequestResult {
   peer: string;
   state: NetworkRequestState;
   message: string;
+  /** The hub's own answer to a refused call, as it came, for diagnosis; `message` is the explanation to show. */
+  hubDetail?: string;
 }
 
 interface RequestRow {
@@ -67,6 +69,23 @@ export function networkHubRequestId(binding: Pick<NetworkBinding, "nodeId" | "hu
 /** What a request's local item waits on: the hub item, outside this daemon. */
 export function networkRequestBlocker(hubQitemId: string): string {
   return `external:network-request/${hubQitemId}`;
+}
+
+/** A requester question's record of the work's wait when it was asked, as tags on OpenRig's own question item written
+ *  by its first create: a version for the recovery check, and the wait itself, so a refused question can put it back. */
+function requesterWaitVersion(work: Pick<QueueItem, "state" | "blockedOn" | "destinationSession">): string {
+  return `network-requester-state:${sha256(JSON.stringify([work.state, work.blockedOn ?? null, work.destinationSession]))}`;
+}
+const PRIOR_WAIT = "network-requester-prior:";
+function requesterPriorTag(work: Pick<QueueItem, "state" | "blockedOn">): string {
+  return `${PRIOR_WAIT}${work.state}:${work.blockedOn ?? ""}`;
+}
+function requesterPrior(tags: readonly string[] | null | undefined): { state: string; blockedOn: string | null } | null {
+  const tag = (tags ?? []).find((value) => value.startsWith(PRIOR_WAIT));
+  if (!tag) return null;
+  const rest = tag.slice(PRIOR_WAIT.length);
+  const at = rest.indexOf(":");
+  return at > 0 ? { state: rest.slice(0, at), blockedOn: rest.slice(at + 1) || null } : null;
 }
 
 /** The seat's current address: the node's latest session, as the connector reads it. */
@@ -322,8 +341,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
     }
   } else {
     let requesterHub: string | null = null;
-    const waitVersion = (work: QueueItem) => `network-requester-state:${sha256(JSON.stringify([work.state, work.blockedOn, work.destinationSession]))}`;
     let firstWaitVersion: string | undefined;
+    let firstWaitPrior: string | undefined;
     if (requesterLocal) {
       // Discovery precedes even the local receipt: old hubs may silently ignore unknown arguments.
       try {
@@ -341,7 +360,8 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       }
       if (/^(fold:|auth:|external:)/.test(requestId)) throw new NetworkBindingError("invalid_request_id", "A question receipt needs an ordinary item id, not a gate reference.");
       requesterHub = taken.hub_qitem_id;
-      firstWaitVersion = waitVersion(work);
+      firstWaitVersion = requesterWaitVersion(work);
+      firstWaitPrior = requesterPriorTag(work);
     }
     // Recorded first: the seat's request, held by OpenRig until the answer closes it. Nothing wakes anyone for it.
     try {
@@ -357,7 +377,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         summary: summary ? `${summaryLead(peer)}: ${summary}` : summaryLead(peer),
         body: `${requestHead({ peer, hub_url: binding.hubUrl, hub_seat: binding.hubSeat, hub_qitem_id: hubId })}${body}${requestFoot(requestId)}`,
         tags: [`network-binding:${binding.id}`, `network-peer:${peer}`, `network-hub-item:${hubId}`, "network-direction:outbound",
-          ...(requesterLocal ? ["network-requester-question", firstWaitVersion!] : []), ...(input.caller?.tags ?? [])],
+          ...(requesterLocal ? ["network-requester-question", firstWaitVersion!, firstWaitPrior!] : []), ...(input.caller?.tags ?? [])],
         nudge: false,
       });
       if (local.createWarning) throw reused();
@@ -383,7 +403,7 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
         if (inserted.changes === 0) return [];
         const work = deps.queueRepo.getById(requesterLocal);
         if (work && !LOCAL_CLOSED.has(work.state) && work.destinationSession === session && work.blockedOn !== requestId
-          && firstWaitVersion === waitVersion(work)) {
+          && firstWaitVersion === requesterWaitVersion(work)) {
           return deps.queueRepo.updateWithinTransaction({ qitemId: work.qitemId, actorSession: session, state: "blocked", blockedOn: requestId,
             transitionNote: "Waiting on the requester's explicit answer through the network question receipt." }).persistedEvents;
         }
@@ -432,8 +452,9 @@ export async function originateNetworkRequest(deps: NetworkRequestDeps, binding:
       : `${requestId} was ${outcome.stop === "closed" ? "closed" : "erased"} here before the hub confirmed hub item ${hubId}, so it isn't sent.`);
   }
   if (outcome.kind === "refused") {
-    refuse(deps, receipt, outcome.error, now);
-    return result(receipt, "refused", `The hub refused it: ${outcome.error.message}${outcome.error.code ? ` (${outcome.error.code})` : ""}. ${requestId} is closed failed with that reason.`);
+    const why = refuse(deps, receipt, outcome.error, now);
+    return { ...result(receipt, "refused", `The hub refused it: ${why}. ${requestId} is closed failed with that reason.`),
+      ...(outcome.error.detail ? { hubDetail: outcome.error.detail } : {}) };
   }
   if (outcome.kind === "unknown") {
     // A credential refused while reading back a taken id: the hub may already hold this request, even on a first try.
@@ -513,14 +534,61 @@ function writeLocal(deps: NetworkRequestDeps, receipt: RequestRow, now: () => Da
   }
 }
 
-/** The hub refused the request: the local item closes failed with the hub's words, and nothing more is read. */
-function refuse(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, now: () => Date): void {
-  const why = `${error.message}${error.code ? ` (${error.code})` : ""}`.slice(0, 500);
+/** The hub refused the request: the local item closes failed with the hub's words, and nothing more is read. A requester
+ *  question's work first gets back the wait it had when the question was asked. Returns the explanation it recorded. */
+function refuse(deps: NetworkRequestDeps, receipt: RequestRow, error: HubError, now: () => Date): string {
+  const why = `${error.message}${error.code ? ` (${error.code})` : ""}${knownLocalIds(deps, receipt, error.message)}`.slice(0, 500);
   const local = deps.queueRepo.getById(receipt.local_qitem_id);
+  if (local && !LOCAL_CLOSED.has(local.state)) restoreRequesterWait(deps, receipt, local, error);
   if (local && !LOCAL_CLOSED.has(local.state) && !writeLocal(deps, receipt, now, () => deps.queueRepo.update({ qitemId: local.qitemId,
     actorSession: OPENRIG_SENDER, expectState: local.state, state: "failed", resolution: `The network hub refused this request: ${why}`,
-    transitionNote: `Refused by the network hub ${shownHubUrl(receipt.hub_url)} (hub item ${receipt.hub_qitem_id}).` }))) return;
+    transitionNote: `Refused by the network hub ${shownHubUrl(receipt.hub_url)} (hub item ${receipt.hub_qitem_id}).` }))) return why;
   settle(deps, receipt, "refused", now, why);
+  return why;
+}
+
+/** A refused requester question leaves its work on the wait it had when the question was asked, as the hub does. That wait
+ *  is put back before the question closes, so the queue has no release to make. Only when the work still holds exactly
+ *  this question's wait (an owner's later choice wins), its earlier wait was on another item that isn't closed here, and
+ *  that wait matches the version the question recorded. Anything else is left to the queue's ordinary release. */
+function restoreRequesterWait(deps: NetworkRequestDeps, receipt: RequestRow, question: QueueItem, error: HubError): void {
+  const workId = receipt.requester_local_qitem_id;
+  const prior = requesterPrior(question.tags);
+  const version = (question.tags ?? []).find((tag) => tag.startsWith("network-requester-state:"));
+  if (!workId || !prior || !version || prior.state !== "blocked" || !prior.blockedOn || prior.blockedOn === question.qitemId) return;
+  const earlier = prior.blockedOn;
+  const session = currentSession(deps.db, receipt.node_id);
+  try {
+    const events = deps.db.transaction(() => {
+      const work = deps.queueRepo.getById(workId);
+      if (!work || !session || work.state !== "blocked" || work.blockedOn !== question.qitemId || work.destinationSession !== session) return [];
+      if (requesterWaitVersion({ state: "blocked", blockedOn: earlier, destinationSession: work.destinationSession }) !== version) return [];
+      const blocker = deps.queueRepo.getById(earlier);
+      if (blocker && LOCAL_CLOSED.has(blocker.state)) return [];
+      return deps.queueRepo.updateWithinTransaction({ qitemId: work.qitemId, actorSession: session, expectState: "blocked", state: "blocked",
+        blockedOn: earlier, transitionNote: `The network hub refused the requester question ${question.qitemId}${error.code ? ` (${error.code})` : ""}, so this work waits on ${earlier} again, as it did before that question.` })
+        .persistedEvents;
+    })();
+    deps.queueRepo.notifyCommitted(events);
+  } catch (caught) {
+    if (!(caught instanceof QueueRepositoryError)) throw caught;
+    noteError(deps, receipt, caught.message);
+  }
+}
+
+/** The local ids for hub ids in a refusal, where this binding knows them: the request itself, its work and that work's
+ *  other questions. Exact ids only; any other id stays the hub's. */
+function knownLocalIds(deps: NetworkRequestDeps, receipt: RequestRow, text: string): string {
+  const known = new Map<string, string>([[receipt.hub_qitem_id, receipt.local_qitem_id]]);
+  if (receipt.requester_local_qitem_id) {
+    if (receipt.requester_hub_qitem_id) known.set(receipt.requester_hub_qitem_id, receipt.requester_local_qitem_id);
+    const questions = deps.db.prepare(`SELECT local_qitem_id, hub_qitem_id FROM network_requests WHERE requester_local_qitem_id = ?
+      AND node_id = ? AND hub_url = ? AND hub_seat = ?`).all(receipt.requester_local_qitem_id, receipt.node_id, receipt.hub_url, receipt.hub_seat) as
+      Array<{ local_qitem_id: string; hub_qitem_id: string }>;
+    for (const row of questions) known.set(row.hub_qitem_id, row.local_qitem_id);
+  }
+  const named = [...known].filter(([hubId, localId]) => hubId !== localId && text.includes(hubId)).map(([hubId, localId]) => `hub item ${hubId} is ${localId} here`);
+  return named.length ? `; ${named.join("; ")}` : "";
 }
 
 /** One pass's reading of this binding's open requests, on the pass's hub session. Open requests of an ended binding for
