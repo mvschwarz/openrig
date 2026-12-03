@@ -3823,6 +3823,10 @@ export class SessionTransport {
         const seen = await readOwn();
         return seen === "full" || seen === "collapsed";
       };
+      // After a reading that showed this message still staged, a look that can't read the box adds no evidence either
+      // way: the stop stands until the box is seen clear or showing something else.
+      const stagedAfter = (seen: Awaited<ReturnType<typeof readOwn>>, lastSawStaged: boolean) =>
+        seen === "full" || seen === "collapsed" || (seen === "unreadable" && lastSawStaged);
       if (left.occupant !== this.currentOccupant(nodeId) || !await stillOwn()) { this.ownLeftovers.delete(nodeId); return false; }
       let watch: PromptSubmitWatch | null = null;
       try { watch = this.eventBus ? watchPromptSubmit({ db: this.db, eventBus: this.eventBus, sessionRegistry: this.sessionRegistry, sleep: this.sleep }, nodeId, sessionName) : null; }
@@ -3832,7 +3836,8 @@ export class SessionTransport {
         const entered = await guardedEnter(left.text, stillOwn, cancelledNow);
         if (!entered.ok) {
           if (entered.changed) this.ownLeftovers.delete(nodeId);
-          else ownLeftoverStillStaged = await stillOwn();
+          // The box showed this message just before that Enter.
+          else ownLeftoverStillStaged = stagedAfter(await readOwn(), true);
           return false;
         }
         ownLeftoverPressed = true;
@@ -3847,7 +3852,7 @@ export class SessionTransport {
         if (submission?.state !== "reported") {
           const remaining = await readOwn();
           if (remaining !== "clear") {
-            ownLeftoverStillStaged = remaining === "full" || remaining === "collapsed";
+            ownLeftoverStillStaged = stagedAfter(remaining, submission?.state === "unconfirmed" && submission.staged);
             return false;
           }
         }
@@ -4374,7 +4379,7 @@ export class SessionTransport {
     if (ownLeftoverStillStaged) {
       return observe({ ok: false, sessionName, reason: "target_needs_input", sent: false, inputPhase: "not_reached",
         ...(waitMode ? waitEvidence : {}),
-        error: `OpenRig couldn't submit its earlier message in '${sessionName}'; it is still in the input box. This new message was not typed. Inspect the earlier message before retrying.` });
+        error: `OpenRig couldn't submit its earlier message in '${sessionName}'; it was still in the input box when OpenRig last read it. This new message was not typed. Inspect the earlier message before retrying.` });
     }
 
     // 3. Deliver ordinary messages as paste, audited prompt answers as key input.

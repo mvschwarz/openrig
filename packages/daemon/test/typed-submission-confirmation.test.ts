@@ -495,6 +495,63 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(second).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
   });
 
+  it.each(["codex", "claude-code"])("%s: after exhausted Enters, a look that can't read the box keeps the stop under deliver", async (runtime) => {
+    // The confirmation's last look saw the message still staged; the one more look after it fails. That adds no evidence,
+    // so the next message isn't typed onto it, and the earlier message stays OpenRig's for the send after.
+    const s = seat({ runtime, lost: 6 });
+    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    const t = s.transport as never as { confirmTypedSubmission: (input: unknown) => Promise<{ state: string; staged?: boolean }> };
+    const confirm = t.confirmTypedSubmission.bind(s.transport);
+    let failNext = false;
+    const spy = vi.spyOn(t, "confirmTypedSubmission").mockImplementation(async (input) => {
+      const result = await confirm(input);
+      if (result.state === "unconfirmed" && result.staged) failNext = true;
+      return result;
+    });
+    const capture = vi.mocked(s.tmux.capturePaneContent);
+    const original = capture.getMockImplementation()!;
+    capture.mockImplementation(async (...args) => {
+      if (failNext) { failNext = false; throw new Error("capture unavailable"); }
+      return original(...args);
+    });
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(spy).toHaveBeenCalled();
+    expect(s.submitted, JSON.stringify({ runtime, calls: s.calls, actual: second })).toEqual([]);
+    expect(s.state.pastes).toBe(1);
+    expect(second).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
+    expect(second.error).toContain("earlier message");
+    spy.mockRestore();
+    capture.mockImplementation(original);
+    const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
+  it.each(["codex", "claude-code"])("%s: after an Enter on the leftover that didn't go through, a look that can't read the box keeps the stop under deliver", async (runtime) => {
+    const s = seat({ runtime, lost: 3 });
+    expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
+    const capture = vi.mocked(s.tmux.capturePaneContent);
+    const original = capture.getMockImplementation()!;
+    let failNext = false;
+    capture.mockImplementation(async (...args) => {
+      if (failNext) { failNext = false; throw new Error("capture unavailable"); }
+      return original(...args);
+    });
+    // The leftover's Enter fails before the key (not because its box changed); the look after it can't read the box.
+    s.at.adapterCheck = async () => { failNext = true; throw new Error("the key could not be sent"); };
+    const enters = s.calls.filter((call) => call === "enter").length;
+    const second = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.calls.filter((call) => call === "enter")).toHaveLength(enters);
+    expect(s.submitted, JSON.stringify({ runtime, calls: s.calls, actual: second })).toEqual([]);
+    expect(s.state.pastes).toBe(1);
+    expect(second).toMatchObject({ ok: false, sent: false, inputPhase: "not_reached" });
+    s.at.adapterCheck = undefined;
+    capture.mockImplementation(original);
+    const retry = await send(s, "Reply with the single word EPSILON.", undefined, () => true);
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(retry).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
   it.each(["codex", "claude-code"])("%s: a still-staged owned message never absorbs the next send after retry exhaustion", async (runtime) => {
     const s = seat({ runtime, lost: 6 });
     expect(await send(s, ENVELOPE, undefined, () => true)).toMatchObject({ submission: "unconfirmed" });
