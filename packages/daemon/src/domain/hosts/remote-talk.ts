@@ -3,6 +3,7 @@
 // daemon-side so a client of this daemon can talk to that seat without leaving the machine it's operating. The
 // remote daemon runs its own /api/transport routes unchanged, so its resolution, its prompt and input guards and its
 // delivery outcomes are the ones that decide. Nothing here makes a queue row.
+import type { RunnerReceipt } from "../outbox-handler.js";
 import { wrapPaneEnvelope } from "../../lib/pane-envelope.js";
 import { getSelfHostId } from "./fanout-contract.js";
 import { loadHostRegistry, resolveHost, type HostRegistryLoadResult, type HttpHostEntry } from "./hosts-registry-reader.js";
@@ -45,6 +46,7 @@ export interface RemoteSendInput {
   text: string;
   /** This daemon's transport-derived sender (the X-OpenRig-Session header), never a body claim; null when unsigned. */
   sender: string | null;
+  senderIssuedConversation?: boolean;
   verify?: boolean;
   force?: boolean;
   waitForIdleMs?: number;
@@ -73,7 +75,7 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
   const stamp = (deps.now?.() ?? new Date()).toISOString();
   // A danger-override send types the text as given, as the CLI's raw path does.
   const raw = input.dangerouslyInteract === true;
-  const text = raw ? input.text : wrapPaneEnvelope(origin, input.session, input.text, { stampISO: stamp });
+  const text = raw ? input.text : wrapPaneEnvelope(origin, input.session, input.text, { stampISO: stamp, senderIssuedConversation: input.senderIssuedConversation });
   const sentLine = raw ? null : text.split("\n").find((line) => line.startsWith("Sent: ")) ?? null;
   const res = await remoteJsonRequest(target.host, "/api/transport/send", {
     method: "POST",
@@ -90,13 +92,37 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
     fetchImpl: deps.fetchImpl, env: deps.env, readFile: deps.readFile,
   });
   const base = { host: input.host, session: input.session, stamp, sentLine };
+  const unconfirmed = (error: string, remote?: unknown, remoteStatus?: number): TalkReply => {
+    const result = remote && typeof remote === "object" ? remote as Record<string, unknown> : undefined;
+    return { status: 202, body: {
+      ok: false, ...base, outcome: "unconfirmed", error,
+      guidance: "The message may have reached the seat; its outcome is unconfirmed. Read the remote result and the seat's transcript before sending it again.",
+      ...(result?.sent !== undefined ? { sent: result.sent } : {}),
+      ...(result?.inputPhase !== undefined ? { inputPhase: result.inputPhase } : {}),
+      ...(remote !== undefined ? { remote } : {}), ...(remoteStatus !== undefined ? { remoteStatus } : {}),
+    } };
+  };
+  const payload = res.ok || res.kind === "http" ? res.payload : undefined;
+  const remote = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : null;
+  const native = remote?.runnerReceipt as Partial<RunnerReceipt> | undefined;
+  // Admission is not submission. Keep the native channel's unknown/erased reconciliation honest, as the CLI does.
+  const nativeUnknown = native && (native.reconciliation || native.erasedAt || native.result?.submissionUnknown
+    || (native.stage !== "submitted" && native.stage !== "completed"));
   if (res.ok) {
-    const remote = (res.payload && typeof res.payload === "object" ? res.payload : {}) as Record<string, unknown>;
-    const outcome = typeof remote.outcome === "string" ? remote.outcome : remote.ok === true ? "delivered" : "not_delivered";
-    return { status: 200, body: { ok: remote.ok === true, ...base, outcome, remote } };
+    if (!remote || typeof remote.ok !== "boolean" || nativeUnknown || remote.outcome === "unconfirmed"
+      || (native && typeof remote.outcome !== "string" && remote.ok && remote.sent !== true)) {
+      return unconfirmed("The remote did not confirm delivery.", payload, res.status);
+    }
+    const outcome = typeof remote.outcome === "string" ? remote.outcome : remote.ok ? "delivered" : "not_delivered";
+    return { status: 200, body: { ok: remote.ok, ...base, outcome, remote } };
   }
   if (res.kind === "http") {
     const auth = res.status === 401 || res.status === 403;
+    const noInput = remote?.sent === false && remote.inputPhase === "not_reached";
+    const written = remote?.sent === true || remote?.inputPhase === "written" || remote?.inputPhase === "submitted";
+    if (!auth && (nativeUnknown || remote?.outcome === "unconfirmed" || written || (!noInput && res.status! >= 500))) {
+      return unconfirmed(res.detail, payload, res.status);
+    }
     return { status: 502, body: { ok: false, ...base, outcome: auth ? "auth-failed" : "refused", remoteStatus: res.status,
       remote: res.payload ?? null, error: res.detail || `HTTP ${res.status}` } };
   }
@@ -104,9 +130,7 @@ export async function sendToRemoteSeat(input: RemoteSendInput, deps: TalkDeps = 
   if (requestNeverConnected(res)) {
     return { status: 502, body: { ok: false, ...base, outcome: "unavailable", error: `Host '${input.host}' wasn't reached: ${res.detail}` } };
   }
-  return { status: 202, body: { ok: false, ...base, outcome: "unconfirmed",
-    error: res.kind === "timeout" ? `No answer from host '${input.host}' in time.` : res.detail,
-    guidance: "The message may have reached the seat. Read its transcript before sending it again." } };
+  return unconfirmed(res.kind === "timeout" ? `No answer from host '${input.host}' in time.` : res.detail);
 }
 
 /** Capture a seat's screen on a registered machine, through its own /api/transport/capture: the point-in-time "screen

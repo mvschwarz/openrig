@@ -3,6 +3,7 @@
 // must not be used for a remote seat. No database is attached: a remote send writes nothing on this machine.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Hono } from "hono";
+import Database from "better-sqlite3";
 import { transportRoutes } from "../src/routes/transport.js";
 import { setSelfHostId } from "../src/domain/hosts/fanout-contract.js";
 import { isReadThroughPath } from "../src/domain/hosts/read-through.js";
@@ -21,6 +22,7 @@ let calls: Call[];
 let answer: (call: Call) => Promise<Response>;
 let local: { resolveSessions: ReturnType<typeof vi.fn>; send: ReturnType<typeof vi.fn>; capture: ReturnType<typeof vi.fn> };
 let app: Hono;
+let senderDb: Database.Database | undefined;
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const failWith = (code: string) => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
@@ -43,13 +45,14 @@ beforeEach(() => {
   app = new Hono();
   app.use("*", async (c, next) => {
     c.set("sessionTransport" as never, local as never);
+    if (senderDb) c.set("db" as never, senderDb as never);
     c.set("hostRegistryLoader" as never, (() => ({ ok: true, registry: REGISTRY })) as never);
     c.set("remoteFetchImpl" as never, fakeFetch as never);
     await next();
   });
   app.route("/api/transport", transportRoutes());
 });
-afterEach(() => { setSelfHostId(null); });
+afterEach(() => { senderDb?.close(); senderDb = undefined; setSelfHostId(null); });
 
 const send = async (body: Record<string, unknown>, sender?: string) => {
   const res = await app.request("/api/transport/send", { method: "POST",
@@ -163,4 +166,82 @@ it("the seat's transcript tail is a read the primary passes through to its machi
   expect(isReadThroughPath("/api/transcripts/dev-impl@lab/tail")).toBe(true);
   expect(isReadThroughPath("/api/transcripts/dev-impl@lab/grep")).toBe(false);
   expect(isReadThroughPath("/api/transcripts/dev-impl@lab/tail/more")).toBe(false);
+});
+
+it.each([
+  { stage: "accepted" },
+  { stage: "queued" },
+  { stage: "submitted", result: { submissionUnknown: true } },
+  { stage: "completed", erasedAt: "2026-12-03T20:00:00Z" },
+])("an accepted native receipt without known delivery stays unconfirmed: %j", async (runnerReceipt) => {
+  answer = async () => json(200, { ok: true, runnerReceipt,
+    ...(runnerReceipt.stage === "completed" ? { sent: true } : {}) });
+  const out = await send({ session: "dev-impl@lab", text: "hello", host: "box2" }, "dev-lead@lab");
+  expect(out).toMatchObject({ status: 202, data: { ok: false, outcome: "unconfirmed", remote: { runnerReceipt } } });
+});
+
+it("a remote unconfirmed storage result is not relabeled as a refusal", async () => {
+  const remote = { ok: false, outcome: "unconfirmed", sent: false, persisted: null,
+    error: "Message-record storage is unconfirmed; no delivery was attempted." };
+  answer = async () => json(503, remote);
+  const out = await send({ session: "dev-impl@lab", text: "hello", host: "box2" });
+  expect(out).toMatchObject({ status: 202, data: { outcome: "unconfirmed", remoteStatus: 503, remote } });
+});
+
+it.each(["not JSON", "{}", "null"])("a success status without a usable send result stays unconfirmed: %s", async (body) => {
+  answer = async () => new Response(body, { status: 200 });
+  const out = await send({ session: "dev-impl@lab", text: "hello", host: "box2" });
+  expect(out).toMatchObject({ status: 202, data: { ok: false, outcome: "unconfirmed" } });
+});
+
+it("keeps a declared remote retention result and a confirmed native submission", async () => {
+  const retained = { ok: true, outcome: "retained", sent: false };
+  answer = async () => json(200, retained);
+  expect(await send({ session: "dev-impl@lab", text: "hello", host: "box2" })).toMatchObject({
+    status: 200, data: { ok: true, outcome: "retained", remote: retained } });
+  answer = async () => json(200, { ok: true, sent: true, runnerReceipt: { stage: "submitted" } });
+  expect(await send({ session: "dev-impl@lab", text: "hello", host: "box2" })).toMatchObject({
+    status: 200, data: { ok: true, outcome: "delivered" } });
+});
+
+it("uses an issued conversation's existing reply route, determined on the sending daemon", async () => {
+  // Only the existing issued-address lookup reads this fixture; no destination or local send is involved.
+  senderDb = new Database(":memory:");
+  senderDb.exec("CREATE TABLE queue_items (return_route TEXT, return_route_basis TEXT)");
+  const sender = "conversation-0123456789ab@kernel";
+  senderDb.prepare("INSERT INTO queue_items (return_route, return_route_basis) VALUES (?, 'issued')").run(sender);
+  await send({ session: "dev-impl@lab", text: "hello", host: "box2", actorSession: "body-claim@lab" }, sender);
+  expect(calls[0]!.headers["X-OpenRig-Session"]).toBe(sender + "@host-self");
+  const text = String(calls[0]!.body.text);
+  expect(text).toContain("the person's conversation reads it when it next looks");
+  expect(text).toContain("rig queue create --destination " + sender + "@host-self");
+  expect(text).not.toContain("body-claim@lab");
+});
+
+it.each([502, 409])("a partial remote write keeps its outcome and input evidence: HTTP %s", async (status) => {
+  const remote = { ok: false, outcome: "failed", sent: true, inputPhase: "written", reason: "submit_failed",
+    error: "Text was typed; Enter could not be confirmed." };
+  answer = async () => json(status, remote);
+  expect(await send({ session: "dev-impl@lab", text: "hello", host: "box2" })).toMatchObject({
+    status: 202, data: { outcome: "unconfirmed", sent: true, inputPhase: "written", remoteStatus: status, remote } });
+});
+
+it("a server error without a no-input result stays unconfirmed", async () => {
+  answer = async () => json(500, { error: "No result was returned." });
+  expect(await send({ session: "dev-impl@lab", text: "hello", host: "box2" })).toMatchObject({
+    status: 202, data: { outcome: "unconfirmed", remoteStatus: 500 } });
+});
+
+it("a pre-input failure remains a refusal rather than suggesting text was typed", async () => {
+  const remote = { ok: false, sent: false, inputPhase: "not_reached", reason: "guard_target_changed" };
+  answer = async () => json(502, remote);
+  expect(await send({ session: "dev-impl@lab", text: "hello", host: "box2" })).toMatchObject({
+    status: 502, data: { outcome: "refused", remoteStatus: 502, remote } });
+});
+
+it("an ordinary typed send without a submission field keeps the CLI's success semantics", async () => {
+  const remote = { ok: true, sessionName: "dev-impl@lab" };
+  answer = async () => json(200, remote);
+  expect(await send({ session: "dev-impl@lab", text: "hello", host: "box2" })).toMatchObject({
+    status: 200, data: { ok: true, outcome: "delivered", remote } });
 });

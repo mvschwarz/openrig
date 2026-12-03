@@ -13,6 +13,7 @@ import type { QueueRepository, QueueDestinationAdvisory } from "../domain/queue-
 import { wrapPaneEnvelope } from "../lib/pane-envelope.js";
 import { isBoundTerminalSeat } from "../domain/terminal-seat.js";
 import { physicalSessionName } from "../domain/session-registry.js";
+import { isIssuedConversationAddress } from "../domain/issued-conversation-address.js";
 import { resolvesToLocalHost } from "../domain/hosts/fanout-contract.js";
 import { captureRemoteSeat, sendToRemoteSeat, type TalkDeps } from "../domain/hosts/remote-talk.js";
 
@@ -180,7 +181,8 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         return c.json({ ok: false, host, reason: "remote_send_unsupported_option",
           error: "A send to another machine's seat takes a plain message: expectedIdentity, submitOnly and deliveryId apply to this machine's seats only. No text was sent." }, 400);
       }
-      const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor, verify: body.verify,
+      const reply = await sendToRemoteSeat({ host, session: body.session, text: body.text, sender: derivedActor,
+        senderIssuedConversation: !!db && !!derivedActor && isIssuedConversationAddress(db, derivedActor), verify: body.verify,
         force: body.force, waitForIdleMs: body.waitForIdleMs, dangerouslyInteract: body.dangerouslyInteract,
         typeWithoutChecking: body.typeWithoutChecking, reason: body.reason, urgent: body.urgent === true }, talkDeps(c));
       return c.json(reply.body, reply.status);
