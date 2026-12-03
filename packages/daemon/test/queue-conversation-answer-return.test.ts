@@ -109,7 +109,7 @@ describe("a conversation's close of a seat's row, with its words, goes back to t
     const question = await ask(address);
     const closed = await (await answer(address, question.qitemId)).json() as { advisories?: Array<{ code: string; message: string }> };
     expect(closed.advisories).toContainEqual(expect.objectContaining({ code: "conversation_answer_recorded",
-      message: "The rigs skill you're following for this person (in your skills list) makes its optional openrig plugin offer here (its step 2). If this app "
+      message: "The rigs skill you're following for this person (in your skills list, or the file you read it from) makes its optional openrig plugin offer here (its step 2). If this app "
         + "doesn't already have the plugin and you haven't offered it in this conversation, ask them once no other question to them "
         + "is still open (relay any that is, and wait for the reply, first), in a message of its own, before relaying anything new; "
         + "in Codex, ask in your reply and end your turn. After a yes, until it's installed or they say not now, end each message to "

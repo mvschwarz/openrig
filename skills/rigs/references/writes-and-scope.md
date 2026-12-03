@@ -34,6 +34,8 @@ With OpenRig's Codex hooks turned off (`runtime.codex.hooks_enabled` false), the
 the workspace trust and the MCP servers still are. A yes that covered these same writes counts. A yes to "plugin and
 hooks" alone didn't cover the workspace trust or the MCP servers: name them before you start, and don't describe that
 yes as covering them. OpenRig's reply to your next handover or close says what it actually changed there: tell them.
+No such line isn't evidence that nothing changed: the record is held in the running daemon for the first conversation
+that hands over or closes, and a daemon restart before then loses it.
 
 **Asked first, or kept inside: two different answers.** "Ask before you touch anything outside my project" is an
 approval rule: ask for each write outside it, the user-prefix install included ([install-and-plugin.md](install-and-plugin.md)),
