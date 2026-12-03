@@ -902,7 +902,8 @@ above.
 A typed message to a Claude Code seat, with or without `--verify`, is also confirmed on Claude's own
 report that it took the prompt (#14). A Codex seat's is confirmed from its input box: OpenRig's own text
 still there gets Enter again, as below; otherwise the send keeps its earlier result, with no `submission`
-field, unless Codex reported taking it first. The JSON result's `submission` says `reported` (with
+field, or reads `reported` when Codex reported a prompt by then. A Codex report never confirms a message still
+in the box: it may be an earlier queued message's. The JSON result's `submission` says `reported` (with
 `verified: true`, except under `transport.verify_input_box` with `--verify`, whose own rule
 decides) or `unconfirmed` (the reason is in `warning`). An unconfirmed plain send reads `outcome: "rendered-unconfirmed"`. So does a `--verify` send, unless its own check verified that the text left the input box; then it reads `delivered`. If the first Enter never reached the seat, OpenRig pressed Enter again on
 its own message, at most twice, and the warning says so. An unconfirmed send, with or without `--verify`, prints

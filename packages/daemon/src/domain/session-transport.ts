@@ -4511,8 +4511,8 @@ export class SessionTransport {
       }
 
       // #14: the runtime's own report that it took this message, watched from just before the Enter (#4096's watch): Claude's
-      // UserPromptSubmit hook. A Codex seat is confirmed from its input box, and its report counts only if it comes first
-      // (`confirmTypedSubmission`). A typed message only: an audited prompt answer and managed compaction's own input keep
+      // UserPromptSubmit hook. A Codex seat is confirmed from its input box, and its report counts only once the box no
+      // longer shows this message (`confirmTypedSubmission`). A typed message only: an audited prompt answer and managed compaction's own input keep
       // their rules.
       // Observation only: a watch that can't be set up leaves the send as before.
       if ((runtime === "claude-code" || runtime === "codex") && !promptOverride && !opts?.preserveInput && !opts?.typedExactly && sessionMeta.nodeId && this.eventBus) {
@@ -4648,13 +4648,20 @@ export class SessionTransport {
     // A seat whose hooks aren't known to report gets one look, as a fresh start's does: only OpenRig's own text still in
     // the box changes anything there, and no report is waited for.
     // Codex reports UserPromptSubmit only when queued input is submitted, not when a busy seat takes it into its queue, so a
-    // Codex seat is confirmed from its box alone, as a seat without reporting hooks is; a report that arrives first counts.
+    // Codex seat is confirmed from its box alone, as a seat without reporting hooks is. Its report may be an earlier queued
+    // message's, so it counts only once the box no longer shows OpenRig's own text, never for a message still staged.
     const hooked = () => runtime !== "codex" && watch.hooked;
     const firstLook = () => hooked() ? SUBMIT_REPORT_FIRST_LOOK_MS : 200;
-    if (await watch.wait(firstLook())) return { state: "reported", retries };
+    const reportedBeforeLook = async (): Promise<boolean> => {
+      if (runtime !== "codex") return watch.wait(firstLook());
+      await this.sleep(firstLook());
+      return false;
+    };
+    const ownStillThere = (seen: string) => seen === "full" || seen === "collapsed";
+    if (await reportedBeforeLook()) return { state: "reported", retries };
     for (;;) {
       let seen = await look();
-      if (watch.submitted) return { state: "reported", retries };
+      if (watch.submitted && (runtime !== "codex" || !ownStillThere(seen))) return { state: "reported", retries };
       if (seen !== "full" && seen !== "collapsed" && !hooked()) return { state: "clear", retries };
       if (seen === "clear") {
         if (await watch.wait(STARTUP_SUBMIT_EVIDENCE_WAIT_MS)) return { state: "reported", retries };
@@ -4678,7 +4685,7 @@ export class SessionTransport {
       }
       if (!entered.ok) return { state: "unconfirmed", retries, staged: true, reason: `the message is still in its input box, unsent, and pressing Enter on it again didn't go through (${entered.detail})` };
       retries++;
-      if (await watch.wait(firstLook())) return { state: "reported", retries };
+      if (await reportedBeforeLook()) return { state: "reported", retries };
     }
   }
 

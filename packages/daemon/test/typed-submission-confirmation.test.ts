@@ -276,6 +276,22 @@ describe("a typed message to a Claude seat counts as taken on Claude's own repor
     expect(result.submission).not.toBe("reported");
   });
 
+  it("Codex: a report from an earlier queued message never confirms a message still in the box", async () => {
+    // Codex reports UserPromptSubmit when it submits queued input, so an earlier message's report can arrive just as this
+    // message's Enter is lost. Before, that report confirmed this message, and its leftover was forgotten.
+    const s = seat({ runtime: "codex", lost: 3 });
+    let earlier = true;
+    s.at.enter = () => { if (earlier) { earlier = false; s.hook("UserPromptSubmit"); } };
+    const result = await send(s, ENVELOPE);
+    expect(s.calls).toEqual(["paste:From: dev-lead@my-rig", "enter", "enter", "enter"]);
+    expect(s.submitted).toEqual([]);
+    expect(result).toMatchObject({ ok: true, submission: "unconfirmed", verified: false });
+    expect(result.warning).toContain("the message is still in its input box, unsent");
+    const second = await send(s, "Reply with the single word EPSILON.");
+    expect(s.submitted).toEqual([ENVELOPE, "Reply with the single word EPSILON."]);
+    expect(second).toMatchObject({ ok: true, ownPasteSubmitted: true });
+  });
+
   it("Codex: a seat whose hooks report nothing still gets one more Enter on its staged text", async () => {
     const s = seat({ runtime: "codex", lost: 1, reports: false });
     await send(s, "hello there");

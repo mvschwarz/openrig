@@ -177,7 +177,8 @@ Routes: `packages/daemon/src/routes/{transport,transcripts,ask,chat,whoami}.ts`
    seat takes a message into its queue (measured on Codex 0.171.0), so waiting for the report made a send to a busy
    Codex seat wait about 11 s and read unconfirmed though it was delivered. The box is read 200 ms after Enter: OpenRig's
    own text still there gets the same guarded Enter, at most twice, and anything else keeps the send's earlier result
-   (no `submission` field). A report that arrives before that look still reads `reported`. OpenRig's own text is read
+   (no `submission` field), or `reported` when Codex reported a prompt by then. A report never confirms a message still
+   in the box, since it may be an earlier queued message's. OpenRig's own text is read
    with Codex's box reader (`codexInputBox`): the box's rows with whitespace removed equal the text, or Codex's
    `[Pasted Content N chars]` label with N equal to the text's length counted both ways, with the same no-client-activity
    rule. Codex 0.171 wraps a status line wider than the pane onto further rows (its default model, folder and thread name,
