@@ -43,8 +43,31 @@ function tmuxAvailableSync(): boolean {
 
 const seats: string[] = [];
 afterAll(async () => {
-  for (const s of seats) await tmux(`kill-session -t ${q(s)}`).catch(() => {}); // BY NAME, never kill-server
+  for (const s of seats) await tmux(`kill-session -t ${q(`=${s}`)}`).catch(() => {}); // BY NAME, never kill-server
 });
+
+it.runIf(tmuxAvailableSync())("removes only an unguarded staging session with the exact sole pane in real tmux", async () => {
+  const stage = "fork stage";
+  const neighbor = "fork stage neighbor";
+  const sessions = await tmux("list-sessions -F '#{session_name}'").catch(() => "");
+  expect(sessions).not.toMatch(/dev-guard@|dev-planner@|orch-|review-/);
+  seats.push(stage, neighbor);
+  await tmux(`-f /dev/null new-session -d -s ${q(stage)}`);
+  await tmux(`new-session -d -s ${q(neighbor)}`);
+  const adapter = new TmuxAdapter(exec);
+  const [owned] = await adapter.listPanes(stage, true);
+  expect(owned?.id).toMatch(/^%\d+$/);
+
+  await tmux(`new-window -d -t ${q(`=${stage}:`)} -n extra`);
+  expect(await adapter.killSession(stage, undefined, owned!.id)).toMatchObject({ ok: false, code: "guard_target_changed" });
+  expect((await adapter.listPanes(stage, true)).map(pane => pane.id)).toContain(owned!.id);
+  expect(await adapter.listWindows(stage)).toEqual(expect.arrayContaining([expect.objectContaining({ name: "extra" })]));
+  await tmux(`kill-window -t ${q(`=${stage}:extra`)}`);
+
+  expect(await adapter.killSession(stage, undefined, owned!.id)).toEqual({ ok: true });
+  expect(await adapter.probeSession(stage)).toMatchObject({ state: "absent" });
+  expect(await adapter.probeSession(neighbor)).toMatchObject({ state: "present" });
+}, 30_000);
 
 it.runIf(tmuxAvailableSync())("keeps the exact interactive Claude fork process when the next fork fails in real tmux", async () => {
   const sessions = await tmux("list-sessions -F '#{session_name}'").catch(() => "");

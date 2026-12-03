@@ -2759,7 +2759,8 @@ export class TmuxAdapter {
       ? `#{&&:#{==:#{session_windows},1},#{&&:#{==:#{window_panes},1},#{==:#{pane_id},${expectedSolePane}}}}` : null;
     const condition = sameServer && solePane ? `#{&&:${sameServer},${solePane}}` : sameServer ?? solePane;
     const effect = (verb: string, flag: string): string[] => condition
-      ? ["tmux", "if-shell", "-F", "-t", session, condition,
+      // if-shell resolves a pane. A bare exact session name (=name) does not provide its pane formats.
+      ? ["tmux", "if-shell", "-F", "-t", exactTarget(name, "pane"), condition,
         `${verb} ${flag} '${session}'`, `display-message -p ${changed}`]
       : ["tmux", verb, flag, session];
     const stageChanged = `The staging pane, window count, or terminal changed in ${session}; the session was left in place.`;
