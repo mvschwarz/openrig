@@ -190,7 +190,7 @@ export function validateAgentSpec(raw: unknown): ValidationResult {
   // #4314: a wrapper spec extends one stock spec: it adds resources and selections, and replaces nothing.
   const wraps = obj["wraps"];
   const isWrapper = wraps !== undefined;
-  if (isWrapper) errors.push(...validateWrapper(obj));
+  if (isWrapper) errors.push(...validateWrapper(obj, advisories));
 
   // Defaults lifecycle + launch preference advisories
   if (obj["defaults"] && typeof obj["defaults"] === "object") {
@@ -399,8 +399,9 @@ function validateUsesBlock(uses: Record<string, unknown>, label: string, check: 
 
 const WRAPPER_PROFILE_KEYS = new Set(["adds"]);
 
-/** #4314: what a wrapper spec may and may not say. Errors only; the base's profiles are checked at resolve time. */
-function validateWrapper(obj: Record<string, unknown>): string[] {
+/** #4314: what a wrapper spec may and may not say. Returns the errors; a wrapper's `adds.uses` shape advisories go to `advisories`,
+ *  as for an ordinary profile's `uses`. The base's profiles are checked at resolve time. */
+function validateWrapper(obj: Record<string, unknown>, advisories: string[]): string[] {
   const errors: string[] = [];
   const wraps = obj["wraps"];
   if (!wraps || typeof wraps !== "object" || Array.isArray(wraps)) return ["wraps: must be an object with a ref"];
@@ -412,7 +413,6 @@ function validateWrapper(obj: Record<string, unknown>): string[] {
   if (refErr) errors.push(refErr.replace("imports[0].ref", "wraps.ref"));
   const verErr = validateImportVersion(w["version"], 0);
   if (verErr) errors.push(verErr.replace("imports[0].version", "wraps.version"));
-  if (typeof obj["name"] === "string" && obj["name"].includes(":")) errors.push(`name: "${obj["name"]}" contains a colon, which conflicts with qualified ref syntax (namespace:id)`);
   if (obj["defaults"] !== undefined) errors.push("defaults: a wrapper keeps its base's defaults; it does not set its own");
   if (obj["startup"] !== undefined && obj["startup"] !== null) errors.push("startup: a wrapper has no startup layer of its own; the base's startup is kept as it is");
   const profiles = obj["profiles"];
@@ -436,9 +436,7 @@ function validateWrapper(obj: Record<string, unknown>): string[] {
     const uses = (adds as Record<string, unknown>)["uses"];
     if (uses === undefined || uses === null) continue;
     if (typeof uses !== "object" || Array.isArray(uses)) { errors.push(`profiles.${name}.adds.uses: must be an object`); continue; }
-    const checked: string[] = [];
-    validateUsesBlock(uses as Record<string, unknown>, `profiles.${name}.adds.uses`, { errors: checked, advisories: [], hasImports: true, allLocalIds: {}, requireLocal: false });
-    errors.push(...checked);
+    validateUsesBlock(uses as Record<string, unknown>, `profiles.${name}.adds.uses`, { errors, advisories, hasImports: true, allLocalIds: {}, requireLocal: false });
   }
   return errors;
 }

@@ -508,6 +508,13 @@ function sameResource(a: QualifiedResource, b: QualifiedResource): boolean {
   return a.sourcePath === b.sourcePath && (a.resource as { id: string }).id === (b.resource as { id: string }).id;
 }
 
+/** A subagent is projected as one file named after its source file, whatever its id, so two selected subagents whose files share a
+ *  name would overwrite one another. Skills, plugins and extensions are projected under their effective id, and guidance is merged
+ *  by it, so distinct ids keep those apart. */
+function subagentFile(entry: QualifiedResource): string {
+  return nodePath.basename((entry.resource as { path: string }).path);
+}
+
 function resolveSelections(
   profile: ProfileSpec,
   pools: ResourcePools,
@@ -520,14 +527,40 @@ function resolveSelections(
   const added = resolveProfileUses({ ...profile, uses: profile.adds }, pools.pool, baseSpecName, errors, skippedSkills, "Profile adds");
   if (!inherited || !added) return null;
   for (const cat of RESOURCE_CATEGORIES) {
+    // One resource is one copy, whatever it was called or however often the stock profile selects it: the same-id check below
+    // then sees each stock resource once.
+    inherited[cat] = inherited[cat].filter((entry, at, all) => all.findIndex((first) => sameResource(first, entry)) === at);
+    const addedHere: QualifiedResource[] = [];
     for (const entry of added[cat]) {
       if (inherited[cat].some((existing) => sameResource(existing, entry))) continue;
-      const clash = inherited[cat].find((existing) => existing.effectiveId === entry.effectiveId);
-      if (clash) {
-        errors.push(`Profile adds ${cat}: "${entry.effectiveId}" is ambiguous with the profile's own "${clash.effectiveId}" (declared in: ${clash.sourceSpec}, ${entry.sourceSpec}). Give the added resource its own id, or leave it out`);
-        continue;
+      const clashAt = inherited[cat].findIndex((existing) => existing.effectiveId === entry.effectiveId);
+      if (clashAt >= 0) {
+        // Two different resources under one id, both selected: the stock one is shown under the stock spec's qualifier,
+        // exactly the name the wrapper's pool already gives it, and the added one keeps the id the wrapper's author wrote.
+        const clash = inherited[cat][clashAt]!;
+        if (clash.sourceSpec === "discovered") {   // found on disk, not declared by a spec: there is no spec name to qualify it by
+          errors.push(`Profile adds ${cat}: "${entry.effectiveId}" is ambiguous with the profile's own "${clash.effectiveId}" (found on disk at ${clash.sourcePath}; declared in: ${entry.sourceSpec}). Give the added resource its own id, or leave it out`);
+          continue;
+        }
+        const qualified = `${clash.sourceSpec}:${(clash.resource as { id: string }).id}`;
+        if (qualified === clash.effectiveId || inherited[cat].some((existing) => existing.effectiveId === qualified)) {   // the name is taken: the two cannot be told apart
+          errors.push(`Profile adds ${cat}: "${entry.effectiveId}" is declared by both ${clash.sourceSpec} and ${entry.sourceSpec} under one name. Give the added resource its own id, or leave it out`);
+          continue;
+        }
+        inherited[cat][clashAt] = { ...clash, effectiveId: qualified };
       }
       inherited[cat].push(entry);
+      addedHere.push(entry);
+    }
+    // Checked on the merged selections, whatever the two are called: a subagent is written as one file named after its source file.
+    if (cat === "subagents") {
+      for (const entry of addedHere) {
+        const other = inherited[cat].find((existing) => existing !== entry && subagentFile(existing) === subagentFile(entry) && !sameResource(existing, entry));
+        if (other) {
+          errors.push(`Profile adds ${cat}: "${entry.effectiveId}" (declared in: ${entry.sourceSpec}) and "${other.effectiveId}" (declared in: ${other.sourceSpec}) would be projected to the same file, ${subagentFile(entry)}. ` +
+            "Give the added resource's file its own name, or leave it out");
+        }
+      }
     }
   }
   return errors.length > 0 ? null : inherited;

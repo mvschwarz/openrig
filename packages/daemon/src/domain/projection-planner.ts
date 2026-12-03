@@ -108,6 +108,7 @@ export function planProjection(input: ProjectionInput): PlanResult {
   const errors: string[] = [];
   const diagnostics: string[] = [];
   const entries: ProjectionEntry[] = [];
+  const fragmentSources: FragmentSource[] = [];
 
   // Check for import/import ambiguity in selected resources
   const ambiguityErrors = checkAmbiguity(config.selectedResources, collisions);
@@ -176,6 +177,7 @@ export function planProjection(input: ProjectionInput): PlanResult {
         if (resource.runtime === "claude-code" && isClaudeJsonFragmentType(resource.type) && resource.onRestore === "follow_source") {
           entry.onRestore = "follow_source";
         }
+        if (isClaudeJsonFragmentType(resource.type)) fragmentSources.push({ id: resource.id, effectiveId: qr.effectiveId, type: resource.type, absolutePath });
       }
 
       if (catKey === "plugins") {
@@ -227,6 +229,11 @@ export function planProjection(input: ProjectionInput): PlanResult {
     }
   }
 
+  // Two settings fragments of one declared id (a stock one and a wrapper's own) are merged into one file, the later over the earlier:
+  // a value they set differently is said before either is written.
+  const fragmentErrors = sameIdFragmentConflicts(fragmentSources, fsOps);
+  if (fragmentErrors.length > 0) return { ok: false, errors: fragmentErrors };
+
   // Sort deterministically: by category then effectiveId
   entries.sort((a, b) => {
     const catCmp = a.category.localeCompare(b.category);
@@ -252,6 +259,37 @@ export function planProjection(input: ProjectionInput): PlanResult {
       diagnostics,
     },
   };
+}
+
+// -- Same-id fragments --
+
+/** The first key path at which both objects set a different plain value (arrays are merged, never replaced), or null. */
+function conflictingPath(a: unknown, b: unknown, at = ""): string | null {
+  const plain = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  if (plain(a) && plain(b)) {
+    for (const key of Object.keys(a)) if (Object.prototype.hasOwnProperty.call(b, key)) { const found = conflictingPath(a[key], b[key], at ? `${at}.${key}` : key); if (found) return found; }
+    return null;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) return null;
+  return Object.is(a, b) ? null : (at || "(whole file)");
+}
+
+/** A selected Claude JSON fragment: the id its manifest declares (an id may itself contain a colon), the name it is selected under, and its source. */
+interface FragmentSource { id: string; effectiveId: string; type: string; absolutePath: string }
+
+function sameIdFragmentConflicts(fragments: FragmentSource[], fsOps: Pick<ProjectionFsOps, "readFile">): string[] {
+  const errors: string[] = [];
+  for (let i = 0; i < fragments.length; i += 1) {
+    for (let j = i + 1; j < fragments.length; j += 1) {
+      const a = fragments[i]!; const b = fragments[j]!;
+      if (a.type !== b.type || a.id !== b.id || a.absolutePath === b.absolutePath) continue;
+      let at: string | null;
+      try { at = conflictingPath(JSON.parse(fsOps.readFile(a.absolutePath)), JSON.parse(fsOps.readFile(b.absolutePath))); } catch { continue; }   // an unreadable source is the adapter's to report
+      if (at) errors.push(`Runtime resources "${a.effectiveId}" and "${b.effectiveId}" both set "${at}" in ${a.type === "claude_mcp_fragment" ? ".mcp.json" : ".claude/settings.local.json"} to different values, and the later would replace the earlier. ` +
+        "Make one of them leave that setting out, or give the added resource its own id");
+    }
+  }
+  return errors;
 }
 
 // -- Ambiguity guard --

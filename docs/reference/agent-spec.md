@@ -252,12 +252,21 @@ profiles:
   later drops.
 - **Every resource keeps its origin.** The stock spec's inherited selections resolve in the stock spec's own pool, with
   its own imports' namespaces and source folders, so adding a resource to the wrapper never changes what an inherited
-  selection means. In `adds`, the wrapper's resources use their plain ids, and the stock spec's resources use
-  `<stock name>:<id>` (for example `implementer:debug`), as do the stock spec's imports (`shared:review`).
-- **Short-name clashes use the existing ambiguity rules.** An unqualified id that two sources declare is the usual
-  "ambiguous" error naming both; qualify it. An addition that would put a second, different resource under an id the
-  profile already selects is refused the same way, never overwritten. Selecting the same resource again, by any name,
-  adds nothing.
+  selection means. In `adds`, the wrapper's resources use their plain ids. The stock spec's resources can be named
+  `<stock name>:<id>` (for example `implementer:debug`), and so can the stock spec's imports (`shared:review`). A plain id
+  also reaches a stock or imported resource when no other resource has that id; use the qualified name when two do.
+- **Same-id resources both stay.** When the profile selects a stock resource and the wrapper adds a different resource
+  with the same id, both are kept: the wrapper's under the id its author wrote, the stock spec's under
+  `<stock name>:<id>`, so a skill folder, a guidance block or a saved record for one never replaces the other. A
+  wrapper resource with that id that the profile does not select changes nothing. Selecting the same resource again, by
+  any name, adds nothing. Two selected subagents are written as files named after their source files, so a wrapper
+  subagent whose file has the same name as a stock one's, or as another wrapper subagent's, is refused, naming the file, whatever the two are called; give
+  one file another name. Two Claude settings fragments that declare one id are merged into one file, the later over the earlier,
+  so when they set the same value differently the plan is refused, naming the setting and both fragments; fragments that
+  set different things are both applied. A skill found on disk rather than declared by the stock spec has no stock name
+  to qualify it by, so a selected wrapper skill with the same name is refused, naming both.
+- **Other clashes are as for any spec.** An unqualified id that two sources declare is the usual "ambiguous" error naming
+  both, and a name nothing declares is "not found"; qualify the first.
 - **One level, one base.** The stock spec must not itself wrap, a wrapper must not share its stock spec's name, and a
   wrapper cannot be imported.
 - **Identity.** A wrapper's recorded `resolvedSpecName` is its own name and its hash covers the wrapper and the stock
@@ -621,7 +630,8 @@ restore behavior, and the distinction between readiness and verified proof.
 11. `runtime_resources` entries require `runtime` and `type` fields.
 11a. An unknown skill `on_restore` value produces an advisory naming the known values and falls back to `keep_saved`.
 11b. `wraps` must be an object with a `ref` (`local:` or `path:`) and optionally an exact `version`; a wrapper may not set
-   `defaults` or `startup`, and its profiles may only set `adds.uses`.
+   `defaults` or `startup`, and its profiles may only set `adds.uses`, which is checked and warned about like `uses`.
+   A wrapper's own name may contain a colon, as an ordinary spec's may.
 12a. `resources.hooks` and `profiles.<name>.uses.hooks` are refused: "removed in plugin-primitive (Phase 3a)". Declare
    a plugin instead.
 12b. A plugin needs a unique non-empty `id`, a `source` object with `kind: local` and a non-empty `path`, and a
