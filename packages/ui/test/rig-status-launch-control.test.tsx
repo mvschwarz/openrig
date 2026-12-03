@@ -134,6 +134,13 @@ describe("RigStatusControl — compact modal-launch button (no inline card)", ()
     });
   }
 
+  it("r3 non-array warnings do not crash the compact control", async () => {
+    routeFetch({ ...RIG_STATUS_UP, status: "down", warnings: {} });
+    renderWithClient(<RigStatusControl rigId="r9" rigName="demo" />);
+    await waitFor(() => expect(screen.getByTestId("rig-status-badge-r9").textContent).toContain("down"));
+    expect(screen.getByTestId("rig-primary-action-r9").textContent).toContain("Restore / launch");
+  });
+
   it("shows restore pool caveats in the compact status badge tooltip",async()=>{
     const warning="Restore: the seat pool read failed; restore treats worker-s1 as an ordinary seat.";
     routeFetch({...RIG_STATUS_UP,status:"down",warnings:[warning]});

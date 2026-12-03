@@ -1092,6 +1092,17 @@ export class RestoreCheckService {
           }],
         };
       case "missing":
+        if (node.keptDownForRestore) {
+          return {
+            check: {
+              check,
+              status: "yellow",
+              evidence: `${probe.evidence}. Restore keeps ${session} down: drained pool agent, not started.`,
+              remediation: "No startup-context repair is needed: restore doesn't start this seat.",
+              remediationSafe: false,
+            },
+          };
+        }
         // A seat that only ever resumed or was attached has a resume token and no saved startup context. Restore tries its
         // saved conversation without replaying a saved startup plan, as on any resume (a resume replays no startup context).
         // A pod-aware seat's restore names the gap; a legacy seat's resume path is unchanged and names none.

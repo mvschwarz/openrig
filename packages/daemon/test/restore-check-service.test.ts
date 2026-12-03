@@ -133,6 +133,28 @@ function mockDeps(overrides?: Partial<RestoreCheckDeps & {
 }
 
 describe("RestoreCheckService", () => {
+  it.each([false, true])("r3 kept-down resume wording: drained=%s", drained => {
+    const deps = mockDeps({
+      getNodeInventory: () => [claudeNode({ sessionStatus: "detached", startupStatus: "ready", tmuxAttachCommand: null,
+        resumeType: "claude-session", resumeToken: "saved-token" })],
+      getStartupContext: () => startupContextProbe({ status: "missing", evidence: "Persisted startup context missing" }),
+    });
+    const inputs = deps.getRestoreInputs;
+    deps.getRestoreInputs = rigId => ({ ...inputs(rigId), poolState: {
+      drainedByLogicalId: new Map(drained ? [["dev.impl", "node-1"]] : []), warnings: [],
+    } });
+    const result = new RestoreCheckService(deps).check({ noQueue: true, noHooks: true }) as any;
+    const check = result.checks.find((entry: { check: string }) => entry.check === "seat.dev-impl@test-rig.startup-context");
+    expect(check.status).toBe("yellow");
+    if (drained) {
+      expect(check.evidence).toContain("drained pool agent, not started");
+      expect(check.evidence).not.toContain("saved conversation");
+      expect(check.remediation).not.toContain("restore it");
+    } else {
+      expect(check.evidence).toContain("saved conversation without replaying a saved startup plan");
+    }
+  });
+
   it.each(["ready", "failed", "attention_required"])("identity projection advice preserves the stored %s outcome", stored => {
     const db = createFullTestDb();
     try {
