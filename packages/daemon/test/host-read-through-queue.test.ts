@@ -169,13 +169,23 @@ describe("what stays refused", () => {
   // queue GET can't start forwarding without a decision here.
   it("every single-segment queue GET is either allowlisted or excluded, and every exclusion is a real route", () => {
     const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/routes/queue.ts"), "utf8");
-    const literals = [...source.matchAll(/\bapp\.get\(\s*"\/([A-Za-z0-9_-]+)"/g)].map((match) => `/api/queue/${match[1]}`);
-    expect(literals.length).toBeGreaterThan(5);
-    const allowed = READ_THROUGH_ALLOWLIST.filter((pattern) => pattern.startsWith("/api/queue/") && !pattern.includes(":"));
-    for (const path of literals) {
-      expect([...allowed, ...READ_THROUGH_EXCLUDED], path).toContain(path);
-      expect(isReadThroughPath(path), path).toBe((allowed as readonly string[]).includes(path));
+    const check = (text: string) => {
+      const literals = [...text.matchAll(/\bapp\s*\.\s*get\s*\(\s*(["'\x60])\/([^/"'\x60]+)\1/g)].map((match) => "/api/queue/" + match[2]);
+      expect(literals.length).toBeGreaterThan(5);
+      const allowed = READ_THROUGH_ALLOWLIST.filter((pattern) => pattern.startsWith("/api/queue/"));
+      for (const path of literals) {
+        expect([...allowed, ...READ_THROUGH_EXCLUDED], path).toContain(path);
+        expect(isReadThroughPath(path), path).toBe((allowed as readonly string[]).includes(path));
+      }
+      for (const path of READ_THROUGH_EXCLUDED) expect(literals, path).toContain(path);
+    };
+    check(source);
+    for (const declaration of [
+      'app.get("/future.queue", handler);',
+      "app.get('/future.queue', handler);",
+      "app . get (\x60/future.queue\x60, handler);",
+    ]) {
+      expect(() => check(source + "\n" + declaration)).toThrow("/api/queue/future.queue");
     }
-    for (const path of READ_THROUGH_EXCLUDED) expect(literals, path).toContain(path);
   });
 });
