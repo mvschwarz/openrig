@@ -284,6 +284,24 @@ describe("P1: the plugin relay mirrors the person's activity-hook choice", () =>
     expect(f.states()[relayKey("Stop")]).not.toHaveProperty("enabled");
   });
 
+  it("a mirror OpenRig can't check or write is reported with the pass's outcome, and nothing stops", async () => {
+    const f = fixture();
+    const hooksJson = path.join(f.home, "hooks.json");
+    fs.writeFileSync(hooksJson, JSON.stringify({ hooks: {} }));
+    await withActivityHooks(f);
+    f.turnActivity("Stop", false);
+    await f.adapter().ensureCodexCorePlugin();
+    expect(f.states()[relayKey("Stop")]?.enabled).toBe(false);
+    fs.writeFileSync(hooksJson, "{");
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const opts of [{}, { upgradeOnly: true }]) {
+      const result = await f.adapter().ensureCodexCorePlugin(undefined, opts);
+      expect(result.reason).toContain("the activity-hook relay mirrors were left as they are: the activity-hook choice couldn't be read");
+    }
+    expect(errors.mock.calls.some(([line]) => String(line).includes("codex core plugin") && String(line).includes("relay mirrors were left as they are"))).toBe(true);
+    expect(f.states()[relayKey("Stop")]?.enabled).toBe(false);
+  });
+
   it("an activity choice changed during reconciliation wins before a mirror is undone", async () => {
     const f = fixture();
     const parked = path.join(f.home, ".openrig-activity-hook-disables.json");

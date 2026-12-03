@@ -459,9 +459,12 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
    * turns them off until it restarts. `upgradeOnly` does nothing unless such an upgrade is waiting.
    */
   async ensureCodexCorePlugin(home?: string, opts: { exceptNodeId?: string; upgradeOnly?: boolean } = {}): Promise<{ outcome: "installed" | "current" | "skipped" | "deferred"; reason: string }> {
+    // P1: why a due relay mirror couldn't be written this pass, reported with the pass's own outcome.
+    let mirrorNote: string | undefined;
     const report = (outcome: "installed" | "current" | "skipped" | "deferred", reason: string) => {
-      if (outcome !== "current") console.error(`[openrig] codex core plugin ${outcome}: ${reason}`);
-      return { outcome, reason };
+      const full = mirrorNote ? `${reason}; ${mirrorNote}` : reason;
+      if (outcome !== "current" || mirrorNote) console.error(`[openrig] codex core plugin ${outcome}: ${full}`);
+      return { outcome, reason: full };
     };
     const pluginDir = this.resolveCorePluginDir?.();
     if (!pluginDir) return { outcome: "skipped", reason: "the openrig-core plugin isn't vendored" };
@@ -477,7 +480,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const replaced = cached ? [] : otherCoreVersions(cacheRoot, version);
     if (opts.upgradeOnly && replaced?.length === 0) {
       // P1: a restore still applies the person's activity-hook choice to the relays OpenRig owns.
-      this.reconcileActivityMirrorsInHome(codexHome, home);
+      mirrorNote = this.reconcileActivityMirrorsInHome(codexHome, home);
+      if (mirrorNote) return report("skipped", "no openrig-core upgrade waits in this Codex home");
       return { outcome: "skipped", reason: "no openrig-core upgrade waits in this Codex home" };
     }
 
@@ -512,7 +516,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const enablement = codexCorePluginEnablement(layers);
     if (enablement.decision !== "allow") return report("skipped", enablement.reason);
     // P1: the person's activity-hook choice reaches the relays OpenRig owns on every pass.
-    this.reconcileActivityMirrors(this.resolveCodexConfigPath(home), readLayers);
+    mirrorNote = this.reconcileActivityMirrors(this.resolveCodexConfigPath(home), readLayers);
 
     const pluginsDir = nodePath.dirname(pluginDir);
     const userLayer = layers.find((layer) => layer.name === "user config");
@@ -960,39 +964,41 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
-  /**
-   * P1: keep each openrig-core activity relay mirroring the person's activity-hook choice, for a grant OpenRig owns. A relay
-   * whose event is off and that still holds exactly OpenRig's owned grant is set `enabled = false` (trusted, so no review asks
-   * about it), and recorded as OpenRig's mirror. A recorded mirror whose event is on again, and that still holds exactly that
-   * mirror, is turned back on. Anything else is the person's (or Codex's) and is kept; a recorded mirror that changed stops
-   * being OpenRig's. No owned record: nothing is touched. Read before write: a concurrent change to the file or a layer wins.
-   */
   /** P1, for a restore pass that returns before the installer's own reads: the same layers, and only where the plugin is allowed. */
-  private reconcileActivityMirrorsInHome(codexHome: string, home?: string): void {
+  private reconcileActivityMirrorsInHome(codexHome: string, home?: string): string | undefined {
     const readLayers = (): CodexConfigLayerRead[] => codexReadableConfigLayers(codexHome, this.codexSystemConfigDir).map((layer) => {
       if (!this.fs.exists(layer.path)) return { ...layer, state: "absent" as const };
       try { return { ...layer, state: "read" as const, content: this.fs.readFile(layer.path) }; }
       catch (error) { return { ...layer, state: "unreadable" as const, reason: (error as Error).message }; }
     });
     if (codexCorePluginEnablement(readLayers()).decision !== "allow") return;
-    this.reconcileActivityMirrors(this.resolveCodexConfigPath(home), readLayers);
+    return this.reconcileActivityMirrors(this.resolveCodexConfigPath(home), readLayers);
   }
 
-  private reconcileActivityMirrors(configPath: string, readLayers: () => CodexConfigLayerRead[]): void {
+  /**
+   * P1: keep each openrig-core activity relay mirroring the person's activity-hook choice, for a grant OpenRig owns. A relay
+   * whose event is off and that still holds exactly OpenRig's owned grant is set `enabled = false` (trusted, so no review asks
+   * about it), and recorded as OpenRig's mirror. A recorded mirror whose event is on again, and that still holds exactly that
+   * mirror, is turned back on. Anything else is the person's (or Codex's) and is kept; a recorded mirror that changed stops
+   * being OpenRig's. No owned record: nothing is touched. Read before write: a concurrent change to the file or a layer wins.
+   * Returns why a check or a due change couldn't be made this pass, for the pass's report; nothing is stopped.
+   */
+  private reconcileActivityMirrors(configPath: string, readLayers: () => CodexConfigLayerRead[]): string | undefined {
     const record = readOwnedCodexApproval(configPath);
     if (!record) return;
     const layers = readLayers();
-    if (layers.some((layer) => layer.state === "unreadable")) return;
+    const unreadable = layers.find((layer) => layer.state === "unreadable");
+    if (unreadable) return `the activity-hook relay mirrors weren't checked: ${unreadable.path} couldn't be read`;
     const before = this.fs.exists(configPath) ? this.fs.readFile(configPath) : "";
     let expected: { hooks?: { state?: CodexHookState } };
     let others: unknown[];
     try {
       expected = parseToml(before) as { hooks?: { state?: CodexHookState } };
       others = layers.filter((layer) => layer.state === "read" && layer.path !== configPath).map((layer) => parseToml((layer as { content: string }).content));
-    } catch { return; }
+    } catch { return "the activity-hook relay mirrors weren't checked: a Codex config layer isn't valid TOML"; }
     const state = codexHookStateOf(expected);
     const off = this.openRigActivityEventsOff(configPath);
-    if (!off) return;
+    if (!off) return "the activity-hook relay mirrors were left as they are: the activity-hook choice couldn't be read";
     const mirrors: Record<string, string> = { ...(record.mirrors ?? {}) };
     let content = before;
     const only = (value: Record<string, unknown>, fields: string[]) => Object.keys(value).every((field) => fields.includes(field));
@@ -1019,13 +1025,18 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     }
     const recorded = JSON.stringify(record.mirrors ?? {}) === JSON.stringify(mirrors);
     if (content === before && recorded) return;
-    try { if (!sameToml(parseToml(content), expected)) return; } catch { return; }
+    const notWritten = (why: string) => `a due activity-hook relay mirror change wasn't written: ${why}`;
+    try { if (!sameToml(parseToml(content), expected)) return notWritten("config.toml couldn't be edited without changing other settings"); }
+    catch { return notWritten("config.toml couldn't be edited without changing other settings"); }
     const latestOff = this.openRigActivityEventsOff(configPath);
-    if (!latestOff || !isDeepStrictEqual(latestOff, off)) return;
-    if (this.fs.readFile(configPath) !== before || !isDeepStrictEqual(readLayers(), layers)) return;
+    if (!latestOff || !isDeepStrictEqual(latestOff, off)) return notWritten("the activity-hook choice changed during this pass; the next pass applies it");
+    if (this.fs.readFile(configPath) !== before || !isDeepStrictEqual(readLayers(), layers)) {
+      return notWritten("the Codex config changed during this pass; the next pass applies it");
+    }
     const { mirrors: _previous, ...rest } = record;
     this.writeCodexConfigWithOwnedApproval(configPath, before, content,
       { ...rest, ...(Object.keys(mirrors).length > 0 ? { mirrors } : {}) });
+    return undefined;
   }
 
   /** A failed record write must not orphan a mirror. Restore only bytes that are still our write; a concurrent edit wins. */
