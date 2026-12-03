@@ -58,6 +58,19 @@ function record(name: string, value: unknown) {
 }
 
 describe("pooled restore truth", () => {
+  it("kept-down restore demand retains pool facts after snapshot selection throws", async () => {
+    const f = fixture("drained");
+    try {
+      f.db.prepare("DELETE FROM node_startup_context WHERE node_id=?").run(f.agent.id);
+      vi.spyOn(f.snapshotRepo, "selectRestoreUsable").mockImplementation(() => { throw new Error("snapshot selection read failed"); });
+      const result = await request(f.app, "/api/restore-check?rig=pool-truth&noQueue=true&noHooks=true");
+      expect(result.verdict).toBe("unknown");
+      expect(result.recovery).toMatchObject({ status: "unknown", actions: [] });
+      expect(result.checks.filter((entry: any) => entry.check.startsWith("seat.worker-s1@pool-truth.")))
+        .toEqual(expect.arrayContaining([expect.objectContaining({ check: "seat.worker-s1@pool-truth.startup-context", status: "yellow" })]));
+    } finally { vi.restoreAllMocks(); f.db.close(); }
+  });
+
   it.each(["drained", "live", "adding", "draining", "removed", "non-pool"] as const)("all whole-rig consumers agree with apply: %s", async phase => {
     for (const fresh of [false, true]) {
       const f = fixture(phase);

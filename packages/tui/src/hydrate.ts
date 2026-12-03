@@ -703,7 +703,8 @@ export async function hydrateSnapshot(
       const st = await safe<RigStatusRead>(`rig-status(${rig.name})`, () => client.rigStatus(rig.id));
       const seatDetail = st && st.seatsTotal != null
         ? `${st.seatsRunning ?? 0}/${st.seatsTotal} seats running${st.seatsAttached ? ` · ${st.seatsAttached} attached` : ""}` : undefined;
-      const statusDetail = [seatDetail, ...(st?.warnings ?? [])].filter(Boolean).join("\n");
+      const statusWarnings = st?.warnings;
+      const statusDetail = [seatDetail, ...(Array.isArray(statusWarnings) ? statusWarnings : [])].filter(Boolean).join("\n");
       rigsDown.push({
         hostId: `rig:${rig.name}`,
         status: st?.status ? `${rig.lifecycleState} (${st.status})` : rig.lifecycleState,

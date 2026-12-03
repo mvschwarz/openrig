@@ -208,24 +208,28 @@ export function createRestoreCheckService(
       const rig = rigRepo.getRig(rigId);
       if (!rig) return { unavailable: `Rig ${rigId} no longer exists` };
       const poolState = readRestorePoolState(rigRepo.db, rig.nodes);
-      const selected = snapshotRepo.selectRestoreUsable(rigId);
-      if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
-        // A current-state rehydrate takes its roster from the rig's recorded topology roster, so a member outside it
-        // is left as it is there too. A malformed roster stops that restore; restore-check then claims nothing about it.
-        let notRestoredNodeIds: string[] | undefined;
-        try {
-          const roster = readTopologyRoster(snapshotRepo.db, rigId);
-          if (roster) notRestoredNodeIds = rig.nodes.map((node) => node.id).filter((nodeId) => !roster.includes(nodeId));
-        } catch { notRestoredNodeIds = undefined; }
-        return {
-          currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
-          poolState,
-          reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
-          ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
-        };
+      try {
+        const selected = snapshotRepo.selectRestoreUsable(rigId);
+        if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
+          // A current-state rehydrate takes its roster from the rig's recorded topology roster, so a member outside it
+          // is left as it is there too. A malformed roster stops that restore; restore-check then claims nothing about it.
+          let notRestoredNodeIds: string[] | undefined;
+          try {
+            const roster = readTopologyRoster(snapshotRepo.db, rigId);
+            if (roster) notRestoredNodeIds = rig.nodes.map((node) => node.id).filter((nodeId) => !roster.includes(nodeId));
+          } catch { notRestoredNodeIds = undefined; }
+          return {
+            currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
+            poolState,
+            reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
+            ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
+          };
+        }
+        return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId),
+          poolState };
+      } catch (err) {
+        return { unavailable: err instanceof Error ? err.message : String(err), poolState };
       }
-      return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId),
-        poolState };
     },
     probeDaemonHealth: () => {
       // We're inside the daemon — if this route is responding, daemon is healthy
