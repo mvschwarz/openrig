@@ -23,7 +23,9 @@ in plain words, without pasting the config. They go in the selected Codex config
   six shipped hooks where no choice of theirs is recorded for them. It's the team's plugin, not the optional openrig
   plugin offered for their conversation (SKILL.md step 2);
 - OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest) with their own trust, and
-  Codex's hooks feature turned on (`[features] hooks = true`);
+  Codex's hooks feature turned on (`[features] hooks = true`). If that Codex home already keeps its hooks in `hooks.json`
+  (beside `config.toml`), the four hooks go in `hooks.json` instead, while their trust and the feature stay in
+  `config.toml`: name both files then;
 - each Codex seat's folder, trusted as a Codex workspace;
 - the MCP servers OpenRig's stock agents select, exa (`https://mcp.exa.ai/mcp`) and context7
   (`https://mcp.context7.com/mcp`): configured there for those sessions to use, which isn't a record of any call to them.

@@ -3,6 +3,7 @@
 // own trust, and nothing a later write put back.
 import { describe, expect, it } from "vitest";
 import { CodexConfigChanges } from "../src/domain/codex-config-changes.js";
+import { codexCorePluginNotice } from "../src/adapters/codex-runtime-adapter.js";
 
 const CONFIG = "/home/sam/.codex/config.toml";
 const LEAD = "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them, naming each change: ";
@@ -11,6 +12,35 @@ const USER = 'model = "fixture"\n';
 const told = (changes: CodexConfigChanges) => changes.take()?.replace(LEAD, "");
 
 describe("CodexConfigChanges", () => {
+  // A plugin step that only skipped or waited changed nothing: it is reported, never called a change.
+  const NOTED = "While starting its Codex seats, OpenRig reported on its team plugin. Tell the person in your next message to them: ";
+  const skipped = codexCorePluginNotice({ outcome: "skipped", reason: "OpenRig's Codex hooks are turned off" } as never, CONFIG, false)!;
+  const deferred = codexCorePluginNotice({ outcome: "deferred", reason: "openrig-core 0.1.44 waits to install in /home/sam/.codex: replacing openrig-core 0.1.43 under a running Codex turns off its hooks (refocus and compaction context) until that Codex restarts." } as never, CONFIG, false)!;
+
+  it.each([["skipped", skipped], ["deferred", deferred]])("a %s plugin step alone is reported under a neutral heading, not as a change", (_kind, line) => {
+    const changes = new CodexConfigChanges();
+    changes.note(line);
+    expect(changes.take()).toBe(NOTED + line);
+  });
+
+  it("a real write with a plugin step's line keeps the changed heading, and names both", () => {
+    const changes = new CodexConfigChanges();
+    changes.record(CONFIG, USER, `${USER}\n[features]\nhooks = true\n`);
+    changes.note(skipped);
+    const said = changes.take()!;
+    expect(said.startsWith(LEAD)).toBe(true);
+    expect(said).toContain("turned Codex hooks on (features.hooks = true)");
+    expect(said.endsWith(skipped)).toBe(true);
+  });
+
+  it("an already-current plugin and an unchanged write say nothing", () => {
+    expect(codexCorePluginNotice({ outcome: "current" } as never, CONFIG, false)).toBeUndefined();
+    const changes = new CodexConfigChanges();
+    changes.record(CONFIG, USER, USER);
+    expect(changes.hasPending()).toBe(false);
+    expect(changes.take()).toBeNull();
+  });
+
   it("names a launch's writes by kind: the MCP servers and their endpoints, the hooks feature, each hook set and its own trust, once", () => {
     const changes = new CodexConfigChanges();
     const mcp = `${USER}\n[mcp_servers.exa]\nurl = "https://mcp.exa.ai/mcp"\n\n[mcp_servers.context7]\nurl = "https://mcp.context7.com/mcp"\n`;

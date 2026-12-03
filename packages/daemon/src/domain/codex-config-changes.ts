@@ -43,13 +43,17 @@ export class CodexConfigChanges {
 
   /** Everything not yet reported, as advice to the agent, or null. Reading it clears it. */
   take(): string | null {
-    const lines = [...this.files].map(([path, file]) => describeFile(path, file)).filter((line): line is string => line !== null);
-    lines.push(...this.notes);
+    const changed = [...this.files].map(([path, file]) => describeFile(path, file)).filter((line): line is string => line !== null);
+    const lines = [...changed, ...this.notes];
     this.files.clear();
     this.notes = [];
     if (lines.length === 0) return null;
-    return "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them, naming each "
-      + `change: ${lines.join(" ")}`;
+    // Only a file change still standing is called a change. A plugin step's line alone (a skip or a wait) is reported
+    // under a neutral heading.
+    return changed.length > 0
+      ? "OpenRig changed Codex config while starting its Codex seats. Tell the person in your next message to them, naming each "
+        + `change: ${lines.join(" ")}`
+      : `While starting its Codex seats, OpenRig reported on its team plugin. Tell the person in your next message to them: ${lines.join(" ")}`;
   }
 }
 

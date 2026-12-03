@@ -54,6 +54,26 @@ function captureLogs(fn: () => Promise<void>): Promise<{ logs: string[]; exitCod
     .finally(() => { console.log = orig; });
 }
 
+// The daemon writes OpenRig's activity hooks to the Codex home's hooks.json when that file already exists, and inline in
+// config.toml otherwise; their trust and the hooks feature stay in config.toml. Setup's list says the same, per home.
+it.each([false, true])("names hooks.json for the activity hooks only when the Codex home already has one: %s", async (hasHooksJson) => {
+  const result = await runSetup(makeDeps({ env: { HOME: "/synthetic/home", CODEX_HOME: "/synthetic/codex" },
+    exists: (p: string) => hasHooksJson && p === "/synthetic/codex/hooks.json" }), { dryRun: true });
+  const config = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/config.toml"))!.purpose;
+  const hooksJson = result.runtimeConfig.find((d) => d.runtime === "codex" && d.path.startsWith("$CODEX_HOME/hooks.json"));
+  expect(config).toContain("Codex hooks turned on");
+  if (hasHooksJson) {
+    expect(result.runtimeConfig).toHaveLength(9);
+    expect(hooksJson?.purpose).toContain("OpenRig's four activity hooks (SessionStart, UserPromptSubmit, Stop and PermissionRequest)");
+    expect(config).toContain("the trust for OpenRig's four activity hooks");
+    expect(config).not.toContain("OpenRig's four activity hooks and their trust");
+  } else {
+    expect(result.runtimeConfig).toHaveLength(8);
+    expect(hooksJson).toBeUndefined();
+    expect(config).toContain("OpenRig's four activity hooks and their trust");
+  }
+});
+
 function expectRuntimeConfigDisclosure(result: SetupResult): void {
   // Setup leaves cmux configuration alone; only managed runtime disclosures remain.
   expect(result.runtimeConfig).toHaveLength(8);
