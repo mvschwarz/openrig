@@ -21,7 +21,11 @@ export function nativeTmuxBase(socketName: string, env: NodeJS.ProcessEnv = proc
   try { base = fs.realpathSync(inherited); } catch { return "/tmp"; }
   // <base>/openrig-tmux-XXXXXX/tmux-<uid>/<name>
   const length = nodePath.join(base, `${PREFIX}XXXXXX`, `tmux-${uid}`, socketName).length;
-  return length <= MAX_SOCKET_PATH ? base : "/tmp";
+  if (length <= MAX_SOCKET_PATH) return base;
+  // In a sandbox like the macOS job's, /tmp takes no socket connections, so say why the test's tmux will be there.
+  process.stderr.write(`native-tmux-dir: TMUX_TMPDIR ${base} passed over: the socket path would be ${length} bytes `
+    + `(over ${MAX_SOCKET_PATH}); using /tmp\n`);
+  return "/tmp";
 }
 
 /** A fresh 0700 directory for the test's TMUX_TMPDIR. The caller removes it. */
