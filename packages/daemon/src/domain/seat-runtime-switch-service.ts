@@ -707,7 +707,7 @@ export class SeatRuntimeSwitchService {
       const successor = sessionRegistry.registerClaimedSession(node.id, ctx.sessionName, "handover", ctx.successorGeneration);
       if (sessionRegistry.currentOccupantTenure(node.id)?.generationUuid !== ctx.successorGeneration) throw new Error("the successor's generation couldn't be recorded");
       db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
-      // A new runtime is a fresh native session (migration 210); its recap is recorded when that packet is delivered.
+      // A new runtime is a fresh native session (migration 210); its recap is recorded from what its packet's send showed.
       sessionRegistry.setContinuity(successor.id, "fresh");
       // A successor on a community harness keeps that fact on its session, as a fresh launch and a restore both record it:
       // without it a relaunch or restore can't resolve the harness, and switching back is refused.

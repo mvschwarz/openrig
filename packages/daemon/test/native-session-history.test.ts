@@ -35,6 +35,7 @@ describe("native session history", () => {
     if (opts.status) registry.updateStatus(s.id, opts.status);
     return s.id;
   }
+  const page = (o: { limit?: number; cursor?: string } = {}) => nativeSessionsForNode(db, "node-1", { ...o, env: env(), homedir: home })!;
   const claudeRecord = (token: string) => {
     fs.mkdirSync(path.join(home, "projects", "-home-lane-project"), { recursive: true });
     fs.writeFileSync(path.join(home, "projects", "-home-lane-project", `${token}.jsonl`), "{}\n");
@@ -46,12 +47,38 @@ describe("native session history", () => {
     const a2 = start("node-1", { token: "conv-a", status: "superseded" });
     registry.setContinuity(a2, "resumed");
     const b1 = start("node-1", { token: "conv-b", status: "running" });
-    registry.setContinuity(b1, "fresh"); registry.setRecap(b1, "delivered");
+    registry.setContinuity(b1, "fresh"); registry.setRecap(b1, "consumed");
 
-    const list = nativeSessionsForNode(db, "node-1", { env: env(), homedir: home });
-    expect(list.map((e) => [e.id, e.continuity, e.recap, e.current])).toEqual([[b1, "fresh", "delivered", true], [a1, "fresh", "none", false]]);
+    const list = page().sessions;
+    expect(list.map((e) => [e.id, e.continuity, e.recap, e.current])).toEqual([[b1, "fresh", "consumed", true], [a1, "fresh", "none", false]]);
     expect(list[1]!.startedAt).toBe("2026-12-04 10:00:00");
+    // The entry's facts are its first launch's; the resume into it isn't lost.
+    expect(list[1]!.launches).toEqual([
+      { kind: "launch", sessionId: a1, startedAt: "2026-12-04 10:00:00", continuity: "fresh", recap: "none" },
+      { kind: "launch", sessionId: a2, startedAt: "2026-12-04 10:01:00", continuity: "resumed", recap: "unknown" },
+    ]);
     expect(JSON.stringify(list)).not.toMatch(/conv-a|conv-b/);
+  });
+
+  it("never folds rows of different runtimes, or rows with no native id", () => {
+    const a = start("node-1", { token: "same-id", status: "superseded" });
+    const b = start("node-1", { token: "same-id", type: "codex_id", status: "superseded" });
+    const c = start("node-1", { token: null, status: "superseded" });
+    const d = start("node-1", { token: null, status: "running" });
+    expect(page().sessions.map((e) => e.id)).toEqual([d, c, b, a]);
+  });
+
+  it("lists an in-place restart, which keeps its row, among the starts of the session it restarted", () => {
+    const a = start("node-1", { token: "conv-a", status: "superseded" });
+    const b = start("node-1", { token: "conv-b", status: "running" });
+    db.prepare("INSERT INTO events (rig_id, node_id, type, payload, created_at) VALUES ('rig-1', 'node-1', 'seat.restart_in_place_finished', ?, '2026-12-04 10:05:00')")
+      .run(JSON.stringify({ type: "seat.restart_in_place_finished", runtime: "claude-code", outcome: "restarted" }));
+    const [live, older] = page().sessions;
+    expect(live!.launches).toEqual([
+      expect.objectContaining({ kind: "launch", sessionId: b }),
+      { kind: "restart_in_place", at: "2026-12-04 10:05:00", outcome: "restarted" },
+    ]);
+    expect(older!.launches).toEqual([expect.objectContaining({ kind: "launch", sessionId: a })]);
   });
 
   it("joins a Claude rotation that recorded where it came from, and keeps a native id that comes back later as a new entry", () => {
@@ -59,7 +86,7 @@ describe("native session history", () => {
     start("node-1", { token: "conv-a2", rotatedFrom: "conv-a", status: "superseded" });
     const b = start("node-1", { token: "conv-b", status: "superseded" });
     const again = start("node-1", { token: "conv-a2", status: "running" });
-    expect(nativeSessionsForNode(db, "node-1", { env: env(), homedir: home }).map((e) => e.id)).toEqual([again, b, a]);
+    expect(page().sessions.map((e) => e.id)).toEqual([again, b, a]);
   });
 
   it("stamps ended_at once when a row is superseded or exited, by any writer, and not when it's only detached", () => {
@@ -73,20 +100,22 @@ describe("native session history", () => {
     expect((db.prepare("SELECT ended_at FROM sessions WHERE id = ?").get(a) as { ended_at: string }).ended_at).toBe(first);
   });
 
-  it("dates an older ended row by the next session's start, marked derived, and leaves the live one open", () => {
+  it("leaves an end that wasn't recorded null, never the next session's start, and the live one open", () => {
     const a = start("node-1", { token: "conv-a", status: "superseded" });
     db.prepare("UPDATE sessions SET ended_at = NULL WHERE id = ?").run(a); // written before migration 210
-    start("node-1", { token: "conv-b", status: "running" });
-    const [live, older] = nativeSessionsForNode(db, "node-1", { env: env(), homedir: home });
-    expect(older).toMatchObject({ endedAt: "2026-12-04 10:01:00", endedAtDerived: true, current: false });
+    const b = start("node-1", { token: "conv-b", status: "superseded" });
+    start("node-1", { token: "conv-c", status: "running" });
+    const [live, recorded, older] = page().sessions;
+    expect(older).toEqual(expect.objectContaining({ id: a, endedAt: null, current: false }));
+    expect(Object.keys(older!)).not.toContain("endedAtDerived");
+    expect(recorded).toEqual(expect.objectContaining({ id: b, endedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2} /) }));
     expect(live).toMatchObject({ endedAt: null, current: true });
-    expect(live!.endedAtDerived).toBeUndefined();
   });
 
   it("reads an unrecorded start as unknown, and never lists another node's sessions", () => {
     const old = start("node-1", { token: "conv-a", status: "running" });
     start("node-2", { token: "thread-x", type: "codex_id", name: "work-qa@walk", status: "running" });
-    expect(nativeSessionsForNode(db, "node-1", { env: env(), homedir: home })).toEqual([
+    expect(page().sessions).toEqual([
       expect.objectContaining({ id: old, continuity: null, recap: "unknown", runtime: "claude-code" }),
     ]);
   });
@@ -105,15 +134,23 @@ describe("native session history", () => {
     start("node-1", { token: "conv-gone", status: "superseded" });
     start("node-1", { token: null, status: "superseded" });
     start("node-1", { token: "pi-file", type: "pi_session_file", status: "running" });
-    expect(nativeSessionsForNode(db, "node-1", { env: env(), homedir: home }).map((e) => [e.runtime, e.readable]))
+    expect(page().sessions.map((e) => [e.runtime, e.readable]))
       .toEqual([["pi", null], [null, null], ["claude-code", false], ["claude-code", true]]);
   });
 
-  it("is bounded to the ten newest", () => {
-    for (let i = 0; i < 12; i++) start("node-1", { token: `conv-${i}`, status: i === 11 ? "running" : "superseded" });
-    const list = nativeSessionsForNode(db, "node-1", { env: env(), homedir: home });
-    expect(list).toHaveLength(10);
-    expect(list[0]!.current).toBe(true);
+  it("pages: ten newest first, then older ones by cursor, so nothing past ten disappears", () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 12; i++) ids.push(start("node-1", { token: `conv-${i}`, status: i === 11 ? "running" : "superseded" }));
+    const first = page();
+    expect(first.sessions.map((e) => e.id)).toEqual(ids.slice(2).reverse());
+    expect(first.sessions[0]!.current).toBe(true);
+    expect(first.nextCursor).toBe(ids[2]);
+    const second = page({ cursor: first.nextCursor! });
+    expect(second.sessions.map((e) => e.id)).toEqual([ids[1], ids[0]]);
+    expect(second.nextCursor).toBeNull();
+    expect(page({ limit: 5 }).sessions).toHaveLength(5);
+    expect(page({ limit: 500 }).sessions).toHaveLength(12);
+    expect(nativeSessionsForNode(db, "node-1", { cursor: "not-an-entry", env: env(), homedir: home })).toBeNull();
   });
 
   it("GET /api/rigs/:rigId/nodes/:logicalId/native-sessions serves the list by the node, and 404s an unknown node", async () => {
@@ -124,8 +161,12 @@ describe("native session history", () => {
     sessionRegistry.setContinuity(s.id, "fresh");
     const res = await app.request(`/api/rigs/${rig.id}/nodes/dev1-impl/native-sessions`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ nodeId: node.id, sessions: [expect.objectContaining({ id: s.id, continuity: "fresh", current: true })] });
+    expect(await res.json()).toEqual({ nodeId: node.id, sessions: [expect.objectContaining({ id: s.id, continuity: "fresh", current: true })], nextCursor: null });
     expect((await app.request(`/api/rigs/${rig.id}/nodes/nobody/native-sessions`)).status).toBe(404);
+    const bad = await app.request(`/api/rigs/${rig.id}/nodes/dev1-impl/native-sessions?cursor=nope`);
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toMatchObject({ error: "invalid_cursor" });
+    expect((await app.request(`/api/rigs/${rig.id}/nodes/dev1-impl/native-sessions?limit=0`)).status).toBe(400);
   });
 
   describe("GET /api/sessions/:sessionName/generation-record-session", () => {

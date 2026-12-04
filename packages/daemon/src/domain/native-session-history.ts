@@ -4,28 +4,44 @@ import os from "node:os";
 import path from "node:path";
 import { effectiveRuntimeHome, RUNTIME_HOME_VAR } from "./seat-runtime-home.js";
 
-/** What started a session, as the start path that wrote its row recorded it (migration 210). */
+/** What started a session, as the start path that wrote its row recorded it once the launch's result was known (migration 210). */
 export type SessionContinuity = "resumed" | "fresh" | "rebuilt" | "forked" | "failed" | "adopted";
-export type SessionRecap = "delivered" | "none";
+/** What Core saw of a predecessor recap sent as this session's first input, in handover's evidence terms: "consumed" it was
+ *  seen leaving the input box; "accepted" typed and submitted on a runtime whose input box isn't read; "unconfirmed" sent,
+ *  but nothing showed whether it was submitted; "none" no recap was sent. None of these says the agent read it. */
+export type SessionRecap = "consumed" | "accepted" | "unconfirmed" | "none";
+
+/** One start into a native session: a launch (its own Core session row), or an in-place restart that kept the row. */
+export type NativeSessionLaunch =
+  | { kind: "launch"; sessionId: string; startedAt: string; continuity: SessionContinuity | null; recap: SessionRecap | "unknown" }
+  | { kind: "restart_in_place"; at: string; outcome: string };
 
 /** One native session of a seat: the launches that kept the same native conversation, folded. Never a native id or token. */
 export interface NativeSessionEntry {
   /** The earliest Core session row of this native session: a stable id Core recorded, which a reader names it by. */
   id: string;
   startedAt: string;
-  /** When its last row was superseded or exited. Rows written before that was recorded take the next session's start,
-   *  marked derived. Null while it's live, or when nothing says. */
+  /** When its last row was superseded or exited, as recorded. Null while it's live, and when the end wasn't recorded
+   *  (rows from before migration 210): the next session's start doesn't prove when this one ended. */
   endedAt: string | null;
-  endedAtDerived?: true;
   /** The seat's live native session. */
   current: boolean;
   runtime: string | null;
-  /** Null: not recorded (a row written before this was kept). Never inferred from the node's latest outcome. */
+  /** How this native session BEGAN: its first launch's facts. Null: not recorded (a row from before migration 210). */
   continuity: SessionContinuity | null;
   recap: SessionRecap | "unknown";
+  /** Every start into this native session, in order: its first launch, any later launch that resumed it, and in-place
+   *  restarts from their recorded events. */
+  launches: NativeSessionLaunch[];
   /** Whether its native record is still where the seat's runtime home keeps it. Null when that can't be told: no native
    *  id recorded, a runtime whose records aren't read here, or a home that couldn't be read. */
   readable: boolean | null;
+}
+
+export interface NativeSessionsPage {
+  sessions: NativeSessionEntry[];
+  /** Pass as `cursor` for the next, older page. Null when this page reaches the seat's first session. */
+  nextCursor: string | null;
 }
 
 interface Row {
@@ -35,6 +51,8 @@ interface Row {
 
 const ENDED = new Set(["superseded", "exited"]);
 const DEFAULT_HOME = { "claude-code": ".claude", codex: ".codex" } as const;
+export const NATIVE_SESSIONS_PAGE = { default: 10, max: 50 } as const;
+const ROW_COLUMNS = "id, status, resume_type, resume_token, resume_rotated_from, created_at, ended_at, continuity, recap, agent_app";
 
 /** The runtime a row's native id belongs to, from the kind of id Core recorded. */
 export function runtimeOfRow(resumeType: string | null, agentApp: string | null): string | null {
@@ -46,45 +64,81 @@ export function runtimeOfRow(resumeType: string | null, agentApp: string | null)
   return agentApp;
 }
 
-/** A seat's native sessions, newest first, by its node identity (never by name). Consecutive rows that kept the same native
- *  id (a resume, or a Claude rotation that recorded where it came from) are one session; the same id coming back later after
- *  another session started is a new entry, so the order stays the order things happened in. */
-export function nativeSessionsForNode(db: Database.Database, nodeId: string, opts: { limit?: number; env?: NodeJS.ProcessEnv; homedir?: string } = {}): NativeSessionEntry[] {
-  const rows = db.prepare(
-    `SELECT id, status, resume_type, resume_token, resume_rotated_from, created_at, ended_at, continuity, recap, agent_app
-       FROM sessions WHERE node_id = ? ORDER BY created_at, rowid`,
-  ).all(nodeId) as Row[];
+/** A page of a seat's native sessions, newest first, by its node identity (never by name). `cursor` is the id of the last
+ *  entry of the previous page. Null when the cursor isn't one of this node's entries. */
+export function nativeSessionsForNode(db: Database.Database, nodeId: string,
+  opts: { limit?: number; cursor?: string; env?: NodeJS.ProcessEnv; homedir?: string } = {}): NativeSessionsPage | null {
+  const rows = db.prepare(`SELECT ${ROW_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY created_at, rowid`).all(nodeId) as Row[];
   const groups = foldNativeSessions(rows);
+  const restarts = restartsInPlace(db, nodeId, rows, groups);
+  const newest = groups.map((g, i) => ({ g, i })).reverse();
+  let from = 0;
+  if (opts.cursor !== undefined) {
+    const at = newest.findIndex(({ g }) => g.rows[0]!.id === opts.cursor);
+    if (at < 0) return null;
+    from = at + 1;
+  }
+  const limit = Math.min(Math.max(1, Math.trunc(opts.limit ?? NATIVE_SESSIONS_PAGE.default)), NATIVE_SESSIONS_PAGE.max);
+  const page = newest.slice(from, from + limit);
   const env = opts.env ?? process.env, home = opts.homedir ?? os.homedir();
-  const entries = groups.map((g, i): NativeSessionEntry => {
+  const sessions = page.map(({ g, i }): NativeSessionEntry => {
     const first = g.rows[0]!, last = g.rows[g.rows.length - 1]!;
     const live = !ENDED.has(last.status);
-    const next = groups[i + 1]?.rows[0];
-    const ended: Pick<NativeSessionEntry, "endedAt" | "endedAtDerived"> = live ? { endedAt: null }
-      : last.ended_at ? { endedAt: last.ended_at }
-      : next ? { endedAt: next.created_at, endedAtDerived: true } : { endedAt: null };
     const runtime = runtimeOfRow(last.resume_type, last.agent_app);
+    const launches = [
+      ...g.rows.map((r): NativeSessionLaunch => ({ kind: "launch", sessionId: r.id, startedAt: r.created_at,
+        continuity: r.continuity ?? null, recap: r.recap ?? "unknown" })),
+      ...(restarts.get(i) ?? []),
+    ].sort((a, b) => launchAt(a).localeCompare(launchAt(b)));
     return {
-      id: first.id, startedAt: first.created_at, ...ended, current: live && i === groups.length - 1, runtime,
-      continuity: first.continuity ?? null, recap: first.recap ?? "unknown",
+      id: first.id, startedAt: first.created_at, endedAt: live ? null : last.ended_at ?? null, current: live && i === groups.length - 1,
+      runtime, continuity: first.continuity ?? null, recap: first.recap ?? "unknown", launches,
       readable: readableRecord(db, nodeId, runtime, last.resume_token, env, home),
     };
   });
-  return entries.reverse().slice(0, opts.limit ?? 10);
+  return { sessions, nextCursor: from + limit < newest.length && page.length ? page[page.length - 1]!.g.rows[0]!.id : null };
 }
 
-/** Rows in start order, folded: consecutive rows that kept one native id (a resume, or a Claude rotation that recorded
- *  where it came from) are one native session; the same id coming back after another session started is a new one. */
+/** Rows in start order, folded: consecutive rows of the same runtime whose recorded native id is the same (a resume), or
+ *  that recorded a rotation from it, are one native session. A row with no native id is never merged, and the same id
+ *  coming back after another session started is a new one. */
 function foldNativeSessions(rows: Row[]): Array<{ rows: Row[]; keys: Set<string> }> {
   const groups: Array<{ rows: Row[]; keys: Set<string> }> = [];
   for (const row of rows) {
     const prev = groups[groups.length - 1];
-    const joins = prev && row.resume_token !== null
+    const prevLast = prev?.rows[prev.rows.length - 1];
+    const joins = prev && prevLast && row.resume_token !== null
+      && runtimeOfRow(row.resume_type, row.agent_app) === runtimeOfRow(prevLast.resume_type, prevLast.agent_app)
       && (prev.keys.has(row.resume_token) || (row.resume_rotated_from !== null && prev.keys.has(row.resume_rotated_from)));
     if (joins) { prev.rows.push(row); prev.keys.add(row.resume_token!); }
     else groups.push({ rows: [row], keys: new Set(row.resume_token !== null ? [row.resume_token] : []) });
   }
   return groups;
+}
+
+const launchAt = (l: NativeSessionLaunch): string => l.kind === "launch" ? l.startedAt : l.at;
+
+/** In-place restarts (which keep their session row) from their recorded finish events, by the group whose row was the
+ *  newest started before the event. A restart whose event isn't kept doesn't appear. */
+function restartsInPlace(db: Database.Database, nodeId: string, rows: Row[], groups: Array<{ rows: Row[] }>):
+  Map<number, NativeSessionLaunch[]> {
+  const byRow = new Map<string, number>();
+  groups.forEach((g, i) => g.rows.forEach((r) => byRow.set(r.id, i)));
+  const found = new Map<number, NativeSessionLaunch[]>();
+  let events: Array<{ payload: string; created_at: string }> = [];
+  try {
+    events = db.prepare("SELECT payload, created_at FROM events WHERE node_id = ? AND type = 'seat.restart_in_place_finished' ORDER BY seq")
+      .all(nodeId) as typeof events;
+  } catch { return found; }
+  for (const event of events) {
+    const row = rows.filter((r) => r.created_at <= event.created_at).pop();
+    if (!row) continue;
+    let outcome = "unknown";
+    try { const parsed = JSON.parse(event.payload) as { outcome?: unknown }; if (typeof parsed.outcome === "string") outcome = parsed.outcome; } catch { /* kept as unknown */ }
+    const i = byRow.get(row.id)!;
+    found.set(i, [...(found.get(i) ?? []), { kind: "restart_in_place", at: event.created_at, outcome }]);
+  }
+  return found;
 }
 
 /** Whether a native record is in the seat's runtime home. Only Claude Code and Codex records are read here. */
@@ -138,10 +192,7 @@ export function findNativeRecord(home: string, runtime: "claude-code" | "codex",
  *  native session (an entry id is never a later row's). */
 export function nativeSessionRecord(db: Database.Database, nodeId: string, entryId: string, opts: { env?: NodeJS.ProcessEnv; homedir?: string } = {}):
   { nativeId: string | null; runtime: string | null; record: string | "absent" | "unknown" | null } | null {
-  const rows = db.prepare(
-    `SELECT id, status, resume_type, resume_token, resume_rotated_from, created_at, ended_at, continuity, recap, agent_app
-       FROM sessions WHERE node_id = ? ORDER BY created_at, rowid`,
-  ).all(nodeId) as Row[];
+  const rows = db.prepare(`SELECT ${ROW_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY created_at, rowid`).all(nodeId) as Row[];
   const group = foldNativeSessions(rows).find((g) => g.rows[0]!.id === entryId);
   if (!group) return null;
   const last = group.rows[group.rows.length - 1]!;

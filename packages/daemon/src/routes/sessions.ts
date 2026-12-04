@@ -7,7 +7,7 @@ import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-ca
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
-import { nativeSessionsForNode, nativeSessionRecord } from "../domain/native-session-history.js";
+import { NATIVE_SESSIONS_PAGE, nativeSessionsForNode, nativeSessionRecord } from "../domain/native-session-history.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { NodeLauncher } from "../domain/node-launcher.js";
@@ -242,8 +242,10 @@ nodesRoutes.get("/", observeInventoryHandler, async (c) => {
 });
 
 // GET /api/rigs/:rigId/nodes/:logicalId — node detail
-// A seat's native sessions, newest first, by its node identity: what started each, whether a recap reached it, when it
-// ended and whether its record can still be read. The node read's admission; no native ids or tokens.
+// GET /api/rigs/:rigId/nodes/:logicalId/native-sessions?limit=&cursor=
+// A seat's native sessions, newest first, by its node identity: how each began and every start into it, what was seen of a
+// recap, when it ended and whether its record can still be read. Paged: pass nextCursor back as cursor for older ones. The
+// node read's admission; no native ids or tokens.
 nodesRoutes.get("/:logicalId/native-sessions", (c) => {
   const rigId = c.req.param("rigId")!;
   const logicalId = c.req.param("logicalId")!;
@@ -251,7 +253,14 @@ nodesRoutes.get("/:logicalId/native-sessions", (c) => {
   if (!deps.rigRepo.getRig(rigId)) return c.json({ error: `Rig "${rigId}" not found. List rigs with: rig ps` }, 404);
   const node = deps.rigRepo.db.prepare("SELECT id FROM nodes WHERE rig_id = ? AND logical_id = ?").get(rigId, logicalId) as { id: string } | undefined;
   if (!node) return c.json({ error: `Node "${logicalId}" not found in rig "${rigId}". Check node IDs with: rig ps --nodes` }, 404);
-  return c.json({ nodeId: node.id, sessions: nativeSessionsForNode(deps.rigRepo.db, node.id) });
+  const limitRaw = c.req.query("limit"), cursor = c.req.query("cursor") || undefined;
+  const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    return c.json({ error: "invalid_limit", message: `limit must be a whole number from 1 to ${NATIVE_SESSIONS_PAGE.max}.` }, 400);
+  }
+  const page = nativeSessionsForNode(deps.rigRepo.db, node.id, { limit, cursor });
+  if (!page) return c.json({ error: "invalid_cursor", message: `'${cursor}' isn't one of this seat's native sessions. Start again without cursor.` }, 400);
+  return c.json({ nodeId: node.id, ...page });
 });
 
 nodesRoutes.get("/:logicalId", async (c) => {

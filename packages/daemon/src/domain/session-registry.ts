@@ -376,7 +376,7 @@ export class SessionRegistry {
     try { this.db.prepare("UPDATE sessions SET continuity = ? WHERE id = ?").run(continuity, sessionId); } catch { /* no column */ }
   }
 
-  /** Whether a predecessor's recap reached this session's first input: 'delivered' only once that input was sent. */
+  /** What was seen of a predecessor recap sent as this session's first input (handover's evidence terms), or 'none'. */
   setRecap(sessionId: string, recap: SessionRecap): void {
     try { this.db.prepare("UPDATE sessions SET recap = ? WHERE id = ?").run(recap, sessionId); } catch { /* no column */ }
   }
