@@ -123,6 +123,7 @@ describe("rig health — daemon-backed read-only projection", () => {
   let empty = false;
   let partial = false;
   let unavailable = false;
+  let turnResults: unknown;
 
   beforeAll(async () => {
     server = http.createServer((request, response) => {
@@ -141,9 +142,9 @@ describe("rig health — daemon-backed read-only projection", () => {
       } else if (healthStatus === 404) {
         response.end(JSON.stringify({ error: "not_found", path: "/api/health" }));
       } else {
-        response.end(JSON.stringify(unavailable ? { ...LIST, coverage: [{ source: "passive-ceremony", status: "unavailable", partial: true, reason: "health_passive_queue_window_truncated" }] } : empty ? { ...LIST, total: 0, records: [] } : partial ? { ...LIST, total: 0, records: [], coverage: [{
+        response.end(JSON.stringify(turnResults ?? (unavailable ? { ...LIST, coverage: [{ source: "passive-ceremony", status: "unavailable", partial: true, reason: "health_passive_queue_window_truncated" }] } : empty ? { ...LIST, total: 0, records: [] } : partial ? { ...LIST, total: 0, records: [], coverage: [{
           source: "passive-ceremony", evaluatedAt: LIST.evaluatedAt, unit: "handoff families", limit: 200, total: 634,
-          evaluated: 200, omitted: 434, partial: true, order: "most queue transitions in the observation window, then lineage ID" }] } : LIST));
+          evaluated: 200, omitted: 434, partial: true, order: "most queue transitions in the observation window, then lineage ID" }] } : LIST)));
       }
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -178,6 +179,22 @@ describe("rig health — daemon-backed read-only projection", () => {
     expect(seen[3]).toBe("/api/health?limit=100");
     expect(seen.every((url) => !url.startsWith("/api/whoami"))).toBe(true);
     expect(methods.every((method) => method === "GET")).toBe(true);
+  });
+
+  it("renders the seat's turn-results line", async () => {
+    turnResults = { ...LIST, turnResults: { seats: [{ nodeId: "node-a", runtime: "pi", logicalId: "dev.impl", rigName: "rig-a",
+          sessionName: "dev-impl@rig-a",
+          turnResults: {
+            state: "succeeded", source: "pi-rpc", observedAt: "2026-12-03T08:00:00.000Z", episode: null,
+            counts: { failed: 2, succeeded: 1, stopped: 0 },
+            history: { sampled: 3, limit: 32, oldestAt: "2026-12-03T07:59:00.000Z" }, attempts: [],
+          },
+        }],
+      },
+    };
+    const { logs } = await run(["--seat", "node-a"], runningDeps(port));
+    turnResults = undefined;
+    expect(logs.join("\n")).toContain("Turn results (dev-impl@rig-a): succeeded (pi-rpc at 2026-12-03T08:00:00.000Z); 2 failed, 1 succeeded, 0 stopped");
   });
 
   it("renders stable IDs and the daemon's status, confidence, scope, and stale freshness honestly", async () => {
