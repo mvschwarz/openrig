@@ -145,6 +145,8 @@ the run's log file, not on the row.
   `loadSession`, session list/delete/resume/close, `additionalDirectories` and image prompts, and it reports no
   `authMethods` — login is handled by `atomcode login` on its side, so nothing to forward. Credentials and skills come
   from its own `ATOMCODE_HOME`; the run's environment does not need provider keys.
+  *Checked on* AtomCode 5.2.10 by running `atomcode acp`'s `initialize` directly. *Not checked:* a full
+  `rig acp run` turn.
 - **Continuing a session:** `--load-session <id>` continues an earlier session when the agent advertises loading. If it
   doesn't, or the load fails, the run reports that and starts nothing new.
 
