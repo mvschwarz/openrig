@@ -18,11 +18,14 @@ import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import type { HarnessLaunchResult, NodeBinding } from "../src/domain/runtime-adapter.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 import type { InPlaceRestartIo, ProcessFacts } from "../src/domain/seat-restart-in-place.js";
-import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, parseEffectiveSettings, procCmdlineArgv, shellWords } from "../src/domain/seat-restart-in-place.js";
+import { accountLineNames, accountTextMark, darwinProcessFacts, defaultInPlaceRestartIo, linesAfterAnchor, observeAfterStop, parseEffectiveSettings, procCmdlineArgv, shellWords } from "../src/domain/seat-restart-in-place.js";
 import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
 import { CodexThreadIdResolver, type CodexThreadEvidence } from "../src/domain/codex-thread-id.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
+import { ProviderServiceImpl } from "../src/domain/provider/provider-service-impl.js";
+import { ProviderAccountRefsRepository } from "../src/domain/provider/provider-account-refs.js";
+import { ProviderAccountAssignmentsRepository } from "../src/domain/provider/provider-account-assignments.js";
 
 // No test here may read a real Codex home: the fake io answers every native-thread read. The real resolver is watched for
 // the whole file, and any call fails the test that made it.
@@ -75,6 +78,8 @@ interface WorldOptions {
   /** What the running Codex's own logs show, and whether the read met no detected incompleteness. */
   evidence?: CodexThreadEvidence;
   facts?: Partial<Record<number, ProcessFacts | null>>;
+  /** auth.json's last modification time (ps lstart form, like LSTART and LATER); absent: no auth.json in the home. */
+  authMtime?: string;
   identityFails?: boolean;
   rollout?: string | null;
   /** Printed in the pane after the restart (the operator's /status). */
@@ -99,6 +104,9 @@ interface WorldOptions {
   launchWrapper?: string[];
   /** Build the resume command through the production CodexRuntimeAdapter (and SeatLaunchEnvironment when "env"). */
   realResumeBuilder?: "env" | "without_env";
+  /** A real Codex home: the running Codex and its session run on it, and the real resume builder brings that home's
+   *  config.toml to OpenRig's managed hooks block whenever it builds a restart's command (never a preview's). */
+  codexConfigHome?: string;
   /** Executables placed on the daemon launch PATH when realResumeBuilder === "env". */
   wrapperEnvBins?: string[];
   /** Shell-backed root shell process name (default "bash"). */
@@ -107,6 +115,8 @@ interface WorldOptions {
   defaultShell?: string | null | "omitted";
   /** Initial foreground command returned by getPaneCommand before stop (default "codex"). */
   paneCommandBefore?: string;
+  /** #3385: the launcher's openrig-core upgrade step, recorded in `calls`; its answer is why the upgrade still waits. */
+  upgrade?: (nodeId: string, home: string) => Promise<string | undefined>;
 }
 
 const dbs: Database.Database[] = [];
@@ -197,7 +207,7 @@ function world(options: WorldOptions = {}) {
       seatProcessLimitsSet: limitsAdapter.seatProcessLimitsSet.bind(limitsAdapter),
       seatProcessLimitsNotApplied: limitsAdapter.seatProcessLimitsNotApplied.bind(limitsAdapter) } : {}),
     ...(options.processLimitsKeep ? { seatProcessLimitsKeepPlan: async () => options.processLimitsKeep! } : {}),
-    probeSession: async () => ({ state: "present" as const }),
+    probeSession: async () => (paneGone ? { state: "absent" as const } : { state: "present" as const }),
     listPanes: async () => (paneGone ? [] : [{ id: "%1", index: 0, cwd: "/work", width: 80, height: 24, active: true }]),
     getPanePid: async () => (shape === "shell_backed" ? 100 : rows[0]?.pid ?? null),
     getPaneCommand: async () => paneCommand,
@@ -205,7 +215,7 @@ function world(options: WorldOptions = {}) {
       ? {}
       : { getDefaultShell: async () => (options.defaultShell === undefined ? "/bin/bash" : options.defaultShell) }),
     getSessionEnv: async (_s: string, key: string) =>
-      key === "CODEX_HOME" ? HOME
+      key === "CODEX_HOME" ? options.codexConfigHome ?? HOME
       : options.realResumeBuilder === "env" && key === "OPENRIG_NODE_ID" ? node.id
       : options.realResumeBuilder === "env" && key === "OPENRIG_SESSION_NAME" ? SEAT
       : options.realResumeBuilder === "env" && key === "OPENRIG_RUNTIME" ? "codex"
@@ -259,6 +269,8 @@ function world(options: WorldOptions = {}) {
   const builds: Array<{ running?: unknown; launchWrapper?: string[]; launchShell?: string }> = [];
   /** Whether each resume command was built as a preview (one that may not write the Codex config). */
   const previews: boolean[] = [];
+  /** The occupant generation each build was given (the binding's launchGeneration). */
+  const launchGenerations: Array<string | undefined> = [];
   const wrapperEnv = options.realResumeBuilder === "env"
     ? (() => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "openrig-inplace-wrapper-"));
@@ -283,7 +295,16 @@ function world(options: WorldOptions = {}) {
         HOME,
       )
     : undefined;
-  const realBuilder = options.realResumeBuilder
+  const configHome = options.codexConfigHome;
+  const realBuilder = configHome
+    ? new CodexRuntimeAdapter({
+        tmux,
+        fsOps: { homedir: os.tmpdir(), readFile: (p: string) => fs.readFileSync(p, "utf8"), writeFile: (p: string, c: string) => fs.writeFileSync(p, c),
+          exists: fs.existsSync, mkdirp: (p: string) => { fs.mkdirSync(p, { recursive: true }); } },
+        codexHome: configHome, activityRelayPath: path.join(configHome, "activity-relay.cjs"),
+        resolveManagedConfigSettings: async () => ({ enabled: true, codexVersion: "0.155.1" }),
+      })
+    : options.realResumeBuilder
     ? new CodexRuntimeAdapter({
         tmux,
         fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {} },
@@ -294,6 +315,7 @@ function world(options: WorldOptions = {}) {
     runtime: "codex",
     async buildResumeCommand(binding: NodeBinding, opts: { resumeToken: string; running?: { networkOverride: boolean; daemonOptOut: boolean; addDirs: string[] }; launchShell?: string; preview?: boolean }) {
       previews.push(opts.preview === true);
+      launchGenerations.push(binding.launchGeneration);
       builds.push({
         running: opts.running,
         ...(binding.launchWrapper ? { launchWrapper: binding.launchWrapper } : {}),
@@ -329,12 +351,18 @@ function world(options: WorldOptions = {}) {
       maybeThrow("verifyResumeInPane");
       return options.launch ?? { ok: true };
     },
+    ...(options.upgrade ? {
+      async upgradeCorePluginForResume(nodeId: string, home: string): Promise<string | undefined> {
+        calls.push(`upgrade ${nodeId === node.id ? "this seat" : nodeId} ${home}; codex ${rows.some((row) => row.executableName === "codex") ? "running" : "stopped"}; resumes ${launches.length}`);
+        return options.upgrade!(nodeId, home);
+      },
+    } : {}),
   };
 
   const io: Partial<InPlaceRestartIo> = {
     readProcess: async (pid) => {
       if (relaunched) maybeThrow("readProcessAfter");
-      return options.facts && pid in options.facts ? options.facts[pid] ?? null : facts();
+      return options.facts && pid in options.facts ? options.facts[pid] ?? null : facts(options.codexConfigHome ? { env: { CODEX_HOME: options.codexConfigHome } } : {});
     },
     readThreadId: async (pid) => (pid === 200 ? options.threadId : undefined),
     // Always answered here, never by the real reader. With no evidence given, the fake readThreadId's answer, as a read
@@ -345,7 +373,7 @@ function world(options: WorldOptions = {}) {
       return { ...(thread ? { thread } : { reason: "no_log_row" as const }), fullyReadable: false, incomplete: "discovery" };
     },
     readCredentialStore: () => "file",
-    statAuthFile: () => null,
+    statAuthFile: () => (options.authMtime ? { mtimeMs: Date.parse(options.authMtime) } : null),
     findRollout: () => (options.rollout === undefined ? null : "/rollout.jsonl"),
     readRolloutTail: () => options.rollout ?? null,
   };
@@ -372,7 +400,7 @@ function world(options: WorldOptions = {}) {
   });
   const events = () => (db.prepare("SELECT type, payload FROM events WHERE type LIKE 'seat.restart_in_place%' ORDER BY seq").all() as Array<{ type: string; payload: string }>)
     .map((row) => ({ type: row.type, ...JSON.parse(row.payload) }));
-  return { db, service, node, session, calls, launches, proofHomes, builds, previews, events, sessionRegistry, tmux, respawnOpts,
+  return { db, service, node, session, calls, launches, proofHomes, builds, previews, launchGenerations, events, sessionRegistry, tmux, respawnOpts,
     wrapperBinDir: wrapperEnv?.binDir,
     replacementYields, get replacementReads() { return replacementReads; }, get relaunched() { return relaunched; },
     setRows: (next: NativeProcessRow[]) => { rows = next; },
@@ -395,6 +423,25 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     expect(w.previews).toEqual([true]);
     expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
     expect(w.previews).toEqual([true, false]);
+  });
+
+  it("after a new occupant tenure (a handover), the plan and the relaunch are built for the current occupant, whatever the session env names", async () => {
+    const w = world({});
+    const first = w.sessionRegistry.currentOccupantTenure(w.node.id)!.generationUuid;
+    // A handover mints the successor's tenure (its write of it to the session env, #4225, is best-effort).
+    const current = w.sessionRegistry.mintOccupantTenure(w.node.id, "handover").generationUuid;
+    expect(current).not.toBe(first);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
+    expect(w.launchGenerations).toEqual([current, current]);
+  });
+
+  it("an unreadable occupant ledger doesn't stop the restart: the relaunch is built as before, with no generation of its own", async () => {
+    const w = world({});
+    w.sessionRegistry.currentOccupantTenure = () => { throw new Error("no such table: occupant_tenures"); };
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "new account" })).toMatchObject({ ok: true });
+    expect(w.launchGenerations).toEqual([undefined, undefined]);
   });
 
   it("plan reports activity, child processes and settings, and changes nothing", async () => {
@@ -485,6 +532,51 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
     const kept = await same.service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(kept).toMatchObject({ ok: true, settings: { effort: { running: "high", relaunch: "high", changes: false, source: "authored" } } });
     expect((kept as { settings: { note: string } }).settings.note).toContain("effort included");
+  });
+
+  it("doesn't refuse a changed developer_instructions override, and reports that it is not preserved", async () => {
+    // The running Codex started with earlier guidance; this in-place relaunch does not rebuild it.
+    const earlier = `-m gpt-5.5 -c developer_instructions="earlier-openrig-guidance" -s workspace-write resume ${TOKEN}`;
+    const w = world({ runningArgs: earlier });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ ok: true });
+    expect((plan as { settings: { note: string } }).settings.note)
+      .toContain("The observed developer_instructions command-line override changes on restart");
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "adopt the new openrig-core" }))
+      .toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    // A setting someone chose still refuses beside it, and the guidance isn't named.
+    expect(await world({ savedModel: "gpt-5.6", runningArgs: earlier }).service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["model"] } });
+    // So does any other config override.
+    expect(await world({ runningArgs: `-m gpt-5.5 -c tools.web_search=true -s workspace-write resume ${TOKEN}` }).service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: ["config tools.web_search"] } });
+    // Unchanged guidance adds nothing to the note.
+    const same = await world().service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect((same as { settings: { note: string } }).settings.note).not.toContain("developer_instructions");
+  });
+
+  it.each(["earlier-openrig-guidance", "person-chosen-guidance"])("reports the observed %s override changing through the real resume builder", async (value) => {
+    const w = world({ realResumeBuilder: "without_env",
+      runningArgv: ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false",
+        "-c", `developer_instructions=${JSON.stringify(value)}`, "resume", TOKEN] });
+    const plan = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
+    expect(plan).toMatchObject({ ok: true });
+    const restarted = await w.service.restartInPlace({ seatRef: SEAT, reason: "adopt the updated installation" });
+    expect(restarted).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect((restarted as { settings: { note: string } }).settings.note).toBe((plan as { settings: { note: string } }).settings.note);
+    expect(w.launches).toHaveLength(1);
+    expect(w.launches[0]!.command).not.toContain("developer_instructions");
+    expect(w.launches[0]!.resumeToken).toBe(TOKEN);
+    expect((plan as { settings: { note: string } }).settings.note).toContain("The observed developer_instructions command-line override changes on restart");
+    expect((plan as { settings: { note: string } }).settings.note).not.toContain("resume carries the current guidance");
+  });
+
+  it.each(["developer_instructions_extra", "prefix_developer_instructions", "developer_instructions.nested"])("still compares the distinct config key %s", async (key) => {
+    const w = world({ runningArgv: ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write",
+      "-c", 'developer_instructions="earlier-openrig-guidance"', "-c", `${key}="keep-me"`, "resume", TOKEN] });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true }))
+      .toMatchObject({ ok: false, code: "settings_drift", detail: { differs: [`config ${key}`] } });
+    expect(w.launches).toEqual([]);
   });
 
   it("refuses drift in home and cwd, naming each", async () => {
@@ -690,8 +782,11 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
   it("names the shared seat refusals: reason, runtime, adopted session", async () => {
     const w = world();
     expect(await w.service.restartInPlace({ seatRef: SEAT })).toMatchObject({ ok: false, code: "missing_reason" });
-    w.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(w.node.id);
+    w.db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(w.node.id);
     expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: false, code: "not_codex" });
+    // #3766: a Claude seat is the Claude restart's, unless the caller restarts Codex seats only (the provider switch).
+    w.db.prepare("UPDATE nodes SET runtime = 'claude-code' WHERE id = ?").run(w.node.id);
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true, codexOnly: true })).toMatchObject({ ok: false, code: "not_codex" });
     w.db.prepare("UPDATE nodes SET runtime = 'codex' WHERE id = ?").run(w.node.id);
     w.db.prepare("UPDATE sessions SET origin = 'claimed' WHERE id = ?").run(w.session.id);
     const claimed = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
@@ -733,6 +828,9 @@ describe("rig seat restart --keep-conversation: gates before any signal", () => 
       .toMatchObject({ ok: false, code: "claimed_session", guidance: expect.stringContaining("rig unclaim") });
     w.db.prepare("UPDATE nodes SET continuity_outcome = 'rebuilt', handover_result = 'complete', handover_at = ? WHERE id = ?")
       .run("2026-11-01T10:00:00.000Z", w.node.id);
+    // The handover's successor is registered in its own commit (#4003): a session adopted later isn't its successor.
+    w.db.prepare("UPDATE sessions SET created_at = '2026-11-01 10:00:00' WHERE id = ?").run(w.session.id);
+    w.db.prepare("UPDATE occupant_tenures SET kind = 'handover', boot_at = '2026-11-01 10:00:00' WHERE node_id = ?").run(w.node.id);
     const result = await w.service.restartInPlace({ seatRef: SEAT, plan: true });
     expect(result).toMatchObject({ ok: false, code: "claimed_session",
       guidance: "It keeps that origin until its next launched handover or managed launch." });
@@ -798,6 +896,28 @@ describe("rig seat restart --keep-conversation: outcomes", () => {
     expect(w.events().map((event) => [event.type, event.outcome])).toEqual([
       ["seat.restart_in_place_started", undefined], ["seat.restart_in_place_finished", "restarted_account_unverified"]]);
   });
+
+  it.each([
+    ["unchanged since the running Codex started", "Mon Oct 12 20:00:00 2026", false],
+    ["changed after the running Codex started, before the restart", "Mon Oct 12 21:02:00 2026", true],
+  ])("the auth-file key means the same in the plan and the result: auth.json %s", async (_label, authMtime, changed) => {
+    const w = world({ authMtime });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true,
+      account: { authFile: { changedBeforeRestart: changed, detail: expect.stringContaining("changed after the running Codex started") } } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "take the home's account" })).toMatchObject({
+      ok: true, outcome: "restarted_account_unverified", newProcess: { startedAt: LATER },
+      account: { authFile: { changedBeforeRestart: changed,
+        detail: expect.stringContaining("changed after the old Codex started and before its replacement started") } } });
+  });
+
+  it.each([["at", LATER], ["after", "Mon Oct 12 21:06:00 2026"]])(
+    "an auth.json changed %s the replacement's start reads false, and says whether the replacement read it is unknown", async (_when, authMtime) => {
+      const w = world({ authMtime });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "take the home's account" })).toMatchObject({
+        ok: true, outcome: "restarted_account_unverified", newProcess: { startedAt: LATER },
+        account: { authFile: { changedBeforeRestart: false,
+          detail: expect.stringContaining("changed at or after the replacement started, so whether the replacement read that change is unknown") } } });
+    });
 
   it("not_started when Codex survives TERM and KILL: no resume is attempted", async () => {
     const w = world({ codexIgnoresSignals: true });
@@ -1384,6 +1504,19 @@ describe("#3253: a seat with process limits: a restart in place never stops for 
     expect(result).not.toMatchObject({ outcome: "not_started" });
     expect("processLimits" in (result as object)).toBe(false);
     expect(w.respawnOpts).toEqual([expect.objectContaining({ keepLimitOf: w.node.id, processLimitsMode: "recovery" })]);
+    // #3328: the launch dir rides along as launchEnv, not env, so the kept-scope branch is still the one that runs.
+    expect(w.respawnOpts[0]).not.toHaveProperty("env");
+  });
+
+  it("#3328: a direct respawn gives the replacement the folder it runs in as its launch dir, with and without a kept limit", async () => {
+    for (const keep of [true, false]) {
+      const w = world({ shape: "direct_native", remainOnExit: "off", ...(keep ? { processLimited: true, processLimitsKeep: { keep: true } } : {}) });
+      const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "x" });
+      expect(result, `keep=${keep}`).not.toMatchObject({ outcome: "not_started" });
+      const opts = w.respawnOpts[0] as { cwd: string; launchEnv?: Record<string, string> };
+      expect(opts.launchEnv, `keep=${keep}`).toEqual({ OPENRIG_SEAT_LAUNCH_DIR: opts.cwd });
+      expect(opts, `keep=${keep}`).not.toHaveProperty("env");
+    }
   });
 
   it("a bare pane kept in a new scope whose start can't be told reports unknown, not that it went on without the limit", async () => {
@@ -1883,7 +2016,7 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
         : w.calls.find((call) => call.startsWith("respawn "))!.slice("respawn ".length);
       expect(launchedCommand).toContain(expectedPrefix);
       expect(launchedCommand).toContain("--no-daemon -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' -c 'model_reasoning_effort=\"high\"' resume");
-      expect(launchedCommand).toContain(`'${TOKEN}' --add-dir '/shared/one'`);
+      expect(launchedCommand).toContain(`'${TOKEN}' -C '/work' --add-dir '/shared/one'`);
       // The running Codex kept its login shell, so the relaunch does too.
       expect(launchedCommand).not.toContain("allow_login_shell");
       if (shape === "shell_backed") {
@@ -1936,6 +2069,56 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
     expect("launchShell" in w.builds[0]!).toBe(false);
     expect(w.launches[0]!.command).toContain(`'${path.join(w.wrapperBinDir!, "codex")}' -s workspace-write '-c' 'check_for_update_on_startup=false' -m 'gpt-5.5' resume '${TOKEN}'`);
     expect(w.launches[0]!.command).not.toContain("mtn");
+  });
+
+  it.each([
+    { form: "separate short", args: ["-C", "/seat root"], expected: "/seat root" },
+    { form: "separate long", args: ["--cd", "/seat root"], expected: "/seat root" },
+    { form: "long equals", args: ["--cd=/seat root"], expected: "/seat root" },
+    { form: "joined short", args: ["-C/seat root"], expected: "/seat root" },
+    { form: "joined short equals", args: ["-C=/seat root"], expected: "/seat root" },
+    { form: "relative joined", args: ["-C../seat root"], expected: "/seat root" },
+    { form: "last directory", args: ["-C", "/first", "-C=/seat root"], expected: "/seat root" },
+    { form: "no directory", args: [], expected: "/work" },
+    { form: "other options' values", args: ["--add-dir", "-C/extra", "--image", "-C=/image"], expected: "/work" },
+    { form: "escaped prompt", args: ["--", "-C/prompt"], expected: "/work" },
+    { form: "escaped prompt, spaced", args: ["--", "-C", "/prompt"], expected: "/work" },
+  ])("keeps the running working root for $form on in-place restart", async ({ args, expected }) => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, ...args];
+    const w = world({ realResumeBuilder: "env", runningArgs: argv.slice(1).join(" "), runningArgv: argv });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "preserve working root" }))
+      .toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.launches[0]!.command).toContain(`resume '${TOKEN}' -C '${expected}'`);
+  });
+
+  it.each([{ args: ["-C../target"] }, { args: ["-C=../target"] }, { args: ["--cd", "../target"] }])(
+    "does not stop when relative cwd $args has no verified Codex process directory", async ({ args }) => {
+      const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, ...args];
+      const w = world({ realResumeBuilder: "env", runningArgv: argv, runningArgs: argv.slice(1).join(" "), facts: { 200: facts({ cwd: null }) } });
+      expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "unknown relative base" }))
+        .toMatchObject({ ok: false, code: "settings_unverified" });
+      expect(w.calls).not.toContainEqual(expect.stringMatching(/^signal/));
+      expect(w.launches).toEqual([]);
+    },
+  );
+
+  it("an absolute cwd needs no Codex process-directory base", async () => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, "-C=/other/target"];
+    const w = world({ realResumeBuilder: "env", runningArgv: argv, runningArgs: argv.slice(1).join(" "), facts: { 200: facts({ cwd: null }) } });
+    expect(await w.service.restartInPlace({ seatRef: SEAT, reason: "absolute root" })).toMatchObject({ ok: true });
+    expect(w.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/other/target'`);
+  });
+
+  // Codex launched with -C works there while its process cwd stays the launcher's, so the relaunch keeps the running -C.
+  it("relaunches in the running Codex's -C directory, and in the observed directory when it had none", async () => {
+    const argv = ["/usr/local/bin/codex", "-m", "gpt-5.5", "-s", "workspace-write", "-c", "check_for_update_on_startup=false", "resume", TOKEN, "-C", "/seat root"];
+    const withRoot = world({ realResumeBuilder: "env", runningArgs: `-m gpt-5.5 -s workspace-write -c check_for_update_on_startup=false resume ${TOKEN} -C /seat root`, runningArgv: argv });
+    expect(await withRoot.service.restartInPlace({ seatRef: SEAT, reason: "keeps -C" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(withRoot.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/seat root'`);
+
+    const without = world({ realResumeBuilder: "env" });
+    expect(await without.service.restartInPlace({ seatRef: SEAT, reason: "observed cwd" })).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(without.launches[0]!.command).toContain(`resume '${TOKEN}' -C '/work'`);
   });
 
   it("refuses before stopping or typing when launch_wrapper is selected but SeatLaunchEnvironment is unavailable (never falls back to bare)", async () => {
@@ -2035,4 +2218,301 @@ describe("rig seat restart-in-place: launch_wrapper forwarding (#2328 B1)", () =
     expect(w.launches).toEqual([]);
     expect(w.events()).toEqual([]);
   });
+});
+
+describe("#3385: the restart completes an openrig-core upgrade waiting in the seat's Codex home", () => {
+  const RESUME = `codex -m 'gpt-5.5' -s workspace-write resume '${TOKEN}'`;
+
+  it("shell-backed: after the old Codex has stopped and before the resume, in the home the running Codex used", async () => {
+    const w = world({ upgrade: async () => undefined });
+    const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "pick up openrig-core" });
+    expect(result).toMatchObject({ ok: true, outcome: "restarted_account_unverified", warnings: [] });
+    expect(w.calls).toEqual(["signalPid 200 TERM", `upgrade this seat ${HOME}; codex stopped; resumes 0`]);
+    expect(w.launches).toHaveLength(1);
+  });
+
+  it("direct-native: after the pane's Codex has ended and before the respawn", async () => {
+    const w = world({ shape: "direct_native", remainOnExit: null, upgrade: async () => undefined });
+    const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "pick up openrig-core" });
+    expect(result).toMatchObject({ ok: true, outcome: "restarted_account_unverified" });
+    expect(w.calls).toEqual(["remain-on-exit on", "remain-on-exit on", "signalPaneProcess TERM", `upgrade this seat ${HOME}; codex stopped; resumes 0`,
+      `respawn env CODEX_HOME='${HOME}' ${RESUME}`, "verifyResumeInPane", "restore remain-on-exit null"]);
+  });
+
+  it("an upgrade still held by another seat is a warning naming it; the restart goes on", async () => {
+    const waiting = "openrig-core 9.9.9 waits to install in /home/u/.codex: … Codex seats running there: dev-peer@r.";
+    const w = world({ upgrade: async () => waiting });
+    const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "pick up openrig-core" });
+    expect(result).toMatchObject({ ok: true, outcome: "restarted_account_unverified", warnings: [waiting] });
+    expect(w.launches).toHaveLength(1);
+  });
+
+  it("a failed upgrade step is a warning, not a stopped seat left unresumed", async () => {
+    const w = world({ upgrade: async () => { throw new Error("config lock broke"); } });
+    const result = await w.service.restartInPlace({ seatRef: SEAT, reason: "pick up openrig-core" });
+    expect(result).toMatchObject({ ok: true, outcome: "restarted_account_unverified",
+      warnings: ["The openrig-core upgrade check didn't run before the resume: config lock broke"] });
+    expect(w.launches).toHaveLength(1);
+  });
+
+  it("a plan, and a restart that never stopped Codex, run no upgrade", async () => {
+    const planned = world({ upgrade: async () => undefined });
+    expect(await planned.service.restartInPlace({ seatRef: SEAT, plan: true })).toMatchObject({ ok: true, planOnly: true });
+    expect(planned.calls).toEqual([]);
+    const survived = world({ codexIgnoresSignals: true, upgrade: async () => undefined });
+    expect(await survived.service.restartInPlace({ seatRef: SEAT, reason: "x" })).toMatchObject({ ok: true, outcome: "not_started" });
+    expect(survived.calls).toEqual(["signalPid 200 TERM", "signalPid 200 KILL"]);
+  });
+});
+
+describe("rig provider assign's plan over a Codex seat", () => {
+  // #3625: the plan checks a Codex seat's restart with the restart preview (#3707), so it changes nothing, its Codex home's
+  // config.toml included; a check that built the restart's own command would bring that file to the managed hooks block.
+  const USER_CONFIG = '# user sentinel\nmodel = "fixture"\n';
+  const roots: string[] = [];
+  afterEach(() => { for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true }); });
+
+  function setup() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "assign-plan-preview-")); roots.push(root);
+    const home = path.join(root, "codex");
+    fs.mkdirSync(path.join(home, "auth-profiles"), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(home, "auth-profiles", "team.json"), "synthetic", { mode: 0o600 });
+    fs.writeFileSync(path.join(home, "activity-relay.cjs"), "");
+    const config = path.join(home, "config.toml");
+    fs.writeFileSync(config, USER_CONFIG);
+    // The running Codex's arguments are the ones the real builder relaunches with, so the check gets as far as the command.
+    const w = world({ codexConfigHome: home, runningArgs: `-m gpt-5.5 -s workspace-write -c check_for_update_on_startup=false resume ${TOKEN}` });
+    new ProviderAccountRefsRepository(w.db).add({ provider: "codex", label: "team", codexHome: home, login: "team" });
+    const svc = new ProviderServiceImpl({ db: w.db, listRigs: () => w.db.prepare("SELECT id FROM rigs").all() as Array<{ id: string }>,
+      env: { HOME: root, CODEX_HOME: home }, platform: "linux",
+      claudePrecedence: async () => ({ conflicts: [], checked: [], notChecked: [] }) });
+    const seatRestart = { plan: (seat: string) => w.service.restartInPlace({ seatRef: seat, plan: true }), run: vi.fn() };
+    const plan = async () => {
+      const planned = await svc.assignmentPlan({ rig: "r", provider: "codex", label: "team", includeOverrides: false, daemon: "host-a" }, seatRestart as never);
+      if (!planned.ok) throw new Error(planned.message);
+      return planned.plan;
+    };
+    const before = fs.readFileSync(config);
+    const unchanged = () => {
+      expect(fs.readFileSync(config)).toEqual(before);
+      expect(fs.readFileSync(config, "utf8")).not.toContain("OPENRIG MANAGED");
+    };
+    return { w, home, plan, unchanged };
+  }
+
+  it("checks a seat it would switch with the preview, and leaves the home's config.toml byte-for-byte as it was", async () => {
+    const { w, plan, unchanged } = setup();
+    const p = await plan();
+    expect(p.rows).toEqual([expect.objectContaining({ seat: SEAT, effect: "change", precheck: { safe: true, reasons: [] } })]);
+    expect(w.previews).toEqual([true]);
+    unchanged();
+    expect(w.calls).toEqual([]);
+  });
+
+  it("checks an unchanged seat that restarts with the home the same way", async () => {
+    const { w, home, plan, unchanged } = setup();
+    const rigId = (w.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(w.node.id) as { rig_id: string }).rig_id;
+    // Another seat of the rig on the same home switches it; this seat is on team as an earlier apply left it.
+    const other = new RigRepository(w.db).addNode(rigId, "dev.other", { runtime: "codex", cwd: "/work" });
+    new SessionRegistry(w.db).registerSession(other.id, "dev-other@r");
+    const repo = new ProviderAccountAssignmentsRepository(w.db);
+    repo.setIntent({ rigId, provider: "codex", label: "team", reference: "the login team", requestedBy: null, at: "t" });
+    repo.saveResult({ rigId, provider: "codex", nodeId: w.node.id, seat: SEAT, label: "team", kind: "switched", detail: "d", recovery: null,
+      activity: "idle", at: "t", applied: { account: { kind: "codex_saved_login", file: null, codexHome: home, login: "team" }, file: null, fileKind: null, codexHome: home, codexLogin: "team" } });
+    const p = await plan();
+    expect(p.rows.find((r) => r.seat === SEAT)).toMatchObject({ effect: "unchanged", asApplied: true, precheck: { safe: true, reasons: [] } });
+    expect(p.rows.find((r) => r.seat === "dev-other@r")).toMatchObject({ effect: "change" });
+    expect(w.previews.length).toBeGreaterThan(0);
+    expect(w.previews.every(Boolean)).toBe(true);
+    unchanged();
+    expect(w.calls).toEqual([]);
+  });
+
+  it.each([
+    ["another rig takes", "taken"],
+    ["another rig shares (both rigs active)", "shared"],
+    ["no seat has (the rig is archived, with no replacement)", "gone"],
+  ] as const)("the switch's restart carries the seat it was selected as: a name %s while the switch awaits its check restarts nothing", async (_case, mode) => {
+    const { w, home } = setup();
+    const rigs = new RigRepository(w.db);
+    const rigId = (w.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(w.node.id) as { rig_id: string }).rig_id;
+    const svc = new ProviderServiceImpl({ db: w.db, listRigs: () => w.db.prepare("SELECT id FROM rigs").all() as Array<{ id: string }>,
+      env: { HOME: path.dirname(home), CODEX_HOME: home }, platform: "linux",
+      codexLogins: { list: () => ["team"], save: () => ({ ok: false, reason: "not_configured" }), activate: () => ({ ok: true }) },
+      claudePrecedence: async () => ({ conflicts: [], checked: [], notChecked: [] }) });
+    // While the switch awaits its own check, the rig is archived and another rig named r, with the same member, is the one
+    // the name resolves to (or, archived alone, the name resolves to nothing).
+    let otherNode: string | null = null;
+    let moved = false;
+    const takeName = () => {
+      moved = true;
+      rigs.archiveRig(rigId);
+      if (mode === "gone") return;
+      const other = rigs.createRig("r");
+      const node = rigs.addNode(other.id, "dev.codex", { runtime: "codex", cwd: "/work" });
+      const registry = new SessionRegistry(w.db);
+      registry.updateStatus(registry.registerSession(node.id, SEAT).id, "running");
+      otherNode = node.id;
+      // Both rigs active: the name reaches two seats.
+      if (mode === "shared") rigs.unarchiveRig(rigId);
+    };
+    let checks = 0;
+    // The route's in-place restart, passing the node it's given.
+    const seatRestart = {
+      plan: async (seat: string, nodeId?: string) => {
+        const r = await w.service.restartInPlace({ seatRef: seat, plan: true, ...(nodeId !== undefined ? { nodeId } : {}) });
+        // The plan's check, the apply's own plan, then the switch's check: the name moves on the last.
+        if (++checks === 3) takeName();
+        return r;
+      },
+      run: vi.fn((seat: string, reason: string, nodeId?: string) => w.service.restartInPlace({ seatRef: seat, reason, ...(nodeId !== undefined ? { nodeId } : {}) })),
+    };
+    const request = { rig: "r", provider: "codex" as const, label: "team", includeOverrides: false, daemon: "host-a" };
+    const planned = await svc.assignmentPlan(request, seatRestart);
+    if (!planned.ok) throw new Error(planned.message);
+    const applied = await svc.applyAssignment({ ...request, digest: planned.plan.digest, requestedBy: null }, { seatRestart });
+    if (!applied.ok) throw new Error(applied.message);
+    expect(moved).toBe(true);
+    expect(seatRestart.run).toHaveBeenCalledWith(SEAT, expect.any(String), w.node.id);
+    // Nothing was restarted, in either seat's pane, and the result is the selected seat's, with no command by its name.
+    expect(w.calls).toEqual([]);
+    expect(w.events().filter((e) => e.type !== "seat.restart_in_place.planned")).toEqual([]);
+    const [result] = applied.report.results;
+    expect(result).toMatchObject({ seat: SEAT, kind: "unknown" });
+    expect(result!.detail).toContain(mode === "shared" ? "now names more than one seat, not only the one this restart was for; nothing was restarted"
+      : mode === "gone" ? `"${SEAT}" no longer names the seat this restart was for, or any seat; nothing was restarted`
+      : `now names the seat in rig r (${(w.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(otherNode) as { rig_id: string }).rig_id}), not the one this restart was for; nothing was restarted`);
+    expect(result!.recovery).toBeUndefined();
+    expect(result!.detail).not.toContain("rig seat restart");
+    expect(result!.detail).toContain("It has no restart command: a restart reaches a seat by its session name, and that name doesn't reach this seat alone.");
+    const saved = new ProviderAccountAssignmentsRepository(w.db).results(rigId, "codex");
+    expect(saved.map((r) => [r.nodeId, r.kind])).toEqual([[w.node.id, "unknown"]]);
+  });
+
+  it.each([true, false])("a restart queued behind the seat's removal (its lease held first) finds no seat: by the node it was for, refused by name (pinned: %s)", async (pinned) => {
+    const w = world();
+    // The removal holds the seat's lifecycle lease; the restart reads its target only after the node is gone.
+    Object.defineProperty(w.tmux, "deliveryGuard", { value: { preference: () => undefined, ownsLifecycle: () => false,
+      lifecycle: async (_ids: string[], fn: () => Promise<unknown>) => { new RigRepository(w.db).deleteNode(w.node.id); return fn(); } } });
+    const r = await w.service.restartInPlace({ seatRef: SEAT, reason: "moved", ...(pinned ? { nodeId: w.node.id } : {}) });
+    expect(r).toMatchObject(pinned
+      ? { ok: false, code: "seat_name_shared", message: `"${SEAT}" no longer names the seat this restart was for, or any seat; nothing was restarted.` }
+      : { ok: false, code: "seat_not_found" });
+    expect(w.calls).toEqual([]);
+  });
+
+  it("the switch's check again after waiting for the home carries the seat too: a name another rig took meanwhile is refused before any effect", async () => {
+    const { w, home } = setup();
+    const rigs = new RigRepository(w.db);
+    const rigId = (w.db.prepare("SELECT rig_id FROM nodes WHERE id = ?").get(w.node.id) as { rig_id: string }).rig_id;
+    const svc = new ProviderServiceImpl({ db: w.db, listRigs: () => w.db.prepare("SELECT id FROM rigs").all() as Array<{ id: string }>,
+      env: { HOME: path.dirname(home), CODEX_HOME: home }, platform: "linux",
+      codexLogins: { list: () => ["team"], save: () => ({ ok: false, reason: "not_configured" }), activate: () => ({ ok: true }) },
+      claudePrecedence: async () => ({ conflicts: [], checked: [], notChecked: [] }) });
+    // Another switch of the home (a plain rig provider switch) holds it until released.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let holding!: () => void;
+    const holds = new Promise<void>((resolve) => { holding = resolve; });
+    const other = svc.switchAccount({ seat: SEAT, toAccount: "team", forceUnsafe: false }, {
+      plan: (seat: string) => w.service.restartInPlace({ seatRef: seat, plan: true }),
+      run: async () => { holding(); await held; return { ok: false, code: "seat_not_found", message: "held" } as never; } });
+    await holds;
+    const checkedAs: Array<string | undefined> = [];
+    let takenBy: string | null = null;
+    const seatRestart = {
+      plan: async (seat: string, nodeId?: string) => {
+        checkedAs.push(nodeId);
+        const r = await w.service.restartInPlace({ seatRef: seat, plan: true, ...(nodeId !== undefined ? { nodeId } : {}) });
+        // The plan's check, the apply's own plan, then the switch's first check, which passes; then, while the switch waits
+        // for the home, the rig is archived and another rig named r, with the same member, takes the name. The other switch
+        // then lets the home go.
+        if (checkedAs.length === 3) {
+          rigs.archiveRig(rigId);
+          takenBy = rigs.createRig("r").id;
+          const node = rigs.addNode(takenBy, "dev.codex", { runtime: "codex", cwd: "/work" });
+          const registry = new SessionRegistry(w.db);
+          registry.updateStatus(registry.registerSession(node.id, SEAT).id, "running");
+          setTimeout(release, 0);
+        }
+        return r;
+      },
+      run: vi.fn(),
+    };
+    const request = { rig: "r", provider: "codex" as const, label: "team", includeOverrides: false, daemon: "host-a" };
+    const planned = await svc.assignmentPlan(request, seatRestart);
+    if (!planned.ok) throw new Error(planned.message);
+    const applied = await svc.applyAssignment({ ...request, digest: planned.plan.digest, requestedBy: null }, { seatRestart });
+    await other;
+    if (!applied.ok) throw new Error(applied.message);
+    // The switch's check and its check again after the wait both carry the selected node.
+    expect(checkedAs).toEqual([undefined, undefined, w.node.id, w.node.id]);
+    expect(seatRestart.run).not.toHaveBeenCalled();
+    expect(w.calls).toEqual([]);
+    const [result] = applied.report.results;
+    expect(result).toMatchObject({ seat: SEAT, kind: "failed_before_effect" });
+    expect(result!.detail).toBe(`seat_name_shared: "dev-codex@r" now names the seat in rig r (${takenBy}), not the one this restart was for; nothing was restarted.`);
+    expect(result!.recovery).toBeUndefined();
+  });
+});
+
+// #3766, the maintainer's round 3: the observer both restarters use after a stop that didn't complete. A link read in
+// state Z (exited, not yet reaped) doesn't run; a row with no state read still counts; an empty read stays unknown.
+describe("observeAfterStop (shared by the Claude and Codex restarts): zombies", () => {
+  const tmux = { listPanes: async () => [{ id: "%1" }] } as never;
+  const links = [{ pid: 10, startedAt: "s10" }, { pid: 11, startedAt: "s11" }];
+  const row = (pid: number, state?: string) => ({ pid, ppid: 1, pgid: pid, executableName: "claude", command: "claude", startedAt: `s${pid}`, ...(state ? { state } : {}) });
+  const observe = (rows: Array<Record<string, unknown>>) => observeAfterStop(tmux, () => rows as never, "dev@rig", "%1", links);
+  it("every link a zombie, same pids and start times: exited", async () => {
+    expect(await observe([row(10, "Z"), row(11, "Z")])).toEqual({ pane: "present", process: "exited", alive: [] });
+  });
+  it("a live link and a zombie: partial, naming only the live one", async () => {
+    expect(await observe([row(10, "S"), row(11, "Z")])).toEqual({ pane: "present", process: "partial", alive: [10] });
+  });
+  it("live links, with or without a state read: running", async () => {
+    expect(await observe([row(10, "R"), row(11, "S")])).toMatchObject({ process: "running", alive: [10, 11] });
+    expect(await observe([row(10), row(11)])).toMatchObject({ process: "running", alive: [10, 11] });
+  });
+  it("an unreadable enumeration stays unknown", async () => {
+    expect(await observe([])).toEqual({ pane: "present", process: "unknown", alive: [] });
+    expect(await observeAfterStop(tmux, () => { throw new Error("ps failed"); }, "dev@rig", "%1", links)).toMatchObject({ process: "unknown" });
+  });
+});
+
+// #4258, the maintainer's round 4, item 2: the final pane read through the real adapter's error classes. The adapter's
+// list-panes answers an empty list when tmux can't be reached, so only a session positively absent reads gone.
+describe("observeAfterStop through the real tmux adapter: a pane that couldn't be read isn't gone", () => {
+  const links = [{ pid: 10, startedAt: "s10" }, { pid: 11, startedAt: "s11" }];
+  const row = (pid: number, state?: string) => ({ pid, ppid: 1, pgid: pid, executableName: "claude", command: "claude", startedAt: `s${pid}`, ...(state ? { state } : {}) });
+  const PANE = "%1|0|/w|80|24|1\n";
+  /** list-panes and has-session answer as given; anything else answers empty. */
+  const adapter = (listPanes: string | Error, hasSession: string | Error) => new RealTmuxAdapter(async (cmd: string) => {
+    const answer = cmd.includes("list-panes") ? listPanes : cmd.includes("has-session") ? hasSession : "";
+    if (answer instanceof Error) throw answer;
+    return answer;
+  });
+  const NO_SERVER = () => new Error("no server running on /tmp/tmux-1000/default");
+  const NO_SOCKET = () => new Error("error connecting to /tmp/tmux-1000/default (No such file or directory)");
+  const ABSENT = () => new Error("can't find session: =dev@rig");
+  const pane = {
+    present: () => adapter(PANE, ""),
+    "another pane listed": () => adapter("%7|0|/w|80|24|1\n", ""),
+    "confirmed absent": () => adapter(ABSENT(), ABSENT()),
+    "no server": () => adapter(NO_SERVER(), NO_SERVER()),
+    "socket unreachable": () => adapter(NO_SOCKET(), NO_SOCKET()),
+    "empty list, then the session present": () => adapter("", ""),
+    "empty list, then the probe denied": () => adapter("", new Error("error connecting to /tmp/tmux-1000/default (Permission denied)")),
+  } as const;
+  const expected = { present: "present", "another pane listed": "gone", "confirmed absent": "gone", "no server": "unknown",
+    "socket unreachable": "unknown", "empty list, then the session present": "unknown", "empty list, then the probe denied": "unknown" } as const;
+  const processes = { exited: [row(99)], running: [row(10), row(11)], "all zombie": [row(10, "Z"), row(11, "Z")], unknown: [] } as const;
+  const processExpected = { exited: "exited", running: "running", "all zombie": "exited", unknown: "unknown" } as const;
+  for (const [paneCase, make] of Object.entries(pane)) {
+    for (const [processCase, rows] of Object.entries(processes)) {
+      it(`pane ${paneCase}, process ${processCase}`, async () => {
+        const seen = await observeAfterStop(make(), () => rows as never, "dev@rig", "%1", links);
+        expect(seen).toMatchObject({ pane: expected[paneCase as keyof typeof expected], process: processExpected[processCase as keyof typeof processExpected] });
+      });
+    }
+  }
 });

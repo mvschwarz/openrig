@@ -36,8 +36,25 @@ interface RigSummaryRead {
 }
 interface RigStatusRead {
   status?: string;
+  warnings?: string[];
   seatsTotal?: number;
   seatsRunning?: number;
+  seatsAttached?: number;
+  /** The restore plan's forecast per seat, as rig-status composes it. */
+  perSeat?: Array<{ logicalId?: string; intendedAction?: string; reason?: string }>;
+}
+
+/** #3395: a seat restore keeps down (a drained pool agent, or a seat stopped before its first start) reads as kept down
+ *  with the plan's reason, instead of an unknown or needs-you state. A seat that runs keeps its own state. */
+function markKeptDown(pods: PodNode[], perSeat: RigStatusRead["perSeat"]): void {
+  const kept = new Map<string, string>();
+  for (const seat of Array.isArray(perSeat) ? perSeat : []) {
+    if (seat?.intendedAction === "kept-down" && typeof seat.logicalId === "string" && typeof seat.reason === "string") kept.set(seat.logicalId, seat.reason);
+  }
+  for (const agent of pods.flatMap((pod) => pod.agents)) {
+    const reason = kept.get(agent.name);
+    if (reason && !agent.live) Object.assign(agent, { status: "kept-down", keptDown: reason });
+  }
 }
 interface InstanceHealthRead extends ControlPlaneRead {
   selfHostId?: string | null;
@@ -68,6 +85,8 @@ interface NodeInventoryRead {
   effortSource?: "seat_choice" | "authored" | "runtime_default" | null;
   lifecycleState: string;
   sessionStatus?: string | null;
+  /** The seat's binding: `external_cli` is a seat joined with `rig attach`, run by an outside program. */
+  attachmentType?: string | null;
   startupStatus?: string | null;
   terminalActive?: boolean | null;
   /** arch 3a947fb1: raw window_activity ISO (owner idle-age is derived at the
@@ -298,7 +317,10 @@ function toAgentRow(node: NodeInventoryRead): AgentRow {
                 : node.communityHarness || node.activityState ? "unknown" : "idle"))
           : (node.sessionStatus ?? "unknown"),
     live: node.lifecycleState === "running",
-    canRun: node.lifecycleState !== "running"
+    // A seat bound to an outside program (rig attach, an external CLI) isn't OpenRig's to start: its launch refuses a
+    // bound seat, and whether that program runs is unknown, never stopped.
+    canRun: node.attachmentType !== "external_cli"
+      && node.lifecycleState !== "running"
       && node.sessionStatus !== "running"
       && node.sessionStatus !== "ready"
       && node.terminalActive !== true,
@@ -400,6 +422,7 @@ export async function hydrateSnapshot(
   sliceDetailName?: string | null,
   currentRigName?: string | null,
   viewContext?: HydrateViewContext,
+  options: { firstPaint?: boolean } = {},
 ): Promise<FleetSnapshot> {
   const readErrors: string[] = [];
   async function safe<T>(label: string, fn: () => Promise<unknown>): Promise<T | null> {
@@ -556,29 +579,39 @@ export async function hydrateSnapshot(
     ?? currentRigName
     ?? null;
   const seatEffortRef = topologyLeaf?.kind === "agent" && drillRig ? `${topologyLeaf.name}@${drillRig}` : null;
+  // Topology's first paint reads only what Topology itself shows: its rigs, hosts and seats. Every other read waits for
+  // the next pass (the live refresh runs it at once), so a slow health or attention read never holds the rigs back.
+  const firstPaint = !!options.firstPaint && wantsTopologyScope;
+  let deferred = false;
+  const readNow = (wanted: boolean): boolean => {
+    if (wanted && firstPaint) deferred = true;
+    return wanted && !firstPaint;
+  };
+  const readHealth = readNow(healthRequested);
+  const readQueues = readNow(seatQueueReads);
 
   const [instanceHealth, healthProjection, agg, summaries, library, review, streamItems, attention, blocked, inProgress, pending, instanceFinished, scopesRead, executionRead, sliceDetailRead, connectionsRead, seatEffortRead, hostsRead] = await Promise.all([
     safe<InstanceHealthRead>("health", () => client.health()),
-    !healthRequested ? Promise.resolve(null) : safe<HealthProjectionRead>("health-findings", () => client.healthFindings()),
-    !broadReads ? Promise.resolve(null) : safe<AttentionAggregateRead>("attention-aggregate", () => client.attentionAggregate()),
+    !readHealth ? Promise.resolve(null) : safe<HealthProjectionRead>("health-findings", () => client.healthFindings()),
+    !readNow(broadReads) ? Promise.resolve(null) : safe<AttentionAggregateRead>("attention-aggregate", () => client.attentionAggregate()),
     readingOnly ? Promise.resolve(null) : safe<RigSummaryRead[]>("rigs-summary", () => client.rigsSummary()),
-    (wantsSpecs || wantsConnections) ? safe<SpecLibraryRead[]>("specs-library", () => client.specsLibrary()) : Promise.resolve(null),
-    !broadReads ? Promise.resolve(null) : safe<ReviewFleetRead>("review-fleet", () => client.reviewFleet()),
-    !broadReads ? Promise.resolve(null) : safe<StreamItemRead[]>("stream-tail", () => client.streamLatest()),
+    readNow(wantsSpecs || wantsConnections) ? safe<SpecLibraryRead[]>("specs-library", () => client.specsLibrary()) : Promise.resolve(null),
+    !readNow(broadReads) ? Promise.resolve(null) : safe<ReviewFleetRead>("review-fleet", () => client.reviewFleet()),
+    !readNow(broadReads) ? Promise.resolve(null) : safe<StreamItemRead[]>("stream-tail", () => client.streamLatest()),
     // PULSE ▲ NEEDS YOU + ⧗ BLOCKED + ◌ PARKED — the shipped queue reads (increments 2/2b)
-    !seatQueueReads ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-attention", () => client.queueAttention()),
-    !seatQueueReads ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-blocked", () => client.queueBlocked()),
-    !seatQueueReads ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-in-progress", () => client.queueInProgress()),
+    !readQueues ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-attention", () => client.queueAttention()),
+    !readQueues ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-blocked", () => client.queueBlocked()),
+    !readQueues ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-in-progress", () => client.queueInProgress()),
     // PULSE UP NEXT + JUST FINISHED lane reads (increment 3) — same shipped /list route
-    !seatQueueReads ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-pending", () => client.queuePending()),
-    !recentlyFinishedReads ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-recently-finished", () => client.queueRecentlyFinished()),
-    !broadReads ? Promise.resolve(null) : safe<{ missions: unknown[]; sourceObservation?: { state: string } }>("scopes", () => client.scopesDetailed() as Promise<{ missions: unknown[] }>),
-    !broadReads ? Promise.resolve(null) : safe<{ rows: unknown[] }>("execution", () => client.execution(executionMission ?? undefined) as Promise<{ rows: unknown[] }>),
-    broadReads && sliceDetailName
+    !readQueues ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-pending", () => client.queuePending()),
+    !readNow(recentlyFinishedReads) ? Promise.resolve(null) : safe<QueueItemRead[]>("queue-recently-finished", () => client.queueRecentlyFinished()),
+    !readNow(broadReads) ? Promise.resolve(null) : safe<{ missions: unknown[]; sourceObservation?: { state: string } }>("scopes", () => client.scopesDetailed() as Promise<{ missions: unknown[] }>),
+    !readNow(broadReads) ? Promise.resolve(null) : safe<{ rows: unknown[] }>("execution", () => client.execution(executionMission ?? undefined) as Promise<{ rows: unknown[] }>),
+    readNow(broadReads && !!sliceDetailName) && sliceDetailName
       ? safe<SliceDetailSnap>(`slice-detail(${sliceDetailName})`, () => client.sliceDetail(sliceDetailName))
       : Promise.resolve(null),
     wantsConnections ? safe<ConnectionsRead>("connections", () => client.connections()) : Promise.resolve(null),
-    seatEffortRef ? safe<SeatEffortRead>("seat-effort", () => client.seatEffort(seatEffortRef)) : Promise.resolve(null),
+    readNow(!!seatEffortRef) && seatEffortRef ? safe<SeatEffortRead>("seat-effort", () => client.seatEffort(seatEffortRef)) : Promise.resolve(null),
     // Every topology view lists the registered hosts, not only the views that read the attention aggregate.
     wantsTopologyScope ? safe<HostsRead>("hosts", () => client.hosts()) : Promise.resolve(null),
   ]);
@@ -599,7 +632,8 @@ export async function hydrateSnapshot(
   // only this daemon's, never a remote host's.
   const listsAssistants = !viewContext || (viewContext.section === "topology" && viewContext.viewTab === "table"
     && (topologyLeaf?.kind === "host" || topologyLeaf?.kind === "rig"));
-  const connectedAssistants = listsAssistants && !remoteDrill
+  const connectedAssistantsPending = firstPaint && listsAssistants && !remoteDrill;
+  const connectedAssistants = readNow(listsAssistants && !remoteDrill)
     ? await client.hostedMembers().then(connectedAssistantsOf,
       (error: unknown) => ({ unavailable: `the read failed: ${error instanceof Error ? error.message : String(error)}` }))
     : null;
@@ -607,7 +641,7 @@ export async function hydrateSnapshot(
   const recentTransitionsScope = topologyLeaf?.kind === "host"
     ? { kind: "instance" } as const
     : recentTransitionsRig ? { kind: "rig", rig: recentTransitionsRig } as const : null;
-  const recentTransitions = wantsRecent && recentTransitionsScope && !remoteDrill
+  const recentTransitions = readNow(wantsRecent && !!recentTransitionsScope && !remoteDrill) && recentTransitionsScope
     ? await safe<RecentTransitionSnap[]>(
         `queue-recent(${recentTransitionsScope.kind === "instance" ? "instance" : recentTransitionsScope.rig})`,
         () => client.queueRecentTransitions(recentTransitionsScope),
@@ -678,18 +712,33 @@ export async function hydrateSnapshot(
       authoredSpecName: undefined as string | undefined,
     };
     rigs.push(rigRow);
-    if (broadReads && rig.lifecycleState && rig.lifecycleState !== "running") {
+    const rigDown = !!rig.lifecycleState && rig.lifecycleState !== "running";
+    // A rig that reads running can still have a seat restore keeps down: its summary leaves stopped seats out.
+    const seatDown = !!nodes?.some((node) => node.nodeKind === "agent" && node.lifecycleState !== "running");
+    // A focused view skips broad reads, but some show seat state too, so they read the rig's status for what restore keeps
+    // down: a drilled rig's (or pod's) seat table, its default tab, its Overview's pod states and its seats' pages; and this
+    // host's seat table, which lists every rig whose inventory it reads (above), never a remote host's.
+    const statusInView = focusedTopology && (
+      (drillRig === rig.name && (viewContext?.viewTab === "table" || viewContext?.viewTab === "overview" || topologyLeaf?.kind === "agent"))
+      || (!remoteDrill && topologyLeaf?.kind === "host" && viewContext?.viewTab === "table"));
+    const st = (rigDown || seatDown) && readNow(broadReads || statusInView)
+      ? await safe<RigStatusRead>(`rig-status(${rig.name})`, () => client.rigStatus(rig.id))
+      : null;
+    markKeptDown(rigRow.pods, st?.perSeat);
+    if (rig.lifecycleState && rigDown && readNow(broadReads)) {
       // rig-down leg (§4.A): summary lifecycleState verbatim, enriched by the
       // rig-status projection where it answers — composed BESIDE the items.
-      const st = await safe<RigStatusRead>(`rig-status(${rig.name})`, () => client.rigStatus(rig.id));
-      const seatDetail = st && st.seatsTotal != null ? `${st.seatsRunning ?? 0}/${st.seatsTotal} seats running` : undefined;
+      const seatDetail = st && st.seatsTotal != null
+        ? `${st.seatsRunning ?? 0}/${st.seatsTotal} seats running${st.seatsAttached ? ` · ${st.seatsAttached} attached` : ""}` : undefined;
+      const statusWarnings = st?.warnings;
+      const statusDetail = [seatDetail, ...(Array.isArray(statusWarnings) ? statusWarnings : [])].filter(Boolean).join("\n");
       rigsDown.push({
         hostId: `rig:${rig.name}`,
         status: st?.status ? `${rig.lifecycleState} (${st.status})` : rig.lifecycleState,
-        ...(seatDetail ? { error: seatDetail } : {}),
+        ...(statusDetail ? { error: statusDetail } : {}),
       });
     }
-    const spec = (wantsSpecs || wantsConnections)
+    const spec = readNow(wantsSpecs || wantsConnections)
       ? await safe<RigSpecJsonRead>(`rig-spec(${rig.name})`, () => client.rigSpec(rig.id))
       : null;
     rigRow.authoredSpecName = spec?.name;
@@ -704,7 +753,7 @@ export async function hydrateSnapshot(
       if (spec.name) rigSpecRefs.set(spec.name, refs);
     }
   }
-  const seatSession = seatFinishedReads ? seatActivity.find((seat) => seat.logicalId === topologyLeaf?.name)?.session : undefined;
+  const seatSession = readNow(seatFinishedReads) ? seatActivity.find((seat) => seat.logicalId === topologyLeaf?.name)?.session : undefined;
   const seatFinished = seatSession
     ? await safe<QueueItemRead[]>("queue-recently-finished", () => client.queueRecentlyFinished(20, seatSession))
     : null;
@@ -716,6 +765,7 @@ export async function hydrateSnapshot(
     displayName: ownName && ownName !== "localhost" ? ownName : undefined,
     reachable: true,
     rigs: rigs.sort(byRigName),
+    ...(connectedAssistantsPending ? { connectedAssistantsPending: true } : {}),
     ...(connectedAssistants ? "unavailable" in connectedAssistants
       ? { connectedAssistantsUnavailable: connectedAssistants.unavailable } : { connectedAssistants: connectedAssistants.assistants } : {}),
   };
@@ -905,7 +955,7 @@ export async function hydrateSnapshot(
           records: healthProjection.records,
           ...(healthProjection.coverage?.length ? { coverage: healthProjection.coverage } : {}),
         }
-      : healthRequested ? { availability: "unavailable", evaluatedAt: null, total: 0, truncated: false, records: [] } : undefined,
+      : healthRequested ? { availability: readHealth ? "unavailable" : "pending", evaluatedAt: null, total: 0, truncated: false, records: [] } : undefined,
     hosts: [localHost, ...remoteHosts],
     ...(topologyRemoteSeats ? { topologyRemoteSeats: true } : {}),
     specs,
@@ -928,6 +978,7 @@ export async function hydrateSnapshot(
       : {}),
     attention: (attention ?? []).map(toQueueRead),
     queueCoverage: !seatQueueReads ? undefined
+      : !readQueues ? "pending"
       : [attention, blocked, inProgress, pending].some(rows => rows === null) ? "unavailable"
       // Existing /list defaults cap the first three reads at 100; pending requests 50.
       : [attention, blocked, inProgress].some(rows => rows!.length >= 100) || pending!.length >= 50 ? "partial"
@@ -941,6 +992,7 @@ export async function hydrateSnapshot(
     hostsDown,
     stream: (streamItems ?? []).map((s) => ({ tsEmitted: s.tsEmitted, sourceSession: s.sourceSession, body: s.body })),
     readErrors,
+    ...(deferred ? { pendingReads: true as const } : {}),
   };
 }
 

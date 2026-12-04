@@ -7,9 +7,9 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { parse } from "smol-toml";
-import { CodexRuntimeAdapter } from "../src/adapters/codex-runtime-adapter.js";
+import { CodexRuntimeAdapter, codexCorePluginNotice } from "../src/adapters/codex-runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
-import { codexPluginContentHash, codexLegacyPluginTrustPath, planOwnedCodexContentApproval, recordOwnedCodexApproval } from "../src/domain/codex-owned-plugin-trust.js";
+import { codexPluginContentHash, codexLegacyPluginTrustPath, planOwnedCodexContentApproval, recordOwnedCodexApproval, readOwnedCodexRecord, writeOwnedCodexRecord } from "../src/domain/codex-owned-plugin-trust.js";
 
 const shipped = path.resolve(import.meta.dirname, "../assets/plugins/openrig-core");
 const roots: string[] = [];
@@ -180,6 +180,38 @@ it("running both actual relay commands posts each Codex activity event once", as
   } finally {await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));}
 });
 
+it("the install's result says what it wrote, and its notice names the shared config; the next launch writes and says nothing", async () => {
+  const f = fixture();
+  const first = await f.adapter().ensureCodexCorePlugin();
+  expect(first).toMatchObject({ outcome: "installed", hooksTrusted: 6 });
+  expect(codexCorePluginNotice(first, f.file, false)).toBe(`OpenRig's team plugin openrig-core@openrig was installed and enabled in the Codex config at ${f.file}, which every Codex session using that Codex home reads, and OpenRig trusted its 6 shipped hooks there, since no choice for them was recorded. It's the team's plugin, not the optional openrig plugin for the person's own conversation.`);
+  const bytes = fs.readFileSync(f.file, "utf8");
+  const again = await f.adapter().ensureCodexCorePlugin();
+  expect(again).toMatchObject({ outcome: "current", hooksTrusted: 0, trustRenewed: false });
+  expect(fs.readFileSync(f.file, "utf8")).toBe(bytes);
+  expect(codexCorePluginNotice(again, f.file, false)).toBeUndefined();
+});
+it("a plugin already there is reported as already installed, with only the trust actually added", async () => {
+  const f = fixture(); registeredWithoutGrants(f);
+  const result = await f.adapter().ensureCodexCorePlugin();
+  expect(result).toMatchObject({ outcome: "current", hooksTrusted: 6 });
+  expect(codexCorePluginNotice(result, f.file, false)).toBe(`OpenRig's team plugin openrig-core@openrig was already installed in the Codex config at ${f.file}, `
+    + "which every Codex session using that Codex home reads; OpenRig trusted its 6 shipped hooks there, since no choice for them was recorded. "
+    + "It's the team's plugin, not the optional openrig plugin for the person's own conversation.");
+});
+it("a plugin the person disabled is left alone, and its notice says it wasn't installed", async () => {
+  const config = '[plugins."openrig-core@openrig"]\nenabled = false\n';
+  const f = fixture(config);
+  const result = await f.adapter().ensureCodexCorePlugin();
+  expect(result.outcome).toBe("skipped");
+  expect(fs.readFileSync(f.file, "utf8")).toBe(config);
+  expect(codexCorePluginNotice(result, f.file, false)).toBe(`OpenRig's team plugin openrig-core@openrig wasn't installed in the Codex config at ${f.file}, `
+    + `which every Codex session using that Codex home reads: ${result.reason}.`);
+});
+it("a seat's own Codex home is named as its own", () => {
+  expect(codexCorePluginNotice({ outcome: "installed", reason: "", hooksTrusted: 6 }, "/x/own/config.toml", true))
+    .toMatch(/^OpenRig's team plugin openrig-core@openrig was installed and enabled in this seat's own Codex config, \/x\/own\/config\.toml, and OpenRig trusted its 6 shipped hooks/);
+});
 it("a same-named marketplace owned by someone else is not installed or trusted", async () => {
   const config='[marketplaces.openrig]\nsource = "/another/source"\n';
   const f=fixture(config);await f.adapter().ensureCodexCorePlugin();
@@ -483,4 +515,27 @@ it.each(["user config", "other layer"])("a choice recorded in the %s while the r
   expect(injected).toBe(true);
   expect(fs.readFileSync(f.file, "utf8")).toBe(where === "user config" ? decline(earlier.config) : earlier.config);
   expect(fs.readFileSync(recordPath(f), "utf8")).toBe(earlier.record);
+});
+
+it("shared owned-record I/O uses private files and consumes an empty record", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owned-hook-record-")); roots.push(root);
+  const file = path.join(root, "choices.json");
+  writeOwnedCodexRecord(file, '{"schema":1,"disabledEvents":["Stop"]}');
+  expect(readOwnedCodexRecord(file)).toBe('{"schema":1,"disabledEvents":["Stop"]}');
+  if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  writeOwnedCodexRecord(file, undefined);
+  expect(fs.existsSync(file)).toBe(false);
+  expect(() => writeOwnedCodexRecord(file, undefined)).not.toThrow();
+  expect(fs.readdirSync(root)).toEqual([]);
+});
+
+it("a failed owned-record rename preserves the saved choice and removes its temporary", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "owned-hook-record-")); roots.push(root);
+  const file = path.join(root, "choices.json");
+  writeOwnedCodexRecord(file, "original");
+  const rename = vi.spyOn(fs, "renameSync").mockImplementationOnce(() => { throw new Error("injected record rename failure"); });
+  try { expect(() => writeOwnedCodexRecord(file, "replacement")).toThrow("injected record rename failure"); }
+  finally { rename.mockRestore(); }
+  expect(readOwnedCodexRecord(file)).toBe("original");
+  expect(fs.readdirSync(root)).toEqual(["choices.json"]);
 });

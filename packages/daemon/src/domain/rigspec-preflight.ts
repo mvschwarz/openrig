@@ -12,13 +12,15 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import { mergeSeatEnv, type SeatEnv } from "./seat-env.js";
 import { withoutRuntimeHomes } from "./seat-runtime-home.js";
 import { isLaunchWrapperRuntime, unsupportedCommunityRunnerLaunchWrapperMessage } from "./launch-wrapper.js";
-import { resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
+import { resolveLaunchWrapperArgv, seatRigReachPaths } from "./seat-launch-environment.js";
+import { codexRigReach, codexRigReachWarning, type CodexMemberPermissions } from "./codex-member-permissions.js";
 
 const RUNTIME_COMMANDS: Record<string, string> = {
   "claude-code": "claude --version",
   "codex": "codex --version",
   "pi": "pi --version",
   "omp": "omp --version",
+  "omp-tui": "omp --version",
 };
 
 export function unverifiedModelWarning(seat: string, model: string): string {
@@ -90,10 +92,15 @@ export class RigSpecPreflight {
       }
     }
 
+    // Resolve once: a failed project lookup is a preflight error, including the
+    // later Codex reach advisory, which must not attempt the same lookup again.
+    const resolvedCwds = new Map<string, string>();
     // cwd existence
     for (const node of spec.nodes) {
       if (node.cwd) {
-        const cwd = resolveAuthoredCwd(node.cwd, null);
+        let cwd: string;
+        try { cwd = resolveAuthoredCwd(node.cwd, null); resolvedCwds.set(node.id, cwd); }
+        catch (err) { errors.push(`${node.id}: ${(err as Error).message}`); continue; }
         if (!existsSync(cwd)) {
           errors.push(`cwd '${cwd}' does not exist for node '${node.id}'`);
         } else {
@@ -127,6 +134,9 @@ export class RigSpecPreflight {
       }
     }
 
+    for (const node of spec.nodes) {
+      if (node.runtime === "codex" && (!node.cwd || resolvedCwds.has(node.id))) warnRigReach(node.id, node.codexPermissions, resolvedCwds.get(node.id), warnings);
+    }
     if (errors.length === 0) {
       await warnRigLoginPath(spec.nodes.filter(node => node.runtime === "codex").map(node => ({ label: node.id, env: {} })), this.exec, warnings);
     }
@@ -158,7 +168,7 @@ import type { ResolutionContext, ResolutionResult } from "./profile-resolver.js"
 import { withNodeConfigResolver } from "./profile-resolution-worker.js";
 import { releaseScanCache } from "./skill-discovery.js";
 import { randomUUID } from "node:crypto";
-import { getOpenRigInstallCwdError, resolveAuthoredCwd, resolveLaunchCwd } from "./cwd-resolution.js";
+import { getOpenRigInstallCwdError, resolveAuthoredCwd, resolveLaunchCwd, type PlannedProjectRoots } from "./cwd-resolution.js";
 import nodePath from "node:path";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import { BUILT_IN_RUNTIMES } from "./built-in-runtimes.js";
@@ -186,6 +196,7 @@ export interface RigPreflightInput {
   rigSpecYaml: string;
   rigRoot: string;
   cwdOverride?: string;
+  plannedProjectRoots?: PlannedProjectRoots;
   fsOps: AgentResolverFsOps;
   /** Config-resolved managed skill catalog root. Must match runtime resolution. */
   skillsRoot?: string;
@@ -207,6 +218,7 @@ export interface PreflightSpecContext {
   envOverride?: SeatEnv;
   rigRoot: string;
   cwdOverride?: string;
+  plannedProjectRoots?: PlannedProjectRoots;
   fsOps: AgentResolverFsOps;
   /** Config-resolved managed skill catalog root. Must match runtime resolution. */
   skillsRoot?: string;
@@ -334,6 +346,7 @@ export async function rigPreflight(input: RigPreflightInput & { exec?: (cmd: str
     includeModelWarnings: input.includeModelWarnings,
     rigRoot: input.rigRoot,
     cwdOverride: input.cwdOverride,
+    plannedProjectRoots: input.plannedProjectRoots,
     envOverride: input.envOverride,
     fsOps: input.fsOps,
     skillsRoot: input.skillsRoot,
@@ -402,11 +415,13 @@ async function preflightMembers(
         if (!member.cwd) {
           errors.push(`${pod.id}.${member.id}: cwd is required`);
         }
-        const terminalCwd = resolveLaunchCwd(member.cwd, preflightCtx.rigRoot, preflightCtx.cwdOverride);
-        const terminalCwdError = getOpenRigInstallCwdError(terminalCwd, preflightCtx.cwdOverride);
-        if (terminalCwdError) {
-          errors.push(`${pod.id}.${member.id}: ${terminalCwdError}`);
-        }
+        try {
+          const terminalCwd = resolveLaunchCwd(member.cwd, preflightCtx.rigRoot, preflightCtx.cwdOverride, preflightCtx.plannedProjectRoots);
+          const terminalCwdError = getOpenRigInstallCwdError(terminalCwd, preflightCtx.cwdOverride);
+          if (terminalCwdError) {
+            errors.push(`${pod.id}.${member.id}: ${terminalCwdError}`);
+          }
+        } catch (err) { errors.push(`${pod.id}.${member.id}: ${(err as Error).message}`); }
         continue;
       }
 
@@ -442,6 +457,7 @@ async function preflightMembers(
         profileName: member.profile,
         specRoot: preflightCtx.rigRoot,
         cwdOverride: preflightCtx.cwdOverride,
+        plannedProjectRoots: preflightCtx.plannedProjectRoots,
         skillsRoot: preflightCtx.skillsRoot,
         systemSkills: preflightCtx.systemSkills,
         systemWorldError: preflightCtx.systemWorldError,
@@ -457,8 +473,10 @@ async function preflightMembers(
         continue;
       }
 
-      if (member.runtime === "codex") loginTargets.push({ label: `${pod.id}.${member.id}`,
-        env: mergeSeatEnv(rigSpec.env, member.env, preflightCtx.envOverride && withoutRuntimeHomes(preflightCtx.envOverride)) });
+      const seatEnv = mergeSeatEnv(rigSpec.env, member.env, preflightCtx.envOverride && withoutRuntimeHomes(preflightCtx.envOverride));
+      if (member.runtime === "codex") loginTargets.push({ label: `${pod.id}.${member.id}`, env: seatEnv });
+      // No session follows a materialize-only preflight, so there's no launch to warn about.
+      if (member.runtime === "codex" && !preflightCtx.materializeOnly) warnRigReach(`${pod.id}.${member.id}`, member.codexPermissions, configResult.config.cwd, warnings, seatEnv);
 
       // Managed Claude activity-hook delivery preflight (NONFATAL): when a claude-code member
       // selects the claude_activity_hooks resource, verify the daemon can actually deliver
@@ -537,6 +555,19 @@ async function preflightMembers(
   return { ready: errors.length === 0, errors, warnings };
 }
 
+/** A Codex seat whose declared sandbox can't read what rig needs, or has network off, can't take its tasks; say so, and
+ *  launch as written. */
+function warnRigReach(label: string, permissions: CodexMemberPermissions | undefined, cwd: string | undefined, warnings: string[], env?: SeatEnv): void {
+  if (!permissions) return;
+  try {
+    const gap = codexRigReach(permissions, { ...seatRigReachPaths(env), cwd });
+    if (gap) warnings.push(codexRigReachWarning(label, gap));
+  } catch {
+    // Advisory only, as in the setter: a lookup that throws must not become a preflight error, nor read as covered.
+    warnings.push(`${label}: rig read coverage for this seat's codex_permissions could not be checked. The launch continues with the permissions as written; run rig whoami inside the seat to check.`);
+  }
+}
+
 /** A Codex login-shell lookup for each distinct declared seat environment, advisory only.
  * No profile output or environment values are included in the warning. */
 async function warnRigLoginPath(targets: Array<{ label: string; env: SeatEnv }>, exec: ExecFn, warnings: string[]): Promise<void> {
@@ -596,7 +627,7 @@ function piAvailabilityFailure(err: unknown, warnings: string[]): string[] {
 
 /** Probe only OMP seats. An OMP spec must never depend on the Pi binary. */
 export async function verifyOmpRuntimeAvailable(rigSpec: PodRigSpec, exec: ExecFn): Promise<string[]> {
-  if (!rigSpec.pods.some((pod) => pod.members.some((member) => member.runtime === "omp"))) return [];
+  if (!rigSpec.pods.some((pod) => pod.members.some((member) => member.runtime === "omp" || member.runtime === "omp-tui"))) return [];
   try {
     await exec(RUNTIME_COMMANDS["omp"]!);
     return [];

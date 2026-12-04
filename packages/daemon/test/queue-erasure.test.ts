@@ -67,6 +67,15 @@ async function row(id: string, source: string, destination: string, history: Arr
     VALUES (?, 'approve', ?, ?, ?, ?)`).run(`mc-${id}`, id, destination, NOW, `${secret} reason`);
 }
 
+it("scrubbing evidence also scrubs its recorded root names", async () => {
+  await row("roots-scrub", A, B);
+  db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ? WHERE qitem_id = ?")
+    .run("/fixture/chart.png", '["private-fixture-root"]', "roots-scrub");
+  await eraseQueue(db, { scope: { kind: "ids", entries: [{ qitemId: "roots-scrub", action: "scrub" }] }, apply: true, nowIso: NOW });
+  expect(db.prepare("SELECT evidence_ref, evidence_ref_roots FROM queue_items WHERE qitem_id = ?").get("roots-scrub"))
+    .toEqual({ evidence_ref: null, evidence_ref_roots: null });
+});
+
 /** Every value in every table, so a check can say no copy of a secret is left anywhere. */
 function everything(): string {
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name);
@@ -107,7 +116,7 @@ describe("account deletion (members scope)", () => {
     for (const id of ["q-done", "q-open"]) {
       expect(exists(id)).toBe(false);
       expect(all).not.toContain(`secret-${id}`);
-      expect(marker(id)).toEqual({ qitem_id: id, erased_at: NOW, reason: "account-deletion" });
+      expect(marker(id)).toEqual({ qitem_id: id, erased_at: NOW, reason: "account-deletion", origin_host_id: null });
     }
     expect(all).not.toContain("secret-loose");
     // The mixed row and its copies stay, and so does the cross-account entry; nothing else was touched.
@@ -806,7 +815,7 @@ describe("round 1 controls: the account rig after removal, and a restore across 
     db.prepare("UPDATE queue_transitions SET ts = ? WHERE qitem_id = 'l-row'").run(ago(40));
     await eraseQueue(db, { scope: { kind: "routine", contentDays: 30, metadataDays: 0 }, apply: true, nowIso: NOW, ledgerPath });
     const lines = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { qitemId: string; action: "scrub"; batch: string });
-    expect(lines).toEqual([{ qitemId: "l-row", action: "scrub", reason: "retention-content", erasedAt: NOW, batch: expect.any(String) },
+    expect(lines).toEqual([{ qitemId: "l-row", action: "scrub", record: "queue-row", originHostId: null, reason: "retention-content", erasedAt: NOW, batch: expect.any(String) },
       { batch: lines[0].batch, committed: true, at: NOW }]);
     db.close();
     open(new Database(backup));

@@ -86,7 +86,7 @@ These three are a division of labour, not a chain of gates. One agent may hold a
 
 End every turn by passing the ball — a `rig queue handoff` to the next agent. The handoff verb is **transactional**: it closes the source as handed-off and mints the successor owned by `--to`, so the baton cannot be dropped. A handoff terminates only at the orchestrator seat, which holds the context to judge whether a park is legitimate.
 
-**A plain `rig queue create` row is informational** — a durable message. It is not a baton and does not carry this obligation. Use `handoff` when you are passing real work; use `create` when you are informing.
+**A `rig queue create` row is work its owner owes**, not a message. While it is pending, in progress or blocked, it counts among that seat's open work. Use `create` to give a seat new work, and `handoff` to pass on work you hold. Information alone travels as a message (`rig send`, which types into the seat's terminal and can interrupt it) or as a note on related work (`rig queue update <id> --note`, which goes into that row's history and doesn't wake its owner).
 
 Never go idle holding a baton.
 

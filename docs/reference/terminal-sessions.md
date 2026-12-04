@@ -116,7 +116,9 @@ to follow its inherited sizing again.
 A Herdr tile's pin is OpenRig's own: the window is `manual` with the seat's size
 recorded in its `@openrig-pin-width` and `@openrig-pin-height` options, and
 hooks on the seat's session fit it to a focused client and give that size back on blur or
-detach. The pin stays after the view closes, since a Herdr restart brings tiles
+detach. The tile also gives the size back itself when it closes, however it
+closes, since tmux doesn't read the seat's hook for a client that exits on a
+hangup. The pin stays after the view closes, since a Herdr restart brings tiles
 back without a new open. To unpin a seat, drop the window's setting and
 OpenRig's record together (with the daemon's server flags):
 `tmux set-window-option -t <window> -u window-size \; set-window-option -t <window> -u @openrig-pin-width \; set-window-option -t <window> -u @openrig-pin-height`.
@@ -235,7 +237,10 @@ hand or by Rex after an app restart, is caught up within about ten seconds, or w
 five minutes when no Rex tile was showing the seat before.
 Rarely, a report can arrive in the middle of tmux's own output and garble part of a
 Rex tile until it redraws. When OpenRig doesn't know a seat's activity,
-the tile shows none rather than idle. OpenRig writes these reports only to the
+the tile shows none rather than idle. OpenRig writes its status as its own record
+(`id=openrig`), so a status the agent reports itself, with its message and any other
+records, stays alongside it, and OpenRig's clear removes only its own record.
+OpenRig writes these reports only to the
 tmux clients attached to the seat that identify themselves as Rex, so other
 terminals attached to the seat get nothing and no tmux option changes.
 
@@ -253,6 +258,91 @@ before retrying. `rig terminal status` gives Rex about a second to answer.
 ## herdr-app
 
 `--provider herdr-app` opens the view in the herdr-app window you run it in. Inside a herdr-app terminal, plain `rig terminal open <view>` does the same when that window is answering (finding the socket file is how OpenRig guesses you are in a herdr-app window, and whether the window is reachable is checked by asking it). `--window` always asks for a new desktop window. See [OpenRig views in herdr-app](herdr-app.md).
+
+## Orca (experimental)
+
+```sh
+# From within an Orca terminal, use that terminal's workspace:
+rig terminal open saved:kernel --provider orca
+
+# From another macOS shell, select an existing workspace explicitly:
+rig terminal open future-rig --provider orca --orca-workspace 'path:/path/to/worktree' --json
+```
+
+This experimental provider is macOS-only and was tested with **Orca 1.4.263**.
+Run it on the same Mac and under the same account as the running OpenRig daemon
+and Orca desktop. Register the [Orca CLI](https://orca.dev/docs/cli/reference)
+in Orca's settings if needed, and use `orca worktree ps --json` to find workspace
+selectors. The OpenRig for Orca plugin and Herdr are not required.
+
+Run `rig tui` directly in a macOS Orca terminal and choose **Open terminals**
+to open the view in that Orca workspace. **Topology** prepares a fresh plan on
+click; **Terminals** lets you preview the plan before opening. OpenRig asks Orca
+to show the first new tab only if the plan still matches and the calling terminal
+and all planned local panes are reconfirmed in the same local runtime and workspace.
+The preview marks remote seats as unsupported; refresh it if the plan has
+changed. For a remote daemon, the TUI shows manual attach instructions instead
+of offering to open Orca panes. It never launches a different terminal app as a
+fallback. A shared dashboard or a TUI running in tmux does not infer the Orca
+workspace of the person viewing it.
+
+With `--provider orca`, the CLI defaults to the calling Orca terminal's
+workspace, even if its shell has changed directories. Pass `--orca-workspace`
+to choose another existing local workspace, or to run the command from outside
+Orca. Plain `rig terminal open` does not auto-select Orca.
+
+It never creates a worktree or launches an agent. It opens one Orca tab per
+view page and splits it into panes for the existing local seats, preserving
+read-only views. Orca placement runs on the CLI side and does not change setup
+or the daemon API. Remote seats and remote Orca workspaces are not supported.
+
+To close a split Orca tab all at once, click the **×** on the tab itself.
+With a terminal pane focused, Orca's default **⌘W** closes that pane instead.
+Closing the Orca tab disconnects the viewers without stopping the OpenRig seats.
+
+The CLI opens without requesting focus by default; Orca may still activate a
+tab when splitting a multi-seat page. An unsupported, skipped, or unconfirmed
+TUI switch leaves tabs in place without retrying. The TUI reports the workspace
+and tabs with confirmed panes, pane connection, first-tab switch, and agent
+attachment separately. A connected Orca pane does not prove a working tmux
+view or live agent attachment. If the CLI, required commands, or workspace
+cannot be confirmed during preflight, no tab is opened. If a create, split, or
+pane connection cannot be confirmed, the TUI stops creating tabs and panes,
+leaves anything already opened in place, and reports what it confirmed. Inspect
+Orca before retrying. The CLI never retries a create or split automatically.
+`--window`, `--all`, `--follow`, named sessions, and provider-specific
+`terminal status` or `close` are not supported for Orca yet.
+
+### Orca CLI compatibility
+
+The public CLI reference documents the worktree and terminal commands. The
+following details come from Orca **1.4.263**'s CLI help, bundled guide
+(`orca skills get orca-cli`), and runtime JSON replies. Recheck them when
+updating this integration:
+
+- **Local runtime:** The tested commands use `--environment local` to override
+  paired-runtime settings. The public reference shows `--host local` for host
+  selection, but Orca 1.4.263 rejects it on `status` and `worktree show`, and
+  `terminal create`, `split`, and `show` advertise `--environment`, not
+  `--host`. If the required local selector is unavailable or rejected,
+  OpenRig reports a CLI compatibility problem and does not try an unpinned
+  runtime.
+- **Workspace identity:** For the default lookup, OpenRig uses
+  `ORCA_WORKSPACE_ID` (or `ORCA_WORKTREE_ID` if unset) and passes the exact
+  `folder:<id>` or `id:<worktree-id>` selector to `worktree show`. Orca's
+  `current` and `active` selectors follow the shell's current directory, so
+  OpenRig does not use them for this default. `worktree show` supplies `id`,
+  `hostId`, and, for Git worktrees when available, `identity.key` and
+  `identity.executionHostId`. Tab creation uses the resolved `folder:`,
+  `identity:`, or `id:` selector.
+- **Reply metadata:** `_meta.runtimeId` keeps all calls on the same Orca
+  runtime. `status` supplies `app.running`, `app.desktopWindowStatus` and
+  `runtime.reachable`. The terminal replies supply `handle`, `tabId` and
+  `worktreeId`, plus `executionHostId` and `hostPlatform` where available;
+  `terminal show` supplies `connected` and `orphaned` for pane confirmation.
+  The optional `terminal switch` uses `--environment local` too; OpenRig
+  reports navigation as confirmed only if its `focus` reply names the expected
+  terminal, tab and workspace and sets `navigated: true`.
 
 ## HTTP API
 
@@ -280,7 +370,7 @@ to reuse an intact live workspace without rewriting an existing ownership record
 desktop `--window` with Herdr installed (opening one Herdr window once Herdr is
 preflighted, then applying per-rig workspaces), or `--provider tmux --window`
 (opening one tagged `openrig-view-<id>` tmux session per non-empty rig with an
-`@openrig_rig_viewer` nonce). `herdr-app`, `cmux`, and `rex` return
+`@openrig_rig_viewer` nonce). `herdr-app`, `cmux`, `rex`, and `orca` return
 `unsupported_provider`; plain `tmux` without `--window` returns
 `tmux_requires_window`. Seats on remote hosts (`host != null`) are reported under
 `skipped` when `TerminalService` receives hosted rows (the current single-host
@@ -344,6 +434,13 @@ recorded socket and workspace. Run that command only after inspecting the worksp
 If the exact endpoint or workspace cannot be qualified, the result asks for manual
 inspection instead of supplying an ambiguous command. Records remain until confirmed
 absence. This does not change the separate single-view `herdr-app` close path.
+
+After an upgrade or reboot, Herdr can restore an older OpenRig workspace without
+a corresponding entry in OpenRig's ownership ledger. `no OpenRig rig viewers
+recorded` means bulk close found no records for the selected provider and session.
+The workspace can still be open in Herdr. If it came back with bare shells, inspect
+it on the Herdr server that restored it. Once you've confirmed it's the stale
+workspace, close it in Herdr and reopen the rig with `rig terminal open rig:<rig>`.
 
 Unmodified tmux `rig:` viewers are closed (`closed`) while their underlying agent
 sessions continue running. A server-side `if-shell -F` compares session identity,

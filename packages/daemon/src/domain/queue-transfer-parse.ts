@@ -1,6 +1,6 @@
 import { QUEUE_STATES, type QueueState } from "./queue-repository.js";
 import { QUEUE_TRANSFER_COLUMNS } from "./queue-transfer-export.js";
-import { checkQueueTransferSize, queueTransferBodyDigest, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
+import { checkQueueTransferSize, queueTransferBodyDigest, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_SHARED_ID_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
   type QueueTransferJson, type QueueTransferObject } from "./queue-transfer-format.js";
 
 type ParseCode = "format_unsupported" | "digest_mismatch" | "origin_identity_missing" | "selection_not_shown" | "archive_invalid";
@@ -10,8 +10,9 @@ export class QueueTransferParseError extends Error {
 }
 
 const invalid = () => new QueueTransferParseError("archive_invalid", "Malformed queue transfer envelope");
-const object = (value: unknown): value is Record<string, unknown> =>
+export const isTransferObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+const object = isTransferObject;
 const name = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.trim() === value && !value.includes("\0");
 const names = (value: unknown): value is string[] => Array.isArray(value) && value.every(name);
@@ -57,7 +58,7 @@ function parseRow(value: unknown) {
   const text = (entry: QueueTransferJson | undefined) => typeof entry === "string" ? entry : null;
   const chain = value.chainOfRecord == null ? [] : parseJson(text(value.chainOfRecord) ?? "");
   if (!names(chain)) throw invalid();
-  return { qitemId: value.qitemId, state: value.state, erased: value.contentErasedAt != null,
+  return { wire: value, transitions, wakes, actions, qitemId: value.qitemId, state: value.state, erased: value.contentErasedAt != null,
     sourceSession: value.sourceSession, destinationSession: value.destinationSession, returnRoute: text(value.returnRoute),
     closureTarget: text(value.closureTarget), evidenceRef: text(value.evidenceRef), blockedOn: text(value.blockedOn),
     references: [text(value.replyTo), text(value.handedOffFrom), text(value.handedOffTo), ...chain],
@@ -76,14 +77,16 @@ export function parseQueueTransfer(text: string, maxBytes = QUEUE_TRANSFER_MAX_B
   checkQueueTransferSize(Buffer.byteLength(text), maxBytes);
   const archive = parseJson(text);
   if (!object(archive)) throw invalid();
-  if (archive.format !== QUEUE_TRANSFER_FORMAT) throw new QueueTransferParseError("format_unsupported", "Expected openrig.queue-transfer/v2");
+  if (archive.format !== QUEUE_TRANSFER_FORMAT && archive.format !== QUEUE_TRANSFER_SHARED_ID_FORMAT) {
+    throw new QueueTransferParseError("format_unsupported", "Expected openrig.queue-transfer/v2 or openrig.queue-transfer/v3");
+  }
   const { origin, digest, scope } = archive;
   if (!object(origin) || !name(origin.hostId) || !name(origin.mintedAt)) {
     throw new QueueTransferParseError("origin_identity_missing", "Origin must name a host ID and minted-at value");
   }
-  if (!object(digest) || digest.algorithm !== "sha256" || digest.coverage !== QUEUE_TRANSFER_FORMAT ||
+  if (!object(digest) || digest.algorithm !== "sha256" || digest.coverage !== archive.format ||
       typeof digest.value !== "string" || !/^[0-9a-f]{64}$/.test(digest.value)) {
-    throw new QueueTransferParseError("digest_mismatch", "Expected a SHA-256 digest covering the v2 archive");
+    throw new QueueTransferParseError("digest_mismatch", "Expected a SHA-256 digest covering the archive format");
   }
   if (!json(archive) || !name(archive.transferId) || !name(archive.createdAt) || !Array.isArray(archive.rows) ||
       "authorization" in archive || "authorizationDigest" in archive || "destination" in archive) throw invalid();
@@ -97,24 +100,36 @@ export function parseQueueTransfer(text: string, maxBytes = QUEUE_TRANSFER_MAX_B
   }
   const rows = archive.rows.map(parseRow);
   const erasedIds: string[] = [];
+  const erasedIdRows: QueueTransferObject[] = [];
+  const erasedRigRows: QueueTransferObject[] = [];
   if (archive.erasedIds !== undefined) {
     if (!Array.isArray(archive.erasedIds)) throw invalid();
     for (const entry of archive.erasedIds) {
       if (!projection(entry, QUEUE_TRANSFER_COLUMNS.queue_erased_ids) || !name(entry.qitemId)) throw invalid();
       erasedIds.push(entry.qitemId);
+      erasedIdRows.push(entry);
     }
   }
-  if (archive.erasedRigs !== undefined && (!Array.isArray(archive.erasedRigs) ||
-      archive.erasedRigs.some(entry => !projection(entry, QUEUE_TRANSFER_COLUMNS.queue_erased_rigs)))) throw invalid();
-  const selected = new Set([...rows.map(row => row.qitemId), ...erasedIds]);
-  if (selected.size !== rows.length + erasedIds.length) throw invalid();
+  if (archive.erasedRigs !== undefined) {
+    if (!Array.isArray(archive.erasedRigs)) throw invalid();
+    for (const entry of archive.erasedRigs) {
+      if (!projection(entry, QUEUE_TRANSFER_COLUMNS.queue_erased_rigs)) throw invalid();
+      erasedRigRows.push(entry);
+    }
+  }
+  const rowIds = new Set(rows.map(row => row.qitemId));
+  const selected = new Set([...rowIds, ...erasedIds]);
+  if (rowIds.size !== rows.length || new Set(erasedIds).size !== erasedIds.length ||
+      (archive.format === QUEUE_TRANSFER_FORMAT && selected.size !== rows.length + erasedIds.length)) throw invalid();
   if (scope.qitemIds.length !== selected.size || new Set(scope.qitemIds).size !== selected.size ||
       scope.qitemIds.some(id => !selected.has(id))) {
     throw new QueueTransferParseError("selection_not_shown", "Shown queue IDs do not match the archive");
   }
   const { kind, rigs, missions, slices, qitemIds, includeClosed, selectionShownAt } = scope;
   return { transferId: archive.transferId, origin: { hostId: origin.hostId, mintedAt: origin.mintedAt }, digest: digest.value,
-    selection: { kind, rigs, missions, slices, qitemIds, includeClosed, selectionShownAt }, rows, erasedIds };
+    selection: { kind, rigs, missions, slices, qitemIds, includeClosed, selectionShownAt }, rows,
+    // A coexisting marker is still imported, but it is not a second erased queue item in receipts or fences.
+    erasedIds: erasedIds.filter(id => !rowIds.has(id)), erasedIdRows, erasedRigRows };
 }
 
 export type ParsedQueueTransfer = ReturnType<typeof parseQueueTransfer>;

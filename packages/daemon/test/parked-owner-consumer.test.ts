@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
+import { ulid } from "ulid";
 // OPR.0.5.6.24 F-14 + R2 repair — the parked-owner consumer contract.
 // Current reminders do not depend on old attempt notes. Positive prompt refusal
 // and failure history remains available to the real wake-or-escalate ladder.
@@ -19,6 +20,8 @@ import {
   currentParkedOwnerNoInputFailure,
   NUDGE_FAIL_PREFIX,
   PARKED_OWNER_POLICY_NAME,
+  parkedOwnerSpecYaml,
+  intervalWords,
   type ParkedOwnerConsumerDeps,
   type ParkedSeatDiagnosisView,
   type RowTransitionView,
@@ -35,6 +38,8 @@ import { WatchdogHistoryLog } from "../src/domain/watchdog-history-log.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { pruneWatchdogHistory } from "../src/domain/queue-retention.js";
+import { queueRecoveryOwnedAmong, queueRecoveryOwnsWake, RECOVERY_INDEX_MIN_ROWS } from "../src/domain/queue-wake-ladder.js";
+import { RECOVERY_INDEX_SQL, recoveryTag } from "../src/domain/queue-recovery.js";
 
 const RIG = "test-rig";
 const SEAT = `dev-planner@${RIG}`;
@@ -130,6 +135,14 @@ function makeDeps(
     history: {
       listForJob: (_j, limit) => history.slice(0, limit),
       countForJob: () => history.length,
+      // As the real log reads it: the newest typed-and-submitted send to this occupant.
+      latestAcceptedSendTo: (_j, target, generation) =>
+        history.find((e) => e.deliveryTargetSession === target && e.outcome === "sent" && e.deliveryStatus === "ok"
+          && e.evaluationNotes?.["deliveryFact"] === "accepted" && e.evaluationNotes?.["occupantGeneration"] === generation) ?? null,
+      // As the real log reads it: an attempt to this seat refused at a prompt after the row, to this occupant or an unrecorded one.
+      refusedAttemptSince: (_j, target, afterHistoryId, generation) => history.some((e) => e.deliveryTargetSession === target
+        && e.outcome === "refused" && e.historyId > afterHistoryId
+        && (e.evaluationNotes?.["occupantGeneration"] == null || e.evaluationNotes["occupantGeneration"] === generation)),
     },
     rows: store.deps(),
     occupantGeneration,
@@ -202,6 +215,19 @@ describe("parked-owner-consumer policy — unit contract (OPR.0.5.6.24)", () => 
     expect(result.message).toContain("rig view show held");
     expect(result.message).not.toContain("S01");
     expect(result.message).not.toContain("OPR.0.5.5.1");
+  });
+
+  it("a seat waiting on a person's answer to its question is told to read that question and hold on it, not on the person", async () => {
+    const result = await makeParkedOwnerConsumerPolicy(
+      makeDeps([parkedSeat()], new RowStore()),
+    ).evaluate(makeJob());
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect(result.message).toContain("read that question first (rig queue show <question id>), and if it's answered, carry on with their words");
+    expect(result.message).toContain("rig queue block <id> --on <question id> --wake-after <duration>, so their answer resumes it");
+    // The person's address is a hold only for asking a registered person who hasn't been asked.
+    expect(result.message).not.toContain("hold the row with rig queue block <id> --on <who>");
+    expect(result.message).toContain("Hold on a person's own address (--on <who>) only to ask a registered person you haven't asked yet");
   });
 
   it("a no-longer-parked episode closure does not claim that its agent resumed", async () => {
@@ -414,12 +440,13 @@ describe("parked-owner-consumer policy — unit contract (OPR.0.5.6.24)", () => 
     expect(String(second.notes?.["idsHash"])).not.toBe(String(first.notes?.["idsHash"]));
   });
 
-  it("cells: usage-limit defers to S16; indeterminate is not parked; empty union is honest", async () => {
+  it("cells: usage-limit defers to S16; unknown activity is reminded; empty union is honest", async () => {
     const store = new RowStore();
     const limited = parkedSeat({ activity: { value: "idle-at-prompt", needsInput: { count: 1, reason: "usage limit" } } });
     expect(JSON.stringify((await makeParkedOwnerConsumerPolicy(makeDeps([limited], store)).evaluate(makeJob())).notes)).toMatch(/usage[-_]limit[-_]defer[-_]s16/);
-    const indet = parkedSeat({ parked: "indeterminate" });
-    expect(JSON.stringify(await makeParkedOwnerConsumerPolicy(makeDeps([indet], store)).evaluate(makeJob()))).toMatch(/indeterminate/);
+    const indet = parkedSeat({ parked: "indeterminate", activity: { value: "unknown", needsInput: { count: 0, reason: null } } });
+    expect(await makeParkedOwnerConsumerPolicy(makeDeps([indet], store)).evaluate(makeJob()))
+      .toMatchObject({ action: "send", notes: { evidence: "activity-unknown; reminder-fail-open" } });
     const bare = parkedSeat({ obligations: { items: [], held: [{ qitemId: "q-h", healthy: true }] } });
     expect(JSON.stringify((await makeParkedOwnerConsumerPolicy(makeDeps([bare], store)).evaluate(makeJob())).notes)).toMatch(/no[-_]park[-_]driving/);
   });
@@ -585,6 +612,57 @@ describe("parked-owner-consumer — R2 integration hard checks (OPR.0.5.6.24)", 
     // The row's old receipt survives, but no longer vetoes the current reminder:
     const again = await makeParkedOwnerConsumerPolicy(deps).evaluate(makeJob({ jobId: job.jobId }));
     expect(again.action).toBe("send");
+  });
+
+  it("at the real history log: an owner's last reminder holds its interval behind any number of newer rows", async () => {
+    const qitemId = await mkClaimedRow();
+    const seat = parkedSeat({ obligations: { items: [{ qitemId, state: "in-progress", summary: null }], held: [] } });
+    const log = new WatchdogHistoryLog(db);
+    const job = new WatchdogJobsRepository(db).register({
+      policy: PARKED_OWNER_POLICY_NAME,
+      specYaml: `policy: ${PARKED_OWNER_POLICY_NAME}\ntarget:\n  session: ${makeRigAnchor(RIG)}\n`,
+      targetSession: makeRigAnchor(RIG),
+      intervalSeconds: 120,
+      activeWakeIntervalSeconds: null,
+      registeredBySession: "daemon@kernel",
+    });
+    const NOW = Date.now();
+    // Recorded now, as the engine records a send once it has returned: the interval runs from here.
+    log.record({ jobId: job.jobId, evaluatedAt: new Date(NOW - 10 * 60_000).toISOString(), outcome: "sent",
+      deliveryTargetSession: SEAT, deliveryStatus: "ok",
+      evaluationNotes: { obligations: ["qitem-earlier"], deliveryFact: "accepted", occupantGeneration: "gen-1" } });
+    for (let i = 0; i < 300; i++) {
+      log.record({ jobId: job.jobId, evaluatedAt: new Date(NOW - 60_000 + i).toISOString(), outcome: "skipped",
+        skipReason: "all-parked-owners-deferred" });
+    }
+    // Attempts at the same seat that never reached it, newer than the reminder: they don't hide it either.
+    for (let i = 0; i < 80; i++) {
+      log.record({ jobId: job.jobId, evaluatedAt: new Date(NOW - 5 * 60_000 + i).toISOString(), outcome: "failed",
+        deliveryTargetSession: SEAT, deliveryStatus: "failed", evaluationNotes: { obligations: [qitemId] } });
+    }
+    // Nor do newer sends that don't start an interval: unknown whether submitted, a queue row, another occupant's.
+    for (let i = 0; i < 8; i++) {
+      log.record({ jobId: job.jobId, evaluatedAt: new Date(NOW - 4 * 60_000 + i).toISOString(), outcome: "sent",
+        deliveryTargetSession: SEAT, deliveryStatus: i % 2 === 0 ? "ok" : "queued_as_row",
+        evaluationNotes: { obligations: [qitemId], deliveryFact: "unknown", occupantGeneration: "gen-1" } });
+      log.record({ jobId: job.jobId, evaluatedAt: new Date(NOW - 3 * 60_000 + i).toISOString(), outcome: "sent",
+        deliveryTargetSession: SEAT, deliveryStatus: "ok",
+        evaluationNotes: { obligations: [qitemId], deliveryFact: "accepted", occupantGeneration: "gen-0" } });
+    }
+    const deps: ParkedOwnerConsumerDeps = {
+      diagnoseRig: () => ({ seats: [seat] }),
+      history: { listForJob: (j, l) => log.listForJob(j, l), countForJob: (j) => log.countForJob(j),
+        latestAcceptedSendTo: (j, s, g) => log.latestAcceptedSendTo(j, s, g) },
+      rows: realRows(),
+      occupantGeneration: () => "gen-1",
+      now: () => NOW,
+    };
+    const held = await makeParkedOwnerConsumerPolicy(deps).evaluate(makeJob({ jobId: job.jobId }));
+    expect(held).toMatchObject({ action: "skip", reason: "all-parked-owners-deferred" });
+    expect(JSON.stringify(held.notes)).toContain("owner-min-interval");
+    const later = await makeParkedOwnerConsumerPolicy({ ...deps, now: () => NOW + 61 * 60_000 })
+      .evaluate(makeJob({ jobId: job.jobId }));
+    expect(later).toMatchObject({ action: "send", notes: { newSinceLastWake: [qitemId] } });
   });
 
   it("B2 hard check (real-persistence discriminator): consumer failure enters the ladder, SURVIVES the ladder's own generic overwrite, retries to cap, and reaches escalation", async () => {
@@ -770,6 +848,32 @@ describe("a delivered reminder whose rows stay unclaimed reaches someone who can
     await wake();
     expect(calls).toBe(2);
     expect(store.appended.filter((a) => a.note.startsWith(ESCALATED_PREFIX))).toHaveLength(1);
+  });
+
+  it("doesn't send another seat a reminder naming a row that closed while the notice was going out", async () => {
+    const other = "qitem-z-0c1d2e3f";
+    const store = new RowStore();
+    store.openIds = (dest) => (dest === SEAT2 ? [other] : ROW_IDS);
+    const history: WatchdogHistoryEntry[] = [];
+    let now = Date.parse("2026-10-11T00:00:00.000Z");
+    const told: Escalation[] = [];
+    const evaluate = (seats: ParkedSeatDiagnosisView[], escalate: (input: Escalation) => Promise<string[]>) =>
+      makeParkedOwnerConsumerPolicy({ ...makeDeps(seats, store, history), now: () => now,
+        escalateUnclaimed: async (input) => { told.push(input); return escalate(input); } }).evaluate(makeJob());
+    const first = await evaluate([unclaimedSeat()], async () => [SEAT2]);
+    history.unshift(sentHistory({ episodeKey: String(first.notes?.["episodeKey"]), primaryRow: String(first.notes?.["primaryRow"]) }));
+    await evaluate([parkedSeat({ parked: false })], async () => [SEAT2]);
+    now += 16 * 60_000;
+    // SEAT2 was the last one sent to, so this pass reads SEAT (the notice) before SEAT2 (a reminder).
+    history.unshift({ ...sentHistory({ episodeKey: "k-other", primaryRow: other }), deliveryTargetSession: SEAT2, evaluationNotes: {} });
+    const seat2 = parkedSeat({ sessionName: SEAT2, obligations: { items: [{ qitemId: other, state: "pending", summary: null }], held: [] } });
+    const result = await evaluate([unclaimedSeat(), seat2], async () => {
+      store.openIds = (dest) => (dest === SEAT2 ? [] : ROW_IDS);   // SEAT2's row closes meanwhile
+      return [SEAT2];
+    });
+    expect(told).toHaveLength(1);
+    expect(result.action).toBe("skip");
+    expect(result.notes?.["skippedSeats"]).toEqual(expect.arrayContaining([{ seat: SEAT2, why: "obligation-closed-between-derive-and-wake" }]));
   });
 
   it("doesn't repeat the escalation on a later tick", async () => {
@@ -1139,6 +1243,7 @@ describe("a wake escalation about the seat's own prompt is not that seat's work"
       appendNote: (q, note) => { repo.update({ qitemId: q, actorSession: "watchdog@system", transitionNote: note }); return { ok: true }; },
       recordNudgeResult: (q, result) => repo.recordNudgeAttempt(q, result),
       listOpenIds: (dest) => repo.listOpenObligations(dest, 500).map((r) => r.qitemId),
+      recoveryOwnedAmong: (ids) => queueRecoveryOwnedAmong(db, ids, (id) => repo.getById(id, { waiting: false })),
     };
     const policy = makeParkedOwnerConsumerPolicy({ diagnoseRig: () => diagnosis as never, history: { listForJob: () => [], countForJob: () => 0 },
       rows, occupantGeneration: () => "gen-1", now: () => NOW });
@@ -1210,5 +1315,502 @@ describe("#3315 a parked owner on a tmux server the daemon can't reach", () => {
     expect(store.nudges).toEqual([]);
     gone = false;
     expect((await policy().evaluate(makeJob())).action).toBe("send");
+  });
+});
+
+// The recheck's batch custody read (what startup wires) must answer what the per-row check answers, on both sides of
+// the index threshold: a recheck that missed a recovery-owned row would wake a seat for a row its ladder already owns.
+describe("queueRecoveryOwnedAmong answers the per-row recovery custody check", () => {
+  let db: Database.Database;
+  let repo: QueueRepository;
+
+  beforeEach(() => {
+    db = new Database(":memory:");
+    migrate(db, ALL_MIGRATIONS);
+    repo = new QueueRepository(db, new EventBus(db), { validateRig: () => true } as never);
+  });
+  afterEach(() => db.close());
+
+  const indexBuilds = <T>(run: () => T): { value: T; builds: number } => {
+    const prepare = db.prepare.bind(db);
+    let builds = 0;
+    const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => { if (sql === RECOVERY_INDEX_SQL) builds++; return prepare(sql); });
+    try { return { value: run(), builds }; } finally { spy.mockRestore(); }
+  };
+
+  it.each([
+    { rows: 3, builds: 0, index: "no index build" },
+    { rows: 5, builds: 1, index: "one index build" },
+  ])("$rows open rows, one of them with an open recovery row: the same set as the per-row check, $index", async ({ rows, builds }) => {
+    expect(rows < RECOVERY_INDEX_MIN_ROWS).toBe(builds === 0);
+    const ids: string[] = [];
+    for (let i = 0; i < rows; i++) {
+      ids.push((await repo.create({ sourceSession: "sender@r", destinationSession: SEAT, body: `obligation ${i}`, nudge: false })).qitemId);
+    }
+    const owned = ids[1]!;
+    await repo.create({ sourceSession: "sender@r", destinationSession: SEAT2, body: "recovery", tags: [recoveryTag(owned)], nudge: false });
+
+    const perRow = new Set(ids.filter((id) => queueRecoveryOwnsWake(db, repo.getById(id))));
+    const batch = indexBuilds(() => queueRecoveryOwnedAmong(db, ids, (id) => repo.getById(id, { waiting: false })));
+    expect(perRow).toEqual(new Set([owned]));
+    expect(batch.value).toEqual(perRow);
+    expect(batch.builds).toBe(builds);
+  });
+});
+
+describe("context.owner_min_interval_s: a minimum time between one owner's reminders", () => {
+  const NOW = Date.parse("2026-10-11T12:00:00.000Z");
+  const at = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
+  const HOUR = { owner_min_interval_s: { [SEAT]: 3600 } };
+  /** A reminder as the engine records it: evaluated `minutesAgo`, its history row written when the send returned
+   *  (`sentMinutesAgo`, half a second later by default), typed and sent (`accepted`) to the occupant `gen-1`. */
+  const wake = (minutesAgo: number, obligations: string[], over: { deliveryStatus?: string; outcome?: WatchdogHistoryEntry["outcome"];
+    sentMinutesAgo?: number; notes?: Record<string, unknown> } = {}): WatchdogHistoryEntry => ({
+    ...sentHistory({ episodeKey: `${SEAT}|old#${minutesAgo}`, primaryRow: obligations[0]!, deliveryStatus: over.deliveryStatus ?? "ok" }),
+    ...(over.outcome ? { outcome: over.outcome } : {}),
+    historyId: ulid(over.sentMinutesAgo === undefined ? NOW - minutesAgo * 60_000 + 500 : NOW - over.sentMinutesAgo * 60_000),
+    evaluatedAt: at(minutesAgo),
+    evaluationNotes: { episodeSeat: SEAT, episodeKey: `${SEAT}|old#${minutesAgo}`, primaryRow: obligations[0]!, obligations,
+      deliveryFact: "accepted", occupantGeneration: "gen-1", ...over.notes },
+  });
+  const deferredScan = (minutesAgo: number): WatchdogHistoryEntry => ({
+    historyId: `h-skip-${minutesAgo}`, jobId: "job-poc-1", evaluatedAt: at(minutesAgo), outcome: "skipped",
+    skipReason: "all-parked-owners-deferred", deliveryTargetSession: null, deliveryStatus: null, deliveryMessage: null,
+    evaluationNotes: null,
+  });
+  const run = (history: WatchdogHistoryEntry[], context: Record<string, unknown>, now = NOW, store = new RowStore(),
+    seats = [parkedSeat()], generation: string | null = "gen-1") =>
+    makeParkedOwnerConsumerPolicy({ ...makeDeps(seats, store, history, () => generation), now: () => now } as ParkedOwnerConsumerDeps)
+      .evaluate(makeJob({ context }));
+  const heldSkip = { action: "skip", reason: "all-parked-owners-deferred" };
+
+  it("an owner the job doesn't configure gets one hour: rows opened inside it give no wake until it ends, then one wake with both", async () => {
+    // The last reminder named only the first row; the two others opened after it.
+    const history = [wake(10, [ROW_IDS[0]!])];
+    const store = new RowStore();
+    const held = await run(history, {}, NOW, store);
+    expect(held).toMatchObject(heldSkip);
+    expect(JSON.stringify(held.notes)).toContain("owner-min-interval");
+    expect(JSON.stringify(held.notes)).toContain(new Date(NOW + 50 * 60_000 + 500).toISOString());
+    // Nothing is reserved while the owner waits out its interval: no reserve note per scan.
+    expect(store.appended.filter((a) => a.note.startsWith(RESERVE_PREFIX))).toEqual([]);
+
+    const sent = await run(history, {}, NOW + 51 * 60_000, store);
+    expect(sent.action).toBe("send");
+    if (sent.action !== "send") return;
+    expect(sent.target.session).toBe(SEAT);
+    for (const id of ROW_IDS) expect(sent.message).toContain(id);
+    expect(sent.notes?.["newSinceLastWake"]).toEqual([ROW_IDS[1], ROW_IDS[2]]);
+    expect(sent.message).toContain(`new since then: ${ROW_IDS[1]}, ${ROW_IDS[2]}`);
+  });
+
+  it("reminds unknown activity truthfully without idle grace, then keeps the same owner's hourly interval", async () => {
+    const store = new RowStore();
+    const seats = [parkedSeat({ parked: "indeterminate", activity: { value: "unknown", since: new Date(NOW).toISOString(),
+      needsInput: { count: 0, reason: null } } })];
+    const first = await run([], {}, NOW, store, seats);
+    expect(first.action).toBe("send");
+    if (first.action !== "send") return;
+    expect(first.target.session).toBe(SEAT);
+    expect(first.message).toContain("Your activity is unknown");
+    expect(first.message).not.toContain("idle at prompt");
+    expect(first.notes).toMatchObject({ evidence: "activity-unknown; reminder-fail-open", obligations: ROW_IDS });
+    // The actual accepted-send history, not a mere reservation, starts the owner's interval.
+    const history = [wake(0, ROW_IDS, { sentMinutesAgo: 0, notes: first.notes ?? {} })];
+    expect(await run(history, {}, NOW + 10 * 60_000, store, seats)).toMatchObject(heldSkip);
+    // New work cannot spend another reminder before the same owner's interval ends.
+    const added = "qitem-d-unknown";
+    store.openIds = () => [...ROW_IDS, added];
+    store.record(added, SEAT, "in-progress", "new work");
+    const grown = [parkedSeat({ ...seats[0]!, obligations: { items: [...seats[0]!.obligations.items,
+      { qitemId: added, state: "in-progress", summary: null }], held: [] } })];
+    const held = await run(history, {}, NOW + 59 * 60_000, store, grown);
+    expect(held).toMatchObject(heldSkip);
+    expect(JSON.stringify(held.notes)).toContain("owner-min-interval");
+    expect(store.appended.filter(a => a.note.startsWith(RESERVE_PREFIX))).toHaveLength(1);
+    expect(await run(history, {}, NOW + 61 * 60_000, store, grown)).toMatchObject({ action: "send" });
+    expect(store.appended.filter(a => a.note.startsWith(RESERVE_PREFIX))).toHaveLength(2);
+  });
+
+  it("does not remind positively working activity or unknown activity with only healthy held rows", async () => {
+    for (const seat of [parkedSeat({ parked: false, activity: { value: "working", needsInput: { count: 0, reason: null } } }),
+      parkedSeat({ parked: "indeterminate", activity: { value: "unknown", needsInput: { count: 0, reason: null } },
+        obligations: { items: [], held: [{ qitemId: ROW_IDS[0]!, healthy: true }] } })]) {
+      const store = new RowStore();
+      expect((await run([], {}, NOW, store, [seat])).action).toBe("skip");
+      expect(store.appended.filter(a => a.note.startsWith(RESERVE_PREFIX))).toEqual([]);
+    }
+  });
+
+  it("the interval is configurable: a number for every owner, an entry per owner, 0 for none; anything invalid keeps the hour", async () => {
+    const history = [wake(15, [ROW_IDS[0]!])];
+    expect((await run(history, { owner_min_interval_s: 600 })).action).toBe("send");
+    expect(await run(history, { owner_min_interval_s: 1200 })).toMatchObject(heldSkip);
+    expect((await run(history, { owner_min_interval_s: { [SEAT]: 600 } })).action).toBe("send");
+    expect((await run(history, { owner_min_interval_s: 0 })).action).toBe("send");
+    expect((await run(history, { owner_min_interval_s: { [SEAT]: 0 } })).action).toBe("send");
+    // Another owner's entry, or one that isn't a number of seconds, leaves this owner on the default hour.
+    for (const context of [{ owner_min_interval_s: { [SEAT2]: 600 } }, { owner_min_interval_s: { [SEAT]: "600" } },
+      { owner_min_interval_s: { [SEAT]: -1 } }, { owner_min_interval_s: [600] }, { owner_min_interval_s: "600" }]) {
+      expect(await run(history, context)).toMatchObject(heldSkip);
+    }
+  });
+
+  it("the first reminder is unchanged: with no earlier one, the hour adds nothing to the message or the notes", async () => {
+    const withHour = await run([], HOUR);
+    const off = await run([], { owner_min_interval_s: 0 });
+    expect(withHour.action).toBe("send");
+    expect(off.action).toBe("send");
+    if (withHour.action !== "send" || off.action !== "send") return;
+    expect(withHour.message).toBe(off.message);
+    expect(withHour.notes?.["newSinceLastWake"]).toBeUndefined();
+    expect(withHour.notes?.["ownerMinIntervalS"]).toBeUndefined();
+  });
+
+  it("the interval is measured from the last reminder however many scans came after it", async () => {
+    // Far more history rows than the consumer reads for rotation, all newer than the reminder.
+    const history = [...Array.from({ length: 6000 }, (_, i) => deferredScan((i + 1) / 200)), wake(45, [ROW_IDS[0]!])];
+    expect(await run(history, HOUR)).toMatchObject(heldSkip);
+  });
+
+  it("the interval runs from when the send returned (its history row), not from the evaluation that decided it", async () => {
+    // Decided 61 min ago; the send took two minutes and returned 59 min ago.
+    const history = [wake(61, [ROW_IDS[0]!], { sentMinutesAgo: 59 })];
+    expect(await run(history, HOUR)).toMatchObject(heldSkip);
+    expect((await run(history, HOUR, NOW + 2 * 60_000)).action).toBe("send");
+    // A recorded send whose time can't be read starts nothing.
+    expect((await run([{ ...wake(10, [ROW_IDS[0]!]), historyId: "h-not-a-ulid" }], HOUR)).action).toBe("send");
+  });
+
+  it("only a reminder typed and sent starts the interval: not one that may not have been, not a failed or refused one", async () => {
+    for (const history of [
+      // The transport took the text, but whether it was submitted isn't known.
+      [wake(10, [ROW_IDS[0]!], { notes: { deliveryFact: "unknown" } })],
+      // No send result was read (an exception or a reconciled receipt): no claim it was sent.
+      [wake(10, [ROW_IDS[0]!], { notes: { deliveryFact: undefined } })],
+      // At a queue-only seat it became a queue row: never typed.
+      [wake(10, [ROW_IDS[0]!], { deliveryStatus: "queued_as_row" })],
+      // An attempt that may have written input, a failed one and a refused one are not recorded as sent.
+      [wake(10, [ROW_IDS[0]!], { deliveryStatus: "failed", outcome: "failed", notes: { deliveryInputPhase: "written" } })],
+      [wake(10, [ROW_IDS[0]!], { deliveryStatus: "failed", outcome: "failed" })],
+      [wake(10, [ROW_IDS[0]!], { deliveryStatus: "failed", outcome: "refused",
+        notes: { deliveryReason: `Refused: '${SEAT}' is at an interactive prompt` } })],
+    ]) {
+      const result = await run(history, HOUR);
+      expect(result).toMatchObject({ action: "send", target: { session: SEAT } });
+    }
+    // An attempt that doesn't start an interval doesn't end the one already running either.
+    expect(await run([wake(5, [ROW_IDS[0]!], { notes: { deliveryFact: "unknown" } }), wake(10, [ROW_IDS[0]!])], HOUR))
+      .toMatchObject(heldSkip);
+    // Typed and sent counts whether or not the screen confirmed it.
+    expect(await run([wake(10, [ROW_IDS[0]!], { notes: { deliveryRenderVerified: true } })], HOUR)).toMatchObject(heldSkip);
+  });
+
+  it("the interval is the occupant's: a successor doesn't inherit it, and an unknown occupant or history earns none", async () => {
+    const history = [wake(10, [ROW_IDS[0]!])];
+    expect(await run(history, HOUR)).toMatchObject(heldSkip);
+    // A replacement agent now runs as the owner.
+    expect((await run(history, HOUR, NOW, new RowStore(), [parkedSeat()], "gen-2")).action).toBe("send");
+    // Who runs as the owner now isn't known.
+    expect((await run(history, HOUR, NOW, new RowStore(), [parkedSeat()], null)).action).toBe("send");
+    // The reminder's record doesn't say which occupant it went to.
+    expect((await run([wake(10, [ROW_IDS[0]!], { notes: { occupantGeneration: undefined } })], HOUR)).action).toBe("send");
+  });
+
+  it("at the real history log, a reminder's own notes tie its interval to the occupant it went to", async () => {
+    const db = new Database(":memory:");
+    try {
+      migrate(db, ALL_MIGRATIONS);
+      const log = new WatchdogHistoryLog(db);
+      const job = new WatchdogJobsRepository(db).register({
+        policy: PARKED_OWNER_POLICY_NAME,
+        specYaml: `policy: ${PARKED_OWNER_POLICY_NAME}\ntarget:\n  session: ${makeRigAnchor(RIG)}\n`,
+        targetSession: makeRigAnchor(RIG),
+        intervalSeconds: 120,
+        activeWakeIntervalSeconds: null,
+        registeredBySession: "daemon@kernel",
+      });
+      let generation = "gen-1";
+      let open = [ROW_IDS[0]!];
+      const store = new RowStore();
+      store.openIds = () => open;
+      const seat = () => parkedSeat({ obligations: { items: open.map((qitemId) => ({ qitemId, state: "in-progress", summary: null })), held: [] } });
+      const evaluate = () => makeParkedOwnerConsumerPolicy({
+        diagnoseRig: () => ({ seats: [seat()] }),
+        history: { listForJob: (j, l) => log.listForJob(j, l), countForJob: (j) => log.countForJob(j),
+          latestAcceptedSendTo: (j, s, g) => log.latestAcceptedSendTo(j, s, g) },
+        rows: store.deps(),
+        occupantGeneration: () => generation,
+      }).evaluate(makeJob({ jobId: job.jobId, context: HOUR }));
+      const first = await evaluate();
+      expect(first.action).toBe("send");
+      if (first.action !== "send") return;
+      // The engine records the typed send with the policy's notes once it returns.
+      log.record({ jobId: job.jobId, evaluatedAt: new Date().toISOString(), outcome: "sent", deliveryTargetSession: SEAT,
+        deliveryStatus: "ok", deliveryMessage: first.message, evaluationNotes: { ...first.notes, deliveryFact: "accepted" } });
+      open = [ROW_IDS[0]!, ROW_IDS[1]!];
+      expect(await evaluate()).toMatchObject(heldSkip);
+      generation = "gen-2";
+      expect((await evaluate()).action).toBe("send");
+    } finally { db.close(); }
+  });
+
+  it("an owner held by its interval does not hold another parked owner", async () => {
+    const store = new RowStore();
+    store.openIds = (dest) => dest === SEAT2 ? ["qitem-other-1"] : ROW_IDS;
+    const other = parkedSeat({ sessionName: SEAT2,
+      obligations: { items: [{ qitemId: "qitem-other-1", state: "pending", summary: null }], held: [] } });
+    // The rotation comes back to the held owner first: the latest attempt went to the other seat.
+    const toOther: WatchdogHistoryEntry = { ...wake(2, ["qitem-other-1"], { deliveryStatus: "failed", outcome: "failed" }),
+      deliveryTargetSession: SEAT2 };
+    const result = await run([toOther, wake(10, [ROW_IDS[0]!])], HOUR, NOW, store, [parkedSeat(), other]);
+    expect(JSON.stringify(result.notes)).toContain("owner-min-interval");
+    expect(result).toMatchObject({ action: "send", target: { session: SEAT2 } });
+  });
+
+  it("a seat at a prompt is not held by its interval: the attempt whose refusal alerts the prompt still goes", async () => {
+    const atPrompt = parkedSeat({ activity: { value: "needs-input", needsInput: { count: 1, reason: "permission" } } });
+    const result = await run([wake(10, [ROW_IDS[0]!])], HOUR, NOW, new RowStore(), [atPrompt]);
+    expect(result).toMatchObject({ action: "send", target: { session: SEAT } });
+  });
+
+  it("the last reminder's rows still pending and unclaimed past the bound are escalated once while the interval holds", async () => {
+    const store = new RowStore();
+    const seat = parkedSeat({ obligations: { items: [
+      { qitemId: ROW_IDS[0]!, state: "pending", summary: null },
+      { qitemId: ROW_IDS[1]!, state: "in-progress", summary: null },
+      { qitemId: ROW_IDS[2]!, state: "pending", summary: null },
+    ], held: [] } });
+    const escalations: Array<{ qitemIds: string[]; episodeKey: string; nextReminderAt?: string }> = [];
+    const evaluate = (minutesAgo: number, seats = [seat]) => makeParkedOwnerConsumerPolicy({
+      ...makeDeps(seats, store, [{ ...wake(minutesAgo, [ROW_IDS[0]!, ROW_IDS[1]!], { sentMinutesAgo: minutesAgo }),
+        evaluationNotes: { episodeSeat: SEAT, episodeKey: `${SEAT}|old#1`, primaryRow: ROW_IDS[0]!,
+          obligations: [ROW_IDS[0]!, ROW_IDS[1]!], deliveryFact: "accepted", occupantGeneration: "gen-1" } }]),
+      now: () => NOW,
+      escalateUnclaimed: async (input) => { escalations.push(input); return ["lead@test-rig"]; },
+    } as ParkedOwnerConsumerDeps).evaluate(makeJob({ context: HOUR }));
+    // Inside the bound: held, nobody told.
+    expect(await evaluate(10)).toMatchObject({ action: "skip" });
+    expect(escalations).toEqual([]);
+    // Past it, a row the reminder named that closed after the diagnosis is not unclaimed: nobody is told about it.
+    store.openIds = () => ROW_IDS.slice(1);
+    expect(await evaluate(20)).toMatchObject({ action: "skip" });
+    expect(escalations).toEqual([]);
+    store.openIds = () => ROW_IDS;
+    // Past it: the pending row the last reminder named goes out once; the row opened after it, and the claimed one, don't.
+    expect(await evaluate(20)).toMatchObject({ action: "skip" });
+    expect(await evaluate(20)).toMatchObject({ action: "skip" });
+    // The notice says when the next reminder comes, not that it won't.
+    expect(escalations).toEqual([expect.objectContaining({ qitemIds: [ROW_IDS[0]], episodeKey: `${SEAT}|old#1`,
+      nextReminderAt: new Date(NOW + 40 * 60_000).toISOString() })]);
+    expect(store.appended.some((a) => a.note.startsWith(`${ESCALATED_PREFIX} ${SEAT}|old#1 to lead@test-rig`))).toBe(true);
+    // The escalated row is claimed and the reminder's other row goes back to pending: still the same episode, told once.
+    const later = parkedSeat({ obligations: { items: [
+      { qitemId: ROW_IDS[0]!, state: "in-progress", summary: null },
+      { qitemId: ROW_IDS[1]!, state: "pending", summary: null },
+      { qitemId: ROW_IDS[2]!, state: "pending", summary: null },
+    ], held: [] } });
+    expect(await evaluate(20, [later])).toMatchObject({ action: "skip" });
+    expect(escalations).toHaveLength(1);
+  });
+
+  it("a reminder escalated while its owner waited out the interval isn't escalated again once its set is back unchanged", async () => {
+    const [A, B, C] = ROW_IDS as [string, string, string];
+    const store = new RowStore();
+    const escalations: string[][] = [];
+    const items = (ids: string[]) => ids.map((qitemId) => ({ qitemId, state: qitemId === A ? "in-progress" : "pending", summary: null }));
+    const evaluate = (open: string[], history: WatchdogHistoryEntry[]) => {
+      store.openIds = () => open;
+      return makeParkedOwnerConsumerPolicy({
+        ...makeDeps([parkedSeat({ obligations: { items: items(open), held: [] } })], store, history),
+        now: () => NOW,
+        escalateUnclaimed: async (input) => { escalations.push(input.qitemIds); return ["lead@test-rig"]; },
+      } as ParkedOwnerConsumerDeps).evaluate(makeJob({ context: HOUR }));
+    };
+    // The reminder for A and B, typed and sent 20 min ago.
+    const first = await evaluate([A, B], []);
+    expect(first.action).toBe("send");
+    if (first.action !== "send") return;
+    const sent: WatchdogHistoryEntry = { ...wake(20, [A, B]), evaluationNotes: { ...first.notes, deliveryFact: "accepted" } };
+    // C arrives: the owner is held, and B, still unclaimed past the bound, is escalated once (its note goes on B).
+    expect(await evaluate([A, B, C], [sent])).toMatchObject(heldSkip);
+    expect(escalations).toEqual([[B]]);
+    // C closes: the set is the reminder's again, delivered and unchanged; the same reminder isn't escalated twice.
+    expect(await evaluate([A, B], [sent])).toMatchObject({ action: "skip" });
+    expect(escalations).toEqual([[B]]);
+  });
+
+  it("a return to ability doesn't wait out the hour: refused at a prompt, cleared, and the reminder goes", async () => {
+    const store = new RowStore();
+    let prompt = 0;
+    let open = [ROW_IDS[0]!];
+    store.openIds = () => open;
+    const seatNow = () => parkedSeat({
+      activity: prompt > 0
+        ? { value: "needs-input", needsInput: { count: prompt, reason: "permission" }, since: at(3) }
+        : { value: "idle-at-prompt", needsInput: { count: 0, reason: null }, since: at(24 * 60) },
+      obligations: { items: open.map((qitemId) => ({ qitemId, state: "in-progress", summary: null })), held: [] },
+    });
+    const evaluate = (history: WatchdogHistoryEntry[], now: number) =>
+      makeParkedOwnerConsumerPolicy({ ...makeDeps([seatNow()], store, history), now: () => now } as ParkedOwnerConsumerDeps)
+        .evaluate(makeJob({ context: HOUR }));
+    // T0: the reminder to A goes, typed and submitted (ten minutes ago).
+    const first = await evaluate([], NOW - 10 * 60_000);
+    expect(first.action).toBe("send");
+    if (first.action !== "send") return;
+    const sent: WatchdogHistoryEntry = { ...wake(10, [ROW_IDS[0]!]), evaluationNotes: { ...first.notes, deliveryFact: "accepted" } };
+    // A new item arrives while the seat is at a prompt: the attempt is refused there.
+    open = [ROW_IDS[0]!, ROW_IDS[1]!];
+    prompt = 1;
+    const atPrompt = await evaluate([sent], NOW - 5 * 60_000);
+    expect(atPrompt.action, JSON.stringify(atPrompt.notes).slice(0, 400)).toBe("send");
+    store.record(ROW_IDS[1]!, "watchdog@system", "in-progress", `${REFUSED_PREFIX} ${SEAT}|x#r; Refused: '${SEAT}' is at an interactive prompt`, at(5));
+    // The prompt clears and the ladder closes that refusal without sending.
+    store.record(ROW_IDS[1]!, "watchdog@system", "in-progress", `${CLOSE_PREFIX} ${SEAT}|x#r (interactive prompt cleared)`, at(4));
+    prompt = 0;
+    // Past the grace, inside the hour: the owner got its ability back, so the reminder goes instead of waiting to T0+1h.
+    const after = await evaluate([sent], NOW);
+    expect(after).toMatchObject({ action: "send", target: { session: SEAT } });
+    if (after.action !== "send") return;
+    expect(after.notes?.["newSinceLastWake"]).toEqual([ROW_IDS[1]]);
+    expect(after.message).toContain(ROW_IDS[1]!);
+  });
+
+  it("only this agent's own refusal is a return to ability: another owner's or another occupant's isn't", async () => {
+    const history = [wake(10, [ROW_IDS[0]!])];
+    // Another owner's refusal on the same row, and this owner's refusal at a reserve armed for an earlier occupant.
+    const otherOwner = `${REFUSED_PREFIX} ${SEAT2}|other#r; Refused: '${SEAT2}' is at an interactive prompt`;
+    const otherOccupant = `${REFUSED_PREFIX} ${SEAT}|old#r; Refused: '${SEAT}' is at an interactive prompt`;
+    for (const [note, reserveGeneration] of [[otherOwner, "gen-1"], [otherOccupant, "gen-0"]] as const) {
+      const store = new RowStore();
+      store.record(ROW_IDS[0]!, "watchdog@system", "in-progress", `${RESERVE_PREFIX} ${SEAT}|old#r; generation ${reserveGeneration}; retention-state dW5rbm93bg; obligations ${ROW_IDS[0]}`, at(9));
+      store.record(ROW_IDS[0]!, "watchdog@system", "in-progress", note, at(5));
+      expect(await run(history, HOUR, NOW, store)).toMatchObject(heldSkip);
+    }
+    // This agent's own refusal, at its own reserve: the interval lets it go, also when the row that carries the
+    // refusal has closed since (the reminder named it, so its history is read for it too).
+    const twoRows = [wake(10, [ROW_IDS[0]!, ROW_IDS[1]!])];
+    for (const carryingRowClosed of [false, true]) {
+      const store = new RowStore();
+      store.record(ROW_IDS[0]!, "watchdog@system", "in-progress", `${RESERVE_PREFIX} ${SEAT}|own#r; generation gen-1; retention-state dW5rbm93bg; obligations ${ROW_IDS[0]}`, at(9));
+      store.record(ROW_IDS[0]!, "watchdog@system", "in-progress", `${REFUSED_PREFIX} ${SEAT}|own#r; Refused: '${SEAT}' is at an interactive prompt`, at(5));
+      const open = carryingRowClosed ? [ROW_IDS[1]!] : [ROW_IDS[0]!, ROW_IDS[1]!];
+      store.openIds = () => open;
+      const seat = parkedSeat({ obligations: { items: open.map((qitemId) => ({ qitemId, state: "in-progress", summary: null })), held: [] } });
+      expect((await run(twoRows, HOUR, NOW, store, [seat])).action).toBe("send");
+    }
+  });
+
+  it("a refused attempt on a row the seat no longer holds, which the last reminder didn't name, is still a return to ability", async () => {
+    const [A, B, C] = ROW_IDS as [string, string, string];
+    // The refusal noted on the row that carried it, or that row closed before the note could land on it.
+    for (const noted of [true, false]) {
+      const store = new RowStore();
+      let prompt = 0;
+      let open = [A];
+      store.openIds = () => open;
+      const seatNow = () => parkedSeat({
+        activity: prompt > 0
+          ? { value: "needs-input", needsInput: { count: prompt, reason: "permission" }, since: at(3) }
+          : { value: "idle-at-prompt", needsInput: { count: 0, reason: null }, since: at(24 * 60) },
+        obligations: { items: open.map((qitemId) => ({ qitemId, state: "in-progress", summary: null })), held: [] },
+      });
+      const evaluate = (history: WatchdogHistoryEntry[], now: number) =>
+        makeParkedOwnerConsumerPolicy({ ...makeDeps([seatNow()], store, history), now: () => now } as ParkedOwnerConsumerDeps)
+          .evaluate(makeJob({ context: HOUR }));
+      // The last accepted reminder names A, which then closes.
+      const first = await evaluate([], NOW - 10 * 60_000);
+      expect(first.action).toBe("send");
+      if (first.action !== "send") return;
+      const sent: WatchdogHistoryEntry = { ...wake(10, [A]), evaluationNotes: { ...first.notes, deliveryFact: "accepted" } };
+      // B and C arrive while the seat is at a prompt: the attempt for them is refused there, on the row it carries.
+      open = [B, C];
+      prompt = 1;
+      const attempt = await evaluate([sent], NOW - 5 * 60_000);
+      expect(attempt.action).toBe("send");
+      if (attempt.action !== "send") return;
+      const carried = attempt.notes?.["primaryRow"] as string;
+      const key = attempt.notes?.["episodeKey"] as string;
+      const reason = `Refused: '${SEAT}' is at an interactive prompt`;
+      const refusedAttempt: WatchdogHistoryEntry = { ...wake(5, [B, C], { deliveryStatus: "failed", outcome: "refused" }),
+        evaluationNotes: { ...attempt.notes, deliveryReason: reason } };
+      if (noted) {
+        // The next scan notes the refusal on that row; the prompt clears and the ladder closes it.
+        store.record(carried, "watchdog@system", "in-progress", `${REFUSED_PREFIX} ${key}; ${reason}`, at(5));
+        store.record(carried, "watchdog@system", "in-progress", `${CLOSE_PREFIX} ${key} (interactive prompt cleared)`, at(4));
+      } else {
+        // That row closes before the next scan: a note on a closed row doesn't land.
+        store.terminal.add(carried);
+      }
+      prompt = 0;
+      // The row that carried the refusal closes, and the other stays open.
+      open = [B, C].filter((id) => id !== carried);
+      const after = await evaluate([refusedAttempt, sent], NOW);
+      expect(store.transitions.get(carried)!.some((t) => t.transitionNote?.startsWith(REFUSED_PREFIX))).toBe(noted);
+      expect(after).toMatchObject({ action: "send", target: { session: SEAT } });
+      if (after.action !== "send") return;
+      expect(after.notes?.["obligations"]).toEqual(open);
+    }
+  });
+
+  it("an unchanged set after the hour stays quiet, and an item closed during the hour isn't named at expiry", async () => {
+    const store = new RowStore();
+    let open = [ROW_IDS[0]!, ROW_IDS[1]!];
+    store.openIds = () => open;
+    const first = await run([], HOUR, NOW - 70 * 60_000, store);
+    expect(first.action).toBe("send");
+    if (first.action !== "send") return;
+    // What the daemon leaves after that send: the accepted one in the history, and the delivered note on its row.
+    const key = first.notes?.["episodeKey"] as string;
+    store.record(first.notes?.["primaryRow"] as string, "watchdog@system", "in-progress", `${DELIVERED_PREFIX} ${key}`, at(70));
+    const sent: WatchdogHistoryEntry = { ...wake(70, [...ROW_IDS]), evaluationNotes: { ...first.notes, deliveryFact: "accepted" } };
+    // An hour gone by, the same delivered set: nothing to say.
+    expect(await run([sent], HOUR, NOW, store)).toMatchObject({ action: "skip" });
+    // The set changed by one item closing: the reminder at expiry names what is still open, not what closed.
+    open = [ROW_IDS[0]!];
+    const result = await run([sent], HOUR, NOW, store,
+      [parkedSeat({ obligations: { items: [{ qitemId: ROW_IDS[0]!, state: "in-progress", summary: null }], held: [] } })]);
+    expect(result.action).toBe("send");
+    if (result.action !== "send") return;
+    expect(result.message).toContain(ROW_IDS[0]!);
+    expect(result.message).not.toContain(ROW_IDS[1]!);
+  });
+
+  it("the interval in the reminder's words: hours, minutes, seconds", () => {
+    expect(intervalWords(3600)).toBe("every 1 h");
+    expect(intervalWords(7200)).toBe("every 2 h");
+    expect(intervalWords(1800)).toBe("every 30 min");
+    expect(intervalWords(45)).toBe("every 45 s");
+  });
+
+  it("the daemon's spec for the rig job keeps an operator's owner_min_interval_s and drops anything invalid", () => {
+    const fresh = parkedOwnerSpecYaml(RIG);
+    expect(fresh).toBe(`policy: ${PARKED_OWNER_POLICY_NAME}\ntarget:\n  session: ${makeRigAnchor(RIG)}\ncontext:\n  rig: ${RIG}\n`);
+    const operator = `${fresh}  owner_min_interval_s:\n    ${SEAT}: 600\n    ${SEAT2}: nope\n`;
+    const kept = parkedOwnerSpecYaml(RIG, operator);
+    expect(kept).toContain(`owner_min_interval_s: {"${SEAT}":600}`);
+    expect(kept).not.toContain(SEAT2);
+    expect(parkedOwnerSpecYaml(RIG, `${fresh}  owner_min_interval_s: 0\n`)).toBe(`${fresh}  owner_min_interval_s: 0\n`);
+    expect(parkedOwnerSpecYaml(RIG, `${fresh}  owner_min_interval_s: -5\n`)).toBe(fresh);
+    expect(parkedOwnerSpecYaml(RIG, "{not yaml")).toBe(fresh);
+    expect(parkedOwnerSpecYaml(RIG, null)).toBe(fresh);
+  });
+});
+
+// The evaluate diagnoses a whole rig; it lets the event loop take a turn between seats (the #2649 pattern),
+// so a long rig doesn't hold the daemon. Seat order is unchanged.
+describe("parked-owner evaluate yields to the event loop between seats", () => {
+  it("runs queued event-loop work between two seats, not after the whole rig, in seat order", async () => {
+    const order: string[] = [];
+    const seats = [parkedSeat({ sessionName: "b@r" }), parkedSeat({ sessionName: "a@r" })];
+    // Both seats' terminal servers don't answer, the check every seat meets first, so each is read and skipped and no
+    // reminder ends the evaluate early.
+    const deps = { ...makeDeps(seats, new RowStore()), terminalServerUnreachable: (name: string) => {
+      order.push(name);
+      if (name === "a@r") setImmediate(() => order.push("event loop"));   // a macrotask queued while seat a is read
+      return true;
+    } };
+    await makeParkedOwnerConsumerPolicy(deps).evaluate(makeJob());
+    expect(order).toEqual(["a@r", "event loop", "b@r"]);
   });
 });

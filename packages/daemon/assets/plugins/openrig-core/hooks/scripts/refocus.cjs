@@ -59,9 +59,19 @@ function liveDelivery(claim) {
   return false;
 }
 
+function clearPending(state) {
+  delete state.pendingOn;
+  delete state.pendingAt;
+  delete state.pendingFailure;
+  delete state.pendingRevision;
+}
+
+// "omp" is Oh My Pi, whose plugin entry (omp/index.js) runs this script at OMP's own events. Like Codex it has an exact
+// post-compaction event, so it never uses Claude's transcript-growth threshold or Claude's pasted-content envelope.
 function runtime() {
   const index = process.argv.indexOf("--runtime");
-  return index >= 0 && process.argv[index + 1] === "codex" ? "codex" : "claude";
+  const value = index >= 0 ? process.argv[index + 1] : null;
+  return value === "codex" || value === "omp" ? value : "claude";
 }
 
 function enabled(value, fallback = true) {
@@ -148,20 +158,29 @@ function readConfiguredContent(home) {
 // runtime's default below applies. A runtime defaults on only once a native run has shown the packet
 // reaching the agent and leading to the right next action; neither has yet. With it off, every path
 // below is unchanged.
-const WORK_PACKET_DEFAULT = { claude: false, codex: false };
+const WORK_PACKET_DEFAULT = { claude: false, codex: false, omp: false };
 function workPacketEnabled() {
   return enabled(process.env.OPENRIG_REFOCUS_WORK_PACKET, WORK_PACKET_DEFAULT[runtime()] === true);
 }
 
+// With nothing in progress, the trace shows the seat's held and pending rows as context. The daemon adds them to its
+// answer only on request, so ask only where the trace takes them: the packet off (its candidates carry held and next
+// work already), no explicit work node, and a work tree.
+function heldWorkWanted() {
+  return !workPacketEnabled() && !process.env.OPENRIG_REFOCUS_WORK_NODE
+    && (process.env.OPENRIG_REFOCUS_TREES || "both") !== "topology";
+}
+
 function readQueueWhoami(timeout = lookupTimeout()) {
   if (timeout <= MIN_LOOKUP_MS) return { unknown: "no time left in the refocus budget" };
-  const args = ["queue", "whoami", "--json", ...(workPacketEnabled() ? ["--work-candidates"] : [])];
+  const request = workPacketEnabled() ? ["--work-candidates"] : heldWorkWanted() ? ["--held-work"] : [];
+  const args = ["queue", "whoami", "--json", ...request];
   let result = spawnSync("rig", args, {
     encoding: "utf8", env: childEnv, timeout, maxBuffer: 16 * 1024 * 1024,
   });
   // A rig CLI older than this hook rejects the flag. Ask again without it, inside what is left of
-  // the budget, so the role and the strict answer still arrive (just without candidates).
-  if (args.includes("--work-candidates") && !result.error && result.status !== 0
+  // the budget, so the role and the strict answer still arrive (just without candidates or held work).
+  if (request.length > 0 && !result.error && result.status !== 0
     && /unknown option/i.test(`${result.stderr || ""}${result.stdout || ""}`)) {
     const remaining = remainingLookupBudget();
     if (remaining > 250) {
@@ -291,10 +310,19 @@ function renderTrace() {
   // An explicit start always wins. Otherwise the candidates replace the strict answer: the
   // strict node ignores mission-only rows, so it could hide a second mission in flight.
   const explicitStart = Boolean(process.env.OPENRIG_REFOCUS_WORK_NODE);
+  let heldWork = null;
   if (work.start && (explicitStart || !evidence)) args.push("--work-start", work.start);
   else if (evidence) args.push("--work-candidates", "-");
-  else if (work.basis) args.push("--work-basis", work.basis);
-  else if (work.unknown) {
+  else if (work.basis) {
+    args.push("--work-basis", work.basis);
+    // With nothing in progress, the same answer carries the seat's held and pending rows (asked for with --held-work); the
+    // trace shows them as context.
+    const held = whoami?.answer?.heldAndPendingWork;
+    if (trees !== "topology" && held && typeof held === "object") {
+      heldWork = JSON.stringify(held);
+      args.push("--held-work", "-");
+    }
+  } else if (work.unknown) {
     args.push("--work-unknown", work.unknown);
     if (work.timedOut) args.push("--work-unknown-timed-out");
   }
@@ -319,7 +347,7 @@ function renderTrace() {
     ? { error: new Error("no time left in the refocus budget"), status: null, stdout: "", stderr: "" }
     : spawnSync(process.env.PYTHON || "python3", args, {
       encoding: "utf8",
-      ...(evidence ? { input: evidence } : {}),
+      ...(evidence || heldWork ? { input: evidence || heldWork } : {}),
       env,
       timeout,
       maxBuffer: 16 * 1024 * 1024,
@@ -368,6 +396,8 @@ function runsForThisSeatsProject(env = process.env) {
   try { input = JSON.parse((await readStdin()) || "{}") || {}; } catch {}
   const event = input.hook_event_name || "UserPromptSubmit";
   const harness = runtime();
+  const prepareForOmp = harness === "omp" && event === "UserPromptSubmit" && input.omp_prepare === true;
+  const acceptForOmp = harness === "omp" && event === "OmpRefocusAccepted";
 
   // The acknowledgement is never an actionable restore turn. The managed
   // marker below also holds earlier/later peer messages, not just this prompt.
@@ -460,6 +490,7 @@ function runsForThisSeatsProject(env = process.env) {
   const claim = { id: crypto.randomUUID(), pid: process.pid, at: Date.now(), promptId };
   try {
     state = start.read();
+    if (acceptForOmp && !state) return;
     try { size = fs.statSync(transcriptPath).size; } catch {}
     if (state === null) {
       // First observation for this occupant: the baseline is its OWN current size —
@@ -469,14 +500,9 @@ function runsForThisSeatsProject(env = process.env) {
       state = { lastBytes: size, baselineAt: new Date().toISOString() };
       if (start.exclusive) start.write(state);
     } else if (size > 0 && size < Number(state.lastBytes || 0)) {
-      // Shrink invalidates growth-based due state, not an exact PostCompact event
-      // awaiting its actionable restore turn.
-      if (state.pendingOn !== "PostCompact") {
-        delete state.pendingOn;
-        delete state.pendingAt;
-        delete state.pendingFailure;
-        delete state.pendingRevision;
-      }
+      // Shrink invalidates growth-based due state. An exact compaction or native /refocus still needs delivery.
+      const explicitOmpRequest = harness === "omp" && state.pendingOn === "UserPromptSubmit";
+      if (state.pendingOn !== "PostCompact" && !explicitOmpRequest) clearPending(state);
       state.lastReset = { at: new Date().toISOString(), fromBytes: Number(state.lastBytes || 0), toBytes: size };
       state.lastBytes = size;
       if (start.exclusive) start.write(state);
@@ -500,6 +526,19 @@ function runsForThisSeatsProject(env = process.env) {
       }
       state.seenDeferred = { ...state.seenDeferred, [kind]: deferred.pendingRevision };
       if (start.exclusive) start.write(state);
+    }
+
+    if (acceptForOmp) {
+      // A late message from an older preparation cannot discharge a newer compaction.
+      const deliveryId = firstString(input.omp_delivery_id);
+      if (start.exclusive && deliveryId && state.pendingOn && deliveryId === state.pendingRevision) {
+        clearPending(state);
+        if (size > 0) state.lastBytes = size;
+        state.firedAt = new Date().toISOString();
+        state.firedOn = "UserPromptSubmit";
+        start.write(state);
+      }
+      return;
     }
 
     const lastBytes = Number(state.lastBytes || 0);
@@ -555,7 +594,7 @@ function runsForThisSeatsProject(env = process.env) {
       return;
     }
 
-    if (start.exclusive && liveDelivery(state.deliveryClaim)) {
+    if (liveDelivery(state.deliveryClaim)) {
       if (onDemand && promptId && state.deliveryClaim.promptId && promptId !== state.deliveryClaim.promptId) {
         const pending = {
           pendingOn: state.pendingOn || event,
@@ -563,7 +602,7 @@ function runsForThisSeatsProject(env = process.env) {
           pendingRevision: crypto.randomUUID(),
         };
         Object.assign(state, pending);
-        if (!start.write(state)) start.writeDeferred("other", pending);
+        if (!start.exclusive || !start.write(state)) start.writeDeferred("other", pending);
       }
       process.stderr.write("refocus: another hook is delivering. Any later pending work stays queued\n");
       return;
@@ -580,8 +619,15 @@ function runsForThisSeatsProject(env = process.env) {
 
     state.pendingOn ||= event;
     state.pendingAt ||= new Date().toISOString();
+    if (prepareForOmp && (onDemand || !state.pendingRevision)) state.pendingRevision = crypto.randomUUID();
     state.deliveryClaim = { ...claim, bytes: size };
     claimed = start.exclusive && start.write(state);
+    if (prepareForOmp && !claimed) {
+      if (onDemand) start.writeDeferred("other", {
+        pendingOn: event, pendingAt: state.pendingAt, pendingRevision: state.pendingRevision,
+      });
+      return;
+    }
   } finally {
     start.close();
   }
@@ -594,7 +640,7 @@ function runsForThisSeatsProject(env = process.env) {
   const configured = readConfiguredContent(home);
   const failed = rendered.failed || Boolean(configured.failure);
   // A post-compaction refocus still pending after a failed attempt is a retry of it, not a second compaction.
-  const why = onDemand
+  const why = onDemand || (prepareForOmp && state.pendingOn === "UserPromptSubmit")
     ? "on demand"
     : state.pendingOn === "PostCompact"
       ? state.pendingFailure
@@ -657,24 +703,26 @@ function runsForThisSeatsProject(env = process.env) {
     }
   }
   const output = JSON.stringify({
+    ...(prepareForOmp ? { ompRevision: state.pendingRevision, ompComplete: !failed } : {}),
     hookSpecificOutput: {
       hookEventName: "UserPromptSubmit",
       additionalContext,
     },
   });
+  // Reserve the existing completion guard before emitting. Acquiring it only in
+  // the stdout callback can leave a delivered revision pending when it is busy.
+  const finish = claimed ? openRefocusState(stateFile) : null;
+  if (finish && !finish.exclusive) {
+    process.stderr.write("refocus: completion state is busy; the refocus remains pending\n");
+    return;
+  }
   process.stdout.write(output, (error) => {
-    // The report gets its own window after the attempt's lookups, however long they actually took (default lookups keep
-    // their fixed caps, so a default attempt can run past its 4.5 s budget).
-    recordRefocusResult({ home, seat, identity, failed: failed || Boolean(error), env: childEnv,
-      deadlineMs: Math.max(BUDGET_MS, Math.floor(process.uptime() * 1_000)) + REPORT_MS });
-    if (!claimed) return;
-    const finish = openRefocusState(stateFile);
     try {
-      if (!finish.exclusive) return;
+      if (!finish) return;
       const latest = finish.read();
       if (latest?.deliveryClaim?.id !== claim.id) return;
       delete latest.deliveryClaim;
-      if (!error && promptId) latest.lastPromptId = promptId;
+      if (!error && promptId && !prepareForOmp) latest.lastPromptId = promptId;
       const samePending = latest.pendingRevision === state.pendingRevision;
       if (failed || error) {
         if (samePending) {
@@ -683,23 +731,21 @@ function runsForThisSeatsProject(env = process.env) {
             || `the refocus could not be written: ${String(error?.message ?? error).replace(/\s+/g, " ").trim()}`;
           latest.pendingFailure = failure.length > PENDING_FAILURE_MAX ? `${failure.slice(0, PENDING_FAILURE_MAX - 1)}…` : failure;
         }
-      } else {
+      } else if (!prepareForOmp) {
         if (size > 0 && latest.lastReset?.at === state.lastReset?.at) latest.lastBytes = size;
         latest.firedAt = new Date().toISOString();
         latest.firedOn = event;
         // Writer completion, not a model-context receipt. A shortened output names its omitted tail and full-text file.
         if (contextOutput) latest.contextOutput = contextOutput;
         else delete latest.contextOutput;
-        if (samePending) {
-          delete latest.pendingOn;
-          delete latest.pendingAt;
-          delete latest.pendingFailure;
-          delete latest.pendingRevision;
-        }
+        if (samePending) clearPending(latest);
       }
       finish.write(latest);
     } finally {
-      finish.close();
+      finish?.close();
+      // Report after releasing the completion guard; the daemon lookup must not hold it.
+      recordRefocusResult({ home, seat, identity, failed: failed || Boolean(error), env: childEnv,
+        deadlineMs: Math.max(BUDGET_MS, Math.floor(process.uptime() * 1_000)) + REPORT_MS });
     }
   });
 })();

@@ -1,3 +1,4 @@
+import { readRestorePoolState } from "../domain/seat-pool-slots.js";
 import { expectedConversation, resolveExpectedConversation, type ExpectedConversation } from "../domain/expected-conversation.js";
 import { reserveOperation, validOperationId } from "../domain/operation-correlation.js";
 import { seatRuntimeHome } from "../domain/seat-runtime-home.js";
@@ -22,11 +23,12 @@ import type { Node, RigWithRelations, Snapshot, SnapshotData } from "../domain/t
 import { defaultProbeRuntimes, prepareNewKernelCwd } from "../domain/kernel-boot.js";
 import { SettingsStore } from "../domain/user-settings/settings-store.js";
 import { buildRestorePlanPreview, collectPreviewSessionRows } from "../domain/restore-plan-preview.js";
+import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { assessCurrentStateRehydrateEligibility } from "../domain/rehydrate-eligibility.js";
 import { currentRestoreSnapshot } from "../domain/current-restore-snapshot.js";
 import { currentOriginal, latestRuntimeHomeRecord, observeRuntimeHome, readRuntimeHomeState, selectedHomePlan, type RuntimeHomeRecordRef } from "../domain/seat-runtime-home-record.js";
 import { transportSenderSession } from "./require-sender-identity.js";
-import { HISTORY_REF_RE, listSharedHistories } from "../domain/shared-history-selection.js";
+import { HISTORY_REF_RE, listSeatHistories, listSharedHistories } from "../domain/shared-history-selection.js";
 import { deriveCanonicalSessionName, deriveSessionName } from "../domain/session-name.js";
 import { observeSolePane } from "../domain/pane-binding-observation.js";
 import { assessNativeResumeProbe } from "../domain/native-resume-probe.js";
@@ -278,7 +280,7 @@ startupRoutes.get("/:rigId", async (c) => {
   const rig = repo(c).getRig(c.req.param("rigId"));
   if (!rig) return c.json({ ok: false, message: "Rig is no longer available." }, 404);
   const snapshot = currentSnapshot(c, rig);
-  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo(c).db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo(c).db, rig.rig.id));
+  const plan = buildRestorePlanPreview(rig, snapshot, collectPreviewSessionRows(repo(c).db, rig, snapshot), undefined, Date.now(), readFreshOccupantRelations(repo(c).db, rig.rig.id), undefined, undefined, readRestorePoolState(repo(c).db, rig.nodes), seatsStoppedBeforeStart(repo(c).db, rig.nodes.map((node) => node.id)));
   const observations = new Array<Awaited<ReturnType<typeof observeSeat>>>(rig.nodes.length);
   let next = 0;
   const workers = Array.from({ length: Math.min(STARTUP_OBSERVE_CONCURRENCY, rig.nodes.length) }, async () => {
@@ -301,12 +303,12 @@ startupRoutes.get("/:rigId", async (c) => {
       freshAllowed: available && observed.state === "stopped",
       ...(!available ? { prerequisite: `${node.runtime} is unavailable or unauthenticated. Repair it and retry; fresh history cannot repair this prerequisite.` } : {}) });
   }
-  return c.json({ rigId: rig.rig.id, rigName: rig.rig.name, seats });
+  return c.json({ rigId: rig.rig.id, rigName: rig.rig.name, seats, ...(plan.warnings ? { warnings: plan.warnings } : {}) });
 });
 
 startupRoutes.get("/:rigId/nodes/:nodeId/history", (c) => {
   if (new URL(c.req.url).search) return c.json({ ok: false, code: "invalid_request", message: "This list takes no query fields." }, 400);
-  const result = listSharedHistories(sharedHistoryDeps(c), c.req.param("rigId"), c.req.param("nodeId"));
+  const result = listSeatHistories(sharedHistoryDeps(c), c.req.param("rigId"), c.req.param("nodeId"));
   return c.json(result, result.ok ? 200 : result.code === "seat_unavailable" ? 404 : 409);
 });
 

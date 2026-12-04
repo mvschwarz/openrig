@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { createServer, get as httpGet } from "node:http";
+import { createServer, get as httpGet, type RequestListener, type Server } from "node:http";
 import { once } from "node:events";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_TIMEOUT_MS, trackHttpServerResponses } from "../src/daemon-shutdown.js";
+import { closeHttpServer, createDaemonShutdown, DAEMON_SHUTDOWN_TIMEOUT_MS, daemonStopping, trackHttpServerResponses } from "../src/daemon-shutdown.js";
 import { KeepAliveSupervisor } from "../src/domain/keep-alive-supervisor.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -15,7 +15,14 @@ import { EventBus } from "../src/domain/event-bus.js";
 import { createFullTestDb } from "./helpers/test-app.js";
 
 const dirs: string[] = [];
-afterEach(() => { vi.useRealTimers(); for (const p of dirs.splice(0)) fs.rmSync(p, { recursive: true, force: true }); });
+// Servers are registered when created: teardown drops their connections and closes them, whatever the test reached.
+const servers: Server[] = [];
+function serverFor(handler: RequestListener) { const server = createServer(handler); servers.push(server); return server; }
+afterEach(() => {
+  vi.useRealTimers();
+  for (const server of servers.splice(0)) { server.closeAllConnections(); server.close(); }
+  for (const p of dirs.splice(0)) fs.rmSync(p, { recursive: true, force: true });
+});
 function fixture(phases: Array<[string, () => unknown]>, timeoutMs?: number) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shutdown-unit-")); dirs.push(dir);
   const receiptPath = path.join(dir, "result.json");
@@ -24,7 +31,7 @@ function fixture(phases: Array<[string, () => unknown]>, timeoutMs?: number) {
   return { shutdown, exit, markClean, log, receipt: () => JSON.parse(fs.readFileSync(receiptPath, "utf8")) };
 }
 it.each(["object", "array", "reason", "cached"])("closes active event streams with %s headers after a short grace period", async (headers) => {
-  const server = createServer((_request, response) => {
+  const server = serverFor((_request, response) => {
     if (headers === "array") response.writeHead(200, ["Content-Type", "text/event-stream"]);
     else if (headers === "reason") response.writeHead(200, "OK", { "Content-Type": "text/event-stream" });
     else if (headers === "cached") { response.setHeader("Content-Type", "text/event-stream"); response.writeHead(200); }
@@ -59,7 +66,7 @@ it("ends an SSE response whose headers arrive after the shutdown grace period", 
   let releaseHeaders!: () => void;
   let accepted!: () => void;
   const acceptedRequest = new Promise<void>((resolve) => { accepted = resolve; });
-  const server = createServer((_request, response) => {
+  const server = serverFor((_request, response) => {
     releaseHeaders = () => {
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       response.write("data: delayed\n\n");
@@ -91,7 +98,7 @@ it("ends an SSE response whose headers arrive after the shutdown grace period", 
 
 it.each([false, true])("does not report clean shutdown before an ordinary request completes (budget expires: %s)", async (budgetExpires) => {
   let ordinaryResponse: import("node:http").ServerResponse | undefined;
-  const server = createServer((request, response) => {
+  const server = serverFor((request, response) => {
     response.writeHead(200, { "Content-Type": request.url === "/events" ? "text/event-stream; charset=utf-8" : "text/plain" });
     response.write(request.url === "/events" ? "data: connected\n\n" : "pending");
     if (request.url !== "/events") ordinaryResponse = response;
@@ -266,4 +273,11 @@ it("the keep-alive phase prevents any new attempt and waits for a tick in flight
     expect(launch).not.toHaveBeenCalled();
     expect(db.prepare("SELECT status, intentionally_stopped AS flag FROM sessions").get()).toEqual({ status: "detached", flag: 0 });
   } finally { db.close(); }
+});
+
+it("settles daemonStopping once a shutdown starts, so a request waiting for a change can answer", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shutdown-unit-")); dirs.push(dir);
+  createDaemonShutdown({ phases: [], markClean: vi.fn(), exit: vi.fn(), log: vi.fn(), receiptPath: path.join(dir, "result.json") })("SIGTERM");
+  const settled = await Promise.race([daemonStopping.then(() => "settled"), new Promise((resolve) => setTimeout(() => resolve("waiting"), 1_000))]);
+  expect(settled).toBe("settled");
 });

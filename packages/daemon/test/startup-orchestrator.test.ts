@@ -6,12 +6,12 @@ import { SessionRegistry, sessionCommunityHarnessSelect, sessionCommunityRunnerS
 import { COMMUNITY_HARNESS_RUNG_INVENTORY, COMMUNITY_RUNNER_RUNG_INVENTORY, runtimeRungInventory } from "../src/domain/activity-taxonomy.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { StartupOrchestrator, getLatestStartupFailedEvent, isRecoverableStartupFailure, type StartupInput, type StartupResult } from "../src/domain/startup-orchestrator.js";
+import { StartupOrchestrator, COMMUNITY_FIRST_INPUT_BUDGET_BYTES, getLatestStartupFailedEvent, isRecoverableStartupFailure, type StartupInput, type StartupResult } from "../src/domain/startup-orchestrator.js";
 import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
 import { outboxEntriesSchema } from "../src/db/migrations/027_outbox_entries.js";
 import { seatDeliveryGuardSchema } from "../src/db/migrations/087_seat_delivery_guard.js";
-import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile, ProjectionResult, StartupDeliveryResult, ReadinessResult } from "../src/domain/runtime-adapter.js";
+import type { RuntimeAdapter, NodeBinding, ResolvedStartupFile, ProjectionResult, StartupDeliveryResult, ReadinessResult, PreparedInput } from "../src/domain/runtime-adapter.js";
 import { resolveConcreteHint } from "../src/domain/runtime-adapter.js";
 import type { ProjectionPlan } from "../src/domain/projection-planner.js";
 import { TmuxAdapter } from "../src/adapters/tmux.js";
@@ -169,6 +169,40 @@ describe("StartupOrchestrator", () => {
     };
   }
 
+  it("uses snapshot actions rather than newer live overrides on fresh-primed restore", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "snapshot text" });
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "newer text" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { snapshotStartupActions: true, startupActions: [old] }));
+    expect(result.ok).toBe(true);
+    const sent = vi.mocked(tmux.sendText).mock.calls.map(call => call[1]);
+    expect(sent).toContain("snapshot text");
+    expect(sent).not.toContain("newer text");
+  });
+
+  it("allows an empty replay plan even when a live override exists", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "original" });
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: "new" }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [] }));
+    expect(result.ok).toBe(true);
+    expect(result.warnings ?? []).not.toEqual(expect.arrayContaining([expect.stringContaining("stale")]));
+  });
+
+  it("starts with source text when an override overlaps resolved actions", async () => {
+    const seed = seedSession();
+    const old = makeAction({ type: "send_text", value: "original" });
+    const other = { ...old, value: "replacement" };
+    const recipe = { version: 1, rigRoot: "/tmp", rigSpec: { version: "0.2", name: "test-rig", pods: [] }, startupTextOverrides: [{ before: old, value: other.value }] };
+    db.prepare("UPDATE nodes SET launch_recipe_json = ? WHERE id = ?").run(JSON.stringify(recipe), seed.nodeId);
+    const result = await createOrchestrator().startNode(makeInput(seed, { startupActions: [old, other] }));
+    expect(result.ok).toBe(true);
+    expect(result.warnings).toEqual(expect.arrayContaining([expect.stringContaining("stale") ]));
+    expect(vi.mocked(tmux.sendText).mock.calls.map(call => call[1])).toEqual(expect.arrayContaining(["original", "replacement"]));
+  });
+
   it.each([false, true])("revokes its exact run grant on later readiness failure, replacement=%s", async replace => {
     const seed = seedSession();
     db.prepare("UPDATE nodes SET runtime = 'pi' WHERE id = ?").run(seed.nodeId);
@@ -201,6 +235,151 @@ describe("StartupOrchestrator", () => {
       binding: { ...makeBinding(), nodeId: seed.nodeId, tmuxPane: "%1" } }));
     expect(result.startupStatus).toBe("attention_required");
     expect(grants.get(grant.grantId)?.revokedAt).not.toBeNull();
+  });
+
+  describe("OMP native input acknowledgement", () => {
+    const sources = ["initial_identity", "restore_preload", "post_launch_file", "after_files", "after_ready"] as const;
+
+    function ompStartup(source: typeof sources[number], prepareInput?: RuntimeAdapter["prepareInput"]) {
+      const seed = seedSession();
+      db.prepare("UPDATE nodes SET runtime = 'omp-tui' WHERE id = ?").run(seed.nodeId);
+      const file = (name: string, required = true): ResolvedStartupFile => ({
+        path: name, absolutePath: `/tmp/${name}`, ownerRoot: "/tmp", deliveryHint: "send_text", required,
+        appliesOn: ["fresh_start", "restore"],
+      });
+      // Model the adapter's required/optional handling: a failed optional file is swallowed and the
+      // adapter tries the next file. The orchestrator must still hold every later native input.
+      const deliverStartup: RuntimeAdapter["deliverStartup"] = vi.fn(async (files, _binding, send) => {
+        const result: StartupDeliveryResult = { delivered: 0, failed: [] };
+        for (const entry of files) {
+          try { await send!(`file:${entry.path}`); result.delivered++; }
+          catch (error) { if (entry.required) result.failed.push({ path: entry.path, error: String(error) }); }
+        }
+        return result;
+      });
+      const adapter = mockAdapter({ runtime: "omp-tui", prepareInput, deliverStartup,
+        launchHarness: vi.fn(async () => ({ ok: true })) });
+      const first = makeAction({ type: "send_text", value: "first action", phase: source === "after_files" ? "after_files" : "after_ready" });
+      const later = makeAction({ value: "/later action", phase: source === "after_ready" ? "after_ready" : "after_files", idempotent: false });
+      const input = makeInput(seed, {
+        adapter,
+        ...(source === "restore_preload" ? { isRestore: true, resumeToken: "/tmp/saved.jsonl", resumeType: "omp_session" } : {}),
+        resolvedStartupFiles: source === "post_launch_file" ? [file("optional.md", false), file("required.md")]
+          : source === "initial_identity" || source === "restore_preload" ? [file("role.md"), file("extra.md")] : [],
+        startupActions: [
+          ...(source === "initial_identity" ? [makeIdentityAction()] : source === "post_launch_file" ? [] : [first]),
+          later, makeAction({ value: "/last action" }),
+        ],
+      });
+      return { seed, input, adapter };
+    }
+
+    it.each(sources)("waits for the %s receipt before Enter and follows with later input only after it arrives", async source => {
+      const calls: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const waits: Array<ReturnType<typeof vi.fn>> = [];
+      const cancels: Array<ReturnType<typeof vi.fn>> = [];
+      const prepareInput = vi.fn((_session: string, _text: string): PreparedInput => {
+        calls.push("prepare");
+        const first = waits.length === 0;
+        const wait = vi.fn(async () => {
+          calls.push("receive");
+          if (first) {
+            await gate;
+            return "OMP normalized tabs or line endings in the staged text.";
+          }
+        });
+        const cancel = vi.fn();
+        waits.push(wait); cancels.push(cancel);
+        return Object.assign(wait, { cancel });
+      });
+      vi.mocked(tmux.sendText).mockImplementation(async () => { calls.push("paste"); return { ok: true }; });
+      vi.mocked(tmux.sendKeys).mockImplementation(async () => { calls.push("enter"); return { ok: true }; });
+      const { input } = ompStartup(source, prepareInput);
+      const pending = createOrchestrator({ readFile: file => `read:${file}` }).startNode(input);
+      await vi.waitFor(() => expect(waits[0]).toHaveBeenCalledOnce());
+      expect(calls).toEqual(["prepare", "paste", "receive"]);
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      release();
+      expect(await pending).toMatchObject({ ok: true, startupStatus: "ready", warnings: expect.arrayContaining([expect.stringContaining("normalized")]) });
+      expect(calls.slice(0, 4)).toEqual(["prepare", "paste", "receive", "enter"]);
+      expect(prepareInput.mock.calls).toEqual(vi.mocked(tmux.sendText).mock.calls);
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(prepareInput.mock.calls.length);
+      for (const cancel of cancels) expect(cancel).toHaveBeenCalledOnce();
+    });
+
+    it.each(sources)("leaves an uncertain %s visible for attention without submitting or replaying later work", async source => {
+      const cancel = vi.fn();
+      const receipt = Object.assign(vi.fn(async () => { throw new Error("native receipt timed out"); }), { cancel });
+      const { input, seed } = ompStartup(source, vi.fn(() => receipt));
+      const orchestrator = createOrchestrator({ readFile: file => `read:${file}` });
+      const result = await orchestrator.startNode(input);
+      expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      if (!result.ok) expect(result.errors.join(" ")).toContain("native receipt timed out");
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(orchestrator.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+      expect(sessionRegistry.getSessionsForRig(seed.rigId).find(session => session.id === seed.sessionId)?.startupStatus).toBe("attention_required");
+    });
+
+    it.each(["paste-result", "paste-throw", "enter-result", "enter-throw"] as const)("holds later actions after an uncertain %s failure", async failure => {
+      const cancel = vi.fn();
+      const receipt = Object.assign(vi.fn(async () => {}), { cancel });
+      if (failure === "paste-result") vi.mocked(tmux.sendText).mockResolvedValueOnce({ ok: false, code: "tmux_error", message: "partial paste" });
+      if (failure === "paste-throw") vi.mocked(tmux.sendText).mockRejectedValueOnce(new Error("partial paste"));
+      if (failure === "enter-result") vi.mocked(tmux.sendKeys).mockResolvedValueOnce({ ok: false, code: "tmux_error", message: "partial submit" });
+      if (failure === "enter-throw") vi.mocked(tmux.sendKeys).mockRejectedValueOnce(new Error("partial submit"));
+      const { input, seed } = ompStartup("after_files", vi.fn(() => receipt));
+      const orchestrator = createOrchestrator();
+      const result = await orchestrator.startNode(input);
+      expect(result).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(failure.startsWith("enter") ? 1 : 0);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(orchestrator.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
+    });
+
+    it("does not paste when the OMP adapter has no acknowledgement capability", async () => {
+      const { input } = ompStartup("after_ready");
+      expect(await createOrchestrator().startNode(input)).toMatchObject({ ok: false, startupStatus: "attention_required" });
+      expect(tmux.sendText).not.toHaveBeenCalled();
+      expect(tmux.sendKeys).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("settles the native held-message receipt before marking startup ready (acknowledged=%s)", async acknowledged => {
+      const cancel = vi.fn();
+      const received = Object.assign(vi.fn(async () => { if (!acknowledged) throw new Error("notice receipt timed out"); }), { cancel });
+      const prepareInput = vi.fn(() => received);
+      const { input, seed } = ompStartup("after_ready", prepareInput);
+      cancel.mockImplementation(() => sessionRegistry.getSessionsForRig(seed.rigId)[0]?.startupStatus);
+      input.startupActions = [];
+      db.exec(outboxEntriesSchema.sql); db.exec(seatDeliveryGuardSchema.sql);
+      const outbox = new OutboxHandler(db);
+      outbox.retain({ outboxId: "held-omp-startup", senderSession: "planner@test-rig", destinationSession: "r01-impl", body: "Do not replay this work" },
+        { nodeId: seed.nodeId, session: "r01-impl", occupant: null, pane: null });
+      const heldBefore = outbox.getById("held-omp-startup");
+      const result = await createOrchestrator().startNode(input);
+      expect(result).toMatchObject({ ok: true, startupStatus: "ready", warnings: expect.arrayContaining([expect.stringContaining("1 held message")]) });
+      expect(prepareInput).toHaveBeenCalledWith("r01-impl", expect.stringContaining("1 held message"));
+      expect(tmux.sendText).toHaveBeenCalledOnce();
+      expect(tmux.sendKeys).toHaveBeenCalledTimes(acknowledged ? 1 : 0);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(cancel).toHaveReturnedWith("pending");
+      if (!acknowledged) expect(result.warnings).toContainEqual(expect.stringContaining("Held-message notice submission unconfirmed: notice receipt timed out"));
+      expect(outbox.getById("held-omp-startup")).toEqual(heldBefore);
+    });
+
+    it.each([true, false])("treats an empty OMP plan as preserved context only during contained replay (preserve=%s)", async preserveStartupContext => {
+      const { input, adapter } = ompStartup("after_ready");
+      input.startupActions = [];
+      input.preserveStartupContext = preserveStartupContext;
+      if (preserveStartupContext) { input.isRestore = true; input.resumeToken = "/tmp/saved.jsonl"; input.resumeType = "omp_session"; }
+      expect(await createOrchestrator().startNode(input)).toMatchObject({ ok: true, startupStatus: "ready" });
+      expect(adapter.project).toHaveBeenCalledTimes(preserveStartupContext ? 0 : 1);
+    });
   });
 
   it("community contract: launch surfaces undelivered startup files without placing or pasting them", async () => {
@@ -1064,6 +1243,20 @@ describe("StartupOrchestrator", () => {
     expect(orch.canContinueStartup(seed.nodeId, seed.sessionId)).toBe(false);
   });
 
+  it.each([
+    ["alone", undefined],
+    ["beside this start's other notes", ["AGENTS.md is untracked"]],
+  ] as const)("keeps the launch notes of a launch kept for attention, such as rules not applied (%s)", async (_case, projected) => {
+    const seed = seedSession(); const orch = createOrchestrator();
+    const adapter = mockAdapter({
+      ...(projected ? { project: vi.fn(async () => ({ projected: ["core"], skipped: [], failed: [], warnings: [...projected] })) } : {}),
+      launchHarness: vi.fn(async () => ({ ok: false, recovery: "attention_required", error: "Hook review", warnings: ["the seat's recorded Claude rules were not applied to this relaunch"] })),
+    });
+    const result = await orch.startNode(makeInput(seed, { adapter }));
+    expect(result.startupStatus).toBe("attention_required");
+    expect(result.warnings).toEqual([...(projected ?? []), expect.stringMatching(/: the seat's recorded Claude rules were not applied to this relaunch$/)]);
+  });
+
   it("records a role binding before launch succeeds and preserves it on exact resume", async () => {
     const seed = seedSession();
     const orch = createOrchestrator();
@@ -1894,9 +2087,12 @@ describe("StartupOrchestrator", () => {
         launchResultRoot: () => nodePath.join(dir, "state", "launch-results"),
         tmux: { hasSession: async () => true, getPaneCommand: async () => "node", sendShellCommand: shell } });
       const delivery = vi.spyOn(adapter, "deliverStartup");
-      const files: ResolvedStartupFile[] = ["first", "second"].map(name => ({ path: `${name}.md`, absolutePath: `/${name}.md`,
-        ownerRoot: "/", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }));
-      const orchestrator = createOrchestrator({ readFile: path => path === "/first.md" ? "first role\n'quoted' $literal\n" : "second role" });
+      // second.txt has no explicit hint (auto resolves to send_text); empty.md reads empty and stays out of the folded input.
+      const files: ResolvedStartupFile[] = [["first.md", "send_text"], ["second.txt", "auto"], ["empty.md", "send_text"]].map(([name, deliveryHint]) => ({
+        path: name!, absolutePath: `/${name}`, ownerRoot: "/", deliveryHint: deliveryHint as ResolvedStartupFile["deliveryHint"],
+        required: true, appliesOn: ["fresh_start"] }));
+      const contents: Record<string, string> = { "/first.md": "first role\n'quoted' $literal\n", "/second.txt": "second role", "/empty.md": "" };
+      const orchestrator = createOrchestrator({ readFile: path => contents[path] ?? "" });
       const result = await orchestrator.startNode(makeInput(seed, { adapter, includeDurableObligations: true, resolvedStartupFiles: files,
           startupActions: [makeAction({ type: "startup_proof", value: "authenticated" }), makeIdentityAction(), makeAction({ value: "later action" })] }));
       expect(result.ok).toBe(!assisted && !uncertain);
@@ -1905,18 +2101,114 @@ describe("StartupOrchestrator", () => {
       const first = firstInput ? content : typed[0];
       expect(first).toContain("OpenRig-generated identity context");
       expect(first).toContain("first role\n'quoted' $literal\n");
+      // A launch-time first input carries every send_text file in order; other routes fold only the first.
+      if (firstInput) expect(first!.indexOf("first role")).toBeLessThan(first!.indexOf("second role"));
+      expect(first!.includes("second role")).toBe(firstInput);
       expect(first).toContain("read durable obligations with rig queue list");
       expect(first).toContain("startup orientation challenge");
       expect(typed).toHaveLength(uncertain ? 0 : firstInput ? 1 : 2);
       if (!uncertain) {
         expect(typed.at(-1)).toBe("later action");
-        expect(delivery.mock.calls.flatMap(([files]) => files.map(file => file.path))).toEqual(["second.md"]);
+        expect(delivery.mock.calls.flatMap(([files]) => files.map(file => file.path))).toEqual(firstInput ? ["empty.md"] : ["second.txt", "empty.md"]);
       }
       const records = db.prepare("SELECT payload FROM events WHERE node_id=? AND type='node.startup_first_input_passed'").all(seed.nodeId) as { payload: string }[];
       expect(records).toHaveLength(firstInput ? 1 : 0);
       if (firstInput) expect(JSON.parse(records[0]!.payload)).toMatchObject({ path, submission: "unconfirmed" });
       else expect(path).toBeUndefined();
     } finally { nodeFs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  // #3562: the launch-time first input folds every send_text file, so it stops at a size budget an argument-based launcher
+  // can take (Linux refuses one exec argument of 128 KiB). A file that doesn't fit is left out whole, with the files after it.
+  describe("a community harness's launch-time first input stays within its size budget", () => {
+    type Composed = { prompt: string; remainingFiles: ResolvedStartupFile[]; overBudget?: ResolvedStartupFile[] };
+    const bytes = (text: string) => Buffer.byteLength(text, "utf8");
+    const BUDGET = 100 * 1024;
+    const compose = (files: [string, string][], opts: { challenge?: string; foldAll?: boolean } = {}): Composed => {
+      const contents = Object.fromEntries(files.map(([name, text]) => [`/${name}`, text]));
+      const orchestrator = createOrchestrator({ readFile: (path: string) => contents[path] ?? "" });
+      const resolved: ResolvedStartupFile[] = files.map(([name]) => ({ path: name, absolutePath: `/${name}`, ownerRoot: "/",
+        deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }));
+      return (orchestrator as never as { composeInitialSessionPrompt: (...args: unknown[]) => Composed }).composeInitialSessionPrompt(
+        { binding: { tmuxSession: "dev-impl@my-rig" }, isRestore: false }, makeIdentityAction(), resolved,
+        opts.challenge ?? "startup orientation challenge", true, { foldAllSendText: opts.foldAll ?? true });
+    };
+    // Everything in the input but one file's own text: the identity block, its blank line, the obligations and challenge.
+    const room = (challenge?: string) => BUDGET - (bytes(compose([["probe.md", "x"]], { challenge }).prompt) - 1);
+
+    it("is 100 KiB of UTF-8", () => {
+      expect(COMMUNITY_FIRST_INPUT_BUDGET_BYTES).toBe(BUDGET);
+    });
+
+    it("folds a file that brings the input to exactly the budget, and leaves one a byte larger out whole, with the files after it", () => {
+      const exact = compose([["a.md", "a".repeat(room())], ["b.md", "b"]]);
+      expect(bytes(exact.prompt)).toBe(BUDGET);
+      expect(exact.prompt).toContain("a".repeat(room()));
+      expect(exact.remainingFiles.map(file => file.path)).toEqual(["b.md"]);
+      expect(exact.overBudget?.map(file => file.path)).toEqual(["b.md"]);
+
+      const over = compose([["a.md", "a".repeat(room() + 1)], ["b.md", "b"]]);
+      expect(over.prompt).not.toContain("aaaa");
+      expect(over.prompt).toContain("OpenRig-generated identity context");
+      expect(over.remainingFiles.map(file => file.path)).toEqual(["a.md", "b.md"]);
+      expect(over.overBudget?.map(file => file.path)).toEqual(["a.md", "b.md"]);
+      expect(bytes(over.prompt)).toBeLessThanOrEqual(BUDGET);
+    });
+
+    it("counts UTF-8 bytes, not characters", () => {
+      const text = "é".repeat(Math.floor(room() / 2)) + (room() % 2 ? "a" : "");
+      expect(bytes(text)).toBe(room());
+      expect(compose([["u.md", text]]).overBudget).toBeUndefined();
+      expect(compose([["u.md", `${text}é`]]).overBudget?.map(file => file.path)).toEqual(["u.md"]);
+      expect(`${text}é`.length).toBeLessThan(BUDGET);
+    });
+
+    it("counts the obligations and the challenge that follow the files", () => {
+      const file: [string, string] = ["a.md", "a".repeat(room())];
+      expect(compose([file]).overBudget).toBeUndefined();
+      expect(compose([file], { challenge: "startup orientation challenge, one byte longer" }).overBudget?.map(f => f.path)).toEqual(["a.md"]);
+    });
+
+    it("leaves the typed first-file route unchanged: it has no argument to fit", () => {
+      const typed = compose([["big.md", "a".repeat(BUDGET + 1)], ["b.md", "b"]], { foldAll: false });
+      expect(typed.prompt).toContain("a".repeat(BUDGET + 1));
+      expect(typed.overBudget).toBeUndefined();
+      expect(typed.remainingFiles.map(file => file.path)).toEqual(["b.md"]);
+    });
+
+    it("at launch, folds files in order until one doesn't fit, warns which didn't, and hands those to the not-delivered path", async () => {
+      const dir = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "first-input-budget-"));
+      try {
+        nodeFs.writeFileSync(nodePath.join(dir, "synth.yaml"),
+          "format: 1\nname: synth\ncommand: synth\nmaintainer: Example\nnames_conversation: true\nfirst_input: true\nstartup_assisted: false\n");
+        const seed = seedSession();
+        db.prepare("UPDATE nodes SET runtime='synth' WHERE id=?").run(seed.nodeId);
+        let content: string | undefined;
+        const shell = vi.fn(async (_session: string, command: string, beforeInput?: () => void) => {
+          beforeInput?.();
+          const path = /OPENRIG_FIRST_INPUT='([^']+)'/.exec(command)?.[1];
+          if (path) content = nodeFs.readFileSync(path, "utf8");
+          return { ok: true as const };
+        });
+        const adapter = new CommunityHarnessRuntimeAdapter("synth", { presetsDir: () => dir,
+          launchResultRoot: () => nodePath.join(dir, "state", "launch-results"),
+          tmux: { hasSession: async () => true, getPaneCommand: async () => "node", sendShellCommand: shell } });
+        const delivery = vi.spyOn(adapter, "deliverStartup");
+        const texts: Record<string, string> = { "/one.md": "1".repeat(60 * 1024), "/two.md": "2".repeat(60 * 1024), "/three.md": "three" };
+        const files: ResolvedStartupFile[] = ["one.md", "two.md", "three.md"].map(name => ({ path: name, absolutePath: `/${name}`,
+          ownerRoot: "/", deliveryHint: "send_text", required: true, appliesOn: ["fresh_start"] }));
+        const orchestrator = createOrchestrator({ readFile: path => texts[path] ?? "" });
+        const result = await orchestrator.startNode(makeInput(seed, { adapter, includeDurableObligations: true, resolvedStartupFiles: files,
+          startupActions: [makeAction({ type: "startup_proof", value: "authenticated" }), makeIdentityAction()] }));
+        expect(result.ok).toBe(true);
+        expect(content).toContain(texts["/one.md"]);
+        expect(content).not.toContain("22222");
+        expect(content).not.toContain("three");
+        expect(bytes(content!)).toBeLessThanOrEqual(BUDGET);
+        expect(delivery.mock.calls.flatMap(([left]) => left.map(file => file.path))).toEqual(["two.md", "three.md"]);
+        expect((result.warnings ?? []).join(" ")).toContain("two.md, three.md didn't fit");
+      } finally { nodeFs.rmSync(dir, { recursive: true, force: true }); }
+    });
   });
 
   it.each([
@@ -2624,7 +2916,9 @@ describe("StartupOrchestrator", () => {
     }
   });
 
-  it.each(["available", "error", "timeout"] as const)("persists the real Claude launch probe on startup_failed with geometry=%s (#1480)", async geometry => {
+  // A resume whose conversation came back to Claude's login refusal waits for its person to sign in: attention_required with
+  // the sign-in step, never "Harness launch failed", and the real probe still persisted.
+  it.each(["available", "error", "timeout"] as const)("persists the real Claude launch probe on startup_failed with geometry=%s (#1480), the resume waiting for sign-in", async geometry => {
     const missingGeometry = geometry !== "available";
     const seed = seedSession();
     const content = "❯ fixture-private-startup-prompt\n● Login expired · Please run /login\n\n❯";
@@ -2649,9 +2943,11 @@ describe("StartupOrchestrator", () => {
       status: "failed", code: "login_required", loginRefusal: { message: "Login expired · Please run /login", row: "response" },
       capture: { lines: 4, bytes: Buffer.byteLength(content), sha256: createHash("sha256").update(content).digest("hex"), columns: missingGeometry ? null : 100, rows: missingGeometry ? null : 30 },
     };
-    expect(result).toMatchObject({ ok: false, startupStatus: "failed",
-      errors: ["Harness launch failed: Claude resume failed: timed out waiting for Claude to become active"], probe });
-    expect(sessionRegistry.getSessionsForRig(seed.rigId).find(s => s.id === seed.sessionId)?.startupStatus).toBe("failed");
+    expect(result).toMatchObject({ ok: false, startupStatus: "attention_required", evidence: "● Login expired · Please run /login",
+      errors: ["Harness launch requires attention: The resumed Claude conversation's latest reply is Claude's login refusal "
+        + "(\"Login expired · Please run /login\"). If this seat isn't signed in, open its terminal and run /login there. The conversation "
+        + "was kept, and nothing was typed into it."], probe });
+    expect(sessionRegistry.getSessionsForRig(seed.rigId).find(s => s.id === seed.sessionId)?.startupStatus).toBe("attention_required");
     const events = db.prepare("SELECT payload FROM events WHERE type = 'node.startup_failed'").all() as { payload: string }[];
     expect(events).toHaveLength(1);
     expect(JSON.parse(events[0]!.payload)).toMatchObject({ rigId: seed.rigId, nodeId: seed.nodeId, sessionId: seed.sessionId,
@@ -3003,6 +3299,27 @@ describe("StartupOrchestrator", () => {
     }
   });
 
+  for (const unread of [true, false]) {
+    it(`#4347: a readiness timeout ${unread ? "whose launch script is still present says its run is unconfirmed, with the pane's last lines" : "whose launch script is gone says only the timeout"}`, async () => {
+      // A readiness reason that ends a sentence, as real ones do: the diagnosis follows without a doubled period.
+      const reason = "Waiting to confirm the new Claude process in this pane.";
+      const screen = "Update now? [Y/n] /\nbash: bin/sh: No such file or directory\nready$ \n";
+      const seed = seedSession();
+      const stagedLaunchUnread = vi.fn(() => unread);
+      const orch = createOrchestrator({ tmux: mockTmux({ stagedLaunchUnread, capturePaneContent: vi.fn(async () => screen) } as Partial<TmuxAdapter>) });
+      const adapter = mockAdapter({ checkReady: vi.fn(async () => ({ ready: false, reason })) });
+      const result = await orch.startNode(makeInput(seed, { adapter, readinessTimeoutMs: 100 }));
+      expect(result.ok).toBe(false);
+      const session = (stagedLaunchUnread.mock.calls[0] as unknown[] | undefined)?.[0];
+      expect(typeof session).toBe("string");
+      const timeout = `Readiness timeout after 0.1s — harness did not become interactive: ${reason}`;
+      if (!result.ok) expect(result.errors).toEqual([unread
+        ? `${timeout} OpenRig typed its launch line, and its launch script is still present, so OpenRig hasn't confirmed the pane's shell ran it. The shell's startup may still be running or may have taken the typed line as input, or the script may have run and failed to remove itself. `
+          + `The pane's last lines: "Update now? [Y/n] /" / "bash: bin/sh: No such file or directory" / "ready$". Look at the pane with rig capture ${String(session)}.`
+        : timeout]);
+    });
+  }
+
   it("readiness blocker fails immediately with the blocker reason instead of a timeout", async () => {
     const seed = seedSession();
     const adapter = mockAdapter({
@@ -3147,5 +3464,247 @@ describe("StartupOrchestrator", () => {
       expect(adapter.deliverStartup).not.toHaveBeenCalled();
       expect(adapter.launchHarness).not.toHaveBeenCalled();
     });
+  });
+});
+
+// #3766: a fresh launch of a seat whose launch fence applies (it was restarted in place, same occupant) publishes the
+// pane's one foreground Claude as the fence's process; the launch path is the only producer of that evidence.
+describe("StartupOrchestrator, a fresh Claude launch of a fenced seat (#3766)", () => {
+  const OLD = { pid: 300, startedAt: "Tue Dec  1 02:00:00 2026" };
+  const FRESH = "Tue Dec  1 03:00:00 2026";
+  let db: Database.Database;
+  let sessions: SessionRegistry;
+  afterEach(() => { db.close(); });
+
+  async function launchFresh(opts: { fenced: boolean; rows: () => Array<Record<string, unknown>> }) {
+    db = createFullTestDb();
+    sessions = new SessionRegistry(db);
+    const rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("test-rig").id, "impl", { runtime: "claude-code" });
+    const session = sessions.registerSession(node.id, "r01-impl");
+    sessions.updateStatus(session.id, "running");
+    if (opts.fenced) {
+      // As an in-place restart leaves it: fenced for this occupant, required for the restart's replacement.
+      sessions.enterLaunchFence(node.id, sessions.currentOccupantTenure(node.id)?.generationUuid ?? null);
+      sessions.recordFreshLaunchProcess(session.id, OLD);
+      expect(sessions.launchFence(node.id)).toMatchObject({ state: "required", process: OLD });
+    }
+    const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
+      readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
+      sleep: async () => {}, listProcesses: async () => opts.rows() as never });
+    const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
+      adapter: mockAdapter(), plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false });
+    expect(result.ok).toBe(true);
+    const row = db.prepare("SELECT resume_launch_token, resume_launch_process FROM sessions WHERE id = ?").get(session.id) as Record<string, string | null>;
+    return { fence: sessions.launchFence(node.id), row };
+  }
+  // The pane (pid 4242) runs the fresh Claude directly, in the foreground.
+  const freshClaude = () => [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: "claude", command: "/opt/bin/claude", startedAt: FRESH }];
+
+  it("one foreground Claude: the fence is required for it, with no token", async () => {
+    const { fence, row } = await launchFresh({ fenced: true, rows: freshClaude });
+    expect(fence).toMatchObject({ state: "required", process: { pid: 4242, startedAt: FRESH } });
+    expect(JSON.parse(row.resume_launch_process!)).toEqual({ pid: 4242, startedAt: FRESH });
+    expect(row.resume_launch_token).toBeNull();
+  });
+
+  it("a launch whose Claude can't be observed leaves the fence pending", async () => {
+    const { fence } = await launchFresh({ fenced: true, rows: () => [] });
+    expect(fence).toMatchObject({ state: "pending", process: null });
+  });
+
+  it("an unfenced seat records nothing", async () => {
+    const { fence, row } = await launchFresh({ fenced: false, rows: freshClaude });
+    expect(fence).toBeNull();
+    expect(row.resume_launch_process).toBeNull();
+  });
+});
+
+// #3766 slice 03: every Claude launch (classic, managed, restore and fork all come through startNode) records what it
+// started: the launched process, the installation's launcher, the file it selected and that file's version then.
+describe("StartupOrchestrator, a Claude launch's record (#3766)", () => {
+  // ps start times: one after the files these tests write, one before them.
+  const STARTED = "Fri Jan  1 00:00:00 2100";
+  const BEFORE_FILES = "Tue Dec  1 00:00:00 2026";
+  let db: Database.Database;
+  let root: string;
+  afterEach(() => { db.close(); nodeFs.rmSync(root, { recursive: true, force: true }); });
+
+  async function launch(opts: { rows: Array<Record<string, unknown>>; argv?: string[]; env?: Record<string, string>;
+    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
+    version?: string | null; resumeToken?: string; launchedProcess?: { pid: number; startedAt: string };
+    /** Runs while `--version` reads its file: an update landing then. */
+    duringRead?: (file: string) => void }) {
+    db = createFullTestDb();
+    const sessions = new SessionRegistry(db);
+    const rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("test-rig").id, "impl", { runtime: "claude-code" });
+    const session = sessions.registerSession(node.id, "r01-impl");
+    sessions.updateStatus(session.id, "running");
+    const versionsRead: string[] = [];
+    const orchestrator = new StartupOrchestrator({ db, sessionRegistry: sessions, eventBus: new EventBus(db), tmuxAdapter: mockTmux(),
+      readinessSettings: { resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }) } as unknown as Pick<SettingsStore, "resolveOne">,
+      sleep: async () => {}, listProcesses: async () => opts.rows as never,
+      claudeLaunchIo: { readLaunch: async () => (opts.argv ? { argv: opts.argv, env: opts.env ?? {} } : null),
+        readVersion: async (file) => { versionsRead.push(file); opts.duringRead?.(file); return opts.version === undefined ? "2.1.301" : opts.version; } } });
+    const adapter = mockAdapter({ launchHarness: vi.fn(async (_binding, o) => ({ ok: true as const,
+      ...(o.resumeToken ? { resumeToken: o.resumeToken, resumeType: "claude_id" } : {}),
+      ...(opts.launchedExecutable ? { launchedExecutable: opts.launchedExecutable } : {}),
+      ...(opts.launchedProcess ? { launchedProcess: opts.launchedProcess } : {}) })) });
+    const result = await orchestrator.startNode({ rigId: node.rigId, nodeId: node.id, sessionId: session.id, binding: makeBinding(),
+      adapter, plan: emptyPlan(), resolvedStartupFiles: [], startupActions: [], isRestore: false, ...(opts.resumeToken ? { resumeToken: opts.resumeToken } : {}) });
+    expect(result.ok).toBe(true);
+    return { record: sessions.claudeLaunch(session.id), versionsRead };
+  }
+  /** The pane's Claude; a native one's OS name is its version file's. It started after the test's files were written,
+   *  unless `startedAt` says otherwise. */
+  const paneClaude = (command: string, executablePath?: string, startedAt = STARTED) =>
+    [{ pid: 4242, ppid: 1, pgid: 4242, tpgid: 4242, executableName: nodePath.basename(command.split(" ")[0]!), command, startedAt,
+      ...(executablePath ? { executablePath } : {}) }];
+  /** A native installation: version files and the stable launcher symlinked to one of them. */
+  function native(selected: "2.1.300" | "2.1.301") {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const v = (name: string) => { const at = nodePath.join(root, "versions", name); nodeFs.mkdirSync(nodePath.dirname(at), { recursive: true });
+      nodeFs.writeFileSync(at, "\x7fELF", { mode: 0o755 }); return at; };
+    const V300 = v("2.1.300"), V301 = v("2.1.301");
+    nodeFs.mkdirSync(nodePath.join(root, "bin"));
+    const stable = nodePath.join(root, "bin", "claude");
+    nodeFs.symlinkSync(selected === "2.1.300" ? V300 : V301, stable);
+    return { V300, V301, stable, PATH: `${nodePath.join(root, "bin")}:/usr/bin` };
+  }
+
+  it("classic (a bare `claude` its pane's shell ran): the launcher on the process's own PATH, the file it selects, its version", async () => {
+    const n = native("2.1.301");
+    const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V301), argv: ["claude"], env: { PATH: n.PATH } });
+    expect(record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable, launcherHow: "the launch typed `claude`, looked up on its own PATH",
+      executable: n.V301, version: "2.1.301", by: "startup" });
+    expect(versionsRead).toEqual([n.V301]);
+  });
+
+  it("classic, through a wrapper on its PATH that execs a pinned Claude: the wrapper is the launcher; the version is the running file's", async () => {
+    const n = native("2.1.301");
+    const pinned = nodePath.join(root, "pinned-2.1.300", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(pinned));
+    nodeFs.writeFileSync(pinned, "\x7fELF", { mode: 0o755 });
+    const wrapper = nodePath.join(root, "wrap", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(wrapper));
+    nodeFs.writeFileSync(wrapper, `#!/bin/sh\nexec ${pinned} "$@"\n`, { mode: 0o755 });
+    const { record, versionsRead } = await launch({ rows: paneClaude(pinned, pinned), argv: [pinned], env: { PATH: `${nodePath.dirname(wrapper)}:${n.PATH}` }, version: "2.1.300" });
+    expect(record).toMatchObject({ launcher: wrapper, executable: wrapper, version: "2.1.300", launcherHow: "the launch typed `claude`, looked up on its own PATH" });
+    expect(versionsRead).toEqual([pinned]);
+  });
+
+  it("managed (and a resume): the launch's own launcher and the file it ran", async () => {
+    const n = native("2.1.300");
+    const { record } = await launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t", version: "2.1.300",
+      launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } });
+    expect(record).toMatchObject({ launcher: n.stable, executable: n.V300, version: "2.1.300", launcherHow: expect.stringContaining("on its PATH") });
+  });
+
+  // dev-review's slice 03 must-fix: only the file Claude runs is known, so no launcher is recorded (a restart then reports
+  // the launcher unknown rather than comparing a version file with itself).
+  it("its environment unreadable (no PATH lookup): no launcher, only the file it runs and that file's version", async () => {
+    const n = native("2.1.300");
+    const { record } = await launch({ rows: paneClaude("claude", n.V300), version: "2.1.300" });
+    expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("not a launcher"), executable: n.V300, version: "2.1.300" });
+  });
+
+  // dev-review2's slice 03 must-fix: a kept pane's relaunch names the running Claude's resolved file; that is never the
+  // installation's launcher, version file or not. A launcher carried forward with it is recorded, as reconstructed.
+  it("a kept pane's relaunch: its resolved file is no launcher; a launcher carried forward is recorded as given", async () => {
+    const n = native("2.1.300");
+    const exe = nodePath.join(root, "lib", "claude-code", "bin", "claude.exe");
+    nodeFs.mkdirSync(nodePath.dirname(exe), { recursive: true });
+    nodeFs.writeFileSync(exe, "\x7fELF", { mode: 0o755 });
+    expect((await launch({ rows: paneClaude("claude", exe), version: "2.1.333", launchedExecutable: { path: exe, isScript: false } })).record)
+      .toMatchObject({ launcher: null, launcherHow: expect.stringContaining("named only the file it runs"), executable: exe, version: "2.1.333" });
+    db.close();
+    expect((await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false,
+      launcher: n.stable, launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true } })).record)
+      .toMatchObject({ launcher: n.stable, launcherHow: "reconstructed when the pane was kept", launcherReconstructed: true, executable: n.V300, version: "2.1.300" });
+  });
+
+  // The re-checks' shared must: "file, not launcher" by structure, where a path is named. A Homebrew cask's resolved file
+  // is named `claude`, not a version: a classic launch whose PATH has no `claude` and whose command line names that file
+  // records no launcher. A plain `claude` its PATH lookup finds is the launcher, though it is the file it runs: its updater
+  // replaces it in place.
+  it("Homebrew's cask file named on the command line is no launcher; a plain `claude` found on its PATH is one", async () => {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const cask = nodePath.join(root, "Caskroom", "claude-code", "2.1.300", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(cask), { recursive: true });
+    nodeFs.writeFileSync(cask, "\x7fELF", { mode: 0o755 });
+    expect((await launch({ rows: paneClaude(cask, cask), argv: [cask], env: { PATH: "/nonexistent" }, version: "2.1.300" })).record)
+      .toMatchObject({ launcher: null, launcherHow: expect.stringContaining("only the file it runs"), executable: cask, version: "2.1.300" });
+    db.close();
+    const onPath = nodePath.join(root, "bin", "claude");
+    nodeFs.mkdirSync(nodePath.dirname(onPath));
+    nodeFs.writeFileSync(onPath, "\x7fELF", { mode: 0o755 });
+    expect((await launch({ rows: paneClaude("claude", onPath), argv: ["claude"], env: { PATH: nodePath.dirname(onPath) }, version: "2.1.300" })).record)
+      .toMatchObject({ launcher: onPath, executable: onPath, version: "2.1.300" });
+  });
+
+  // dev-review2's re-check gap C: a resume's record is the process its readiness pinned, seen once more; another process
+  // in the pane by the time of the record (or the same pid started again) records nothing.
+  it("a resume records only the process its readiness pinned", async () => {
+    const n = native("2.1.300");
+    const resume = (launchedProcess: { pid: number; startedAt: string }) => launch({ rows: paneClaude(`${n.V300} --resume t`, n.V300), resumeToken: "t",
+      version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable }, launchedProcess });
+    expect((await resume({ pid: 4242, startedAt: STARTED })).record).toMatchObject({ pid: 4242, startedAt: STARTED, launcher: n.stable });
+    db.close();
+    expect((await resume({ pid: 4243, startedAt: STARTED })).record).toBeNull();
+    db.close();
+    expect((await resume({ pid: 4242, startedAt: BEFORE_FILES })).record).toBeNull();
+  });
+
+  it("a launch that named only a version-specific file records no launcher", async () => {
+    const n = native("2.1.300");
+    const { record } = await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false } });
+    expect(record).toMatchObject({ launcher: null, launcherHow: expect.stringContaining("named only the file it runs"), executable: n.V300, version: "2.1.300" });
+    db.close();
+    // A backstop: a version file given as the launcher is no launcher either.
+    expect((await launch({ rows: paneClaude(n.V300, n.V300), version: "2.1.300", launchedExecutable: { path: n.V300, isScript: false, launcher: n.V300 } })).record)
+      .toMatchObject({ launcher: null, executable: n.V300 });
+  });
+
+  // dev-review's slice 03 should-fix: the version is the running process's only for the file it runs, unchanged since it
+  // started; an update landing between the launch and the record would otherwise be recorded as the running version.
+  it("its launcher repointed by the time of the record: the new file isn't the one it runs, so no version is recorded", async () => {
+    const n = native("2.1.301");
+    const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V300), argv: ["claude"], env: { PATH: n.PATH } });
+    expect(record).toMatchObject({ launcher: n.stable, executable: n.V301, version: null, versionNote: expect.stringContaining(`the process runs ${n.V300}`) });
+    expect(versionsRead).toEqual([]);
+  });
+
+  it("npm: the script its runtime runs, credited only when unchanged since the process started", async () => {
+    root = nodeFs.realpathSync(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "openrig-claude-launch-")));
+    const cli = nodePath.join(root, "lib", "node_modules", "@anthropic-ai", "claude-code", "cli.js");
+    nodeFs.mkdirSync(nodePath.dirname(cli), { recursive: true });
+    nodeFs.writeFileSync(cli, "#!/usr/bin/env node\n", { mode: 0o755 });
+    // Claude Code under node titles itself `claude`; the OS's file for it is node's.
+    const rows = (startedAt: string) => paneClaude("claude --resume t", "/usr/local/bin/node", startedAt);
+    const launched = { path: cli, isScript: true, launcher: nodePath.join(root, "bin", "claude") };
+    expect((await launch({ rows: rows(STARTED), launchedExecutable: launched })).record).toMatchObject({ executable: cli, version: "2.1.301" });
+    db.close();
+    // Replaced in place after the process started: the file's version now isn't the running one's.
+    expect((await launch({ rows: rows(BEFORE_FILES), launchedExecutable: launched })).record)
+      .toMatchObject({ executable: cli, version: null, versionNote: expect.stringContaining("changed after the process started") });
+  });
+
+  // dev-review's round-2 should-fix: the file is checked across the read too, as the restart's replacement is, since this
+  // record's version is the restart's version before.
+  it("its file replaced while its --version is read: that version isn't credited", async () => {
+    const n = native("2.1.301");
+    const replace = (file: string) => { const next = `${file}.new`; nodeFs.writeFileSync(next, "\x7fELF-new", { mode: 0o755 }); nodeFs.renameSync(next, file); };
+    const { record, versionsRead } = await launch({ rows: paneClaude("claude", n.V301), argv: ["claude"], env: { PATH: n.PATH }, duringRead: replace });
+    expect(versionsRead).toEqual([n.V301]);
+    expect(record).toMatchObject({ executable: n.V301, version: null, versionNote: expect.stringContaining("changed while its --version was read") });
+  });
+
+  it("an unreadable version is recorded as unknown; an unobserved launch records nothing", async () => {
+    const n = native("2.1.300");
+    expect((await launch({ rows: paneClaude(n.stable, n.V300), version: null, launchedExecutable: { path: n.V300, isScript: false, launcher: n.stable } })).record)
+      .toMatchObject({ launcher: n.stable, version: null });
+    db.close();
+    expect((await launch({ rows: [] })).record).toBeNull();
   });
 });

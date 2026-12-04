@@ -91,7 +91,7 @@ function createDaemonServer(
     port: 0,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
     listen: () => new Promise<number>((resolve) => {
-      server.listen(0, () => {
+      server.listen(0, "127.0.0.1", () => {
         const addr = server.address();
         const port = typeof addr === "object" && addr ? addr.port : 0;
         resolve(port);
@@ -588,7 +588,7 @@ describe("rig status", () => {
         port: 0,
         close: () => new Promise<void>((r) => server.close(() => r())),
         listen: () => new Promise<number>((r) => {
-          server.listen(0, () => {
+          server.listen(0, "127.0.0.1", () => {
             const addr = server.address();
             r(typeof addr === "object" && addr ? addr.port : 0);
           });
@@ -655,10 +655,29 @@ describe("rig status --json", () => {
     it("prints one JSON object with daemon, kernel, rigs and cmux", async () => {
       const out = await run(runningDeps(port), ["--json"]);
       const parsed = JSON.parse(out);
-      expect(parsed.daemon).toEqual({ state: "running", reachable: true, pid: 123, port, healthy: true });
+      expect(parsed.daemon).toEqual({ state: "running", reachable: true, pid: 123, port, healthy: true, bearerChecks: { operator: "unknown", terminal: "unknown" } });
       expect(parsed.rigs).toEqual(rigs);
       expect(parsed.cmux).toEqual({ available: true });
       expect(parsed.kernel).toEqual({ state: "ready", lastBootFailure: null });
+    });
+
+    it("gives the bearer checks the daemon's record holds once /healthz names its PID (#4181)", async () => {
+      const deps = runningDeps(port);
+      const state = { ...runningState(port), bearerChecks: { operator: "configured", terminal: "absent" } };
+      deps.lifecycleDeps.readFile = vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(state) : null));
+      deps.lifecycleDeps.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ pid: 123 }) }));
+      const parsed = JSON.parse(await run(deps, ["--json"]));
+      expect(parsed.daemon).toEqual({ state: "running", reachable: true, pid: 123, port, healthy: true,
+        bearerChecks: { operator: "configured", terminal: "absent" } });
+    });
+
+    it("gives an empty operator token as empty, not configured (#4181)", async () => {
+      const deps = runningDeps(port);
+      const state = { ...runningState(port), bearerChecks: { operator: "empty", terminal: "absent" } };
+      deps.lifecycleDeps.readFile = vi.fn((p: string) => (p === STATE_FILE ? JSON.stringify(state) : null));
+      deps.lifecycleDeps.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ pid: 123 }) }));
+      const parsed = JSON.parse(await run(deps, ["--json"]));
+      expect(parsed.daemon.bearerChecks).toEqual({ operator: "empty", terminal: "absent" });
     });
 
     it("leaves the text output without --json unchanged", async () => {
@@ -733,6 +752,7 @@ describe("rig status --json", () => {
         state: "unverified",
         reachable: null,
         message: "Daemon did not respond — it may be busy or stopped (state not confirmed).",
+        bearerChecks: { operator: "unknown", terminal: "unknown" },
       });
     });
 
@@ -752,6 +772,7 @@ describe("rig status --json", () => {
         message: "Daemon did not respond — it may be busy or stopped (state not confirmed).",
         probeErrorCode: "ECONNREFUSED",
         siblingHint: { resolvedHome: "/home/x/.openrig", siblingHome: "/home/x/.openrig-new" },
+        bearerChecks: { operator: "unknown", terminal: "unknown" },
       });
     });
 
@@ -773,6 +794,7 @@ describe("rig status --json", () => {
         healthy: false,
         reason: "event-loop-starved",
         eventLoop,
+        bearerChecks: { operator: "unknown", terminal: "unknown" },
       });
     });
 
@@ -786,7 +808,7 @@ describe("rig status --json", () => {
         }),
         clientFactory: noClient(),
       });
-      expect(parsed.daemon).toEqual({ state: "running", reachable: null, pid: 123, port: 7433, healthy: false, reason: "unresponsive" });
+      expect(parsed.daemon).toEqual({ state: "running", reachable: null, pid: 123, port: 7433, healthy: false, reason: "unresponsive", bearerChecks: { operator: "unknown", terminal: "unknown" } });
     });
   });
 
@@ -797,7 +819,7 @@ describe("rig status --json", () => {
       if (url.pathname === "/healthz") { res.writeHead(200, { "Content-Type": "application/json" }); res.end("{}"); return; }
       res.writeHead(404); res.end();
     });
-    const port = await new Promise<number>((r) => server.listen(0, () => r((server.address() as { port: number }).port)));
+    const port = await new Promise<number>((r) => server.listen(0, "127.0.0.1", () => r((server.address() as { port: number }).port)));
     try {
       process.exitCode = undefined;
       const parsed = JSON.parse(await run(runningDeps(port), ["--json"]));

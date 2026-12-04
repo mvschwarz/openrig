@@ -187,6 +187,7 @@ describe("default client endpoint selection", () => {
     await new Promise<void>((resolve, reject) => stopped.close(e => e ? reject(e) : resolve()));
     vi.stubEnv("OPENRIG_HOME", home);
     vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
+    vi.stubEnv("OPENRIG_TRANSPORT_RETRY_CAP_MS", "2");
     const staleClient = new DaemonClient();
     const count = received.length;
     const results = await Promise.allSettled([staleClient.get("/api/proof"), staleClient.post("/api/proof/judge", { fixture: "stale" })]);

@@ -12,6 +12,25 @@ describe("aliasModelPinAdvisory — names the canonical id for an alias pin", ()
     expect(adv).toContain('"claude-fable-5-1"'); // the canonical id
   });
 
+  it.each([
+    ["opus", "claude-opus-5-5"],
+    ["best", "claude-opus-5-5"],
+    ["sonnet", "claude-sonnet-5-5"],
+    ["haiku", "claude-haiku-5-5"],
+  ])("names the canonical id for the %s alias (#4000)", (alias, canonical) => {
+    expect(aliasModelPinAdvisory(alias, "x")).toContain(`"${canonical}"`);
+    expect(aliasModelPinAdvisory(canonical, "x")).toBeNull();
+  });
+
+  it.each(["default", "default[1m]", "opusplan", " OpusPlan[1M] "])("says %s has no fixed model id, without naming one", (pin) => {
+    const adv = aliasModelPinAdvisory(pin, "pods.dev.members.driver");
+    expect(adv).toContain("pods.dev.members.driver");
+    expect(adv).toContain("no fixed model id");
+    // The advisory isn't given the runtime, and other runtimes compare these pins literally.
+    expect(adv).toContain("On a Claude Code seat the divergence check reads unknown; pin a full model id to have it checked there.");
+    expect(adv).not.toMatch(/claude-[a-z]+-\d/);
+  });
+
   it("case/whitespace-insensitive on the alias", () => {
     expect(aliasModelPinAdvisory("  Fable ", "x")).toContain('"claude-fable-5-1"');
   });

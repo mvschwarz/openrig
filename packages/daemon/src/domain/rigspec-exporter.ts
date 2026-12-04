@@ -21,14 +21,14 @@ function memberLocalId(logicalId: string): string {
   return logicalId.includes(".") ? logicalId.split(".").slice(1).join(".") : logicalId;
 }
 
-/** A node's restore policy: its latest session's (by creation, then id), else the node's own. */
+/** The node's declaration, else its latest session's policy (by creation, then id). */
 function restorePolicyOf(sessions: ReadonlyArray<{ nodeId: string; createdAt: string; id: string; restorePolicy?: string | null }>,
   node: { id: string; restorePolicy?: string | null }): string | undefined {
   const nodeSessions = sessions
     .filter((s) => s.nodeId === node.id)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
   const latest = nodeSessions.length > 0 ? nodeSessions[nodeSessions.length - 1]! : null;
-  return latest?.restorePolicy ?? node.restorePolicy ?? undefined;
+  return node.restorePolicy ?? latest?.restorePolicy ?? undefined;
 }
 
 interface RigSpecExporterDeps {
@@ -110,6 +110,16 @@ export class RigSpecExporter {
     }).map((node) => node.logicalId).sort();
   }
 
+  /** Per-seat changes to shared startup layers are not expressible in a rig export. */
+  seatStartupTextNotCarried(rigId: string): string[] {
+    const rig = this.exportableNodes(rigId);
+    if (!rig) return [];
+    return rig.nodes.filter(node => {
+      const recipe = this.rigRepo.getNodeLaunchRecipe(node.id);
+      return (recipe?.startupTextOverrides?.length ?? 0) > 0 || (recipe?.startupTextPrivateLayers?.length ?? 0) > 0;
+    }).map(node => node.logicalId).sort();
+  }
+
   /** Member declarations that cannot be honestly represented by this rig's single export root. */
   memberStartupNotCarried(rigId: string): Array<{ logicalId: string; reason: "source unavailable" | "different source root" }> {
     const rig = this.exportableNodes(rigId);
@@ -123,7 +133,7 @@ export class RigSpecExporter {
   /** The seat's member as its rig spec authored it: from its launch recipe, or, before a first launch creates one, from
    *  its one materialized source. */
   private authoredMember(rigId: string, node: import("./types.js").NodeWithBinding):
-    { root: string; member: RigSpecPodMember } | null {
+    { root: string; member: RigSpecPodMember; pod: RigSpecPod } | null {
     const recipe = this.rigRepo.getNodeLaunchRecipe(node.id);
     // A materialized seat can be exported before its first launch creates a recipe.
     const materialized = this.rigRepo.getRigStartupLayers(rigId)?.materializedSources?.filter(source => source.nodeIds.includes(node.id)) ?? [];
@@ -134,7 +144,7 @@ export class RigSpecExporter {
     const [podId, memberId] = node.logicalId.split(".");
     const pods = source.spec.pods.filter(pod => pod && pod.id === podId);
     const members = pods.length === 1 && Array.isArray(pods[0]!.members) ? pods[0]!.members.filter(member => member && member.id === memberId) : [];
-    return members.length === 1 ? { root: source.root, member: members[0]! } : null;
+    return members.length === 1 ? { root: source.root, member: members[0]!, pod: pods[0]! } : null;
   }
 
   /**
@@ -220,8 +230,8 @@ export class RigSpecExporter {
         ? nodeSessions[nodeSessions.length - 1]!
         : null;
 
-      const restorePolicy = latestSession?.restorePolicy
-        ?? node.restorePolicy
+      const restorePolicy = node.restorePolicy
+        ?? latestSession?.restorePolicy
         ?? undefined;
 
       if (!node.runtime) {
@@ -365,8 +375,15 @@ export class RigSpecExporter {
     // #2940: the seat's resolved keep_alive, written when on, so an export of a rig without it is unchanged. Off is
     // written only when the member itself said so, in the spec last applied to it (kept in its recipe): re-imported
     // without it, its agent spec could turn it back on.
+    const authored = this.authoredMember(rigId, node)?.member;
     if (node.keepAlive) member.keepAlive = true;
-    else if (this.authoredMember(rigId, node)?.member.keepAlive === false) member.keepAlive = false;
+    else if (authored?.keepAlive === false) member.keepAlive = false;
+    // No node column holds these. The seat's continuity (seatContinuityPolicy) and its cold-start opt-in read them from
+    // its launch recipe, so the export writes them from there; without them a rebuilt seat would take its agent spec's
+    // or pod's value (#1464).
+    if (authored?.compactionStrategy) member.compactionStrategy = authored.compactionStrategy;
+    if (authored?.mechanic) member.mechanic = authored.mechanic;
+    if (authored?.coldStart !== undefined) member.coldStart = authored.coldStart;
     return member;
   }
 
@@ -420,6 +437,19 @@ export class RigSpecExporter {
         edges: podEdges,
       };
       if (pod.summary) podSpec.summary = pod.summary;
+      // A seat cold-starts on its own cold_start, else on its pod's, both as its launch recipe holds them; a seat with no
+      // recipe never does. One value every member's recipe agrees on is the pod's; otherwise a member without its own
+      // carries its pod's, so no seat's opt-in changes.
+      const savedPods = podNodes.map((node) => this.authoredMember(rigId, node)?.pod);
+      const podColdStarts = new Set(savedPods.map((saved) => saved?.coldStart));
+      if (podColdStarts.size === 1) {
+        const [coldStart] = podColdStarts;
+        if (coldStart !== undefined) podSpec.coldStart = coldStart;
+      } else {
+        members.forEach((member, i) => {
+          if (member.coldStart === undefined && savedPods[i]?.coldStart !== undefined) member.coldStart = savedPods[i]!.coldStart;
+        });
+      }
       const podFiles = startupLayers?.podStartupFiles?.[pod.namespace];
       const podActions = startupLayers?.podStartupActions?.[pod.namespace];
       if ((Array.isArray(podFiles) && podFiles.length > 0) || (Array.isArray(podActions) && podActions.length > 0)) {

@@ -2,7 +2,7 @@ import { helpScreen } from "./commands/help.js";
 import { replaceControlCharacters, stripTerminalEscapes, terminalSafeText } from "./terminal-safe-text.js";
 import { commandFocusVisible } from "./motion.js";
 import { attentionLines } from "./attention/attention-model.js";
-import { fileLines, externalLines, fileTargetForPath, referenceLines, referenceAction } from "./reading.js";
+import { fileLines, externalLines, fileTargetForPath, referenceLines } from "./reading.js";
 import { DEFAULT_TIME_ZONE, displayTime } from "./time.js";
 import { startupLines, type StartupState } from "./startup.js";
 import { configLines } from "./config/config-model.js";
@@ -298,6 +298,7 @@ function operationalState(status: string, motion: MotionCtx): { mark: string; wo
   if (key === "failed" || key === "down") return { mark: "✕", word: "failed" };
   if (key === "idle") return { mark: "·", word: "idle" };
   if (key === "detached" || key === "stopped") return { mark: "○", word: "detached" };
+  if (key === "kept-down") return { mark: "○", word: "kept down" };
   return { mark: "?", word: "unknown" };
 }
 
@@ -325,7 +326,7 @@ function queueFacts(snap: FleetSnapshot, session: string | null | undefined): { 
 }
 
 function queueIncomplete(snap: FleetSnapshot): boolean {
-  return snap.queueCoverage === "partial" || snap.queueCoverage === "unavailable";
+  return snap.queueCoverage === "partial" || snap.queueCoverage === "unavailable" || snap.queueCoverage === "pending";
 }
 
 function queueCount(snap: FleetSnapshot, count: number): string | number {
@@ -334,7 +335,8 @@ function queueCount(snap: FleetSnapshot, count: number): string | number {
 
 function queueSampleLines(snap: FleetSnapshot, width: number): ContentLine[] {
   return queueIncomplete(snap) ? wrapDetailLines([
-    { text: snap.queueCoverage === "unavailable" ? "Queue sample incomplete: a list read failed." : "Queue sample may be incomplete: a list reached its cap." },
+    { text: snap.queueCoverage === "pending" ? "Queue lists pending: read after the rigs and seats."
+      : snap.queueCoverage === "unavailable" ? "Queue sample incomplete: a list read failed." : "Queue sample may be incomplete: a list reached its cap." },
     { text: "Counts are lower bounds; unlisted work is unknown." },
   ], width) : [];
 }
@@ -568,9 +570,11 @@ function queueRows(snap: FleetSnapshot): FleetSnapshot["attention"] {
 }
 
 function recentWorkText(snap: FleetSnapshot, row: RecentTransitionSnap): string {
+  const recorded = row.summary?.trim() || row.bodyPreview?.trim();
+  if (recorded) return recorded;
   const qitem = queueRows(snap).find((candidate) => candidate.qitemId === row.qitemId);
   const work = qitem?.summary?.trim() || qitem?.body.split("\n").find((line) => line.trim())?.trim();
-  return row.summary?.trim() || row.bodyPreview?.trim() || work || "no work served";
+  return work || "no work served";
 }
 
 function agentDrillForSession(snap: FleetSnapshot, session: string): Action | undefined {
@@ -704,13 +708,7 @@ function specSourceLines(spec: FleetSnapshot["specs"][number], snap: FleetSnapsh
   const lines = [fieldLine({ label: "source", value: `${displayPath(spec.sourcePath, 56)} · ${sourceProvenance(spec)}` }), listItem("View current source", { type: "file-open", target })];
   if (!target.root) lines.push({ text: "Source is not mapped to a configured readable root." });
   if (target.root) {
-    lines.push({ text: `Readable root: ${target.root}` }, ...referenceLines(spec.description ?? "", target));
-    const markdownLinks = new Set([...((spec.description ?? "").matchAll(/\[[^\]\n]+\]\(<?([^\s)>]+)/g))].map((match) => match[1]));
-    // Prose paths stay relative to the named source, not an inferred checkout.
-    for (const match of (spec.description ?? "").matchAll(/(?:[\w.-]+\/)+[\w.-]+\.(?:md|txt|ya?ml)(?:#[\w-]+)?/g)) {
-      if (markdownLinks.has(match[0])) continue;
-      lines.push(listItem(`Reference: ${match[0]} · relative to source`, referenceAction(target, match[0])));
-    }
+    lines.push({ text: `Readable root: ${target.root}` }, ...referenceLines(spec.description ?? "", target, { prosePaths: true }));
   }
   return lines;
 }
@@ -718,7 +716,7 @@ function specSourceLines(spec: FleetSnapshot["specs"][number], snap: FleetSnapsh
 function displayPath(path: string, max = 68): string {
   if (path.length <= max) return path;
   const parts = path.split("/").filter(Boolean);
-  const kept: string[] = [];
+  const kept = parts.splice(-1);
   while (parts.length > 0) {
     const candidate = [parts.at(-1)!, ...kept];
     if (`…/${candidate.join("/")}`.length > max) break;
@@ -988,7 +986,7 @@ function instanceContentLines(
       });
     }
   }
-  lines.push(...connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable, null, state.filter, contentWidth, state.timeZone));
+  lines.push(...connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable, null, state.filter, contentWidth, state.timeZone, host.connectedAssistantsPending));
   lines.push({ text: "" }, { text: host.rigs.some(r => r.inventoryUnavailable) ? `${host.rigs.length} rigs · inventory incomplete · ${seatCount} seats read` : `${host.rigs.length} rigs · ${seatCount} seats · ${workingCount} working · ${attentionCount} need attention${attentionUnknown ? ` · ${attentionUnknown} attention unknown` : ""} · ${openCount}${queueIncomplete(snap) ? "+ sampled" : ""} open rows` });
   lines.push(...recentLines(snap, scope, contentWidth, false, state.timeZone));
   return lines;
@@ -1090,7 +1088,7 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
     if (rig.inventoryUnavailable) return [
       { text: `Inventory unavailable for ${rig.name}${rig.remoteHost ? ` on ${rig.remoteHost}` : ""} · refresh to Retry` },
       ...(rig.remoteHost || leaf?.kind === "pod" ? [] : connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable,
-        rig.name, state.filter, contentWidth, state.timeZone)),
+        rig.name, state.filter, contentWidth, state.timeZone, host.connectedAssistantsPending)),
     ];
     if (rig.remoteHost) return remoteRigSeatLines(state, rig, contentWidth, motion);
     const podFilter = leaf?.kind === "pod" ? leaf.name : null;
@@ -1243,11 +1241,13 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
         zones,
       });
     }
-    if (!podFilter) lines.push(...connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable, rig.name, state.filter, contentWidth, state.timeZone));
+    if (!podFilter) lines.push(...connectedAssistantLines(host.connectedAssistants, host.connectedAssistantsUnavailable, rig.name, state.filter, contentWidth, state.timeZone, host.connectedAssistantsPending));
     lines.push({ text: "" });
     const working = rows.filter((agent) => ["active", "working", "running"].includes(agent.status)).length;
     const attention = rows.filter((agent) => /attention|needs|blocked|unknown|failed/.test(agent.status)).length;
     lines.push({ text: `${rows.length} seats · ${working} working · ${attention} need attention · ${rows.reduce((n, agent) => n + queueFacts(snap, agent.session).count, 0)}${queueIncomplete(snap) ? "+ sampled" : ""} open rows` });
+    // #3395: what restore keeps down, and why, in the words restore and its plan use.
+    lines.push(...wrapDetailLines(rows.filter((agent) => agent.keptDown).map((agent) => ({ text: `  ${seatName(agent.pod, agent.name)} kept down: ${agent.keptDown}` })), contentWidth));
     if (!podFilter) lines.push(...recentLines(snap, { kind: "rig", rig: rig.name }, contentWidth, false, state.timeZone));
     return lines;
   }

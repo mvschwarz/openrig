@@ -704,7 +704,7 @@ ever run). Left-out rigs don't change the exit code.
           }
 
           const resStatus = res.data["status"] as string;
-          const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string }>) ?? [];
+          const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string; noStartupContext?: true }>) ?? [];
           const rigResult = res.data["rigResult"] as string | undefined;
           const restoreWarnings = (res.data["warnings"] as string[] | undefined) ?? [];
           const notApplied = (freshByRig.get(rigId) ?? []).filter(id => !nodes.some(node => node.logicalId === id && node.status === "fresh-primed"));
@@ -725,8 +725,9 @@ ever run). Left-out rigs don't change the exit code.
           const confirmed: (typeof results)[number] = { rigId, rigName, status: rigResult ?? resStatus, nodes, ...(restoreWarnings.length ? { warnings: restoreWarnings } : {}),
             ...(notApplied.length ? { freshRequestedNotApplied: notApplied } : {}) };
           results[index] = confirmed;
-          // Handle the awaiting-decision ASK (compose the slice-02 TTY flow).
-          const awaiting = nodes.filter((n) => n.status === "awaiting-decision");
+          // Handle the awaiting-decision ASK (compose the slice-02 TTY flow). A seat with no saved startup context can't be
+          // started fresh (the launch refuses without it), so it isn't offered; its reason, printed above, says what to do.
+          const awaiting = nodes.filter((n) => n.status === "awaiting-decision" && !n.noStartupContext);
           if (awaiting.length > 0) {
             const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY) || Boolean(depsOverride?.promptYesNo);
             if (interactive) {
@@ -828,13 +829,29 @@ function keptDownEntry(c: StartCandidate): { rigName: string; restoreCommand: st
   return { rigName: c.rigName, restoreCommand: restoreCommand(c) };
 }
 
-function summarizeReadiness(c: StartCandidate): string {
+/** The kept-down reason restore gives a drained pool agent; any other kept-down seat was stopped before its first start. */
+const DRAINED_POOL_REASON = "drained pool agent, not started";
+
+/** What restore keeps down, by reason: drained pool agents, and seats stopped before their first start. */
+function keptDownText(nodes: PlanPreviewNode[]): string {
+  const kept = nodes.filter((n) => n.intendedAction === "kept-down");
+  const pool = kept.filter((n) => n.reason === DRAINED_POOL_REASON).length;
+  const stopped = kept.length - pool;
+  return [
+    ...(pool ? [`${pool} pool ${pool === 1 ? "agent" : "agents"} kept down`] : []),
+    ...(stopped ? [`${stopped} ${stopped === 1 ? "seat" : "seats"} stopped before first start, kept down`] : []),
+  ].join("; ");
+}
+
+export function summarizeReadiness(c: Pick<StartCandidate, "preview">): string {
   if (!c.preview) return "";
-  // A seat left attached is restore's to leave alone, so it doesn't change the rig's readiness.
-  const actions = c.preview.nodes.map((n) => n.intendedAction).filter((a) => a !== "leave-attached");
-  if (actions.length === 0) return "[left attached]";
-  if (actions.every((a) => a === "resume-original")) return "[ready to resume]";
-  if (actions.some((a) => a === "awaiting-decision")) return "[will ask before fresh]";
-  if (actions.every((a) => a === "fresh-primed")) return "[fresh start]";
-  return "[mixed]";
+  // Attached seats, drained pool agents and seats stopped before their first start are left alone by whole-rig restore.
+  const kept = keptDownText(c.preview.nodes);
+  const suffix = kept ? `; ${kept}` : "";
+  const actions = c.preview.nodes.map((n) => n.intendedAction).filter((a) => a !== "leave-attached" && a !== "kept-down");
+  if (actions.length === 0) return kept ? `[${kept}]` : "[left attached]";
+  if (actions.every((a) => a === "resume-original")) return `[ready to resume${suffix}]`;
+  if (actions.some((a) => a === "awaiting-decision")) return `[will ask before fresh${suffix}]`;
+  if (actions.every((a) => a === "fresh-primed")) return `[fresh start${suffix}]`;
+  return `[mixed${suffix}]`;
 }

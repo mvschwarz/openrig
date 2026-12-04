@@ -1,0 +1,256 @@
+# Publish an approved OpenRig release's two npm archives, @openrig/cli and @openrig/acp, exactly as approved.
+#
+# The archives are built and tested elsewhere; the release decision names their exact bytes. The release
+# manager stages them as assets on a private DRAFT release and dispatches this workflow from main with the
+# decision's values. Nothing here builds, packs or edits an archive. npm authenticates the publish job with
+# this repository's OIDC identity (npm trusted publishing), so no npm token is stored anywhere.
+#
+# Jobs, with their permissions kept apart:
+#   fetch-verify  contents: write only because draft releases are visible only to push access; no npm identity
+#   plan          no permissions; reads the public registry and says what is left; when nothing is, re-proves
+#                 an anonymous `npm install @openrig/acp@latest` before calling the release complete
+#   reserve       contents: write; before npm identity exists, durably records on the draft that this run may upload
+#   publish       the only job with id-token: write, in the npm-publish environment; skipped when nothing is left
+#   record        contents: write; appends this run's outcome to the ledger asset on the staging draft
+#
+# Time budget: the publish job's worst path is two observations of at most 60 minutes each plus eight npm calls
+# of at most 10 minutes each (two uploads, two installs, two promotions, two cleanups) = 200 minutes, inside its
+# 240-minute cap. The plan job's worst path is eight registry requests of at most 2 minutes each plus one
+# 10-minute install = 26 minutes, inside its 40-minute cap. A run cut off anyway leaves its reservation and its
+# last persisted event; the next dispatch reads those as possible attempts, never as absence.
+#
+# First use (one-time setup by the package owner, close to the first release that uses this workflow, because
+# npm expires a trusted-publisher entry whose first publish doesn't follow within two days):
+#   - In this repository, create the environment `npm-publish`, limited to the `main` branch.
+#   - On npmjs.com, for BOTH @openrig/cli and @openrig/acp, add a trusted publisher for GitHub Actions with this
+#     repository, the workflow file `publish-npm.yml` and the environment `npm-publish`, and enable BOTH allowed
+#     actions: publishing with `npm publish` and managing dist-tags with `npm dist-tag`. The dist-tag permission is
+#     separate and off by default; without it the uploads succeed but moving `latest` and removing the staging tag
+#     are refused, and the run stops unresolved.
+# No npm token is stored for this workflow.
+#
+# The state machine and its rules live in scripts/npm-exact-publish.mjs.
+name: Publish npm (approved archives)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: "Release version, X.Y.Z", required: true, type: string }
+      commit: { description: "Approved source commit (40 hex)", required: true, type: string }
+      tree: { description: "Approved source tree (40 hex)", required: true, type: string }
+      expected_previous_latest: { description: "The latest version this release replaces", required: true, type: string }
+      staging_release_id: { description: "Numeric id of the private draft release holding the archives", required: true, type: string }
+      cli_asset_id: { description: "Asset id of openrig-cli-X.Y.Z.tgz on the staging draft", required: true, type: string }
+      cli_size: { description: "Approved CLI archive size in bytes", required: true, type: string }
+      cli_sha256: { description: "Approved CLI archive SHA-256", required: true, type: string }
+      cli_integrity: { description: "Approved CLI archive npm sha512 integrity", required: true, type: string }
+      acp_asset_id: { description: "Asset id of openrig-acp-X.Y.Z.tgz on the staging draft", required: true, type: string }
+      acp_size: { description: "Approved ACP archive size in bytes", required: true, type: string }
+      acp_sha256: { description: "Approved ACP archive SHA-256", required: true, type: string }
+      acp_integrity: { description: "Approved ACP archive npm sha512 integrity", required: true, type: string }
+      retry_after_unknown:
+        description: "Deliberate same-version retry after an unknown upload response (recorded as a retry)"
+        required: false
+        default: none
+        type: choice
+        options: [none, cli, acp]
+      observe_minutes: { description: "Minutes (1-60) to wait for the registry to serve each package", required: false, default: "45", type: string }
+
+permissions: {}
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+env:
+  NPM_EXACT_DIR: npm-exact
+  INPUT_VERSION: ${{ inputs.version }}
+  INPUT_COMMIT: ${{ inputs.commit }}
+  INPUT_TREE: ${{ inputs.tree }}
+  INPUT_EXPECTED_PREVIOUS_LATEST: ${{ inputs.expected_previous_latest }}
+  INPUT_STAGING_RELEASE_ID: ${{ inputs.staging_release_id }}
+  INPUT_CLI_ASSET_ID: ${{ inputs.cli_asset_id }}
+  INPUT_CLI_SIZE: ${{ inputs.cli_size }}
+  INPUT_CLI_SHA256: ${{ inputs.cli_sha256 }}
+  INPUT_CLI_INTEGRITY: ${{ inputs.cli_integrity }}
+  INPUT_ACP_ASSET_ID: ${{ inputs.acp_asset_id }}
+  INPUT_ACP_SIZE: ${{ inputs.acp_size }}
+  INPUT_ACP_SHA256: ${{ inputs.acp_sha256 }}
+  INPUT_ACP_INTEGRITY: ${{ inputs.acp_integrity }}
+  INPUT_RETRY_AFTER_UNKNOWN: ${{ inputs.retry_after_unknown }}
+  INPUT_OBSERVE_MINUTES: ${{ inputs.observe_minutes }}
+
+jobs:
+  fetch-verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/npm-exact-publish.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Fetch the approved archives from the staging draft and check every identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/npm-exact-publish.mjs fetch-verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-exact
+          path: npm-exact/
+          retention-days: 14
+          if-no-files-found: error
+
+  plan:
+    if: github.ref == 'refs/heads/main'
+    needs: fetch-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions: {}
+    outputs:
+      needs_run: ${{ steps.plan.outputs.needs_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/npm-exact-publish.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: npm-exact
+          path: npm-exact/
+      - name: Read the public registry and the ledger; decide what is left
+        id: plan
+        run: node scripts/npm-exact-publish.mjs plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: npm-exact-plan
+          path: npm-exact/plan.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  reserve:
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.needs_run == 'true'
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/npm-exact-publish.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: npm-exact
+          path: npm-exact/
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: npm-exact-plan
+          path: npm-exact/
+      - name: Record on the staging draft that this run may upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/npm-exact-publish.mjs reserve
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-exact-reserved
+          path: npm-exact/ledger.reserved.json
+          retention-days: 90
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.needs_run == 'true'
+    needs: [plan, reserve]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    environment: npm-publish
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/npm-exact-publish.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Use an npm that supports OIDC publish and dist-tag
+        run: |
+          npm install --global --ignore-scripts npm@11.21.3
+          test "$(npm --version)" = "11.21.3"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: npm-exact
+          path: npm-exact/
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: npm-exact-reserved
+          path: npm-exact/
+      - name: Upload, prove served, promote and clean up
+        run: node scripts/npm-exact-publish.mjs run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: npm-exact-run
+          path: npm-exact/ledger.out.json
+          retention-days: 90
+          if-no-files-found: ignore
+
+  record:
+    if: always() && github.ref == 'refs/heads/main' && needs.fetch-verify.result == 'success'
+    needs: [fetch-verify, plan, reserve, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/npm-exact-publish.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: npm-exact
+          path: npm-exact/
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        continue-on-error: true
+        with:
+          name: npm-exact-plan
+          path: npm-exact/
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        continue-on-error: true
+        with:
+          name: npm-exact-reserved
+          path: npm-exact/
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        continue-on-error: true
+        with:
+          name: npm-exact-run
+          path: npm-exact/
+      - name: Append this run to the ledger on the staging draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESERVE_RESULT: ${{ needs.reserve.result }}
+        run: node scripts/npm-exact-publish.mjs record

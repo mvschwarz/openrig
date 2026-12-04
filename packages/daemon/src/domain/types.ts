@@ -197,6 +197,7 @@ export type RigEvent =
   | { type: "node.terminal_policy_changed"; rigId: string; nodeId: string; scope: "seat" | "rig_default"; config: unknown; actor: string; reason: string }
   | { type: "node.model_changed"; actorClass?: string; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; reason: string; operator: string | null }
   | { type: "node.cwd_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; reason: string; operator: string | null }
+  | { type: "node.launch_wrapper_changed"; rigId: string; nodeId: string; logicalId: string; from: string[] | null; to: string[] | null; reason: string; operator: string | null }
   | { type: "seat.runtime_home_recorded"; rigId: string; nodeId: string; logicalId: string; runtime: string; from: string | null; to: string;
       slot: "account_home" | "member_env"; revision: number; operationId: string; original: string | null; occupantGeneration: string | null;
       reason: string; operator: string | null }
@@ -209,7 +210,8 @@ export type RigEvent =
   | { type: "node.codex_permissions_changed"; rigId: string; nodeId: string; from: unknown; to: unknown; replaced?: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.codex_profile_changed"; rigId: string; nodeId: string; from: string | null; to: string | null; observation?: unknown; actor: string; reason: string; effect: "future_launches_only" }
   | { type: "node.policy_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string; launchPosture: "floor" | "full_bypass" | "auto"; reason: string; operator: string }
-  | { type: "session.stopped"; rigId: string; nodeId: string; sessionName: string; sessionId?: string; reason: string; operator: string | null }
+  | { type: "session.stopped"; rigId: string; nodeId: string; sessionName: string; sessionId?: string; reason: string; operator: string | null; standbyPane?: string }
+  | import("./seat-reaper-events.js").SeatReapedEvent
   // #2940: the keep_alive supervisor's recovery of a fallen seat. `attempted` is persisted with the attempt's count before
   // its launch starts; `exhausted` once per incident, when the attempts ran out or a launch outcome needs a person.
   | { type: "seat.keep_alive.attempted"; rigId: string; nodeId: string; logicalId: string; incidentId: string; attempts: number }
@@ -222,6 +224,9 @@ export type RigEvent =
   // a request that waited behind it, or a restart that never recorded a result, is refused rather than repeated.
   | { type: "seat.restart_in_place_started"; rigId: string; nodeId: string; logicalId: string; sessionName: string; pane: string; paneShape: "shell_backed" | "direct_native"; oldPid: number; oldStartedAt: string | null; codexHome: string; reason: string; operator: string | null }
   | { type: "seat.restart_in_place_finished"; rigId: string; nodeId: string; logicalId: string; sessionName: string; outcome: "restarted_account_unverified" | "not_started" | "incomplete" | "native_unknown"; newPid: number | null; newStartedAt: string | null; codexHome: string; paneHeld: boolean; accountLinesAtRestart?: Record<string, number> | null; accountTextAtRestart?: { anchor: string[]; counts: Record<string, number> } | null; finishedAt: string }
+  // #3766: a Claude seat's in-place restart, in the same journal as Codex's (overlapping-request sequencing reads both).
+  | { type: "seat.restart_in_place_started"; runtime: "claude-code"; rigId: string; nodeId: string; logicalId: string; sessionName: string; pane: string; paneShape: "shell_backed" | "direct_native"; oldPid: number; oldStartedAt: string | null; conversationId: string; fingerprint: string; restartAnyway: boolean; reason: string; operator: string | null }
+  | { type: "seat.restart_in_place_finished"; runtime: "claude-code"; rigId: string; nodeId: string; logicalId: string; sessionName: string; outcome: "restarted" | "not_started" | "incomplete" | "native_unknown"; newPid: number | null; newStartedAt: string | null; conversationId: string; executable: string; targetVersion: string | null; settings: Array<{ name: string; result: string; composed: string }>; paneHeld: boolean; finishedAt: string }
   | { type: "seat.fresh_launched"; rigId: string; nodeId: string; logicalId: string; sessionName: string; sessionId: string; supersededSessionIds: string[]; retiringGeneration: string | null; newGeneration: string; nativeSessionId: string | null; nativeSessionIdReason?: string; model: string | null; effort?: string | null; advisor?: string | null; startupPolicyHash: string; reason: string; operator: string | null; status: "ready" | "attention_required" }
   | { type: "seat.fresh_launch_failed"; rigId: string; nodeId: string; logicalId: string; sessionName: string; sessionId: string; supersededSessionIds: string[]; retiringGeneration: string | null; newGeneration: string | null; model: string | null; effort?: string | null; advisor?: string | null; startupPolicyHash: string; reason: string; operator: string | null; errors: string[] }
   | { type: "snapshot.created"; rigId: string; snapshotId: string; kind: string }
@@ -259,7 +264,7 @@ export type RigEvent =
   /** Slice 13: a Claude seat's hook bridge. A waiter armed at a turn boundary; a batch was delivered into the seat's
    *  context (one model turn on the seat's login; delivered, not acted on); a waiter expired before its hook's timeout; or
    *  queued messages were handed back to typed delivery because the bridge had no live arm. */
-  | { type: "transport.hook_bridge_armed"; nodeId: string; sessionName: string; armId: string; hookEvent: string; generation: string | null }
+  | { type: "transport.hook_bridge_armed"; nodeId: string; sessionName: string; armId: string; hookEvent: string; generation: string | null; pendingOrder?: "latest" | "unobserved" }
   | { type: "transport.hook_bridge_wake"; nodeId: string; sessionName: string; armId: string; outboxIds: string[]; hookEvent: string }
   | { type: "transport.hook_bridge_expired"; nodeId: string; sessionName: string; armId: string }
   | { type: "transport.hook_bridge_fallback"; nodeId: string; sessionName: string; outboxIds: string[]; reason: string }
@@ -304,6 +309,9 @@ export type RigEvent =
   // A Claude launch that didn't give the seat its own subscription token: Claude started on its config dir's stored
   // login. The reference (label and file path) only; the token value never enters OpenRig.
   | { type: "seat.claude_token_not_applied"; rigId: string; nodeId: string; label: string; tokenFile: string; reason: string }
+  /** A never-launched Claude seat's own credential reference, saved for its first launch (`rig provider switch`): labels and
+   *  the file path only, never its contents. `operator` is the calling seat's session when the request named one. */
+  | { type: "node.claude_token_ref_changed"; rigId: string; nodeId: string; logicalId: string; from: string | null; to: string | null; tokenFile: string | null; credential: "subscription_token" | "api_key" | "stored_login"; operator: string | null; effect: "first_launch" }
   | { type: "seat.attention_cleared"; rigId: string; nodeId: string; sessionName: string; from: string; to: "ready"; clearedBy: "evidence" | "operator_attestation"; evidence?: { kind: string; state?: string; reason?: string }; reason?: string; previousError: string | null }
   | { type: "seat.attention_clear_refused"; rigId: string; nodeId: string; sessionId: string; sessionName: string; attentionClass: "restore_outcome"; code: string; attemptId?: number; probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence }
   | { type: "rig.imported"; rigId: string; specName: string; specVersion: string }
@@ -332,6 +340,8 @@ export type RigEvent =
       requestedBy: string | null; generation: string; previousGeneration: string;
       settings: Record<string, { value: string | null; source: string }>; dropped: Array<{ setting: string; value: string }>;
       permissionSelection: string; claimsMoved: number }
+  | { type: "seat.handover_first_input_passed"; rigId: string; nodeId: string; occupantGeneration: string | null;
+      path: string; submission: "unconfirmed"; consumption: "unconfirmed"; launchCommand: "accepted" | "unconfirmed"; binding: "not_committed" }
   | { type: "seat.handover_completed"; rigId: string; nodeId: string; logicalId: string; previousOccupant: string; currentOccupant: string; source: string; reason: string; operator: string | null;
       /** OPR.0.5.5.5 (fix B2) — the executed source outcome, persisted so the DURABLE
        *  record (not just the command response) carries what primed the successor:
@@ -505,7 +515,7 @@ export interface PersistedProjectionEntry {
   resourceType?: string;
   mergeStrategy?: string;
   target?: string;
-  /** A skill whose resource says `on_restore: follow_source`, so a replay keeps it recorded as following. */
+  /** A skill or supported runtime fragment whose resource follows today's source. */
   onRestore?: SkillOnRestore;
 }
 
@@ -630,7 +640,7 @@ export interface RestoreResult {
 export interface RestoreKeptDownNode {
   nodeId: string;
   logicalId: string;
-  reason: "drained pool agent, not started";
+  reason: "drained pool agent, not started" | "stopped before its first start, not started";
 }
 
 export type RestoreRigResult = "fully_restored" | "partially_restored" | "failed" | "not_attempted";
@@ -650,8 +660,9 @@ export interface RestoreNodeResult {
   /** Saved intended seat when this attempt launched a recreated node; nodeId names the registered current node. */
   intendedNodeId?: string;
   /** `harness_not_started`: restore left this seat's pane as a bare shell (no harness started), and marked it so.
+   *  `harness_rolled_back`: no adapter was available, so its provisional session was rolled back.
    *  `resume_rolled_back`: its resume failed and the blank session it launched was rolled back, so no agent runs in it. */
-  stage?: "harness_not_started" | "resume_rolled_back";
+  stage?: "harness_not_started" | "resume_rolled_back" | "harness_rolled_back";
   /** An in-place restore started a replacement shell; a later refusal cannot leave the predecessor untouched. */
   launchStarted?: true;
   /** An in-place restore failed before its takeover stopped anything. It says nothing about whether the seat's process runs. */
@@ -706,6 +717,9 @@ export interface RestoreNodeResult {
   /** An ordinary terminal seat (`isOrdinaryTerminalSeat`) has no conversation, so its fresh launch is its whole restore
    *  and doesn't leave the rig partially restored. */
   noConversation?: true;
+  /** An `awaiting-decision` seat with no saved startup context: a fresh start (`rig seat launch --fresh`) reads that
+   *  context and refuses without it, so the seat's reason offers none and callers shouldn't either. */
+  noStartupContext?: true;
   /** #3253: the seat was launched without its requested process limit (the request stays stored; a fresh launch
    *  applies it). */
   processLimits?: import("../adapters/tmux.js").SeatProcessLimitsNotice;
@@ -761,6 +775,10 @@ export interface AgentActivity {
   turnId?: string | null;
   /** Native Claude hook actor: null is the main session; absent means an older or unrecognized relay. */
   hookAgentId?: string | null;
+  /** A Claude SessionStart(compact) only (#4219): the native session id the hook came from, and whether it was the seat's
+   *  own session when recorded. "unknown" when either id was missing; never inferred later. Absent on older events. */
+  hookSessionId?: string | null;
+  sessionOwnership?: "own" | "foreign" | "unknown";
   /** Recorded on a hook for a session launched for a community runner (its launch fact, not the hook's claim). */
   communityRunner?: boolean;
   /** That runner is OpenRig's hosted Pi-protocol runner for a `protocol: pi-rpc` preset (its launch fact). */
@@ -808,7 +826,9 @@ export interface NodeRecoveryGuidance {
 // Per-node lifecycle projection derived from session/restore state plus snapshot resume metadata.
 // L2 cold-start truth model: distinguishes a recoverable detached node from a node that would
 // fresh-launch, and surfaces "attention required" for the post-L3 Claude resume-prompt proxy.
-export type NodeLifecycleState = "running" | "detached" | "recoverable" | "attention_required";
+/** `unknown`: a seat joined with `rig attach` as an external CLI runs in someone else's program, so OpenRig can't see
+ *  whether it's running (see `NodeInventoryEntry.externalAttachment`). */
+export type NodeLifecycleState = "running" | "detached" | "recoverable" | "attention_required" | "unknown";
 
 /**
  * OPR.0.4.3.19 — the liveness identity verdict for a managed seat.
@@ -849,6 +869,10 @@ export interface SeatIdentityVerdict {
     observedPid: number | null;
     /** Pane root observed in the same verdict; absent on legacy verdicts. */
     observedPanePid?: number | null;
+    /** Start time (`ps lstart`) of `observedPid` when proven from the process table. */
+    observedPidStartedAt?: string | null;
+    /** Start time (`ps lstart`) of `observedPanePid` when proven from the process table. */
+    observedPanePidStartedAt?: string | null;
     observedCommand: string | null;
     matchedLayer: number | null;
   };
@@ -911,13 +935,26 @@ export interface NodeInventoryEntry {
   configuredAccount?: string | null;
   /** Present only on a community harness's seat: its label, maintainer and declared limits. */
   communityHarness?: import("./community-harness-presets.js").CommunityHarnessLabel;
-  /** Effective current status; confirmed session absence projects as detached. */
+  /** Effective current status; confirmed session absence projects as detached. A seat joined with `rig attach` as an
+   *  external CLI reads `attached`: OpenRig can't see its process, so a stored running or detached isn't its state. */
   sessionStatus: string | null;
   /** Persisted session status, retained for history and registry-based rollups. */
   storedSessionStatus?: string | null;
+  /** Present only on a seat attached from an outside program (`rig attach`, an external CLI): OpenRig can't type into it
+   *  or see its process, so its liveness is unknown. Its own newest queue action (a claim, note or handoff it wrote, live or
+   *  archived) is the only sign OpenRig has that it's working; null when it has written none. `lastOwnQueueActionRead` is
+   *  "unavailable" when that history couldn't be read, and then the null says nothing about it. */
+  externalAttachment?: {
+    liveness: "unknown";
+    lastOwnQueueAction: { at: string; qitemId: string; state: string } | null;
+    lastOwnQueueActionRead: "read" | "unavailable";
+  };
   /** The latest session was explicitly stopped and has no replacement binding.
    * It remains non-running, but is not a missing member in the rig lifecycle. */
   intentionallyStopped?: boolean;
+  /** The stop was recorded before the seat's first start (`intentionallyStopped` is true too). */
+  stoppedBeforeFirstStart?: { reason: string; operator: string | null; recordedAt: string };
+  standbyStopped?: true;
   /** #2940: a supported stop was requested and is not confirmed yet; the seat is not reported as exited. */
   stopRequested?: boolean;
   /** #2940: the seat declares keep_alive, so the daemon relaunches it when it falls; absent = off. */
@@ -1056,6 +1093,12 @@ export interface NodeInventoryEntry {
    * heartbeat — process identity only.
    */
   identityVerdict?: SeatIdentityVerdict | null;
+  /** The agent behind a recorded-running agent seat, beside its lifecycle: present only when the current identity check (the
+   *  verdict above) saw a shell as the pane's foreground command and didn't verify the seat's agent there, once its startup
+   *  is no longer pending. It shows a stored shell observation; delivery checks the target again and applies its runtime's
+   *  own policy. It isn't proof the agent stopped: it can run behind a wrapper. Absent otherwise, which claims nothing. Read
+   *  from the stored verdict; nothing new is probed. */
+  agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
   /** OPR.0.3.4.11 — held reason derived from the latest `node.held` event.
    *  Null when no held event, or superseded by a running session / later launch. */
   heldReason?: string | null;
@@ -1238,7 +1281,11 @@ export type SkillOnRestore = "keep_saved" | "follow_source";
 export interface SkillResource { id: string; path: string; onRestore?: SkillOnRestore; }
 export interface GuidanceResource { id: string; path: string; target: string; merge: "managed_block" | "append"; }
 export interface SubagentResource { id: string; path: string; }
-export interface RuntimeResource { id: string; path: string; runtime: string; type: string; }
+export type ClaudeJsonFragmentType = "claude_mcp_fragment" | "claude_settings_fragment";
+export function isClaudeJsonFragmentType(type: unknown): type is ClaudeJsonFragmentType {
+  return type === "claude_mcp_fragment" || type === "claude_settings_fragment";
+}
+export interface RuntimeResource { id: string; path: string; runtime: string; type: string; onRestore?: SkillOnRestore; }
 
 export type PluginSource =
   | { kind: "local"; path: string };
@@ -1597,6 +1644,10 @@ export interface NodeLaunchRecipe {
   version: 1;
   rigRoot: string;
   rigSpec: RigSpec;
+  /** Seat-only substitutions for saved actions supplied by a shared source. */
+  startupTextOverrides?: Array<{ before: StartupAction; value: string }>;
+  /** Seat-specific edits to otherwise shared recipe layers, which a rig export cannot represent. */
+  startupTextPrivateLayers?: Array<"rig" | "pod">;
 }
 
 export interface RigServicesWaitTarget {
@@ -1694,7 +1745,7 @@ export type InstantiateOutcome =
   | { ok: false; code: "preflight_failed"; errors: string[]; warnings: string[] }
   | { ok: false; code: "instantiate_error"; message: string }
   | { ok: false; code: "cycle_error"; message: string }
-  | { ok: false; code: "service_boot_failed"; message: string }
+  | { ok: false; code: "service_boot_failed" | "project_cwd_failed"; message: string }
   | { ok: false; code: "compose_project_conflict"; message: string }
   // S5b (OPR.0.5.4.11) — the running-name guard refusal: a same-name rig is
   // RUNNING, so instantiation refuses before any create/launch. The message
@@ -1841,6 +1892,13 @@ export type ContextUnknownReason =
   | "stale_generation"
   | "no_data";
 
+/** Display-only configured budget. This is not an observed native compaction trigger. */
+export interface ConfiguredContextBudget {
+  tokens: number;
+  usedPercentage: number | null;
+  source: "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+}
+
 export interface ContextUsage {
   availability: ContextAvailability;
   reason: ContextUnknownReason | null;
@@ -1848,13 +1906,14 @@ export interface ContextUsage {
   // entries) — kept distinct from "runner_reported" because the token
   // threshold's reader treats runner_reported rows as non-samples, and `rig ps`
   // renders the two labels differently.
-  source: "claude_statusline_json" | "codex_token_count_jsonl" | "pi_usage_entries" | "runner_reported" | null;
+  source: "claude_statusline_json" | "codex_token_count_jsonl" | "pi_usage_entries" | "runner_reported" | "omp_extension_json" | null;
   usedPercentage: number | null;
   remainingPercentage: number | null;
   contextWindowSize: number | null;
   totalInputTokens: number | null;
   totalOutputTokens: number | null;
   currentUsage: string | null;
+  configuredBudget?: ConfiguredContextBudget | null;
   transcriptPath: string | null;
   sessionId: string | null;
   sessionName: string | null;

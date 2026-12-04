@@ -27,16 +27,17 @@ function seed() {
     INSERT INTO queue_transition_wakes VALUES (3, 'qitem-a', 'armed', 'timer', 'timer-a', NULL);
     INSERT INTO mission_control_actions (action_id, action_verb, qitem_id, actor_session, acted_at, reason, identity_provenance)
       VALUES ('action-a', 'note', 'qitem-a', 'a@demo@origin', '2', 'audit reason', 'transport:v1');
-    INSERT INTO queue_erased_ids VALUES ('qitem-erased', '2', 'delete'), ('qitem-unrelated', '2', 'delete');
+    INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-erased', '2', 'delete'), ('qitem-unrelated', '2', 'delete');
     INSERT INTO queue_erased_rigs VALUES ('rig-demo', 'demo', 'digest', '1', NULL), ('rig-other', 'other', 'digest', '1', NULL);`);
 }
 
 it("matches the migrated queue and source history column inventories", () => {
   for (const [table, columns] of Object.entries({ ...QUEUE_TRANSFER_COLUMNS,
+    mission_control_actions: [...QUEUE_TRANSFER_COLUMNS.mission_control_actions, "imported_from"],
     queue_transitions_archive: [...QUEUE_TRANSFER_COLUMNS.queue_transitions, "archived_at"] })) {
     expect(db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all().map(row => row.name).sort()).toEqual([...columns].sort());
   }
-  expect(QUEUE_TRANSFER_COLUMNS.queue_items).toHaveLength(39);
+  expect(QUEUE_TRANSFER_COLUMNS.queue_items).toHaveLength(40);
 });
 
 it("refuses an unreconciled source and an incomplete explicit ID selection", () => {
@@ -60,6 +61,17 @@ it("preserves source history and verbatim routes without copying outside work or
   expect(result.origin).not.toHaveProperty("generation");
 });
 
+it("archives the evidence authority verbatim and removes it for scrubbed content", () => {
+  seed();
+  db.prepare("UPDATE queue_items SET evidence_ref = ?, evidence_ref_roots = ? WHERE qitem_id = ?")
+    .run("/fixture/chart.png", '["proof"]', "qitem-a");
+  expect(readQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] }).rows[0])
+    .toMatchObject({ evidenceRef: "/fixture/chart.png", evidenceRefRoots: '["proof"]' });
+  db.exec("UPDATE queue_items SET content_erased_at = 'scrub time' WHERE qitem_id = 'qitem-a'");
+  expect(readQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] }).rows[0])
+    .toMatchObject({ evidenceRef: null, evidenceRefRoots: null });
+});
+
 it("includes all erasure receipts when exporting the whole host", () => {
   seed();
   const host = readQueueTransfer(db, { kind: "host" });
@@ -79,7 +91,7 @@ it("selects only local endpoints and includes receipts for named rigs or IDs", (
 it.each([{ kind: "mission", name: "demo" }, { kind: "slice", name: "one" }] as const)(
   "includes only traceable erasure receipts when exporting a $kind", ({ kind, name }) => {
     seed();
-    db.exec("INSERT INTO queue_erased_ids VALUES ('qitem-a', '0', 'delete')");
+    db.exec("INSERT INTO queue_erased_ids (qitem_id, erased_at, reason) VALUES ('qitem-a', '0', 'delete')");
     const result = readQueueTransfer(db, { kind, names: [name] });
     expect(result.scope.qitemIds).toEqual(["qitem-a"]);
     expect(result.erasedIds.map(row => row.qitemId)).toEqual(["qitem-a"]);

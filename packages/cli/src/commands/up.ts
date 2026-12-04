@@ -326,7 +326,9 @@ wait expires, check rig ps before deciding what to do next.
       // blocked or unconfirmed probe keeps the status guard's own guidance below.
       if (opts.plan && (status.state === "stopped" || status.state === "stale")) {
         const fact = "rig up --plan asks the daemon for the plan, and no daemon is running for this OpenRig home. A preview doesn't start one, because starting a daemon also starts its kernel's agents.";
-        const how = "Start it with rig daemon start (its kernel's agents start too) or rig daemon start --no-kernel (no agents), then run the plan again. Or run rig up without --plan to start everything and launch.";
+        const how = "Start it with rig daemon start, as installation does: its kernel's agents start too, including the operator that helps the person "
+          + "choose and start a team. Then run the plan again. rig daemon start --no-kernel starts it with no agents, for automation or when the person "
+          + "asks for that. Or run rig up without --plan to start everything and launch.";
         if (opts.json) console.log(JSON.stringify({ ok: false, code: "daemon_not_running", error: fact, plan: true, changed: false, message: how }));
         else { console.error(fact); console.error(how); }
         process.exitCode = 1;
@@ -711,7 +713,7 @@ wait expires, check rig ps before deciding what to do next.
           console.log(`  ${n.logicalId}: ${n.intendedAction}${n.reason ? ` — ${n.reason}` : ""}`);
           // OPR.0.4.3.20 FR-6 — per-seat token truth: present/missing/stale/unverified
           // + provenance + freshness + expected runtime prompt + explicit --fresh.
-          if (n.tokenState) {
+          if (n.tokenState && n.intendedAction !== "kept-down") {
             const reverify = (n.tokenState === "stale" || n.tokenState === "unverified") ? " — re-verify" : "";
             const prov = n.provenance ? ` (${n.provenance})` : "";
             const verified = n.lastVerified ? `, verified ${n.lastVerified}` : "";
@@ -722,6 +724,7 @@ wait expires, check rig ps before deciding what to do next.
           // The permission restore will start the seat with, and where it comes from (--json has the whole account).
           if (n.permission?.summary) console.log(`      permission: ${n.permission.summary}`);
         }
+        for (const warning of (res.data["warnings"] as string[] | undefined) ?? []) console.error(`  warning: ${warning}`);
         console.log("No changes made.");
         return;
       }
@@ -741,7 +744,7 @@ wait expires, check rig ps before deciding what to do next.
         }
         console.log(`Rig "${rigName ?? rigId}" restored (ID: ${rigId})`);
         if (rigResult) console.log(`Result: ${rigResult}`);
-        const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string; noConversation?: true; guidanceGaps?: string[]; restoreGaps?: string[] }>) ?? [];
+        const nodes = (res.data["nodes"] as Array<{ logicalId: string; status: string; error?: string; noConversation?: true; noStartupContext?: true; guidanceGaps?: string[]; restoreGaps?: string[] }>) ?? [];
         for (const n of nodes) {
           // OPR.0.3.4.2 — the five-term vocabulary renders distinctly; the
           // awaiting-decision reason is part of the line (not a dead end), and so is a failed seat's (such as a seat held
@@ -751,6 +754,12 @@ wait expires, check rig ps before deciding what to do next.
           } else {
             console.log(`  ${n.logicalId}: ${n.status}`);
           }
+        }
+        const keptDown = (res.data["keptDown"] as Array<{ logicalId: string; reason: string }> | undefined) ?? [];
+        const warnings = (res.data["warnings"] as string[]) ?? [];
+        // The all-drained warning already names every kept-down agent; do not print them twice.
+        if (!warnings.some(w => w.startsWith("Restore: nothing to launch:"))) {
+          for (const node of keptDown) console.log(`  ${node.logicalId}: kept down — ${node.reason}`);
         }
         // A seat of this rig outside the snapshot's intended roster (added or claimed after that roster was recorded) wasn't started.
         const skipped = ((res.data["excludedNodes"] as Array<{ logicalId: string; reason: string }> | undefined) ?? [])
@@ -769,7 +778,6 @@ wait expires, check rig ps before deciding what to do next.
           ];
           console.log(`${nodes.length === 1 ? "The one seat is" : `All ${nodes.length} seats are`} running${reasons.length > 0 ? `; ${reasons.join("; ")}` : ""}. The restore isn't whole, so rig up exits 1.`);
         }
-        const warnings = (res.data["warnings"] as string[]) ?? [];
         for (const w of warnings) {
           console.error(`  warning: ${w}`);
         }
@@ -784,7 +792,8 @@ wait expires, check rig ps before deciding what to do next.
         // deliberate fresh-prime (operation B). Headless: the machine status
         // stays awaiting-decision with the explicit --fresh hint. NEVER an
         // auto-substitution.
-        const awaiting = nodes.filter((n) => n.status === "awaiting-decision");
+        // A seat with no saved startup context can't start fresh (its reason says so), so it isn't offered one.
+        const awaiting = nodes.filter((n) => n.status === "awaiting-decision" && !n.noStartupContext);
         if (awaiting.length > 0) {
           const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY) || Boolean(deps.promptYesNo);
           if (interactive) {

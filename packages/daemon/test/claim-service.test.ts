@@ -308,13 +308,14 @@ describe("ClaimService", () => {
 
   it("bind provisions Claude context collection for adopted tmux sessions", async () => {
     const rig = seedRig();
-    rigRepo.addNode(rig.id, "orch.lead", { runtime: "claude-code", cwd: "/projects/myapp" });
+    const node = rigRepo.addNode(rig.id, "orch.lead", { runtime: "claude-code", cwd: "/projects/myapp" });
     const discovered = seedDiscovery({ tmuxSession: "orch-lead@host" });
 
     const result = await claimService.bind({ discoveredId: discovered.id, rigId: rig.id, logicalId: "orch.lead" });
 
     expect(result.ok).toBe(true);
     expect(ensureContextCollectorSpy).toHaveBeenCalledWith({
+      nodeId: node.id,
       cwd: "/projects/myapp",
       tmuxSession: "orch-lead@host",
     });

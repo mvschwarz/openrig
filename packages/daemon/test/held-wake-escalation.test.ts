@@ -4,7 +4,9 @@
 // Harness adapted from review50-r2's PR #1001 review (real hook route, SQLite store, activity service, transport,
 // parked-owner policy, queue and ladder; only terminal I/O and the final orchestrator delivery are inert).
 import { it, expect, vi, afterEach } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
@@ -24,6 +26,8 @@ import { QueueRepository } from "../src/domain/queue-repository.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, REFUSED_PREFIX } from "../src/domain/policies/parked-owner-consumer.js";
 import { runWakeLadderTick, makePermissionPromptReader, makePromptStateReader, classifyPromptAfterRefusal, queueRecoveryOwnsWake } from "../src/domain/queue-wake-ladder.js";
 import { startWakeLadderScheduler } from "../src/index.js";
+import { makeOperatorDeliveryEngine } from "../src/domain/gateway/operator-delivery-engine.js";
+import { HANDED_ON_ROUTE_MINUTES, handedOnRoutedRow } from "../src/domain/return-route.js";
 
 const databases: Database.Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -882,11 +886,13 @@ it("a new prompt that clears while the tick awaits hook reviews gets no stale wa
   await tick();
   const id = alerts()[0]!.qitemId;
   await later(14_000, "Notification", "permission_prompt");
+  const readHookReviews = vi.fn(async () => { await later(1_000, "UserPromptSubmit", null); return []; });
   await runWakeLadderTick({ db: f.db, queueRepo: repo, now: f.clock.value, log: () => {},
     resolveOrchestrator: () => lead, readPermissionPrompts: read, retryIntervalSeconds: 1,
-    // The seat moves on while this read is pending: its next turn starts, so the second prompt is gone.
-    readHookReviews: async () => { await later(1_000, "UserPromptSubmit", null); return []; },
+    // A separate cached hook-gate candidate keeps the read in flight while this seat's next turn clears its prompt.
+    readHookReviewCandidates: () => ["codex@hook-fixture"], readHookReviews,
     attemptWake: async (_id, target) => { woken.push(target); return "verified"; } });
+  expect(readHookReviews).toHaveBeenCalledOnce();
   expect(woken).toEqual([lead]);
   expect(newPromptNotes(id)).toEqual([]);
 });
@@ -1026,4 +1032,161 @@ it("a rung delivered on native input whose markers were lost: once a new prompt 
   expect(inputs.size).toBe(2);
   await tick();
   expect(inputs.size).toBe(2);
+});
+
+// The 0.7.26 re-walk's Codex starter (leg B): work handed over with a return route, and its seat asked one approval after
+// another. The first reached the person's conversation; each later one went to the alert's owner, which for routed work is
+// no one with a session, so nobody heard of it for about an hour.
+it("work with a return route: each new prompt reaches the route as its own task, once, and the earlier unclaimed task closes", async () => {
+  const { f, repo, lead, read, woken, later, alerts, newPromptNotes } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  const home = mkdtempSync(join(tmpdir(), "routed-prompts-"));
+  const engine = makeOperatorDeliveryEngine({ home, queueRepo: repo, registry: { loadHumanRegistry: () => ({ ok: true, entities: [] }) },
+    dispatch: () => { throw new Error("no gateway dispatch expected"); } });
+  // As the production readers see it: the seat waits at a permission prompt.
+  const tick = () => runWakeLadderTick({ db: f.db, queueRepo: repo, now: f.clock.value, log: () => {}, deliveryEngine: engine,
+    resolveOrchestrator: () => lead, readPermissionPrompts: read, retryIntervalSeconds: 1,
+    readPromptState: dest => (dest === f.name ? "blocked" : "unknown"), readPromptKind: dest => (dest === f.name ? "permission" : "unknown"),
+    attemptWake: async (_id, target) => { woken.push(target); return "verified"; } });
+  const relays = () => repo.list({ destinationSession: "front@kernel", limit: 100 }).filter(r => r.tags?.includes("return-route-relay"));
+  try {
+    await later(0, "Notification", "permission_prompt");
+    await tick();
+    expect(relays()).toHaveLength(1);
+    const first = relays()[0]!;
+    // Answered, and the seat meets its next prompt about 14 s later, before any tick reads it clear.
+    await later(14_000, "Notification", "permission_prompt");
+    await tick();
+    await tick();
+    const id = alerts()[0]!.qitemId;
+    expect(newPromptNotes(id)).toHaveLength(1);
+    expect(newPromptNotes(id)[0]!.transitionNote).toContain("relayed to front@kernel");
+    const open = relays().filter(r => r.state === "pending");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.qitemId).not.toBe(first.qitemId);
+    expect(open[0]!.body).toContain(`rig capture '${f.name}'`);
+    expect(repo.getById(first.qitemId)).toMatchObject({ state: "done", closureReason: "canceled" });
+    expect(woken).not.toContain(lead);
+    // The same prompt on later ticks adds nothing.
+    await tick();
+    await tick();
+    expect(relays()).toHaveLength(2);
+    expect(newPromptNotes(id)).toHaveLength(1);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// The 0.7.26 C4-P walk (Eval finding 2): a seat raised a prompt four minutes after handing its routed row on, held no open
+// routed work, and the person heard nothing for 51 minutes. Its prompt now follows the route of the work it just handed on.
+it("a seat that just handed its routed work on: its next prompt reaches that work's route, and the lookup has a window", async () => {
+  const { f, repo, lead, read, woken, later } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  await repo.handoff({ qitemId: goal.qitemId, fromSession: f.name, toSession: lead, nudge: false });
+  expect(handedOnRoutedRow(f.db, f.name)).toMatchObject({ qitemId: goal.qitemId, route: "front@kernel", minutes: 0 });
+  expect(handedOnRoutedRow(f.db, f.name, Date.now() + (HANDED_ON_ROUTE_MINUTES + 1) * 60_000)).toBeNull();
+  const home = mkdtempSync(join(tmpdir(), "handed-on-prompt-"));
+  const engine = makeOperatorDeliveryEngine({ home, queueRepo: repo, registry: { loadHumanRegistry: () => ({ ok: true, entities: [] }) },
+    dispatch: () => { throw new Error("no gateway dispatch expected"); } });
+  const relays = () => repo.list({ destinationSession: "front@kernel", limit: 100 }).filter(r => r.tags?.includes("return-route-relay"));
+  try {
+    await later(0, "Notification", "permission_prompt");
+    await runWakeLadderTick({ db: f.db, queueRepo: repo, now: f.clock.value, log: () => {}, deliveryEngine: engine,
+      resolveOrchestrator: () => lead, readPermissionPrompts: read, retryIntervalSeconds: 1,
+      readPromptState: dest => (dest === f.name ? "blocked" : "unknown"), readPromptKind: dest => (dest === f.name ? "permission" : "unknown"),
+      attemptWake: async (_id, target) => { woken.push(target); return "verified"; } });
+    expect(relays()).toHaveLength(1);
+    expect(relays()[0]!.body).toContain(goal.qitemId);
+    // With open routed work at the seat again, the handed-on lookup gives way to it.
+    await repo.create({ sourceSession: "front-2@kernel", destinationSession: f.name, body: "more", nudge: false,
+      returnRoute: "front-2@kernel", returnRouteBasis: "issued-actor" });
+    expect(handedOnRoutedRow(f.db, f.name)).toBeNull();
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+it.each(["pending", "owner-held"])("a failed new-prompt relay stays owed and retries once on a %s alert", async hold => {
+  const { f, repo, lead, read, woken, later, alerts, newPromptNotes } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  const home = mkdtempSync(join(tmpdir(), "retry-routed-prompt-"));
+  const engine = makeOperatorDeliveryEngine({ home, queueRepo: repo, registry: { loadHumanRegistry: () => ({ ok: true, entities: [] }) },
+    dispatch: () => { throw new Error("no gateway dispatch expected"); } });
+  const tick = () => runWakeLadderTick({ db: f.db, queueRepo: repo, now: f.clock.value, log: () => {}, deliveryEngine: engine,
+    resolveOrchestrator: () => lead, readPermissionPrompts: read, retryIntervalSeconds: 1,
+    readPromptState: dest => dest === f.name ? "blocked" : "unknown", readPromptKind: dest => dest === f.name ? "permission" : "unknown",
+    attemptWake: async (_id, target) => { woken.push(target); return "verified"; } });
+  const relays = () => repo.list({ destinationSession: "front@kernel", limit: 100 }).filter(r => r.tags?.includes("return-route-relay"));
+  try {
+    await later(0, "Notification", "permission_prompt");
+    await tick();
+    expect(relays()).toHaveLength(1);
+    const alert = alerts()[0]!;
+    if (hold === "owner-held") await repo.update({ qitemId: alert.qitemId, actorSession: alert.destinationSession,
+      state: "blocked", blockedOn: "external:person-answer", transitionNote: "Person is answering this prompt" });
+    const create = repo.create.bind(repo);
+    let failed = false;
+    const spy = vi.spyOn(repo, "create").mockImplementation(async input => {
+      if (!failed && input.tags?.includes("return-route-relay")) { failed = true; throw new Error("transient relay write failure"); }
+      return create(input);
+    });
+    await later(14_000, "Notification", "permission_prompt");
+    await tick();
+    expect(failed).toBe(true);
+    expect(relays().filter(r => r.state === "pending")).toHaveLength(0);
+    expect.soft(newPromptNotes(alert.qitemId)).toHaveLength(0);
+    await tick();
+    await tick();
+    expect(relays()).toHaveLength(2);
+    expect(relays().filter(r => r.state === "pending")).toHaveLength(1);
+    expect(newPromptNotes(alert.qitemId)).toHaveLength(1);
+    expect(newPromptNotes(alert.qitemId)[0]!.transitionNote).toContain("relayed to front@kernel");
+    spy.mockRestore();
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// W1: a seat's prompt is about the work in its hands. Work it claimed after handing routed work on, with a route or without,
+// takes over from the handed-on route; work it hasn't claimed yet doesn't. The window is exact, as the ladder's cutoff is.
+it("the handed-on route gives way to any work in progress, and its window is exact", async () => {
+  const { f, repo, lead } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  await repo.handoff({ qitemId: goal.qitemId, fromSession: f.name, toSession: lead, nudge: false });
+  const handedAt = Date.parse(repo.getById(goal.qitemId)!.tsUpdated);
+  const limitMs = HANDED_ON_ROUTE_MINUTES * 60_000;
+  expect(handedOnRoutedRow(f.db, f.name, handedAt + limitMs)).toMatchObject({ qitemId: goal.qitemId, minutes: HANDED_ON_ROUTE_MINUTES });
+  expect(handedOnRoutedRow(f.db, f.name, handedAt + limitMs + 30_000)).toBeNull();
+  const side = await repo.create({ sourceSession: lead, destinationSession: f.name, body: "an unrouted sub-task", nudge: false });
+  expect(repo.getById(side.qitemId)!.returnRoute ?? null).toBeNull();
+  expect(handedOnRoutedRow(f.db, f.name)).toMatchObject({ qitemId: goal.qitemId });
+  repo.claim({ qitemId: side.qitemId, destinationSession: f.name });
+  expect(handedOnRoutedRow(f.db, f.name)).toBeNull();
+});
+
+// A seat that hands its routed work on with handoff-and-complete closes it done with closure handed_off_to, keeping its route:
+// its next prompt reaches that work's route, as after a plain handoff.
+it("a seat that handed its routed work on with handoff-and-complete: its next prompt reaches that work's route", async () => {
+  const { f, repo, lead, read, woken, later } = promptEpisodeFixture();
+  const goal = await repo.create({ sourceSession: "front@kernel", destinationSession: f.name, body: "goal", nudge: false,
+    returnRoute: "front@kernel", returnRouteBasis: "issued-actor" });
+  repo.claim({ qitemId: goal.qitemId, destinationSession: f.name });
+  await repo.handoffAndComplete({ qitemId: goal.qitemId, fromSession: f.name, toSession: lead, nudge: false });
+  expect(repo.getById(goal.qitemId)).toMatchObject({ state: "done", closureReason: "handed_off_to" });
+  expect(handedOnRoutedRow(f.db, f.name)).toMatchObject({ qitemId: goal.qitemId, route: "front@kernel", minutes: 0 });
+  const home = mkdtempSync(join(tmpdir(), "handed-on-complete-prompt-"));
+  const engine = makeOperatorDeliveryEngine({ home, queueRepo: repo, registry: { loadHumanRegistry: () => ({ ok: true, entities: [] }) },
+    dispatch: () => { throw new Error("no gateway dispatch expected"); } });
+  const relays = () => repo.list({ destinationSession: "front@kernel", limit: 100 }).filter(r => r.tags?.includes("return-route-relay"));
+  try {
+    await later(0, "Notification", "permission_prompt");
+    await runWakeLadderTick({ db: f.db, queueRepo: repo, now: f.clock.value, log: () => {}, deliveryEngine: engine,
+      resolveOrchestrator: () => lead, readPermissionPrompts: read, retryIntervalSeconds: 1,
+      readPromptState: dest => (dest === f.name ? "blocked" : "unknown"), readPromptKind: dest => (dest === f.name ? "permission" : "unknown"),
+      attemptWake: async (_id, target) => { woken.push(target); return "verified"; } });
+    expect(relays()).toHaveLength(1);
+    expect(relays()[0]!.body).toContain(goal.qitemId);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

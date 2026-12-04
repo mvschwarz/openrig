@@ -5,15 +5,25 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
+import { PROMPT_ALERT_TAG } from "../src/domain/queue-wake-ladder.js";
+import { PAIR_SOURCE_SESSION } from "../src/domain/hosts/pairing-ask.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
+import { buildQueueTransfer } from "../src/domain/queue-transfer-export.js";
+import { parseQueueTransfer } from "../src/domain/queue-transfer-parse.js";
+import { AUTHORIZATION_KIND, parseAuthorization } from "../src/domain/queue-transfer-records.js";
+import { QueueTransferSource } from "../src/domain/queue-transfer-relinquish.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { queueRoutes } from "../src/routes/queue.js";
 import { missionControlRoutes } from "../src/routes/mission-control.js";
 
-const person = "reader@external", asker = "author@rig", relaySeat = "reviewer@rig";
-const registry = { ok: true as const, entities: [{ entityId: "reader", class: "human" as const, displayName: "Reader", address: person,
-  connectorBindings: [], prefs: { deliveryClass: "A" as const } }] };
+const person = "reader@external", secondPerson = "second-reader@external", asker = "author@rig", relaySeat = "reviewer@rig";
+const registry = { ok: true as const, entities: [
+  { entityId: "reader", class: "human" as const, displayName: "Reader", address: person,
+    connectorBindings: [], prefs: { deliveryClass: "A" as const } },
+  { entityId: "second-reader", class: "human" as const, displayName: "Second Reader", address: secondPerson,
+    connectorBindings: [], prefs: { deliveryClass: "A" as const } },
+] };
 const questions = ["first", "second"].map(id => ({ id, question: id,
   options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] }));
 const closes: (() => void)[] = [];
@@ -46,8 +56,9 @@ async function fixture(structured = false, extraQuestion = false, sharedChannel?
     headers: { "Content-Type": "application/json", "X-OpenRig-Session": actor }, body: JSON.stringify(body) });
   const relay = (fields: object = {}) => post(`/api/queue/${ask.qitemId}/relayed-answer`, relaySeat,
     { attributedTo: person, channel: "voice call", text: "  Not this week.\n", ...fields });
-  const correct = (fields: object) => post("/api/mission-control/action", person, { actorSession: person, verb: "answer", qitemId: ask.qitemId, ...fields });
-  return { db, bus, repo, contract, ask, relay, correct, post, history: () => repo.answersForAsk(ask.qitemId) };
+  const correct = (fields: object, actorSession = person) => post("/api/mission-control/action", actorSession,
+    { actorSession, verb: "answer", qitemId: ask.qitemId, ...fields });
+  return { app, db, bus, repo, contract, ask, relay, correct, post, history: () => repo.answersForAsk(ask.qitemId) };
 }
 
 it("returns an ordinary relay from a different seat with the verbatim words and honest provenance", async () => {
@@ -65,6 +76,54 @@ it("returns an ordinary relay from a different seat with the verbatim words and 
   const [answer] = f.history();
   expect(answer).not.toHaveProperty("answeredAt");
   expect(f.repo.getById(answer?.qitemId ?? "")).toMatchObject({ sourceSession: relaySeat, destinationSession: asker, replyTo: f.ask.qitemId });
+});
+
+it("refuses a relay to an ordinary ask at an agent's own address by naming it and its close, and keeps every excluded kind's own message", async () => {
+  const f = await fixture();
+  const conversation = "conversation-3f2a9c1b7e44@team";
+  const relayTo = async (qitemId: string, actor = conversation) => {
+    const response = await f.post(`/api/queue/${qitemId}/relayed-answer`, actor,
+      { attributedTo: person, channel: "this conversation", text: "Yes, launch" });
+    return { status: response.status, ...(await response.json() as { error: string; message: string }) };
+  };
+  // The conversation handed its goal over naming itself as the return route, as a front-door conversation does.
+  await f.repo.create({ sourceSession: conversation, destinationSession: asker, summary: "Goal", body: "Add word counts",
+    returnRoute: conversation, returnRouteBasis: "caller", nudge: false });
+  const question = await f.repo.create({ sourceSession: asker, destinationSession: conversation, summary: "Launch?",
+    body: "Should I launch the team?", nudge: false });
+  const refused = await relayTo(question.qitemId);
+  expect(refused).toMatchObject({ status: 409, error: "relayed_answer_refused" });
+  expect(refused.message).toMatch(new RegExp(`^This ask is addressed to ${conversation}, not to a registered person, so it takes no `
+    + `relayed answer\\. If you aren't the agent at that address, give the person's words to that agent\\. If you are, record their `
+    + `answer by closing it: OPENRIG_SESSION_NAME='${conversation}' rig queue update '${question.qitemId}' --state done `
+    + `--closure-reason no-follow-on --resolution '<their words>'$`));
+  expect(refused.message).not.toContain("permission requests or host pairing");
+  // An agent's ordinary seat isn't a conversation: the refusal says so without a close to copy.
+  const seatAsk = await f.repo.create({ sourceSession: asker, destinationSession: "dev-build@team", summary: "Plan?",
+    body: "Which plan?", nudge: false });
+  expect((await relayTo(seatAsk.qitemId, relaySeat)).message)
+    .toBe("This ask is addressed to dev-build@team, not to a registered person, so it takes no relayed answer.");
+  expect(f.repo.getById(question.qitemId)?.state).toBe("pending");
+  expect((await f.post(`/api/queue/${question.qitemId}/update`, conversation,
+    { state: "done", closureReason: "no-follow-on", resolution: "Yes, launch" })).status).toBe(200);
+  expect(f.repo.getById(question.qitemId)?.state).toBe("done");
+  // A native permission ask at a conversation is decided with `rig seat decide-permission`, not closed. It, and each other
+  // excluded kind there or at a registered person, keeps the existing refusal rather than the ordinary close.
+  const excluded = [
+    { destinationSession: conversation, tags: ["runner-permission"] },
+    { destinationSession: person, tags: ["runner-permission"] },
+    { destinationSession: person, humanIntent: "update" as const },
+    { destinationSession: conversation, tags: [PROMPT_ALERT_TAG] },
+    { destinationSession: conversation, sourceSession: PAIR_SOURCE_SESSION, evidenceRef: "pair-request:fixture" },
+  ];
+  for (const fields of excluded) {
+    const ask = await f.repo.create({ sourceSession: asker, summary: "Excluded", body: "May I proceed?",
+      evidenceRef: "/fixture/evidence", nudge: false, ...fields });
+    const kept = await relayTo(ask.qitemId, relaySeat);
+    expect(kept.status).toBe(409);
+    expect(kept.message).toContain("permission requests or host pairing");
+    expect(f.repo.getById(ask.qitemId)?.state).toBe("pending");
+  }
 });
 
 it("keeps other questions open and commits one return across failures and repeated submissions", async () => {
@@ -87,6 +146,41 @@ it("keeps other questions open and commits one return across failures and repeat
   expect(f.history()).toHaveLength(2);
   expect(new Set(f.history().map(answer => answer.qitemId)).size).toBe(1);
   expect(f.repo.getById(f.ask.qitemId)?.closureReason).toBe("relayed-answer");
+});
+
+it.each([false, true])("keeps partial and final fenced answers as history without return work (direct=%s)", async direct => {
+  const f = await fixture(true);
+  const { qitemId } = f.ask;
+  f.db.exec("INSERT INTO self_host_identity VALUES (1, 'origin', 'minted', 'reconciled')");
+  const { archive: archiveText } = buildQueueTransfer(f.db, { kind: "qitems", names: [qitemId] });
+  const archive = parseQueueTransfer(archiveText);
+  const authorization = parseAuthorization({ kind: AUTHORIZATION_KIND, operationId: "op", archiveDigest: archive.digest,
+    origin: archive.origin, destination: { hostId: "target", authorizedAt: "3", seatMapping: [] },
+    intervention: { kind: "online-handshake", actor: "operator", recordedAt: "3", limits: "local" } });
+  new QueueTransferSource(f.repo).relinquish({ archiveText, authorization, intervention: "dispatch relinquished", actor: { actorSession: "operator" } });
+  const scheduler = () => f.db.prepare(`SELECT state, claimed_at, blocked_on, closure_required_at, closure_reason
+    FROM queue_items WHERE qitem_id = ?`).get(qitemId);
+  const before = scheduler();
+  const partial = await f.relay({ questionId: "first", optionId: "no" });
+  expect(partial.status, await partial.text()).toBe(200);
+  const history = [expect.objectContaining({ kind: "relayed-answer", questionId: "first", qitemId: null })];
+  expect(f.history()).toEqual(history);
+  expect(scheduler()).toEqual(before);
+
+  const outbox = f.db.prepare("SELECT * FROM outbox_entries");
+  const beforeOutbox = outbox.all();
+  const final = { questionId: "second", optionId: "yes" };
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  const completion = await (direct ? f.correct(final) : f.relay(final));
+  const response = await completion.json();
+  expect(completion.status, JSON.stringify(response)).toBe(200);
+  if (!direct) expect(response).toMatchObject({ historyOnly: true, replyQitemId: null });
+  expect(f.history()).toEqual([...history, expect.objectContaining({ questionId: "second", kind: direct ? "direct-answer" : "relayed-answer" })]);
+  expect(f.repo.transitionLog.listForQitem(qitemId).at(-1)?.transitionNote).toContain(direct ? "Yes" : "Not this week.");
+  expect(outbox.all()).toEqual(beforeOutbox);
+  expect(scheduler()).toEqual(before);
+  expect(f.db.prepare("SELECT qitem_id FROM queue_transfer_relinquished").pluck().all()).toEqual([qitemId]);
+  expect(f.db.prepare("SELECT qitem_id FROM queue_items WHERE reply_to = ?").all(qitemId)).toEqual([]);
 });
 
 it("returns an exact-question direct correction without replacing the relay or reopening the ask", async () => {
@@ -129,6 +223,90 @@ it("returns an unplaced app reply verbatim without settling an ambiguous questio
   for (const question of ["first: first", "second: second", "third: third"]) expect(body).toContain(question);
 });
 
+it("closes an ask that has a relay with Send and close, keeping the relay and its attribution, and a retry sends nothing twice (#3556)", async () => {
+  const f = await fixture(true, true);
+  expect((await f.relay({ questionId: "first" })).status).toBe(200);
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  const words = "Drop it; we're not shipping this quarter.";
+  const res = await f.correct({ decision: words, closeAsk: true });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ answer: { outcome: "answered", unanswered: [] } });
+  const ask = f.repo.getById(f.ask.qitemId);
+  expect(ask).toMatchObject({ state: "done", closureReason: "relayed-answer" });
+  const returns = () => f.repo.list({ limit: 50 }).filter(item => item.replyTo === f.ask.qitemId);
+  expect(returns()).toHaveLength(1);
+  const body = returns()[0]?.body ?? "";
+  expect(body).toContain(`Whole reply from ${person}, closing the ask with 2 questions unanswered (second, third):\n${words}`);
+  expect(body).toContain(`RELAYED answer attributed to ${person}; recorded by ${relaySeat}`);
+  expect(f.history()).toEqual([
+    expect.objectContaining({ kind: "relayed-answer", questionId: "first", by: person, recordedBy: relaySeat }),
+    expect.objectContaining({ kind: "direct-answer", questionId: null, text: words, by: person }),
+  ]);
+  // The same close again: the ask stays closed, and nothing more goes back.
+  const retry = await f.correct({ decision: words, closeAsk: true });
+  expect(retry.status).toBe(200);
+  expect(returns()).toHaveLength(1);
+  expect(f.history()).toHaveLength(2);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done", closureReason: "relayed-answer" });
+});
+
+it("closes with Send and close even after the same words went back unplaced without closing (#3556)", async () => {
+  const f = await fixture(true, true);
+  expect((await f.relay({ questionId: "first" })).status).toBe(200);
+  const words = "None of these; let's talk.";
+  const unplaced = await f.correct({ decision: words });
+  expect(unplaced.status).toBe(200);
+  expect(await unplaced.json()).toMatchObject({ answer: { outcome: "recorded", unplaced: true } });
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "pending" });
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  expect((await f.correct({ decision: words, closeAsk: true })).status).toBe(200);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done", closureReason: "relayed-answer" });
+});
+
+it("sends a Send and close that comes too late back unplaced once, however often it's retried (#3556)", async () => {
+  const f = await fixture(true, true);
+  expect((await f.relay({ questionId: "first" })).status).toBe(200);
+  expect((await f.correct({ decision: "Drop it.", closeAsk: true })).status).toBe(200);
+  expect(f.repo.getById(f.ask.qitemId)).toMatchObject({ state: "done" });
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  const late = await f.correct({ decision: "Actually, ship the first part.", closeAsk: true });
+  expect(await late.json()).toMatchObject({ answer: { outcome: "recorded", unplaced: true } });
+  vi.setSystemTime(new Date("2026-02-03T04:05:08Z"));
+  const retry = await f.correct({ decision: "Actually, ship the first part.", closeAsk: true });
+  expect(await retry.json()).toMatchObject({ answer: { outcome: "recorded", unplaced: true } });
+  const unplaced = f.history().filter(answer => "kind" in answer && answer.kind === "unplaced-reply");
+  expect(unplaced).toEqual([expect.objectContaining({ text: "Actually, ship the first part." })]);
+  expect(f.repo.list({ limit: 50 }).filter(item => item.replyTo === f.ask.qitemId)).toHaveLength(2);
+  // The first close retried after that late one returns the close, not a new unplaced reply.
+  vi.setSystemTime(new Date("2026-02-03T04:05:09Z"));
+  const first = await f.correct({ decision: "Drop it.", closeAsk: true });
+  expect(await first.json()).toMatchObject({ answer: { outcome: "answered" } });
+  expect(f.repo.list({ limit: 50 }).filter(item => item.replyTo === f.ask.qitemId)).toHaveLength(2);
+});
+
+it("shows an unplaced direct reply receipt as ambiguous on a claimed ask", async () => {
+  const f = await fixture(true);
+  const { qitemId } = f.ask;
+  expect((await f.relay({ questionId: "first" })).status).toBe(200);
+  f.repo.claim({ qitemId, destinationSession: person });
+  const note = "Check the revised schedule.";
+  expect((await f.post(`/api/queue/${qitemId}/update`, asker, { transitionNote: note })).status).toBe(200);
+
+  const reply = "I need more time.";
+  expect((await f.correct({ decision: reply }, secondPerson)).status).toBe(200);
+  expect(f.history()).toContainEqual(expect.objectContaining({ kind: "unplaced-reply", by: secondPerson, text: reply }));
+  const shown = await f.app.request(`/api/queue/${qitemId}`);
+  expect(shown.status).toBe(200);
+  expect(await shown.json()).toMatchObject({
+    state: "in-progress",
+    notesSinceClaim: {
+      count: 1, latest: { actorSession: asker, excerpt: note },
+      ambiguous: { kind: "note-or-receipt", count: 1,
+        latest: { actorSession: secondPerson, excerpt: "Direct reply returned without placing it" } },
+    },
+  });
+});
+
 it("keeps the actual person's earlier click in the history when the first relay is written", async () => {
   const f = await fixture(true);
   const by = "another-reader@external";
@@ -137,6 +315,20 @@ it("keeps the actual person's earlier click in the history when the first relay 
   expect((await f.relay({ questionId: "second" })).status).toBe(200);
   expect(f.history()).toEqual([
     expect.objectContaining({ kind: "direct-answer", questionId: "first", optionId: "yes", text: "Yes", by, at: "2026-02-03T04:05:06.000Z" }),
+    expect.objectContaining({ kind: "relayed-answer", questionId: "second", recordedBy: relaySeat }),
+  ]);
+});
+
+it("keeps the person's earlier typed answer, with its last words, in the history when the first relay is written (#3556)", async () => {
+  const f = await fixture(true);
+  const by = "another-reader@external";
+  f.repo.recordHumanAnswer({ qitemId: f.ask.qitemId, actorSession: by, primaryUser: true, questionId: "first", optionId: "", text: "Maybe" });
+  vi.setSystemTime(new Date("2026-02-03T04:05:07Z"));
+  f.repo.recordHumanAnswer({ qitemId: f.ask.qitemId, actorSession: by, primaryUser: true, questionId: "first", optionId: "", text: "Yes, after review" });
+  vi.setSystemTime(new Date("2026-02-03T04:05:08Z"));
+  expect((await f.relay({ questionId: "second" })).status).toBe(200);
+  expect(f.history()).toEqual([
+    expect.objectContaining({ kind: "direct-answer", questionId: "first", text: "Yes, after review", by, at: "2026-02-03T04:05:07.000Z" }),
     expect.objectContaining({ kind: "relayed-answer", questionId: "second", recordedBy: relaySeat }),
   ]);
 });

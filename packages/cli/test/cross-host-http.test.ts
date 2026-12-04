@@ -244,6 +244,30 @@ describe("send --host (http branch)", () => {
     expect(process.exitCode).toBeUndefined();
   });
 
+  it("http host: tells the remote daemon the send came from another host, and prints its advisory as given", async () => {
+    const advisory = "This message carries no sender identity, so dev-impl@my-rig has no way of knowing who sent it, and it created no queue task and no return route. It came from another host.";
+    const h = mockClient(() => ({ status: 200, data: { ok: true, submission: "unconfirmed", warning: advisory } }));
+    await sendCommand(httpDeps(h)).parseAsync(["--host", "vps-b", "dev-impl@my-rig", "Build the login page"], { from: "user" });
+    expect(h.calls).toHaveLength(1);
+    expect((h.calls[0]!.body as Record<string, unknown>).fromAnotherHost).toBe(true);
+    expect(captured.stdoutLines).toContain(`Advisory: ${advisory}`);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each(["confirmed", "unconfirmed"])("http host: reports a %s typed submission without overstating receipt", async (submission) => {
+    const h = mockClient(() => ({ status: 200, data: { ok: true, submission } }));
+    await sendCommand(httpDeps(h)).parseAsync(["--host", "vps-b", "dev-impl@my-rig", "hello"], { from: "user" });
+    expect(h.calls).toHaveLength(1);
+    expect(sshRunnerNeverCalled).not.toHaveBeenCalled();
+    if (submission === "unconfirmed") {
+      expect(captured.stdoutLines).toContain("Typed into dev-impl@my-rig, unconfirmed: OpenRig couldn't confirm the agent took it.");
+      expect(captured.stdoutLines).not.toContain("Sent to dev-impl@my-rig");
+    } else {
+      expect(captured.stdoutLines).toContain("Sent to dev-impl@my-rig");
+    }
+    expect(process.exitCode).toBeUndefined();
+  });
+
   // S3 wave-1 fix round 1 (r2 F2): the http cross-host leg cannot run the
   // pane-effect check from the origin host — with --verify it must say so
   // honestly instead of echoing the remote transport verdict as if verified.

@@ -1,3 +1,4 @@
+import { resolveQueueWriterIdentity } from "./queue-writer-runtime.js";
 import { Hono, type Context } from "hono";
 import type { RigRepository } from "../domain/rig-repository.js";
 import { NetworkBindingError, NetworkBindingStore } from "../domain/network/network-bindings.js";
@@ -8,6 +9,8 @@ import type { HubConnect } from "../domain/network/hub-client.js";
 import type { QueueRepository } from "../domain/queue-repository.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
+import { conversationIssuedAddress, issuedReturnAddress, isConversationKeyTag } from "../domain/return-route.js";
+import { fromLocalClient, requireSenderIdentity } from "./require-sender-identity.js";
 import { OPENRIG_HOME } from "../openrig-compat.js";
 
 /** A local seat's connections to a remote hub (`rig network`). Reads list every binding with its state and last contact,
@@ -23,6 +26,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   router.use("/bindings/:id/credential", requireAuth);
   router.use("/bindings/:id", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
   router.use("/installations", requireAuth);
+  router.use("/installations/:id/unenroll", requireAuth);
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
@@ -41,17 +45,22 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     const connector = c.get("networkConnector" as never) as { snapshot(): unknown } | undefined;
     // Hub items someone else closed before a binding's result reached them: a conflict the person sees.
     const enrolled = installations(c);
-    const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b) }));
+    const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
+      network: enrolled.networkOf(b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null });
   });
 
-  // With a hub URL and token, bind to that hub directly; with only a participant name, through the enrolled account.
+  // With a hub URL and token, bind to that hub directly; with only a participant name, through an enrolled account
+  // (`network` names which enrollment when there are several).
   router.post("/bindings", async (c) => {
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
       if (body.hubUrl === undefined && body.token === undefined && body.participantName !== undefined) {
-        return c.json(await installations(c).connect(store(c), { session: body.session, name: body.participantName }), 201);
+        // With the enrollment it went through, as status shows it, so a choice made without a selector is visible.
+        const enrolled = installations(c);
+        const binding = await enrolled.connect(store(c), { session: body.session, name: body.participantName, network: body.network });
+        return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
       }
       return c.json(store(c).create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
     } catch (error) { return refused(c, error); }
@@ -77,6 +86,12 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     try {
       return c.json(await installations(c).enroll(store(c), { code: body.code, site: body.site, allowHttp: body.allowHttp, replace: body.replace }), 201);
     } catch (error) { return refused(c, error); }
+  });
+
+  // One enrollment ends: its bindings here first, then its installation at the account. The other enrollments are untouched.
+  router.post("/installations/:id/unenroll", async (c) => {
+    try { return c.json(await installations(c).unenroll(store(c), c.req.param("id"))); }
+    catch (error) { return refused(c, error); }
   });
 
   // The binding ends here first, then a binding made through the account is dropped there, which revokes its name.
@@ -117,7 +132,23 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
       const target = bound(c);
-      return c.json(await originateNetworkRequest(requestDeps(c), target, { peer: body.peer, requestId: body.requestId, body: body.body, summary: body.summary }), 201);
+      const deps = requestDeps(c);
+      // The same issued-address and attribution rules as queue create. Nothing changes the request's owner:
+      // OpenRig keeps it until the hub answers; the caller reads that same id, not a second answer item.
+      const tags = fromLocalClient(c) && Array.isArray(body.tags) ? body.tags.filter(isConversationKeyTag) : [];
+      const issued = body.returnRoute === "auto" && typeof body.requestId === "string"
+        ? conversationIssuedAddress(deps.db, tags) ?? issuedReturnAddress(body.requestId.trim()) : null;
+      const derived = requireSenderIdentity(c, { verb: "network request" });
+      const identity = derived.ok ? derived : { ok: true as const, session: issued ?? target.localSession, provenance: "claimed:v1" as const };
+      const result = await originateNetworkRequest(deps, target, {
+        peer: body.peer, requesterOf: body.requesterOf, requestId: body.requestId, body: body.body, summary: body.summary,
+        caller: { sourceSession: identity.session, ...resolveQueueWriterIdentity(c, identity), tags,
+          ...(issued ? { returnRoute: issued, returnRouteBasis: derived.ok ? "issued" : "issued-actor" } : {}) },
+      });
+      // Read the stored attribution on retries too: a retry never replaces the first caller or its route.
+      const local = deps.queueRepo.getById(result.localQitemId);
+      return c.json({ ...result, sourceSession: local?.sourceSession ?? null,
+        returnRoute: local?.returnRoute ?? null, returnRouteBasis: local?.returnRouteBasis ?? null }, 201);
     } catch (error) { return refused(c, error); }
   });
 

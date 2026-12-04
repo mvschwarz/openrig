@@ -1,6 +1,6 @@
 import { isPerSeatRoleStartupFile } from "./managed-blocks.js";
 import type { Binding, StartupFile } from "./types.js";
-import type { ProjectionPlan } from "./projection-planner.js";
+import type { ClaudeFragmentEntry, ProjectionPlan } from "./projection-planner.js";
 import type { ClaudeResumeRotation } from "./native-process-lineage.js";
 
 // -- Bridge type: NodeBinding extends Binding with cwd --
@@ -12,7 +12,12 @@ export interface NodeBinding extends Binding {
   cwd: string;
   /** In-place Claude continuation only: executable observed before the old process exits. */
   claudeExecutable?: string;
+  /** #3766: with a kept pane's `claudeExecutable` (a resolved file), the installation's launcher carried forward from the
+   *  running Claude: its launch record, or a reconstruction from its command line and PATH. */
+  claudeLauncher?: { path: string; how: string; reconstructed: boolean };
   claudeLaunch?: import("./claude-continuation-launch.js").ClaudeContinuationLaunch;
+  /** Resolved startup selection for the launch, when it can differ from the saved seat. */
+  claudeActivitySelected?: boolean;
   model?: string;
   effort?: string;
   /** Claude-only, session-scoped Advisor model. */
@@ -162,9 +167,12 @@ export type HarnessLaunchResult = {
     /** Launch notes for the person, such as a community harness whose launch identity is unavailable. */
     warnings?: string[];
     launchedProcess?: import("./native-process-lineage.js").ClaudeLaunchedProcess;
-    /** Claude managed launches: the frozen executable the launch ran and whether it is a #! script (#2341), which a later
-     *  proof of that launch needs as readiness has it (the handover recovery, #2985). */
-    launchedExecutable?: { path: string; isScript: boolean };
+    /** Claude: the executable the launch ran (a managed launch's frozen one, or a classic continuation's verified launch
+     *  path) and whether it is a #! script (#2341), which a later proof of that launch needs as readiness has it (the
+     *  handover recovery, #2985). */
+    /** `launcher`: the installation's launcher the launch went through (#3766), when it differs from `path`, the file it
+     *  selected (a managed launch runs the file its PATH's `claude` resolved to). */
+    launchedExecutable?: { path: string; isScript: boolean; launcher?: string; launcherHow?: string; launcherReconstructed?: boolean };
     /** Codex (#1524): the native process a managed resume was proven on from Codex's own records. Restore's join
      *  compares the process it verifies later against this one before it reports the seat resumed. */
     resumedProcess?: { pid: number; startedAt: string } }
@@ -175,6 +183,8 @@ export type HarnessLaunchResult = {
   // conversation doesn't exist; other `retry_fresh` failures (such as a pane back at its shell)
   // leave it unset.
   | { ok: false; error: string; recovery?: HarnessLaunchRecovery; evidence?: string; missingConversation?: true;
+    /** With `recovery: "attention_required"`: the launch notes of the launch kept for attention, which still runs. */
+    warnings?: string[];
     probe?: import("./native-resume-probe-evidence.js").NativeResumeProbeEvidence;
     /** The native resume probe's code for the startup gate that stopped the launch (for example `hook_trust_gate`),
      *  when one did. Reporting only: it changes no recovery decision. */
@@ -250,6 +260,10 @@ export interface ForkSource {
  *  `launchInstructions`, the launch's own developer instructions and no file at all. */
 export interface GuidanceChoice { file: string | null; note?: string; launchInstructions?: true }
 
+/** Prepare before typing and await after paste, before Enter. A warning describes a change to the staged text.
+ *  Cancel releases the request and must be idempotent. */
+export type PreparedInput = (() => Promise<void | string>) & { cancel?: () => void };
+
 export interface RuntimeAdapter {
   /** Optional environment-driver v1 operations. Absence means unsupported; the host launch path is unchanged. */
   readonly environment?: Pick<import("./environment-platform.js").EnvironmentPlatform, "protocolVersion" | "create" | "attach" | "project" | "validate" | "forNode">;
@@ -261,6 +275,8 @@ export interface RuntimeAdapter {
   /** Check launch preconditions before an in-place handover ends the predecessor.
    * A concrete conflict refuses; an inconclusive check may allow launch with a warning. */
   preflightLaunch?(binding: NodeBinding): Promise<{ ok: true; warnings?: string[] } | { ok: false; error: string }>;
+  /** Native input acknowledgement, when supported. Preparation must precede the paste it acknowledges. */
+  prepareInput?(sessionName: string, text: string): PreparedInput;
   /** The file an adapter's project() writes for a skill when it lives outside
    *  the Claude project tree, for "already in place" detection. Absent = the
    *  instantiator's default target. */
@@ -284,6 +300,9 @@ export interface RuntimeAdapter {
   /** Project resources from a projection plan to the runtime target locations. */
   project(plan: ProjectionPlan, binding: NodeBinding): Promise<ProjectionResult>;
 
+  /** Refresh opted-in fragments before a native start without replaying unrelated projection. */
+  refreshRuntimeFragments?(entries: ClaudeFragmentEntry[], binding: NodeBinding): ProjectionResult;
+
   /** Deliver startup files. Claude's post-launch path can reuse the orchestrator's checked send.
    * The adapter still owns file reads, ordering, provisioning and required/optional errors. */
   deliverStartup(files: ResolvedStartupFile[], binding: NodeBinding, sendInteractiveText?: (text: string) => Promise<void>): Promise<StartupDeliveryResult>;
@@ -305,8 +324,8 @@ export interface RuntimeAdapter {
       resumeType?: string;
       /** Explicit selected-history startup rechecks identity at the adapter's actual input boundary. */
       beforeNativeDispatch?: () => boolean;
-      /** Fresh successor in the retired occupant's pane; not an adopt, resume or fork. */
-      freshInPlace?: boolean },
+      /** A successor launched in a reused pane that still holds the retired occupant's output. */
+      inPlace?: boolean },
   ): Promise<HarnessLaunchResult>;
 
   /** Observe an already launched fork without sending input or starting another process. */

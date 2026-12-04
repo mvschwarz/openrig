@@ -2,8 +2,12 @@
 // the tile, where it stayed. These cells run the real pinned tile script on isolated tmux servers: a 160x50 seat, and a
 // 100x30 "tile" (a pane on a second server running the tile's argv, as a Herdr tile does), with focus in and out sent as
 // the terminal would send them.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import nodePath from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { pinnedTileAttachArgv, SEAT_PIN_HEIGHT_OPTION, SEAT_PIN_WIDTH_OPTION, tileAttachArgv } from "../src/domain/terminal/tile-attach.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -26,29 +30,57 @@ async function eventually(read: () => string, want: string): Promise<string> {
   return seen;
 }
 
-/** A seat session at 160x50 with a managed identity, on a server an anchor session keeps alive through a replacement. */
-function seatOn(name: string, session = "seat@rig") {
+/** A seat session at 160x50 (or the size given; none, as OpenRig creates seats) with a managed identity, on a server an
+ * anchor session keeps alive through a replacement. */
+function seatOn(name: string, session = "seat@rig", size = ["-x", "160", "-y", "50"]) {
   const socket = server(name);
   tmux(socket, ["new-session", "-d", "-s", "anchor", "sleep 120"]);
-  const create = () => tmux(socket, ["new-session", "-d", "-s", session, "-x", "160", "-y", "50", "-e", "OPENRIG_NODE_ID=node1", "sleep 120"]);
+  const create = () => tmux(socket, ["new-session", "-d", "-s", session, ...size, "-e", "OPENRIG_NODE_ID=node1", "sleep 120"]);
   create();
   const read = (format: string) => tmux(socket, ["display-message", "-p", "-t", `=${session}:`, format]).trim();
   const option = (name: string) => tmux(socket, ["show-options", "-wqv", "-t", `=${session}:`, name]).trim();
   const hooks = () => tmux(socket, ["show-hooks", "-t", session]).split("\n").filter(line => line.includes("resize-window")).map(line => line.split(" ")[0]);
   const clients = () => tmux(socket, ["list-clients", "-F", "#{session_name}"]).trim();
-  return { socket, session, create, size: () => read("#{window_width}x#{window_height}"), sessionId: () => read("#{session_id}"), option, hooks, clients };
+  const clientPid = () => Number(tmux(socket, ["list-clients", "-F", "#{client_pid}"]).trim());
+  const inMode = () => read("#{pane_in_mode}");
+  return { socket, session, create, size: () => read("#{window_width}x#{window_height}"), sessionId: () => read("#{session_id}"), option, hooks, clients, clientPid, inMode };
 }
 
-/** The tile: the real pinned argv in a 100x30 pane on its own server. Focus in is ESC [ I, focus out ESC [ O. */
-function tileOn(seat: ReturnType<typeof seatOn>) {
+/** The tile: the real pinned argv in a 100x30 pane (or the size given) on its own server. Focus in is ESC [ I, focus out ESC [ O. */
+function tileOn(seat: ReturnType<typeof seatOn>, localeLess = false, readOnly = false, [x, y] = ["100", "30"]) {
   const socket = server("tile");
-  const argv = pinnedTileAttachArgv("tmux", ["-L", seat.socket], seat.session);
-  tmux(socket, ["new-session", "-d", "-s", "tile", "-x", "100", "-y", "30", `env -u TMUX ${argv.map(shellQuote).join(" ")}`]);
+  const argv = readOnly ? tileAttachArgv("tmux", ["-L", seat.socket], seat.session, true)
+    : pinnedTileAttachArgv("tmux", ["-L", seat.socket], seat.session);
+  const locale = localeLess ? "-u LANG -u LC_ALL -u LC_CTYPE " : "";
+  tmux(socket, ["new-session", "-d", "-s", "tile", "-x", x, "-y", y, `env -u TMUX ${locale}${argv.map(shellQuote).join(" ")}`]);
   const focus = (key: "49" | "4f") => tmux(socket, ["send-keys", "-t", "tile", "-H", "1b", "5b", key]);
-  return { socket, focusIn: () => focus("49"), focusOut: () => focus("4f"), close: () => tmux(socket, ["kill-server"]) };
+  const panePid = () => Number(tmux(socket, ["display-message", "-p", "-t", "tile", "#{pane_pid}"]).trim());
+  return { socket, focusIn: () => focus("49"), focusOut: () => focus("4f"), close: () => tmux(socket, ["kill-server"]), panePid };
 }
 
 describe("a Herdr view's writable tile pins its seat before each attach", () => {
+  it("#4220 a locale-less writable client preserves the seat's Unicode output", async () => {
+    const seat = seatOn("unicode", "seat雪@rig");
+    const text = "UNICODE: ╭─ José → • ✻ 雪 ─╮ END";
+    tmux(seat.socket, ["send-keys", "-t", seat.session, "-l", text]);
+    tmux(seat.socket, ["send-keys", "-t", seat.session, "Enter"]);
+    const tile = tileOn(seat, true);
+    expect(await eventually(() => tmux(seat.socket, ["list-clients", "-F", "#{client_utf8}"]).trim(), "1")).toBe("1");
+    expect(await eventually(() => tmux(tile.socket, ["capture-pane", "-p", "-t", "tile"]).includes(text) ? "Unicode" : "", "Unicode")).toBe("Unicode");
+    expect(seat.size()).toBe("160x50");
+  });
+
+  it("#4220 a locale-less observer preserves Unicode without attaching or resizing the seat", async () => {
+    const seat = seatOn("unicode-observer", "seat雪@rig");
+    const text = "OBSERVER: ╭─ José → • ✻ 雪 ─╮ END";
+    tmux(seat.socket, ["send-keys", "-t", seat.session, "-l", text]);
+    tmux(seat.socket, ["send-keys", "-t", seat.session, "Enter"]);
+    const tile = tileOn(seat, true, true);
+    expect(await eventually(() => tmux(tile.socket, ["capture-pane", "-p", "-t", "tile"]).includes(text) ? "Unicode" : "", "Unicode")).toBe("Unicode");
+    expect(seat.clients()).toBe("");
+    expect(seat.size()).toBe("160x50");
+  });
+
   it("keeps the seat at its size while the tile watches, fits it only while the tile has focus, and gives the size back", async () => {
     const seat = seatOn("watch");
     const tile = tileOn(seat);
@@ -65,6 +97,23 @@ describe("a Herdr view's writable tile pins its seat before each attach", () => 
     expect(await eventually(seat.size, "100x30")).toBe("100x30");
     tile.close();
     expect(await eventually(seat.size, "160x50")).toBe("160x50"); // the tile closed: its own size again
+  });
+
+  // A terminal closing a tile hangs up its pane. A tmux client that exits on a hangup leaves its session before tmux runs
+  // client-detached, so that hook runs in another session's context and the seat's own hook isn't read: without the
+  // tile's own give-back, the seat stayed at the tile's size. Each way of hanging up is driven exactly, not left to a race.
+  it.each([
+    ["its tmux client", (seat: ReturnType<typeof seatOn>) => process.kill(seat.clientPid(), "SIGHUP")],
+    ["its whole pane", (_seat: ReturnType<typeof seatOn>, tile: ReturnType<typeof tileOn>) => process.kill(-tile.panePid(), "SIGHUP")],
+  ] as const)("gives the seat its own size back when %s gets a hangup while the tile has focus", async (_label, hangUp) => {
+    const seat = seatOn("hangup");
+    const tile = tileOn(seat);
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    tile.focusIn();
+    expect(await eventually(seat.size, "100x30")).toBe("100x30");
+    hangUp(seat, tile);
+    expect(await eventually(seat.size, "160x50")).toBe("160x50");
+    expect([seat.option("window-size"), seat.option(SEAT_PIN_WIDTH_OPTION), seat.option(SEAT_PIN_HEIGHT_OPTION)]).toEqual(["manual", "160", "50"]);
   });
 
   it("pins a replacement session with the same seat identity before the tile attaches to it", async () => {
@@ -96,7 +145,70 @@ describe("a Herdr view's writable tile pins its seat before each attach", () => 
       await pause(600); // the hooks run in the background; give a resize the time a fit takes above
       expect(seat.option("window-size")).toBe("");
       expect(seat.size()).toBe("100x29");
+      expect(seat.inMode()).toBe("0"); // #4288: a hook that doesn't act shows nothing over the seat's pane
     }
+  });
+
+  // #4288: OpenRig creates a seat without a size, so until a client sizes it, its window is at tmux's default 80x24.
+  it("#4288 a never-sized seat takes its first tile's size, without focus too, and keeps it after the tile closes", async () => {
+    const seat = seatOn("never", "seat@rig", []);
+    expect(seat.size()).toBe("80x24");
+    const tile = tileOn(seat);
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    // No focus yet, as with a terminal that doesn't report focus: the tile's size under its status line.
+    expect(seat.size()).toBe("100x29");
+    expect([seat.option("window-size"), seat.option(SEAT_PIN_WIDTH_OPTION), seat.option(SEAT_PIN_HEIGHT_OPTION)]).toEqual(["manual", "100", "29"]);
+    tile.focusIn();
+    expect(await eventually(seat.size, "100x30")).toBe("100x30");
+    tile.focusOut();
+    expect(await eventually(seat.size, "100x29")).toBe("100x29");
+    tile.close();
+    await pause(600);
+    expect(seat.size()).toBe("100x29");
+    const again = tileOn(seat, false, false, ["150", "45"]); // reopened at another size: the seat has its own size now
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    expect([seat.size(), seat.option(SEAT_PIN_WIDTH_OPTION), seat.option(SEAT_PIN_HEIGHT_OPTION)]).toEqual(["100x29", "100", "29"]);
+    again.focusIn();
+    expect(await eventually(seat.size, "150x45")).toBe("150x45");
+    again.focusOut();
+    expect(await eventually(seat.size, "100x29")).toBe("100x29");
+  });
+
+  it("#4288 a never-sized replacement takes the watching tile's size", async () => {
+    const seat = seatOn("never-replace", "seat@rig", []);
+    tileOn(seat);
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    const first = seat.sessionId();
+    tmux(seat.socket, ["kill-session", "-t", first]);
+    seat.create(); // a fresh launch or a restore: a new session, again without a size
+    const followed = () => (seat.sessionId() !== first && seat.clients() === seat.session ? "followed" : "");
+    expect(await eventually(followed, "followed")).toBe("followed");
+    expect(seat.size()).toBe("100x29");
+    expect([seat.option("window-size"), seat.option(SEAT_PIN_WIDTH_OPTION), seat.option(SEAT_PIN_HEIGHT_OPTION)]).toEqual(["manual", "100", "29"]);
+  });
+
+  it("#4288 a seat a person's terminal sized first keeps that size while a tile watches", async () => {
+    const seat = seatOn("person", "seat@rig", []);
+    const person = server("person");
+    tmux(person, ["new-session", "-d", "-s", "p", "-x", "200", "-y", "60", `env -u TMUX tmux -L ${seat.socket} attach -t ${shellQuote(`=${seat.session}`)}`]);
+    expect(await eventually(seat.size, "200x59")).toBe("200x59");
+    tmux(person, ["kill-server"]);
+    expect(await eventually(seat.clients, "")).toBe("");
+    const tile = tileOn(seat);
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    expect(seat.size()).toBe("200x59"); // not the 80x24 it was created at
+    expect([seat.option(SEAT_PIN_WIDTH_OPTION), seat.option(SEAT_PIN_HEIGHT_OPTION)]).toEqual(["200", "59"]);
+    tile.focusIn();
+    expect(await eventually(seat.size, "100x30")).toBe("100x30");
+    tile.focusOut();
+    expect(await eventually(seat.size, "200x59")).toBe("200x59");
+  });
+
+  it("#4288 a seat created at 80x24 on purpose keeps that size", async () => {
+    const seat = seatOn("chosen", "seat@rig", ["-x", "80", "-y", "24"]);
+    tileOn(seat);
+    expect(await eventually(seat.clients, seat.session)).toBe(seat.session);
+    expect([seat.size(), seat.option(SEAT_PIN_WIDTH_OPTION), seat.option(SEAT_PIN_HEIGHT_OPTION)]).toEqual(["80x24", "80", "24"]);
   });
 
   it("after the complete unpin, a size the person fixes is theirs: focus, blur, close and the next tile leave it", async () => {
@@ -143,6 +255,30 @@ describe("a Herdr view's writable tile pins its seat before each attach", () => 
     expect(seat.option(SEAT_PIN_WIDTH_OPTION)).toBe("");
     expect(seat.hooks()).toEqual([]);
     expect(seat.size()).toBe("160x50");
+  });
+
+  // A Herdr view of a team: several seats on one server, each watched by its own tile. A client format in the focus hook
+  // can name another tile's client, so each seat took the other tile's size; the hook reads its own client's size instead.
+  it("fits each of two seats on one server to its own focused tile, not the other tile", async () => {
+    const socket = server("two");
+    tmux(socket, ["new-session", "-d", "-s", "a@rig", "-x", "160", "-y", "50", "-e", "OPENRIG_NODE_ID=nodeA", "sleep 120"]);
+    tmux(socket, ["new-session", "-d", "-s", "b@rig", "-x", "140", "-y", "45", "-e", "OPENRIG_NODE_ID=nodeB", "sleep 120"]);
+    const size = (session: string) => () => tmux(socket, ["display-message", "-p", "-t", `=${session}:`, "#{window_width}x#{window_height}"]).trim();
+    const watch = (session: string, x: string, y: string) => {
+      const tile = server("tile");
+      const argv = pinnedTileAttachArgv("tmux", ["-L", socket], session);
+      tmux(tile, ["new-session", "-d", "-s", "tile", "-x", x, "-y", y, `env -u TMUX ${argv.map(shellQuote).join(" ")}`]);
+      return () => tmux(tile, ["send-keys", "-t", "tile", "-H", "1b", "5b", "49"]);
+    };
+    const focusA = watch("a@rig", "100", "30");
+    const focusB = watch("b@rig", "90", "25");
+    const sessions = () => tmux(socket, ["list-clients", "-F", "#{session_name}"]).trim().split("\n").sort().join(" ");
+    expect(await eventually(sessions, "a@rig b@rig")).toBe("a@rig b@rig");
+    focusA();
+    expect(await eventually(size("a@rig"), "100x30")).toBe("100x30");
+    focusB();
+    expect(await eventually(size("b@rig"), "90x25")).toBe("90x25");
+    expect(size("a@rig")()).toBe("100x30"); // its own tile still has focus
   });
 });
 
@@ -192,4 +328,37 @@ describe("which tiles pin their seat", () => {
     const argv = provider.last!.opened[0]!.attachArgv!;
     expect(argv).toEqual(pins ? pinnedTileAttachArgv(argv[5]!, argv.slice(6), "a@r") : tileAttachArgv(argv[5]!, argv.slice(6), "a@r", false));
   });
+
+  it("pinnedTileAttachArgv waits for a missing session to appear at start before attaching (#3873)", async () => {
+    const dir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "openrig-tile-wait-"));
+    try {
+      const marker = nodePath.join(dir, "ready");
+      const attached = nodePath.join(dir, "attached");
+      const fakeTmux = nodePath.join(dir, "tmux");
+      fs.writeFileSync(
+        fakeTmux,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "-u" ] && [ "$2" = "display-message" ]; then',
+          `  if [ ! -f "${marker}" ]; then touch "${marker}"; exit 1; fi`,
+          '  printf "%s\\n" "123 \\$1:seat"',
+          "  exit 0",
+          "fi",
+          'if [ "$1" = "show-environment" ]; then exit 1; fi',
+          'if [ "$1" = "-u" ] && [ "$2" = "attach" ]; then',
+          `  printf "%s\\n" "$*" > "${attached}"`,
+          "  exit 0",
+          "fi",
+          "exit 0",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const argv = pinnedTileAttachArgv(fakeTmux, [], "seat", 3);
+      expect(argv.every((word) => !/['\u0000-\u001f\u007f]/.test(word))).toBe(true);
+      await promisify(execFile)(argv[0]!, argv.slice(1), { timeout: 10_000 });
+      expect(fs.readFileSync(attached, "utf8").trim()).toBe("-u attach -t $1");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
