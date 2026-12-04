@@ -44,9 +44,11 @@ Beside a `ready` startup, a running Codex seat whose current session asked to re
 serves `conversationUnverified` (`conversation_unverified` in `rig seat status`): `{ since, detail }`. A managed Codex
 resume that can't be proven within its window records startup attention with that text and keeps the session running.
 Once the pane looks ready, the startup reads `ready`, which describes the runtime and its pane, not the conversation. The
-field keeps the startup's text (`detail`) and its UTC time (`since`) until later proof arrives through the existing
-paths: the periodic snapshot refresh finding the stored conversation in Codex's own records for the session's current
-process, or a reconciled resume (`continuityOutcome: resumed`). `rig ps --nodes` shows `conversation unverified` as the
+field keeps the startup's text (`detail`) and its UTC time (`since`) until proof recorded after that failure arrives
+through the existing paths: the periodic snapshot refresh finding the requested conversation in Codex's own records for
+the session's current process, or a strict reconcile of the seat's restore. An operator's `rig seat set-resume-token`
+records a token without observing the process, so it doesn't count as that proof, and neither does a continuity outcome
+recorded before the failure. `rig ps --nodes` shows `conversation unverified` as the
 REASON and a `Conversation` line, `rig seat status` shows a `Conversation:` line, and the TUI's agent page shows a
 `conversation` row beside the runtime. It isn't attention: nothing asks a person to act, and the session keeps taking
 work. Otherwise the field is absent, which claims nothing. It's read from the session's own startup record and the
