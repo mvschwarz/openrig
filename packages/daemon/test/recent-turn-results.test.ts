@@ -52,6 +52,22 @@ describe("recent turn results", () => {
     expect(readTurnResults(db, "node", "second")).toMatchObject({ state: "no-sample", history: { sampled: 0 } });
   });
 
+  it("reuses zero-token Pi stopReason facts but excludes pre-boot and inherited entries", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    db.exec("CREATE TABLE sessions (id TEXT, node_id TEXT, session_name TEXT); INSERT INTO sessions VALUES ('1', 'node', 'seat')");
+    const insert = db.prepare(`INSERT INTO pi_usage_entries (pi_session_id, entry_id, entry_timestamp, kind,
+      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, stop_reason, origin, seat_session, node_id, occupant_generation, recorded_at)
+      VALUES ('native', ?, ?, 'assistant', 0, 0, 0, 0, 'error', ?, 'seat', 'node', 'first', ?)`);
+    insert.run("old", "2026-12-03T07:59:59.000Z", "own", at);
+    insert.run("copied", at, "inherited", at);
+    insert.run("failure", at, "own", at);
+    expect(readTurnResults(db, "node", "first", "2026-12-03 08:00:00").state).toBe("no-sample");
+    expect(readTurnResults(db, "node", "first", "2026-12-03 07:59:59")).toMatchObject({
+      state: "failed", source: "pi-usage", observedAt: at, history: { sampled: 1 },
+    });
+  });
+
   it("clears failure on success without erasing history", () => {
     using fixture = setup();
     const { db } = fixture;

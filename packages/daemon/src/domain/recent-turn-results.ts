@@ -57,9 +57,9 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
     if (rows.length === 0 && piBootAt && hasPiUsageEntriesTable(db)) {
       rows = db.prepare(`SELECT id AS sequence, 'pi-usage' AS source, entry_timestamp AS at, stop_reason AS marker, NULL AS episode
         FROM pi_usage_entries WHERE node_id = ? AND occupant_generation = ? AND origin = 'own' AND kind = 'assistant'
-        AND seat_session = (SELECT session_name FROM sessions WHERE node_id = pi_usage_entries.node_id ORDER BY id DESC LIMIT 1)
+        AND seat_session = (SELECT session_name FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1)
         AND entry_timestamp > strftime('%Y-%m-%dT%H:%M:%fZ', ?) AND stop_reason IN ('stop', 'error', 'length', 'aborted')
-        ORDER BY entry_timestamp DESC, id DESC LIMIT ?`).all(nodeId, generation, piBootAt, LIMIT) as Row[];
+        ORDER BY entry_timestamp DESC, id DESC LIMIT ?`).all(nodeId, generation, nodeId, piBootAt, LIMIT) as Row[];
     }
   }
   const attempts = rows.flatMap(({ source, at, marker }) => {
@@ -81,6 +81,26 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
 }
 
 export type RecentTurnResults = ReturnType<typeof readTurnResults>;
+
+export function turnResultsForHealth(registry: SessionRegistry, scope: { type?: string; id?: string; limit: number }) {
+  const { db } = registry;
+  const rows = db.prepare(`SELECT n.id AS nodeId, n.runtime, n.logical_id AS logicalId, r.name AS rigName,
+      s.session_name AS sessionName FROM nodes n JOIN rigs r ON r.id = n.rig_id
+      LEFT JOIN sessions s ON s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY id DESC LIMIT 1)
+      WHERE r.archived_at IS NULL AND (n.runtime IN ('pi', 'omp', 'omp-tui') OR EXISTS (
+        SELECT 1 FROM seat_turn_results WHERE node_id = n.id
+      )) AND (? IS NULL OR n.id = ?) AND (? IS NULL OR n.rig_id = ?)
+      ORDER BY r.name, n.logical_id, n.id LIMIT ?`);
+  const seatId = scope.type === "seat" ? scope.id ?? null : null;
+  const rigId = scope.type === "rig" ? scope.id ?? null : null;
+  const seats = rows.all(seatId, seatId, rigId, rigId, scope.limit + 1) as Array<{
+    nodeId: string; runtime: string | null; logicalId: string; rigName: string; sessionName: string | null;
+  }>;
+  return { limit: scope.limit, truncated: seats.length > scope.limit,
+    seats: seats.slice(0, scope.limit).map(seat => ({ ...seat, turnResults: currentTurnResults(registry, seat) })) };
+}
+
+export type HealthTurnResults = ReturnType<typeof turnResultsForHealth>;
 
 export function currentTurnResults(registry: SessionRegistry, seat: { nodeId: string; runtime: string | null }): RecentTurnResults {
   const { db } = registry;

@@ -5,6 +5,8 @@ import {
   type HealthScope,
 } from "../domain/health-projection.js";
 import type { HealthProjectionService } from "../domain/health-detectors.js";
+import { turnResultsForHealth } from "../domain/recent-turn-results.js";
+import type { SessionRegistry } from "../domain/session-registry.js";
 
 const SCOPE_TYPES: HealthScope["type"][] = ["instance", "rig", "seat", "mission", "slice"];
 
@@ -33,13 +35,18 @@ export function healthRoutes(): Hono {
     const limitRaw = c.req.query("limit");
     const limit = limitRaw === undefined ? 100 : Number(limitRaw);
     try {
-      return c.json(service.list({
+      const projection = service.list({
         limit,
         scopeType: scopeTypeRaw as HealthScope["type"] | undefined,
         scopeId,
         severity: severity as (typeof HEALTH_SEVERITIES)[number] | undefined,
         status: status as (typeof HEALTH_STATUSES)[number] | undefined,
-      }));
+      });
+      const registry = c.get("sessionRegistry" as never) as SessionRegistry | undefined;
+      const turnResults = registry && (scopeTypeRaw === undefined || scopeTypeRaw === "rig" || scopeTypeRaw === "seat")
+        && registry.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_results'").get()
+        ? turnResultsForHealth(registry, { type: scopeTypeRaw, id: scopeId, limit: projection.limit }) : undefined;
+      return c.json({ ...projection, ...(turnResults ? { turnResults } : {}) });
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }

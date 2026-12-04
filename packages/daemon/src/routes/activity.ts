@@ -1,5 +1,6 @@
 import { reportNativeContinuation } from "../domain/native-continuation-notice.js";
 import { parseTurnResult, recordTurnResult } from "../domain/recent-turn-results.js";
+import { noticeTurnFailure } from "../domain/turn-failure-notice.js";
 import { recordPiCompactions } from "../domain/compaction-observations.js";
 import type { RunnerReceipt } from "../domain/outbox-handler.js";
 import { RunnerChannel, RunnerChannelError } from "../domain/runner-channel.js";
@@ -906,7 +907,16 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
       || (nodeId && nodeId !== seat.nodeId) || !continuesCurrentOccupant(c, store, seat.nodeId)(report.generation)) {
       return c.json({ ok: false, code: "turn_result_unattributed" }, 409);
     }
-    recordTurnResult(store.db, { ...report, nodeId: seat.nodeId });
+    const episode = recordTurnResult(store.db, { ...report, nodeId: seat.nodeId });
+    const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
+    if (episode !== null && queue) {
+      try {
+        await noticeTurnFailure(queue, seat, { generation: report.generation, sequence: episode, at: report.at });
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        console.warn(`[turn-results] could not record failure notice for ${seat.nodeId}`);
+      }
+    }
     return c.json({ ok: true });
   }
   // #3513: take reports before the permission and PostToolBatch branches return. The fixed PermissionRequest
