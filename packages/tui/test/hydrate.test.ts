@@ -329,30 +329,35 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     expect(row("other")).toContain("needs you");
   });
 
-  it("shows a pull receiver in topology without probing its rigs or showing it as reachable", async () => {
+  it.each([
+    { alias: "laptop", navigationName: "laptop", label: "laptop (pull receiver)" },
+    { alias: "mm2-openrig1", navigationName: "pull:mm2-openrig1", label: "mm2-openrig1 (pull)" },
+  ])("shows pull receiver $alias without probing its rigs or showing it as reachable", async ({ alias, navigationName, label }) => {
     const responses = {
       "/api/hosts": {
         ownName: "localhost", selected: "local", hosts: [{ id: "team", status: "reachable" }],
-        pullReceivers: [{ id: "laptop", hostId: "host-laptop", queue_delivery: "pull" }],
+        pullReceivers: [{ id: alias, hostId: "host-laptop", queue_delivery: "pull" }],
       },
-      "/api/queue/attention-aggregate": { items: [], hosts: [{ hostId: "laptop", status: "ok" }] },
+      "/api/queue/attention-aggregate": { items: [], hosts: [{ hostId: alias, status: "ok" }] },
     };
     const calls: string[] = [];
     const snap = await hydrateSnapshot(fixtureClient({}, responses, calls), undefined, undefined, undefined, undefined, {
-      section: "topology", viewTab: "table", drill: [{ kind: "host", name: "laptop" }],
+      section: "topology", viewTab: "table", drill: [{ kind: "host", name: navigationName }],
     });
     const view = createViewState({ instanceId: "t", getSnapshot: () => snap });
-    view.dispatch({ type: "drill", resource: "host", name: "laptop" });
+    view.dispatch({ type: "drill", resource: "host", name: navigationName });
     const screen = renderScreen(view.get(), snap, { cols: 180, rows: 80 }).lines.join("\n");
 
-    expect(snap.hosts.filter((host) => host.name === "laptop")).toEqual([
-      { id: "laptop", name: "laptop", reachable: null, pullReceiver: true, rigs: [] },
+    expect(snap.hosts.filter((host) => host.name === navigationName)).toEqual([
+      { id: alias, name: navigationName, reachable: null, pullReceiver: true, rigs: [] },
     ]);
+    expect(snap.hosts.find((host) => host.id === "local")).toMatchObject({ name: "mm2-openrig1", reachable: true });
     expect(snap.hosts.find((host) => host.name === "team")?.reachable).toBe(true);
-    expect(screen).toContain("laptop (pull receiver)");
+    expect(screen).toContain(label);
+    expect(screen).toContain(`${alias} · pull receiver`);
     expect(screen).toContain("Queue items wait here for this receiver to pull.");
     expect(calls).toContain("/api/hosts");
-    expect(calls.some((path) => path.includes("?host=laptop"))).toBe(false);
+    expect(calls.some((path) => path.includes("?host="))).toBe(false);
   });
 
   it("a drilled rig's Overview reads rig-status too, so its pod states say kept-down, not attention (#3395)", async () => {

@@ -776,7 +776,7 @@ export async function hydrateSnapshot(
   const registered = (hostsRead?.hosts ?? []).flatMap((h) => typeof h.id === "string" && h.id && h.id !== "local"
     ? [{ id: h.id, reachable: h.status === "reachable" ? true : h.status === "unreachable" ? false : null }] : []);
   const pullReceivers = new Set((hostsRead?.pullReceivers ?? []).flatMap((h) =>
-    typeof h.id === "string" && h.id && h.id !== "local" && h.id !== localHost.name ? [h.id] : []));
+    typeof h.id === "string" && h.id && h.id !== "local" ? [h.id] : []));
   const aggStatus = new Map(aggHosts.filter((h) => h.hostId !== "local").map((h) => [h.hostId, h.status]));
   const remoteIds = [...new Set([...aggStatus.keys(), ...registered.map((h) => h.id)])]
     .filter((id) => id !== localHost.name && !pullReceivers.has(id));
@@ -819,6 +819,14 @@ export async function hydrateSnapshot(
     rigs: id === drilledRemote
       ? (remoteRigs ?? []).map((rig) => ({ id: rig.id, name: rig.name, lifecycleState: rig.lifecycleState, hasLiveAgents: rig.hasLiveAgents ?? null, pods: [], remoteHost: id, ...(rig.name === remoteSeatRig ? remoteInventory : {}) })).sort(byRigName)
       : [],
+  }));
+  const pullReceiverHosts = Array.from(pullReceivers, (id): HostNode => ({
+    id,
+    // A registry alias can match the local daemon's self ID. Registry IDs cannot contain a colon.
+    name: id === localHost.name ? `pull:${id}` : id,
+    reachable: null,
+    pullReceiver: true,
+    rigs: [],
   }));
 
   // Specs: RIG + AGENT land well by consuming the existing structured review
@@ -960,8 +968,7 @@ export async function hydrateSnapshot(
           ...(healthProjection.coverage?.length ? { coverage: healthProjection.coverage } : {}),
         }
       : healthRequested ? { availability: readHealth ? "unavailable" : "pending", evaluatedAt: null, total: 0, truncated: false, records: [] } : undefined,
-    hosts: [localHost, ...remoteHosts,
-      ...Array.from(pullReceivers, (id): HostNode => ({ id, name: id, reachable: null, pullReceiver: true, rigs: [] }))],
+    hosts: [localHost, ...remoteHosts, ...pullReceiverHosts],
     ...(topologyRemoteSeats ? { topologyRemoteSeats: true } : {}),
     specs,
     specsLoaded: wantsSpecs && library != null,

@@ -94,7 +94,7 @@ export interface RigNode {
 export interface HostNode {
   /** Stable registry key (`local` for this daemon); separate from display identity. */
   id?: string;
-  /** Stable host identity used by navigation and command targets. */
+  /** Navigation name. For a transport entry, also its command target. */
   name: string;
   /** Operator-configured name for presentation, never a routing key. */
   displayName?: string;

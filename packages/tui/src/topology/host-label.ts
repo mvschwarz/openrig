@@ -16,6 +16,7 @@ function displayName(host: HostNode): string | undefined {
 
 /** Display the configured name beside the identity accepted by host commands. */
 export function hostLabel(host: HostNode): string {
+  if (host.pullReceiver) return host.id ?? host.name;
   const name = displayName(host);
   return name ? `${name} (${host.name})` : host.name;
 }
@@ -32,6 +33,10 @@ export function hostReachabilitySuffix(host: HostNode): string {
 /** Keep the command identity first, with room for the existing reachability suffix. */
 export function hostExplorerLabel(host: HostNode, width: number): string {
   const suffix = hostReachabilitySuffix(host);
+  if (host.pullReceiver) {
+    const label = hostLabel(host);
+    return columns(label + suffix) <= width ? label + suffix : `${label} (pull)`;
+  }
   const name = displayName(host);
   const room = width - columns(host.name) - columns(suffix) - 3; // " · "
   if (!name || room < 1) return host.name + suffix;
