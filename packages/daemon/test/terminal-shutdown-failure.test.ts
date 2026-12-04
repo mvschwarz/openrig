@@ -156,6 +156,60 @@ describe("terminal cleanup error boundaries", () => {
     expect(result.markClean).toBe(false);
   });
 
+  it.each(["false", "throw"] as const)("creates no output file for a terminal whose session check was running when shutdown began (%s pipe start)", async (failure) => {
+    const f = fixture("false");
+    const checking = deferred();
+    const asked = deferred();
+    f.tmux.hasSession = async () => { asked.resolve(); await checking.promise; return true; };
+    let starts = 0;
+    f.tmux.startPipePane = async () => {
+      starts++;
+      if (failure === "throw") throw new Error("pipe-start fixture failure");
+      return { ok: false, code: "write_failed", message: "pipe-start fixture failure" };
+    };
+    const session = `late-file-${failure}-${process.pid}-${Date.now()}`;
+    const leftovers = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(`openrig-term-${session}-`));
+    const attaching = f.registry.attach(session, f.sub).catch(() => null);
+    await asked.promise; // the open is waiting on the session check
+    const stopping = shutdown(f.registry);
+    checking.resolve();
+    await attaching;
+    const result = await stopping;
+    expect(starts).toBe(0);
+    expect(leftovers()).toEqual([]);
+    expect(result.receipt.outcome).toBe("clean");
+    expect(result.markClean).toBe(true);
+  });
+
+  it("reports a pinned window whose record can't be read at release, unless its session is proved absent", async () => {
+    for (const probe of [undefined, "present", "transport_unavailable", "absent"] as const) {
+      const f = fixture("false");
+      f.tmux.stopPipePane = async () => { f.state.active = false; return { ok: true }; };
+      let record = "";
+      let unreadable = false;
+      f.tmux.readWindow = async () => (unreadable ? null : { id: "@743", userOption: record });
+      f.tmux.getWindowLocalOption = async () => "latest";
+      f.tmux.setWindowOption = async (_name, option, value) => { if (option.startsWith("@")) record = value; return { ok: true }; };
+      f.tmux.restoreWindowOption = async () => ({ ok: true });
+      if (probe) f.tmux.probeSession = async () => (probe === "transport_unavailable" ? { state: probe, cause: "socket gone" } : { state: probe });
+      const registry = new TerminalBrokerRegistry(f.tmux, { fixedGeometry: true });
+      cleanup.push(async () => { await registry.dispose().catch(() => {}); });
+      await registry.attach("unread-pin-fixture", f.sub);
+      expect(record).not.toBe("");
+      unreadable = true; // the release's read of the pin record fails
+      const result = await shutdown(registry);
+      if (probe === "absent") {
+        expect(result.receipt.outcome).toBe("clean");
+        expect(result.markClean).toBe(true);
+      } else {
+        expect(result.receipt.outcome).toBe("failed");
+        expect(result.receipt.failures[0].error).toContain("window @743 cleanup failed");
+        expect(result.receipt.failures[0].error).toContain("whether its sizing was given back is unknown");
+        expect(result.markClean).toBe(false);
+      }
+    }
+  });
+
   it("accepts a failed stop only when the pane's session is proved absent", async () => {
     const f = fixture("false");
     await f.registry.attach("gone-fixture", f.sub);

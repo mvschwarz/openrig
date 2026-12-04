@@ -460,6 +460,9 @@ export class TerminalSessionBroker {
       const pinned = await (window ? withWindowPin(window, () => this.pinWindow(window)) : this.pinWindow(null));
       if (!pinned || this.torndown) return { ok: false, code: 1011, reason: "terminal broker unavailable" };
     }
+    // Disposed (a daemon shutdown) while the session check above was in flight: its teardown ran before any output file
+    // existed, so create none now. From here on the file is recorded before the pipe starts, and teardown removes it.
+    if (this.torndown) return { ok: false, code: 1011, reason: "terminal broker unavailable" };
 
     const outputPath = path.join(
       os.tmpdir(),
@@ -698,6 +701,12 @@ export class TerminalSessionBroker {
       try {
         const result = await releasePin(this.tmux, window, this.holder);
         if (result === "failed") throw new Error("window sizing could not be restored");
+        // releasePin also answers "not-listed" when the pin record couldn't be read, since a window read can't tell a
+        // gone window from an unreadable one. As with a pipe stop, only a session tmux positively reports absent proves
+        // the window, and the sizing this terminal pinned on it, are gone.
+        if (result === "not-listed" && (await this.tmux.probeSession?.(this.sessionName))?.state !== "absent") {
+          throw new Error("its pin record couldn't be read or no longer lists this terminal, so whether its sizing was given back is unknown");
+        }
         if (result === "given-back") this.onCleanup?.(`window:${window}`, null);
       } catch (error) {
         this.onCleanup?.(`window:${window}`, new Error(`terminal ${this.sessionName}: window ${window} cleanup failed: ${String(error)}`));
