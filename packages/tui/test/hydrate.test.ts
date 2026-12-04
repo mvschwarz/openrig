@@ -307,6 +307,28 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     expect(/(\d+) need attention/.exec(screen)?.[1]).toBe("1");
   });
 
+  it("this host's Table tab reads each rig's status too, so a kept-down seat reads kept down, not needs you (#3395)", async () => {
+    const responses = keptDownRig();
+    const full = await hydrateSnapshot(fixtureClient({}, responses));
+    const host = full.hosts.find((h) => h.id === "local")!;
+    const view = createViewState({ instanceId: "t", getSnapshot: () => full });
+    view.dispatch({ type: "drill", resource: "host", name: host.name });
+    const { section, viewTab, drill: segments } = view.get();
+    expect([viewTab, segments.at(-1)?.kind]).toEqual(["table", "host"]);
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, responses, calls), undefined, undefined, undefined, undefined, { section, viewTab, drill: segments });
+    expect(calls).toContain("/api/rigs/01JRIG/status");
+    const page = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    page.dispatch({ type: "drill", resource: "host", name: host.name });
+    const rows = renderScreen(page.get(), snap, { cols: 200, rows: 80 }).lines;
+    const row = (seat: string) => rows.find((line) => new RegExp(`[○◐✕·?●] ${seat}\\b`).test(line)) ?? "";
+    expect(row("ns")).toContain("kept down");
+    expect(row("ns")).not.toContain("needs you");
+    expect(row("pw-s2")).toContain("kept down");
+    // The control: an ordinary seat that needs attention still says so.
+    expect(row("other")).toContain("needs you");
+  });
+
   it("a drilled rig's Overview reads rig-status too, so its pod states say kept-down, not attention (#3395)", async () => {
     const responses = keptDownRig();
     responses["/api/rigs/01JRIG/nodes"] = responses["/api/rigs/01JRIG/nodes"].slice(0, 3);
