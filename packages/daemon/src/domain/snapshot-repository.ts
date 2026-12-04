@@ -4,6 +4,7 @@ import type { RestoreSnapshotSelection, RestoreSnapshotSummary, Snapshot, Snapsh
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { resolveSnapshotRestoreTopology } from "./restore-topology.js";
 import { resolveActiveSnapshotSession } from "./active-occupant.js";
+import { resumeTypeForRuntime } from "./resume-token-validation.js";
 
 export type RestoreSnapshotSelectionOutcome =
   | { ok: true; snapshot: Snapshot; selection: RestoreSnapshotSelection }
@@ -26,6 +27,30 @@ export interface ComebackSnapshotSelection {
 interface ListOptions {
   kind?: string;
   limit?: number;
+}
+
+/** A snapshot taken before its occupant's native id was known (a runtime that reports it just after it starts, as Codex
+ *  does) still restores that occupant's conversation: the id comes from the same session's own record. That's the row the
+ *  snapshot already selected as the node's occupant, on the same node, holding the kind of id the node's runtime records.
+ *  This completes metadata; it never selects an occupant: no other session, and never over an id the snapshot saved. A
+ *  completed row says so (`resumeIdFromSessionRecord`). Every read of a snapshot goes through it, so a launch, its plan
+ *  and the provider switch's next-launch prediction see the same result. */
+export function completeOccupantResumeIds(db: Database.Database, data: SnapshotData): void {
+  for (const node of data.nodes ?? []) {
+    const occupant = resolveActiveSnapshotSession(data, node.id);
+    if (occupant.kind !== "resolved") continue;
+    const row = occupant.session;
+    const kind = resumeTypeForRuntime(node.runtime ?? null);
+    if (!kind || row.nodeId !== node.id || row.resumeToken?.trim() || (row.resumeType && row.resumeType !== kind)) continue;
+    let live: { node_id?: string; resume_type?: string | null; resume_token?: string | null; resume_provenance?: string | null } | undefined;
+    try { live = db.prepare("SELECT * FROM sessions WHERE id = ?").get(row.id) as typeof live; }
+    catch { continue; }
+    if (!live || live.node_id !== node.id || live.resume_type !== kind || !live.resume_token?.trim()) continue;
+    row.resumeType = kind;
+    row.resumeToken = live.resume_token;
+    if (live.resume_provenance !== undefined) row.resumeProvenance = live.resume_provenance;
+    row.resumeIdFromSessionRecord = true;
+  }
 }
 
 /** Automatic snapshots that keep a down seat's resume source (`periodicResumeSourcesByNode`) and let a named launch use it:
@@ -114,6 +139,7 @@ export class SnapshotRepository {
         continue;
       }
       if (!isRestoreUsableSnapshotData(data)) continue;
+      completeOccupantResumeIds(this.db, data);
       return { id: row.id, rigId: row.rig_id, kind: row.kind, status: row.status, data, createdAt: row.created_at };
     }
     return null;
@@ -172,6 +198,7 @@ export class SnapshotRepository {
         });
         continue;
       }
+      completeOccupantResumeIds(this.db, data);
       return {
         chosen: { id: row.id, rigId: row.rig_id, kind: row.kind, status: row.status, data, createdAt: row.created_at },
         read,
@@ -298,12 +325,14 @@ export class SnapshotRepository {
   }
 
   private rowToSnapshot(row: SnapshotRow): Snapshot {
+    const data = decodeStoredSnapshotData(row.data);
+    completeOccupantResumeIds(this.db, data);
     return {
       id: row.id,
       rigId: row.rig_id,
       kind: row.kind,
       status: row.status,
-      data: decodeStoredSnapshotData(row.data),
+      data,
       createdAt: row.created_at,
     };
   }
