@@ -15,6 +15,7 @@ export interface NodeBinding extends Binding {
   /** #3766: with a kept pane's `claudeExecutable` (a resolved file), the installation's launcher carried forward from the
    *  running Claude: its launch record, or a reconstruction from its command line and PATH. */
   claudeLauncher?: { path: string; how: string; reconstructed: boolean };
+  claudeScript?: string;
   claudeLaunch?: import("./claude-continuation-launch.js").ClaudeContinuationLaunch;
   /** Resolved startup selection for the launch, when it can differ from the saved seat. */
   claudeActivitySelected?: boolean;
