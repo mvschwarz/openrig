@@ -49,8 +49,10 @@ function spellings(dir: string): string[] {
   }
   return [...new Set([path.resolve(dir), real])];
 }
-const bundledSpecReads = spellings(path.resolve(fileURLToPath(new URL("../specs/", import.meta.url))))
-  .map(root => `Read(/${root}/**/*.md)`);
+const shippedPacks = path.resolve(fileURLToPath(new URL("../context-packs/", import.meta.url)));
+// The running install's own Markdown: its specs, then its context packs.
+const bundledSpecReads = [path.resolve(fileURLToPath(new URL("../specs/", import.meta.url))), shippedPacks]
+  .flatMap(root => spellings(root).map(dir => `Read(/${dir}/**/*.md)`));
 function settings(command: string) {
   // No provider executable: a private shell function records its arguments with NUL separators.
   const args = execFileSync("/bin/sh", ["-c", `claude() { printf '%s\\0' "$@"; }; ${command}`], { encoding: "utf8" }).split("\0");
@@ -164,9 +166,46 @@ it("grants the generic post-compact-extra.md and the configured extra file and p
   expect(allow.some(rule => rule.includes("/maps/") && !rule.includes("/maps/owner@rig/"))).toBe(false);
 });
 
-// A Read(//abs) rule as a whole-path pattern: `*` is one path segment, `\x` is a literal x.
-const ruleRegex = (rule: string) => new RegExp(`^${rule.slice("Read(/".length, -1).replace(/\\(.)|\*|([.+?^${}()|[\]])/g,
-  (_m, lit, meta) => lit !== undefined ? lit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : meta !== undefined ? `\\${meta}` : "[^/]*")}$`);
+// A Read(//abs) rule as a whole-path pattern: `**/` is any depth of folders, `*` is one path segment, `\x` is a literal x.
+const ruleRegex = (rule: string) => new RegExp(`^${rule.slice("Read(/".length, -1).replace(/\\(.)|\*\*\/|\*|([.+?^${}()|[\]])/g,
+  (m, lit, meta) => lit !== undefined ? lit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : meta !== undefined ? `\\${meta}`
+    : m === "**/" ? "(?:.*/)?" : "[^/]*")}$`);
+
+// A managed restore stopped at a native Read prompt on files its own guidance led it to. The
+// restore skill re-enters the world with `rig context profile … --situation post-compaction` and `rig context get
+// onboarding-width`, whose output names pack files (and can be too long to show), and a seat opens the workspace's
+// project.yaml to find its project. Seen: the installed CLI's context-packs/world-public/start-here.md, and project.yaml.
+it("grants the Markdown of every context-pack root the restore's world profile serves, and the workspace's project declarations, and nothing beside them", async () => {
+  const { withManagedRestoreReads } = await import("../src/domain/managed-restore-read-access.js");
+  const f = fixture();
+  const workspaceRoot = path.join(f.root, "workspace"), contextRoot = path.join(f.root, "context");
+  const allow = (JSON.parse(withManagedRestoreReads([], { openrigHome: f.home, session: "owner@rig", cwd: f.cwd, nativeSessionId: CHILD,
+    workspaceRoot, contextRoot })[1]!).permissions.allow as string[]).filter(rule => rule.startsWith("Read(/"));
+  const granted = (file: string) => spellings(path.dirname(file)).every(dir => allow.some(rule => ruleRegex(rule).test(`${dir}/${path.basename(file)}`)));
+  for (const file of [
+    path.join(shippedPacks, "world-public", "start-here.md"),
+    path.join(shippedPacks, "onboarding-width", "public-what-you-can-do.md"),
+    path.join(contextRoot, "world", "install", "04-ontology.md"),
+    path.join(contextRoot, "system", "help", "help.md"),
+    path.join(workspaceRoot, ".openrig", "context-packs", "team-world", "start.md"),
+    path.join(workspaceRoot, "project.yaml"),
+    path.join(workspaceRoot, "projects", "book", "project.yaml"),
+  ]) expect(granted(file), file).toBe(true);
+  // A read outside what the guidance names keeps its normal permission check.
+  for (const file of [
+    path.join(shippedPacks, "world-public", "verify-world.sh"),
+    path.join(contextRoot, "world", "install", "manifest.yaml"),
+    path.join(workspaceRoot, "notes.md"),
+    path.join(workspaceRoot, ".openrig", "settings.md"),
+    path.join(workspaceRoot, "missions", "release-1", "project.yaml"),
+    path.join(workspaceRoot, "projects", "book", "draft.md"),
+    path.join(f.root, "elsewhere", "start-here.md"),
+  ]) expect(granted(file), file).toBe(false);
+  // No context or workspace setting: only the running install's own packs.
+  const bare = JSON.parse(withManagedRestoreReads([], { openrigHome: f.home, session: "owner@rig", cwd: f.cwd, nativeSessionId: CHILD })[1]!)
+    .permissions.allow as string[];
+  expect(bare.filter(rule => rule.endsWith("/**/*.md)"))).toEqual(bundledSpecReads);
+});
 
 // The chain files the restore's own reading list names are read with no prompt too: the work chain's SPEC, NOTES and
 // PROGRESS, and the topology chain's LEARNED, plus this seat's recap, maps and RESTORED notes. A managed restore
@@ -257,17 +296,18 @@ it("with no packet root set, the request and the grant name the OpenRig home's r
 it("both Claude launch paths grant the configured extra file and the chain files the restore will name", async () => {
   const f = fixture();
   const custom = path.join(f.root, "elsewhere", "team-restore.md");
-  const workspaceRoot = path.join(f.root, "workspace"), topologyRoot = path.join(f.root, "topology");
-  const restoreReadPolicy = () => ({ extraInstructionFile: custom, preparationRoot: null, workspaceRoot, topologyRoot });
+  const workspaceRoot = path.join(f.root, "workspace"), topologyRoot = path.join(f.root, "topology"), contextRoot = path.join(f.root, "context");
+  const restoreReadPolicy = () => ({ extraInstructionFile: custom, preparationRoot: null, workspaceRoot, topologyRoot, contextRoot });
   // Use real directory links even on Linux, so both launch paths must carry both spellings.
-  for (const alias of [workspaceRoot, topologyRoot]) {
+  for (const alias of [workspaceRoot, topologyRoot, contextRoot]) {
     mkdirSync(`${alias}-real`);
     symlinkSync(`${alias}-real`, alias);
     expect(spellings(alias)).toHaveLength(2);
   }
   const expected = [...spellings(path.dirname(custom)).map(dir => `Read(/${dir}/team-restore.md)`),
-    ...spellings(workspaceRoot).map(dir => `Read(/${dir}/SPEC.md)`),
-    ...spellings(topologyRoot).map(dir => `Read(/${dir}/rigs/rig/seats/owner/LEARNED.md)`)];
+    ...spellings(workspaceRoot).flatMap(dir => [`Read(/${dir}/SPEC.md)`, `Read(/${dir}/project.yaml)`]),
+    ...spellings(topologyRoot).map(dir => `Read(/${dir}/rigs/rig/seats/owner/LEARNED.md)`),
+    ...spellings(contextRoot).map(dir => `Read(/${dir}/**/*.md)`)];
   const adapter = new ClaudeCodeAdapter({ tmux: f.tmux, stateDir: f.home, sessionIdFactory: () => CHILD, restoreReadPolicy,
     fsOps: { readFile: () => "", writeFile: () => {}, exists: () => false, mkdirp: () => {}, copyFile: () => {} } });
   vi.spyOn(adapter as any, "verifyResumeLaunch").mockResolvedValue({ ok: true });
