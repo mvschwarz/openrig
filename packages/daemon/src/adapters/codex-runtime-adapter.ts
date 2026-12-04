@@ -924,6 +924,10 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     if (!changesOnlyOpenRigActivityHooks(existing, withHooks, `node "${relay}"`)) {
       throw new Error("writing OpenRig's hooks would change other settings or produce unreadable TOML");
     }
+    const document = parseToml(withHooks);
+    if (OPENRIG_ACTIVITY_HOOK_EVENTS.some(event => openRigInlineGroupIndex(document, event, `node "${relay}"`) < 0)) {
+      throw new Error("the inline destination does not contain all four OpenRig activity hooks");
+    }
     return this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables);
   }
 
@@ -1008,21 +1012,13 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     const keySources = codexHookSourcePaths(configPath);
     const state = codexHookStateOf(parseToml(content));
     const command = `node "${relay}"`;
-    // upsertCodexActivityHooks has just written our marked block. Codex keys by the
-    // group's position among this event's groups, not its position inside our block.
-    // Count only the groups before the marker: a person's groups after it do not
-    // move ours, and their trust/disable records must not be written as ours.
-    // Without a marker (Codex's save left our groups where they sit), each group's own position.
-    const begin = content.indexOf(OPENRIG_ACTIVITY_HOOKS_BEGIN);
-    const parsed = parseToml(begin >= 0 ? content.slice(0, begin) : content) as {
-      hooks?: Partial<Record<(typeof OPENRIG_ACTIVITY_HOOK_EVENTS)[number], unknown[]>>;
-    };
+    // Both retained unmarked groups and newly filled events are keyed at their actual native positions.
     const full = parseToml(content) as {
       hooks?: Partial<Record<(typeof OPENRIG_ACTIVITY_HOOK_EVENTS)[number], Array<{ hooks?: Array<{ statusMessage?: string }> }>>>;
     };
     let next = content;
     for (const event of OPENRIG_ACTIVITY_HOOK_EVENTS) {
-      const groupIndex = begin >= 0 ? parsed.hooks?.[event]?.length ?? 0 : openRigInlineGroupIndex(parsed, event);
+      const groupIndex = openRigInlineGroupIndex(full, event, command);
       if (groupIndex < 0) continue;
       const label = CODEX_HOOK_EVENT_KEY_LABEL[event];
       const disabled = remainingDisables.has(event) || openRigActivityOff(state, label, keySources, groupIndex);
@@ -2997,28 +2993,30 @@ function expandStaticCodexHookArrays(content: string): string {
 function upsertCodexActivityHooks(content: string, relayPath: string): string {
   content = expandStaticCodexHookArrays(content);
   const command = `'node "${relayPath}"'`;
-  const stanzas = OPENRIG_ACTIVITY_HOOK_EVENTS
-    .map((ev) => `[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${command}\ntimeout = 5`)
-    .join("\n\n");
-  const block = `${OPENRIG_ACTIVITY_HOOKS_BEGIN}\n${stanzas}\n${OPENRIG_ACTIVITY_HOOKS_END}\n`;
-
+  const current = `node "${relayPath}"`;
   let next = upsertCodexFeaturesHooksEnabled(content);
-
+  // Keep unmarked groups at their existing positions; a partial set still needs its other events.
+  next = retargetOpenRigRelayGroups(next, command, current) ?? next;
   const pattern = new RegExp(
     `${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_BEGIN)}([\\s\\S]*?)${escapeRegExp(OPENRIG_ACTIVITY_HOOKS_END)}\\n?`,
     "m"
   );
+  const outside = next.replace(pattern, (_span, inner: string) => {
+    const kept = keptInActivityBlock(inner, current);
+    return kept ? `${kept}\n` : "";
+  });
+  let document: unknown;
+  try { document = parseToml(outside); } catch { return next; }
+  const missing = OPENRIG_ACTIVITY_HOOK_EVENTS.filter(event => openRigInlineGroupIndex(document, event, current) < 0);
+  const stanzas = missing.map(ev => `[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${command}\ntimeout = 5`).join("\n\n");
+  const block = stanzas ? `${OPENRIG_ACTIVITY_HOOKS_BEGIN}\n${stanzas}\n${OPENRIG_ACTIVITY_HOOKS_END}\n` : "";
   if (pattern.test(next)) {
-    // literal: a string would expand `$` patterns in the path
     return next.replace(pattern, (_span, inner: string) => {
-      const kept = keptInActivityBlock(inner, `node "${relayPath}"`);
+      const kept = keptInActivityBlock(inner, current);
       return kept ? `${block}\n${kept}\n` : block;
     });
   }
-  // Codex's own saves can leave our markers apart from our groups. Groups that already run OpenRig's relay are ours
-  // where they sit: point them at this relay rather than append a second set, which Codex would run twice.
-  const relayGroups = retargetOpenRigRelayGroups(next, command, `node "${relayPath}"`);
-  if (relayGroups !== null) return relayGroups;
+  if (!block) return next;
   const prefix = next.replace(/\n*$/, "");
   return prefix.length > 0 ? `${prefix}\n\n${block}` : block;
 }
@@ -3041,7 +3039,7 @@ function keptInActivityBlock(inner: string, current?: string): string {
 function retargetOpenRigRelayGroups(content: string, command: string, current: string): string | null {
   let document: unknown;
   try { document = parseToml(content); } catch { return null; }
-  if (!OPENRIG_ACTIVITY_HOOK_EVENTS.some((event) => openRigInlineGroupIndex(document, event) >= 0)) return null;
+  if (!OPENRIG_ACTIVITY_HOOK_EVENTS.some((event) => openRigInlineGroupIndex(document, event, current) >= 0)) return null;
   const lines = content.split("\n");
   const topLevel = lineStartsAtDocumentLevel(content);
   for (const { header, end, path, openRig } of tomlSections(content, current)) {
@@ -3182,13 +3180,13 @@ function withoutEmptyHookTables(document: unknown): unknown {
 }
 
 /** The index of OpenRig's inline group for `event` among a parsed config.toml's inline groups, or -1. */
-function openRigInlineGroupIndex(document: unknown, event: string): number {
+function openRigInlineGroupIndex(document: unknown, event: string, current?: string): number {
   const groups = (document as { hooks?: Record<string, unknown> } | null)?.hooks?.[event];
   if (!Array.isArray(groups)) return -1;
   return groups.findIndex((group) => {
     const handlers = (group as { hooks?: unknown } | null)?.hooks;
     const handler = Array.isArray(handlers) && handlers.length === 1 ? handlers[0] as Record<string, unknown> | null : null;
-    return !!handler && handler.type === "command" && Number(handler.timeout) === 5 && isOpenRigRelayCommand(handler.command);
+    return !!handler && handler.type === "command" && Number(handler.timeout) === 5 && (isOpenRigRelayCommand(handler.command) || (current !== undefined && handler.command === current));
   });
 }
 

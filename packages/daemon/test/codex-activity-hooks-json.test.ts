@@ -415,7 +415,7 @@ describe("Codex activity hooks with a hooks.json keep the person's own state (#1
     expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:1:0`]?.enabled).toBe(false);
   });
 
-  it("retains an unapplied event when a markerless inline block is partial", () => {
+  it("applies a parked disable when completing a partial markerless inline set", () => {
     const m = mockCodexFs({ [RELAY]: "// relay" });
     const a = adapter(m.fs);
     a.ensureCodexActivityHooks();
@@ -425,8 +425,10 @@ describe("Codex activity hooks with a hooks.json keep the person's own state (#1
     const parked = m.store[DISABLES];
     m.store[CONFIG] = `[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(`node "${RELAY}"`)}\ntimeout = 5\n`;
     a.ensureCodexActivityHooks();
-    expect(m.store[DISABLES]).toBe(parked);
-    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]).toBeUndefined();
+    expect(parked).toBeDefined();
+    expect(m.store[DISABLES]).toBeUndefined();
+    expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]?.enabled).toBe(false);
+    a.removeCodexActivityHooks();
     m.store[CONFIG] = "";
     a.ensureCodexActivityHooks();
     expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:0:0`]?.enabled).toBe(false);
@@ -780,5 +782,26 @@ describe("static hook key spellings", () => {
     const saved = m.store[CONFIG]; a.ensureCodexActivityHooks(); expect(m.store[CONFIG]).toBe(saved);
     a.removeCodexActivityHooks();
     expect((parseToml(m.store[CONFIG]!).hooks as { Stop?: unknown[] } | undefined)?.Stop ?? []).toEqual(before);
+  });
+});
+
+
+describe("partial unmarked inline activity hooks", () => {
+  it.each([false, true])("fills all four events before moving JSON (disabled Stop: %s)", disabled => {
+    const person = '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo person"\ntimeout = 10\n';
+    const partial = `\n[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = 'node "${RELAY}"'\ntimeout = 5\n`;
+    const choice = disabled ? `\n[hooks.state."${HOOKS}:stop:0:0"]\nenabled = false\n` : "";
+    const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: person + partial + choice,
+      [HOOKS]: JSON.stringify({ hooks: Object.fromEntries(EVENTS.map(event => [event, [ours()]])) }) });
+    const a = adapter(m.fs); a.ensureCodexActivityHooks();
+    const hooks = parseToml(m.store[CONFIG]!).hooks as Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+    for (const event of EVENTS) {
+      expect(hooks[event]?.filter(group => group.hooks[0]?.command === `node "${RELAY}"`)).toHaveLength(1);
+      expect(JSON.parse(m.store[HOOKS]!).hooks[event]).toBeUndefined();
+    }
+    expect(hooks.Stop![0]!.hooks[0]!.command).toBe("echo person");
+    expect(hooks.SessionStart).toHaveLength(1);
+    if (disabled) expect(state(m.store[CONFIG]!)[`${CONFIG}:stop:1:0`]?.enabled).toBe(false);
+    const saved = m.store[CONFIG]; a.ensureCodexActivityHooks(); expect(m.store[CONFIG]).toBe(saved);
   });
 });
