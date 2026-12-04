@@ -74,7 +74,7 @@ describe("rig daemon status — listener diagnostics", () => {
     const planned = await statusOutput({ bind });
     expect(planned).toContain("Bind plan (default; Tailscale detected): 127.0.0.1, 192.0.2.12");
     expect(planned).toContain("Daemon-reported listeners: unknown");
-    expect(planned).toContain("If the planned non-loopback host(s) 192.0.2.12 are bound");
+    expect(planned).toContain("If any of the planned hosts (192.0.2.12) bind a non-loopback address");
     const unknown = await statusOutput({});
     expect(unknown).toContain("Daemon-reported listeners: unknown");
     expect(unknown).not.toContain("Warning:");
@@ -82,6 +82,17 @@ describe("rig daemon status — listener diagnostics", () => {
     expect(differentPid).toContain("Bearer checks it started with: unknown");
     expect(differentPid).toContain("Daemon-reported listeners: unknown");
     expect(differentPid).not.toContain("Warning:");
+  });
+
+  it("warns conditionally for a legacy planned hostname of unknown scope, but not for loopback", async () => {
+    const legacyPlan = (host: string) => ({ bind: { mode: "explicit", hosts: [host], tailscaleDetected: true } });
+    const output = await statusOutput(legacyPlan("rig.example"));
+    expect(output).toContain("Daemon-reported listeners: unknown");
+    expect(output).toContain("Warning: If any of the planned hosts (rig.example) bind a non-loopback address");
+    expect(output).toContain("have no operator or terminal bearer checks configured");
+    for (const host of ["localhost", "LOCALHOST.", "127.42.0.1", "[::1]", "::ffff:127.0.0.1"]) {
+      expect(await statusOutput(legacyPlan(host))).not.toContain("Warning:");
+    }
   });
 
   it("warns only about the missing check and uses bound IPs over planned hostnames", async () => {

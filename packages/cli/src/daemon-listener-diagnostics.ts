@@ -27,9 +27,11 @@ const loopback = new BlockList();
 loopback.addSubnet("127.0.0.0", 8);
 loopback.addAddress("::1", "ipv6");
 
-function isNonLoopbackAddress(address: string): boolean {
+function isLoopbackHost(host: string): boolean {
+  if (/^localhost\.?$/i.test(host)) return true;
+  const address = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   const ip = isIP(address);
-  return ip !== 0 && !loopback.check(address, ip === 6 ? "ipv6" : "ipv4");
+  return ip !== 0 && loopback.check(address, ip === 6 ? "ipv6" : "ipv4");
 }
 
 const endpoint = ({ address, port }: { address: string; port: number }) => `${formatDaemonHostForUrl(address)}:${port}`;
@@ -51,11 +53,12 @@ export function daemonListenerBearerWarning(evidence?: DaemonListenerEvidence, c
   if (!missing.length) return undefined;
   const detail = `${missing.join(" or ")} bearer check${missing.length === 2 ? "s" : ""} configured`;
   if (evidence?.bound) {
-    const addresses = evidence.bound.filter(({ address }) => isNonLoopbackAddress(address)).map(endpoint);
+    const addresses = evidence.bound.filter(({ address }) => !isLoopbackHost(address)).map(endpoint);
     if (addresses.length) return `Warning: non-loopback listener(s) ${addresses.join(", ")} have no ${detail} for their respective routes.`;
   } else {
-    const planned = evidence?.plan?.hosts.filter(isNonLoopbackAddress);
-    if (planned?.length) return `Warning: If the planned non-loopback host(s) ${planned.join(", ")} are bound, they have no ${detail} for their respective routes. Reachability is unverified.`;
+    // A hostname's scope is unknown without a bound address. Do not resolve it from this CLI.
+    const planned = evidence?.plan?.hosts.filter(host => !isLoopbackHost(host));
+    if (planned?.length) return `Warning: If any of the planned hosts (${planned.join(", ")}) bind a non-loopback address, they have no ${detail} for their respective routes. Reachability is unverified.`;
   }
   return undefined;
 }
