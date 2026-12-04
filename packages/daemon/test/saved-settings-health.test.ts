@@ -139,8 +139,53 @@ describe("saved model and effort health finding", () => {
     expect(await findings()).toEqual([]);
   });
 
+  /** `ms` into the running process's start second, which is all `ps lstart` tells. */
+  const inStartSecond = (ms: number) => new Date(Date.parse(processes[0]!.startedAt!) + ms).toISOString();
+  const createdTwoHoursAgo = (nodeId: string) => db.prepare("UPDATE nodes SET created_at = datetime('now', '-2 hours') WHERE id = ?").run(nodeId);
+
+  it("doesn't judge authored settings against a claimed process that predates them", async () => {
+    const { node, sessionName } = seat("codex", { model: "gpt-6.1-sol", effort: "low" });
+    sessionRegistry.registerClaimedSession(node.id, sessionName);
+    launched("codex", effortFlag("medium"), -3600);
+    model = ran("gpt-6-astra", -60);
+
+    expect(await findings()).toEqual([]);
+  });
+
+  it("judges authored settings against a process started after the node was written", async () => {
+    const { node, sessionName } = seat("codex", { effort: "low" });
+    createdTwoHoursAgo(node.id);
+    sessionRegistry.registerClaimedSession(node.id, sessionName);
+    launched("codex", effortFlag("medium"), -3600);
+
+    expect(await findings()).toHaveLength(1);
+  });
+
+  it("doesn't order a setting written in the process's start second", async () => {
+    const { node, sessionName } = seat("codex", { effort: "high" });
+    launched("codex", effortFlag("medium"));
+    db.prepare("UPDATE nodes SET created_at = ? WHERE id = ?").run(inStartSecond(500), node.id);
+    expect(await findings()).toEqual([]);
+
+    createdTwoHoursAgo(node.id);
+    await saveEffort(sessionName, "low");
+    db.prepare("UPDATE events SET created_at = ? WHERE node_id = ? AND type = 'node.effort_changed'").run(inStartSecond(500), node.id);
+    expect(await findings()).toEqual([]);
+  });
+
+  it("doesn't take a model turn from the process's start second as this process's", async () => {
+    seat("codex", { model: "gpt-6.1-sol" });
+    launched("codex", []);
+    model = { ...ran("gpt-6-astra"), observedAt: inStartSecond(500) };
+    expect(await findings()).toEqual([]);
+
+    model = { ...ran("gpt-6-astra"), observedAt: inStartSecond(1000) };
+    expect(await findings()).toHaveLength(1);
+  });
+
   it("stays quiet for a setting saved after the running process started: it hasn't been relaunched yet", async () => {
-    const { sessionName } = seat("codex", { model: "gpt-6.1-sol" });
+    const { node, sessionName } = seat("codex", { model: "gpt-6.1-sol" });
+    createdTwoHoursAgo(node.id);
     launched("codex", effortFlag("medium"), -3600);
     model = ran("gpt-6-astra", -60);
     await saveEffort(sessionName, "low");

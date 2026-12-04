@@ -24,6 +24,7 @@ interface SavedSetting {
   saved: string;
   rigId: string;
   nodeId: string;
+  nodeCreatedAt: string;
   runtime: "claude-code" | "codex";
   sessionId: string;
   sessionName: string;
@@ -48,7 +49,7 @@ interface Deps {
 
 /**
  * A running seat whose launch doesn't match what's saved for it: the effort flag its process was started with, or
- * the model that has answered since that start. A setting saved after the process started is waiting for the next
+ * the model that has answered since that start. A setting not shown to predate the process is waiting for the next
  * launch and isn't compared. Health reads are synchronous, so refresh() does the process and record reads and read()
  * returns what it last found. A read that can't be made keeps the earlier finding, which goes stale, rather than
  * reporting the seat as matching.
@@ -124,7 +125,7 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
         if (kept) next.set(id, kept);
         continue;
       }
-      if (this.savedAfter(setting, launched.startSeconds)) continue;
+      if (!this.savedBefore(setting, launched.startSeconds)) continue;
       const sameProcess = kept?.launched.pid === launched.pid && kept.launched.startedAt === launched.startedAt;
       const result = setting.setting === "effort"
         ? this.compareEffort(setting, launched)
@@ -140,12 +141,12 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
 
   private savedSettings(): SavedSetting[] {
     const rows = this.deps.db.prepare(`
-      SELECT n.id AS nodeId, n.rig_id AS rigId, n.runtime AS runtime, n.model AS model, n.effort AS effort,
+      SELECT n.id AS nodeId, n.rig_id AS rigId, n.created_at AS nodeCreatedAt, n.runtime AS runtime, n.model AS model, n.effort AS effort,
              n.effort_choice AS effortChoice, s.id AS sessionId, s.session_name AS sessionName
         FROM nodes n
         JOIN sessions s ON s.id = (SELECT latest.id FROM sessions latest WHERE latest.node_id = n.id ORDER BY latest.id DESC LIMIT 1)
        WHERE s.status = 'running' AND n.runtime IN ('claude-code', 'codex')
-    `).all() as Array<{ nodeId: string; rigId: string; runtime: "claude-code" | "codex"; model: string | null; effort: string | null; effortChoice: string | null; sessionId: string; sessionName: string }>;
+    `).all() as Array<{ nodeId: string; rigId: string; runtime: "claude-code" | "codex"; model: string | null; effort: string | null; effortChoice: string | null; nodeCreatedAt: string; sessionId: string; sessionName: string }>;
     return rows.flatMap(({ model, effort, effortChoice, ...seat }) => {
       const settings: SavedSetting[] = [];
       const savedEffort = resolveSeatEffort({ effort, effortChoice }).effective;
@@ -169,10 +170,16 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
     return { pid: row.pid, startedAt: row.startedAt, startSeconds, argv: seat.runtime === "codex" ? codexProcessArgv(row) : processArgv(row.command) };
   }
 
-  private savedAfter(setting: SavedSetting, startSeconds: number): boolean {
+  /**
+   * Whether the saved value is shown to predate the process: the latest set-model or set-effort, or, for an authored
+   * value that was never changed that way, the node's creation. `ps lstart` has no sub-second part, so a save in the
+   * start second isn't ordered.
+   */
+  private savedBefore(setting: SavedSetting, startSeconds: number): boolean {
     const row = this.deps.db.prepare("SELECT created_at FROM events WHERE node_id = ? AND type = ? ORDER BY seq DESC LIMIT 1")
       .get(setting.nodeId, setting.setting === "effort" ? "node.effort_changed" : "node.model_changed") as { created_at: string } | undefined;
-    return !!row && Math.floor(parseSqliteUtcMs(row.created_at) / 1000) > startSeconds;
+    const savedAt = Math.max(parseSqliteUtcMs(setting.nodeCreatedAt), row ? parseSqliteUtcMs(row.created_at) : 0);
+    return Math.floor(savedAt / 1000) < startSeconds;
   }
 
   /** The same comparison `rig seat effort` reports as `matchesSaved`. */
@@ -191,7 +198,7 @@ export class SavedSettingsHealthSource implements HealthObservationSource {
   private compareModel(setting: SavedSetting, launched: LaunchedProcess, read: ModelObservation | undefined): Finding | "matches" | "unknown" {
     if (read?.status !== "observed" || !read.model || !read.observedAt) return "unknown";
     // A resumed conversation keeps the earlier launch's turns; only one since this process started speaks for it.
-    if (Math.floor(Date.parse(read.observedAt) / 1000) < launched.startSeconds) return "unknown";
+    if (!(Math.floor(Date.parse(read.observedAt) / 1000) > launched.startSeconds)) return "unknown";
     if (modelsMatch(setting.saved, read.model, setting.runtime)) return "matches";
     return this.finding(setting, launched, read.model, adaptOccupantModelEvidence({
       sourceOrder: 0, observedAt: read.observedAt, nodeId: setting.nodeId,
