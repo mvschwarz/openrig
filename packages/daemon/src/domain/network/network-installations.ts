@@ -99,9 +99,19 @@ class AlreadyEnrolled extends NetworkBindingError {
   constructor(message: string, readonly network: EnrolledNetwork | null) { super("already_enrolled", message, 409); }
 }
 
-/** What to type to name an enrollment: its handle when known, else its id here. */
-const selector = (i: NetworkInstallation): string => i.network?.handle ?? i.id;
-const choices = (among: NetworkInstallation[]): string => among.map((i) => `${networkName(i)}: ${selector(i)}`).join("; ");
+/** What to type to name an enrollment among some: its handle when that names only it there (by select()'s own match),
+ *  else its id here, which always does. Handles are unique per site, so two sites' networks can share one. */
+const selector = (i: NetworkInstallation, among: NetworkInstallation[]): string => {
+  const handle = i.network?.handle;
+  const names = (ref: string) => among.filter((j) => j.id === ref || j.network?.id === ref || j.network?.handle === ref).length;
+  return handle && names(handle) === 1 ? handle : i.id;
+};
+/** Each enrollment and what to type for it. Two that would read alike also say their site. */
+const choices = (among: NetworkInstallation[]): string => among.map((i) => {
+  const name = networkName(i);
+  const site = among.some((j) => j !== i && networkName(j) === name) ? ` at ${i.site}` : "";
+  return `${name}${site}: ${selector(i, among)}`;
+}).join("; ");
 
 /** What's known about the account's side of an ended binding made through it: confirmed dropped, unconfirmed (a removal
  *  that failed or whose answer was lost), or left with an earlier account installation after the enrollment was replaced,
@@ -266,7 +276,7 @@ export class NetworkInstallationStore {
     const atSite = this.list().filter((i) => i.site === site);
     const match = network ? atSite.find((i) => i.network?.id === network.id) : undefined;
     if (match) {
-      return new NetworkBindingError("already_enrolled", `This OpenRig is already enrolled in ${networkName(match)} at ${site} (${match.id}), the network this code is for. It's still connected; carry on with rig network connect. To swap that enrollment for a new one, run rig network enroll <code> --site ${site} --replace --network ${selector(match)}.`, 409);
+      return new NetworkBindingError("already_enrolled", `This OpenRig is already enrolled in ${networkName(match)} at ${site} (${match.id}), the network this code is for. It's still connected; carry on with rig network connect. To swap that enrollment for a new one, run rig network enroll <code> --site ${site} --replace --network ${selector(match, atSite)}.`, 409);
     }
     if (!network) {
       // The account didn't say which network: the code's network is one this OpenRig already has, which may be any here.

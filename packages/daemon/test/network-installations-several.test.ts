@@ -435,6 +435,70 @@ it("a delivered same-code retry is refused without disturbing that network", asy
   expect((await connect("a2@lab", "a2")).status).toBe(201);
 });
 
+/** Two account sites whose networks read alike: the same handle and label (each site mints its own handles, so nothing
+ *  stops that), and in one case the same network id too. Each site keeps one installation per network and machine. */
+function twoSites(networkIds: readonly [string, string]) {
+  const sites = ["https://a.example/", "https://b.example/"];
+  const installs = new Map<string, { site: string; names: string[]; ended: boolean }>();
+  let n = 0;
+  const fetch: AccountFetch = async (url, init) => {
+    const { origin, pathname } = new URL(url);
+    const at = sites.indexOf(`${origin}/`);
+    const body = JSON.parse(init.body) as { code?: string; participants?: string[] };
+    const reply = (status: number, json: unknown) => ({ status, json: async () => json });
+    const network = { id: networkIds[at]!, handle: "same-handle", label: "Journey" };
+    if (pathname === "/api/connector/enroll") {
+      if (body.code !== `code-${at}`) return reply(409, { error: "code_not_current" });
+      const key = `key-${++n}-${"k".repeat(40)}`;
+      installs.set(key, { site: sites[at]!, names: [], ended: false });
+      return reply(200, { installation: { id: `inst-${n}`, name: "lab" }, key, network });
+    }
+    const install = installs.get(init.headers.Authorization?.replace(/^Bearer /, "") ?? "");
+    if (!install || install.site !== sites[at] || install.ended) return reply(401, { error: "not_enrolled" });
+    if (pathname === "/api/connector/identities") {
+      const before = install.names;
+      install.names = body.participants!;
+      return reply(200, { participants: install.names.map((name) => ({ name, state: "connected", ...(before.includes(name) ? {} : { bearer: `bear-${at}-${name}` }) })),
+        mcp: `${origin}/n/same-handle/mcp`, rig: `n-${network.id}`, network });
+    }
+    if (pathname === "/api/connector/unenroll") { install.ended = true; return reply(200, { ok: true }); }
+    return reply(404, { error: "not_found" });
+  };
+  return { fetch, installs };
+}
+
+it.each([
+  ["distinct network ids", ["net-a", "net-b"]],
+  ["the same network id too", ["net-x", "net-x"]],
+] as const)("two sites whose networks share a handle and label (%s): each printed choice is usable and reaches only its own enrollment", async (_, ids) => {
+  const sites = twoSites(ids);
+  rebuild(sites.fetch);
+  const a = await post("/installations", { code: "code-0", site: "https://a.example" });
+  const b = await post("/installations", { code: "code-1", site: "https://b.example" });
+  expect([a.status, b.status]).toEqual([201, 201]);
+  seat("dev@lab");
+  const unnamed = await connect("dev@lab", "dev");
+  expect(unnamed).toMatchObject({ status: 409, data: { error: "network_selection_needed" } });
+  // The two read alike, so each names its site, and each choice is its enrollment id: the shared handle names both.
+  const listed = `Journey (same-handle) at https://a.example/: ${a.data.id}; Journey (same-handle) at https://b.example/: ${b.data.id}.`;
+  expect(unnamed.data.message).toContain(listed);
+  // Asking by the shared handle lists the same usable choices, so the remedy doesn't loop.
+  const byHandle = await connect("dev@lab", "dev", "same-handle");
+  expect(byHandle).toMatchObject({ status: 409, data: { error: "network_selection_needed" } });
+  expect(byHandle.data.message).toContain(listed);
+  // Each printed choice connects through its own enrollment and site only.
+  for (const [i, chosen, origin] of [[1, a, "https://a.example"], [2, b, "https://b.example"]] as const) {
+    seat(`s${i}@lab`);
+    expect(await connect(`s${i}@lab`, `s${i}`, chosen.data.id)).toMatchObject({ status: 201,
+      data: { hubUrl: `${origin}/n/same-handle/mcp`, network: { enrollment: chosen.data.id } } });
+  }
+  expect([...sites.installs.values()].map((i) => [i.site, i.names])).toEqual([["https://a.example/", ["s1"]], ["https://b.example/", ["s2"]]]);
+  // Unenroll by a printed choice ends only that enrollment.
+  expect(await unenroll(a.data.id)).toMatchObject({ status: 200 });
+  expect((await status()).installations.map((i) => i.id)).toEqual([b.data.id]);
+  expect([...sites.installs.values()].map((i) => i.ended)).toEqual([true, false]);
+});
+
 it("a bare replacement with its own undelivered retry code keeps the renewed installation live", async () => {
   const a = await enroll("a.1");
   const again = await enroll("a.1", { replace: true });
