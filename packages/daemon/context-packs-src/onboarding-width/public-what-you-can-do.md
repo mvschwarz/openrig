@@ -473,7 +473,9 @@ your context, your compaction and your replacement — and it is the only thing 
   exists, in any state, without changing its state, claim or closure; an added `project:`,
   `mission:` or `slice:` tag reaches the scope views like a create-time tag.
   Since 0.7.28 `rig queue create --blocked-on <blocker> --wake-after <duration>` creates a row
-  already parked on a named blocker, with a timer that wakes it.
+  already parked on a named blocker, with a timer that wakes it. Not for a host that receives rows
+  by pull: such a create is refused (`pull_park_unsupported`) and nothing is staged, so create it
+  without them, or park it on that host after it arrives.
 - **`rig queue show`** — what a row *actually says*. The header is not the body. On a closed row,
   `--full` adds `closingTransition`: how it ended, who closed it and the closing note. Since 0.7.28 it
   summarises the notes others added since the row was claimed, without counting answer receipts as
