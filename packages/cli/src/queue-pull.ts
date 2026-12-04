@@ -324,7 +324,10 @@ async function pullEntry(deps: QueuePullDeps, entry: SshHostEntry, selfId: strin
     }
     resumeAfter = next;
     if (page >= PULL_MAX_PAGES) {
-      notes.push(`stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender, and the next pull ${resumeSender === null ? "starts from the first page" : "continues from there"}`);
+      const limitNote = `stopped after ${PULL_MAX_PAGES} pages of ${PULL_PAGE_LIMIT}; more are staged on the sender`;
+      notes.push(resumeSender === null
+        ? `${limitNote}, and the next pull starts from the first page. If those rows stay staged, later pulls cannot reach the rest until the sender reports its id`
+        : `${limitNote}, and the next pull continues from there`);
       break;
     }
     cursor = next;

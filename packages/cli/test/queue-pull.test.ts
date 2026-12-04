@@ -1100,7 +1100,7 @@ describe("rig queue pull: paging past what this host doesn't accept", () => {
 
   it.each([
     { senderHostId: "host-a", resume: "continues from there", acked: PULL_MAX_PAGES },
-    { senderHostId: null, resume: "starts from the first page", acked: 0 },
+    { senderHostId: null, resume: "starts from the first page. If those rows stay staged, later pulls cannot reach the rest until the sender reports its id", acked: 0 },
   ])(`stops after ${PULL_MAX_PAGES} pages and says the next pull $resume`, async ({ senderHostId, resume, acked }) => {
     const w = world([sshEntry("vm-a")], {});
     let pages = 0;
