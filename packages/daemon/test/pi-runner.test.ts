@@ -82,6 +82,30 @@ describe("inOrder", () => {
   });
 });
 
+it("retries an unacknowledged turn result before sending a later success", async () => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily !== "turn_result") return { ok: true };
+    reports.push(payload);
+    return reports.length === 1 ? null : { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  const endTurn = (stopReason: string) => {
+    core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason }] }));
+  };
+  endTurn("error");
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  f.io.now = () => "2026-07-06T10:01:00Z";
+  endTurn("stop");
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const original = expect.objectContaining({ sequence: 1, turnMarker: "error", occurredAt: "2026-07-06T10:00:00Z" });
+  expect(reports).toEqual([original, original, expect.objectContaining({ sequence: 2, turnMarker: "stop" })]);
+});
+
 describe("Pi extension UI requests", () => {
   it.each(["confirm", "select", "input", "editor"])("shows a %s request, cancels it and retains attention until the next turn", method => {
     const f = readyCore();

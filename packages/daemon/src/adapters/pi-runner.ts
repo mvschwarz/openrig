@@ -1615,13 +1615,38 @@ export class RunnerCore {
 
   private readonly turnResults = new PiTurnResults();
   private turnResultSequence = 0;
+  private readonly pendingTurnResults: Record<string, unknown>[] = [];
+  private postingTurnResults = false;
 
   private postTurnResult(marker: TurnMarker | null): void {
     if (!marker || !this.identity.generation) return;
-    this.io.postActivity({ eventFamily: "turn_result", turnMarker: marker, sequence: ++this.turnResultSequence,
+    if (this.pendingTurnResults.length >= MAX_PENDING_TURN_RESULTS) {
+      this.diag(`[${this.runtime}-runner] turn-result backlog full; could not retain a new ${marker} report`);
+      void this.retryTurnResults();
+      return;
+    }
+    this.pendingTurnResults.push({ eventFamily: "turn_result", turnMarker: marker, sequence: ++this.turnResultSequence,
       sessionName: this.identity.sessionName, nodeId: this.identity.nodeId ?? null,
       generation: this.identity.generation, runtime: this.runtime, occurredAt: this.io.now(),
       ...(this.identity.runId ? { runId: this.identity.runId } : {}) });
+    void this.retryTurnResults();
+  }
+
+  private async retryTurnResults(): Promise<void> {
+    if (this.postingTurnResults || this.pendingTurnResults.length === 0) return;
+    this.postingTurnResults = true;
+    try {
+      // The daemon cannot insert an older sequence after a newer one. Keep the
+      // original payload at the head until acknowledged, including lost replies.
+      while (this.pendingTurnResults[0]) {
+        const report = this.pendingTurnResults[0];
+        const ack = await Promise.resolve(this.io.postActivity(report)).catch(() => null);
+        if (ack?.ok !== true) return;
+        this.pendingTurnResults.shift();
+      }
+    } finally {
+      this.postingTurnResults = false;
+    }
   }
 
   /** Child process exit — honest, loud, durable. */
@@ -2218,6 +2243,7 @@ export class RunnerCore {
    *  silent working state. So a lost agent_end is not a Pi outcome, and no time limit is needed
    *  on the beat — long silent turns stay covered. */
   heartbeat(): void {
+    void this.retryTurnResults();
     if (this.runtime === "omp" || !this.ready || this.attention) return;
     const now = Date.parse(this.io.now());
     if (this.streaming) {
@@ -2631,6 +2657,7 @@ export class RunnerCore {
    *  Called from a timer so a daemon restart during the first turn cannot
    *  leave a seat with history but no restorable token. */
   retrySessionIdentity(): void {
+    if (this.runtime === "omp") void this.retryTurnResults(); // OMP has no Pi heartbeat timer.
     if ((this.runtime === "omp" || this.identity.runId) && this.ready) this.postSessionIdentity();
   }
 
@@ -2860,6 +2887,7 @@ export function inOrder<A, R>(send: (arg: A) => Promise<R>): (arg: A) => Promise
 
 /** How often an OMP runner re-delivers an unconfirmed session identity. */
 const IDENTITY_RETRY_MS = 30_000;
+const MAX_PENDING_TURN_RESULTS = 128;
 /** Below the daemon's 5 minute hook freshness window (AGENT_ACTIVITY_FRESHNESS_MS). */
 const IDLE_HEARTBEAT_MS = 3 * 60_000;
 /** One 5s scheduler tick drives both beats. CodeRabbit 2336: the first cut ticked every 15s, so a

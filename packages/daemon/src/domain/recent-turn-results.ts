@@ -24,19 +24,23 @@ type Report = Omit<Row, "episode" | "source"> & {
   readonly generation: string;
 };
 
-export function recordTurnResult(db: Database.Database, report: Report): number | null {
+export function recordTurnResult(db: Database.Database, report: Report): void {
   const { nodeId, generation, sequence, source, at, marker } = report;
-  return db.transaction(() => {
+  db.transaction(() => {
     const previous = db.prepare(`SELECT sequence, episode FROM seat_turn_results WHERE node_id = ? AND generation = ?
       ORDER BY sequence DESC LIMIT 1`).get(nodeId, generation) as Pick<Row, "sequence" | "episode"> | undefined;
     const outcome = classifyStopReason(marker);
-    if (!outcome || (previous && sequence <= previous.sequence)) return null;
+    if (!outcome || (previous && sequence <= previous.sequence)) return;
     const episode = outcome === "succeeded" ? null : previous?.episode ?? (outcome === "failed" ? sequence : null);
     db.prepare(`INSERT INTO seat_turn_results VALUES (?, ?, ?, ?, ?, ?, ?)`).run(nodeId, generation, sequence, source, at, marker, episode);
     db.prepare(`DELETE FROM seat_turn_results WHERE node_id = ? AND (generation <> ? OR sequence < COALESCE((
       SELECT sequence FROM seat_turn_results WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT 1 OFFSET ?), 0))`)
       .run(nodeId, generation, nodeId, generation, LIMIT - 1);
-    return outcome === "failed" ? episode : null;
+    if (outcome === "failed" && episode === sequence) {
+      // Commit the notice obligation with the first failure. Success and history
+      // pruning can change the projection, but must not cancel an unwritten notice.
+      db.prepare(`INSERT INTO seat_turn_failure_notices_pending VALUES (?, ?, ?, ?)`).run(nodeId, generation, sequence, at);
+    }
   })();
 }
 
