@@ -2,7 +2,7 @@
 // The independently created shell is fixture-owned; no provider, owner daemon or authenticated process is used.
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDb } from "../src/db/connection.js";
@@ -42,9 +42,12 @@ afterAll(async () => {
 }, 120_000);
 
 it("upgrades the established successor and keeps a later adopted process alive through stop, clean and rig down", async () => {
-  // Replace the managed reviewer with an independently created shell, then register it by the ordinary claim verb.
+  // Replace the managed reviewer with an independently created shell, then seed its later adoption.
   await cli(["seat", "stop", adopted, "--reason", "fixture replaces the managed process", "--json"]);
   tmux(["new-session", "-d", "-s", adopted, "sleep 600"]);
+  // Seed pre-upgrade records offline: a live daemon write can invalidate the binding read snapshot.
+  await daemon!.sigterm();
+  expect(existsSync(join(scaffold!.openrigHome, "daemon.json"))).toBe(false);
   const db = createDb(join(scaffold!.stateDir, "scenario.db"));
   let countBefore = 0;
   try {
