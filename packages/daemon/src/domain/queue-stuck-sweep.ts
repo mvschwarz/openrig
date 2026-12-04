@@ -8,6 +8,7 @@ import { isQueueOnlyDeliveryCode } from "./watchdog-history-log.js";
 import { SeatDeliveryGuard, resolveGuardTarget } from "./seat-delivery-guard.js";
 import { lastMeaningfulTransition, pendingSince } from "./queue-waiting.js";
 import { resolvePickupThresholdMinutes } from "./queue-pickup.js";
+import { reconcilePendingTurnFailureNoticesForSeats } from "./turn-failure-notice.js";
 // S02 (OPR.0.5.5.2) — STANDING STUCK SWEEP. `queue overdue` and `queue undelivered` are the
 // two halves of "is anything silently stuck" — and they were verbs someone had to remember to
 // run. This module makes the sweep a standing daemon loop's body: both halves swept on a
@@ -3236,6 +3237,14 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
           action: "closed",
         });
       }
+    }
+
+    // Owed turn-failure notices ride this existing periodic sweep: a failed queue write is retried
+    // here without another report or a health read, and no separate polling loop is added.
+    try {
+      await reconcilePendingTurnFailureNoticesForSeats(deps.db, deps.queueRepo);
+    } catch (err) {
+      log(`[stuck-sweep] turn-failure notice reconciliation failed: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     const undelivered = findings.filter((finding) => finding.action === "unreported").length;

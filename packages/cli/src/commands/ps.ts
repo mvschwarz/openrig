@@ -1,4 +1,6 @@
 import { modelObservation, formatModelObservation, type ModelObservation } from "../lib/model-observation.js";
+import { turnResultLine } from "../lib/turn-results.js";
+import type { RecentTurnResults } from "@openrig/daemon/health-detectors";
 import { formatCheckIn } from "../lib/check-in.js";
 import { fitCell } from "../lib/terminal-cell.js";
 import { Command } from "commander";
@@ -66,6 +68,7 @@ export interface NodeEntry {
   configuredAccount?: string | null;
   model: string | null;
   modelObservation?: ModelObservation;
+  turnResults?: RecentTurnResults;
   /** #3513: the Remote Control session the seat's own hooks last reported (null sessionId: seen absent); null or absent
    *  when no observation applies. A last-seen observation, not proof of a live connection. */
   remoteControl?: { sessionId: string | null; observedAt: string } | null;
@@ -246,6 +249,7 @@ const ALLOWED_NODE_FIELDS = new Set([
   "launchWrapper",
   "model",
   "modelObservation",
+  "turnResults",
   "remoteControl",
   "sessionStatus",
   "intentionallyStopped",
@@ -822,6 +826,7 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       modelObservation: !observation ? null : observation.status === "observed"
         ? [observation.model, observation.source, observation.observedAt]
         : { status: "unknown", reason: observation.reason },
+      ...(n.turnResults ? { turnResults: n.turnResults } : {}),
       // Provenance remains on --full / --fields; the compact read keeps the served flag.
       ...(n.needsAttention === undefined ? {} : { needsAttention: n.needsAttention }),
       // lifecycle + session/startup state.
@@ -1679,6 +1684,9 @@ async function handleNodes(
   }
   for (const line of modelLines(humanList as NodeEntry[])) console.log(line);
   for (const n of humanList as NodeEntry[]) {
+    if (n.turnResults && (n.turnResults.state !== "no-sample" || ["pi", "omp", "omp-tui"].includes(n.runtime ?? ""))) {
+      console.log(turnResultLine(n.canonicalSessionName ?? n.logicalId, n.turnResults));
+    }
     if (n.contextUsage?.source === "claude_statusline_json" && n.contextUsage.configuredBudget) {
       const budget = n.contextUsage.configuredBudget;
       const detail = `configured ${budget.tokens} tokens from ${budget.source}`;

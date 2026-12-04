@@ -14,10 +14,12 @@ const seat = { sessionName: "dev-omp@rig", statePath: "/seat/runner-state.json",
 const sessionFile = "/seat/sessions/s1.jsonl";
 
 /** An OMP session as the extension sees it: its session manager, model registry and context accounting. */
-function ompContext(opts: { file?: string; id?: string; authenticated?: boolean; percent?: number } = {}) {
+function ompContext(opts: { file?: string; id?: string; authenticated?: boolean; percent?: number;
+  branch?: Array<{ type: string; id?: string; message?: Record<string, unknown> }> } = {}) {
   const model = { provider: "anthropic", id: "claude-example" };
   return {
-    sessionManager: { getSessionFile: () => opts.file ?? sessionFile, getSessionId: () => opts.id ?? "s1" },
+    sessionManager: { getSessionFile: () => opts.file ?? sessionFile, getSessionId: () => opts.id ?? "s1",
+      getBranch: () => opts.branch ?? [] },
     model,
     models: { list: () => (opts.authenticated === false ? [] : [model]) },
     getContextUsage: () => ({ tokens: 50_000, contextWindow: 200_000, percent: opts.percent ?? 25 }),
@@ -120,6 +122,51 @@ describe("OMP seat extension: what the daemon reads from a seat", () => {
     expect(turn.map((post) => post.sequence)).toEqual([1, 2, 3, 4, 5]);
     expect(turn.slice(1).every((post) => post.turnId === "1")).toBe(true);
     expect(turn.at(-1)).toMatchObject({ livenessSeconds: IDLE_LIVENESS_SECONDS });
+  });
+
+  it("posts one turn result per turn end, in order, with a stable reporter id", async () => {
+    const { reporter, posts } = harness();
+    reporter.sessionStart(ompContext());
+    reporter.agentStart(ompContext());
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }], willContinue: true }, ompContext());
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error" }] }, ompContext());
+    await reporter.settled();
+    const results = posts.filter((post) => post.eventFamily === "turn_result");
+    expect(results.map((result) => result.turnMarker)).toEqual(["retry", "error"]);
+    expect(results.map((result) => result.sequence)).toEqual([1, 2]);
+    expect(new Set(results.map((result) => result.reporterId)).size).toBe(1);
+    expect(results[0]).toMatchObject({ sessionName: seat.sessionName, nodeId: seat.nodeId,
+      generation: seat.generation, runtime: "omp-tui" });
+  });
+
+  it("carries the ending assistant message's persisted entry id on the turn result", async () => {
+    const { reporter, posts } = harness();
+    // OMP's live clock (now()) and the persisted entry's timestamp differ; the entry id is what joins the report
+    // to Pi's usage entry for the same message.
+    const ended = { role: "assistant", stopReason: "error", timestamp: 1_760_000_000_000 };
+    const ctx = ompContext({ branch: [
+      { type: "message", id: "tool-entry", message: { role: "toolResult", toolCallId: "t" } },
+      { type: "message", id: "omp-entry-4", message: ended },
+    ] });
+    reporter.sessionStart(ctx);
+    reporter.agentStart(ctx);
+    reporter.agentEnd({ messages: [ended] }, ctx);
+    await reporter.settled();
+    const [result] = posts.filter((post) => post.eventFamily === "turn_result");
+    expect(result).toMatchObject({ turnMarker: "error", turnEntryId: "omp-entry-4" });
+  });
+
+  it("attaches no entry id when the run persisted no ending assistant message", async () => {
+    const { reporter, posts } = harness();
+    const stale = { type: "message", id: "old-entry", message: { role: "assistant", timestamp: 1 } };
+    const ctx = ompContext({ branch: [stale] });
+    reporter.sessionStart(ctx);
+    reporter.agentStart(ctx);
+    // The run's ending message is not in the branch (a process error): the older assistant entry must not be used.
+    reporter.agentEnd({ messages: [{ role: "assistant", stopReason: "error", timestamp: 2 }] }, ctx);
+    await reporter.settled();
+    const [result] = posts.filter((post) => post.eventFamily === "turn_result");
+    expect(result).not.toHaveProperty("turnEntryId");
   });
 
   it("an approval prompt holds needs-input until the person answers it in the pane", async () => {

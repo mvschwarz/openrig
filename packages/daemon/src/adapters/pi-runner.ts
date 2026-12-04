@@ -1,4 +1,5 @@
 import type { PiManagedRequest } from "./pi-runner-protocol.js";
+import { PiTurnResults, type TurnResult } from "./pi-turn-results.js";
 // OPR.0.4.6.PI1 — the pane-hosted pi-runner (compiled entry in the daemon dist).
 //
 // The runner is what makes a Pi seat behave like a normal OpenRig tmux seat
@@ -734,9 +735,8 @@ export function mapPiEvent(event: Record<string, unknown>, runtime: RunnerRuntim
         ? { mirrorLines: [], streaming: true }
         : { mirrorLines: [""], activity: { hookEvent: "Stop", subtype: "agent_end" }, streaming: false };
     case "turn_end":
-      // OMP repeats an assistant failure on turn_end (sometimes only there).
-      // Pi keeps main's mapping: turn_end carries no notice.
-      return runtime === "omp" ? { mirrorLines: [], ...modelErrorNotice(event, runtime) } : { mirrorLines: [] };
+      return runtime === "pi" || runtime === "omp"
+        ? { mirrorLines: [], ...modelErrorNotice(event, runtime) } : { mirrorLines: [] };
     case "turn_start":
       // Some turn paths omit agent_start; turn_start still opens a turn, so it reports the seat
       // working and opens the streaming flag — the beat must cover a turn whose only opening
@@ -1613,6 +1613,49 @@ export class RunnerCore {
     this.io.postActivity(this.activityPayload("UserPromptSubmit", "accepted", { turnId: String(this.turn) }));
   }
 
+  private readonly turnResults = new PiTurnResults();
+  private readonly turnResultReporterId = randomUUID();
+  private turnResultSequence = 0;
+  private readonly pendingTurnResults: Record<string, unknown>[] = [];
+  private postingTurnResults = false;
+
+  private postTurnResult(result: TurnResult | null): void {
+    if (!result || !this.identity.generation) return;
+    const { marker, entryId } = result;
+    if (this.pendingTurnResults.length >= MAX_PENDING_TURN_RESULTS) {
+      this.diag(`[${this.runtime}-runner] turn-result backlog full; could not retain a new ${marker} report`);
+      void this.retryTurnResults();
+      return;
+    }
+    this.pendingTurnResults.push({ eventFamily: "turn_result", turnMarker: marker, sequence: ++this.turnResultSequence,
+      sessionName: this.identity.sessionName, nodeId: this.identity.nodeId ?? null,
+      generation: this.identity.generation, runtime: this.runtime, occurredAt: this.io.now(),
+      ...(entryId ? { turnEntryId: entryId } : {}),
+      ...(this.identity.runId ? { runId: this.identity.runId } : { reporterId: this.turnResultReporterId }) });
+    void this.retryTurnResults();
+  }
+
+  private async retryTurnResults(): Promise<void> {
+    if (this.postingTurnResults || this.pendingTurnResults.length === 0) return;
+    this.postingTurnResults = true;
+    try {
+      // The daemon cannot insert an older sequence after a newer one. Keep the
+      // original payload at the head until acknowledged, including lost replies.
+      while (this.pendingTurnResults[0]) {
+        const report = this.pendingTurnResults[0];
+        const ack = await Promise.resolve(this.io.postActivity(report)).catch(() => null);
+        if (ack?.ok !== true) {
+          const refusal = ack?.turnResultRefusal;
+          if (!refusal || typeof refusal !== "object" || !("status" in refusal) || !("code" in refusal)) return;
+          this.diag(`[${this.runtime}-runner] turn-result report refused (${refusal.status}, ${refusal.code}); dropping sequence ${report.sequence}`);
+        }
+        this.pendingTurnResults.shift();
+      }
+    } finally {
+      this.postingTurnResults = false;
+    }
+  }
+
   /** Child process exit — honest, loud, durable. */
   handlePiExit(code: number | null): void {
     this.ready = false;
@@ -1623,6 +1666,7 @@ export class RunnerCore {
     this.reportDroppedFrame(this.frameDecoder?.incomplete());
     this.io.mirrorLine(`[${this.runtime}-runner] EXITED ${this.runtime} exited (code ${code ?? "unknown"})`);
     this.writeSidecar({ exited: { code, at: this.io.now() } });
+    this.postTurnResult(this.turnResults.exited(code));
     this.io.postActivity(this.activityPayload("Stop", `${this.runtime}_exited`));
     this.refreshPaneStatus();
   }
@@ -2206,6 +2250,7 @@ export class RunnerCore {
    *  silent working state. So a lost agent_end is not a Pi outcome, and no time limit is needed
    *  on the beat — long silent turns stay covered. */
   heartbeat(): void {
+    void this.retryTurnResults();
     if (this.runtime === "omp" || !this.ready || this.attention) return;
     const now = Date.parse(this.io.now());
     if (this.streaming) {
@@ -2266,6 +2311,7 @@ export class RunnerCore {
   private get style(): PaneStyle { return this.opts.style ?? STYLE; }
 
   private handleEvent(event: Record<string, unknown>): void {
+    this.postTurnResult(this.turnResults.observe(event));
     if (this.runtime === "pi" && (event.type === "compaction_start" || event.type === "compaction_end")) {
       const identity = {
         ...(typeof event.requestId === "string" ? { requestId: event.requestId } : {}),
@@ -2618,6 +2664,7 @@ export class RunnerCore {
    *  Called from a timer so a daemon restart during the first turn cannot
    *  leave a seat with history but no restorable token. */
   retrySessionIdentity(): void {
+    if (this.runtime === "omp") void this.retryTurnResults(); // OMP has no Pi heartbeat timer.
     if ((this.runtime === "omp" || this.identity.runId) && this.ready) this.postSessionIdentity();
   }
 
@@ -2847,6 +2894,7 @@ export function inOrder<A, R>(send: (arg: A) => Promise<R>): (arg: A) => Promise
 
 /** How often an OMP runner re-delivers an unconfirmed session identity. */
 const IDENTITY_RETRY_MS = 30_000;
+const MAX_PENDING_TURN_RESULTS = 128;
 /** Below the daemon's 5 minute hook freshness window (AGENT_ACTIVITY_FRESHNESS_MS). */
 const IDLE_HEARTBEAT_MS = 3 * 60_000;
 /** One 5s scheduler tick drives both beats. CodeRabbit 2336: the first cut ticked every 15s, so a
@@ -3257,7 +3305,13 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       body: JSON.stringify(payload),
       signal: controller.signal,
     })
-      .then(async (response) => response.ok ? await response.json() as Record<string, unknown> : null)
+      .then(async (response) => {
+        if (response.ok) return await response.json() as Record<string, unknown>;
+        if (payload.eventFamily !== "turn_result" || response.status < 400 || response.status >= 500) return null;
+        const reply: unknown = await response.json();
+        return reply && typeof reply === "object" && "code" in reply && typeof reply.code === "string"
+          ? { turnResultRefusal: { status: response.status, code: reply.code } } : null;
+      })
       .catch(() => null)
       .finally(() => clearTimeout(timeout));
   });

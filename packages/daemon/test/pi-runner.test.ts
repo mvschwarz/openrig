@@ -82,6 +82,46 @@ describe("inOrder", () => {
   });
 });
 
+it.each([null, { turnResultRefusal: { status: 409, code: "turn_result_unattributed" } }])(
+  "makes progress after a lost reply or a coded refusal (%j)", async (firstReply) => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily !== "turn_result") return { ok: true };
+    reports.push(payload);
+    return reports.length === 1 ? firstReply : { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  const endTurn = (stopReason: string) => {
+    core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason }] }));
+  };
+  endTurn("error");
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  f.io.now = () => "2026-07-06T10:01:00Z";
+  endTurn("stop");
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const original = expect.objectContaining({ sequence: 1, turnMarker: "error", occurredAt: "2026-07-06T10:00:00Z" });
+  expect(reports).toEqual([original, ...(firstReply === null ? [original] : []), expect.objectContaining({ sequence: 2, turnMarker: "stop" })]);
+});
+
+it("posts the ending assistant message's own entry id with the turn result", async () => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily === "turn_result") reports.push(payload);
+    return { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+  core.handlePiLine(JSON.stringify({ type: "message_end", entryId: "entry-77", message: { role: "assistant", stopReason: "error" } }));
+  core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error" }] }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([expect.objectContaining({ turnMarker: "error", turnEntryId: "entry-77" })]);
+});
+
 describe("Pi extension UI requests", () => {
   it.each(["confirm", "select", "input", "editor"])("shows a %s request, cancels it and retains attention until the next turn", method => {
     const f = readyCore();
@@ -912,7 +952,7 @@ describe.each(["pi", "omp"] as const)("%s terminal diagnostic fallbacks", runtim
     expect(mapPiEvent({ ...event, message: { ...event.message, stopReason: "stop" } }, runtime).errorNotice)
       .toBeUndefined();
     expect(mapPiEvent({ ...event, type: "turn_end" }, runtime).errorNotice)
-      .toBe(runtime === "omp" ? notice("message detail") : undefined);
+      .toBe(notice("message detail"));
   });
 
   it("cleans and bounds the selected fallback just like the primary detail", () => {
@@ -995,6 +1035,14 @@ describe("RunnerCore terminal assistant failures", () => {
     core.handlePiLine(JSON.stringify(failure("connection ended", [{ type: "text", text: "Partial answer" }])));
     expect(appends).toEqual(["Partial answer"]);
     expect(lines.slice(-2)).toEqual(["", "[pi-runner] ERROR connection ended"]);
+  });
+
+  it("reports a zero-token Pi failure when only turn_end carries its stop reason", () => {
+    const { core, lines } = readyCore();
+    core.handlePiLine(JSON.stringify({ type: "turn_start" }));
+    core.handlePiLine(JSON.stringify({ ...failure("connection refused", []), type: "turn_end" }));
+    core.handlePiLine(JSON.stringify({ type: "agent_end" }));
+    expect(errors(lines)).toEqual(["[pi-runner] ERROR connection refused"]);
   });
 
   it.each([undefined, null, {}, 7, "", " \n\t "])("uses a useful fallback for invalid error detail %j", (detail) => {

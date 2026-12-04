@@ -1,0 +1,250 @@
+import { Hono } from "hono";
+import { afterEach, expect, it, vi } from "vitest";
+import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { EventBus } from "../src/domain/event-bus.js";
+import { HealthProjectionService } from "../src/domain/health-detectors.js";
+import { QueueRepository } from "../src/domain/queue-repository.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { runStuckSweep } from "../src/domain/queue-stuck-sweep.js";
+import { activityRoutes } from "../src/routes/activity.js";
+import { healthRoutes } from "../src/routes/health.js";
+import { migrate } from "../src/db/migrate.js";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
+import { createFullTestDb } from "./helpers/test-app.js";
+
+let db: ReturnType<typeof createFullTestDb>;
+afterEach(() => db.close());
+
+function fixture(withOwner = true, home = "/local-instance") {
+  db = createFullTestDb();
+  // The queue's periodic sweep reconciles owed notices, so the fixture carries every migration.
+  migrate(db, ALL_MIGRATIONS);
+  const rigs = new RigRepository(db);
+  const sessions = new SessionRegistry(db);
+  const eventBus = new EventBus(db);
+  const queue = new QueueRepository(db, eventBus, { validateRig: () => true, loadHumanRegistry: () => ({ ok: true, entities: [] }) });
+  const rig = rigs.createRig("turn-results");
+  const seat = rigs.addNode(rig.id, "dev.worker", { runtime: "pi" });
+  const lead = rigs.addNode(rig.id, "dev.lead", { runtime: "pi" });
+  const sessionName = "dev-worker@turn-results";
+  const owner = "dev-lead@turn-results";
+  const occupy = () => sessions.updateStatus(sessions.registerSession(seat.id, sessionName).id, "running");
+  occupy();
+  sessions.updateStatus(sessions.registerSession(lead.id, owner).id, "running");
+  if (withOwner) rigs.addEdge(rig.id, lead.id, seat.id, "delegates_to");
+  const generation = sessions.currentOccupantTenure(seat.id)?.generationUuid;
+  const store = new AgentActivityStore({ db, eventBus });
+  const app = new Hono<{ Variables: { agentActivityStore: AgentActivityStore; activityHookToken: string;
+    sessionRegistry: SessionRegistry; queueRepo: QueueRepository; healthProjection: HealthProjectionService } }>();
+  app.use("*", async (c, next) => {
+    c.set("agentActivityStore", store);
+    c.set("activityHookToken", "hook-token");
+    c.set("sessionRegistry", sessions);
+    c.set("queueRepo", queue);
+    c.set("healthProjection", new HealthProjectionService([]));
+    await next();
+  });
+  app.route("/activity", activityRoutes);
+  app.route("/health", healthRoutes({ home }));
+  const post = (sequence: number, turnMarker: string, reporterId = "first-run",
+    occurredAt = "2026-12-03T08:00:00.000Z", turnEntryId?: string) => app.request("/activity/hooks", {
+    method: "POST", headers: { authorization: "Bearer hook-token", "content-type": "application/json" },
+    body: JSON.stringify({ eventFamily: "turn_result", runtime: "pi", sessionName, nodeId: seat.id,
+      generation, sequence, reporterId, turnMarker, occurredAt, ...(turnEntryId ? { turnEntryId } : {}) }),
+  });
+  const health = async () => (await app.request(`/health?scope_type=seat&scope_id=${seat.id}`)).json();
+  const healthScope = async (query = "") => (await app.request(`/health${query ? `?${query}` : ""}`)).json();
+  const notices = () => db.prepare("SELECT destination_session FROM queue_items ORDER BY qitem_id").all();
+  const usage = (entryId: string, entryTimestamp: string, stopReason = "error") => app.request("/activity/pi-usage", {
+    method: "POST", headers: { authorization: "Bearer hook-token", "content-type": "application/json" },
+    body: JSON.stringify({ sessionName, nodeId: seat.id, generation, piSessionId: "pi-native",
+      facts: [{ entryId, entryTimestamp, kind: "assistant", origin: "own", input: 0, output: 0, stopReason }] }),
+  });
+  return { queue, owner, seatId: seat.id, occupy, post, health, healthScope, notices, usage };
+}
+
+it("accepts a restarted reporter's first success without reopening on an old duplicate", async () => {
+  const { post, health, notices } = fixture();
+  await post(39, "error");
+  await post(40, "error");
+  await post(1, "stop", "new-run");
+  await post(40, "error");
+
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "succeeded", episode: null, counts: { failed: 2, succeeded: 1 },
+  } }] } });
+  expect(notices()).toHaveLength(1);
+  await post(2, "error", "new-run");
+  expect(notices()).toHaveLength(2);
+});
+
+it("keeps turn results separate from activity and routes one notice per failure episode", async () => {
+  const { owner, occupy, post, health, notices } = fixture();
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: { state: "no-sample" } }] } });
+  expect((await post(1, "retry")).status).toBe(200);
+  expect(notices()).toEqual([]);
+  expect((await post(2, "error")).status).toBe(200);
+  await post(2, "error");
+  await post(3, "error");
+  expect(notices()).toEqual([{ destination_session: owner }]);
+  expect(db.prepare("SELECT COUNT(*) AS count FROM events WHERE type='agent.activity'").get()).toEqual({ count: 0 });
+  await post(4, "stop");
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: { state: "succeeded", counts: { failed: 3 } } }] } });
+  await post(5, "error");
+  expect(notices()).toHaveLength(2);
+  occupy();
+  expect((await post(6, "error")).status).toBe(409);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: { state: "no-sample" } }] } });
+});
+
+it.each([[1, "error"], [2, "stop"]] as const)("retries a rejected failure notice on a later report (%i, %s)", async (sequence, marker) => {
+  const { queue, owner, post, health, notices } = fixture();
+  const create = vi.spyOn(queue, "create").mockRejectedValueOnce(new Error("notice not written"));
+  expect((await post(1, "error")).status).toBe(200);
+  expect(notices()).toEqual([]);
+
+  expect((await post(sequence, marker)).status).toBe(200);
+
+  expect(notices()).toEqual([{ destination_session: owner }]);
+  expect(create.mock.calls.map(([input]) => input.qitemId)).toEqual([
+    expect.stringMatching(/^qitem-seat-turn-failure-/), create.mock.calls[0]?.[0].qitemId,
+  ]);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: marker === "stop" ? "succeeded" : "failed", episode: marker === "stop" ? null : 1, counts: { failed: 1 },
+  } }] } });
+});
+
+it("keeps a failed queue write visibly owed while the queue is unavailable", async () => {
+  const { queue, post, health, notices } = fixture();
+  vi.spyOn(queue, "create").mockRejectedValue(new Error("notice not written"));
+  expect((await post(1, "error")).status).toBe(200);
+  expect(notices()).toEqual([]);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    failureNotices: { owed: 1, reasons: ["queue unavailable"] },
+  } }] } });
+});
+
+it("delivers an owed notice from the queue sweep, with no new report and no health read", async () => {
+  const { queue, post, health, notices } = fixture();
+  const create = vi.spyOn(queue, "create").mockRejectedValueOnce(new Error("notice not written"));
+  expect((await post(1, "error")).status).toBe(200);
+  expect(notices()).toEqual([]);
+  // A health read is a pure read: it must not retry delivery.
+  await health();
+  expect(create).toHaveBeenCalledTimes(1);
+  expect(notices()).toEqual([]);
+  await runStuckSweep({ db, queueRepo: queue });
+  expect(create).toHaveBeenCalledTimes(2);
+  expect(notices()).toHaveLength(1);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    failureNotices: { owed: 0, reasons: [] },
+  } }] } });
+});
+
+it("writes a notice for a usage-only failure once", async () => {
+  const { usage, owner, notices } = fixture();
+  const timestamp = "2099-12-03T08:00:00.000Z";
+  expect((await usage("failed-turn", timestamp)).status).toBe(200);
+  expect((await usage("failed-turn", timestamp)).status).toBe(200);
+  expect(notices()).toEqual([{ destination_session: owner }]);
+});
+
+it("keeps one notice when usage reports a failure before the live report for the same turn", async () => {
+  const { usage, post, owner, notices } = fixture();
+  // Pi's own entry stamp comes first; the live report lands at the turn's end, later.
+  const entryAt = "2099-12-03T08:00:00.000Z";
+  const liveAt = "2099-12-03T08:00:04.000Z";
+  expect((await usage("usage-first", entryAt)).status).toBe(200);
+  expect((await post(1, "error", "first-run", liveAt, "usage-first")).status).toBe(200);
+  expect(notices()).toEqual([{ destination_session: owner }]);
+});
+
+it("keeps one notice when the live failure is delivered first and its usage error arrives stamped earlier", async () => {
+  const { queue, usage, post, health, notices } = fixture();
+  // Production order: the live report posts at the turn end, then Pi's usage entry arrives with an EARLIER
+  // stamp for the same ending assistant message. The shared entry id is the turn's real identity.
+  const liveAt = "2099-12-03T08:00:05.000Z";
+  const entryAt = "2099-12-03T08:00:00.000Z";
+  expect((await post(1, "error", "first-run", liveAt, "turn-live-first")).status).toBe(200);
+  expect(notices()).toHaveLength(1);
+  expect((await usage("turn-live-first", entryAt, "error")).status).toBe(200);
+  expect((await usage("turn-live-first", entryAt, "error")).status).toBe(200);
+  await health();
+  await runStuckSweep({ db, queueRepo: queue });
+  await health();
+  expect(notices()).toHaveLength(1);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "failed", counts: { failed: 1 }, history: { sampled: 1 }, failureNotices: { owed: 0 },
+  } }] } });
+});
+
+it("does not notice a usage error while the live reporter still says retrying", async () => {
+  const { usage, post, notices } = fixture();
+  const retryAt = "2099-12-03T08:00:00.000Z";
+  expect((await post(1, "retry", "first-run", retryAt)).status).toBe(200);
+  expect((await usage("retry-error", retryAt)).status).toBe(200);
+  expect(notices()).toEqual([]);
+  expect((await post(2, "error", "first-run", "2099-12-03T08:01:00.000Z")).status).toBe(200);
+  expect(notices()).toHaveLength(1);
+});
+
+it("does not notice a retry that later succeeds", async () => {
+  const { usage, post, notices } = fixture();
+  const at = "2099-12-03T08:00:00.000Z";
+  expect((await post(1, "retry", "first-run", at)).status).toBe(200);
+  expect((await usage("retry-ok", at)).status).toBe(200);
+  expect((await post(2, "stop", "first-run", "2099-12-03T08:01:00.000Z")).status).toBe(200);
+  expect(notices()).toEqual([]);
+});
+
+it("counts one turn once when both sources report the same success with different stamps", async () => {
+  const { usage, post, health } = fixture();
+  const entryAt = "2099-12-03T08:00:00.000Z";
+  const liveAt = "2099-12-03T08:00:03.000Z";
+  expect((await post(1, "stop", "first-run", liveAt, "one-success")).status).toBe(200);
+  expect((await usage("one-success", entryAt, "stop")).status).toBe(200);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "succeeded", counts: { failed: 0, succeeded: 1, stopped: 0 }, history: { sampled: 1 },
+  } }] } });
+});
+
+it("keeps two separate turns with the same outcome apart when their clocks coincide", async () => {
+  const { usage, post, health, notices } = fixture();
+  // Both turns carry the same outcome and the very same clock reading; only the entry id says they are two
+  // turns, so nothing may be merged by the close times.
+  const stamp = "2099-12-03T08:00:00.000Z";
+  expect((await post(1, "error", "first-run", stamp, "turn-a")).status).toBe(200);
+  expect((await usage("turn-a", stamp, "error")).status).toBe(200);
+  expect((await post(2, "error", "first-run", stamp, "turn-b")).status).toBe(200);
+  expect((await usage("turn-b", stamp, "error")).status).toBe(200);
+  expect(notices()).toHaveLength(2);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "failed", counts: { failed: 2 }, history: { sampled: 2 },
+  } }] } });
+});
+
+it("shows that no notice was sent when no escalation owner is declared", async () => {
+  const { post, health, notices } = fixture(false);
+  expect((await post(1, "error")).status).toBe(200);
+  expect(notices()).toEqual([]);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    failureNotices: { owed: 1, reasons: ["no escalation owner"] },
+  } }] } });
+});
+
+it("includes local seats for the local instance id and for an unscoped instance read", async () => {
+  const { post, seatId, healthScope } = fixture();
+  await post(1, "stop");
+  const local = await healthScope("scope_type=instance&scope_id=/local-instance") as { turnResults: { seats: Array<{ nodeId: string }> } };
+  expect(local.turnResults.seats.map(seat => seat.nodeId)).toContain(seatId);
+  const unscoped = await healthScope("limit=100") as { turnResults: { seats: Array<{ nodeId: string }> } };
+  expect(unscoped.turnResults.seats.map(seat => seat.nodeId)).toContain(seatId);
+});
+
+it("leaves local seats out of an unrelated instance id", async () => {
+  const { post, healthScope } = fixture();
+  await post(1, "stop");
+  const projection = await healthScope("scope_type=instance&scope_id=/another-instance") as { turnResults?: { seats: unknown[] } };
+  expect(projection.turnResults?.seats).toEqual([]);
+});

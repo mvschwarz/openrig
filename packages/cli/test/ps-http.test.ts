@@ -74,7 +74,7 @@ describe("rig ps --host HTTP", () => {
     vi.stubEnv("HOST_B_TOKEN", "remote-secret");
     const client = mockClient({
       "/api/ps": { status: 200, data: [{ rigId: "rig-1", name: "test-rig" }] },
-      "/api/rigs/rig-1/nodes": { status: 200, data: [{ logicalId: "dev.impl" }] },
+      "/api/rigs/rig-1/nodes": { status: 200, data: [{ logicalId: "dev.impl", turnResults: { state: "no-sample" } }] },
     });
     const deps: PsDeps = {
       lifecycleDeps: {} as PsDeps["lifecycleDeps"],
@@ -83,7 +83,7 @@ describe("rig ps --host HTTP", () => {
         { id: "host-b", transport: "http", url: "http://x", bearer_env: "HOST_B_TOKEN" },
       ]),
     };
-    await captureLogs(async () => {
+    const { stdout } = await captureLogs(async () => {
       // OPR.0.4.4.21 FR-2: remote --nodes requires an explicit target
       // (implicit scope defaults don't cross host boundaries).
       await makeCmd(deps).parseAsync(["node", "rig", "ps", "--host", "host-b", "--nodes", "--rig", "test-rig", "--json"]);
@@ -91,6 +91,7 @@ describe("rig ps --host HTTP", () => {
     const nodesCalls = client._calls.filter((c) => c.path.includes("/nodes"));
     expect(nodesCalls.length).toBe(1);
     expect(nodesCalls[0]!.headers?.Authorization).toBe("Bearer remote-secret");
+    expect(stdout.join("")).toContain('"turnResults":{"state":"no-sample"}');
   });
 
   it("missing bearer => no HTTP request", async () => {
