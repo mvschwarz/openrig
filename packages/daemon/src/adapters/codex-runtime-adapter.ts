@@ -189,7 +189,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
   // (defaultProfilePreflight, module-private); tests inject a controlled probe
   // so no real codex subprocess runs. Contract not weakened — production uses
   // the real probe by default.
-  private verifyProfilePreflight: (profile: string, cwd: string, home?: string) => Promise<CodexProfileProbeResult>;
+  private verifyProfilePreflight: (profile: string, cwd?: string, home?: string) => Promise<CodexProfileProbeResult>;
   private profileFingerprint: (path: string) => Promise<ProfileFingerprint>;
   private verifyFilesystemPolicy: CodexFilesystemVerifier;
   // A handover checks the exact binding before retiring its predecessor. Consume
@@ -338,7 +338,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.verifyProfilePreflight = deps.verifyProfilePreflight ?? ((profile, cwd, home) => {
       const selected = home ?? this.codexHome;
-      return defaultProfilePreflight(profile, selected ? { cwd, codexHome: selected, launchPath: this.launchPath } : undefined);
+      return defaultProfilePreflight(profile, { cwd, codexHome: selected, launchPath: this.launchPath });
     });
   }
 
@@ -3743,16 +3743,17 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// Module-private (P1 pin — NEVER exported). The REAL Codex profile-LOAD probe,
-// extracted verbatim from launchHarness: dynamic imports keep it lazy for
-// production, execFn runs the real `codex -p <profile> mcp list` through
+// Module-private (P1 pin — NEVER exported). The REAL Codex profile-LOAD probe:
+// dynamic imports keep it lazy for production, execFn runs the real `codex -p <profile> mcp list` through
 // execRuntimeProbe (utf-8, 10s bound, off the event loop). Injected as the
-// adapter's default verifyProfilePreflight; tests substitute a controlled stub.
-async function defaultProfilePreflight(profile: string, selected?: { cwd: string; codexHome: string; launchPath?: string }): Promise<CodexProfileProbeResult> {
+// adapter's default verifyProfilePreflight; tests can also exercise it with a PATH fixture.
+async function defaultProfilePreflight(profile: string, selected: { cwd?: string; codexHome?: string; launchPath?: string } = {}): Promise<CodexProfileProbeResult> {
   const { verifyCodexProfileLoads } = await import("../domain/codex-profile-preflight.js");
-  const execFn = (cmd: string) => execRuntimeProbe("codex.runtime.profile_preflight", cmd,
-    selected ? { cwd: selected.cwd, env: { ...process.env, CODEX_HOME: selected.codexHome, ...(selected.launchPath ? { PATH: selected.launchPath } : {}) } } : {});
-  return verifyCodexProfileLoads(profile, execFn, undefined, selected?.codexHome);
+  const execFn = (cmd: string) => execRuntimeProbe("codex.runtime.profile_preflight", cmd, {
+    cwd: selected.cwd,
+    ...(selected.codexHome ? { env: { ...process.env, CODEX_HOME: selected.codexHome, ...(selected.launchPath ? { PATH: selected.launchPath } : {}) } } : {}),
+  });
+  return verifyCodexProfileLoads(profile, execFn, undefined, selected.codexHome, selected.cwd);
 }
 
 // Exported for unit test (B12-T): the REAL async sampling path — the anti-vacuity test drives
