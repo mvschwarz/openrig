@@ -17,9 +17,11 @@ const SOCK = `openrig-linked-${process.pid}`;
 const env: NodeJS.ProcessEnv = { ...process.env };
 delete env.TMUX;
 delete env.TMUX_PANE;
+// Both helpers reach one private server, started without the person's tmux configuration (whose base-index would
+// rename "origin:0").
 const exec = async (cmd: string): Promise<string> =>
-  (await pexec("sh", ["-c", cmd.startsWith("tmux ") ? `tmux -L ${SOCK} ${cmd.slice(5)}` : cmd], { env })).stdout;
-const tmux = async (...args: string[]): Promise<string> => (await pexec("tmux", ["-L", SOCK, ...args], { env })).stdout.trim();
+  (await pexec("sh", ["-c", cmd.startsWith("tmux ") ? `tmux -L ${SOCK} -f /dev/null ${cmd.slice(5)}` : cmd], { env })).stdout;
+const tmux = async (...args: string[]): Promise<string> => (await pexec("tmux", ["-L", SOCK, "-f", "/dev/null", ...args], { env })).stdout.trim();
 const available = (() => { try { execFileSync("sh", ["-c", "command -v tmux"], { stdio: "ignore" }); return true; } catch { return false; } })();
 
 /** Sessions "origin" and "survivor" naming the same window: origin's window is linked into survivor, and survivor's
@@ -119,6 +121,25 @@ describe.skipIf(!available)("terminal cleanup on a window linked into another se
     expect(await tmux("display-message", "-p", "-t", first, "#{pane_pipe}")).toBe("1");
     expect(result.receipt.outcome).toBe("failed");
     expect(result.receipt.failures[0].error).toContain("couldn't be named when the pipe started");
+    expect(result.markClean).toBe(false);
+    expect(result.later).toBe(true);
+  });
+
+  it("leaves a pane alone when a replaced tmux server gave its id to another session, and reports the stop unverified", async () => {
+    const adapter = new TmuxAdapter(exec);
+    await tmux("new-session", "-d", "-s", "first", "sleep 600");
+    const pane = await tmux("display-message", "-p", "-t", "first", "#{pane_id}");
+    registry = new TerminalBrokerRegistry(adapter, { livenessMs: 60_000 });
+    await registry.attach("first", { send() {}, close() {} });
+    expect(await tmux("display-message", "-p", "-t", pane, "#{pane_pipe}")).toBe("1");
+    await tmux("kill-server"); // the server is replaced, and its ids start over
+    await tmux("new-session", "-d", "-s", "other", "sleep 600");
+    expect(await tmux("display-message", "-p", "-t", "other", "#{pane_id}")).toBe(pane); // the same id, another session's pane
+    await tmux("pipe-pane", "-t", pane, "cat > /dev/null"); // that session's own viewer pipe
+    const result = await shutdown(registry);
+    expect(await tmux("display-message", "-p", "-t", pane, "#{pane_pipe}")).toBe("1"); // left alone
+    expect(result.receipt.outcome).toBe("failed");
+    expect(result.receipt.failures[0].error).toContain("guard_target_changed");
     expect(result.markClean).toBe(false);
     expect(result.later).toBe(true);
   });

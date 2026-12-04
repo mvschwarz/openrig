@@ -3353,12 +3353,20 @@ export class TmuxAdapter {
     }
   }
 
-  /** Stop pipe-pane on a session. */
-  async stopPipePane(sessionName: string): Promise<TmuxResult> {
+  /** Stop pipe-pane on a session or pane. With the pane's server (pid and start time, as `paneTerminal` reads them), tmux
+   *  checks and stops in one command, so a pane id that a replaced server gave another session's pane is left alone. */
+  async stopPipePane(sessionName: string, server?: { pid: string; start: string }): Promise<TmuxResult> {
     const target = exactTarget(sessionName, "pane");
+    const changed = "openrig-stop-target-changed";
+    const argv = server
+      ? ["tmux", "if-shell", "-F", "-t", target, `#{&&:#{==:#{pid},${server.pid}},#{==:#{start_time},${server.start}}}`,
+        `pipe-pane -t '${target}'`, `display-message -p ${changed}`]
+      : ["tmux", "pipe-pane", "-t", target];
     try {
-      await this.run(["tmux", "pipe-pane", "-t", target],
-        `tmux pipe-pane -t ${shellQuote(target)}`);
+      const out = await this.run(argv, server ? undefined : `tmux pipe-pane -t ${shellQuote(target)}`);
+      if (server && out.includes(changed)) {
+        return { ok: false, code: "guard_target_changed", message: `${target} is no longer that pane on the tmux server it was read from (the server may have been replaced); its pipe was left alone.` };
+      }
       return { ok: true };
     } catch (err) {
       return classifyWriteError(err);

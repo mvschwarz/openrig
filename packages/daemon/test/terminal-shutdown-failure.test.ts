@@ -23,6 +23,7 @@ function fixture(failure: "false" | "throw", opening?: ReturnType<typeof deferre
     startPipePane: async () => { started.resolve(); await opening?.promise; state.active = true; return { ok: true }; },
     stopPipePane: async () => { state.stops++; if (failure === "throw") throw new Error("pipe-stop fixture failure");
       return { ok: false, code: "write_failed", message: "pipe-stop fixture failure" }; },
+    paneTerminal: async () => ({ server: { pid: "4100", start: "1700000000" } }),
   };
   const registry = new TerminalBrokerRegistry(tmux);
   const sub: TerminalSubscriber = { send() {}, close() {} };
@@ -193,6 +194,64 @@ describe("terminal cleanup error boundaries", () => {
     expect(result.receipt.failures[0].error).toContain("couldn't be named when the pipe started");
     expect(result.markClean).toBe(false);
     expect(result.tmuxClosed).toBe(true); // later cleanup still runs
+  });
+
+  it("holds the pane's stop to the tmux server it was named on, and keeps the stop unverified when that server was replaced", async () => {
+    const f = fixture("false");
+    const stops: Array<[string, unknown]> = [];
+    f.tmux.listPanes = async () => [{ id: "%8", active: true }];
+    f.tmux.paneTerminal = async (pane) => (pane === "%8" ? { server: { pid: "4100", start: "1700000000" } } : null);
+    // The adapter's guarded stop: the server holding %8 now isn't the one it was named on, so nothing was stopped.
+    f.tmux.stopPipePane = async (target, server) => { stops.push([target, server]);
+      return { ok: false, code: "guard_target_changed", message: `${target} is no longer that pane on the tmux server it was read from` }; };
+    f.tmux.probeTarget = async () => ({ state: "present" }); // the id names another session's pane now
+    await f.registry.attach("replaced-server-fixture", f.sub);
+    const result = await shutdown(f.registry);
+    expect(stops).toEqual([["%8", { pid: "4100", start: "1700000000" }]]);
+    expect(result.receipt.outcome).toBe("failed");
+    expect(result.receipt.failures[0].error).toContain("guard_target_changed");
+    expect(result.markClean).toBe(false);
+    expect(result.tmuxClosed).toBe(true); // later cleanup still runs
+  });
+
+  it("counts the pane as unnamed when its server can't be read, so the stop by session stays unverified", async () => {
+    const f = fixture("false");
+    const targets: string[] = [];
+    f.tmux.listPanes = async () => [{ id: "%8", active: true }];
+    f.tmux.paneTerminal = async () => null;
+    const start = f.tmux.startPipePane;
+    f.tmux.startPipePane = async (target, file) => { targets.push(`start ${target}`); return start(target, file); };
+    f.tmux.stopPipePane = async (target, server) => { targets.push(`stop ${target} ${server ? "held" : "unheld"}`); return { ok: true }; };
+    await f.registry.attach("unread-server-fixture", f.sub);
+    const result = await shutdown(f.registry);
+    expect(targets).toEqual(["start unread-server-fixture", "stop unread-server-fixture unheld"]);
+    expect(result.receipt.outcome).toBe("failed");
+    expect(result.receipt.failures[0].error).toContain("couldn't be named when the pipe started");
+    expect(result.markClean).toBe(false);
+  });
+
+  it("clears a shared window's earlier failure once another terminal proves the window gone", async () => {
+    const f = fixture("false");
+    f.tmux.stopPipePane = async () => ({ ok: true });
+    let record = "";
+    let unreadable = false;
+    let windowGone = false;
+    f.tmux.readWindow = async () => (unreadable ? null : { id: "@745", userOption: record });
+    f.tmux.getWindowLocalOption = async () => "latest";
+    f.tmux.setWindowOption = async (_name, option, value) => { if (option.startsWith("@")) record = value; return { ok: true }; };
+    f.tmux.restoreWindowOption = async () => ({ ok: true });
+    f.tmux.probeTarget = async () => ({ state: windowGone ? "absent" : "present" });
+    const registry = new TerminalBrokerRegistry(f.tmux, { fixedGeometry: true });
+    cleanup.push(async () => { await registry.dispose().catch(() => {}); });
+    const first = await registry.attach("shared-window-a", f.sub);
+    await registry.attach("shared-window-b", { send() {}, close() {} }); // the same window, through another session
+    unreadable = true;
+    first.detach(f.sub);
+    await first.teardownComplete; // its record can't be read and the window is still there: a failure for @745
+    windowGone = true;
+    const result = await shutdown(registry); // the second terminal's release proves @745 absent
+    expect(result.receipt.outcome).toBe("clean");
+    expect(result.markClean).toBe(true);
   });
 
   it("keeps a failed stop when no pane could be named, whatever the session says", async () => {

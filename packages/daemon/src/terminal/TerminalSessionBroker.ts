@@ -61,6 +61,9 @@ export interface BrokerTmux {
   /** The panes of the session's current window, so the broker can name the pane its pipe runs on. When it's offered and
    *  names no active pane, a later stop can't be verified. Without it (other embedders), the pipe is targeted by session. */
   listPanes?(target: string): Promise<Array<{ id: string; active: boolean }>>;
+  /** The tmux server a pane is on (pid and start time). A replaced server reuses pane ids for other sessions' panes, so
+   *  the pipe's stop is held to this server. Missing or null: the pane counts as unnamed. */
+  paneTerminal?(pane: string): Promise<{ server: { pid: string; start: string } } | null>;
   setWindowOption(name: string, option: string, value: string): Promise<TmuxResult>;
   /** The window's own value (null: none set, so it inherits; undefined: unreadable). */
   getWindowLocalOption?(name: string, option: string): Promise<string | null | undefined>;
@@ -70,7 +73,8 @@ export interface BrokerTmux {
   restoreWindowOption?(name: string, option: string, value: string | null): Promise<TmuxResult>;
   resizeWindow(name: string, cols: number, rows: number): Promise<TmuxResult>;
   startPipePane(name: string, outputPath: string): Promise<TmuxResult>;
-  stopPipePane(name: string): Promise<TmuxResult>;
+  /** With `server`, tmux stops the pipe only while that server holds the pane, in one command. */
+  stopPipePane(name: string, server?: { pid: string; start: string }): Promise<TmuxResult>;
   sendKeys(name: string, keys: string[]): Promise<TmuxResult>;
   sendText(name: string, text: string): Promise<TmuxResult>;
   capturePaneScreen(name: string, opts?: { escapeSequences?: boolean }): Promise<string | null>;
@@ -194,6 +198,8 @@ export class TerminalSessionBroker {
   // The pane the pipe runs on (`%N`), read when it starts. The pipe is stopped there, and proved gone there: the pane can
   // outlive this session when its window is linked into another one. Null when it couldn't be read.
   private pipePane: string | null = null;
+  // The tmux server the pane was named on, set exactly when pipePane is.
+  private pipeServer: { pid: string; start: string } | null = null;
   // True when the pane read was available and failed to name one. The pipe then starts on the session's active pane,
   // which can change before it's stopped, so a stop by session can't show the pipe's own pane stopped.
   private pipePaneUnknown = false;
@@ -472,7 +478,12 @@ export class TerminalSessionBroker {
     }
     // The pane `pipe-pane -t <session>` reaches is the session's current window's active pane: name it, so the pipe is
     // started, stopped and proved gone on that pane. Unreadable leaves the session as the target, as before.
-    const pane = (await this.tmux.listPanes?.(this.sessionName).catch(() => []))?.find((p) => p.active)?.id ?? null;
+    const active = (await this.tmux.listPanes?.(this.sessionName).catch(() => []))?.find((p) => p.active)?.id ?? null;
+    // A replaced tmux server reuses pane ids, where one can name another session's pane. So the pane is kept with the
+    // server it was named on, and the stop acts on it only while that server holds it. A pane whose server can't be read
+    // counts as unnamed.
+    const server = active ? (await this.tmux.paneTerminal?.(active).catch(() => null))?.server ?? null : null;
+    const pane = server ? active : null;
     // Disposed (a daemon shutdown) while the session check or the pane read above was in flight: its teardown ran before
     // any output file existed, so create none now. From here on the file is recorded before the pipe starts, and teardown
     // removes it.
@@ -489,6 +500,7 @@ export class TerminalSessionBroker {
     }
     this.outputPath = outputPath;
     this.pipePane = pane;
+    this.pipeServer = server;
     this.pipePaneUnknown = pane === null && this.tmux.listPanes !== undefined;
 
     const pipe = await this.tmux.startPipePane(pane ?? this.sessionName, outputPath);
@@ -723,7 +735,8 @@ export class TerminalSessionBroker {
         if (result === "not-listed" && (await this.tmux.probeTarget?.(window))?.state !== "absent") {
           throw new Error("its pin record couldn't be read or no longer lists this terminal, so whether its sizing was given back is unknown");
         }
-        if (result === "given-back") this.onCleanup?.(`window:${window}`, null);
+        // Given back, or the window proved absent: either clears an earlier failure recorded for it, by any terminal.
+        if (result === "given-back" || result === "not-listed") this.onCleanup?.(`window:${window}`, null);
       } catch (error) {
         this.onCleanup?.(`window:${window}`, new Error(`terminal ${this.sessionName}: window ${window} cleanup failed: ${String(error)}`));
       }
@@ -734,9 +747,11 @@ export class TerminalSessionBroker {
     const pane = this.pipePane;
     const resource = `pipe:${pane ?? this.sessionName}`;
     try {
-      // Stop it on the pane it runs on. A failed stop is done only when that pane is classified absent; with no pane
+      // Stop it on the pane it runs on, held to the server that pane was named on: a replaced server's pane with the same
+      // id is left alone, and the stop fails. A failed stop is done only when that pane is classified absent; with no pane
       // named, nothing can prove the pipe gone, so the failure stays.
-      const result = await this.tmux.stopPipePane(pane ?? this.sessionName);
+      const target = pane ?? this.sessionName;
+      const result = await (this.pipeServer ? this.tmux.stopPipePane(target, this.pipeServer) : this.tmux.stopPipePane(target));
       if (!result.ok && !(pane && (await this.tmux.probeTarget?.(pane))?.state === "absent")) throw new Error(`${result.code}: ${result.message}`);
       // Stopped by session after the pane read failed: the session's active pane may not be the one the pipe started on.
       if (this.pipePaneUnknown) throw new Error("its pane couldn't be named when the pipe started, so a stop by session can't show the pipe's own pane stopped");
