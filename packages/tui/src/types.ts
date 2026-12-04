@@ -48,6 +48,9 @@ export interface AgentRow {
     eventAt: string | null;
   };
   status: string;
+  /** Why restore keeps this seat down, from the rig-status plan's `kept-down` seat (a drained pool agent, or a seat stopped
+   *  before its first start). Set only on a seat that isn't running, whose status then reads `kept-down`. */
+  keptDown?: string;
   /** lifecycle truth, separate from the displayed activity status */
   live: boolean;
   /** whether the lifecycle restore action is valid */
