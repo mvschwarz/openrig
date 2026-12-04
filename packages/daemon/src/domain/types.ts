@@ -1099,6 +1099,13 @@ export interface NodeInventoryEntry {
    *  own policy. It isn't proof the agent stopped: it can run behind a wrapper. Absent otherwise, which claims nothing. Read
    *  from the stored verdict; nothing new is probed. */
   agentLiveness?: { state: "not_verified"; reason: "shell_foreground"; command: string; observedAt: string };
+  /** #4443: a running Codex seat whose startup reads ready from its pane while the conversation it was asked to resume
+   *  isn't proven. The current session's newest startup event is its own failure with a requested resume token, and no
+   *  later proof followed: no `resumable` stamp after that failure (the snapshot refresher's exact match in Codex's own
+   *  records) and no reconciled resume (`continuityOutcome`). `startupStatus` then describes the runtime and pane only;
+   *  this keeps the failure's text as the receipt (`since` is its UTC time). It is not attention: the session runs and
+   *  takes work. Absent otherwise, which claims nothing. Read from records already kept; nothing new is probed. */
+  conversationUnverified?: { since: string; detail: string };
   /** OPR.0.3.4.11 — held reason derived from the latest `node.held` event.
    *  Null when no held event, or superseded by a running session / later launch. */
   heldReason?: string | null;

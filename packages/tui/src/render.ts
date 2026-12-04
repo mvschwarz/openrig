@@ -452,6 +452,8 @@ function agentDetailLines(
           fieldLine({ label: "meter", value: context == null ? "— (not yet known)" : `${context}% used  ${barCells(context / 100, meterWidth)}` }),
           fieldLine({ label: "tokens", value: `${number(agent.totalInputTokens)} input · ${number(agent.totalOutputTokens)} output · ${number(agent.contextWindowSize)} window` }),
           runtimeLine,
+          // #4443: a ready pane is the runtime; the conversation it was asked to resume is a separate fact, shown beside it.
+          ...(agent.conversationUnverified ? wrapDetailValue("conversation", `unverified since ${displayTime(agent.conversationUnverified.since, timeZone)}: the runtime is ready, but the conversation it was asked to resume isn't proven${agent.conversationUnverified.detail ? `. Startup said: ${agent.conversationUnverified.detail}` : ""}`, contentWidth) : []),
           // #1347 — four values stay distinguishable on one wrapped row. "applied"
           // appears only for outcome `accepted`; unknowns stay unknown. The
           // effort report is this host's read — a remote seat has none here.

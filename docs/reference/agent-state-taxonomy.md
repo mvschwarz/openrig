@@ -40,6 +40,18 @@ harness's seat can read it with its LIFECYCLE still `running`, because OpenRig c
 Otherwise the field is absent, which claims nothing. It's read from the identity check's stored verdict, so showing it
 reads nothing new.
 
+Beside a `ready` startup, a running Codex seat whose current session asked to resume a conversation that wasn't proven
+serves `conversationUnverified` (`conversation_unverified` in `rig seat status`): `{ since, detail }`. A managed Codex
+resume that can't be proven within its window records startup attention with that text and keeps the session running.
+Once the pane looks ready, the startup reads `ready`, which describes the runtime and its pane, not the conversation. The
+field keeps the startup's text (`detail`) and its UTC time (`since`) until later proof arrives through the existing
+paths: the periodic snapshot refresh finding the stored conversation in Codex's own records for the session's current
+process, or a reconciled resume (`continuityOutcome: resumed`). `rig ps --nodes` shows `conversation unverified` as the
+REASON and a `Conversation` line, `rig seat status` shows a `Conversation:` line, and the TUI's agent page shows a
+`conversation` row beside the runtime. It isn't attention: nothing asks a person to act, and the session keeps taking
+work. Otherwise the field is absent, which claims nothing. It's read from the session's own startup record and the
+existing proof stamp, so showing it reads nothing new.
+
 The axes never blend. Reachability is strict; revival optimism is a different field
 (omnigent's strict-liveness split). `unknown` is a first-class honest value — the oracle
 saying it cannot tell. Unknown beats a confident wrong answer.

@@ -118,6 +118,8 @@ interface InventoryRow {
   resume_type: string | null;
   resume_token: string | null;
   resume_provenance?: string | null;
+  resume_last_verified?: string | null;
+  resume_last_probe_status?: string | null;
   startup_completed_at: string | null;
   binding_attachment_type: string | null;
   binding_id: string | null;
@@ -500,6 +502,30 @@ function deriveOccupantLifecycle(
     return "active";
   }
   return "unknown";
+}
+
+/** NodeInventoryEntry.conversationUnverified (#4443). The context monitor promotes a Codex seat's startup to ready from its
+ *  pane alone, which reads the runtime, not the conversation. The receipt is the session's own failure event, read with
+ *  the existing reader; later proof is what the existing paths already record. A proof stamp inside the failure's own
+ *  second can't be ordered against it, so it doesn't count; the refresher's next stamp is later. */
+function deriveConversationUnverified(
+  db: Database.Database,
+  row: Pick<InventoryRow, "runtime" | "node_id" | "session_id" | "resume_last_verified" | "resume_last_probe_status">,
+  sessionStatus: string | null,
+  startupStatus: string | null,
+  continuityOutcome: NodeInventoryEntry["continuityOutcome"],
+): NodeInventoryEntry["conversationUnverified"] {
+  if (row.runtime !== "codex" || sessionStatus !== "running" || startupStatus !== "ready" || !row.session_id) return undefined;
+  if (continuityOutcome === "resumed") return undefined;
+  const failed = getLatestStartupFailedEvent(db, row.node_id, row.session_id);
+  if (!failed?.requestedResumeToken?.trim() || !failed.createdAt) return undefined;
+  if (row.resume_last_probe_status === "resumable" && row.resume_last_verified && row.resume_last_verified > failed.createdAt) return undefined;
+  return { since: sqliteUtcToIso(failed.createdAt), detail: failed.error ?? "" };
+}
+
+/** SQLite's datetime('now') text ("YYYY-MM-DD HH:MM:SS", UTC) as ISO; any other text unchanged. */
+function sqliteUtcToIso(text: string): string {
+  return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text) ? `${text.replace(" ", "T")}Z` : text;
 }
 
 function deriveContinuityOutcome(
@@ -961,6 +987,8 @@ function runInventoryRowQuery(db: Database.Database, whereClause: string, orderC
       s.resume_type,
       s.resume_token,
       s.resume_provenance,
+      s.resume_last_verified,
+      s.resume_last_probe_status,
       s.startup_completed_at,
       b.attachment_type as binding_attachment_type,
       b.id as binding_id,
@@ -1125,6 +1153,7 @@ function buildInventoryItem(
     identityVerdict: identityVerdict?.verdict ?? null,
   });
   const agentLiveness = deriveAgentLiveness(row.runtime, sessionStatus, startupStatus, identityVerdict);
+  const conversationUnverified = deriveConversationUnverified(db, row, sessionStatus, startupStatus, deriveContinuityOutcome(row, restore));
   const entry: NodeInventoryEntry = {
     nodeId: row.node_id,
     rigId: row.rig_id,
@@ -1214,6 +1243,7 @@ function buildInventoryItem(
     // never observed; carries evidence on mismatch/missing.
     identityVerdict,
     ...(agentLiveness ? { agentLiveness } : {}),
+    ...(conversationUnverified ? { conversationUnverified } : {}),
     heldReason: deriveHeldReason(db, row.rig_id, row.node_id, sessionStatus),
     ...(row.handover_at ? startedWithoutRequired(db, row.node_id, row.session_id) : {}),
   };
