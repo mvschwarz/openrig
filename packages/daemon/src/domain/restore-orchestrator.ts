@@ -23,7 +23,7 @@ import { storedPoolAdvisories } from "./seat-pool-spec.js";
 import { resolvePersistedRestorePosture } from "./permission-policy/persisted-restore-posture.js";
 import { claudeResumeRotation, type SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
-import type { SnapshotRepository } from "./snapshot-repository.js";
+import { carriesDownSeatResumeSources, type SnapshotRepository } from "./snapshot-repository.js";
 import type { SnapshotCapture } from "./snapshot-capture.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import { NO_TERMINAL_LAUNCH_CODES, NOTHING_STOPPED_LAUNCH_CODES, type NodeLauncher } from "./node-launcher.js";
@@ -930,7 +930,7 @@ export class RestoreOrchestrator {
     const selected = this.snapshotRepo.selectRestoreUsable(rigId, opts.snapshotId);
     if (!selected.ok) return selected;
     const { snapshot, selection: snapshotSelection } = selected;
-    const resumePeriodicCarry = opts.namedAgent === true && snapshot.kind === "auto-periodic"
+    const resumePeriodicCarry = opts.namedAgent === true && carriesDownSeatResumeSources(snapshot.kind)
       && snapshotSelection.mode === "automatic";
     if (opts.selectedHistory && (opts.snapshotId !== snapshot.id || !opts.selectedHistory.beforeEffect())) {
       return { ok: false, code: "selection_changed", message: "The selected history or seat changed. Refresh the review." };

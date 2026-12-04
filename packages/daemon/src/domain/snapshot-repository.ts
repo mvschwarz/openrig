@@ -28,6 +28,13 @@ interface ListOptions {
   limit?: number;
 }
 
+/** Automatic snapshots that keep a down seat's resume source (`periodicResumeSourcesByNode`) and let a named launch use it:
+ *  a periodic capture, and the fresh-launch and handover captures that outrank it, so they don't drop a stopped sibling's
+ *  conversation. */
+export function carriesDownSeatResumeSources(kind: string): boolean {
+  return kind === "auto-periodic" || kind === "fresh-launch" || kind === "handover";
+}
+
 export class SnapshotRepository {
   readonly db: Database.Database;
 
