@@ -1811,7 +1811,7 @@ export async function getDaemonStatus(
   deps: LifecycleDeps,
   options: GetDaemonStatusOptions = {},
 ): Promise<DaemonStatus> {
-  // If OPENRIG_URL is set, bypass daemon.json and probe that URL directly. Commands reach
+  // If OPENRIG_URL is set, probe that URL rather than targeting daemon.json. Commands reach
   // it through getDaemonUrl's http://host:port rebuild, so only a plain http origin uses
   // the normalized form; any other URL is probed as written, exactly as before.
   const rawOpenrigUrl = readOpenRigEnv("OPENRIG_URL", "RIGGED_URL");
@@ -1835,7 +1835,16 @@ export async function getDaemonStatus(
       const res = await probeHealthzWithSettle(deps, `${openrigUrl}/healthz`);
       const ev = await readHealthEvidence(res);
       const url = new URL(openrigUrl);
-      return { state: "running", port: Number(url.port) || DEFAULT_PORT, host: url.hostname || DEFAULT_HOST, healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop, ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}), ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}) };
+      // Match the port actually probed, not status's fallback when the URL omits a port.
+      const probedPort = url.port ? Number(url.port) : url.protocol === "http:" ? 80 : url.protocol === "https:" ? 443 : undefined;
+      const recorded = !("explicitRemote" in endpoint) && probedPort !== undefined && ev.pid !== undefined ? readState(deps) : null;
+      return {
+        state: "running", port: Number(url.port) || DEFAULT_PORT, host: url.hostname || DEFAULT_HOST,
+        healthy: ev.healthy, reason: ev.reason, eventLoop: ev.eventLoop,
+        ...(ev.databaseWarnings ? { databaseWarnings: ev.databaseWarnings } : {}), ...(ev.terminals ? { terminals: ev.terminals } : {}),
+        ...(ev.backgroundWork ? { backgroundWork: ev.backgroundWork } : {}), ...(ev.listeners ? { listeners: ev.listeners } : {}),
+        ...(recorded && recorded.port === probedPort ? describedBearerChecks(recorded, ev.pid) : {}),
+      };
     } catch (err) {
       // 1ae863d2: refusal = positive down; anything else (timeout/wedged/blocked) = unverified.
       if (!isRefusedError(err)) return { state: "unverified", ...endpoint, ...probeErrorCodeOf(err) };

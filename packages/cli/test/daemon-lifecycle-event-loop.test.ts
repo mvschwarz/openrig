@@ -70,6 +70,15 @@ describe("rig daemon status — listener diagnostics", () => {
     expect(output).toContain("Reachability from other hosts was not tested");
   });
 
+  it("warns about missing checks for an explicit loopback URL with a matching record", async () => {
+    vi.stubEnv("OPENRIG_URL", "http://127.0.0.1:7433");
+    try {
+      const output = await statusOutput({ bind, listeners });
+      expect(output).toContain("Bearer checks it started with: operator not configured, terminal not configured");
+      expect(output).toContain("Warning: non-loopback listener(s) 192.0.2.12:7433 have no operator or terminal bearer checks configured");
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("labels a legacy bind plan as unconfirmed, and distinguishes missing evidence from missing checks", async () => {
     const planned = await statusOutput({ bind });
     expect(planned).toContain("Bind plan (default; Tailscale detected): 127.0.0.1, 192.0.2.12");
