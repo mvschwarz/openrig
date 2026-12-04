@@ -1,4 +1,5 @@
 import { HookBridge } from "./domain/hook-bridge.js";
+import { durableNodeExecutable } from "./domain/durable-node-executable.js";
 import { ompSeatLocation } from "./domain/omp-seat-location.js";
 import { seatSkillPathsForNode } from "./domain/seat-skill-storage.js";
 import { beginStartupPhase, recordStartupPhase } from "./domain/startup-phase-timing.js";
@@ -1120,7 +1121,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // The same `omp` preflight probes, pinned so a pane whose PATH differs still starts it. Absent: the pane's PATH.
     resolveOmpExecutable: () => launchSessionEnv.PATH ? launchExecutable("omp", launchSessionEnv.PATH, process.cwd()) : undefined,
     contextSidecarPath: (sessionName) => telemetrySidecarPath(contextUsageDirectory(OPENRIG_HOME), sessionName),
-    nodeExecutable: process.execPath,
+    nodeExecutable: durableNodeExecutable(),
   });
   const ompResume = new OmpResumeAdapter(
     tmuxAdapter,

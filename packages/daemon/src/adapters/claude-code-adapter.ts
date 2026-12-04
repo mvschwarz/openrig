@@ -28,6 +28,7 @@ import { writeManagedGuidanceBlock, type ManagedBlockRecords } from "../domain/m
 import { claudeResumeLaunchEnv, claudeResumeLaunchPrefix, commandEnvPrefix } from "./claude-resume-launch.js";
 import { shellQuote, shellWord } from "./shell-quote.js";
 import { validateClaudeActivityHookDelivery, claudeActivityRelayPath, managedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
+import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import { isOwnedCollectorCommand, removeOwnedClaudeSettings, removeRepointedLegacyCollector, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
 import { type ClaudeJsonFragmentType } from "../domain/types.js";
 import { insideMissingFolder, isFilesystemRoot } from "../domain/cwd-resolution.js";
@@ -217,7 +218,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     this.launchTelemetry = deps.launchTelemetry;
     this.collectorAssetPath = deps.collectorAssetPath ?? null;
     this.isSharedLegacyCollector = deps.isSharedLegacyCollector ?? (() => false);
-    this.nodeExecutable = deps.nodeExecutable ?? process.execPath;
+    this.nodeExecutable = deps.nodeExecutable ?? durableNodeExecutable();
     this.autoDriveProviderPrompts = deps.autoDriveProviderPrompts ?? false;
     this.listProcesses = deps.listProcesses;
     this.readinessTimeoutMs = deps.readinessTimeoutMs;

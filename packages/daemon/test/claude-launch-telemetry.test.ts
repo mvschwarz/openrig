@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
 import { withClaudeLaunchTelemetry } from "../src/adapters/claude-launch-telemetry.js";
 import { ownClaudeSettings, transportClaudeSettings } from "../src/adapters/claude-settings-transport.js";
@@ -127,7 +128,7 @@ describe("Claude seat launch telemetry", () => {
     const args = ["--settings", JSON.stringify({ hooks: { SessionStart: [{ hooks: [prior] }], Stop: [{ hooks: [prior] }] } })];
     const launch = f.read(withClaudeLaunchTelemetry(args, { ...f.material, events: [{ event: "Stop" }], onComposed }, f.warnings));
     expect(JSON.parse(fs.readFileSync(f.local, "utf8"))).toEqual({ hooks: { SessionStart: [{ hooks: [user] }] } });
-    expect(launch.hooks).toEqual({ Stop: [{ hooks: [{ type: "command", command: managedClaudeNodeCommand(process.execPath, f.relay) }] }] });
+    expect(launch.hooks).toEqual({ Stop: [{ hooks: [{ type: "command", command: managedClaudeNodeCommand(durableNodeExecutable(), f.relay) }] }] });
   });
 
   it("retains captured and local activity hooks when a selected fallback cannot be staged", () => {
@@ -264,7 +265,7 @@ describe("Claude seat launch telemetry", () => {
       const captured = JSON.stringify({ statusLine, env: { EXAMPLE: "kept" } });
       const resumed = f.read(f.compose(["--resume", "previous-id", "--settings", captured]));
       const expected = rebase
-        ? managedClaudeNodeCommand(process.execPath, contextCollectorPath(f.openrigHome),
+        ? managedClaudeNodeCommand(durableNodeExecutable(), contextCollectorPath(f.openrigHome),
           contextUsageDirectory(f.openrigHome), providerUsageDirectory(f.openrigHome))
         : command;
       expect(resumed).toMatchObject({ statusLine: { ...statusLine, command: expected }, env: { EXAMPLE: "kept" } });

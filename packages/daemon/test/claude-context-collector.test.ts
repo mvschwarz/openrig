@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { ClaudeCodeAdapter } from "../src/adapters/claude-code-adapter.js";
+import { durableNodeExecutable } from "../src/domain/durable-node-executable.js";
 import { contextCollectorPath } from "../src/domain/telemetry-state-paths.js";
 import { claudeActivityRelayPath, managedClaudeNodeCommand } from "../src/domain/claude-activity-hooks.js";
 import { shellQuote } from "../src/adapters/shell-quote.js";
@@ -340,14 +341,14 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
       written[settingsPath] = JSON.stringify({ statusLine: { type: "command", command: "node /old/.openrig/context-collector.cjs /old/ctx /old/prov", padding: 2 } });
       await deliver();
       const statusLine = JSON.parse(written[settingsPath]!).statusLine;
-      expect(statusLine.command).toBe(`exec ${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
+      expect(statusLine.command).toBe(`exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
       expect(statusLine.padding).toBe(2);
     });
 
     it("refreshes the three-token collector command OpenRig wrote before provider usage", async () => {
       written[settingsPath] = JSON.stringify({ statusLine: { type: "command", command: "node /project/.openrig/context-collector.cjs /old/state/context" } });
       await deliver();
-      expect(JSON.parse(written[settingsPath]!).statusLine.command).toBe(`exec ${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
+      expect(JSON.parse(written[settingsPath]!).statusLine.command).toBe(`exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`);
     });
 
     it("installs the collector into a status line that has no command", async () => {
@@ -392,7 +393,7 @@ describe("ClaudeCodeAdapter Context Collector Provisioning", () => {
       expect(written[settingsPath]).toContain(contextCollectorPath(tmpDir));
       expect(JSON.parse(written[settingsPath]!).statusLine).toEqual({
         type: "command",
-        command: `exec ${shellQuote(process.execPath)} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`,
+        command: `exec ${shellQuote(durableNodeExecutable())} ${shellQuote(contextCollectorPath(tmpDir))} ${shellQuote(join(tmpDir, "state", "context-usage"))} ${shellQuote(join(tmpDir, "state", "provider-usage"))}`,
       });
     });
   });
@@ -687,7 +688,7 @@ describe("instance-owned collector provisioning", () => {
     expect(existsSync(join(f.cwd, ".openrig"))).toBe(false);
     expect(readFileSync(f.dest)).toEqual(readFileSync(f.asset));
     expect(JSON.parse(readFileSync(f.settings, "utf8")).statusLine.command).toBe(
-      `exec ${shellQuote(process.execPath)} ${shellQuote(f.dest)} ${shellQuote(join(f.stateDir, "state", "context-usage"))} ${shellQuote(join(f.stateDir, "state", "provider-usage"))}`,
+      `exec ${shellQuote(durableNodeExecutable())} ${shellQuote(f.dest)} ${shellQuote(join(f.stateDir, "state", "context-usage"))} ${shellQuote(join(f.stateDir, "state", "provider-usage"))}`,
     );
     expect(f.fsOps.copyFile).toHaveBeenCalledWith(f.asset, f.dest, { atomicOnly: true });
 

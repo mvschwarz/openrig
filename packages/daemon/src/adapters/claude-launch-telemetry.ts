@@ -3,6 +3,7 @@ import path from "node:path";
 import { projectRootForLocalSettings } from "../domain/claude-credential-precedence.js";
 import { isLaunchCollectorCommand, stripOwnedRelayHooks } from "../domain/claude-owned-settings.js";
 import { type ActivityRelayEvent, managedClaudeNodeCommand, parseManagedClaudeNodeCommand } from "../domain/claude-activity-hooks.js";
+import { durableNodeExecutable } from "../domain/durable-node-executable.js";
 import { throttledCollectorCommand } from "../domain/claude-statusline-throttle.js";
 import { contextUsageDirectory, providerUsageDirectory } from "../domain/telemetry-state-paths.js";
 import { composeClaudeLaunchSettings, readSettingsFile, type ClaudeSettingsSeat } from "./claude-settings-transport.js";
@@ -77,12 +78,12 @@ function hookEntries(settings: Settings | undefined, event: string): Settings[] 
   });
 }
 
-function reusableRelayCommand(command: unknown, relay: string): command is string {
+function reusableRelayCommand(command: unknown, relay: string, node: string): command is string {
   if (typeof command !== "string") return false;
   const parsed = parseManagedClaudeNodeCommand(command);
   if (!parsed || parsed.args.length !== 1 || parsed.args[0] !== relay) return false;
   // A durable settings layer's PATH lookup resolves in Claude's environment, not the daemon's.
-  if (parsed.executable === "node" || parsed.executable === process.execPath) return true;
+  if (parsed.executable === "node" || parsed.executable === node) return true;
   try {
     fs.accessSync(parsed.executable, fs.constants.X_OK);
     return fs.statSync(parsed.executable).isFile();
@@ -106,6 +107,7 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
   if (args.includes("--bare") || args.includes("--safe-mode")) return args;
   const layers = settingsLayers(args, material.cwd, material.configDir, warnings);
   const layersReadable = !layers.includes(undefined);
+  const node = durableNodeExecutable();
   let customLineSkippedThrottle = false;
   return composeClaudeLaunchSettings(args, material, material.cwd, warnings, (settings, requirePrivateFile) => {
     const result = { ...settings };
@@ -116,8 +118,8 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
         // An existing settings layer may still load alongside this command. Reuse its working spelling for Claude's
         // deduplication, but never carry a removed installation's interpreter forward from captured launch settings.
         const command = layers.flatMap(layer => hookEntries(layer, event)).map(hook => hook.command)
-          .find((entry): entry is string => reusableRelayCommand(entry, material.relay))
-          ?? managedClaudeNodeCommand(process.execPath, material.relay);
+          .find((entry): entry is string => reusableRelayCommand(entry, material.relay, node))
+          ?? managedClaudeNodeCommand(node, material.relay);
         const group = { hooks: [{ type: "command", command, ...(timeout === undefined ? {} : { timeout }) }] };
         const groups = hooks[event];
         hooks[event] = [...(Array.isArray(groups) ? groups : []), group];
@@ -129,7 +131,7 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
     }
 
     const contextDir = contextUsageDirectory(material.openrigHome);
-    const collectorCommand = material.collector && managedClaudeNodeCommand(process.execPath, material.collector,
+    const collectorCommand = material.collector && managedClaudeNodeCommand(node, material.collector,
       contextDir, providerUsageDirectory(material.openrigHome));
     const ownedCollector = (command: string) => isLaunchCollectorCommand(command, material.session, collectorCommand);
     const statusLine = asObject(settings.statusLine);
