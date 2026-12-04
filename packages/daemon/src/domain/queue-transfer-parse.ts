@@ -1,6 +1,6 @@
 import { QUEUE_STATES, type QueueState } from "./queue-repository.js";
 import { QUEUE_TRANSFER_COLUMNS } from "./queue-transfer-export.js";
-import { checkQueueTransferSize, queueTransferBodyDigest, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
+import { checkQueueTransferSize, queueTransferBodyDigest, QUEUE_TRANSFER_FORMAT, QUEUE_TRANSFER_SHARED_ID_FORMAT, QUEUE_TRANSFER_MAX_BYTES,
   type QueueTransferJson, type QueueTransferObject } from "./queue-transfer-format.js";
 
 type ParseCode = "format_unsupported" | "digest_mismatch" | "origin_identity_missing" | "selection_not_shown" | "archive_invalid";
@@ -77,14 +77,16 @@ export function parseQueueTransfer(text: string, maxBytes = QUEUE_TRANSFER_MAX_B
   checkQueueTransferSize(Buffer.byteLength(text), maxBytes);
   const archive = parseJson(text);
   if (!object(archive)) throw invalid();
-  if (archive.format !== QUEUE_TRANSFER_FORMAT) throw new QueueTransferParseError("format_unsupported", "Expected openrig.queue-transfer/v2");
+  if (archive.format !== QUEUE_TRANSFER_FORMAT && archive.format !== QUEUE_TRANSFER_SHARED_ID_FORMAT) {
+    throw new QueueTransferParseError("format_unsupported", "Expected openrig.queue-transfer/v2 or openrig.queue-transfer/v3");
+  }
   const { origin, digest, scope } = archive;
   if (!object(origin) || !name(origin.hostId) || !name(origin.mintedAt)) {
     throw new QueueTransferParseError("origin_identity_missing", "Origin must name a host ID and minted-at value");
   }
-  if (!object(digest) || digest.algorithm !== "sha256" || digest.coverage !== QUEUE_TRANSFER_FORMAT ||
+  if (!object(digest) || digest.algorithm !== "sha256" || digest.coverage !== archive.format ||
       typeof digest.value !== "string" || !/^[0-9a-f]{64}$/.test(digest.value)) {
-    throw new QueueTransferParseError("digest_mismatch", "Expected a SHA-256 digest covering the v2 archive");
+    throw new QueueTransferParseError("digest_mismatch", "Expected a SHA-256 digest covering the archive format");
   }
   if (!json(archive) || !name(archive.transferId) || !name(archive.createdAt) || !Array.isArray(archive.rows) ||
       "authorization" in archive || "authorizationDigest" in archive || "destination" in archive) throw invalid();
@@ -115,15 +117,19 @@ export function parseQueueTransfer(text: string, maxBytes = QUEUE_TRANSFER_MAX_B
       erasedRigRows.push(entry);
     }
   }
-  const selected = new Set([...rows.map(row => row.qitemId), ...erasedIds]);
-  if (selected.size !== rows.length + erasedIds.length) throw invalid();
+  const rowIds = new Set(rows.map(row => row.qitemId));
+  const selected = new Set([...rowIds, ...erasedIds]);
+  if (rowIds.size !== rows.length || new Set(erasedIds).size !== erasedIds.length ||
+      (archive.format === QUEUE_TRANSFER_FORMAT && selected.size !== rows.length + erasedIds.length)) throw invalid();
   if (scope.qitemIds.length !== selected.size || new Set(scope.qitemIds).size !== selected.size ||
       scope.qitemIds.some(id => !selected.has(id))) {
     throw new QueueTransferParseError("selection_not_shown", "Shown queue IDs do not match the archive");
   }
   const { kind, rigs, missions, slices, qitemIds, includeClosed, selectionShownAt } = scope;
   return { transferId: archive.transferId, origin: { hostId: origin.hostId, mintedAt: origin.mintedAt }, digest: digest.value,
-    selection: { kind, rigs, missions, slices, qitemIds, includeClosed, selectionShownAt }, rows, erasedIds, erasedIdRows, erasedRigRows };
+    selection: { kind, rigs, missions, slices, qitemIds, includeClosed, selectionShownAt }, rows,
+    // A coexisting marker is still imported, but it is not a second erased queue item in receipts or fences.
+    erasedIds: erasedIds.filter(id => !rowIds.has(id)), erasedIdRows, erasedRigRows };
 }
 
 export type ParsedQueueTransfer = ReturnType<typeof parseQueueTransfer>;

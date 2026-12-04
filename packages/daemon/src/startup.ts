@@ -2850,8 +2850,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         },
         capture: (rigId) => ({ snapshotId: snapshotCapture.captureSnapshot(rigId, "auto-rehydrate").id }),
         stopSeat: async ({ seatRef, reason, expected, recheck }) => {
-          // The pool's own stop: one that had no effect stays retryable, even on a session already exited or gone.
-          const stopped = await seatPoolStops.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), retryable: true });
+          // The pool's own stop: one that had no effect stays retryable, even on a session already exited or gone. It records
+          // no stop before a first start, which is a person's choice: the pool's `drained` phase is its own hold.
+          const stopped = await seatPoolStops.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), retryable: true,
+            recordBeforeFirstStart: false });
           if (stopped.ok) return { ok: true, ...(stopped.alreadyDown ? { alreadyDown: true as const, ...(stopped.message ? { message: stopped.message } : {}) } : {}) };
           return { ok: false, code: stopped.code, message: stopped.message, ...(stopped.partialEffect ? { partialEffect: true } : {}) };
         },

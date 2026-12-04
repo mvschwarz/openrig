@@ -90,7 +90,23 @@ describe("seat-stop.v1 checked stop", () => {
     expect(commands).toEqual([]);
     const empty = repo.addNode(a.node.rigId, "dev.empty", { runtime: "claude-code" });
     expect(expected("dev.empty")).toEqual({ nodeId: empty.id, sessionId: null });
-    expect(await stop("dev.empty", { nodeId: empty.id, sessionId: null })).toMatchObject({ ok: false, code: "no_session" });
+    // A seat never started has no occupant to end: the checked stop records the stop and kills nothing.
+    expect(await stop("dev.empty", { nodeId: empty.id, sessionId: null })).toMatchObject({ ok: true, beforeFirstStart: true, sessionId: null });
+    expect(commands.filter((command) => command.includes("kill"))).toEqual([]);
+  });
+
+  it("leaves a seat that gained a session since a null review alone, recording no stop", async () => {
+    const a = seat("dev.a");
+    const empty = repo.addNode(a.node.rigId, "dev.empty", { runtime: "claude-code" });
+    const review = expected("dev.empty");
+    expect(review).toEqual({ nodeId: empty.id, sessionId: null });
+    // Someone starts the seat between the review and the stop.
+    const started = registry.registerSession(empty.id, "dev-empty@checked");
+    registry.updateStatus(started.id, "running");
+    expect(await stop("dev.empty", review)).toMatchObject({ ok: false, code: "selection_changed" });
+    expect(status(started.id)).toBe("running");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 0 });
+    expect(commands.filter((command) => command.includes("kill"))).toEqual([]);
   });
 
   it("exposes the GET contract and strict POST validation over HTTP", async () => {
@@ -204,6 +220,43 @@ describe("seat-stop.v1 checked stop", () => {
     expect(status(a.session.id)).toBe("running");
   });
 
+  // A seat that ran isn't a seat that never started, whatever its sessions read now: its ready was overwritten (the
+  // reaper's attention mark after an uncertain stop) and every session superseded. Launches rolled back before they were
+  // ready still leave a seat never started.
+  it("keeps today's refusal for a seat that ran, though its readiness was overwritten and its sessions superseded", async () => {
+    const ran = seat("dev.ran");
+    registry.updateStartupStatus(ran.session.id, "ready", new Date().toISOString());
+    registry.updateStartupStatus(ran.session.id, "attention_required");
+    registry.markSuperseded(ran.session.id);
+    const rolledBack = seat("dev.rolled");
+    registry.updateStatus(rolledBack.session.id, "superseded");
+    onProbe = () => { throw new Error("can't find session: gone"); };
+    expect(await stop(ran.name, expected(ran.name))).toMatchObject({ ok: false, code: "session_not_live" });
+    expect(await stop(rolledBack.name, expected(rolledBack.name))).toMatchObject({ ok: true, beforeFirstStart: true });
+    expect(db.prepare("SELECT node_id FROM seat_stops_before_start").all()).toEqual([{ node_id: rolledBack.node.id }]);
+    expect(commands.some(command => command.includes("kill-session"))).toBe(false);
+  });
+
+  // A handed-over or runtime-switched successor is registered ready and claimed, then marked launched, with no completion
+  // time (seat-handover-service, seat-runtime-switch-service). A seat whose first ready was such a successor has started.
+  it("keeps today's refusal for a seat whose first ready came from a handed-over or runtime-switched successor", async () => {
+    for (const logicalId of ["dev.handover", "dev.switched"]) {
+      const rig = repo.findRigsByName("checked")[0] ?? repo.createRig("checked");
+      const node = repo.addNode(rig.id, logicalId, { runtime: "claude-code", cwd: "/project" });
+      const name = `${logicalId.replaceAll(".", "-")}@checked`;
+      registry.updateBinding(node.id, { attachmentType: "tmux", tmuxSession: name, tmuxPane: "%1" });
+      const successor = registry.registerClaimedSession(node.id, name, "handover");
+      db.prepare("UPDATE sessions SET origin = 'launched' WHERE id = ?").run(successor.id);
+      registry.updateStartupStatus(successor.id, "attention_required");
+      registry.markSuperseded(successor.id);
+      registry.updateStatus(registry.registerSession(node.id, name).id, "superseded");
+      onProbe = () => { throw new Error("can't find session: gone"); };
+      expect(await stop(name, expected(name)), logicalId).toMatchObject({ ok: false, code: "session_not_live" });
+    }
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 0 });
+    expect(commands.some(command => command.includes("kill-session"))).toBe(false);
+  });
+
   // #2940: `rig seat stop` means stay down; a keep_alive seat that is already gone is held down on the checked path too.
   it("holds down a keep_alive seat whose session is already gone; a seat without keep_alive is still refused", async () => {
     const kept = seat("dev.kept", { keepAlive: true }); const plain = seat("dev.plain");
@@ -239,5 +292,54 @@ describe("seat-stop.v1 checked stop", () => {
     expect(await stop(a.name, expected(a.name))).toMatchObject({ ok: false, code: "stop_uncertain", partialEffect: true });
     expect(status(a.session.id)).toBe("running");
     expect(registry.getBindingForNode(a.node.id)).not.toBeNull();
+  });
+
+  // A seat pool's drain passes its own condition as `recheck`. Read after the lease (a seat with no session) and after the
+  // probe (a launch rolled back before ready), a condition that no longer holds records no stop; an unchanged one records
+  // it, and a repeat keeps the first record.
+  it("records a stop before a first start only while the caller's recheck still allows it", async () => {
+    type Recheck = NonNullable<Parameters<SeatLifecycleService["stopSeat"]>[0]["recheck"]>;
+    const a = seat("dev.a");
+    repo.addNode(a.node.rigId, "dev.empty", { runtime: "claude-code" });
+    const rolled = seat("dev.rolled");
+    registry.updateStatus(rolled.session.id, "superseded");
+    onProbe = () => { throw new Error("can't find session: gone"); };
+    const withdrawn = { ok: false, code: "selection_changed", message: "fixture: the pool no longer drains this seat" } as const;
+    const checked = (name: string, review: unknown, recheck: Recheck) =>
+      service.stopSeat({ seatRef: name, reason: "operator requested pause", expected: review, recheck });
+    const stops = () => db.prepare("SELECT node_id FROM seat_stops_before_start ORDER BY node_id").all();
+    for (const name of ["dev.empty", rolled.name]) {
+      let asked = 0;
+      expect(await checked(name, expected(name), () => { asked++; return withdrawn; }), name).toEqual(withdrawn);
+      expect(asked, name).toBe(1);
+    }
+    expect(stops()).toEqual([]);
+    for (const name of ["dev.empty", rolled.name]) {
+      expect(await checked(name, expected(name), () => null), name).toMatchObject({ ok: true, beforeFirstStart: true });
+      expect(await checked(name, expected(name), () => null), name).toMatchObject({ ok: true, beforeFirstStart: true, alreadyRecorded: true });
+    }
+    expect(stops()).toHaveLength(2);
+    expect(commands.some(command => command.includes("kill-session"))).toBe(false);
+  });
+
+  // A seat pool's own stop (startup.ts wires it so) records no stop before a first start: the pool's `drained` phase is
+  // its own hold, and the record would keep the agent down after the pool brings it back. It's refused as before.
+  it("records no stop before a first start for a caller that opts out, and refuses as before", async () => {
+    const a = seat("dev.a");
+    repo.addNode(a.node.rigId, "dev.empty", { runtime: "claude-code" });
+    const rolled = seat("dev.rolled");
+    registry.updateStatus(rolled.session.id, "superseded");
+    onProbe = () => { throw new Error("can't find session: gone"); };
+    const pool = (name: string, review?: unknown) => service.stopSeat({ seatRef: name, reason: "seat pool drain", operator: null,
+      ...(review !== undefined ? { expected: review } : {}), retryable: true, recordBeforeFirstStart: false });
+    expect(await pool(rolled.name, expected(rolled.name))).toMatchObject({ ok: false, code: "session_not_live" });
+    expect(await pool("dev.empty", expected("dev.empty"))).toMatchObject({ ok: false, code: "no_session" });
+    expect(await pool("dev.empty")).toMatchObject({ ok: false, code: "no_session" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 0 });
+    // The same seats, stopped by a person: recorded.
+    expect(await stop(rolled.name, expected(rolled.name))).toMatchObject({ ok: true, beforeFirstStart: true });
+    expect(await stop("dev.empty", expected("dev.empty"))).toMatchObject({ ok: true, beforeFirstStart: true });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM seat_stops_before_start").get()).toEqual({ n: 2 });
+    expect(commands.some(command => command.includes("kill-session"))).toBe(false);
   });
 });

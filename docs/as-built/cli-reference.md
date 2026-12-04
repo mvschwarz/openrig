@@ -575,6 +575,16 @@ As with the other stages that have no automatic work, work a reader linked with 
 
 ### queue
 
+`rig queue create --expires-at <iso>` records an informational ISO timestamp. Passing the date leaves
+the item and its dependents in their current state. To wake the item owner to reassess a blocker, use
+`rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>`.
+For example, this parks the item on an external blocker and reminds the owner in 30 minutes.
+
+```sh
+rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
+  --continuation "Check whether CI passed and update this item."
+```
+
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig queue` | — | — |
@@ -583,6 +593,7 @@ As with the other stages that have no automatic work, work a reader linked with 
 | `rig queue unclaim <qitemId>` | — | `--destination <session>`<br>`--reason <text>`<br>`--full`<br>`--json` |
 | `rig queue update <qitemId>` | — | `--actor <session>`<br>`--state <state>`<br>`--expect-state <state>`<br>`--reopen`<br>`--closure-reason <reason>`<br>`--closure-target <target>`<br>`--closure-required-at <iso>`<br>`--resolution <text>`<br>`--blocked-on <blocker>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--note-file <path>`<br>`--source <name@external>`<br>`--host <id>`<br>`--full`<br>`--json` |
 | `rig queue block <qitemId>` | — | `--on <blocker>` **required**<br>`--actor <session>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--note <text>`<br>`--continuation <text>`<br>`--wake-watchdog <jobId>`<br>`--wake-after <duration>`<br>`--host <id>`<br>`--full`<br>`--json` |
+| `rig queue clear-timer <qitemId>` | — | `--json` |
 | `rig queue resolve <qitemId>` | — | `--decision <text>` **required**<br>`--actor <session>`<br>`--bearer <token>`<br>`--no-notify`<br>`--json` |
 | `rig queue handoff <qitemId>` | — | `--from <session>`<br>`--to <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--note <text>`<br>`--priority <priority>`<br>`--tier <tier>`<br>`--tags <tags>`<br>`--gate <role>`<br>`--target-repo <name>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--alert`<br>`--host <id>`<br>`--no-nudge`<br>`--full`<br>`--json` |
 | `rig queue handoff-and-complete <qitemId>` | — | `--from <session>`<br>`--to <session>` **required**<br>`--body <text>`<br>`--body-file <path>`<br>`--note <text>`<br>`--priority <priority>`<br>`--tier <tier>`<br>`--tags <tags>`<br>`--gate <role>`<br>`--target-repo <name>`<br>`--summary <text>`<br>`--evidence-ref <path>`<br>`--alert`<br>`--host <id>`<br>`--no-nudge`<br>`--full`<br>`--json` |
@@ -1233,6 +1244,11 @@ in `--full` node JSON) instead of reporting the seat as exited; see
 `degraded`. Stopping every member
 leaves the rig `stopped`. Node JSON exposes `intentionallyStopped` in compact,
 `--full`, and `--fields` output.
+
+A `rig seat stop` on a seat that has never started records the stop and kills
+nothing (`beforeFirstStart: true`). Restore, `rig start` and queued work then
+leave that seat down until it's started explicitly with `rig launch <rig> <seat>`;
+see [checked seat stop](../reference/checked-seat-stop.md#a-seat-that-has-never-started).
 
 Process counts still reflect reality: stopping one of two members leaves
 `nodeCount: 2`, `runningCount: 1`, and process `status: partial`. Node lifecycle,

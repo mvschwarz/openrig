@@ -159,6 +159,7 @@ Answer from the records, so a second reader would give the same list.
 | The person says | Do |
 |---|---|
 | **"Check every 2 hours instead"** | Re-arm with the new interval and a note saying what changed: `rig queue block <task> --on external:<what> --wake-after 2h --note "<person's words>"` |
+| **"Keep waiting, but stop the timer"** (wait on the event alone) | `rig queue clear-timer <task>`. The task stays set aside on `external:<what>` with its body and history, nothing is resumed, and only that task's own timer is cleared. Nothing wakes it on a timer after that, so check it yourself when the event comes |
 | **"Watch Y instead"** (what's checked changes) | A task's body can't be edited. Create the new watch, then retire the old one: `rig queue update <old> --state canceled --closure-reason superseded --closure-target <new> --note "<person's words>"` |
 | **"Stop watching that"** | `rig queue update <task> --state canceled --note "<person's words>"`. Leaving the set-aside state retires its timer. A plain cancel takes no other closure fields |
 

@@ -33,7 +33,8 @@ export class HubError extends Error {
   /** `code`: the hub's own error code, when this client read one: a refused call's (destination_not_found, out_of_scope,
    *  qitem_id_reuse), or `grant_authority_unavailable` (a 503), which means the hub was reached; a network answers it on
    *  purpose while it's still setting up a new connection's participant. */
-  constructor(readonly kind: HubErrorKind, message: string, readonly code?: string) {
+  /** `detail`: the hub's own answer to a refused call, as it came, for diagnosis. `message` is the explanation to show. */
+  constructor(readonly kind: HubErrorKind, message: string, readonly code?: string, readonly detail?: string) {
     super(message);
   }
 }
@@ -84,18 +85,35 @@ export function hubFailure(error: unknown): HubError {
  *  again later, as for a connection that failed here. */
 const HUB_TRANSIENT_CODES = new Set(["daemon_unreachable", "daemon_timeout", "request_failed"]);
 
+/** The explanation in a refused call's text: a sentence as it is, or a JSON body's `message` (and its `error` as the code,
+ *  when the call carried none). Anything else that looks like JSON gets a plain sentence; its raw text stays on the
+ *  error's `detail`, never as the explanation. */
+function refusedText(text: string): { message: string; code?: string } {
+  const trimmed = text.trim();
+  if (!trimmed) return { message: "The hub refused this call." };
+  if (!/^[[{]/.test(trimmed)) return { message: trimmed.slice(0, 500) };
+  try {
+    const body = JSON.parse(trimmed) as { error?: unknown; message?: unknown } | null;
+    if (body && typeof body === "object" && !Array.isArray(body) && typeof body.message === "string" && body.message.trim()) {
+      return { message: body.message.trim().slice(0, 500), ...(typeof body.error === "string" && body.error ? { code: body.error } : {}) };
+    }
+  } catch { /* not JSON after all */ }
+  return { message: "The hub refused this call, and its explanation couldn't be read." };
+}
+
 /** A tool result as the connector reads it: the JSON it carries, or a HubError. Exported for its own cells. */
 export function parseHubToolResult(result: { isError?: boolean; content?: unknown; structuredContent?: unknown }): unknown {
   const content = Array.isArray(result.content) ? result.content as Array<{ type?: string; text?: string }> : [];
   const text = content.filter((part) => part.type === "text").map((part) => part.text ?? "").join("\n");
   if (result.isError) {
     const detail = (result.structuredContent ?? {}) as { code?: unknown; outcome?: unknown; retryable?: unknown };
-    const code = typeof detail.code === "string" ? detail.code : undefined;
+    const shown = refusedText(text);
+    const code = typeof detail.code === "string" ? detail.code : shown.code;
     // A create whose outcome the hub couldn't tell, new work its fair-use limit holds back, or a request the hub couldn't
     // make to its own daemon is to be tried again (a create with the same id); none is a refusal.
     const kind = detail.outcome === "unknown" || detail.retryable === true || (code !== undefined && HUB_TRANSIENT_CODES.has(code))
       ? "unavailable" : "refused";
-    throw new HubError(kind, text.slice(0, 500) || "The hub refused this call.", code);
+    throw new HubError(kind, shown.message, code, text ? text.slice(0, 2000) : undefined);
   }
   try { return JSON.parse(text); } catch { throw new HubError("refused", "The hub answered with something that isn't JSON."); }
 }

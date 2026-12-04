@@ -13,7 +13,7 @@ const entry = (id: number, fields: Record<string, unknown>) => ({
   summary: null, rig: "rig-a", targetKind: "qitem", target: `q-${id}`, ...fields,
 });
 
-async function recentText(entries: unknown[]): Promise<string> {
+async function recentText(entries: unknown[], beforeRender?: (snap: FleetSnapshot) => void): Promise<string> {
   const client = new DaemonClient({ baseUrl: "http://fixture", fetchImpl: (async (url) => {
     const u = new URL(String(url));
     if (u.pathname === "/api/queue/recent-transitions") return Response.json(entries);
@@ -28,6 +28,7 @@ async function recentText(entries: unknown[]): Promise<string> {
   view.dispatch({ type: "drill", resource: "rig", name: "rig-a" });
   view.dispatch(parseCommand("tab recent"));
   await refresh();
+  beforeRender?.(snap);
   const screen = renderScreen(view.get(), snap, { cols: 140, rows: 40 });
   return screen.lines.map((l) => l.slice(screen.explorerWidth + 2)).join("\n");
 }
@@ -53,6 +54,19 @@ it("prefers the authored summary over a preview an odd server sends alongside it
   const text = await recentText([entry(1, { summary: "Authored subject", bodyPreview: "Body line" })]);
   expect(text).toContain("Authored subject");
   expect(text).not.toContain("Body line");
+});
+
+it("renders a served preview without reading the matching queued body", async () => {
+  let reads = 0;
+  const text = await recentText([entry(1, { bodyPreview: "Recorded work" })], (snap) => {
+    snap.pending.push({
+      qitemId: "q-1", state: "pending", destinationSession: "dev@rig-a", tsUpdated: "",
+      claimedAt: null, blockedOn: null, handedOffTo: null, tier: null, tags: null, summary: null,
+      get body() { reads++; return "Current work"; },
+    });
+  });
+  expect(text).toContain("Recorded work");
+  expect(reads).toBe(0);
 });
 
 it("still works against an older server that sends no bodyPreview field", async () => {

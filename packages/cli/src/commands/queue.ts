@@ -15,7 +15,7 @@ import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolvePullReceiver, 
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
-import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, type ReceiptContext } from "../queue-receipt.js";
+import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, QUEUE_BLOCK_REMINDER_COMMAND, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
@@ -1740,7 +1740,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--priority <priority>", "Priority: routine | urgent | critical", queuePriorityArg, "routine")
     .option("--tier <tier>", "Tier (e.g. fast, routine, deep, critical) — drives SLA")
     .option("--tags <tags>", "Comma-separated tags (composes with --mission and --slice)")
-    .option("--expires-at <iso>", "ISO timestamp at which the qitem expires")
+    .option("--expires-at <iso>", "Informational ISO timestamp with no effect on queue state")
     .option("--blocked-on <blocker>", "Create in state=blocked on a live qitem, a human seat, or a typed gate; uses the same blocker rules as queue update")
     .option("--wake-after <duration>", "For a blocked create: atomically arm a timer (for example 90s, 15m, 2h)", wakeDurationSeconds)
     .option("--id <qitemId>", "Retry identity: reuse for the same create after an unknown outcome; otherwise generated and printed before sending")
@@ -1758,6 +1758,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--verify", "Boundedly wait after persistence for the existing receipts: the gateway receipt for a person, or the wake result and any claim already present for a seat, plus the gateway receipt when the gateway may also post to that seat (a registered person with a pane; eligible to post, not guaranteed). Never retries the create or the wake, and never claims the message was read")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
+    .addHelpText("after", `\nFor a reminder that wakes the owner to reassess, use\n  ${QUEUE_BLOCK_REMINDER_COMMAND}`)
     .action(async (opts: {
       source?: string;
       destination: string;
@@ -2352,6 +2353,54 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
         else console.log(added.length > 0
           ? `Added to ${qitemId}: ${added.join(", ")}`
           : `Nothing added: ${qitemId} already has ${[...new Set(opts.add)].join(", ")}`);
+      });
+    });
+
+  // #1933 follow-up (OPR.0.7.29.1): clear a held row's own park timer while it stays held. The CLI reads the row first
+  // and sends that read as the clear's expectations, so a re-park or a change of blocker or owner in between writes
+  // nothing. The actor is the seat itself (X-OpenRig-Session), as for tag and update.
+  cmd
+    .command("clear-timer <qitemId>")
+    .description("Clear a HELD qitem's own park timer (the one --wake-after made) while it stays held: its owner, blocker, continuation and history stay, nothing is resumed or sent, and a hold on external:<event> then waits on that event alone. A timer only this qitem uses is stopped; one another qitem is attached to (--wake-watchdog) keeps running for that qitem. Other watchdogs are untouched, and a wake already sent isn't recalled.")
+    .option("--json", "JSON output for agents")
+    .action(async (qitemId: string, opts: { json?: boolean }) => {
+      if (!requireSeatSession("actor")) return;
+      await withClient(getDeps(), async (client) => {
+        const read = await client.get<{ blockedOn?: string | null; destinationSession?: string; parkWake?: { ref?: string; armedTransitionId?: number } | null }>(
+          `/api/queue/${encodeURIComponent(qitemId)}`);
+        if (read.status >= 400 || !read.data) return printQueueItemResult(client, qitemId, opts.json ?? false, read.data, read.status);
+        const row = read.data;
+        const expectations = {
+          // A daemon without this change has no parkWake field; then only the blocker and owner are expected.
+          ...("parkWake" in row ? { expectWakeRef: row.parkWake?.ref ?? null } : {}),
+          ...(row.parkWake?.armedTransitionId !== undefined ? { expectArmTransitionId: row.parkWake.armedTransitionId } : {}),
+          ...(typeof row.blockedOn === "string" ? { expectBlockedOn: row.blockedOn } : {}),
+          ...(typeof row.destinationSession === "string" ? { expectDestination: row.destinationSession } : {}),
+        };
+        const res = await client.post<{ cleared?: boolean; reason?: string; jobEffect?: string; wake?: { kind?: string; ref?: string } | null;
+          item?: { blockedOn?: string | null } }>(`/api/queue/${encodeURIComponent(qitemId)}/clear-timer`, expectations);
+        if (res.status >= 400) {
+          return printQueueItemResult(client, qitemId, opts.json ?? false, res.data, res.status);
+        }
+        if (!res.data || typeof res.data.cleared !== "boolean") {
+          console.error(`The clear-timer response for ${qitemId} has no boolean cleared field; the result is unknown.`);
+          process.exitCode = 1;
+          return;
+        }
+        if (opts.json) { console.log(JSON.stringify(res.data)); return; }
+        const held = res.data.item?.blockedOn ?? row.blockedOn ?? "its blocker";
+        if (res.data.cleared) {
+          const effect = res.data.jobEffect === "stopped" ? "the timer is stopped"
+            : res.data.jobEffect === "detached" ? "the timer keeps running for the other qitems attached to it"
+            : "the timer had already ended";
+          console.log(`Cleared ${qitemId}'s park timer ${res.data.wake?.ref}: ${effect}. It stays held on ${held}; nothing was resumed or sent.`);
+        } else if (res.data.reason === "already_cleared") {
+          console.log(`Nothing to clear: ${qitemId}'s park timer was already cleared. It stays held on ${held}.`);
+        } else if (res.data.reason === "not_generated_timer") {
+          console.log(`Nothing to clear: ${qitemId} waits on ${res.data.wake?.kind} ${res.data.wake?.ref}, not a park timer of its own; it's left as it is.`);
+        } else {
+          console.log(`Nothing to clear: ${qitemId} has no park timer. It stays held on ${held}.`);
+        }
       });
     });
 

@@ -2107,10 +2107,15 @@ Examples:
     .requiredOption("--reason <text>", "Audit reason recorded on the session.stopped event")
     .option("--operator <address>", "Operator recorded on the audit event")
     .option("--json", "JSON output for agents")
-    .description("Stop exactly one LIVE managed seat (kills only that seat's tmux session; audited)")
+    .description("Stop exactly one managed seat: kills only a live seat's tmux session, or keeps a seat never started down (audited)")
     .addHelpText("after", `
 Siblings are untouched. A dead seat is refused (use rig seat clean), except a
-seat that declares keep_alive: its stop is recorded, so it stays down. An adopted
+seat that declares keep_alive: its stop is recorded, so it stays down. A seat
+that has never started (created without launching, or whose starts all ended
+before they were ready) has nothing to kill: its stop and reason are recorded, so
+restore, rig start, rig start --last, queued work and keep_alive leave it down
+until a start of it is ready. Start it explicitly with rig launch <rig> <seat>.
+Repeating the stop keeps the first record. An adopted
 session is refused: to end only it, run rig unclaim <session> (it releases the
 session and leaves its process running), then end that process and the
 underlying tmux session, including any remaining shell. Closing only its
@@ -2134,7 +2139,7 @@ rig stopped. Examples:
     .action(async (seat: string, opts: { reason: string; operator?: string; json?: boolean }) => {
       await runLifecycleVerb("stop", seat, { reason: opts.reason, operator: opts.operator }, opts, (data) => {
         const s = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
-        if (data["alreadyDown"]) {
+        if (data["alreadyDown"] || data["beforeFirstStart"]) {
           console.log(`${String(data["message"])} (seat ${s?.logicalId}@${s?.rigName})`);
           return;
         }

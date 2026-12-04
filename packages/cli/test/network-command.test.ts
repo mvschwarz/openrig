@@ -268,7 +268,7 @@ it("shows provider removal pending and superseded distinctly without credentials
 });
 
 // The hub's rig_team lists the asking participant too; `peers` leaves out exactly the binding's own hub seat.
-function hubPeers(seats: Array<{ session: string; label?: string }>, hostedMembers?: Array<{ session: string; label?: string }>) {
+function hubPeers(seats: Array<{ session: string; label?: string; unavailable?: string; caveat?: string | null }>, hostedMembers?: typeof seats) {
   app = new Hono();
   app.get("/api/network/bindings/:id/peers", (c) => c.json({ bindingId: c.req.param("id"), hubSeat: "alex@team",
     team: { rig: { name: "team" }, lead: { session: "lead@team" }, leadNote: "send work here", seats, ...(hostedMembers ? { hostedMembers } : {}) } }));
@@ -286,6 +286,28 @@ it("lists the hub's peers without the asking seat itself, in text and JSON", asy
   expect(json.team.seats.map((p: { session: string }) => p.session)).toEqual(["lead@team", "alex@team-2"]);
   expect(json.team.hostedMembers.map((p: { session: string }) => p.session)).toEqual(["helper@team"]);
   expect(json).toMatchObject({ bindingId: "netb-fixture", hubSeat: "alex@team", team: { rig: { name: "team" }, lead: { session: "lead@team" }, leadNote: "send work here" } });
+  expect(process.exitCode).toBeUndefined();
+});
+
+
+it.each([
+  ["unavailable", { unavailable: "Not connected since December 3, 2026. Requests wait until its person reconnects it.", caveat: "Fallback caveat." },
+    "Not connected since December 3, 2026. Requests wait until its person reconnects it."],
+  ["caveat only", { caveat: "Not connected now: requests wait until its person reconnects it." },
+    "Not connected now: requests wait until its person reconnects it."],
+  ["neither", {}, undefined],
+] as const)("shows the hub's peer explanation (%s) in both peer lists", async (_kind, fields, explanation) => {
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const seat = { session: "lead@team", label: "the team lead", ...fields };
+  const member = { session: "helper@team", label: "a helper", ...fields };
+  hubPeers([seat], [member]);
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture"]);
+  const note = explanation ? "  " + explanation : "";
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe([
+    "Peers alex@team can send to:", "  lead@team  the team lead" + note, "  helper@team  a helper" + note,
+  ].join("\n"));
+  await cli().parseAsync(["node", "rig", "network", "peers", "netb-fixture", "--json"]);
+  expect(JSON.parse(String(out.mock.calls.at(-1)?.[0])).team).toMatchObject({ seats: [seat], hostedMembers: [member] });
   expect(process.exitCode).toBeUndefined();
 });
 

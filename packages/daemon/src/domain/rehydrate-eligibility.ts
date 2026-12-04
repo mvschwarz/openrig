@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import { deriveRehydrateOccupantsByNode, freshSeatLaunchCommand, resolveActiveOccupantRow, resolveActiveSnapshotSession } from "./active-occupant.js";
 import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
 import { effectiveRestorePolicy } from "./restore-policy.js";
+import { stopBeforeStart } from "./seat-stop-before-start.js";
 import type { RigWithRelations, Session, Snapshot, SnapshotData } from "./types.js";
 
 export interface CurrentStateRehydrateEligibility {
@@ -155,10 +156,16 @@ export function assessCurrentStateRehydrateEligibility(
   // doesn't block. That seat isn't promised to start: an agent seat whose current occupant has no token stops the same
   // way even with startup context. So when the exception applies, every agent seat that will wait is named, and the
   // result says when none starts.
-  const seats: Array<{ node: RigWithRelations["nodes"][number]; blocker: string | null; isAgentRuntime: boolean }> = [];
+  // A seat a person stopped before its first start doesn't block either: restore keeps it down rather than starting it
+  // blank. It doesn't start, so it isn't the other seat the exception needs.
+  const seats: Array<{ node: RigWithRelations["nodes"][number]; blocker: string | null; isAgentRuntime: boolean; keptDown?: true }> = [];
   for (const node of rig.nodes) {
     const runtime = node.runtime ?? "";
     const isAgentRuntime = runtime.length > 0 && runtime !== "terminal";
+    if (stopBeforeStart(db, node.id)) {
+      seats.push({ node, blocker: null, isAgentRuntime, keptDown: true });
+      continue;
+    }
     const hasStartupContext = !!db.prepare(
       "SELECT 1 FROM node_startup_context WHERE node_id = ? LIMIT 1"
     ).get(node.id);
@@ -176,11 +183,11 @@ export function assessCurrentStateRehydrateEligibility(
   }
   // Read once, and only for a rig with a seat that would otherwise block: a rig with none is assessed as before.
   const awaitsDecision = seats.some((seat) => seat.blocker) ? tokenlessResumeOccupants(db, rig) : undefined;
-  const eligibleSeats = seats.filter((seat) => !seat.blocker).length;
+  const eligibleSeats = seats.filter((seat) => !seat.blocker && !seat.keptDown).length;
   const waiting = awaitsDecision && eligibleSeats > 0 ? seats.filter((seat) => seat.blocker && awaitsDecision(seat.node)) : [];
   blockers.push(...seats.filter((seat) => seat.blocker && !waiting.includes(seat)).map((seat) => seat.blocker!));
   const waitingWithContext = awaitsDecision && waiting.length > 0
-    ? seats.filter((seat) => !seat.blocker && seat.isAgentRuntime && awaitsDecision(seat.node))
+    ? seats.filter((seat) => !seat.blocker && !seat.keptDown && seat.isAgentRuntime && awaitsDecision(seat.node))
     : [];
   const awaitingDecision = [
     ...waiting.map((seat) => `node ${seat.node.logicalId} has no persisted startup context or resume token: restore keeps its current session and leaves it unstarted, waiting for a decision; without startup context it can't be started fresh`),
@@ -192,7 +199,8 @@ export function assessCurrentStateRehydrateEligibility(
     ok,
     blockers,
     ...(awaitingDecision.length > 0 ? { awaitingDecision } : {}),
-    ...(ok && awaitingDecision.length === rig.nodes.length && rig.nodes.length > 0 ? { noSeatStarts: true as const } : {}),
+    ...(ok && awaitingDecision.length + seats.filter((seat) => seat.keptDown).length === rig.nodes.length && rig.nodes.length > 0
+      ? { noSeatStarts: true as const } : {}),
   };
 }
 
