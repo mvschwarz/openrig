@@ -234,6 +234,7 @@ export function archiveAgedTerminalTransitions(
   // Only live frontiers with a double quote take part: one without can't match `%"<qitemId>"%`, so the result is the
   // same, and an empty frontier (`[]`) no longer costs a comparison per candidate row. On a 209-instance history whose
   // live frontiers were all empty, that comparison was nearly all of this SELECT's time.
+  // Membership uses rowid: a TEXT PRIMARY KEY can be NULL.
   const placeholders = terminalStates.map(() => "?").join(", ");
   const eligible = db
     .prepare(
@@ -245,8 +246,8 @@ export function archiveAgedTerminalTransitions(
           ) < ?
           AND NOT EXISTS (
             SELECT 1 FROM workflow_instances wi
-             WHERE wi.instance_id IN (
-                     SELECT instance_id FROM workflow_instances
+             WHERE wi.rowid IN (
+                     SELECT rowid FROM workflow_instances
                       WHERE status IN ('active','waiting') AND instr(current_frontier_json, '"') > 0)
                AND wi.current_frontier_json LIKE '%"' || q.qitem_id || '"%'
           )
