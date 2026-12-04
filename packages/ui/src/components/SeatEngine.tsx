@@ -79,10 +79,12 @@ export function SeatEngine({
   );
 }
 
+const TIER_OUTLINE_CLASS = { critical: "border-red-600", warning: "border-amber-600", low: "border-outline-variant", unknown: "border-outline-variant" } as const;
 const TIER_FILL_CLASS = { critical: "bg-red-600", warning: "bg-amber-600", low: "bg-green-700", unknown: "" } as const;
 
 /** A thin bar of the context used, in the same green, amber and red tiers as the percentage. Its width is
- *  `percent`; Claude's compaction figure, when present, decides the tier. */
+ *  `percent`; Claude's compaction figure, when present, decides the tier. Without a width, that tier colours
+ *  the unknown outline. */
 export function ContextBar({
   percent,
   availability,
@@ -96,13 +98,21 @@ export function ContextBar({
 }) {
   const known = availability === "known" && typeof percent === "number";
   const state = !known ? "unknown" : fresh ? "fresh" : "stale";
+  const compactionOnly = !known && availability === "known" && typeof compactionPercent === "number";
+  const outlineTier = compactionOnly ? deriveContextTier(null, "known", compactionPercent) : "unknown";
   // Unknown context draws a dashed outline instead of an empty track, so it never reads as 0% used.
   return (
     <div
-      className={cn("h-[3px]", known ? "bg-on-surface/10" : "border border-dashed border-outline-variant")}
+      className={cn(
+        "h-[3px]",
+        known ? "bg-on-surface/10" : cn("border border-dashed", TIER_OUTLINE_CLASS[outlineTier]),
+        compactionOnly && !fresh ? "opacity-50" : "",
+      )}
       data-testid="context-bar"
       data-state={state}
-      title={state === "unknown" ? "Context usage unknown" : state === "stale" ? "Context usage (stale sample)" : "Context usage (fresh)"}
+      title={compactionOnly
+        ? `Full window unknown; ${compactionPercent}% compaction (Claude)`
+        : state === "unknown" ? "Context usage unknown" : state === "stale" ? "Context usage (stale sample)" : "Context usage (fresh)"}
     >
       {known ? (
         <div

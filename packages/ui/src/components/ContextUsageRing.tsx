@@ -65,6 +65,15 @@ export function contextUsageTextClass(
   return `${TIER_TEXT_CLASS[tier]}${tier !== "unknown" && fresh === false ? " opacity-50" : ""}`;
 }
 
+/** Tooltip for a sample with a full-window percent: its freshness, plus Claude's compaction figure when that
+ *  differs, since it is what the colour follows. */
+export function contextSampleTitle(percent: number, fresh?: boolean, compactionPercent?: number | null): string {
+  const sample = fresh === false ? "Context usage (stale sample)" : "Context usage (fresh)";
+  return typeof compactionPercent === "number" && compactionPercent !== percent
+    ? `${sample}: ${percent}% / ${compactionPercent}% compaction (Claude)`
+    : sample;
+}
+
 export function ContextUsageRing({ percent, fresh, availability, testIdSuffix, configuredBudget, compactionPercent }: ContextUsageRingProps) {
   const tier = deriveContextTier(percent, availability, compactionPercent);
   const titleParts: string[] = [];

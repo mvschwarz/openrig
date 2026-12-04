@@ -45,7 +45,7 @@ import { TerminalPreviewPopover } from "./TerminalPreviewPopover.js";
 import "./topology-table-shimmer.css";
 import { RuntimeBadge, ToolMark } from "../graphics/RuntimeMark.js";
 import { formatCompactTokenCount, formatTokenTotalTitle, sumTokenCounts } from "../../lib/token-format.js";
-import { contextUsageTextClass } from "../ContextUsageRing.js";
+import { contextUsageTextClass, contextSampleTitle } from "../ContextUsageRing.js";
 
 async function fetchNodeInventory(rigId: string, hostId: string): Promise<NodeInventoryEntry[]> {
   const res = await fetch(withHostParam(`/api/rigs/${encodeURIComponent(rigId)}/nodes`, hostId));
@@ -188,9 +188,7 @@ const ContextCell = memo(function ContextCell({ row }: { row: AgentRow }) {
       className={`font-mono text-xs font-bold ${contextUsageTextClass(usage?.usedPercentage, usage?.fresh, usage?.availability, usage?.compactionUsedPercentage)}`}
       title={
         known
-          ? usage?.fresh === false
-            ? "Context usage (stale sample)"
-            : "Context usage (fresh)"
+          ? contextSampleTitle(usage.usedPercentage!, usage.fresh, usage.compactionUsedPercentage)
           : typeof usage?.compactionUsedPercentage === "number"
             ? `Full window unknown; ${usage.compactionUsedPercentage}% compaction (Claude)`
             : "Context sample unavailable"

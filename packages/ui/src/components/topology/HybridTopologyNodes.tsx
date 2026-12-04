@@ -21,6 +21,7 @@ import { formatRuntimeModel } from "../../lib/runtime-brand.js";
 import { ToolMark } from "../graphics/RuntimeMark.js";
 import { CopySessionNameButton } from "../CopySessionNameButton.js";
 import { ContextBar, SeatEngine } from "../SeatEngine.js";
+import { contextSampleTitle } from "../ContextUsageRing.js";
 import { useSelectedHostId } from "../../hooks/useHosts.js";
 import { LOCAL_HOST_ID } from "../../lib/host-param.js";
 
@@ -276,9 +277,13 @@ function HybridAgentNodeInner({ data }: { data: HybridAgentNodeData }) {
           <div
             className={cn("font-mono text-[14px] font-bold leading-none", contextClass(data.contextCompactionUsedPercentage ?? data.contextUsedPercentage, data.contextFresh))}
             data-testid="hybrid-context-badge"
-            title={!contextKnown && typeof data.contextCompactionUsedPercentage === "number"
-              ? `Full window unknown; ${data.contextCompactionUsedPercentage}% compaction (Claude)`
-              : undefined}
+            title={contextKnown
+              ? typeof data.contextCompactionUsedPercentage === "number"
+                ? contextSampleTitle(data.contextUsedPercentage!, data.contextFresh, data.contextCompactionUsedPercentage)
+                : undefined
+              : typeof data.contextCompactionUsedPercentage === "number"
+                ? `Full window unknown; ${data.contextCompactionUsedPercentage}% compaction (Claude)`
+                : undefined}
           >
             {contextKnown ? `${data.contextUsedPercentage}%` : "--"}
           </div>

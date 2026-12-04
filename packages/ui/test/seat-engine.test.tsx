@@ -55,6 +55,27 @@ describe("seat card engine block", () => {
     expect(fill.className).toContain("bg-red-600");
   });
 
+  it("warns from Claude's compaction figure when the full window is unknown, without inventing a fill", () => {
+    const { rerender } = render(<ContextBar percent={null} compactionPercent={85} availability="known" fresh />);
+    const bar = screen.getByTestId("context-bar");
+    expect(bar.getAttribute("data-state")).toBe("unknown");
+    expect(bar.firstElementChild).toBeNull();
+    expect(bar.className).toContain("border-dashed");
+    expect(bar.className).toContain("border-red-600");
+    expect(bar.getAttribute("title")).toBe("Full window unknown; 85% compaction (Claude)");
+
+    rerender(<ContextBar percent={null} compactionPercent={65} availability="known" fresh={false} />);
+    expect(bar.className).toContain("border-amber-600");
+    expect(bar.className).toContain("opacity-50");
+
+    rerender(<ContextBar percent={null} compactionPercent={20} availability="known" fresh />);
+    expect(bar.className).toContain("border-outline-variant");
+
+    rerender(<ContextBar percent={null} compactionPercent={85} availability="unknown" fresh={false} />);
+    expect(bar.className).toContain("border-outline-variant");
+    expect(bar.getAttribute("title")).toBe("Context usage unknown");
+  });
+
   it("fills the context bar only when the context usage is known", () => {
     const { rerender } = render(<ContextBar percent={64} availability="known" fresh />);
     const fill = screen.getByTestId("context-bar").firstElementChild as HTMLElement;
