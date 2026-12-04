@@ -60,9 +60,11 @@ Don't copy credentials into a project to get around them.
 >     Activity hooks use a daemon-owned relay copy under `OPENRIG_HOME/runtime/assets/`. Existing hooks migrate
 >     once to that stable path; moving the same OpenRig version to another Node installation then leaves hook
 >     commands and trust records unchanged. The daemon refreshes the copy from its own shipped relay at startup.
->   - Claude Code: workspace trust in `~/.claude.json`, and activity hooks in the project's
->     `.claude/settings.local.json`, plus a status line unless you already have your own. `rig down` takes the hooks
->     and status line back out once no Claude seat uses that directory.
+>   - Claude Code: workspace trust in `~/.claude.json`, plus activity hooks and context collection in each managed
+>     launch's own settings, not your project's files; your own status line takes precedence. A Claude session that's
+>     already running and joins a team inside tmux (with `rig attach --self`, for example) gets OpenRig's status line
+>     in the project's `.claude/settings.local.json` instead, unless that file already sets your own. `rig down` takes
+>     OpenRig's entries back out of that file once no Claude seat uses that directory.
 >   - Discovery skills go in `~/.claude/skills` and `~/.agents/skills`.
 >   - Each seat's `CLAUDE.md` or `AGENTS.md` gets OpenRig's managed blocks (culture, identity, onboarding). One more
 >     line, pointing an agent at its seat skills, is added only on a yes: saved at setup, or set where the daemon runs
@@ -1335,6 +1337,25 @@ For anything that watches the daemon, and for a script that starts it with
   Other commands print that check's message on stderr and exit 1, with nothing on
   stdout. Branch on `code`, and on the exit status: a missing result is not an empty
   fleet, and a timeout isn't proof the daemon is down.
+- **A request that never reached the daemon is sent again.** By default the CLI
+  sends a request again when it never reached the daemon (for example, the
+  connection was refused while the daemon restarted), and repeats a read whose
+  network route to the daemon was unreachable (`EHOSTUNREACH`, `ENETUNREACH`). It
+  makes up to 6 attempts, the first included, each after a random wait between
+  zero and a limit that starts at 1 second and doubles up to 30 seconds
+  (`transport.retry_attempts`, `transport.retry_base_ms` and
+  `transport.retry_cap_ms` change those numbers). All of it stays inside the
+  call's own time limit: 5 seconds unless the command sets another. A write that
+  may have reached the daemon is never sent again. Attempts and waits share that
+  one time limit: once it runs out, the call stops instead of starting a new
+  retry window. A command that finds no daemon when it starts still stops with
+  the check above. A refused connection can therefore take up to the call's
+  time limit to end as `daemon_unreachable`. Each retry prints a line on
+  stderr such as `[openrig] Daemon request retry: attempt 2/6, waiting 734ms.`,
+  and when the attempts or the time run out, a line such as
+  `[openrig] Gave up after 3 attempts over 5s; the last error follows.` comes
+  before the error. Turn it off with `rig config set transport.retry_enabled false`,
+  or with `OPENRIG_TRANSPORT_RETRY_ENABLED=false` in the command's environment.
 - **Restart after the process has exited.** After `rig daemon stop` or a SIGTERM,
   wait until the PID is gone and the port refuses connections, not for a fixed
   delay. The shutdown budget is 10 seconds, and `rig daemon stop` waits 12.

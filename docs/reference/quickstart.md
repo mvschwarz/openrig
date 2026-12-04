@@ -121,9 +121,11 @@ takes precedence over the saved choice.
 
 **What starting OpenRig changes, for the coding agents you use** (paths are the usual defaults):
 - **For Codex:** hooks and trust in `~/.codex/config.toml`, when OpenRig or a Codex agent starts.
-- **For Claude Code:** workspace trust in `~/.claude.json`, and activity hooks in the project's
-  `.claude/settings.local.json`, plus a status line unless you already have your own. `rig down` takes the hooks and
-  status line back out once no Claude seat uses that directory.
+- **For Claude Code:** workspace trust in `~/.claude.json`, plus activity hooks and context collection in each managed
+  launch's own settings, not your project's files; your own status line takes precedence. A Claude session that's
+  already running and joins a team inside tmux (with `rig attach --self`, for example) gets OpenRig's status line in
+  the project's `.claude/settings.local.json` instead, unless that file already sets your own. `rig down` takes
+  OpenRig's entries back out of that file once no Claude seat uses that directory.
 - **For both:** small discovery skills in `~/.claude/skills` and `~/.agents/skills`.
 - **Kernel access:** by default the kernel gets broader permissions than a project team gets by default. On Codex
   that's full access with no approval prompts. On Claude Code, its file tools, web fetches and operational commands,
