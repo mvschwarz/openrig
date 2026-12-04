@@ -662,6 +662,17 @@ you that is still running.
   (`rig ps --filter`) measure the model's full window, so when Claude's auto-compact window is
   smaller they read lower and fire later than in 0.7.29: re-check a percent threshold set earlier.
   There, `rig health`'s context-pressure finding may not reach 95% before Claude compacts on its own.
+  Two more units read what the daemon observed of the watched seat's compactions, not a sample:
+  `--threshold-compactions N` (its current occupant's own compactions since its launch) and
+  `--threshold-floor-tokens N` (the first context reading after its latest own compaction, in absolute
+  tokens; may include restore work). Neither exists unless you register it; each sends a notice once per
+  occupant (or the spec's `continuity_action`, if the spec declares one) and arms again for the next
+  occupant after a handover. The count is a lower bound (a report the daemon can't attribute to the seat is
+  left out and named in the notice, with the event it read up to), and a runtime that doesn't report
+  compactions (Codex) is unknown, never 0, and never fires. Register it from the owner's or orchestrator's
+  seat: a watch the watched seat registered for itself ends at that seat's handover.
+  A watch registered after N is already reached fires on its first scan, registering again makes a new watch
+  with no memory of the old one's notice, and `rig watchdog update` changes a watch's spec and interval, not its unit.
 - **`rig watchdog update <jobId>`** (`--interval-seconds`, `--message`, `--spec`) — retune a live
   job in place. It keeps the job id, so a queue row's attachment still holds; don't stop and
   re-register a job to change it. A stopped or finished job is refused, not restarted. Since 0.7.25
