@@ -142,10 +142,18 @@ async function measure(s: Seat, label: string, act: () => Promise<unknown>) {
   const before = await truth(s);
   await act();
   const t0 = Date.now();
+  const failedAtT0 = s.rotationCalls.failed;
   const after = await truth(s);
   const [tick, sweep] = await Promise.all([nth(s.ticks, t0, TRANSCRIPT_TICKS), nth(s.sweeps, t0, 2)]);
   const h = s.store.getIngestHealth("r", s.name), obs = s.svc.getStructuralActivity(s.name);
-  const row = { case: label, textChanged: before.full !== after.full, verdictBefore: before.verdict, verdictAfter: after.verdict,
+  // What a miss looked like, for the failure message: which transcript the judged tick read, the rotation's failed
+  // captures since the change, and how far apart the counted ticks started (a loaded host stretches them).
+  const counted = s.ticks.filter((x) => x.at >= t0).slice(0, TRANSCRIPT_TICKS);
+  const diagnosis = { tickFile: !tick ? null : tick.file === null ? "missing" : tick.file === after.full ? "after"
+      : tick.file === before.full ? "before" : "other",
+    captureFailuresSinceT0: (tick?.failed ?? s.rotationCalls.failed) - failedAtT0,
+    tickGapsMs: counted.map((x, i) => x.at - (i ? counted[i - 1]!.at : t0)) };
+  const row = { case: label, ...diagnosis, textChanged: before.full !== after.full, verdictBefore: before.verdict, verdictAfter: after.verdict,
     transcriptAtTick: tick ? tick.file === after.full : null, verdictAtSweep: sweep ? sweep.obs === after.verdict : null,
     transcriptTicks: stepsUntil(s.ticks, t0, (x) => x.file === after.full), verdictSweeps: stepsUntil(s.sweeps, t0, (x) => x.obs === after.verdict),
     tickMs: tick && tick.at - t0, sweepMs: sweep && sweep.end - t0,
@@ -195,7 +203,9 @@ describe.skipIf(!nativeAvailable).concurrent("silent text changes on an idle sea
       seats.push(s);
       const r = await measure(s, c.label, () => c.op(s));
       if (c.changes) expect(r.textChanged).toBe(true);
-      expect(r.transcriptAtTick, `transcript by the start of rotation tick ${TRANSCRIPT_TICKS} after the change`).toBe(true);
+      expect(r.transcriptAtTick, `transcript by the start of rotation tick ${TRANSCRIPT_TICKS} after the change: ${JSON.stringify({
+        tickFile: r.tickFile, captureFailuresSinceT0: r.captureFailuresSinceT0, tickGapsMs: r.tickGapsMs, textChanged: r.textChanged,
+        transcriptTicks: r.transcriptTicks })}`).toBe(true);
       expect(r.verdictAtSweep, "verdict by the end of the second structural sweep after the change").toBe(true);
       expect(r.capturedAhead, "capture times ahead of the last real capture").toBe(0);
     }, WAIT_MS + 40_000);
