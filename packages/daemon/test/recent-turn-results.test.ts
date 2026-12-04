@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { turnResultsSchema } from "../src/db/migrations/209_seat_turn_results.js";
 import { seatTurnFailureNoticesPendingSchema } from "../src/db/migrations/210_seat_turn_failure_notices_pending.js";
 import { turnResultReporterSchema } from "../src/db/migrations/211_turn_result_reporter.js";
+import { turnResultEntryIdSchema } from "../src/db/migrations/213_turn_result_entry_id.js";
 import { piUsageEntriesSchema } from "../src/db/migrations/107_pi_usage_entries.js";
 import { PiTurnResults } from "../src/adapters/pi-turn-results.js";
 import { classifyStopReason, readTurnResults, recordTurnResult } from "../src/domain/recent-turn-results.js";
@@ -10,9 +11,19 @@ import { classifyStopReason, readTurnResults, recordTurnResult } from "../src/do
 const at = "2026-12-03T08:00:00.000Z";
 const setup = () => {
   const db = new Database(":memory:");
-  db.exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY); INSERT INTO nodes VALUES ('node'); ${piUsageEntriesSchema.sql} ${turnResultsSchema.sql} ${seatTurnFailureNoticesPendingSchema.sql} ${turnResultReporterSchema.sql}`);
+  db.exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY); INSERT INTO nodes VALUES ('node');
+${piUsageEntriesSchema.sql} ${turnResultsSchema.sql} ${seatTurnFailureNoticesPendingSchema.sql} ${turnResultReporterSchema.sql} ${turnResultEntryIdSchema.sql}`);
   return { db, [Symbol.dispose]: () => db.close() };
 };
+
+/** A seat and its own Pi usage entry, as the usage route stores one. */
+function usageEntry(db: Database.Database, entryId: string, entryTimestamp: string, stopReason: string) {
+  db.prepare("INSERT INTO sessions VALUES ('1', 'node', 'seat')").run();
+  db.prepare(`INSERT INTO pi_usage_entries (pi_session_id, entry_id, entry_timestamp, kind,
+    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, stop_reason, origin, seat_session, node_id,
+    occupant_generation, recorded_at) VALUES ('native', ?, ?, 'assistant', 0, 0, 0, 0, ?, 'own', 'seat', 'node', 'first', ?)`)
+    .run(entryId, entryTimestamp, stopReason, entryTimestamp);
+}
 
 describe("recent turn results", () => {
   it("distinguishes retry in progress from terminal failure", () => {
@@ -30,20 +41,29 @@ describe("recent turn results", () => {
     expect(classifyStopReason("length")).toBe("stopped");
     const tracker = new PiTurnResults();
     tracker.observe({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "answer" }], stopReason: "stop" } });
-    expect(tracker.observe({ type: "agent_end" })).toBe("stop");
+    expect(tracker.observe({ type: "agent_end" })).toEqual({ marker: "stop", entryId: null });
+  });
+
+  it("carries the ending assistant message's own entry id to the terminal marker", () => {
+    const tracker = new PiTurnResults();
+    tracker.observe({ type: "turn_start" });
+    tracker.observe({ type: "message_end", entryId: "entry-9", message: { role: "assistant", stopReason: "error" } });
+    // A later tool result's entry id is a different entry, never the turn's identity.
+    tracker.observe({ type: "message_end", entryId: "tool-entry", message: { role: "toolResult", toolCallId: "t" } });
+    expect(tracker.observe({ type: "agent_end" })).toEqual({ marker: "error", entryId: "entry-9" });
   });
 
   it("does not settle a Pi retry until the harness exhausts it or completes", () => {
     const tracker = new PiTurnResults();
     const message = { role: "assistant", stopReason: "error" };
     tracker.observe({ type: "message_end", message });
-    expect(tracker.observe({ type: "agent_end", willRetry: true })).toBe("retry");
+    expect(tracker.observe({ type: "agent_end", willRetry: true })).toEqual({ marker: "retry", entryId: null });
     expect(tracker.observe({ type: "auto_retry_start", attempt: 1 })).toBeNull();
     tracker.observe({ type: "turn_start" });
     tracker.observe({ type: "turn_end", message });
-    expect(tracker.observe({ type: "agent_end", willRetry: false })).toBe("error");
+    expect(tracker.observe({ type: "agent_end", willRetry: false })).toEqual({ marker: "error", entryId: null });
     expect(tracker.observe({ type: "auto_retry_end", success: false })).toBeNull();
-    expect(tracker.exited(1)).toBe("process-error");
+    expect(tracker.exited(1)).toEqual({ marker: "process-error", entryId: null });
   });
 
   it("has no sample on a fresh seat or a replaced agent", () => {
@@ -98,5 +118,29 @@ describe("recent turn results", () => {
     expect(readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z")).toMatchObject({
       state, source: marker === "retry" ? "pi-rpc" : "pi-usage", history: { sampled: marker === "retry" ? 1 : 2 },
     });
+  });
+
+  it("counts one turn once when both sources name their shared entry id, even with different clocks", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    db.exec("CREATE TABLE sessions (id TEXT, node_id TEXT, session_name TEXT)");
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "pi-rpc",
+      at: "2026-12-03T08:00:07.000Z", marker: "error", entryId: "entry-shared" });
+    const liveOnly = readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z");
+    expect(liveOnly).toMatchObject({ state: "failed", counts: { failed: 1 }, history: { sampled: 1 } });
+    // Pi's usage entry carries its own earlier stamp; the live report was later at the turn's end.
+    usageEntry(db, "entry-shared", "2026-12-03T08:00:00.000Z", "error");
+    const merged = readTurnResults(db, "node", "first", "2026-12-03T07:59:59.000Z");
+    expect(merged).toMatchObject({ state: "failed", source: "pi-rpc", counts: { failed: 1 }, history: { sampled: 1 } });
+    expect(merged.episode).toBe(liveOnly.episode);
+    expect(merged.episode).not.toBeNull();
+  });
+
+  it("keeps two separate turns with the same outcome apart, even at one instant and with one reporter", () => {
+    using fixture = setup();
+    const { db } = fixture;
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 1, source: "pi-rpc", at, marker: "error", entryId: "entry-a" });
+    recordTurnResult(db, { nodeId: "node", generation: "first", sequence: 2, source: "pi-rpc", at, marker: "error", entryId: "entry-b" });
+    expect(readTurnResults(db, "node", "first")).toMatchObject({ state: "failed", counts: { failed: 2 }, history: { sampled: 2 } });
   });
 });

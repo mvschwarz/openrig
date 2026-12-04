@@ -48,10 +48,10 @@ function fixture(withOwner = true, home = "/local-instance") {
   app.route("/activity", activityRoutes);
   app.route("/health", healthRoutes({ home }));
   const post = (sequence: number, turnMarker: string, reporterId = "first-run",
-    occurredAt = "2026-12-03T08:00:00.000Z") => app.request("/activity/hooks", {
+    occurredAt = "2026-12-03T08:00:00.000Z", turnEntryId?: string) => app.request("/activity/hooks", {
     method: "POST", headers: { authorization: "Bearer hook-token", "content-type": "application/json" },
     body: JSON.stringify({ eventFamily: "turn_result", runtime: "pi", sessionName, nodeId: seat.id,
-      generation, sequence, reporterId, turnMarker, occurredAt }),
+      generation, sequence, reporterId, turnMarker, occurredAt, ...(turnEntryId ? { turnEntryId } : {}) }),
   });
   const health = async () => (await app.request(`/health?scope_type=seat&scope_id=${seat.id}`)).json();
   const healthScope = async (query = "") => (await app.request(`/health${query ? `?${query}` : ""}`)).json();
@@ -152,10 +152,31 @@ it("writes a notice for a usage-only failure once", async () => {
 
 it("keeps one notice when usage reports a failure before the live report for the same turn", async () => {
   const { usage, post, owner, notices } = fixture();
-  const timestamp = "2099-12-03T08:00:00.000Z";
-  expect((await usage("usage-first", timestamp)).status).toBe(200);
-  expect((await post(1, "error", "first-run", timestamp)).status).toBe(200);
+  // Pi's own entry stamp comes first; the live report lands at the turn's end, later.
+  const entryAt = "2099-12-03T08:00:00.000Z";
+  const liveAt = "2099-12-03T08:00:04.000Z";
+  expect((await usage("usage-first", entryAt)).status).toBe(200);
+  expect((await post(1, "error", "first-run", liveAt, "usage-first")).status).toBe(200);
   expect(notices()).toEqual([{ destination_session: owner }]);
+});
+
+it("keeps one notice when the live failure is delivered first and its usage error arrives stamped earlier", async () => {
+  const { queue, usage, post, health, notices } = fixture();
+  // Production order: the live report posts at the turn end, then Pi's usage entry arrives with an EARLIER
+  // stamp for the same ending assistant message. The shared entry id is the turn's real identity.
+  const liveAt = "2099-12-03T08:00:05.000Z";
+  const entryAt = "2099-12-03T08:00:00.000Z";
+  expect((await post(1, "error", "first-run", liveAt, "turn-live-first")).status).toBe(200);
+  expect(notices()).toHaveLength(1);
+  expect((await usage("turn-live-first", entryAt, "error")).status).toBe(200);
+  expect((await usage("turn-live-first", entryAt, "error")).status).toBe(200);
+  await health();
+  await runStuckSweep({ db, queueRepo: queue });
+  await health();
+  expect(notices()).toHaveLength(1);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "failed", counts: { failed: 1 }, history: { sampled: 1 }, failureNotices: { owed: 0 },
+  } }] } });
 });
 
 it("does not notice a usage error while the live reporter still says retrying", async () => {
@@ -177,13 +198,29 @@ it("does not notice a retry that later succeeds", async () => {
   expect(notices()).toEqual([]);
 });
 
-it("counts a turn once when both sources report the same success", async () => {
+it("counts one turn once when both sources report the same success with different stamps", async () => {
   const { usage, post, health } = fixture();
-  const at = "2099-12-03T08:00:00.000Z";
-  expect((await post(1, "stop", "first-run", at)).status).toBe(200);
-  expect((await usage("one-success", at, "stop")).status).toBe(200);
+  const entryAt = "2099-12-03T08:00:00.000Z";
+  const liveAt = "2099-12-03T08:00:03.000Z";
+  expect((await post(1, "stop", "first-run", liveAt, "one-success")).status).toBe(200);
+  expect((await usage("one-success", entryAt, "stop")).status).toBe(200);
   expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
     state: "succeeded", counts: { failed: 0, succeeded: 1, stopped: 0 }, history: { sampled: 1 },
+  } }] } });
+});
+
+it("keeps two separate turns with the same outcome apart when their clocks coincide", async () => {
+  const { usage, post, health, notices } = fixture();
+  // Both turns carry the same outcome and the very same clock reading; only the entry id says they are two
+  // turns, so nothing may be merged by the close times.
+  const stamp = "2099-12-03T08:00:00.000Z";
+  expect((await post(1, "error", "first-run", stamp, "turn-a")).status).toBe(200);
+  expect((await usage("turn-a", stamp, "error")).status).toBe(200);
+  expect((await post(2, "error", "first-run", stamp, "turn-b")).status).toBe(200);
+  expect((await usage("turn-b", stamp, "error")).status).toBe(200);
+  expect(notices()).toHaveLength(2);
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "failed", counts: { failed: 2 }, history: { sampled: 2 },
   } }] } });
 });
 

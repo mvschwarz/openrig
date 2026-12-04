@@ -107,6 +107,21 @@ it.each([null, { turnResultRefusal: { status: 409, code: "turn_result_unattribut
   expect(reports).toEqual([original, ...(firstReply === null ? [original] : []), expect.objectContaining({ sequence: 2, turnMarker: "stop" })]);
 });
 
+it("posts the ending assistant message's own entry id with the turn result", async () => {
+  const f = fakeIo();
+  const reports: Record<string, unknown>[] = [];
+  f.io.postActivity = async (payload) => {
+    if (payload.eventFamily === "turn_result") reports.push(payload);
+    return { ok: true };
+  };
+  const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
+  core.handlePiLine(JSON.stringify({ type: "agent_start" }));
+  core.handlePiLine(JSON.stringify({ type: "message_end", entryId: "entry-77", message: { role: "assistant", stopReason: "error" } }));
+  core.handlePiLine(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error" }] }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(reports).toEqual([expect.objectContaining({ turnMarker: "error", turnEntryId: "entry-77" })]);
+});
+
 describe("Pi extension UI requests", () => {
   it.each(["confirm", "select", "input", "editor"])("shows a %s request, cancels it and retains attention until the next turn", method => {
     const f = readyCore();
