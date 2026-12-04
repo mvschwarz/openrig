@@ -102,3 +102,21 @@ describe("startSqliteWorker: stop() while the worker is still starting", () => {
     expect(s.onReady).not.toHaveBeenCalled();
   });
 });
+
+describe("startSqliteWorker: an onReady hook that throws", () => {
+  it("is a failed start: onStartFailed once, ready settles false, the thread is terminated, nothing escapes", async () => {
+    const { db, file } = fileDb();
+    const spawned: Worker[] = [];
+    const s = spec(file, { spawn: slowStarter(0, spawned), onReady: vi.fn(() => { throw new Error("main connection gone"); }) });
+    const worker = startSqliteWorker(db, s)!;
+    const exited = new Promise<void>((resolve) => spawned[0]!.once("exit", () => resolve()));
+    expect(await worker.ready).toBe(false);
+    expect(s.onReady).toHaveBeenCalledTimes(1);
+    expect(s.onStartFailed).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(s.onStartFailed).mock.calls[0]![0]).toMatch(/main connection gone/);
+    expect(worker.active).toBe(false);
+    await exited;
+    await worker.stop();
+    expect(s.onLost).not.toHaveBeenCalled();
+  });
+});

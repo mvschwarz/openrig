@@ -42,7 +42,8 @@ export interface SqliteWorkerSpec {
   watchMs: number;
   /** Called once if the worker fails to start (a throw from spawn, a "failed" message, an error or exit, a timeout). */
   onStartFailed(why: string): void;
-  /** Called synchronously when the worker says it is ready, before it counts as active. Not called after stop(). */
+  /** Called synchronously when the worker says it is ready, before it counts as active. Not called after stop(). If it
+   *  throws, the start counts as failed (onStartFailed, `ready` false). */
   onReady?(): void;
   /** Called once if the worker ends on its own after it was ready, unless stop() has begun. */
   onLost(why: string): void;
@@ -122,9 +123,18 @@ export function startSqliteWorker(db: Database.Database, spec: SqliteWorkerSpec)
   function becameReady(): void {
     if (phase !== "starting" || stopping) return;
     clearTimeout(startTimer);
+    // The caller's hook runs inside the worker's message listener, where a throw would escape as an uncaught exception
+    // and leave `ready` unsettled. (The checkpointer's hook writes a pragma on the main connection, which throws if that
+    // connection was closed while the worker started.) A hook that throws is a failed start: the caller falls back,
+    // `ready` settles false, and the thread is terminated within the start-failure bound.
+    try {
+      spec.onReady?.();
+    } catch (error) {
+      startFailed(`could not take over (${error instanceof Error ? error.message : String(error)})`);
+      return;
+    }
     // Never keeps the process alive on its own.
     worker.unref();
-    spec.onReady?.();
     phase = "active";
     // A caller that closes the connection without stop() (a test, a startup that failed later) must not leave the
     // worker working on a file nobody else has open.
