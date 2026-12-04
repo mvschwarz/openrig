@@ -185,6 +185,12 @@ export class RigSpecExporter {
       .map((node) => node.logicalId).sort();
   }
 
+  /** #4398: why the rig's stored `watchdogs:` list can't be read, or null. The export leaves the list out. */
+  watchdogsNotCarried(rigId: string): string | null {
+    const stored = this.rigRepo.getRigWatchdogs(rigId);
+    return "error" in stored ? stored.error : null;
+  }
+
   /** #3253: seats whose stored process_limits can't be read. The export leaves the field out of that seat, exports the
    *  rest of the rig, and keeps the stored value as it is. */
   processLimitsNotCarried(rigId: string): string[] {
@@ -489,6 +495,10 @@ export class RigSpecExporter {
     // #1631: culture_file and rig-level startup block round-trip through export.
     const cultureFile = startupLayers?.cultureFile;
     const startup = startupLayers?.startup;
+    // #4398: the applied declaration, never a job id, timestamp or history. A list that can't be read is left out and
+    // named by watchdogsNotCarried.
+    const storedWatchdogs = this.rigRepo.getRigWatchdogs(rigId);
+    const watchdogs = "list" in storedWatchdogs ? storedWatchdogs.list : [];
 
     return {
       version: "0.2",
@@ -504,6 +514,7 @@ export class RigSpecExporter {
       ...(startup ? { startup } : {}),
       pods: podSpecs,
       edges: crossPodEdges,
+      ...(watchdogs.length > 0 ? { watchdogs } : {}),
     };
   }
 }

@@ -122,6 +122,11 @@ export interface WatchdogJob {
   lastFiredGeneration: string | null;
   /** The condition this job last told its target about; null when none. */
   lastFiredCondition: string | null;
+  /** #4398: set only on a job a rig's `watchdogs:` list declared: the rig's name, the rig that owns it now, and the
+   *  declaration's id. Null on every other job. */
+  declaredRigName: string | null;
+  declaredRigId: string | null;
+  declarationId: string | null;
 }
 
 export function isGeneratedContinuityWatch(input: Pick<WatchdogJob, "registeredBySession" | "specYaml">): boolean {
@@ -148,6 +153,8 @@ export interface RegisterWatchdogJobInput {
   thresholdCompactions?: number | null;
   thresholdFloorTokens?: number | null;
   requiresJobId?: string | null;
+  /** #4398: a declared job's identity (all three or none); see WatchdogJob.declarationId. */
+  declared?: { rigName: string; rigId: string; declarationId: string } | null;
 }
 
 export type EnsureAutoRegistrationInput = RegisterWatchdogJobInput;
@@ -180,6 +187,9 @@ interface JobRow {
   requires_job_id?: string | null;
   last_fired_generation_uuid?: string | null;
   last_fired_condition?: string | null;
+  declared_rig_name?: string | null;
+  declared_rig_id?: string | null;
+  declaration_id?: string | null;
 }
 
 export class WatchdogJobsError extends Error {
@@ -266,6 +276,7 @@ export class WatchdogJobsRepository {
   private readonly hasWatchedFileGenerationColumn: boolean;
   private readonly hasThresholdUnitsColumns: boolean;
   private readonly hasCompactionUnitsColumns: boolean;
+  private readonly hasDeclaredColumns: boolean;
   /** Per job, the spec and interval a caller's update replaced, for a delivery still in flight (see updateInPlace). */
   private readonly updatedFrom = new Map<string, Array<{ specYaml: string; intervalSeconds: number }>>();
   /** Per job, the schedule its delivery in flight started under (see deliverySchedule). */
@@ -284,6 +295,7 @@ export class WatchdogJobsRepository {
     this.hasWatchedFileGenerationColumn = detectWatchdogColumn(db, "watched_file_generation_uuid");
     this.hasThresholdUnitsColumns = detectWatchdogColumn(db, "threshold_tokens");
     this.hasCompactionUnitsColumns = detectWatchdogColumn(db, "threshold_compactions");
+    this.hasDeclaredColumns = detectWatchdogColumn(db, "declaration_id");
   }
 
   /**
@@ -524,6 +536,13 @@ export class WatchdogJobsRepository {
     if (this.hasWatchedFileGenerationColumn) {
       columns.push("watched_file_generation_uuid");
       values.push(watchedFileGeneration);
+    }
+    if (input.declared) {
+      if (!this.hasDeclaredColumns) {
+        throw new WatchdogJobsError("declared_schema_missing", "a rig-declared watchdog requires migration 224_rig_declared_watchdogs");
+      }
+      columns.push("declared_rig_name", "declared_rig_id", "declaration_id");
+      values.push(input.declared.rigName, input.declared.rigId, input.declared.declarationId);
     }
     this.db
       .prepare(
@@ -1095,6 +1114,60 @@ export class WatchdogJobsRepository {
     return this.getByIdOrThrow(newest.jobId);
   }
 
+  /** #4398: every job a rig of this name declared, history included, oldest first. */
+  listDeclared(rigName: string): WatchdogJob[] {
+    if (!this.hasDeclaredColumns) return [];
+    const rows = this.db.prepare(
+      `SELECT * FROM watchdog_jobs WHERE declared_rig_name = ? AND declaration_id IS NOT NULL
+       ORDER BY registered_at ASC, job_id ASC`,
+    ).all(rigName) as JobRow[];
+    return rows.map(rowToJob);
+  }
+
+  /** #4398: the active or stopped jobs the rig with this id owns now. */
+  listDeclaredOwnedBy(rigId: string): WatchdogJob[] {
+    if (!this.hasDeclaredColumns) return [];
+    const rows = this.db.prepare(
+      `SELECT * FROM watchdog_jobs WHERE declared_rig_id = ? AND declaration_id IS NOT NULL AND state IN ('active', 'stopped')
+       ORDER BY registered_at ASC, job_id ASC`,
+    ).all(rigId) as JobRow[];
+    return rows.map(rowToJob);
+  }
+
+  /** #4398: move a declared job to the rig that owns it now (a later generation of the same rig name). */
+  setDeclaredOwner(jobId: string, rigId: string): void {
+    this.db.prepare(`UPDATE watchdog_jobs SET declared_rig_id = ? WHERE job_id = ? AND declaration_id IS NOT NULL`).run(rigId, jobId);
+  }
+
+  /**
+   * #4398: a declared job's new interval and spec, in any state other than terminal, keeping its id, history and last
+   * evaluation. An active job goes through `updateInPlace`, as `rig watchdog update` does; a stopped one stays stopped.
+   */
+  rewriteDeclared(jobId: string, specYaml: string, intervalSeconds: number): void {
+    const job = this.getByIdOrThrow(jobId);
+    if (job.specYaml === specYaml && job.intervalSeconds === intervalSeconds) return;
+    if (job.state === "active") {
+      this.updateInPlace(jobId, specYaml, intervalSeconds, job.lastEvaluationAt);
+      return;
+    }
+    this.db.prepare(`UPDATE watchdog_jobs SET spec_yaml = ?, interval_seconds = ? WHERE job_id = ? AND state = 'stopped'`)
+      .run(specYaml, intervalSeconds, jobId);
+  }
+
+  /** Put a stopped job back to active, only while its recorded stop reason is still `reason`. Returns whether it did. */
+  resumeStopped(jobId: string, reason: string): boolean {
+    return this.db.prepare(
+      `UPDATE watchdog_jobs SET state = 'active', terminal_reason = NULL WHERE job_id = ? AND state = 'stopped' AND terminal_reason = ?`,
+    ).run(jobId, reason).changes > 0;
+  }
+
+  /** Put a terminal job back to active (same id and history), only while its terminal reason is still `reason`. */
+  reviveTerminal(jobId: string, reason: string): boolean {
+    return this.db.prepare(
+      `UPDATE watchdog_jobs SET state = 'active', terminal_reason = NULL WHERE job_id = ? AND state = 'terminal' AND terminal_reason = ?`,
+    ).run(jobId, reason).changes > 0;
+  }
+
   markTerminal(jobId: string, reason: string): void {
     this.db
       .prepare(
@@ -1191,5 +1264,8 @@ function rowToJob(row: JobRow): WatchdogJob {
     requiresJobId: row.requires_job_id ?? null,
     lastFiredGeneration: row.last_fired_generation_uuid ?? null,
     lastFiredCondition: row.last_fired_condition ?? null,
+    declaredRigName: row.declared_rig_name ?? null,
+    declaredRigId: row.declared_rig_id ?? null,
+    declarationId: row.declaration_id ?? null,
   };
 }

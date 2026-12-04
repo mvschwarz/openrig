@@ -687,6 +687,12 @@ you that is still running.
   **Quiet skips are not recorded**, so a healthy idle job and a job that never ran look identical
   in `status` — INDETERMINATE is the honest read until `show` says otherwise. Since 0.7.27 a job
   OpenRig can't use is logged once, with its repair, not on every pass.
+- **A recurring wake the rig itself needs belongs in its spec**, not in a role file that tells a
+  seat to register its own: a rig-level `watchdogs:` list (`id`, `policy: periodic-reminder`,
+  `target: pod.member`, `interval_seconds`, `message`) is registered when its target starts, kept
+  as one job per rig and `id` across re-applies and restarts, stopped by `rig down`, resumed by
+  `rig up`, and written back by `rig export` and bundles. Edit it in the spec: `rig watchdog
+  update` refuses it, and a job you stopped by hand stays stopped. See the RigSpec reference.
 - **An alarm whose message has gone stale is worse than no alarm.** When the thread it refers to
   closes, kill it or rewrite it — a successor inheriting an escalation order with no thread
   attached is worse off than one with nothing.

@@ -34,6 +34,7 @@ import { normalizeSeatEnv, validateSeatEnv } from "./seat-env.js";
 import { validatePermissionPolicyRef } from "./permission-policy/policy-ref.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
 import { validateStartupBlock, normalizeStartupBlock } from "./startup-validation.js";
+import { normalizeRigSpecWatchdogs, validateRigSpecWatchdogs } from "./rigspec-watchdogs.js";
 import { COMPOSE_PROJECT_NAME_PATTERN, deriveComposeProjectName } from "./compose-project-name.js";
 import * as path from "node:path";
 
@@ -69,6 +70,7 @@ const VALID_WORKSPACE_KINDS = new Set<string>(WORKSPACE_KINDS as readonly string
 const RIG_KEYS = new Set([
   "version", "name", "summary", "culture_file", "permission_policy", "managed_blocks", "docs",
   "startup", "services", "workspace", "pods", "edges", "non_interruptive", "seat_slice", "env", "default_onboarding_pack",
+  "watchdogs",
 ]);
 const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start"]);
 const MEMBER_KEYS = new Set([
@@ -262,6 +264,11 @@ export class RigSpecSchema {
           }
         }
       }
+      // #4398: targets resolve like edges, against this rig's members.
+      if (obj["watchdogs"] !== undefined) errors.push(...validateRigSpecWatchdogs(obj["watchdogs"], allQualifiedIds));
+    }
+    if (obj["watchdogs"] !== undefined && (!obj["pods"] || !Array.isArray(obj["pods"]))) {
+      errors.push(...validateRigSpecWatchdogs(obj["watchdogs"], null));
     }
 
     return { valid: errors.length === 0, errors, ...(advisories.length ? { advisories } : {}) };
@@ -302,6 +309,7 @@ export class RigSpecSchema {
       startup: raw["startup"] ? normalizeStartupBlock(raw["startup"]) : undefined,
       services: raw["services"] ? normalizeServicesBlock(raw["services"], raw["name"] as string) : undefined,
       workspace: raw["workspace"] ? this.normalizeWorkspace(raw["workspace"]) : undefined,
+      ...(Array.isArray(raw["watchdogs"]) ? { watchdogs: normalizeRigSpecWatchdogs(raw["watchdogs"]) } : {}),
       pods,
       edges,
     };

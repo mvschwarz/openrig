@@ -1,6 +1,7 @@
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { processLimitsToSpec } from "./process-limits.js";
 import { serializePoolBlock } from "./seat-pool-spec.js";
+import { serializeRigSpecWatchdogs } from "./rigspec-watchdogs.js";
 import type {
   RigSpec,
   LegacyRigSpec,
@@ -213,6 +214,8 @@ export class RigSpecCodec {
     });
 
     doc["edges"] = spec.edges.map((e) => ({ kind: e.kind, from: e.from, to: e.to }));
+    // #4398: the declaration only, so an exported or bundled spec carries no live job state.
+    if (spec.watchdogs && spec.watchdogs.length > 0) doc["watchdogs"] = serializeRigSpecWatchdogs(spec.watchdogs);
 
     return stringifyYaml(doc);
   }
