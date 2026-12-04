@@ -2124,8 +2124,10 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           const advisories = Array.isArray(created?.advisories) ? created.advisories as Array<{ code?: unknown; message?: unknown }> : [];
           for (const advisory of advisories) {
             if (status < 400 && advisory.code === "shared_channel_correspondence" && typeof advisory.message === "string") console.error(`Warning: ${advisory.message}`);
-            // #3269: the item is held under another id than this create's on the receiving daemon, or may duplicate other work.
-            if (status < 400 && (advisory.code === "qitem_id_reassigned" || advisory.code === "possible_duplicate") && typeof advisory.message === "string") {
+            // #3269: the item is held under another id than this create's on the receiving daemon, or may duplicate other work;
+            // #4345: or may match an item from a host whose id changed (information only).
+            if (status < 400 && (advisory.code === "qitem_id_reassigned" || advisory.code === "possible_duplicate" || advisory.code === "possible_match")
+              && typeof advisory.message === "string") {
               console.error(`Note: ${advisory.message}`);
             }
             // Last, after the route's own lines: a seat that named itself reads whose route this isn't.
