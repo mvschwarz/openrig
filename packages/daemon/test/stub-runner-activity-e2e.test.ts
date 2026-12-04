@@ -89,4 +89,38 @@ describe("stub-runner activity POST (real-spawn wire proof, R2)", () => {
     expect(events().indexOf("SessionStart")).toBeLessThan(events().indexOf("UserPromptSubmit"));
     expect(events().indexOf("UserPromptSubmit")).toBeLessThan(events().indexOf("Stop"));
   }, 30_000);
+
+  it("keeps that order when the daemon is slow to take the first event", async () => {
+    dir = mkdtempSync(join(tmpdir(), "stub-activity-e2e-"));
+    const events: string[] = [];
+    let received = 0;
+    server = createServer((req, res) => {
+      let raw = "";
+      // The first request the daemon gets is read 400 ms late (inside the stub's 1.5 s bound). Events sent alongside it
+      // would be recorded ahead of it; events sent one after another can't be.
+      if (++received === 1) { req.pause(); setTimeout(() => req.resume(), 400); }
+      req.on("data", (c) => { raw += c; });
+      req.on("end", () => {
+        try { events.push(String((JSON.parse(raw) as Record<string, unknown>).hookEvent)); } catch { /* ignore non-JSON */ }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((r) => server!.listen(0, "127.0.0.1", r));
+    const port = (server!.address() as { port: number }).port;
+
+    child = execFile("node", ["--import", "tsx", RUNNER,
+      "--session-name", SEAT, "--cwd", dir, "--launch-id", "act-2", "--posture", "floor"],
+      { env: {
+        ...process.env,
+        OPENRIG_HOME: join(dir, ".openrig"),
+        OPENRIG_URL: `http://127.0.0.1:${port}`,
+        OPENRIG_ACTIVITY_HOOK_TOKEN: TOKEN,
+        OPENRIG_NODE_ID: "node-xyz",
+        OPENRIG_TEST_CLOCK_NOW: INJECTED_ISO,
+      } as NodeJS.ProcessEnv });
+
+    await waitFor(() => events.length >= 3);
+    expect(events).toEqual(["SessionStart", "UserPromptSubmit", "Stop"]);
+  }, 30_000);
 });

@@ -96,18 +96,22 @@ export type RemoteJsonResult = { ok: true; status: number; payload: unknown } | 
 export interface RemoteRawOptions extends RemoteJsonDeps {
   /** REQUIRED — the caller names its deadline class explicitly. */
   timeoutMs: number;
+  /** Origin response headers to return as they came (only those present), e.g. a list's page marker. */
+  passHeaders?: readonly string[];
 }
 
 // OPR.0.4.6.MH2 FR-2/FR-7 — the read-through's transport leg. Verbatim
 // passthrough means STATUS + CONTENT-TYPE + BODY (arch P3): the origin's own
 // 404/500 IS the answer, so unlike remoteJsonRequest this variant returns the
 // full body TEXT for EVERY origin status and never collapses error bodies to
-// a detail string. Failure kinds stay transport-only (bearer/timeout/network)
+// a detail string. A caller can also name origin response headers to keep
+// (`passHeaders`; the read-through keeps the queue list's page marker).
+// Failure kinds stay transport-only (bearer/timeout/network)
 // — an origin that ANSWERED is always ok:true here. Text-only by design: the
 // v1 read allowlist carries JSON endpoints; binary surfaces (proof-asset)
 // are deliberately not allowlisted.
 export type RemoteRawResult =
-  | { ok: true; status: number; contentType: string; bodyText: string }
+  | { ok: true; status: number; contentType: string; bodyText: string; headers?: Record<string, string> }
   | { ok: false; kind: Exclude<RemoteJsonFailureKind, "http">; phase?: "request" | "body"; status?: number; detail: string };
 
 /** Mirrors the CLI's resolveRemoteBearer (host-registry.ts): at-most-one of
@@ -281,5 +285,12 @@ export async function remoteRawRequest(host: HttpHostEntry, path: string, opts: 
   }
 
   if (bodyTimedOut) return { ok: false, kind: "timeout", phase: "body", status: res.status, detail: "" };
-  return { ok: true, status: res.status, contentType: res.headers.get("content-type") ?? "application/json", bodyText };
+  const contentType = res.headers.get("content-type") ?? "application/json";
+  if (!opts.passHeaders) return { ok: true, status: res.status, contentType, bodyText };
+  const headers: Record<string, string> = {};
+  for (const name of opts.passHeaders) {
+    const value = res.headers.get(name);
+    if (value !== null) headers[name] = value;
+  }
+  return { ok: true, status: res.status, contentType, bodyText, headers };
 }

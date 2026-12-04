@@ -8354,6 +8354,17 @@ export class QueueRepository {
     this.db.prepare("UPDATE queue_items SET minting_generation_uuid = ? WHERE qitem_id = ?").run(gen, qitemId);
   }
 
+  /** Whether a row's claimant generation (the stamp a later park keeps) is its destination seat's current occupant
+   *  generation. False when either is unknown, or on a pre-063 db: a claim that can't be shown to be the current
+   *  occupant's is never handed back to the seat as theirs. */
+  claimedByCurrentOccupant(qitemId: string): boolean {
+    if (!this.hasClaimedGenColumn) return false;
+    const row = this.db.prepare("SELECT destination_session, claimed_by_generation_uuid AS gen FROM queue_items WHERE qitem_id = ?")
+      .get(qitemId) as { destination_session: string; gen: string | null } | undefined;
+    if (!row?.gen) return false;
+    return (this.resolveOccupantGeneration?.(row.destination_session) ?? null) === row.gen;
+  }
+
   /**
    * GHOST-STAGE (e/Class-B) — at a seat swap, RELEASE (never hard-drop) every in-progress item CLAIMED
    * by the RETIRING generation back to pending: the role work is durable and the successor re-claims it;

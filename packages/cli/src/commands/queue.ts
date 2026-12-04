@@ -15,7 +15,7 @@ import { bearerAuthHeaders, loadHostRegistry, resolveHost, resolvePullReceiver, 
 import { loadHostBindings } from "../host-bindings.js";
 import { eligibleQueueBindings, ineligibleBindingDetail } from "@openrig/daemon/learned-host-bindings";
 import { omittedReadField, readView } from "../read-view.js";
-import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, type ReceiptContext } from "../queue-receipt.js";
+import { buildWriteReceipt, compactOutputEnabled, noteAdvisoriesForHost, QUEUE_BLOCK_REMINDER_COMMAND, type ReceiptContext } from "../queue-receipt.js";
 import { TRANSITIONS_SHOWN, compactShow, compactTransitions, showEmptyNotice, transitionsNotice } from "../queue-read-compact.js";
 import { codeResultOf, planItemArtifact, type FileRead, type SharedRoot } from "../queue-artifact.js";
 import { resolveSenderSession } from "../sender-identity.js";
@@ -1740,7 +1740,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--priority <priority>", "Priority: routine | urgent | critical", queuePriorityArg, "routine")
     .option("--tier <tier>", "Tier (e.g. fast, routine, deep, critical) — drives SLA")
     .option("--tags <tags>", "Comma-separated tags (composes with --mission and --slice)")
-    .option("--expires-at <iso>", "ISO timestamp at which the qitem expires")
+    .option("--expires-at <iso>", "Informational ISO timestamp with no effect on queue state")
     .option("--blocked-on <blocker>", "Create in state=blocked on a live qitem, a human seat, or a typed gate; uses the same blocker rules as queue update")
     .option("--wake-after <duration>", "For a blocked create: atomically arm a timer (for example 90s, 15m, 2h)", wakeDurationSeconds)
     .option("--id <qitemId>", "Retry identity: reuse for the same create after an unknown outcome; otherwise generated and printed before sending")
@@ -1758,6 +1758,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--verify", "Boundedly wait after persistence for the existing receipts: the gateway receipt for a person, or the wake result and any claim already present for a seat, plus the gateway receipt when the gateway may also post to that seat (a registered person with a pane; eligible to post, not guaranteed). Never retries the create or the wake, and never claims the message was read")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
+    .addHelpText("after", `\nFor a reminder that wakes the owner to reassess, use\n  ${QUEUE_BLOCK_REMINDER_COMMAND}`)
     .action(async (opts: {
       source?: string;
       destination: string;
