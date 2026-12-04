@@ -152,8 +152,8 @@ function killOwn(): void {
 }
 
 /** Each hook request the daemon answered: route, the hook's pid and the stub above it then, and the answer. */
-interface Seen { at: number; route: string; hookPid: number | null; under: number | null; family: string | null; generation: string | null; status: number;
-  ok: unknown; code: unknown; stop: unknown; retryAfterMs: unknown; tokenPersisted: unknown; armId: unknown; error?: unknown }
+interface Seen { at: number; route: string; hookPid: number | null; under: number | null; underRead: "answered" | "request" | null; family: string | null;
+  generation: string | null; status: number; ok: unknown; code: unknown; stop: unknown; retryAfterMs: unknown; tokenPersisted: unknown; armId: unknown; error?: unknown }
 const seen: Seen[] = [];
 let currentApp: { fetch(request: Request): Response | Promise<Response> } | null = null;
 let server: ServerType | null = null;
@@ -167,14 +167,25 @@ beforeAll(async () => {
     const watched = url.pathname.startsWith("/api/hook-bridge/") || url.pathname === "/api/activity/hooks";
     const body = watched ? await request.clone().json().catch(() => null) as Record<string, unknown> | null : null;
     const hookPid = typeof body?.hookPid === "number" ? body.hookPid : null;
+    // A process table read as the request arrives, alongside the daemon's handling (it doesn't delay the hook).
+    const atRequest = hookPid ? pexec("ps", PS_ARGS, { env: cleanEnv }).then((r) => parseTable(r.stdout), () => null) : null;
     const response = await currentApp.fetch(request);
-    // The stub above the hook once the daemon has answered, the moment `at` records (the hook is still waiting for this
-    // reply). Read before the answer, a Claude stopped while the request was in flight would still show above a hook the
-    // daemon, reading its own table later, found orphaned and told to stop.
-    const under = hookPid ? stubAbove(parseTable((await pexec("ps", PS_ARGS, { env: cleanEnv })).stdout), hookPid) : null;
+    // The stub above the hook once the daemon has answered, the moment `at` records. Read before the answer, a Claude
+    // stopped while the request was in flight would still show above a hook the daemon, reading its own table later, found
+    // orphaned and told to stop. A waiter is still waiting for this reply. The identity relay isn't always: it gives up
+    // after 1.5 s (its POST_TIMEOUT_MS) and exits, so on a slow answer it's gone from this read. A hook can't gain a Claude,
+    // so for a hook that has exited, the read taken while its request arrived says which Claude it ran under.
+    let under: number | null = null;
+    let underRead: Seen["underRead"] = null;
+    if (hookPid) {
+      const answered = parseTable((await pexec("ps", PS_ARGS, { env: cleanEnv })).stdout);
+      const requestRows = await atRequest;
+      if (answered.some((row) => row.pid === hookPid) || !requestRows) { under = stubAbove(answered, hookPid); underRead = "answered"; }
+      else { under = stubAbove(requestRows, hookPid); underRead = "request"; }
+    }
     if (watched && body) {
       const out = await response.clone().json().catch(() => ({})) as Record<string, unknown>;
-      seen.push({ at: Date.now(), route: url.pathname.replace(/^\/api\//, ""), hookPid, under, family: typeof body.eventFamily === "string" ? body.eventFamily : null,
+      seen.push({ at: Date.now(), route: url.pathname.replace(/^\/api\//, ""), hookPid, under, underRead, family: typeof body.eventFamily === "string" ? body.eventFamily : null,
         generation: typeof body.generation === "string" ? body.generation : null, status: response.status, ok: out.ok, code: out.code, stop: out.stop, retryAfterMs: out.retryAfterMs, tokenPersisted: out.tokenPersisted, armId: out.armId, ...(response.status >= 500 ? { error: (await response.clone().text()).slice(0, 200) } : {}) });
     }
     return response;
@@ -198,7 +209,9 @@ async function waitFor<T>(what: string, read: () => T | undefined | null | false
   for (;;) {
     const value = read();
     if (value) return value;
-    if (Date.now() > until) throw new Error(`Timed out waiting for ${what}. Seen: ${JSON.stringify(seen.slice(-12))}`);
+    // The waiters' 1 s polls would fill the tail: the other hook requests are listed apart from the latest polls.
+    if (Date.now() > until) throw new Error(`Timed out waiting for ${what}. Seen: ${JSON.stringify(seen.filter((s) => s.route !== "hook-bridge/poll").slice(-12))}`
+      + ` Latest polls: ${JSON.stringify(seen.filter((s) => s.route === "hook-bridge/poll").slice(-4))}`);
     await sleep(100);
   }
 }
