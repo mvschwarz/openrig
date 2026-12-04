@@ -254,6 +254,28 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     expect(agent("dev.idle").keptDown).toBeUndefined();
   });
 
+  it("a drilled rig's Table tab, its default view, reads rig-status and shows each kept-down seat's reason (#3395)", async () => {
+    const node = (FIXTURES["/api/rigs/01JRIG/nodes"] as Array<Record<string, unknown>>)[0]!;
+    const down = { lifecycleState: "recoverable", sessionStatus: "exited", startupStatus: null, needsAttention: null, agentActivity: null, activityState: null, terminalActive: null };
+    const responses = {
+      "/api/rigs/01JRIG/nodes": [node, { ...node, ...down, logicalId: "dev.pw-s2", nodeId: "n-pw-s2", canonicalSessionName: "dev-pw-s2@myrig" }],
+      "/api/rigs/01JRIG/status": { rigId: "01JRIG", rigName: "myrig", status: "running", seatsTotal: 2, seatsRunning: 1,
+        perSeat: [{ logicalId: "dev.pw-s2", intendedAction: "kept-down", reason: "drained pool agent, not started" }] },
+    };
+    const full = await hydrateSnapshot(fixtureClient({}, responses));
+    const view = createViewState({ instanceId: "t", getSnapshot: () => full });
+    view.dispatch({ type: "drill", resource: "rig", name: "myrig" });
+    const { section, viewTab, drill: segments } = view.get();
+    expect(viewTab).toBe("table");
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, responses, calls), undefined, undefined, undefined, "myrig", { section, viewTab, drill: segments });
+    expect(calls).toContain("/api/rigs/01JRIG/status");
+    expect(myrig(snap).pods.flatMap((pod) => pod.agents).find((a) => a.name === "dev.pw-s2")).toMatchObject({ status: "kept-down", keptDown: "drained pool agent, not started" });
+    const page = createViewState({ instanceId: "t", getSnapshot: () => snap });
+    page.dispatch({ type: "drill", resource: "rig", name: "myrig" });
+    expect(renderScreen(page.get(), snap, { cols: 160, rows: 60 }).lines.join("\n")).toContain("pw-s2 kept down: drained pool agent, not started");
+  });
+
   it("hydrates the execution projection through the existing generic view route", async () => {
     const snap = await hydrateSnapshot(fixtureClient());
     expect(snap.execution).toMatchObject({ view: "execution", mission: "release-0.5.8" });

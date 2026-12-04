@@ -1247,7 +1247,7 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
     const attention = rows.filter((agent) => /attention|needs|blocked|unknown|failed/.test(agent.status)).length;
     lines.push({ text: `${rows.length} seats · ${working} working · ${attention} need attention · ${rows.reduce((n, agent) => n + queueFacts(snap, agent.session).count, 0)}${queueIncomplete(snap) ? "+ sampled" : ""} open rows` });
     // #3395: what restore keeps down, and why, in the words restore and its plan use.
-    for (const agent of rows) if (agent.keptDown) lines.push({ text: `  ${seatName(agent.pod, agent.name)} kept down: ${agent.keptDown}` });
+    lines.push(...wrapDetailLines(rows.filter((agent) => agent.keptDown).map((agent) => ({ text: `  ${seatName(agent.pod, agent.name)} kept down: ${agent.keptDown}` })), contentWidth));
     if (!podFilter) lines.push(...recentLines(snap, { kind: "rig", rig: rig.name }, contentWidth, false, state.timeZone));
     return lines;
   }

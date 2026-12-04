@@ -715,7 +715,10 @@ export async function hydrateSnapshot(
     const rigDown = !!rig.lifecycleState && rig.lifecycleState !== "running";
     // A rig that reads running can still have a seat restore keeps down: its summary leaves stopped seats out.
     const seatDown = !!nodes?.some((node) => node.nodeKind === "agent" && node.lifecycleState !== "running");
-    const st = (rigDown || seatDown) && readNow(broadReads)
+    // A focused view skips broad reads, but a drilled rig's seat table (its default tab) and its seats' pages show seat
+    // state too: they read that rig's status for what restore keeps down.
+    const statusInView = focusedTopology && drillRig === rig.name && (viewContext?.viewTab === "table" || topologyLeaf?.kind === "agent");
+    const st = (rigDown || seatDown) && readNow(broadReads || statusInView)
       ? await safe<RigStatusRead>(`rig-status(${rig.name})`, () => client.rigStatus(rig.id))
       : null;
     markKeptDown(rigRow.pods, st?.perSeat);

@@ -278,6 +278,10 @@ describe("live visual regressions", () => {
     expect(output).toContain("kept down: drained pool agent, not started");
     expect(output).toContain("kept down: stopped before its first start, not started. Start it with: rig launch openrig-build x");
     expect(attentionOf(output)).toBeLessThanOrEqual(before);
+    // A narrow terminal wraps the reason onto further rows instead of cutting it off.
+    const narrow = renderScreen(view.get(), snap, { cols: 72, rows: 200 }).lines;
+    expect(narrow.some((line) => line.includes("launch openrig-build x"))).toBe(true);
+    expect(narrow.filter((line) => line.includes("kept down:")).every((line) => !line.trimEnd().endsWith("…"))).toBe(true);
   });
 
   it("renders agent runtime/resources and makes each used-by rig a real reverse link", () => {
