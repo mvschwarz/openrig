@@ -49,7 +49,8 @@ reach") means the grant doesn't allow it: say so, and don't look for another way
 Items addressed to your seat are yours; `rig_queue_list` with `owned` set lists them. For each, claim it
 (`rig_queue_claim`), do it, then close it done with closure reason `no-follow-on` and the answer in `resolution`
 (`rig_queue_update`). The sender reads that answer on the same item, so give one answer per request, on that request.
-Nothing promises to wake you, so check your items again.
+The MCP tools don't wake you when an item arrives. A check-in or wake set up for your seat can, so look at your items
+again when one comes, and whenever your person asks.
 
 ## If something seems wrong
 
