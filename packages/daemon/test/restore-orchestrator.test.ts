@@ -798,6 +798,41 @@ describe("RestoreOrchestrator", () => {
     expect(vi.mocked(claude.resume).mock.calls.at(-1)?.slice(1, 3)).toEqual(["claude_id", "carried-conversation"]);
   });
 
+  // The fresh-launch and handover snapshots outrank the periodic one, so they keep its carry for a down sibling.
+  it.each([
+    ["fresh-launch", "immediately"], ["fresh-launch", "after the next periodic tick"],
+    ["handover", "immediately"], ["handover", "after the next periodic tick"],
+  ] as const)("#1822 a down agent resumes its own conversation after the other agent's %s snapshot (%s)", async (kind, when) => {
+    const original = seedRigAndSnapshot({ nodes: [
+      { logicalId: "lead", role: "lead", runtime: "claude-code" },
+      { logicalId: "worker", role: "worker", runtime: "claude-code" },
+    ], edges: [], resumeType: "claude_id", resumeToken: "carried-conversation" });
+    snapshotCapture.captureSnapshot(original.rigId, "auto-pre-down");
+    db.prepare("UPDATE sessions SET status = 'exited'").run();
+    const claude = mockClaudeResume();
+    const orch = createOrchestrator({ claude, listProcesses: nativeLineage("claude-code", "carried-conversation") });
+    expect((await orch.launchSingleNode(original.rigId, "lead")).launched?.[0]?.status).toBe("resumed");
+    await new PeriodicSnapshotScheduler({ db, snapshotCapture, snapshotRepo }).tick();
+    const lead = original.data.nodes.find(node => node.logicalId === "lead")!;
+    const worker = original.data.nodes.find(node => node.logicalId === "worker")!;
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.data.periodicResumeSourcesByNode?.[worker.id]).toBeTruthy();
+    // The lead moves to a new conversation, and its fresh launch or handover takes its snapshot.
+    db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ? AND status = 'running'").run(lead.id);
+    const next = sessionRegistry.registerSession(lead.id, "r99-lead-next", kind === "fresh-launch" ? "fresh" : "handover");
+    sessionRegistry.updateResumeToken(next.id, "claude_id", "lead-new-conversation");
+    sessionRegistry.updateStatus(next.id, "running");
+    const taken = snapshotCapture.captureSnapshot(original.rigId, kind);
+    expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(taken.id);
+    if (when === "after the next periodic tick") {
+      await new PeriodicSnapshotScheduler({ db, snapshotCapture, snapshotRepo }).tick();
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.kind).toBe("auto-periodic");
+    }
+    const result = await orch.launchSingleNode(original.rigId, "worker");
+    expect(result.snapshotSelection?.mode).toBe("automatic");
+    expect(result.launched?.[0]?.status).toBe("resumed");
+    expect(vi.mocked(claude.resume).mock.calls.at(-1)?.slice(1, 3)).toEqual(["claude_id", "carried-conversation"]);
+  });
+
   it("a stopped Claude seat's switch prediction across a periodic capture matches what rig launch then does: the plain launch resumes by carry, a pinned one doesn't", async () => {
     const original = seedRigAndSnapshot({ nodes: [
       { logicalId: "lead", role: "lead", runtime: "claude-code" },
