@@ -1507,8 +1507,13 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
     });
 
     it("a daemon shutdown that begins after the lease, while the relaunch prepares, wins: it refuses with shutting_down before any effect", async () => {
-      const { rigId } = fallenKeepAliveDriver();
-      const before = allSessions();
+      const { rigId, fallen } = fallenKeepAliveDriver();
+      // The refusal below comes after the stale state was cleared, and puts it back with each session's own status. Every
+      // status write stamps last_seen_at (SQLite's datetime('now'), whole seconds), so that column alone moves. An old stamp
+      // makes that visible on every run, not only when the run crosses a second.
+      db.prepare("UPDATE sessions SET last_seen_at = '2000-01-01 00:00:00' WHERE id = ?").run(fallen.id);
+      const withoutLastSeen = () => (allSessions() as Array<Record<string, unknown>>).map(({ last_seen_at: _stamp, ...row }) => row);
+      const before = withoutLastSeen();
       const bindingsBefore = db.prepare("SELECT * FROM bindings ORDER BY node_id").all();
       // The gate under the lease and the read before the first effect still hold; shutdown has begun by the time the
       // prepared launch is about to dispatch, its stale state already cleared.
@@ -1520,7 +1525,7 @@ describe("RestoreOrchestrator.launchNodeSubset", () => {
       expect(result).toMatchObject({ ok: false, code: "shutting_down" });
       expect(tmux.createSession).not.toHaveBeenCalled();
       expect(adapter.launchHarness).not.toHaveBeenCalled();
-      expect(allSessions()).toEqual(before);
+      expect(withoutLastSeen()).toEqual(before);
       expect(db.prepare("SELECT * FROM bindings ORDER BY node_id").all()).toEqual(bindingsBefore);
     });
 
