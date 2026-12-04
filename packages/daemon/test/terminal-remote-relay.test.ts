@@ -12,6 +12,8 @@ import { hostReadThrough } from "../src/domain/hosts/read-through.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
 
 const TARGET_TOKEN = "target-terminal-token-not-a-secret";
+// A credential the transport carries as it is (a space, a tab, a Latin-1 byte), which the target's own check takes.
+const SPACED_TOKEN = "target token with spaces\tand a tab and é";
 const servers: ServerType[] = [];
 const listen = (app: Hono, inject: (s: ServerType) => void) => new Promise<number>((resolve) => {
   const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, (info) => resolve(info.port));
@@ -57,9 +59,10 @@ async function primaryDaemon(): Promise<number> {
   return listen(app, injectWebSocket as never);
 }
 
-let tokenTarget = 0, openTarget = 0, closedPort = 0;
+let tokenTarget = 0, openTarget = 0, closedPort = 0, spacedTarget = 0;
 beforeAll(async () => {
   tokenTarget = await targetMachine(TARGET_TOKEN);
+  spacedTarget = await targetMachine(SPACED_TOKEN);
   openTarget = await targetMachine(null);
   closedPort = await new Promise<number>((resolve) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as net.AddressInfo).port; s.close(() => resolve(p)); }); });
   primaryPort = await primaryDaemon();
@@ -113,6 +116,22 @@ describe("a seat's terminal on a registered machine", () => {
     expect(seen.every((s) => s.authorization === undefined)).toBe(true);
   });
 
+  it("sends a credential the transport carries (a space, a tab, a Latin-1 byte) as it is, and that machine's terminal opens", async () => {
+    vi.stubEnv("PAIR_BEARER", SPACED_TOKEN);
+    useRegistry([{ id: "pair", transport: "http", url: `http://127.0.0.1:${spacedTarget}`, bearer_env: "PAIR_BEARER" }]);
+    const got = await openTerminal("/api/terminal/s6?host=pair", [], (frames) => frames.length >= 1);
+    expect(got.frames).toEqual(["screen of s6"]);
+    expect(seen.filter((s) => s.authorization === `Bearer ${SPACED_TOKEN}`).length).toBe(2); // the check, then the upgrade
+  });
+
+  it("gives a wrong credential of that kind that machine's own rejection (4403), not a refusal here", async () => {
+    vi.stubEnv("PAIR_BEARER", "a wrong token\twith é");
+    useRegistry([{ id: "pair", transport: "http", url: `http://127.0.0.1:${spacedTarget}`, bearer_env: "PAIR_BEARER" }]);
+    const got = await openTerminal("/api/terminal/s7?host=pair");
+    expect({ code: got.code, reason: got.reason }).toEqual({ code: 4403, reason: "refused" });
+    expect(seen.length).toBe(1); // that machine's check answered; nothing was refused before it
+  });
+
   it.each([
     ["that machine rejects the credential presented (a different or wrong token)", "pair", 4403, "refused"],
     ["this daemon's credential for that machine is missing here", "nocred", 4401, "credential"],
@@ -154,6 +173,8 @@ describe("a seat's terminal on a registered machine", () => {
 
   it.each([
     ["a credential with a line break in it", { id: "pair", transport: "http" as const, url: "TARGET", bearer_env: "PAIR_BEARER" }, "tok-part-one\nsecret-part-two"],
+    ["a credential with another control character in it", { id: "pair", transport: "http" as const, url: "TARGET", bearer_env: "PAIR_BEARER" }, "tok-part-one\x01secret-part-two"],
+    ["a credential with a character above U+00FF in it", { id: "pair", transport: "http" as const, url: "TARGET", bearer_env: "PAIR_BEARER" }, "tok-part-one€secret-part-two"],
     ["a URL with a user name and password in it", { id: "pair", transport: "http" as const, url: "http://someone:url-secret-part@127.0.0.1:1" }, ""],
     ["a URL that isn't one", { id: "pair", transport: "http" as const, url: "not a url at all: url-secret-part" }, ""],
   ])("closes 4400 invalid-entry for %s, and no credential or URL bytes reach the log", async (_case, entry, credential) => {

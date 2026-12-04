@@ -41,8 +41,11 @@ export type RemoteTerminalReach =
 const fail = (why: RemoteTerminalWhy, detail: string, open?: { socketUrl: string; token?: string }): RemoteTerminalReach =>
   ({ ok: false, why, detail, ...(open ? { open } : {}) });
 
-/** A bearer goes in an Authorization header: visible ASCII only (no line breaks or control characters). */
-const usableHeaderToken = (token: string): boolean => /^[\x21-\x7e]+$/.test(token);
+/** A bearer goes in an Authorization header, and the transport itself (undici, under Node's fetch and WebSocket) refuses to
+ *  send a value holding any character outside tab, 0x20-0x7E and 0x80-0xFF: a line break, NUL or other control character, or
+ *  one above U+00FF. Only that is named here, so a credential the transport does send (a space, a tab, a Latin-1 byte) still
+ *  goes to that machine, whose own check decides. */
+const transportRefusesHeader = (token: string): boolean => /[^\t\x20-\x7e\x80-\xff]/.test(token);
 
 /** Whether this daemon can open `session`'s terminal on registered machine `hostId`, and where. The registry's credential is
  *  presented and that machine's own terminal check decides: its route is asked first with a plain GET (never an upgrade).
@@ -64,8 +67,8 @@ export async function remoteTerminalReach(hostId: string, session: string, deps:
     }
     const bearer = resolveBearer(host, { env: deps.env, readFile: deps.readFile });
     if (!bearer.ok) return fail("credential", `This daemon's credential for host '${hostId}' is missing or unreadable here.`);
-    if (bearer.token !== undefined && !usableHeaderToken(bearer.token)) {
-      return fail("invalid-entry", `This daemon's credential for host '${hostId}' can't be sent as a header value (it holds a line break or other control character).`);
+    if (bearer.token !== undefined && transportRefusesHeader(bearer.token)) {
+      return fail("invalid-entry", `This daemon's credential for host '${hostId}' can't be sent as a header value (it holds a line break, another control character, or a character above U+00FF).`);
     }
     const socket = new URL(route.href);
     socket.protocol = route.protocol === "https:" ? "wss:" : "ws:";
