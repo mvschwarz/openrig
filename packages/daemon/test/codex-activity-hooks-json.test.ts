@@ -205,38 +205,7 @@ describe("Codex activity hooks with a hooks.json keep the person's own state (#1
     try { run(sources); } finally { realpath.mockRestore(); }
   };
 
-  it("copies a disable only to aliases with no choice and keeps conflicting explicit choices", () => linkedSources(sources => {
-    const config = sources.slice(0, 2).map((source, index) =>
-      `[hooks.state."${source}:stop:0:0"]\nenabled = ${index === 0 ? "true" : "false"}\n`).join("\n");
-    const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: config, [HOOKS]: JSON.stringify({ hooks: {} }) });
-    adapter(m.fs).ensureCodexActivityHooks();
-    const after = state(m.store[CONFIG]!);
-    expect(sources.map(source => after[`${source}:stop:0:0`]?.enabled)).toEqual([true, false, false]);
-    for (const source of sources) {
-      const expected = computeCodexHookTrust("Stop", { keySource: source, command: `node "${RELAY}"`, timeoutSec: 5,
-        groupIndex: 0, statusMessage: "OpenRig activity" });
-      expect(after[expected.key]?.trusted_hash).toBe(expected.hash);
-      expect(after[`${source}:session_start:0:0`]?.enabled).toBeUndefined();
-    }
-  }));
-
-  it("moves every alias of a later person's state when OpenRig's JSON group is removed", () => linkedSources(sources => {
-    const later = { hooks: [{ type: "command", command: "echo later", timeout: 7 }] };
-    const config = sources.map((source, index) =>
-      `[hooks.state."${source}:stop:1:0"]\ntrusted_hash = "ours"\n\n`
-      + `[hooks.state."${source}:stop:2:0"]\ntrusted_hash = "person-${index}"\nenabled = ${index === 0 ? "true" : "false"}\n`).join("\n");
-    const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: config,
-      [HOOKS]: JSON.stringify({ hooks: { Stop: [USER_GROUP, ours(), later] } }) });
-    adapter(m.fs).removeCodexActivityHooks();
-    expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([USER_GROUP, later]);
-    const after = state(m.store[CONFIG]!);
-    sources.forEach((source, index) => {
-      expect(after[`${source}:stop:1:0`]).toEqual({ trusted_hash: `person-${index}`, enabled: index === 0 });
-      expect(after[`${source}:stop:2:0`]).toBeUndefined();
-    });
-  }));
-
-  it("keeps a disable recorded under another spelling of hooks.json across hooks off and on", () => linkedSources(sources => {
+  it("keeps a disable recorded under the resolved hooks.json path across hooks off and on", () => linkedSources(sources => {
     const later = { hooks: [{ type: "command", command: "echo later", timeout: 7 }] };
     const config = `[hooks.state."${sources[2]}:stop:1:0"]\ntrusted_hash = "ours"\nenabled = false\n`;
     const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: config,
@@ -250,7 +219,8 @@ describe("Codex activity hooks with a hooks.json keep the person's own state (#1
     a.ensureCodexActivityHooks();
     expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([USER_GROUP, later, ours()]);
     const on = state(m.store[CONFIG]!);
-    expect(sources.map(source => on[`${source}:stop:2:0`]?.enabled)).toEqual([false, false, false]);
+    // One key per hook: the disable comes back on the resolved path, and the other spellings get no key.
+    expect(sources.map(source => on[`${source}:stop:2:0`]?.enabled)).toEqual([undefined, undefined, false]);
   }));
 
   it("removing OpenRig's group keeps a later user hook's trust and disable with it (F2)", () => {
@@ -483,38 +453,23 @@ describe("Codex activity hooks with a hooks.json keep the person's own state (#1
     expect(m.store[CONFIG]).toBe(after);
   }));
 
-  it.each([false, true].flatMap(json => ['"""', "'''"].map(quote => ({ json, quote }))))(
-    "carries a disable to source aliases without changing a $quote note (JSON: $json)", ({ json, quote }) => {
-      const file = json ? HOOKS : CONFIG;
-      const basename = json ? "hooks.json" : "config.toml";
-      const resolved = `/storage/${basename}`;
-      const sources = [file, `/resolved/home/${basename}`, resolved];
-      const note = `note = ${quote}\nenabled = true\n[example_only]\nenabled = false\n${quote}\n`;
-      const config = `[hooks.state."${file}:stop:0:0"]\nenabled = false\n\n`
-        + sources.slice(1).map(source => `[hooks.state."${source}:stop:0:0"]\n${note}`).join("\n");
-      const realpath = vi.spyOn(nodeFs.realpathSync, "native").mockImplementation(path => {
-        if (path === HOME) return "/resolved/home";
-        if (path === file) return resolved;
-        throw new Error("fixture path not linked");
-      });
-      try {
-        const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: config,
-          ...(json ? { [HOOKS]: JSON.stringify({ hooks: {} }) } : {}) });
-        const a = adapter(m.fs);
-        a.ensureCodexActivityHooks();
-        const written = m.store[CONFIG]!;
-        for (const source of sources) {
-          expect(state(written)[`${source}:stop:0:0`]).toMatchObject({ enabled: false });
-        }
-        for (const source of sources.slice(1)) {
-          expect(state(written)[`${source}:stop:0:0`]?.note).toBe("enabled = true\n[example_only]\nenabled = false\n");
-        }
-        expect(written.split(note)).toHaveLength(3);
-        if (json) expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([ours()]);
-        a.ensureCodexActivityHooks();
-        expect(m.store[CONFIG]).toBe(written);
-      } finally { realpath.mockRestore(); }
-    });
+  it.each(['"""', "'''"])("carries an inline disable to the JSON key without changing a %s note there", (quote) => {
+    const first = mockCodexFs({ [RELAY]: "// relay" });
+    adapter(first.fs).ensureCodexActivityHooks();
+    const note = `note = ${quote}\nenabled = true\n[example_only]\nenabled = false\n${quote}\n`;
+    // The person turned OpenRig's inline Stop hook off, and the JSON key's table already holds a note with table-looking text.
+    const config = first.store[CONFIG]!.replace(`[hooks.state."${CONFIG}:stop:0:0"]\n`, `[hooks.state."${CONFIG}:stop:0:0"]\nenabled = false\n`)
+      + `\n[hooks.state."${HOOKS}:stop:0:0"]\n${note}`;
+    const m = mockCodexFs({ [RELAY]: "// relay", [CONFIG]: config, [HOOKS]: JSON.stringify({ hooks: {} }) });
+    const a = adapter(m.fs);
+    a.ensureCodexActivityHooks();
+    const written = m.store[CONFIG]!;
+    expect(state(written)[`${HOOKS}:stop:0:0`]).toMatchObject({ enabled: false, note: "enabled = true\n[example_only]\nenabled = false\n" });
+    expect(written).toContain(note);
+    expect(JSON.parse(m.store[HOOKS]!).hooks.Stop).toEqual([ours()]);
+    a.ensureCodexActivityHooks();
+    expect(m.store[CONFIG]).toBe(written);
+  });
 
   it("the same move finds trust tables Codex saved with literal-quoted keys (#2029)", () => {
     const later = { hooks: [{ type: "command", command: "echo later", timeout: 7 }] };

@@ -875,7 +875,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
     // clean config on EVERY path a fresh Codex process reads config (launch/adopt/reconcile)
     // — without a blanket native trust keystroke. If native identity/hash semantics
     // change, the remaining review is surfaced for a decision. Idempotent
-    // + non-clobbering; only touches our four hooks' source aliases. See applyCodexActivityHookTrust below.
+    // + non-clobbering; only touches our four hooks' keys. See applyCodexActivityHookTrust below.
     const remainingDisables = this.readParkedActivityHookDisables(configPath);
     const trusted = this.applyCodexActivityHookTrust(withHooks, configPath, relay, remainingDisables);
     if (trusted !== withHooks) {
@@ -929,7 +929,7 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
       for (const keySource of keySources) {
         const { key, hash } = computeCodexHookTrust(event, { keySource, command, timeoutSec: 5, groupIndex, statusMessage: OPENRIG_ACTIVITY_STATUS });
         config = upsertCodexHookTrust(config, key, hash);
-        // A disable can fill an absent choice, never replace an explicit enable at another spelling.
+        // A disable fills an absent choice and never replaces an explicit one.
         const carryDisable = disabled && state[key]?.enabled === undefined;
         if (carryDisable) config = upsertCodexHookDisabled(config, key);
         state[key] = { ...state[key], trusted_hash: hash, ...(carryDisable ? { enabled: false } : {}) };
@@ -954,8 +954,8 @@ export class CodexRuntimeAdapter implements RuntimeAdapter {
 
   /**
    * OPR.0.4.3.33 — compute + splice Codex's `[hooks.state."<key>"] trusted_hash` for our 4
-   * authored activity hooks into `content`. Keep the supplied, resolved-folder and resolved-file
-   * spellings compatible without choosing one native identity for every Codex release. The command
+   * authored activity hooks into `content`, keyed by the config file's resolved path (see
+   * codexHookSourcePaths). The command
    * string is the value Codex deserializes from our TOML literal `'node "<relay>"'` — i.e.
    * `node "<relay>"` WITHOUT the outer TOML quote delimiters. Retained inline handlers
    * may have a status message even when Codex has moved them outside the managed block.
@@ -2996,11 +2996,9 @@ function tomlSections(text: string, current?: string): TomlSection[] {
 }
 
 function codexHookSourcePaths(file: string): string[] {
-  // Only our existing activity hooks get compatibility aliases; no person's hook or plugin is approved here.
-  const sources = new Set([file]);
-  try { sources.add(nodePath.join(fs.realpathSync.native(nodePath.dirname(file)), nodePath.basename(file))); } catch { /* folder may not exist yet */ }
-  try { sources.add(fs.realpathSync.native(file)); } catch { /* file may not exist yet */ }
-  return [...sources];
+  // One key per hook: the file's resolved path, or its plain path when it isn't on the real filesystem.
+  // Codex versions may spell a linked file or folder differently; such a hook can need review again.
+  try { return [fs.realpathSync.native(file)]; } catch { return [file]; }
 }
 
 /** A hooks.json document as Codex reads it: `hooks` maps each event to matcher groups, each with a `hooks` list. */
