@@ -81,12 +81,17 @@ describe("native session history", () => {
     expect(older!.launches).toEqual([expect.objectContaining({ kind: "launch", sessionId: a })]);
   });
 
-  it("joins a Claude rotation that recorded where it came from, and keeps a native id that comes back later as a new entry", () => {
+  it("keeps one entry per native conversation: a rotation joins it, and so does a resume that comes back after another session", () => {
     const a = start("node-1", { token: "conv-a", status: "superseded" });
-    start("node-1", { token: "conv-a2", rotatedFrom: "conv-a", status: "superseded" });
+    const rotated = start("node-1", { token: "conv-a2", rotatedFrom: "conv-a", status: "superseded" });
     const b = start("node-1", { token: "conv-b", status: "superseded" });
     const again = start("node-1", { token: "conv-a2", status: "running" });
-    expect(page().sessions.map((e) => e.id)).toEqual([again, b, a]);
+    const [current, earlier] = page().sessions;
+    // The conversation started into most recently comes first; it's current, and its every start is listed.
+    expect([current!.id, earlier!.id]).toEqual([a, b]);
+    expect(current).toMatchObject({ current: true, endedAt: null, startedAt: "2026-12-04 10:00:00" });
+    expect(current!.launches.map((l) => l.kind === "launch" && l.sessionId)).toEqual([a, rotated, again]);
+    expect(earlier).toMatchObject({ current: false });
   });
 
   it("stamps ended_at once when a row is superseded or exited, by any writer, and not when it's only detached", () => {

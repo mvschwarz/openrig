@@ -64,14 +64,19 @@ export function runtimeOfRow(resumeType: string | null, agentApp: string | null)
   return agentApp;
 }
 
-/** A page of a seat's native sessions, newest first, by its node identity (never by name). `cursor` is the id of the last
- *  entry of the previous page. Null when the cursor isn't one of this node's entries. */
+/** A page of a seat's native sessions, by its node identity (never by name): one entry per native conversation, the one
+ *  started into most recently first. `cursor` is the id of the last entry of the previous page. Null when the cursor isn't
+ *  one of this node's entries. */
 export function nativeSessionsForNode(db: Database.Database, nodeId: string,
   opts: { limit?: number; cursor?: string; env?: NodeJS.ProcessEnv; homedir?: string } = {}): NativeSessionsPage | null {
   const rows = db.prepare(`SELECT ${ROW_COLUMNS} FROM sessions WHERE node_id = ? ORDER BY created_at, rowid`).all(nodeId) as Row[];
   const groups = foldNativeSessions(rows);
   const restarts = restartsInPlace(db, nodeId, rows, groups);
-  const newest = groups.map((g, i) => ({ g, i })).reverse();
+  // Rows are in start order, so a group's last row is its latest start; the newest row overall is the seat's current one.
+  const order = new Map(rows.map((r, i) => [r.id, i]));
+  const latestStart = (g: { rows: Row[] }) => order.get(g.rows[g.rows.length - 1]!.id)!;
+  const newest = groups.map((g, i) => ({ g, i })).sort((a, b) => latestStart(b.g) - latestStart(a.g));
+  const newestRow = rows[rows.length - 1];
   let from = 0;
   if (opts.cursor !== undefined) {
     const at = newest.findIndex(({ g }) => g.rows[0]!.id === opts.cursor);
@@ -91,7 +96,7 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
       ...(restarts.get(i) ?? []),
     ].sort((a, b) => launchAt(a).localeCompare(launchAt(b)));
     return {
-      id: first.id, startedAt: first.created_at, endedAt: live ? null : last.ended_at ?? null, current: live && i === groups.length - 1,
+      id: first.id, startedAt: first.created_at, endedAt: live ? null : last.ended_at ?? null, current: live && last.id === newestRow?.id,
       runtime, continuity: first.continuity ?? null, recap: first.recap ?? "unknown", launches,
       readable: readableRecord(db, nodeId, runtime, last.resume_token, env, home),
     };
@@ -99,19 +104,17 @@ export function nativeSessionsForNode(db: Database.Database, nodeId: string,
   return { sessions, nextCursor: from + limit < newest.length && page.length ? page[page.length - 1]!.g.rows[0]!.id : null };
 }
 
-/** Rows in start order, folded: consecutive rows of the same runtime whose recorded native id is the same (a resume), or
- *  that recorded a rotation from it, are one native session. A row with no native id is never merged, and the same id
- *  coming back after another session started is a new one. */
-function foldNativeSessions(rows: Row[]): Array<{ rows: Row[]; keys: Set<string> }> {
-  const groups: Array<{ rows: Row[]; keys: Set<string> }> = [];
+/** Rows in start order, folded into one group per native conversation: rows of the same runtime whose recorded native id
+ *  is the same (a resume, even one that came back after another session), or that recorded a rotation from it. A row with
+ *  no native id is never merged. Each group keeps its rows in start order. */
+function foldNativeSessions(rows: Row[]): Array<{ rows: Row[]; keys: Set<string>; runtime: string | null }> {
+  const groups: Array<{ rows: Row[]; keys: Set<string>; runtime: string | null }> = [];
   for (const row of rows) {
-    const prev = groups[groups.length - 1];
-    const prevLast = prev?.rows[prev.rows.length - 1];
-    const joins = prev && prevLast && row.resume_token !== null
-      && runtimeOfRow(row.resume_type, row.agent_app) === runtimeOfRow(prevLast.resume_type, prevLast.agent_app)
-      && (prev.keys.has(row.resume_token) || (row.resume_rotated_from !== null && prev.keys.has(row.resume_rotated_from)));
-    if (joins) { prev.rows.push(row); prev.keys.add(row.resume_token!); }
-    else groups.push({ rows: [row], keys: new Set(row.resume_token !== null ? [row.resume_token] : []) });
+    const runtime = runtimeOfRow(row.resume_type, row.agent_app);
+    const group = row.resume_token === null ? undefined : groups.find((g) => g.runtime === runtime
+      && (g.keys.has(row.resume_token!) || (row.resume_rotated_from !== null && g.keys.has(row.resume_rotated_from))));
+    if (group) { group.rows.push(row); group.keys.add(row.resume_token!); }
+    else groups.push({ rows: [row], keys: new Set(row.resume_token !== null ? [row.resume_token] : []), runtime });
   }
   return groups;
 }
