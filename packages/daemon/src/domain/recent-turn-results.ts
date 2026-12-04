@@ -2,6 +2,8 @@ import type Database from "better-sqlite3";
 import { hasPiUsageEntriesTable } from "./pi-usage-entries-store.js";
 import type { TurnMarker } from "../adapters/pi-turn-results.js";
 import type { SessionRegistry } from "./session-registry.js";
+import { resolveEscalationOwnerOfNode } from "./escalation-owner.js";
+import { noticeReasonForOutcome, type NoticeReason } from "./turn-failure-notice.js";
 
 const LIMIT = 32;
 type Source = "pi-rpc" | "omp-rpc" | "omp-extension" | "pi-usage";
@@ -48,7 +50,8 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
     if (outcome === "failed" && episode === sequence) {
       // Commit the notice obligation with the first failure. Success and history
       // pruning can change the projection, but must not cancel an unwritten notice.
-      db.prepare(`INSERT INTO seat_turn_failure_notices_pending VALUES (?, ?, ?, ?)`).run(nodeId, generation, sequence, at);
+      db.prepare(`INSERT OR IGNORE INTO seat_turn_failure_notices_pending (node_id, generation, sequence, observed_at)
+        VALUES (?, ?, ?, ?)`).run(nodeId, generation, sequence, at);
     }
   })();
 }
@@ -104,13 +107,49 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
     counts,
     history: { sampled: attempts.length, limit: LIMIT, oldestAt: attempts.at(-1)?.at ?? null },
     attempts,
+    failureNotices: readFailureNotices(db, nodeId),
   };
 }
 
+/** The projection `rig ps` and `rig health` render for one seat. */
 export type RecentTurnResults = ReturnType<typeof readTurnResults>;
 
-export function turnResultsForHealth(registry: SessionRegistry, scope: { type?: string; id?: string; limit: number }) {
+type NoticeRow = { readonly error: string | null };
+
+function readFailureNotices(db: Database.Database, nodeId: string): { owed: number; reasons: NoticeReason[] } {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_failure_notices_pending'").get()) {
+    return { owed: 0, reasons: [] };
+  }
+  const hasError = (db.prepare("PRAGMA table_info(seat_turn_failure_notices_pending)").all() as Array<{ name: string }>)
+    .some(column => column.name === "delivery_error");
+  const rows = db.prepare(`SELECT ${hasError ? "delivery_error" : "NULL"} AS error
+    FROM seat_turn_failure_notices_pending WHERE node_id = ?`).all(nodeId) as NoticeRow[];
+  const reasons = new Set<NoticeReason>();
+  for (const row of rows) if (row.error) reasons.add(row.error as NoticeReason);
+  if (rows.some(row => !row.error)) reasons.add(pendingNoticeReason(db, nodeId));
+  return { owed: rows.length, reasons: [...reasons] };
+}
+
+function pendingNoticeReason(db: Database.Database, nodeId: string): NoticeReason {
+  try {
+    const seat = db.prepare("SELECT session_name AS sessionName FROM sessions WHERE node_id = ? ORDER BY id DESC LIMIT 1")
+      .get(nodeId) as { sessionName: string } | undefined;
+    if (!seat) return "no escalation owner";
+    const route = resolveEscalationOwnerOfNode(db, nodeId, seat.sessionName);
+    if (route.owner && route.owner !== seat.sessionName && (route.outcome === "parent" || route.outcome === "routed")) {
+      return "delivery pending";
+    }
+    return noticeReasonForOutcome(route, seat.sessionName);
+  } catch {
+    // A minimal store without the topology tables cannot say why; keep the count honest.
+    return "delivery pending";
+  }
+}
+
+// A "mission"/"slice" scope has no seat list here; the route only asks for instance, rig and seat.
+export function turnResultSeats(registry: SessionRegistry, scope: { type?: string; id?: string; home?: string; limit: number }) {
   const { db } = registry;
+  if (scope.type === "instance" && scope.id !== undefined && scope.id !== (scope.home ?? null)) return [];
   const rows = db.prepare(`SELECT n.id AS nodeId, n.runtime, n.logical_id AS logicalId, r.name AS rigName,
       s.session_name AS sessionName FROM nodes n JOIN rigs r ON r.id = n.rig_id
       LEFT JOIN sessions s ON s.id = (SELECT id FROM sessions WHERE node_id = n.id ORDER BY id DESC LIMIT 1)
@@ -120,9 +159,13 @@ export function turnResultsForHealth(registry: SessionRegistry, scope: { type?: 
       ORDER BY r.name, n.logical_id, n.id LIMIT ?`);
   const seatId = scope.type === "seat" ? scope.id ?? null : null;
   const rigId = scope.type === "rig" ? scope.id ?? null : null;
-  const seats = rows.all(seatId, seatId, rigId, rigId, scope.limit + 1) as Array<{
+  return rows.all(seatId, seatId, rigId, rigId, scope.limit + 1) as Array<{
     nodeId: string; runtime: string | null; logicalId: string; rigName: string; sessionName: string | null;
   }>;
+}
+
+export function turnResultsForHealth(registry: SessionRegistry, scope: { type?: string; id?: string; home?: string; limit: number }) {
+  const seats = turnResultSeats(registry, scope);
   return { limit: scope.limit, truncated: seats.length > scope.limit,
     seats: seats.slice(0, scope.limit).map(seat => ({ ...seat, turnResults: currentTurnResults(registry, seat) })) };
 }

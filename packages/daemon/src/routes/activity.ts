@@ -1,6 +1,6 @@
 import { reportNativeContinuation } from "../domain/native-continuation-notice.js";
 import { parseTurnResult, recordTurnResult } from "../domain/recent-turn-results.js";
-import { deliverPendingTurnFailureNotices } from "../domain/turn-failure-notice.js";
+import { reconcilePendingTurnFailureNotices } from "../domain/turn-failure-notice.js";
 import { recordPiCompactions } from "../domain/compaction-observations.js";
 import type { RunnerReceipt } from "../domain/outbox-handler.js";
 import { RunnerChannel, RunnerChannelError } from "../domain/runner-channel.js";
@@ -418,6 +418,17 @@ activityRoutes.post("/pi-usage", async (c) => {
   recordPiCompactions(req.db, { nodeId: req.seat.nodeId, piSessionId: req.piSessionId,
     compactions: valid.filter((fact) => fact.kind === "compaction" && fact.origin === "own")
       .map((fact) => ({ entryId: fact.entryId, entryTimestamp: fact.entryTimestamp, tokensBefore: fact.tokensBefore ?? null, completed: fact.completed ?? null })) }, new Date().toISOString());
+  // Usage-only failures have no live turn report to carry their notice; the same health/report
+  // reconciliation that serves live reports writes them here too.
+  const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
+  if (queue) {
+    try {
+      await reconcilePendingTurnFailureNotices(queue, req.seat);
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      console.warn(`[turn-results] could not record failure notice for ${req.seat.nodeId}`);
+    }
+  }
   return c.json({ ok: true, ...result, rejected: facts.length - valid.length,
     // Only for a runner that looks up charges; otherwise the reply is unchanged.
     ...(req.body.wantCharged === true ? { charged: store.chargedEntryIds(req.piSessionId, valid.map((fact) => fact.entryId)) } : {}) });
@@ -911,7 +922,7 @@ function isPiRpcHarness(db: import("better-sqlite3").Database, sessionId: string
     const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
     if (queue) {
       try {
-        await deliverPendingTurnFailureNotices(queue, seat);
+        await reconcilePendingTurnFailureNotices(queue, seat);
       } catch (error) {
         if (!(error instanceof Error)) throw error;
         console.warn(`[turn-results] could not record failure notice for ${seat.nodeId}`);
