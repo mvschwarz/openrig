@@ -1642,7 +1642,11 @@ export class RunnerCore {
       while (this.pendingTurnResults[0]) {
         const report = this.pendingTurnResults[0];
         const ack = await Promise.resolve(this.io.postActivity(report)).catch(() => null);
-        if (ack?.ok !== true) return;
+        if (ack?.ok !== true) {
+          const refusal = ack?.turnResultRefusal;
+          if (!refusal || typeof refusal !== "object" || !("status" in refusal) || !("code" in refusal)) return;
+          this.diag(`[${this.runtime}-runner] turn-result report refused (${refusal.status}, ${refusal.code}); dropping sequence ${report.sequence}`);
+        }
         this.pendingTurnResults.shift();
       }
     } finally {
@@ -3299,7 +3303,13 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       body: JSON.stringify(payload),
       signal: controller.signal,
     })
-      .then(async (response) => response.ok ? await response.json() as Record<string, unknown> : null)
+      .then(async (response) => {
+        if (response.ok) return await response.json() as Record<string, unknown>;
+        if (payload.eventFamily !== "turn_result" || response.status < 400 || response.status >= 500) return null;
+        const reply: unknown = await response.json();
+        return reply && typeof reply === "object" && "code" in reply && typeof reply.code === "string"
+          ? { turnResultRefusal: { status: response.status, code: reply.code } } : null;
+      })
       .catch(() => null)
       .finally(() => clearTimeout(timeout));
   });

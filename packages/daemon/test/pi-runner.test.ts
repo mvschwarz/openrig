@@ -82,13 +82,14 @@ describe("inOrder", () => {
   });
 });
 
-it("retries an unacknowledged turn result before sending a later success", async () => {
+it.each([null, { turnResultRefusal: { status: 409, code: "turn_result_unattributed" } }])(
+  "makes progress after a lost reply or a coded refusal (%j)", async (firstReply) => {
   const f = fakeIo();
   const reports: Record<string, unknown>[] = [];
   f.io.postActivity = async (payload) => {
     if (payload.eventFamily !== "turn_result") return { ok: true };
     reports.push(payload);
-    return reports.length === 1 ? null : { ok: true };
+    return reports.length === 1 ? firstReply : { ok: true };
   };
   const core = new RunnerCore(f.io, { sessionName: SESSION, generation: "generation-one" });
   const endTurn = (stopReason: string) => {
@@ -103,7 +104,7 @@ it("retries an unacknowledged turn result before sending a later success", async
   await new Promise<void>(resolve => setImmediate(resolve));
 
   const original = expect.objectContaining({ sequence: 1, turnMarker: "error", occurredAt: "2026-07-06T10:00:00Z" });
-  expect(reports).toEqual([original, original, expect.objectContaining({ sequence: 2, turnMarker: "stop" })]);
+  expect(reports).toEqual([original, ...(firstReply === null ? [original] : []), expect.objectContaining({ sequence: 2, turnMarker: "stop" })]);
 });
 
 describe("Pi extension UI requests", () => {
