@@ -5,13 +5,13 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import Database from "better-sqlite3";
 import { Hono } from "hono";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { migrate } from "../src/db/migrate.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
-import { NetworkBindingStore } from "../src/domain/network/network-bindings.js";
+import { NetworkBindingStore, networkCredentialFile } from "../src/domain/network/network-bindings.js";
 import { answeredNetwork, networkInstallationKeyFile, type AccountFetch } from "../src/domain/network/network-installations.js";
 import { networkRoutes } from "../src/routes/network.js";
 
@@ -436,8 +436,9 @@ it("a delivered same-code retry is refused without disturbing that network", asy
 });
 
 /** Two account sites whose networks read alike: the same handle and label (each site mints its own handles, so nothing
- *  stops that), and in one case the same network id too. Each site keeps one installation per network and machine. */
-function twoSites(networkIds: readonly [string, string]) {
+ *  stops that), and in one case the same network id too. Each site keeps one installation per network and machine. The ids
+ *  are read at each answer, so a test can set site B's to text it learns later (an enrollment id here, say). */
+function twoSites(networkIds: [string, string]) {
   const sites = ["https://a.example/", "https://b.example/"];
   const installs = new Map<string, { site: string; names: string[]; ended: boolean }>();
   let n = 0;
@@ -468,14 +469,20 @@ function twoSites(networkIds: readonly [string, string]) {
 }
 
 it.each([
-  ["distinct network ids", ["net-a", "net-b"]],
-  ["the same network id too", ["net-x", "net-x"]],
-] as const)("two sites whose networks share a handle and label (%s): each printed choice is usable and reaches only its own enrollment", async (_, ids) => {
-  const sites = twoSites(ids);
+  ["distinct network ids", (): [string, string] => ["net-a", "net-b"], false],
+  ["the same network id too", (): [string, string] => ["net-x", "net-x"], false],
+  // Another site's network id is any text: here it's the first enrollment's own id here, so that id names two rows unless an
+  // id here is taken first.
+  ["site B's network id is site A's enrollment id here", (): [string, string] => ["net-a", "set after A enrolls"], true],
+] as const)("two sites whose networks share a handle and label (%s): each printed choice is usable and reaches only its own enrollment", async (_, ids, bIsA) => {
+  const networkIds = ids();
+  const sites = twoSites(networkIds);
   rebuild(sites.fetch);
   const a = await post("/installations", { code: "code-0", site: "https://a.example" });
+  if (bIsA) networkIds[1] = a.data.id;
   const b = await post("/installations", { code: "code-1", site: "https://b.example" });
   expect([a.status, b.status]).toEqual([201, 201]);
+  if (bIsA) expect(b.data.network.id).toBe(a.data.id);
   seat("dev@lab");
   const unnamed = await connect("dev@lab", "dev");
   expect(unnamed).toMatchObject({ status: 409, data: { error: "network_selection_needed" } });
@@ -509,4 +516,96 @@ it("a bare replacement with its own undelivered retry code keeps the renewed ins
   expect(account.live("netalpha", "host-a")?.ended).toBe(false);
   seat("a@lab");
   expect((await connect("a@lab", "a")).status).toBe(201);
+});
+
+it("an unenroll whose binding credential can't be removed after the account confirms still ends the enrollment, and the sweep removes it later", async () => {
+  await enroll("a.1");
+  seat("a@lab");
+  const ab = await connect("a@lab", "a");
+  // A name the credential cleanup must remove but can't (a directory, so removing it as a file fails, for root too).
+  const stuck = join(dirname(networkCredentialFile(home, ab.data.id)), "credential-99.json");
+  mkdirSync(stuck, { recursive: true });
+  const out = await unenroll("hhalpha");
+  expect(out).toMatchObject({ status: 200, data: { account: "confirmed", endedAt: expect.any(String) } });
+  expect(out.data.problems.join(" ")).toContain(ab.data.id);
+  expect((await status()).installations).toEqual([]);
+  expect((await status()).bindings.find((b) => b.id === ab.data.id)).toMatchObject({ state: "disconnected", accountRemoval: "confirmed" });
+  rmSync(stuck, { recursive: true });
+  expect(new NetworkBindingStore(db, home).sweepCredentials().removed).toContain(ab.data.id);
+  expect(existsSync(dirname(networkCredentialFile(home, ab.data.id)))).toBe(false);
+});
+
+it("a name-only connect goes back through the seat's latest connection, whatever later cleanup or contact touched", async () => {
+  await enroll("a.1");
+  await enroll("b.1");
+  seat("dev@lab");
+  const viaAlpha = await connect("dev@lab", "dev", "hhalpha");
+  expect((await post(`/bindings/${viaAlpha.data.id}/disconnect`, {})).status).toBe(200);
+  const viaBeta = await connect("dev@lab", "dev2", "hhbeta");
+  expect((await post(`/bindings/${viaBeta.data.id}/disconnect`, {})).status).toBe(200);
+  // The older binding is touched later, as a late account confirmation or a contact record does.
+  db.prepare("UPDATE network_bindings SET updated_at = ? WHERE id = ?").run("2999-01-01T00:00:00.000Z", viaAlpha.data.id);
+  expect(await connect("dev@lab", "dev3")).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhbeta/mcp" } });
+});
+
+it("a replacement whose earlier key can't be read still completes: the account's end is unconfirmed and the rest of the cleanup runs", async () => {
+  const alpha = await enroll("a.1");
+  seat("a@lab");
+  const ab = await connect("a@lab", "a");
+  // Readable by others, so the key reader refuses it once the replacement has moved it aside.
+  chmodSync(networkInstallationKeyFile(home, alpha.data.id), 0o644);
+  [...account.installs.values()].find((i) => i.network === "netalpha")!.ended = true;
+  const replaced = await enroll("a.2", { replace: "hhalpha" });
+  expect(replaced).toMatchObject({ status: 201, data: { network: { handle: "hhalpha" },
+    replaced: { oldAccount: "unconfirmed", endedBindings: [{ id: ab.data.id }] } } });
+  expect(replaced.data.replaced.problems.join(" ")).toContain("couldn't confirm it ended the old installation");
+  expect(existsSync(`${networkInstallationKeyFile(home, alpha.data.id)}.prev`)).toBe(false);
+  expect((await status()).bindings.find((b) => b.id === ab.data.id)!.state).toBe("disconnected");
+  seat("a2@lab");
+  expect((await connect("a2@lab", "a2")).status).toBe(201);
+});
+
+it("a connect queued behind an unenroll sends nothing with the ended enrollment and is answered as a connect made after it", async () => {
+  await enroll("a.1");
+  await enroll("b.1");
+  seat("x@lab"); seat("y@lab");
+  // x connected through Alpha before, so its name-only connect waits on Alpha's turn.
+  const earlier = await connect("x@lab", "x", "hhalpha");
+  expect((await post(`/bindings/${earlier.data.id}/disconnect`, {})).status).toBe(200);
+  const started = gate(), finish = gate();
+  const original = account.fetch;
+  rebuild(async (url, init) => {
+    if (new URL(url).pathname.endsWith("/unenroll")) { started.release(); await finish.promise; }
+    return original(url, init);
+  });
+  const ending = unenroll("hhalpha");
+  await started.promise;
+  const nameOnly = connect("x@lab", "x2");
+  const named = connect("y@lab", "y", "hhalpha");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  finish.release();
+
+  expect((await ending).status).toBe(200);
+  // With Alpha gone, x has no earlier connection left and Beta is the one enrollment: it connects there.
+  expect(await nameOnly).toMatchObject({ status: 201, data: { hubUrl: "https://account.example/n/hhbeta/mcp" } });
+  // Naming Alpha is answered as it would be after the unenroll: no enrollment by that name, and the others listed.
+  const refused = await named;
+  expect(refused).toMatchObject({ status: 404, data: { error: "network_not_found" } });
+  expect(refused.data.message).toContain("Beta (hhbeta): hhbeta");
+  const alphaInstall = [...account.installs.values()].find((i) => i.network === "netalpha")!;
+  expect([...alphaInstall.names.keys()].filter((n) => n !== "x")).toEqual([]);
+});
+
+it("an unenroll stopped before it ends the enrollment keeps the installation key, so running it again completes it", async () => {
+  const alpha = await enroll("a.1");
+  // The stop: the write that ends the enrollment fails.
+  db.exec("CREATE TEMP TRIGGER stop_unenroll BEFORE UPDATE OF ended_at ON network_installations BEGIN SELECT RAISE(ABORT, 'stopped here'); END");
+  // The stop isn't one of the store's own errors, so its answer is the server's plain 500: only its status is read.
+  const stopped = await app.request("/api/network/installations/hhalpha/unenroll", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  expect(stopped.status).toBe(500);
+  expect(existsSync(networkInstallationKeyFile(home, alpha.data.id))).toBe(true);
+  expect((await status()).installations.map((i) => i.id)).toEqual([alpha.data.id]);
+  db.exec("DROP TRIGGER stop_unenroll");
+  expect(await unenroll("hhalpha")).toMatchObject({ status: 200, data: { account: "confirmed", endedAt: expect.any(String) } });
+  expect(existsSync(dirname(networkInstallationKeyFile(home, alpha.data.id)))).toBe(false);
 });

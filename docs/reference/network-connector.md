@@ -112,8 +112,9 @@ rig network unenroll <network>
 `unenroll` ends one enrollment and leaves the others as they are.
 - Its connected seats disconnect here first. Then the daemon asks the account to end the installation, which drops
   every name listed under it.
-- The local half always completes: the bindings' credentials and the installation key are removed, and the enrollment
-  ends here.
+- The local half always completes: the enrollment ends here, and the bindings' credentials and the installation key
+  are removed. A file that can't be removed is named in the answer, and the daemon's credential sweep tries it again
+  when the connector starts and on its regular removal pass.
 - `unenroll` says whether the account confirmed the end. If it couldn't (no answer, a lost key, or an account that
   doesn't offer this yet), remove the installation on the account page. `rig network status` marks each ended
   binding with the same remedy.

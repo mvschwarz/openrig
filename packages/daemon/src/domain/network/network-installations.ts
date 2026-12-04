@@ -99,12 +99,18 @@ class AlreadyEnrolled extends NetworkBindingError {
   constructor(message: string, readonly network: EnrolledNetwork | null) { super("already_enrolled", message, 409); }
 }
 
-/** What to type to name an enrollment among some: its handle when that names only it there (by select()'s own match),
- *  else its id here, which always does. Handles are unique per site, so two sites' networks can share one. */
+/** The enrollments a ref names exactly: the one whose id here it is, else those whose network id or handle it is. An id
+ *  here is unique, while another site's network id or handle can be any text, this id included, so the id is checked first. */
+const named = (ref: string, among: NetworkInstallation[]): NetworkInstallation[] => {
+  const own = among.find((i) => i.id === ref);
+  return own ? [own] : among.filter((i) => i.network?.id === ref || i.network?.handle === ref);
+};
+/** What to type to name an enrollment among some: its handle when that names only it there, else its id here, which always
+ *  does. Each site makes its own handles, so two sites' networks can share one. */
 const selector = (i: NetworkInstallation, among: NetworkInstallation[]): string => {
   const handle = i.network?.handle;
-  const names = (ref: string) => among.filter((j) => j.id === ref || j.network?.id === ref || j.network?.handle === ref).length;
-  return handle && names(handle) === 1 ? handle : i.id;
+  const hits = handle ? named(handle, among) : [];
+  return handle && hits.length === 1 && hits[0] === i ? handle : i.id;
 };
 /** Each enrollment and what to type for it. Two that would read alike also say their site. */
 const choices = (among: NetworkInstallation[]): string => among.map((i) => {
@@ -286,10 +292,11 @@ export class NetworkInstallationStore {
     return new NetworkBindingError("already_enrolled", `The account says this OpenRig is already connected to ${which}, but no enrollment here holds it. If you removed it on this machine, remove it on the account page too, then enroll with a new code.${atSite.length ? ` Enrolled here at ${site}: ${choices(atSite)}.` : ""}`, 409);
   }
 
-  /** The one enrollment a ref names among some: its id here, its network's id or handle, or a label exactly one has. */
+  /** The one enrollment a ref names among some: its id here, else its network's id or handle (named()), or a label exactly
+   *  one has. */
   private select(raw: unknown, among: NetworkInstallation[], how: string): NetworkInstallation {
     const ref = typeof raw === "string" ? raw.trim() : "";
-    const exact = among.filter((i) => i.id === ref || i.network?.id === ref || i.network?.handle === ref);
+    const exact = named(ref, among);
     if (exact.length === 1) return exact[0]!;
     const labeled = among.filter((i) => i.network?.label === ref);
     if (exact.length === 0 && labeled.length === 1) return labeled[0]!;
@@ -394,7 +401,13 @@ export class NetworkInstallationStore {
     const problems: string[] = [];
     let oldAccount: "confirmed" | "unconfirmed" | undefined;
     if (hadKey) {
-      const ended = await this.endAtAccount(old.site, readPrivateToken(kept, () => `The earlier key isn't at ${kept}.`), instance, until).catch((error: Error) => error.message);
+      // The replacement has committed: an earlier key that can't be read leaves the account's end unconfirmed, as unenroll does.
+      let ended: string | null;
+      try {
+        ended = await this.endAtAccount(old.site, readPrivateToken(kept, () => `The earlier key isn't at ${kept}.`), instance, until);
+      } catch (error) {
+        ended = (error as Error).message;
+      }
       oldAccount = ended === null ? "confirmed" : "unconfirmed";
       if (ended === null) {
         for (const binding of bindings.list()) {
@@ -442,8 +455,8 @@ export class NetworkInstallationStore {
     if (all.length === 1) return all[0]!;
     const seat = bindings.freeSeat(session);
     const enrolled = new Set(all.map((i) => i.id));
-    const earlier = bindings.list().filter((b) => b.nodeId === seat.nodeId && b.installationId && enrolled.has(b.installationId))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    // The seat's latest connection: bindings list in the order they were made, which contact and cleanup never change.
+    const earlier = bindings.list().filter((b) => b.nodeId === seat.nodeId && b.installationId && enrolled.has(b.installationId)).at(-1);
     if (earlier) return all.find((i) => i.id === earlier.installationId)!;
     return this.selectionNeeded(all, "--network <network>", `This OpenRig is enrolled in ${all.length} networks, and ${seat.session} hasn't connected through any of them.`);
   }
@@ -457,10 +470,12 @@ export class NetworkInstallationStore {
     const name = typeof input.name === "string" ? input.name.trim() : "";
     if (!NAME.test(name)) throw new NetworkBindingError("invalid_name", `'${name}' isn't a participant name: lowercase letters, digits and inner dashes, up to 32.`);
     const until = this.deadline();
-    return inListTurn(installation.id, async () => {
+    const made = await inListTurn(installation.id, async () => {
       // In this installation's turn: checked again, with the enrollment as it is now (a replace may have run while this
       // waited), and every list sent reads the names to keep afresh.
       const current = this.get(installation.id);
+      // Unenrolled while this waited: nothing is sent with its key, and the connect is answered as one made after it.
+      if (current.endedAt) return null;
       const connecting = { ...bindings.freeSeat(input.session), name };
       if (this.listedNames(bindings, current).includes(name)) throw new NetworkBindingError("participant_already_connected", `${name} is already connected here.`, 409);
       const others = () => this.listedNames(bindings, current).filter((n) => n !== name);
@@ -489,6 +504,8 @@ export class NetworkInstallationStore {
         throw new NetworkBindingError("binding_write_failed", `The binding couldn't be saved here (${(error as Error).message.slice(0, 200)}).${unconfirmed}`, 500);
       }
     });
+    // Chosen again from the enrollments as they are now: another one, the choices, or no enrollment by that name.
+    return made ?? this.connect(bindings, input);
   }
 
   /** After a binding made through the account ended here, the account stops listing its name, which revokes it there.
@@ -558,13 +575,15 @@ export class NetworkInstallationStore {
       for (const binding of ending) {
         try { bindings.disconnect(binding.id, UNENROLLED_REASON); } catch (error) { problems.push((error as Error).message); }
       }
+      // Ended before its key goes: a stop between the two leaves an ended enrollment, whose key the credential sweep removes,
+      // never an active one without its key. The account's answer is recorded with it.
+      this.db.prepare("UPDATE network_installations SET ended_at = ?, account_unenroll = ? WHERE id = ?")
+        .run((this.opts.now?.() ?? new Date()).toISOString(), account, current.id);
       try {
         rmSync(dirname(file), { recursive: true, force: true });
       } catch (error) {
-        problems.push(`The installation key at ${file} couldn't be removed (${(error as Error).message.slice(0, 200)}); it's no longer used: remove its folder by hand.`);
+        problems.push(`The installation key at ${file} couldn't be removed (${(error as Error).message.slice(0, 200)}); it's no longer used, and the credential sweep tries again later.`);
       }
-      this.db.prepare("UPDATE network_installations SET ended_at = ?, account_unenroll = ? WHERE id = ?")
-        .run((this.opts.now?.() ?? new Date()).toISOString(), account, current.id);
       return { ...this.get(current.id), endedBindings: ending.map((b) => ({ id: b.id, localSession: b.localSession, participantName: b.participantName })),
         account, ...(accountProblem !== null ? { accountProblem } : {}), ...(problems.length ? { problems } : {}) };
     });

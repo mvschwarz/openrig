@@ -323,7 +323,9 @@ export class NetworkBindingStore {
       this.db.prepare("UPDATE network_bindings SET account_removed_at = ?, updated_at = ? WHERE id = ?").run(this.now().toISOString(), this.now().toISOString(), id);
       this.db.prepare("UPDATE network_binding_removals SET status = 'confirmed', reason = NULL, updated_at = ? WHERE binding_id = ? AND status = 'pending'").run(this.now().toISOString(), id);
     })();
-    this.sweepSecretFiles(id);
+    // The removal is recorded. A file that can't be removed now mustn't stop the unenroll or replace after it; the
+    // credential sweep removes it later, as after a rotation.
+    try { this.sweepSecretFiles(id); } catch { /* the credential sweep retries */ }
   }
 
   private project(row: Row): NetworkBinding {
