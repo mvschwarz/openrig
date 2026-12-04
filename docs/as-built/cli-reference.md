@@ -575,6 +575,16 @@ As with the other stages that have no automatic work, work a reader linked with 
 
 ### queue
 
+`rig queue create --expires-at <iso>` records an informational ISO timestamp. Passing the date leaves
+the item and its dependents in their current state. To wake the item owner to reassess a blocker, use
+`rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>`.
+For example, this parks the item on an external blocker and reminds the owner in 30 minutes.
+
+```sh
+rig queue block qitem-20261010180000-abcd --on external:ci --wake-after 30m \
+  --continuation "Check whether CI passed and update this item."
+```
+
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig queue` | — | — |
@@ -1305,8 +1315,9 @@ reports launch intent, not the model actually used by the successor. Older daemo
 | Invocation | Aliases | Declared options |
 |---|---|---|
 | `rig network` | — | — |
-| `rig network enroll [code]` | — | `--site <url>` **required**<br>`--code-file <path>`<br>`--code-stdin`<br>`--allow-http`<br>`--replace`<br>`--json` |
-| `rig network connect <seat>` | — | `--as <participant>` **required**<br>`--hub <url>`<br>`--token-file <path>`<br>`--allow-http`<br>`--json` |
+| `rig network enroll [code]` | — | `--site <url>` **required**<br>`--code-file <path>`<br>`--code-stdin`<br>`--allow-http`<br>`--replace`<br>`--network <network>`<br>`--json` |
+| `rig network connect <seat>` | — | `--as <participant>` **required**<br>`--hub <url>`<br>`--token-file <path>`<br>`--allow-http`<br>`--network <network>`<br>`--json` |
+| `rig network unenroll <network>` | — | `--json` |
 | `rig network status` | — | `--json` |
 | `rig network disconnect <binding-or-seat>` | — | `--reason <text>`<br>`--json` |
 | `rig network peers [binding-or-seat]` | — | `--json` |

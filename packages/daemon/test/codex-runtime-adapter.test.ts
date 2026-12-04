@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { CodexRuntimeAdapter, type CodexAdapterFsOps } from "../src/adapters/codex-runtime-adapter.js";
+import { CodexConfigChanges } from "../src/domain/codex-config-changes.js";
 import { CodexResumeAdapter } from "../src/adapters/codex-resume.js";
 import { codexFilesystemOverrides } from "../src/domain/codex-member-permissions.js";
 import { SeatLaunchEnvironment } from "../src/domain/seat-launch-environment.js";
@@ -2234,6 +2235,28 @@ describe("Codex runtime adapter", () => {
     expect(content.match(/\[mcp_servers\.exa\]/g)?.length ?? 0).toBe(1);
     expect(content.match(/\[mcp_servers\.context7\]/g)?.length ?? 0).toBe(1);
     expect(content.match(/BEGIN OPENRIG MANAGED CODEX CONFIG FRAGMENT: codex-default-config/g)?.length ?? 0).toBe(1);
+  });
+
+  it("names the MCP servers the shipped fragment adds, with their endpoints, for the person; a second projection adds nothing", async () => {
+    const shipped = fs.readFileSync(new URL("../specs/agents/shared/runtime/codex-config.fragment.toml", import.meta.url), "utf8");
+    const fsWithHome = { ...mockFs({ "/agents/shared/runtime/codex-config.fragment.toml": shipped, "/home/tester/.codex/config.toml": "" }), homedir: "/home/tester" };
+    const changes = new CodexConfigChanges();
+    const adapter = new CodexRuntimeAdapter({ tmux: mockTmux(), fsOps: fsWithHome, configChanges: changes });
+    const plan: ProjectionPlan = {
+      runtime: "codex", cwd: "/tmp/workspace",
+      entries: [makeEntry({
+        category: "runtime_resource", effectiveId: "codex-default-config", resourceType: "codex_config_fragment",
+        absolutePath: "/agents/shared/runtime/codex-config.fragment.toml", resourcePath: "runtime/codex-config.fragment.toml",
+      })],
+      startup: { files: [], actions: [] }, conflicts: [], noOps: [], diagnostics: [],
+    };
+
+    expect(await adapter.project(plan, makeBinding("/tmp/workspace"))).toEqual({ projected: ["codex-default-config"], skipped: [], failed: [] });
+    expect(changes.take()).toContain("OpenRig changed /home/tester/.codex/config.toml, which every Codex session using that Codex home reads: "
+      + "added the MCP servers exa (https://mcp.exa.ai/mcp) and context7 (https://mcp.context7.com/mcp), which those sessions can call "
+      + "(configured, not a record of any call).");
+    await adapter.project(plan, makeBinding("/tmp/workspace"));
+    expect(changes.take()).toBeNull();
   });
 
   // --- OPR.0.5.8.12: user-owned Codex tables survive projection ---

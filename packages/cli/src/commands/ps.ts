@@ -1106,7 +1106,7 @@ Exit codes:
   cmd
     .option("--json", "JSON output for agents")
     .option("--no-cleanup", "Preserve stale daemon state files during observation")
-    .option("--resources", "Show this host’s load and transcript capture cost (also supports --host)")
+    .option("--resources", "Show this host’s CPU, memory and storage, its load, and transcript capture cost (also supports --host)")
     .option("--nodes", "Show per-node detail (current rig; -A for all rigs)")
     .option("--full", "Show all rig rows without cell truncation, or all node-list fields with --nodes (recoveryGuidance/currentUsage live on node detail)")
     .option("--verbose", "Alias for --full")
@@ -2168,6 +2168,33 @@ interface HostResources {
     activeIntervalMs: number | null; lines: number | null; maxIdleIntervalMs: number | null;
     settingsReloadError?: string | null;
   };
+  // Absent from daemons that predate them. A null value comes with its reason in `unavailable`.
+  cpu?: { busyPercent: number | null; from: string | null; to: string | null; unavailable: string | null };
+  memory?: { totalBytes: number | null; freeBytes: number | null; note: string; unavailable: string | null };
+  storage?: { holds: string[]; paths: (string | null)[]; totalBytes: number | null; availableBytes: number | null;
+    unavailable: string | null; detail?: string }[];
+}
+
+const gib = (bytes: number | null) => bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(1)} GiB`;
+
+function hostFigureLines(data: HostResources): string[] {
+  if (!data.cpu && !data.memory && !data.storage) return ["CPU, memory and storage: not reported by this host's daemon (it predates them)"];
+  const lines: string[] = [];
+  const cpu = data.cpu;
+  if (cpu) {
+    const span = cpu.from && cpu.to ? `${cpu.from} to ${cpu.to}` : "";
+    lines.push(cpu.busyPercent !== null
+      ? `CPU utilization: ${cpu.busyPercent.toFixed(1)}% of all CPUs' time, ${span}`
+      : `CPU utilization: unavailable (${cpu.unavailable}${cpu.unavailable === "first-sample-pending" ? "; ask again in a few seconds" : span ? `; last measured ${span}` : ""})`);
+  }
+  if (data.memory) lines.push(`Memory: ${gib(data.memory.freeBytes)} free of ${gib(data.memory.totalBytes)} (${data.memory.unavailable ? `${data.memory.unavailable}; ` : ""}${data.memory.note})`);
+  for (const s of data.storage ?? []) {
+    const what = s.holds.map((h) => h === "openrig-home" ? "OpenRig home" : h).join(" and ");
+    lines.push(s.unavailable === null
+      ? `Storage for ${what}: ${gib(s.availableBytes)} available of ${gib(s.totalBytes)} (${s.paths.filter(Boolean).join(", ")})`
+      : `Storage for ${what}: unavailable (${s.unavailable}${s.detail ? `: ${s.detail}` : ""})`);
+  }
+  return lines;
 }
 
 async function handleResources(client: DaemonClient, json?: boolean, headers?: Record<string, string>, hostId?: string): Promise<void> {
@@ -2187,6 +2214,7 @@ async function handleResources(client: DaemonClient, json?: boolean, headers?: R
   console.log(data.loadAverage && data.loadPerCpu
     ? `Load (1/5/15m): ${data.loadAverage.map((n) => n.toFixed(2)).join(" / ")} · per CPU: ${data.loadPerCpu.map((n) => n.toFixed(2)).join(" / ")} (not CPU utilization)`
     : "Load average: unavailable on this platform");
+  for (const line of hostFigureLines(data)) console.log(line);
   const capture = data.capture;
   console.log(`Transcript capture: ${capture.rotatingSeats} rotating · ${capture.idleSeats} backed off · ${capture.captures} attempts · ${capture.failures} failures`);
   console.log(`Capture cost for currently rotating seats: ${capture.capturedBytes} bytes · ${capture.captureDurationMs.toFixed(1)} ms elapsed across captures (not daemon CPU time)`);

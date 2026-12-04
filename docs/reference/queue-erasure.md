@@ -15,7 +15,7 @@ A queue row is erased in one of two ways:
 |---|---|
 | body, summary, resolution, tags, blocker text, chain of record, evidence reference, human detail, questions and answers (including the relayed-answer journal), delegated decision, the input-box reading | id, source and destination, state, priority, tier, times, closure reason, handoff links |
 | a closure's target when it's a reason or note, in the row, both transition tables and events. That's every target under a reason other than the two at right, and any target under those two that isn't a session address or a queue id | a closure's target that names a successor: under `handed_off_to` or `superseded`, shaped as a session address (`member@rig`, optionally `@host`) or a queue id (`qitem-…`) |
-| transition notes and recorded principals, live and archived | each transition's state, actor and time |
+| transition notes and recorded principals, live and archived | each transition's state, actor and time; of the daemon's note that a pulled reply was linked to its parent, only its fixed text (`reply linked to its parent`), without the ids |
 | events' `summary`, `reason` and `error` (the event keeps its type and ids, marked `contentErased`) | |
 | mission-control audit text and snapshots | |
 

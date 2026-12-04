@@ -186,6 +186,9 @@ export interface WriteReceipt {
   text: string;
 }
 
+export const QUEUE_BLOCK_REMINDER_COMMAND =
+  "rig queue block <qitemId> --on <blocker> --wake-after <duration> --continuation <text>";
+
 function backstopLine(b: unknown): string | null {
   if (!isRow(b)) return null;
   const parts = [`backstop: ${str(b.mechanism) ?? "unknown"}`];
@@ -223,7 +226,10 @@ function rowLines(heading: string, r: Row, parked = false, parkConfirmed = false
   if (r.closureReason || r.closureTarget) lines.push(`  closure: ${String(r.closureReason ?? "none")}${r.closureTarget ? ` → ${String(r.closureTarget)}` : ""}`);
   if (r.handedOffTo) lines.push(`  handed off to ${String(r.handedOffTo)}`);
   if (r.handedOffFrom) lines.push(`  handed off from ${String(r.handedOffFrom)}`);
-  if (r.expiresAt) lines.push(`  expires ${String(r.expiresAt)}`);
+  if (r.expiresAt) {
+    lines.push(`  expiry date (informational) ${String(r.expiresAt)}`);
+    lines.push(`  For a reminder, use ${QUEUE_BLOCK_REMINDER_COMMAND}`);
+  }
   if (isRow(r.parkWarning)) lines.push("  park: not confirmed");
   else if (parked) lines.push(parkConfirmed ? "  park: confirmed" : "  park: not confirmed");
   if (isRow(r.wake)) {

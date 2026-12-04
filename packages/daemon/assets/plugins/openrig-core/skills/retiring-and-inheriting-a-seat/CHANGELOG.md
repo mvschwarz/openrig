@@ -4,6 +4,14 @@ The skill carries the current handover practice. This changelog records public
 mechanism and wording changes without substituting local experiments for product
 verification.
 
+## 2026-12-03 — a handover returns the retiring occupant's claims to pending
+
+Committing a handover releases the retiring generation's in-progress rows back to pending, with the transition note
+`released: claimant generation retired (seat handover)`. The boundary step told the successor to recheck its queue but
+didn't say that rows a packet lists as claimed arrive unclaimed, so a successor trusting the packet saw "lost" claims.
+It now says so, that the successor claims again the rows it continues, and that a claim with no generation recorded
+isn't released.
+
 ## 2026-11-28 — where the boot-time session id lives, and what an unanswered wake means
 
 The skill keeps "capture the harness session id at boot", and says OpenRig's own handle is a

@@ -2276,14 +2276,14 @@ export class RestoreOrchestrator {
    *  a failed resume whose blank session was rolled back. Its warnings join the attempt's, and a failure to send it is a
    *  warning too: it never changes or blocks the attempt's own result. Other seats stay in the roll call. */
   private async noticeBareShells(rigId: string, attempt: string, results: RestoreNodeResult[], warnings: string[]): Promise<HarnessNotStartedReport | undefined> {
-    const shells = results.filter((n) => n.stage === "harness_not_started" || n.stage === "resume_rolled_back");
+    const shells = results.filter((n) => n.stage === "harness_not_started" || n.stage === "resume_rolled_back" || n.stage === "harness_rolled_back");
     if (shells.length === 0 || !this.harnessNotStartedNotice) return undefined;
     try {
       // The launcher finds a seat by its logical id in the live rig, so a seat recreated since the snapshot was launched
       // under its live node, while its result keeps the snapshot's node id: the notice reads the node the shell is on.
       const liveNodes = this.rigRepo.getRig(rigId)?.nodes ?? [];
       const seats = shells.map(({ nodeId, logicalId, error, stage }) => ({ nodeId: liveNodes.find((node) => node.logicalId === logicalId)?.id ?? nodeId,
-        logicalId, ...(error ? { cause: error } : {}), ...(stage === "resume_rolled_back" ? { rolledBack: true as const } : {}) }));
+        logicalId, ...(error ? { cause: error } : {}), ...((stage === "resume_rolled_back" || stage === "harness_rolled_back") ? { rolledBack: true as const } : {}) }));
       const report = await this.harnessNotStartedNotice({ rigId, attempt, seats });
       for (const warning of report.warnings ?? []) warnings.push(`Restore: ${warning}`);
       return report;
@@ -2411,7 +2411,7 @@ export class RestoreOrchestrator {
       ? (sessionId?: string, bindingId?: string) => (!selected || selected.beforeNative(sessionId, bindingId)) && (!nativeAllowed || nativeAllowed())
       : undefined;
     /** Rolls this restore's blank session back; null when it did, else the result the restore reports instead. */
-    const rollbackOwnBlank = async (): Promise<RestoreNodeResult | null> => {
+    const rollbackOwnBlank = async (failure = "Original session unresumable", unconfirmedStage?: RestoreNodeResult["stage"]): Promise<RestoreNodeResult | null> => {
       // The launched session's node: a seat recreated after the snapshot holds its new binding there.
       const { rolledBack, terminalStopped, stopUnconfirmed } = await this.rollbackToZeroSession(
         launchResult?.session.nodeId ?? node.id, sessionName, launchResult?.session.id, priorState,
@@ -2421,8 +2421,8 @@ export class RestoreOrchestrator {
       // Known compensation: tmux confirmed the terminal stopped, and the earlier state was put back.
       if (rolledBack && terminalStopped && priorState && !opts?.keepPane && opts?.compensation) opts.compensation.ran = true;
       if (rolledBack) return null;
-      return stopUnconfirmed ? { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
-        error: `Original session unresumable, and the blank session this restore launched couldn't be confirmed stopped: it may still be running, so its session record and binding were left in place. Check it with rig capture ${sessionName}, stop it with ${this.stopSeatCommand(rigId, data, node.logicalId)}, then retry the restore.` }
+      return stopUnconfirmed ? { nodeId: node.id, logicalId: node.logicalId, status: "attention_required", ...(unconfirmedStage ? { stage: unconfirmedStage } : {}),
+        error: `${failure}, and the blank session this restore launched couldn't be confirmed stopped: it may still be running, so its session record and binding were left in place. Check it with rig capture ${sessionName}, stop it with ${this.stopSeatCommand(rigId, data, node.logicalId)}, then retry the restore.` }
         : { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
           error: "The selected terminal or source changed during cleanup. Its current owner was preserved; inspect the partial launch before retrying." };
     };
@@ -2440,9 +2440,15 @@ export class RestoreOrchestrator {
     }
     const session = resumeSource ?? (sessionResolution.kind === "resolved" ? sessionResolution.session : null);
     const checkpoint = data.checkpoints[node.id] ?? null;
+    // A seat the snapshot recorded with no occupant (it was detached at capture, as after a reboot) starts fresh, but
+    // still for the app its newest saved session was launched for (#4047): its harness selection is on that row.
+    const harnessSelection = (session
+      ?? (!selected && sessionResolution.kind === "none"
+        ? data.sessions.filter(row => row.nodeId === node.id).reduce<Session | null>((newest, row) => !newest || row.id > newest.id ? row : newest, null)
+        : null))?.communityHarness;
     // Relaunching a seat that was launched for a community harness keeps that selection on the session registered
     // for it, whether or not the app can start now: never a fallback to a built-in reading.
-    const carriedCommunityHarness = communityHarnessOf(session?.communityHarness, node.runtime);
+    const carriedCommunityHarness = communityHarnessOf(harnessSelection, node.runtime);
     if (carriedCommunityHarness && launchResult?.session?.id) this.sessionRegistry.recordCommunityHarnessSelection(launchResult.session.id, carriedCommunityHarness);
 
     // Check restore policy. OPR.0.3.4.2: a --fresh-listed seat (operation B)
@@ -2553,7 +2559,7 @@ export class RestoreOrchestrator {
     let launchCarriesGuidance = false;
     this.launchGuidanceBlocks.delete(node.id);
     if (resumeRequested && resumeToken && launchResult && isPodAware && startupCtx && !startupCtx.guidanceFile) {
-      launchCarriesGuidance = await this.resumeLaunchCarriesGuidance(seatAdapter(opts?.adapters, startupCtx.runtime, session?.communityHarness),
+      launchCarriesGuidance = await this.resumeLaunchCarriesGuidance(seatAdapter(opts?.adapters, startupCtx.runtime, harnessSelection),
         { ...launchResult.binding, guidanceFile: null, cwd: launchCwd, codexConfigProfile: this.liveCodexProfile(rigId, node, selected?.nodeId) ?? undefined });
     }
     let launchGuidance: import("./runtime-adapter.js").ResolvedStartupFile[] | null = null;
@@ -2709,7 +2715,7 @@ export class RestoreOrchestrator {
       // (e.g. a node-subset launch that did not thread adapters), we CANNOT resume
       // and MUST NOT silently fresh-prime — fail closed to awaiting-decision.
       // Explicit --fresh and non-resume policies stay the only fresh-prime paths.
-      const resumeAdapter = seatAdapter(opts?.adapters, node.runtime, session?.communityHarness);
+      const resumeAdapter = seatAdapter(opts?.adapters, node.runtime, harnessSelection);
       if (!resumeAdapter) {
         { const kept = await rollbackOwnBlank(); if (kept) return kept; }
         return {
@@ -2751,7 +2757,7 @@ export class RestoreOrchestrator {
     // saved guidance passes, as optional startup files (launchGuidance): no action, skill or other resource.
     const replayContained = resumeRequested && !!resumeToken;
     const startupRuntime = startupCtx?.runtime ?? (resumeRequested ? node.runtime : liveRuntime) ?? null;
-    const startupAdapter = seatAdapter(opts?.adapters, startupRuntime, session?.communityHarness);
+    const startupAdapter = seatAdapter(opts?.adapters, startupRuntime, harnessSelection);
     // A seat that only ever resumed or was attached (attach, adopt, reconcile-session, a set resume token) has a resume
     // token but no saved startup context. A resume replays none anyway (replayContained), so restore tries the resume
     // with an empty plan and names the gap, rather than stopping on data the resume doesn't use. Guidance, activity hooks
@@ -2905,13 +2911,22 @@ export class RestoreOrchestrator {
       const error = `Harness not started: ${cause} for ${node.logicalId}.`;
       warnings?.push(`Restore: ${error}`);
       this.markHarnessNotStarted(rigId, launchResult.session.nodeId, launchResult.session.id, error);
+      if (replayCtx && !startupAdapter) {
+        // No harness was dispatched. Reuse the restore's own compensation, including its ownership and stop checks.
+        // An unconfirmed stop still belongs in the owner's notice; an ownership change does not.
+        const kept = await rollbackOwnBlank(error.slice(0, -1), "harness_not_started");
+        if (kept) return kept;
+        return { nodeId: node.id, logicalId: node.logicalId, status: "attention_required",
+          error: `${error} ${opts?.keepPane ? "The provisional session record was retired; the requested terminal was kept." : "The provisional session was rolled back."} Restore the adapter, then retry the launch.`,
+          stage: "harness_rolled_back" };
+      }
       return { nodeId: node.id, logicalId: node.logicalId, status: "attention_required", error, stage: "harness_not_started" };
     }
 
     // Attempt restore-safe startup replay if context available
     if ((data.nodeStartupContext || replayCtx) && opts?.adapters && launchResult) {
       if (replayCtx) {
-        const adapter = seatAdapter(opts.adapters, replayCtx.runtime, session?.communityHarness);
+        const adapter = seatAdapter(opts.adapters, replayCtx.runtime, harnessSelection);
         if (adapter) {
           // Prefilter: check which files/entries still exist
           const existsFn = opts.fsOps?.exists ?? (() => true);

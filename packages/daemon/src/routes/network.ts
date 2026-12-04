@@ -26,6 +26,7 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
   router.use("/bindings/:id/credential", requireAuth);
   router.use("/bindings/:id", async (c, next) => (c.req.method === "GET" ? next() : requireAuth(c, next)));
   router.use("/installations", requireAuth);
+  router.use("/installations/:id/unenroll", requireAuth);
 
   const home = opts?.home ?? OPENRIG_HOME;
   const db = (c: Context) => (c.get("rigRepo" as never) as RigRepository).db;
@@ -46,17 +47,22 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
     const inventory = c.get("fleetInventory" as never) as { status(): unknown } | undefined;
     // Hub items someone else closed before a binding's result reached them: a conflict the person sees.
     const enrolled = installations(c);
-    const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b) }));
+    const bindings = store(c).list().map((b) => ({ ...b, closedElsewhere: networkClosedElsewhere(db(c), b.id), accountRemoval: enrolled.removalOf(b),
+      network: enrolled.networkOf(b) }));
     return c.json({ bindings, installations: enrolled.list(), connector: connector?.snapshot() ?? null, inventory: inventory?.status() ?? null });
   });
 
-  // With a hub URL and token, bind to that hub directly; with only a participant name, through the enrolled account.
+  // With a hub URL and token, bind to that hub directly; with only a participant name, through an enrolled account
+  // (`network` names which enrollment when there are several).
   router.post("/bindings", async (c) => {
     const body = await json(c);
     if (!body) return c.json({ error: "invalid_body", message: "The body must be JSON." }, 400);
     try {
       if (body.hubUrl === undefined && body.token === undefined && body.participantName !== undefined) {
-        return c.json(await installations(c).connect(store(c), { session: body.session, name: body.participantName }), 201);
+        // With the enrollment it went through, as status shows it, so a choice made without a selector is visible.
+        const enrolled = installations(c);
+        const binding = await enrolled.connect(store(c), { session: body.session, name: body.participantName, network: body.network });
+        return c.json({ ...binding, network: enrolled.networkOf(binding) }, 201);
       }
       return c.json(store(c).create({ session: body.session, hubUrl: body.hubUrl, hubSeat: body.hubSeat, token: body.token, allowHttp: body.allowHttp, provider: body.provider, removal: body.removal }), 201);
     } catch (error) { return refused(c, error); }
@@ -85,6 +91,12 @@ export function networkRoutes(opts?: { bearerToken?: string | null; home?: strin
       (c.get("fleetInventory" as never) as { kick(installation: string): void } | undefined)?.kick(result.id);
       return c.json(result, 201);
     } catch (error) { return refused(c, error); }
+  });
+
+  // One enrollment ends: its bindings here first, then its installation at the account. The other enrollments are untouched.
+  router.post("/installations/:id/unenroll", async (c) => {
+    try { return c.json(await installations(c).unenroll(store(c), c.req.param("id"))); }
+    catch (error) { return refused(c, error); }
   });
 
   // The binding ends here first, then a binding made through the account is dropped there, which revokes its name.

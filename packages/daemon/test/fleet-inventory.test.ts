@@ -597,6 +597,58 @@ it("each enrollment's copy carries participants only for seats bound through it,
   expect(copy("https://second.example").origins[0]!.rigs![0]!.seats).toHaveLength(3);
 });
 
+it("two enrollments at one account site each get their own copy, with their own key and participants, and ending one leaves the other sending", async () => {
+  const site = "https://account.example";
+  const codes: Record<string, { id: string; key: string; network: { id: string; handle: string; label: string } }> = {
+    "ec1.alpha": { id: "inst-a", key: `oik1_cust_inst-a_${"a".repeat(43)}`, network: { id: "netalpha", handle: "hhalpha", label: "Alpha" } },
+    "ec1.beta": { id: "inst-b", key: `oik1_cust_inst-b_${"b".repeat(43)}`, network: { id: "netbeta", handle: "hhbeta", label: "Beta" } },
+  };
+  const puts: Array<{ auth: string | undefined; body: InventorySnapshot }> = [];
+  const fetch: AccountFetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/connector/enroll") {
+      const e = codes[(JSON.parse(init.body) as { code: string }).code]!;
+      return { status: 200, json: async () => ({ installation: { id: e.id, name: "lab" }, key: e.key, network: e.network }) };
+    }
+    if (path === "/api/connector/inventory" && init.method === "PUT") {
+      puts.push({ auth: init.headers.Authorization, body: JSON.parse(init.body) as InventorySnapshot });
+      return { status: 200, json: async () => ACK, headers: { get: () => null } };
+    }
+    return { status: 404, json: async () => ({ error: "not_found" }) };
+  };
+  const store = new NetworkInstallationStore(db, home, { fetch, selfHostId: () => SELF, now, timeoutMs: 1000 });
+  const bindings = new NetworkBindingStore(db, home);
+  const alpha = await store.enroll(bindings, { code: "ec1.alpha", site });
+  const beta = await store.enroll(bindings, { code: "ec1.beta", site });
+  // Two active enrollments at the one site, each with its own account installation.
+  expect(store.list().map((i) => i.installationId).sort()).toEqual(["inst-a", "inst-b"]);
+  expect([...new Set(store.list().map((i) => new URL(i.site).origin))]).toEqual([site]);
+
+  const seatsRigs = [{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1), nodeRow("rig-a", 2)] }];
+  const binding = (nodeId: string, name: string, network: string, installationId: string, accountInstallationId: string) =>
+    ({ nodeId, hubSeat: `${name}@n-${network}`, installationId, accountInstallationId, participantName: name, state: "active" }) as unknown as NetworkBinding;
+  const exp = new FleetInventoryExporter({ ...readDeps({ readLocal: routes(seatsRigs), activeBindings: () => [
+    binding("rig-a-node-1", "alpha", "netalpha", alpha.id, alpha.installationId),
+    binding("rig-a-node-2", "beta", "netbeta", beta.id, beta.installationId)] }), installations: store });
+
+  await exp.round();
+  // One copy per enrollment, each sent with that enrollment's own key, at the same site.
+  expect(puts.map((p) => p.auth).sort()).toEqual([`Bearer ${codes["ec1.alpha"]!.key}`, `Bearer ${codes["ec1.beta"]!.key}`]);
+  const copy = (key: string) => puts.find((p) => p.auth === `Bearer ${key}`)!.body;
+  const participants = (body: InventorySnapshot) => body.origins[0]!.rigs![0]!.seats.map((s) => s.participant ?? null);
+  expect(participants(copy(codes["ec1.alpha"]!.key))).toEqual([{ network: "netalpha", name: "alpha" }, null]);
+  expect(participants(copy(codes["ec1.beta"]!.key))).toEqual([null, { network: "netbeta", name: "beta" }]);
+
+  // Ending one enrollment leaves the other one sending on its own cadence.
+  await store.unenroll(bindings, alpha.id);
+  expect(store.list().map((i) => i.id)).toEqual([beta.id]);
+  puts.length = 0;
+  clock += (ACK.refreshSeconds + 1) * 1000;
+  await exp.round();
+  expect(puts.map((p) => p.auth)).toEqual([`Bearer ${codes["ec1.beta"]!.key}`]);
+  expect(participants(puts[0]!.body)).toEqual([null, { network: "netbeta", name: "beta" }]);
+});
+
 it("a registration whose address answers as another machine isn't read as that registration, and an alias of this daemon is listed once", async () => {
   const other = routes([{ id: "rig-x", name: "x", nodes: [nodeRow("rig-x", 1, { hostSelfId: "host-b" })] }]);
   const me = routes([{ id: "rig-a", name: "lab", nodes: [nodeRow("rig-a", 1, { hostSelfId: SELF })] }]);

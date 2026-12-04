@@ -208,8 +208,7 @@ describe("Claude permission episodes share the permission poller", () => {
     const originalNoKernel = process.env.OPENRIG_NO_KERNEL;
     process.env.OPENRIG_NO_KERNEL = "1";
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
-      expect(String(input)).toBe("https://github.com/mvschwarz/openrig-plugins/releases/latest/download/openrig-core.tar.gz");
-      return new Response(null, { status: 404 });
+      throw new Error(`unexpected startup fetch: ${String(input)}`);
     });
     const capture = vi.fn(async () => captures.bash!);
     let daemon: Awaited<ReturnType<typeof createDaemon>> | undefined;

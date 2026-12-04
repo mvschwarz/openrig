@@ -49,7 +49,25 @@ rig network connect <seat> --as <name>
   reached or its answer is lost, the binding is still ended, the error says OpenRig couldn't confirm the account dropped
   the name and names the `rig network disconnect <binding id>` to run again, and `rig network status` keeps showing it
   as unconfirmed. A later answer from the same account installation that no longer lists the name marks it dropped.
-- `rig network status` shows the enrollment above the bindings.
+- `rig network status` shows each enrollment above the bindings, with its network's name once the account has said
+  it, and each binding with the network it was made through.
+
+### Several networks
+
+One OpenRig can be enrolled in several of an account's networks: run `enroll` with a code from each network's page.
+Each enrollment has its own installation and key, and the others keep working while one changes.
+
+- The account says which network a code is for once it takes the code. A code for a network this OpenRig is already
+  enrolled in is refused, naming that enrollment, and the code isn't spent: carry on with `rig network connect`, or
+  replace that enrollment (below).
+- An enrollment made before this release learns its network the next time the account answers for it, or just before
+  another enroll at the same site, by sending its own unchanged list of names. Until then, status shows it without a
+  network name.
+- With several enrollments, `connect` goes through the network you name with `--network <network>`: its handle, its
+  id, or its label when only one network has that label. Without it, a seat goes back through the network it last
+  connected through, and a seat that hasn't connected through any of them is shown the list to choose from. `connect`
+  names the network it went through.
+- A seat is on one network at a time. `connect` never disconnects or moves a seat: disconnect it first.
 
 ### Enroll again after a lost key or a removed installation
 
@@ -60,8 +78,9 @@ again with a new code from the account page:
 rig network enroll <code> --site <site URL> --replace
 ```
 
-Without `--replace`, a second enroll at the same site is refused and the code isn't spent: the daemon is already
-connected, so carry on with `rig network connect`. With it, the replace first
+Without `--replace`, a code for a network this OpenRig is already enrolled in is refused and isn't spent (see Several
+networks). With several enrollments at the site, name the one to replace with `--replace --network <network>`; a bare
+`--replace` lists them. With it, the replace first
 waits for any other change to this enrollment to finish, within the same 30 seconds; one that runs out of time while
 waiting says so and doesn't send the code. The account makes a new installation, with a new key, for the new code. Here,
 that key takes the old one's place and the bindings made through the old installation end, in one step:
@@ -73,12 +92,33 @@ that key takes the old one's place and the bindings made through the old install
   `key.json.next` there is a staged new key, and the next replace removes it. The old enrollment keeps working only
   while the account keeps the old installation, and the account now has a new installation whose key nothing here
   holds: remove it on the account page, then enroll again with a new code.
-- Once the step is done, `enroll` names the bindings it ended. The old installation may still list their names, and the
-  new key can't drop them, so remove them on the account page. `rig network status` marks each of them as possibly still
-  listed under the old installation, as it does a binding that ended earlier without the account confirming the drop:
-  only the installation a name was listed under can confirm it.
+- Once the step is done, the old key asks the account to end the old installation, which drops the names listed under
+  it. `enroll` names the bindings it ended and says whether the account confirmed that.
+- If the account didn't confirm it (it doesn't offer ending an installation yet, or the old key was lost), the old
+  installation may still list their names, and the new key can't drop them: remove it on the account page.
+  `rig network status` marks each of them as possibly still listed under the old installation, as it does a binding
+  that ended earlier without the account confirming the drop: only the installation a name was listed under can
+  confirm it.
 - If cleanup after the step doesn't finish (removing the old key's backup, or an ended binding's credential), `enroll`
   reports it, and the replace still stands.
+- Other networks' enrollments and bindings aren't touched.
+
+### Unenroll one network
+
+```bash
+rig network unenroll <network>
+```
+
+`unenroll` ends one enrollment and leaves the others as they are.
+- Its connected seats disconnect here first. Then the daemon asks the account to end the installation, which drops
+  every name listed under it.
+- The local half always completes: the enrollment ends here, and the bindings' credentials and the installation key
+  are removed. A file that can't be removed is named in the answer, and the daemon's credential sweep tries it again
+  when the connector starts and on its regular removal pass.
+- `unenroll` says whether the account confirmed the end. If it couldn't (no answer, a lost key, or an account that
+  doesn't offer this yet), remove the installation on the account page. `rig network status` marks each ended
+  binding with the same remedy.
+- To join that network again, enroll with a new code from its page.
 
 ## Connect with a hub URL and a token
 
