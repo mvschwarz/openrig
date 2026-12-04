@@ -35,7 +35,6 @@ function realVendorFs(): PluginVendorFs {
   };
 }
 
-const httpClient = async () => ({ ok: false, status: 404 });
 const perm = (p: string) => fs.statSync(p).mode & 0o777;
 const sha256 = (content: Buffer | string) =>
   createHash("sha256").update(content).digest("hex");
@@ -87,7 +86,7 @@ describe("PluginVendorService preserves executable mode during vendor staging (Q
     const assets = nodePath.join(base, "assets", "plugins");
     const rel = seedAssets(assets);
     const userPlugins = nodePath.join(base, "home", "plugins");
-    const svc = new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: userPlugins, fs: realVendorFs(), httpClient });
+    const svc = new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: userPlugins, fs: realVendorFs() });
 
     await svc.ensureVendored("openrig-core");
 
@@ -103,7 +102,7 @@ describe("PluginVendorService preserves executable mode during vendor staging (Q
     const assets = nodePath.join(base, "assets", "plugins");
     const rel = seedAssets(assets);
     const userPlugins = nodePath.join(base, "home", "plugins");
-    const svc = new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: userPlugins, fs: realVendorFs(), httpClient });
+    const svc = new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: userPlugins, fs: realVendorFs() });
 
     await svc.ensureVendored("openrig-core");
 
@@ -129,7 +128,6 @@ describe("PluginVendorService preserves executable mode during vendor staging (Q
       vendoredAssetsDir: assets,
       userPluginsDir: userPlugins,
       fs: realVendorFs(),
-      httpClient,
       logger: (...args) => logs.push(args.map(String).join(" ")),
     });
     await svc.ensureVendored("openrig-core");
@@ -163,7 +161,6 @@ describe("PluginVendorService preserves executable mode during vendor staging (Q
       vendoredAssetsDir: assets,
       userPluginsDir: userPlugins,
       fs: realVendorFs(),
-      httpClient,
     });
     await svc.ensureVendored("openrig-core");
 
@@ -198,7 +195,6 @@ describe("PluginVendorService release-version authority", () => {
       vendoredAssetsDir: assets,
       userPluginsDir: userPlugins,
       fs: realVendorFs(),
-      httpClient,
     });
     await svc.ensureVendored("openrig-core");
 
@@ -237,7 +233,7 @@ describe("managed refresh preserves recoverable edits", () => {
     const dest = nodePath.join(target, rel);
     const logs: string[] = [];
     const ops = realVendorFs();
-    const svc = new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: userPlugins, fs: ops, httpClient,
+    const svc = new PluginVendorService({ vendoredAssetsDir: assets, userPluginsDir: userPlugins, fs: ops,
       logger: (...args) => logs.push(args.map(String).join(" ")) });
     const manifest = (dir: string, version: string) => {
       for (const harness of [".claude-plugin", ".codex-plugin"]) {

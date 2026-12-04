@@ -256,6 +256,8 @@ export interface AppDeps {
   shadowCaptureError?: string;
   projectClassifier?: ProjectClassifier;
   classifierLeaseManager?: ClassifierLeaseManager;
+  /** What OpenRig wrote to a Codex config, for the person's conversation's next handover or close (routes/queue.ts). */
+  codexConfigChanges?: import("./domain/codex-config-changes.js").CodexConfigChanges;
   /** 0.6.0 S02 P1: durable classification attempt ledger. */
   classificationAttemptLedger?: ClassificationAttemptLedger;
   viewProjector?: ViewProjector;
@@ -660,6 +662,7 @@ export function createApp(deps: AppDeps): Hono {
     c.set("shadowCaptureError" as never, deps.shadowCaptureError);
     c.set("projectClassifier" as never, deps.projectClassifier);
     c.set("classifierLeaseManager" as never, deps.classifierLeaseManager);
+    c.set("codexConfigChanges" as never, deps.codexConfigChanges);
     c.set("classificationAttemptLedger" as never, deps.classificationAttemptLedger);
     c.set("viewProjector" as never, deps.viewProjector);
     c.set("watchdogJobsRepo" as never, deps.watchdogJobsRepo);

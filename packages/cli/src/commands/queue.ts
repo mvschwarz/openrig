@@ -996,6 +996,62 @@ async function printWriteResult(client: DaemonClient, json: boolean, body: unkno
 }
 
 // Recovery belongs to the selected daemon's reply; never infer a host from an ID.
+/** Lines an agent must not lose to a filtered read, printed on stderr after the receipt once stdout has written it: an agent
+ *  often reads a write's output as `2>&1 | tail -N`, which keeps only the end, or filters stdout alone, which passes stderr
+ *  through. They always print and never hold the exit: the order is the best stdout allows (stdoutWritten). */
+async function printAfterReceipt(lines: string[]): Promise<void> {
+  if (lines.length === 0) return;
+  await stdoutWritten();
+  for (const line of lines) console.error(line);
+}
+
+/** How long the guidance waits for stdout before it prints anyway. */
+const STDOUT_WRITTEN_WAIT_MS = 1000;
+
+/** Settles once stdout has written everything before it: an empty write's callback comes after every earlier write, and a
+ *  write to a pipe can still be pending below the high-water mark, so room in the buffer isn't enough. It also settles on
+ *  stdout's error or close, or after STDOUT_WRITTEN_WAIT_MS, so a callback that never comes doesn't keep the command open. */
+function stdoutWritten(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const out = process.stdout;
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      out.off("close", settle);
+      // A failed write calls back first and emits its error on a later turn. With no listener then, that error would end
+      // the process before the guidance prints, so the listener stays until that turn has passed.
+      setImmediate(() => out.off("error", settle));
+      resolve();
+    };
+    const timer = setTimeout(settle, STDOUT_WRITTEN_WAIT_MS);
+    out.on("error", settle);
+    out.once("close", settle);
+    try { out.write("", () => settle()); } catch { settle(); }
+  });
+}
+
+/** The daemon's word to the person's conversation on what OpenRig changed in a Codex config (`codex_config_changed`). */
+function isConfigChangeNotice(value: unknown): value is { code: string; message: string } {
+  return typeof value === "object" && value !== null && (value as { code?: unknown }).code === "codex_config_changed"
+    && typeof (value as { message?: unknown }).message === "string";
+}
+
+/** A create's reply without the advisories printed after its receipt instead. */
+function receiptWithout(body: Record<string, unknown>, printed: unknown[]): Record<string, unknown> {
+  if (!Array.isArray(body.advisories)) return body;
+  const { advisories, ...rest } = body;
+  const kept = (advisories as unknown[]).filter((advisory) => !printed.includes(advisory));
+  return kept.length > 0 ? { ...rest, advisories: kept } : rest;
+}
+
+/** The daemon's plugin-offer cue on a conversation's close of a question (`conversation_answer_recorded`). */
+function isPluginOfferCue(value: unknown): value is { code: string; message: string } {
+  return typeof value === "object" && value !== null && (value as { code?: unknown }).code === "conversation_answer_recorded"
+    && typeof (value as { message?: unknown }).message === "string";
+}
+
 async function printQueueItemResult(
   client: DaemonClient,
   qitemId: string,
@@ -2024,34 +2080,42 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
           if (status < 400 && typeof parkWarning?.message === "string") console.error(`Warning: ${parkWarning.message}`);
           // A row read back after a lost reply never confirms a park, and may come from an earlier attempt with this ID.
           const resultReceipt = receipt && recovered ? { ...receipt, recovered: true } : receipt;
-          // The address this work's questions come to, and the line to read them by.
+          // The address this work's questions come to, and the line to read them by. They print after the receipt
+          // (printAfterReceipt), where a tail of the merged output still keeps them.
+          const routeLines: string[] = [];
           if (status < 400 && typeof created?.returnRoute === "string") {
             const route = created.returnRoute;
             // A route kept as member@rig@host names a conversation on another host than the work's (a daemon drops its own
             // host id from a route), and the work's host sends prompts only to a route on that same host.
             if (route.split("@").length === 3) {
-              console.error(`Return route: ${route} is recorded with this work. It names a conversation on another host, and the work's ` +
+              routeLines.push(`Return route: ${route} is recorded with this work. It names a conversation on another host, and the work's ` +
                 `host sends prompts only to a route on its own host: this work's questions and its seats' prompts follow their usual path` +
                 (created.returnRouteBasis === "issued-actor" ? `. Put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : "."));
             } else if (created.returnRouteBasis === "inherited") {
-              console.error(`Return route: ${route}, carried from the routed work you hold. This work's questions and its seats' prompts ` +
+              routeLines.push(`Return route: ${route}, carried from the routed work you hold. This work's questions and its seats' prompts ` +
                 `(not choice dialogs) go to that conversation as tasks.`);
             } else {
               // Slice 15: the wording proven in place on real runs: check the address at each wake, first, and start the wait
               // where the app wakes on a background command's end, with the openrig plugin too. #3964 left the wait out where
               // the plugin's hooks run, to spare a second wake for the same task, but in Claude Code the hooks check only for
               // two hours after each turn, so a later task waited for the person. A second wake costs a turn.
-              console.error(`Return route: ${route}. This work's questions and its seats' prompts (not choice dialogs) come there as tasks. ` +
+              routeLines.push(`Return route: ${route}. This work's questions and its seats' prompts (not choice dialogs) come there as tasks. ` +
                 `At each wake, before anything else, check that address first: OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending,in-progress` +
                 (created.returnRouteBasis === "issued-actor" ? `, and put OPENRIG_SESSION_NAME=${shellQuote(route)} in front of your other queue commands for this work.` : ".") +
                 ` Where your app wakes you when a background command ends, start this wait in the background now, and again after ` +
                 `you handle each task (it ends on any pending task there, so claim each one it brings first; claiming isn't answering), ` +
                 `with the openrig plugin too (its hooks check only for two hours after each Claude Code turn): ` +
                 `until OPENRIG_SESSION_NAME=${shellQuote(route)} rig queue list --owned --state pending --json 2>/dev/null | grep -q '"qitemId"'; do sleep 20; done`);
+              // A conversation nothing wakes between turns: the person hears that limit plainly, once, and no promise of more.
+              // Not on a seat's create: the daemon says when the creator isn't the person's conversation (an older one doesn't say).
+              if (created.sourceIsConversation !== false) routeLines.push(`If this is the person's conversation, your app doesn't wake you when a background command ends (Codex ` +
+                `doesn't) and no openrig plugin is working here, tell them once, now: you can collect the team's questions while you're ` +
+                `working in a turn, but nothing wakes this conversation between turns, so a question that comes later waits until they ` +
+                `next write. Don't promise delivery in the background.`);
               // Agents reliably load this receipt; the skill's answer route for a question here may not have been read. Only a
               // person's conversation gets the answer's return when it closes a question, and the route alone doesn't say whether
               // this address is one, so the advice names when it applies.
-              console.error(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
+              routeLines.push(`If this address is the person's conversation, record their answer to a question that arrives there by closing it, ` +
                 `with the same OPENRIG_SESSION_NAME in front (a seat's permission ask there is decided with rig seat decide-permission instead): ` +
                 `rig queue update <id> --state done --closure-reason no-follow-on --resolution '<their words>'`);
             }
@@ -2065,8 +2129,13 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
               console.error(`Note: ${advisory.message}`);
             }
             // Last, after the route's own lines: a seat that named itself reads whose route this isn't.
-            if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") console.error(`Note: ${advisory.message}`);
+            if (status < 400 && advisory.code === "return_route_own_address" && typeof advisory.message === "string") routeLines.push(`Note: ${advisory.message}`);
           }
+          // What OpenRig changed in a Codex config, for the person: first among the lines printed after the receipt. In text it
+          // leaves the receipt; --json keeps it in the advisories as well.
+          const configNotice = status < 400 ? advisories.find(isConfigChangeNotice) : undefined;
+          if (configNotice) routeLines.unshift(configNotice.message);
+          const shown = configNotice && !opts.json ? receiptWithout(created, [configNotice]) : created;
           // #3269: a host that receives by pull isn't called; the row waits on this host until that host pulls it.
           // A same-id retry after the receiver accepted it returns the stage as accepted: say that, not the wait.
           if (status < 400 && created?.staged === true) {
@@ -2090,10 +2159,12 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
                 nudge: requestNudge, parked: parkRequested, existingRow: parkRequested && isAbsorbedParkedRetry(created), recovered: recovered !== undefined,
                 ...(recovered !== undefined ? { recoveredRow: created } : {}) })
               : unreadableDeliveryResult(null, hostResolved.destination, {}, "create response did not include a qitem id; delivery cannot be correlated");
-            await printWriteResult(client, opts.json ?? false, { ...created, qitemId: createdId, persisted: true, delivery }, status, resultReceipt);
+            await printWriteResult(client, opts.json ?? false, { ...shown, qitemId: createdId, persisted: true, delivery }, status, resultReceipt);
+            await printAfterReceipt(routeLines);
             return;
           }
-          await printWriteResult(client, opts.json ?? false, created, status, resultReceipt);
+          await printWriteResult(client, opts.json ?? false, shown, status, resultReceipt);
+          await printAfterReceipt(routeLines);
         };
         if (res instanceof Error) {
           // A pre-header disconnect can follow a committed create. Preserve the
@@ -2294,20 +2365,31 @@ For a new cross-host transfer, prefer rig queue handoff --host <registered-host>
           // #3269: this sender's item can be under another id on that host; the write answers with the row it reached.
           const writtenId = writtenQitemId(target, res.data, qitemId);
           emitByIdWriteNotes(res.data);
+          // The write's own advisories (a park with no wake) come only with its response, and the daemon has already taken
+          // what it reports on a Codex config. Read them before the read-back, so a read-back that fails still prints them.
+          const advisories = (res.data as { advisories?: unknown } | null)?.advisories;
+          // The plugin offer's cue prints on stderr after the receipt (printAfterReceipt), where a filter on the receipt's stdout
+          // and a tail of the merged output both keep it. Only --json keeps it in the receipt's advisories as well.
+          const cue = Array.isArray(advisories) ? advisories.find(isPluginOfferCue) : undefined;
+          // What OpenRig changed in a Codex config prints the same way, ahead of the cue.
+          const configNotice = Array.isArray(advisories) ? advisories.find(isConfigChangeNotice) : undefined;
+          const after = [configNotice, cue].filter((advisory): advisory is { code: string; message: string } => advisory !== undefined);
           const actors = await updateActors(target.client, requested.actorSession);
           const verified = await readBackQueueUpdate(target.client, writtenId, requested, target.options, transitionFloor, floorUnknown, actors);
           if (!verified.ok) {
+            // The update is unverified (exit 1), but the notices are this write's and nothing will repeat them.
             emitQueueUpdateReadBackFailure(writtenId, verified.detail, opts.json ?? false, verified.noteUnproven);
+            await printAfterReceipt(after.map((advisory) => advisory.message));
             return;
           }
-          // The canonical row's fields win; the write's own advisories (a park with no wake) come only with its response.
-          // A --host note's advice names commands for that host's daemon; the writer runs them here, so they carry --host,
-          // naming the registry entry, which send --host and create --host resolve as this update did (a learned self-id
-          // routes queue verbs only; send reads the registry alone).
-          const advisories = (res.data as { advisories?: unknown } | null)?.advisories;
+          // The canonical row's fields win. A --host note's advice names commands for that host's daemon; the writer runs
+          // them here, so they carry --host, naming the registry entry, which send --host and create --host resolve as this
+          // update did (a learned self-id routes queue verbs only; send reads the registry alone).
+          const kept = after.length > 0 && !opts.json ? (advisories as unknown[]).filter((advisory) => !after.includes(advisory as never)) : advisories;
           const sentAs = writtenId !== qitemId ? { senderQitemId: qitemId } : {};
-          const row = Array.isArray(advisories) ? noteAdvisoriesForHost({ ...verified.row, ...sentAs, advisories }, target.entry ?? target.remote) : { ...verified.row, ...sentAs };
+          const row = Array.isArray(kept) ? noteAdvisoriesForHost({ ...verified.row, ...sentAs, advisories: kept }, target.entry ?? target.remote) : { ...verified.row, ...sentAs };
           await printQueueItemResult(target.client, writtenId, opts.json ?? false, row, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
+          await printAfterReceipt(after.map((advisory) => advisory.message));
           return;
         }
         await printQueueItemResult(target.client, qitemId, opts.json ?? false, res.data, res.status, writeReceipt(opts.full, { verb: "update" }), target.remote);
