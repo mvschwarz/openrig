@@ -418,8 +418,8 @@ activityRoutes.post("/pi-usage", async (c) => {
   recordPiCompactions(req.db, { nodeId: req.seat.nodeId, piSessionId: req.piSessionId,
     compactions: valid.filter((fact) => fact.kind === "compaction" && fact.origin === "own")
       .map((fact) => ({ entryId: fact.entryId, entryTimestamp: fact.entryTimestamp, tokensBefore: fact.tokensBefore ?? null, completed: fact.completed ?? null })) }, new Date().toISOString());
-  // Usage-only failures have no live turn report to carry their notice; the same health/report
-  // reconciliation that serves live reports writes them here too.
+  // Usage-only failures have no live turn report to carry their notice; the same reconciliation
+  // the live-report path and the queue sweep run records them here from the merged projection.
   const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
   if (queue) {
     try {

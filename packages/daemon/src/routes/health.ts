@@ -5,9 +5,7 @@ import {
   type HealthScope,
 } from "../domain/health-projection.js";
 import type { HealthProjectionService } from "../domain/health-detectors.js";
-import { turnResultSeats, turnResultsForHealth } from "../domain/recent-turn-results.js";
-import { reconcilePendingTurnFailureNotices } from "../domain/turn-failure-notice.js";
-import type { QueueRepository } from "../domain/queue-repository.js";
+import { turnResultsForHealth } from "../domain/recent-turn-results.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import { getOpenRigHome } from "../openrig-compat.js";
 
@@ -52,20 +50,8 @@ export function healthRoutes(opts: { home?: string } = {}): Hono {
       if (registry && includeTurnResults
         && registry.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'seat_turn_results'").get()) {
         const scope = { type: scopeTypeRaw, id: scopeId, home: opts.home ?? getOpenRigHome(), limit: projection.limit };
-        const queue = c.get("queueRepo" as never) as QueueRepository | undefined;
-        if (queue) {
-          // Existing health path, not a poller: a read retries owed notices and records why one stays owed.
-          for (const seat of turnResultSeats(registry, scope)) {
-            // A seat with no registered session has no escalation label to address.
-            if (seat.sessionName === null) continue;
-            try {
-              await reconcilePendingTurnFailureNotices(queue, { nodeId: seat.nodeId, sessionName: seat.sessionName });
-            } catch (error) {
-              if (!(error instanceof Error)) throw error;
-              console.warn(`[turn-results] could not deliver a failure notice for ${seat.nodeId}`);
-            }
-          }
-        }
+        // A health read stays a pure read: owed notices are delivered by the report paths and the
+        // queue's existing periodic sweep, never as a side effect of a TUI refresh.
         turnResults = turnResultsForHealth(registry, scope);
       }
       return c.json({ ...projection, ...(turnResults ? { turnResults } : {}) });
