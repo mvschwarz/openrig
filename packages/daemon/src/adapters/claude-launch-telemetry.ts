@@ -23,6 +23,8 @@ export type ClaudeLaunchTelemetry = (input: {
 }) => Promise<string[]>;
 
 type Settings = Record<string, unknown>;
+type SettingsLayer = { file: string; settings: Settings };
+export type ClaudeLocalSettingsCleanup = { file: string; apply: () => void };
 function asObject(value: unknown): Settings | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Settings : undefined;
 }
@@ -38,7 +40,7 @@ function readSettings(file: string): Settings | undefined {
 }
 
 /** Scope follows Claude's own flags. Managed settings still outrank the launch's value. */
-function settingsLayers(args: string[], cwd: string, configDir: string, warnings: string[]): Array<Settings | undefined> {
+function settingsLayers(args: string[], cwd: string, configDir: string, warnings: string[]): Array<SettingsLayer | undefined> {
   let sources = "user,project,local";
   for (const [index, arg] of args.entries()) {
     if (arg === "--setting-sources") sources = args[index + 1] ?? "";
@@ -59,7 +61,10 @@ function settingsLayers(args: string[], cwd: string, configDir: string, warnings
       localRootUnreadable = true;
     }
   }
-  const layers = files.map(readSettings);
+  const layers = files.map(file => {
+    const settings = readSettings(file);
+    return settings && { file, settings };
+  });
   if (localRootUnreadable) {
     warnings.push("OpenRig could not read the Claude project root and left the status line to Claude.");
     layers.push(undefined);
@@ -99,25 +104,35 @@ type LaunchMaterial = ClaudeSettingsSeat & {
   /** Undefined when the selected fallback or its manifest could not be staged. Keep the previous hooks in that case. */
   events: readonly ActivityRelayEvent[] | undefined;
   throttleSeconds: number | null;
-  onComposed?: () => void;
+  prepareLocalCleanup?: () => ClaudeLocalSettingsCleanup | undefined;
 };
 
-/** Put OpenRig's telemetry in Claude's one launch-local settings value. Existing projects are read-only. */
+function settingsPath(file: string): string {
+  // A retained settings layer may reach the cleanup target through a symlink.
+  try { return fs.realpathSync.native(file); } catch { return path.resolve(file); }
+}
+
+/** Put telemetry in Claude's one launch-local settings value before applying any planned project cleanup. */
 export function withClaudeLaunchTelemetry(args: string[], material: LaunchMaterial, warnings: string[]): string[] {
   if (args.includes("--bare") || args.includes("--safe-mode")) return args;
   const layers = settingsLayers(args, material.cwd, material.configDir, warnings);
-  const layersReadable = !layers.includes(undefined);
+  const layerSettings = layers.map(layer => layer?.settings);
+  const layersReadable = !layerSettings.includes(undefined);
   const node = durableNodeExecutable();
   let customLineSkippedThrottle = false;
+  let cleanup: ClaudeLocalSettingsCleanup | undefined;
   return composeClaudeLaunchSettings(args, material, material.cwd, warnings, (settings, requirePrivateFile) => {
     const result = { ...settings };
     if (material.events) {
+      if (layersReadable) cleanup = material.prepareLocalCleanup?.();
+      const cleanupFile = cleanup && settingsPath(cleanup.file);
+      const retained = cleanupFile ? layers.filter(layer => layer && settingsPath(layer.file) !== cleanupFile) : layers;
       const hooks = { ...asObject(settings.hooks) };
       const removedRelay = stripOwnedRelayHooks(hooks);
       for (const { event, timeout } of material.events) {
-        // An existing settings layer may still load alongside this command. Reuse its working spelling for Claude's
-        // deduplication, but never carry a removed installation's interpreter forward from captured launch settings.
-        const command = layers.flatMap(layer => hookEntries(layer, event)).map(hook => hook.command)
+        // Deduplicate only against layers that will keep their relay. A layer losing its owned hook cannot supply
+        // the replacement, which must run on the durable interpreter instead of inheriting a legacy keg path.
+        const command = retained.flatMap(layer => hookEntries(layer?.settings, event)).map(hook => hook.command)
           .find((entry): entry is string => reusableRelayCommand(entry, material.relay, node))
           ?? managedClaudeNodeCommand(node, material.relay);
         const group = { hooks: [{ type: "command", command, ...(timeout === undefined ? {} : { timeout }) }] };
@@ -135,14 +150,14 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
       contextDir, providerUsageDirectory(material.openrigHome));
     const ownedCollector = (command: string) => isLaunchCollectorCommand(command, material.session, collectorCommand);
     const statusLine = asObject(settings.statusLine);
-    const commandedLines = [...layers, settings].reverse().map(layer => asObject(layer?.statusLine))
+    const commandedLines = [...layerSettings, settings].reverse().map(layer => asObject(layer?.statusLine))
       .filter((line): line is Settings & { command: string } => typeof line?.command === "string" && line.command.trim() !== "");
     const customLine = commandedLines.find(line => !ownedCollector(line.command));
     if (collectorCommand && !customLine && layersReadable) {
       const command = material.throttleSeconds === null ? collectorCommand : throttledCollectorCommand({
         collectorCommand, contextDir, sessionName: material.session, seconds: material.throttleSeconds,
       });
-      const statusFields = layers.reduce<Settings>((fields, layer) => ({ ...fields, ...asObject(layer?.statusLine) }), {});
+      const statusFields = layerSettings.reduce<Settings>((fields, layer) => ({ ...fields, ...asObject(layer?.statusLine) }), {});
       result.statusLine = { ...statusFields, ...statusLine, type: "command", command };
     } else {
       if (customLine && customLine !== commandedLines[0] && layersReadable) {
@@ -160,6 +175,6 @@ export function withClaudeLaunchTelemetry(args: string[], material: LaunchMateri
     return result;
   }, () => {
     if (customLineSkippedThrottle) warnings.push("OpenRig kept the configured Claude status line and skipped its context collector throttle.");
-    if (layersReadable && material.events) material.onComposed?.();
+    cleanup?.apply();
   });
 }

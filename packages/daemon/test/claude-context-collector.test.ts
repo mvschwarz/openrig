@@ -720,14 +720,14 @@ describe("instance-owned collector provisioning", () => {
       collectorAssetPath: f.asset, fsOps: f.fsOps, isSharedLegacyCollector: () => adopted });
     const warnings: string[] = [];
     expect(adapter.stageContextCollector()).toBe(f.dest);
-    adapter.removeLegacyLaunchSettings(f.cwd, "new-seat", warnings);
+    adapter.prepareLegacyLaunchSettingsCleanup(f.cwd, "new-seat", warnings)?.apply();
     expect(warnings).toEqual([]);
     expect(JSON.parse(readFileSync(f.settings, "utf8"))).toEqual({
       statusLine: adopted ? line : { padding: 2 }, hooks: { Stop: [{ hooks: adopted ? [hook, userHook] : [userHook] }] }, env: { KEEP: "yes" },
     });
     expect(existsSync(legacy)).toBe(adopted);
     const first = statSync(f.settings).ino;
-    adapter.removeLegacyLaunchSettings(f.cwd, "new-seat", warnings);
+    adapter.prepareLegacyLaunchSettingsCleanup(f.cwd, "new-seat", warnings)?.apply();
     expect(statSync(f.settings).ino).toBe(first);
   });
 
