@@ -7,7 +7,7 @@ import { inventoryCaptureOptions, type ShadowCapture } from "../domain/shadow-ca
 import { Hono } from "hono";
 import { observeInventoryHandler } from "../domain/request-phase-observer.js";
 import { getSelfHostId } from "../domain/hosts/fanout-contract.js";
-import { nativeSessionsForNode } from "../domain/native-session-history.js";
+import { nativeSessionsForNode, nativeSessionRecord } from "../domain/native-session-history.js";
 import type { RigRepository } from "../domain/rig-repository.js";
 import type { SessionRegistry } from "../domain/session-registry.js";
 import type { NodeLauncher } from "../domain/node-launcher.js";
@@ -841,6 +841,59 @@ sessionAdminRoutes.post("/:sessionRef/unclaim", terminalAuthGuard(), async (c) =
   return c.json(result, 200);
 });
 
+// Cap the served suffix — the caller polls; a runaway record must not become a runaway response.
+const MAX_SUFFIX_BYTES = 8 * 1024 * 1024;
+
+/** Serve a native record's identity and, with sinceBytes, its raw suffix: the one reader the current and earlier record
+ *  routes share. Identity and bytes come from the same open file; appends preserve the identity, and replacing a record at
+ *  the same path changes it, even if its native id is unchanged. Throws when the file can't be opened or read. */
+function serveNativeRecord(c: Context, o: {
+  fs: typeof import("node:fs"); path: string; generation: string | null; sessionId: string; runtime: string; since: number; sinceRaw: string | undefined;
+  checkIdentity: boolean; mismatchCode: string; receipt: Record<string, unknown>; assertCurrent?: () => void;
+}): Response {
+  const { fs } = o;
+  const fd = fs.openSync(o.path, "r");
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error("record is not a regular file");
+    const totalBytes = stat.size;
+    const generationId = JSON.stringify([o.generation, o.sessionId, o.path, stat.dev, stat.ino, stat.birthtimeMs]);
+    if (o.checkIdentity) {
+      // Native records are append-only. Identify the opened file at its first identity-bearing line,
+      // rather than parsing megabytes of old conversation again on every suffix poll.
+      let pending = "", nativeId: string | undefined;
+      for (let offset = 0; offset < Math.min(totalBytes, MAX_SUFFIX_BYTES) && nativeId === undefined;) {
+        const chunk = Buffer.alloc(Math.min(64 * 1024, totalBytes - offset, MAX_SUFFIX_BYTES - offset));
+        const n = fs.readSync(fd, chunk, 0, chunk.length, offset);
+        if (!n) break;
+        pending += chunk.subarray(0, n).toString("utf8"); offset += n;
+        for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
+          const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
+          let row;
+          try { row = JSON.parse(line); } catch { /* explicit no-answer below */ }
+          if (o.runtime === "codex") {
+            nativeId = row?.type === "session_meta" && typeof row.payload?.id === "string" ? row.payload.id : "";
+            break;
+          }
+          if (typeof row?.sessionId === "string") { nativeId = row.sessionId; break; }
+        }
+      }
+      if (nativeId !== o.sessionId) {
+        return c.json({ error: o.mismatchCode, message: "The opened record does not identify the selected native conversation." }, 409);
+      }
+    }
+    o.assertCurrent?.();
+    if (o.sinceRaw === undefined) return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt });
+    if (o.since > totalBytes) return c.json({ error: "record_truncated", message: "Generation record shrank below the requested byte boundary." }, 409);
+    const length = Math.min(totalBytes - o.since, MAX_SUFFIX_BYTES);
+    const buf = Buffer.alloc(length);
+    const read = fs.readSync(fd, buf, 0, length, o.since);
+    return c.json({ generationId, sessionId: o.sessionId, runtime: o.runtime, totalBytes, ...o.receipt, suffix: buf.subarray(0, read).toString("utf8"), truncated: totalBytes - o.since > read });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 // GET /api/sessions/:sessionName/generation-record?sinceBytes=N
 // Mechanics-gate fix (desk ruling d9b3989a): the CONSUMPTION-BY-EFFECT source for `rig walk`.
 // Serves the seat's current-generation append-only conversation record identity plus the suffix
@@ -896,59 +949,49 @@ const generationRecord = async (c: Context) => {
   if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
     return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
   }
-  // Cap the served suffix — the caller polls; a runaway record must not become a runaway response.
-  const MAX_SUFFIX_BYTES = 8 * 1024 * 1024;
   try {
     if (expected) { original = await resolveExpectedConversation(expected, registry, tmuxAdapter, store); transcriptPath = original.path; }
     original?.assertCurrent();
-    const fd = fs.openSync(original?.path ?? transcriptPath, "r");
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile()) throw new Error("record is not a regular file");
-      const totalBytes = stat.size;
-      // Identity and bytes come from the same open file. Appends preserve this identity;
-      // replacing a rollout at the same path changes it, even if its native id is unchanged.
-      const generationId = JSON.stringify([original?.generation ?? occupant?.generationUuid ?? null, sessionId, transcriptPath, stat.dev, stat.ino, stat.birthtimeMs]);
-      if (runtime === "codex" || expected) {
-        // Native records are append-only. Identify the opened file at its first identity-bearing line,
-        // rather than parsing megabytes of old conversation again on every suffix poll.
-        let pending = "", nativeId: string | undefined;
-        for (let offset = 0; offset < Math.min(totalBytes, MAX_SUFFIX_BYTES) && nativeId === undefined;) {
-          const chunk = Buffer.alloc(Math.min(64 * 1024, totalBytes - offset, MAX_SUFFIX_BYTES - offset));
-          const n = fs.readSync(fd, chunk, 0, chunk.length, offset);
-          if (!n) break;
-          pending += chunk.subarray(0, n).toString("utf8"); offset += n;
-          for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n")) {
-            const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
-            let row;
-            try { row = JSON.parse(line); } catch { /* explicit no-answer below */ }
-            if (runtime === "codex") {
-              nativeId = row?.type === "session_meta" && typeof row.payload?.id === "string" ? row.payload.id : "";
-              break;
-            }
-            if (typeof row?.sessionId === "string") { nativeId = row.sessionId; break; }
-          }
-        }
-        if (nativeId !== sessionId) {
-          return c.json({ error: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
-            message: "The opened record does not identify the selected native conversation." }, 409);
-        }
-      }
-      original?.assertCurrent();
-      const receipt = expected ? { checkedIdentity: expected, identityContract: 1 as const } : {};
-      if (sinceRaw === undefined) return c.json({ generationId, sessionId, runtime, totalBytes, ...receipt });
-      if (since > totalBytes) return c.json({ error: "record_truncated", message: "Generation record shrank below the requested byte boundary." }, 409);
-      const length = Math.min(totalBytes - since, MAX_SUFFIX_BYTES);
-      const buf = Buffer.alloc(length);
-      const read = fs.readSync(fd, buf, 0, length, since);
-      return c.json({ generationId, sessionId, runtime, totalBytes, ...receipt, suffix: buf.subarray(0, read).toString("utf8"), truncated: totalBytes - since > read });
-    } finally {
-      fs.closeSync(fd);
-    }
+    return serveNativeRecord(c, {
+      fs, path: original?.path ?? transcriptPath, generation: original?.generation ?? occupant?.generationUuid ?? null, sessionId, runtime,
+      since, sinceRaw, checkIdentity: runtime === "codex" || !!expected, mismatchCode: expected ? "expected_identity_mismatch" : "record_identity_mismatch",
+      receipt: expected ? { checkedIdentity: expected, identityContract: 1 as const } : {}, assertCurrent: () => original?.assertCurrent(),
+    });
   } catch (err) {
     return c.json({ error: expected ? err instanceof DeliveryGuardError ? err.code : "expected_identity_unavailable"
       : err instanceof DeliveryGuardError ? "record_identity_unverified" : "record_unreadable", message: `Generation record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
   }
 };
+// GET /api/sessions/:sessionName/generation-record-session?nodeId=<node>&session=<entry id>&sinceBytes=N
+// An EARLIER native session's record, chosen by the id its native-sessions entry carries for this seat's node: the native id
+// and runtime Core recorded for that session pick the file, never a native id from the caller. The same terminal class,
+// raw bytes and response as generation-record (not a redacted transcript).
+const earlierSessionRecord = async (c: Context) => {
+  const fs = await import("node:fs");
+  const sessionName = c.req.param("sessionName")!;
+  const nodeId = c.req.query("nodeId") ?? "", entryId = c.req.query("session") ?? "";
+  if (!nodeId || !entryId) return c.json({ error: "invalid_session_ref", message: "nodeId and session (a native-sessions entry id) are required." }, 400);
+  const registry = c.get("sessionRegistry" as never) as SessionRegistry;
+  const seats = registry.db.prepare("SELECT 1 FROM sessions WHERE node_id = ? AND session_name = ? LIMIT 1").get(nodeId, sessionName);
+  const ref = seats ? nativeSessionRecord(registry.db, nodeId, entryId) : null;
+  if (!ref) return c.json({ error: "session_not_for_node", message: `'${entryId}' isn't a native session of '${sessionName}' on this node.` }, 409);
+  if (!ref.nativeId || (ref.runtime !== "claude-code" && ref.runtime !== "codex")) {
+    return c.json({ error: "unsupported_runtime", message: `No native record is read for that session of '${sessionName}' (${ref.runtime ?? "unknown runtime"}${ref.nativeId ? "" : ", no native id recorded"}).` }, 409);
+  }
+  if (ref.record === "absent") return c.json({ error: "record_gone", message: `That session's native record is no longer in the seat's ${ref.runtime} home.` }, 404);
+  if (ref.record === "unknown" || ref.record === null) return c.json({ error: "record_unreadable", message: `That session's native record couldn't be looked for in the seat's ${ref.runtime} home.` }, 409);
+  const sinceRaw = c.req.query("sinceBytes");
+  const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
+  if (!Number.isSafeInteger(since) || since < 0 || sinceRaw === "") {
+    return c.json({ error: "invalid_since_bytes", message: "sinceBytes must be a non-negative safe integer." }, 400);
+  }
+  try {
+    return serveNativeRecord(c, { fs, path: ref.record, generation: `session:${entryId}`, sessionId: ref.nativeId, runtime: ref.runtime,
+      since, sinceRaw, checkIdentity: true, mismatchCode: "record_identity_mismatch", receipt: { session: entryId } });
+  } catch (err) {
+    return c.json({ error: "record_unreadable", message: `That session's record for '${sessionName}' is unreadable: ${(err as Error).message}` }, 409);
+  }
+};
+sessionAdminRoutes.get("/:sessionName/generation-record-session", terminalAuthGuard(), earlierSessionRecord);
 sessionAdminRoutes.get("/:sessionName/generation-record", terminalAuthGuard(), generationRecord);
 sessionAdminRoutes.get("/:sessionName/generation-record-expected", terminalAuthGuard(), generationRecord);
