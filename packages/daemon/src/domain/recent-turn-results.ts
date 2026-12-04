@@ -47,12 +47,8 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
     db.prepare(`DELETE FROM seat_turn_results WHERE node_id = ? AND (generation <> ? OR sequence < COALESCE((
       SELECT sequence FROM seat_turn_results WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT 1 OFFSET ?), 0))`)
       .run(nodeId, generation, nodeId, generation, LIMIT - 1);
-    if (outcome === "failed" && episode === sequence) {
-      // Commit the notice obligation with the first failure. Success and history
-      // pruning can change the projection, but must not cancel an unwritten notice.
-      db.prepare(`INSERT OR IGNORE INTO seat_turn_failure_notices_pending (node_id, generation, sequence, observed_at)
-        VALUES (?, ?, ?, ?)`).run(nodeId, generation, sequence, at);
-    }
+    // The notice obligation is recorded by the reconciliation that reads this same projection, so
+    // a live retry stays retrying and both sources key ONE episode (see turn-failure-notice.ts).
   })();
 }
 
@@ -92,10 +88,17 @@ export function readTurnResults(db: Database.Database, nodeId: string, generatio
     else if (row.episode !== null && row === rows.at(-1)) episode = row.episode;
   }
   rows = rows.slice(0, LIMIT);
-  const attempts = rows.flatMap(({ source, at, marker }) => {
+  const reported = rows.flatMap(({ source, at, marker }) => {
     const outcome = classifyStopReason(marker);
     return outcome ? [{ outcome, source, at, marker }] : [];
   });
+  // One turn can be reported by both the live reporter and Pi's usage entries: they share the
+  // turn's timestamp and marker. Keep the live record and drop the usage duplicate, so a turn
+  // counts once; two records from the SAME source at the same instant still count separately.
+  const liveTurnKeys = new Set(reported.filter(attempt => attempt.source !== "pi-usage")
+    .map(attempt => `${attempt.at}\u0000${attempt.marker}`));
+  const attempts = reported.filter(attempt => attempt.source !== "pi-usage"
+    || !liveTurnKeys.has(`${attempt.at}\u0000${attempt.marker}`));
   const latest = attempts[0];
   const counts = { failed: 0, succeeded: 0, stopped: 0 };
   for (const { outcome } of attempts) counts[outcome === "retrying" ? "failed" : outcome]++;
