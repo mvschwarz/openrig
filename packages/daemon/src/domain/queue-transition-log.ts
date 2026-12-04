@@ -4,6 +4,26 @@ import type { ClosureReason } from "./hot-potato-enforcer.js";
 import { archiveWhereClause } from "./rig-repository.js";
 import { isHumanSeatSessionRef, parseSessionName } from "./session-name.js";
 
+/** The note a pulled reply's history gets when it is linked to a parent that arrived after it, and its actor (#4345). */
+export const REPLY_LINKED_NOTE_PREFIX = "reply linked to its parent";
+export const REPLY_LINKED_NOTE_ACTOR = "daemon@system";
+
+/** An SQL condition that is true for a reply-link note's row, for a reader that lists state changes (#4345). The note is written in
+ *  the reply's current state, so a reader that shows every transition in a closed state as a close would show it as a second one.
+ *  It is a note only: the daemon's actor, no identity provenance (when the table has the column), no closure reason, and the note's
+ *  prefix. Never null, so `NOT` of it keeps every other row. `alias` is the table's alias in the query. */
+export const replyLinkedNoteSql = (alias: string, hasProvenance = true): string =>
+  `COALESCE(${alias}.actor_session = '${REPLY_LINKED_NOTE_ACTOR}' AND ${alias}.closure_reason IS NULL`
+  + `${hasProvenance ? ` AND ${alias}.identity_provenance IS NULL` : ""}`
+  // Starts with the prefix and a space: a byte-order range (a space sorts just before "!"), which calls no SQL function.
+  + ` AND ${alias}.transition_note >= '${REPLY_LINKED_NOTE_PREFIX} ' AND ${alias}.transition_note < '${REPLY_LINKED_NOTE_PREFIX}!', 0)`;
+
+/** `replyLinkedNoteSql` for a table of this database: with the provenance condition when the table has the column. */
+export function replyLinkedNoteSqlFor(db: Database.Database, table: string, alias: string): string {
+  const hasProvenance = (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === "identity_provenance");
+  return replyLinkedNoteSql(alias, hasProvenance);
+}
+
 export const OWNER_NOTIFICATION_LEVELS = ["RECORD", "NOTICE", "ALERT"] as const;
 export type OwnerNotificationLevel = (typeof OWNER_NOTIFICATION_LEVELS)[number];
 
@@ -390,7 +410,7 @@ export class QueueTransitionLog {
   private readonly localHistorySource: string;
   private readonly hasTransferOrigins: boolean;
   /** The history tables this schema has: the live table, and the archive where it exists. */
-  private readonly historyTables: { table: string; hasWriterRuntime: boolean }[];
+  private readonly historyTables: { table: string; hasWriterRuntime: boolean; hasProvenance: boolean }[];
 
   constructor(db: Database.Database) {
     this.db = db;
@@ -413,7 +433,7 @@ export class QueueTransitionLog {
     const sources = ["queue_transitions", "queue_transitions_archive"].flatMap((table) => {
       const available = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
       if (available.size === 0) return [];
-      this.historyTables.push({ table, hasWriterRuntime: available.has("writer_runtime") });
+      this.historyTables.push({ table, hasWriterRuntime: available.has("writer_runtime"), hasProvenance: available.has("identity_provenance") });
       return [`SELECT ${fields.map((field) => available.has(field) ? field : `NULL AS ${field}`).join(", ")} FROM ${table}`];
     });
     this.historySource = `(${sources.join(" UNION ALL ")})`;
@@ -620,9 +640,10 @@ export class QueueTransitionLog {
         SELECT q.rowid FROM queue_items q WHERE ${matches("destination_session")}
         UNION ALL SELECT q.rowid FROM queue_items q WHERE ${matches("source_session")}
       ), scope_items(qitem_id) AS MATERIALIZED (SELECT q.qitem_id FROM queue_items q WHERE +q.rowid IN (SELECT rid FROM scope_rows))
-      ${this.historyTables.map(({ table, hasWriterRuntime }) => `
+      ${this.historyTables.map(({ table, hasWriterRuntime, hasProvenance }) => `
       SELECT t.transition_id, t.qitem_id, t.ts, t.state, t.actor_session, t.closure_reason, t.closure_target,
-        ${hasWriterRuntime ? "t.writer_runtime" : "NULL AS writer_runtime"}
+        ${hasWriterRuntime ? "t.writer_runtime" : "NULL AS writer_runtime"},
+        ${replyLinkedNoteSql("t", hasProvenance)} AS link_note
       FROM ${table} t
       WHERE +t.qitem_id IN (SELECT qitem_id FROM scope_items) AND ${this.localTransition("t.transition_id")}`).join(" UNION ALL ")}
       ORDER BY ts DESC, transition_id DESC`);
@@ -633,7 +654,7 @@ export class QueueTransitionLog {
     const metadata = this.db.prepare(
       "SELECT tags, summary, destination_session, source_session, CASE WHEN summary IS NULL OR ltrim(summary, ?) = '' THEN substr(body, 1, ?) END AS body_head FROM queue_items WHERE qitem_id = ?",
     );
-    type WalkedRow = Pick<RecentQueueTransitionRow, "transition_id" | "qitem_id" | "ts" | "state" | "actor_session" | "closure_reason" | "closure_target" | "writer_runtime">;
+    type WalkedRow = Pick<RecentQueueTransitionRow, "transition_id" | "qitem_id" | "ts" | "state" | "actor_session" | "closure_reason" | "closure_target" | "writer_runtime"> & { link_note: number };
     const previousState = (row: WalkedRow): string | null => {
       let found: { transition_id: number | null; state: string | null } = { transition_id: null, state: null };
       for (const predecessor of predecessors) {
@@ -646,10 +667,13 @@ export class QueueTransitionLog {
     // Reads inside the loop are allowed while the walk's iterator is open, and they see the walk's
     // snapshot; leaving the loop releases it.
     for (const row of walk.iterate(...sessionPatterns, ...sessionPatterns) as Iterable<WalkedRow>) {
+      // A reply-link note keeps the reply's state: it is no state change, so it is no entry of its own.
+      if (row.link_note) continue;
       const previous = row.state === "in-progress" || row.state === "blocked" ? previousState(row) : null;
       if (!qualifiesAsRecent(row, previous)) continue;
       const item = metadata.get(TRIM_CHARS, BODY_HEAD_CODE_POINTS, row.qitem_id) as Pick<RecentQueueTransitionRow, "tags" | "summary" | "destination_session" | "source_session" | "body_head">;
-      rows.push({ ...row, ...item, previous_state: previous });
+      const { link_note: _note, ...walked } = row;
+      rows.push({ ...walked, ...item, previous_state: previous });
       if (rows.length >= limit) break;
     }
     return rows;

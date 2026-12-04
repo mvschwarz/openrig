@@ -13,6 +13,9 @@ import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { queueRoutes } from "../src/routes/queue.js";
+import { SliceDetailProjector } from "../src/domain/slices/slice-detail-projector.js";
+import { SliceIndexer } from "../src/domain/slices/slice-indexer.js";
+import { ViewProjector } from "../src/domain/view-projector.js";
 import { eraseQueue } from "../src/domain/queue-erasure.js";
 import { RETURN_ROUTE_NOT_CARRIED_TAG } from "../src/domain/return-route.js";
 import type { HostRegistry } from "../src/domain/hosts/hosts-registry-reader.js";
@@ -307,6 +310,38 @@ describe("a pulled reply that arrived before its parent", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ outcome: "already-accepted", localQitemId: moved });
     expect(laptop.db.prepare("SELECT COUNT(*) c FROM queue_pull_receipts WHERE local_qitem_id = ?").get(moved)).toEqual({ c: 1 });
+  });
+
+  it("a reply canceled before its parent arrives: the link's note stays in its history, and the state-change readers show the one cancellation", async () => {
+    const reply = await local(await accept("dell", "qitem-reader-reply", { ...UPDATE, qitemId: "qitem-reader-reply", replyTo: "qitem-reader-parent" }));
+    const rig = laptop.repo.getById(reply)!.sourceSession.split("@").slice(1).join("@");
+    laptop.repo.update({ qitemId: reply, state: "canceled", actorSession: "closer@rig-b", transitionNote: "withdrawn" });
+    const parent = await local(await accept("dell", "qitem-reader-parent", { ...BASE, qitemId: "qitem-reader-parent" }));
+    expect(laptop.repo.getById(reply)).toMatchObject({ state: "canceled", replyTo: parent });
+    expect(laptop.db.prepare("SELECT actor_session, state FROM queue_transitions WHERE qitem_id = ? ORDER BY transition_id DESC LIMIT 1").get(reply))
+      .toEqual({ actor_session: "daemon@system", state: "canceled" });
+    const recent = async (limit: number) => ((await (await laptop.app.request(`/api/queue/recent-transitions?rig=${encodeURIComponent(rig)}&limit=${limit}`)).json()) as
+      Array<{ qitemId: string; actorSession: string; change: string }>).filter((row) => row.qitemId === reply).map((row) => [row.change, row.actorSession]);
+    expect(await recent(1)).toEqual([["canceled", "closer@rig-b"]]);
+    expect(await recent(20)).toEqual([["canceled", "closer@rig-b"]]);
+    expect(await (await laptop.app.request(`/api/queue/${reply}`)).json()).toMatchObject({ closingTransition: { actorSession: "closer@rig-b" } });
+    const slicesRoot = mkdtempSync(join(tmpdir(), "reply-link-slice-"));
+    try {
+      const story = new SliceDetailProjector({ db: laptop.db, indexer: new SliceIndexer({ db: laptop.db, slicesRoot, dogfoodEvidenceRoot: null }) }).project({
+        name: "pull-slice", missionId: null, slicePath: slicesRoot, displayName: "Pull", railItem: null, status: "active",
+        rawStatus: null, qitemIds: [reply], commitRefs: [], proofPacket: null, lastActivityAt: null, files: [], workflowSpec: null,
+      }).story.events.filter((row) => row.kind === "transition.canceled").map((row) => row.actorSession);
+      expect(story).toEqual(["closer@rig-b"]);
+    } finally {
+      rmSync(slicesRoot, { recursive: true, force: true });
+    }
+    const activity = () => (new ViewProjector(laptop.db, new EventBus(laptop.db)).show("activity", { limit: 50 }).rows as
+      Array<{ qitem_id: string; state: string; actor_session: string }>).filter((row) => row.qitem_id === reply && row.state === "canceled").map((row) => row.actor_session);
+    expect(activity()).toEqual(["closer@rig-b"]);
+    // Only the daemon's own note is skipped: a seat's note that starts the same way is listed as before.
+    laptop.repo.update({ qitemId: reply, actorSession: "closer@rig-b", transitionNote: "reply linked to its parent by hand" });
+    expect(await recent(1)).toEqual([["canceled", "closer@rig-b"]]);
+    expect(activity()).toEqual(["closer@rig-b", "closer@rig-b"]);
   });
 
   it("a human update's wait for its parent is recorded, cleared when it is linked, and erased with the row", async () => {

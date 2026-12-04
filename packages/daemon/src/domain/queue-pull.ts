@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
 import { QueueRepositoryError, type QueueCreateInput, type QueueItem, type QueueRepository } from "./queue-repository.js";
 import { getSelfHostId } from "./hosts/fanout-contract.js";
-import { QueueTransitionLog } from "./queue-transition-log.js";
+import { QueueTransitionLog, REPLY_LINKED_NOTE_ACTOR, REPLY_LINKED_NOTE_PREFIX } from "./queue-transition-log.js";
 
 /**
  * #3269 — queue delivery pulled over SSH.
@@ -756,8 +756,6 @@ function receiptsUnderId(db: Database.Database, qitemId: string): Array<{ localQ
 
 /** The receipt entry a pushed item moved to a new local id is recorded under (a registry entry id is never empty). */
 export const PUSH_RECEIPT_ENTRY = "";
-/** The note a reply's history gets when it is linked to a parent that arrived after it (#4345). */
-export const REPLY_LINKED_NOTE_PREFIX = "reply linked to its parent";
 
 /** The digest recorded with the origin of a row a seat created on this host (a proven local create). It is never a
  *  payload digest, so a pull never matches it; it tells this host's own creates from origins recorded without a digest
@@ -871,7 +869,8 @@ function fromReceipt(receipt: PullReceipt, digest: string): PullAcceptResult {
  * item under its own id (linkRepliesToPushedItem). Only replies this sender's own pulls recorded are linked, never from
  * an equal id or from tags. A row the item's own reply chain already reaches is left unlinked, so no link closes a cycle
  * (the item itself included); `itemReplyTo` is the item's own replyTo when its row isn't written yet. Each link adds a
- * note to the reply's history, in its current state, so the history shows when it gained its parent. Nothing is sent:
+ * note to the reply's history, in its current state, so the history shows when it gained its parent; readers that list
+ * state changes skip it (replyLinkedNoteSql). Nothing is sent:
  * the note wakes and notifies no one, the notification the reply already got stays as it was, and the tag stays as the
  * record that the reply arrived first. A database without the table links nothing.
  */
@@ -897,7 +896,7 @@ function linkEarlierReplies(db: Database.Database, senderHostId: string | null, 
       if (chain.has(replyId) || link.run(localQitemId, replyId).changes === 0) continue;
       done.run(replyId);
       const { state } = stateOf.get(replyId) as { state: string };
-      (history ??= new QueueTransitionLog(db)).append({ qitemId: replyId, state, actorSession: "daemon@system",
+      (history ??= new QueueTransitionLog(db)).append({ qitemId: replyId, state, actorSession: REPLY_LINKED_NOTE_ACTOR,
         transitionNote: `${REPLY_LINKED_NOTE_PREFIX} ${localQitemId}, which arrived after it (the sender's ${remoteQitemId}); nothing was sent` });
     }
   } catch (err) {
