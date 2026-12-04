@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
-import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer, type Server } from "node:http";
 import Database from "better-sqlite3";
@@ -43,6 +43,15 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
 import type { TmuxAdapter as TmuxAdapterType } from "../src/adapters/tmux.js";
+
+/** Write a hook's stdin payload the way Claude does, for a hook that may exit without reading it: the seat-project
+ *  check returns before stdin is read, so a relay that shouldn't act can close its end first and the write gets EPIPE.
+ *  That's the relay doing its job, not a failure; any other write error fails the run. A relay that should have acted
+ *  and exited early still fails the test's own assertions (no post, no marker). */
+function sendHookInput(child: ChildProcess, input: string, fail: (error: Error) => void): void {
+  child.stdin!.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") fail(error); });
+  child.stdin!.end(input);
+}
 
 // openrig-core ships hooks (refocus, the compaction-restore pair, the activity relay). Claude loads them
 // only from a plugin it was told about, and nothing told it: the plugin sat in OpenRig's state, so a
@@ -960,7 +969,7 @@ describe("the plugin's activity relay", () => {
       });
       child.on("error", fail);
       child.on("close", () => done());
-      child.stdin.end(JSON.stringify(payload));
+      sendHookInput(child, JSON.stringify(payload), fail);
     });
   }
 
@@ -1131,7 +1140,7 @@ describe("the plugin's seat effects stay inside the seat's project", () => {
           });
           child.on("error", fail); child.on("close", () => done());
           // The hook's cwd has moved into a subfolder; that must not matter either way.
-          child.stdin.end(JSON.stringify({ hook_event_name: "SessionStart", session_id: "s-1", source: "startup", cwd: w.sub }));
+          sendHookInput(child, JSON.stringify({ hook_event_name: "SessionStart", session_id: "s-1", source: "startup", cwd: w.sub }), fail);
         });
         void out;
         const markers = readdirSync(tmp).filter((n) => n.startsWith("openrig-resume-launch-"));
@@ -1221,7 +1230,7 @@ describe("the plugin's seat effects stay inside the seat's project", () => {
         stdio: ["pipe", "ignore", "ignore"],
       });
       child.on("error", fail); child.on("close", () => done());
-      child.stdin.end(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s-1" }));
+      sendHookInput(child, JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s-1" }), fail);
     });
     try {
       await post(seat, variant); // the launch folder as typed, Claude's value in the disk's (here: the other) case

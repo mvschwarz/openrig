@@ -145,7 +145,7 @@ it("counts terminal and scrubbed rows separately and does not project a blocked 
 });
 
 it.each([
-  ["format_unsupported", (file: string) => file.replace('"format":"openrig.queue-transfer/v2"', '"format":"openrig.queue-transfer/v3"')],
+  ["format_unsupported", (file: string) => file.replace('"format":"openrig.queue-transfer/v2"', '"format":"openrig.queue-transfer/v4"')],
   ["digest_mismatch", (file: string) => file.replace("archive body", "changed body")],
   ["origin_identity_missing", (file: string) => file.replace('"hostId":"origin"', '"hostId":null')],
   ["archive_invalid", (file: string) => {

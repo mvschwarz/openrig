@@ -203,6 +203,7 @@ import { PluginDiscoveryService } from "./domain/plugin-discovery-service.js";
 import { SkillLibraryDiscoveryService } from "./domain/skill-library-discovery.js";
 import { ContextPackLibraryService } from "./domain/context-packs/context-pack-library-service.js";
 import { openRigContextLibraryRoots } from "./domain/instance-initialization.js";
+import { runningShippedContextPacksRoot } from "./domain/builtin-startup-files.js";
 import { resolveSystemWorld } from "./domain/system-world.js";
 import { AgentImageLibraryService } from "./domain/agent-images/agent-image-library-service.js";
 import { SnapshotCapturer } from "./domain/agent-images/snapshot-capturer.js";
@@ -1026,10 +1027,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     try {
       const settings = new ContextPackSettingsStore();
       const policy = settings.resolveClaudeCompactionPolicy();
-      // The work and topology trees whose chain files the restore reads.
-      const root = (key: "workspace.root" | "topology.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
+      // The work and topology trees whose chain files the restore reads, and the context library its world profile serves.
+      const root = (key: "workspace.root" | "topology.root" | "context.root") => { const value = settings.resolveOne(key).value; return typeof value === "string" && value.trim() ? value : null; };
       return { extraInstructionFile: policy.messageFilePath || null, preparationRoot: policy.preparationRoot || null,
-        workspaceRoot: root("workspace.root"), topologyRoot: root("topology.root") };
+        workspaceRoot: root("workspace.root"), topologyRoot: root("topology.root"), contextRoot: root("context.root") };
     } catch { return null; }
   };
   const claudeResume = new ClaudeResumeAdapter(tmuxAdapter, { claudeManagedLaunch, seatLaunchEnvironment, openrigHome: OPENRIG_HOME, restoreReadPolicy,
@@ -1508,7 +1509,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         roots.push({ path: workspacePacksRoot, sourceType: "workspace" });
       }
     } catch { /* settings unavailable; fall through with user-file root only */ }
-    const builtinPacksRoot = nodePath.resolve(import.meta.dirname, "../context-packs");
+    const builtinPacksRoot = runningShippedContextPacksRoot();
     if (fs.existsSync(builtinPacksRoot)) {
       roots.unshift({ path: builtinPacksRoot, sourceType: "builtin" });
     }
@@ -2838,8 +2839,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         },
         capture: (rigId) => ({ snapshotId: snapshotCapture.captureSnapshot(rigId, "auto-rehydrate").id }),
         stopSeat: async ({ seatRef, reason, expected, recheck }) => {
-          // The pool's own stop: one that had no effect stays retryable, even on a session already exited or gone.
-          const stopped = await seatPoolStops.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), retryable: true });
+          // The pool's own stop: one that had no effect stays retryable, even on a session already exited or gone. It records
+          // no stop before a first start, which is a person's choice: the pool's `drained` phase is its own hold.
+          const stopped = await seatPoolStops.stopSeat({ seatRef, reason, operator: null, expected, ...(recheck ? { recheck } : {}), retryable: true,
+            recordBeforeFirstStart: false });
           if (stopped.ok) return { ok: true, ...(stopped.alreadyDown ? { alreadyDown: true as const, ...(stopped.message ? { message: stopped.message } : {}) } : {}) };
           return { ok: false, code: stopped.code, message: stopped.message, ...(stopped.partialEffect ? { partialEffect: true } : {}) };
         },

@@ -13,6 +13,7 @@ import type { RigRepository } from "../domain/rig-repository.js";
 import type { SnapshotRepository } from "../domain/snapshot-repository.js";
 import { assessCurrentStateRehydrateEligibility, snapshotMatchesCurrentOccupants } from "../domain/rehydrate-eligibility.js";
 import { readRestorePoolState } from "../domain/seat-pool-slots.js";
+import { seatsStoppedBeforeStart } from "../domain/seat-stop-before-start.js";
 import { readTopologyRoster } from "../domain/snapshot-capture.js";
 
 function getDeps(c: { get(key: never): unknown }): {
@@ -208,6 +209,9 @@ export function createRestoreCheckService(
       const rig = rigRepo.getRig(rigId);
       if (!rig) return { unavailable: `Rig ${rigId} no longer exists` };
       const poolState = readRestorePoolState(rigRepo.db, rig.nodes);
+      // Restore keeps these seats down as it does drained pool agents. Read beside the pool state, so a failed input read
+      // below keeps them.
+      const stoppedBeforeStart = seatsStoppedBeforeStart(rigRepo.db, rig.nodes.map((node) => node.id));
       try {
         const selected = snapshotRepo.selectRestoreUsable(rigId);
         if (!selected.ok || !snapshotMatchesCurrentOccupants(snapshotRepo.db, rig, selected.snapshot)) {
@@ -221,14 +225,15 @@ export function createRestoreCheckService(
           return {
             currentStateRehydrate: assessCurrentStateRehydrateEligibility(snapshotRepo.db, rig),
             poolState,
+            stoppedBeforeStart,
             reason: selected.ok ? "Selected snapshot names an older occupant" : selected.message,
             ...(notRestoredNodeIds ? { notRestoredNodeIds } : {}),
           };
         }
         return { snapshot: selected.snapshot, servicesRecord: rigRepo.getServicesRecord(rigId),
-          poolState };
+          poolState, stoppedBeforeStart };
       } catch (err) {
-        return { unavailable: err instanceof Error ? err.message : String(err), poolState };
+        return { unavailable: err instanceof Error ? err.message : String(err), poolState, stoppedBeforeStart };
       }
     },
     probeDaemonHealth: () => {
