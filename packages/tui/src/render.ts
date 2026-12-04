@@ -298,6 +298,7 @@ function operationalState(status: string, motion: MotionCtx): { mark: string; wo
   if (key === "failed" || key === "down") return { mark: "✕", word: "failed" };
   if (key === "idle") return { mark: "·", word: "idle" };
   if (key === "detached" || key === "stopped") return { mark: "○", word: "detached" };
+  if (key === "kept-down") return { mark: "○", word: "kept down" };
   return { mark: "?", word: "unknown" };
 }
 
@@ -1245,6 +1246,8 @@ function contentLines(state: ViewState, snap: FleetSnapshot, contentWidth: numbe
     const working = rows.filter((agent) => ["active", "working", "running"].includes(agent.status)).length;
     const attention = rows.filter((agent) => /attention|needs|blocked|unknown|failed/.test(agent.status)).length;
     lines.push({ text: `${rows.length} seats · ${working} working · ${attention} need attention · ${rows.reduce((n, agent) => n + queueFacts(snap, agent.session).count, 0)}${queueIncomplete(snap) ? "+ sampled" : ""} open rows` });
+    // #3395: what restore keeps down, and why, in the words restore and its plan use.
+    for (const agent of rows) if (agent.keptDown) lines.push({ text: `  ${seatName(agent.pod, agent.name)} kept down: ${agent.keptDown}` });
     if (!podFilter) lines.push(...recentLines(snap, { kind: "rig", rig: rig.name }, contentWidth, false, state.timeZone));
     return lines;
   }

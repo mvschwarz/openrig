@@ -48,6 +48,11 @@ const FIXTURES: Record<string, unknown> = {
   ],
   "/api/rigs/01JDOWN/nodes": [],
   "/api/rigs/01JDOWN/spec.json": { schemaVersion: 1, name: "downrig", version: "0.1.0", nodes: [], edges: [] },
+  // myrig reads running, but one of its seats doesn't: the TUI reads its rig-status for seats restore keeps down.
+  "/api/rigs/01JRIG/status": {
+    rigId: "01JRIG", rigName: "myrig", isKernel: false, status: "running", seatsTotal: 2, seatsRunning: 1,
+    recoverable: false, perSeat: [], src: [],
+  },
   "/api/rigs/01JDOWN/status": {
     rigId: "01JDOWN", rigName: "downrig", isKernel: false, status: "down", seatsTotal: 2, seatsRunning: 0,
     recoverable: true, perSeat: [], src: ["ps: 0/2 running · lifecycle=recoverable"],
@@ -215,6 +220,38 @@ describe("snapshot hydration over the §4.A reads (Phase 2)", () => {
     }}));
     const row=snap.hostsDown.find(row=>row.hostId==="rig:downrig");
     expect(row?.error).toBe("0/2 seats running"+(withWarning?"\n"+warning:""));
+  });
+
+  it("names what restore keeps down on a seat that isn't running, from rig-status's plan, on a rig that reads running (#3395)", async () => {
+    const node = (FIXTURES["/api/rigs/01JRIG/nodes"] as Array<Record<string, unknown>>)[0]!;
+    const seat = (logicalId: string, extra: Record<string, unknown> = {}) =>
+      ({ ...node, logicalId, nodeId: `n-${logicalId}`, canonicalSessionName: `${logicalId.replace(".", "-")}@myrig`, ...extra });
+    const down = { lifecycleState: "recoverable", sessionStatus: "exited", startupStatus: null, needsAttention: null, agentActivity: null, activityState: null, terminalActive: null };
+    const calls: string[] = [];
+    const snap = await hydrateSnapshot(fixtureClient({}, {
+      "/api/rigs/01JRIG/nodes": [
+        seat("dev.live"),
+        seat("dev.pw-s2", down),
+        seat("dev.ns", { ...down, lifecycleState: "attention_required", startupStatus: "attention_required", intentionallyStopped: true }),
+        seat("dev.idle", down),
+      ],
+      "/api/rigs/01JRIG/status": {
+        rigId: "01JRIG", rigName: "myrig", status: "running", seatsTotal: 4, seatsRunning: 1, perSeat: [
+          { logicalId: "dev.live", intendedAction: "kept-down", reason: "a running seat keeps its own state" },
+          { logicalId: "dev.pw-s2", intendedAction: "kept-down", reason: "drained pool agent, not started" },
+          { logicalId: "dev.ns", intendedAction: "kept-down", reason: "stopped before its first start, not started. Start it with: rig launch myrig dev.ns" },
+          { logicalId: "dev.idle", intendedAction: "resume-original" },
+        ],
+      },
+    }, calls));
+    const agents = myrig(snap).pods.flatMap((pod) => pod.agents);
+    const agent = (name: string) => agents.find((a) => a.name === name)!;
+    expect(calls).toContain("/api/rigs/01JRIG/status");
+    expect(agent("dev.pw-s2")).toMatchObject({ status: "kept-down", keptDown: "drained pool agent, not started" });
+    expect(agent("dev.ns")).toMatchObject({ status: "kept-down", keptDown: "stopped before its first start, not started. Start it with: rig launch myrig dev.ns" });
+    expect(agent("dev.live").status).not.toBe("kept-down");
+    expect(agent("dev.live").keptDown).toBeUndefined();
+    expect(agent("dev.idle").keptDown).toBeUndefined();
   });
 
   it("hydrates the execution projection through the existing generic view route", async () => {
