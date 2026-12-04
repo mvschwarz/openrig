@@ -534,4 +534,38 @@ describe("asks and answers on Slack (#4400, #4401; simulated Slack boundary)", (
       expect(messages[0]!.text).toContain("… · No answer is needed.");
     });
   });
+  it("keeps a long re-asked question complete after its seat moves to another channel", async () => {
+    const postAll = async (stage: string) => {
+      const alerts = await makeQueuePorts(repo, { loadHumanRegistry: () => registry }).listHumanAlerts({});
+      expect(alerts).toHaveLength(1);
+      for (const alert of alerts) expect(wire.dispatcher.dispatch("post_message", human, alert)).toMatchObject({ ok: true });
+      await vi.waitFor(() => {
+        for (const a of alerts) expect(repo.transitionLog.hasOwnerNotificationReceipt(a.qitemId, a.notificationKey!), stage + " receipt; messages=" + messages.length + "; last=" + repo.transitionLog.listForQitem(a.qitemId).at(-1)?.transitionNote).toBe(true);
+      });
+    };
+    const body = Array.from({ length: 150 }, (_, i) => "Context-" + i + " belongs in the full release question before the person decides.").join("\n") + "\nEND-OF-QUESTION";
+    const work = await repo.create({ sourceSession: "lead@rig", destinationSession: "worker@rig",
+      summary: "Long release question", body, nudge: false });
+    repo.claim({ qitemId: work.qitemId, destinationSession: "worker@rig" });
+    repo.update({ qitemId: work.qitemId, actorSession: "worker@rig", state: "blocked", blockedOn: human,
+      transitionNote: "Waiting for the full question's answer." });
+    await postAll("initial");
+    const before = messages.length;
+    expect(before).toBeGreaterThan(1);
+    saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: "C-ASKS", secretsEnvFile: join(home, "fake.env"),
+      channelMap: [{ match: "worker@rig", channel: "C-MOVED" }] }, home);
+    nextPass();
+    timerFires(work.qitemId);
+    resumeAndPark(work.qitemId, "worker@rig");
+    await postAll("remapped");
+    const moved = messages.slice(before);
+    expect(moved.length).toBeGreaterThan(1);
+    expect(moved.every((m) => m.channel === "C-MOVED")).toBe(true);
+    expect(moved[0]!.thread_ts).toBeUndefined();
+    expect(moved.map((m) => m.text).join("\n")).toContain("END-OF-QUESTION");
+    expect([...moved.map((m) => m.text).join("\n").matchAll(/Context-(\d+)/g)].map((m) => Number(m[1])))
+      .toEqual(Array.from({ length: 150 }, (_, i) => i));
+    expect(moved.map((m) => m.text).join("\n")).not.toContain("Reminder:");
+  });
+
 });
