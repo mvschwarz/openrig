@@ -882,10 +882,20 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
   const where = remote ? ` on host '${remote}'` : "";
   let mayDeliverAgain = false;
   const unknown = (why: string) => ({ row: null, note: `${why} The outcome is still unknown. ${mayDeliverAgain
-    ? `The receiving daemon can't match a retry to this create, so a retry may deliver it again: check that host first, then retry with the same --id ${shellQuote(qitemId)} only if it isn't there.`
+    ? `The receiving daemon may not be able to match a retry to this create, so a retry may deliver it again: check that host first, then retry with the same --id ${shellQuote(qitemId)} only if it isn't there.`
     : `Retry with the same --id ${shellQuote(qitemId)}.`}` });
   const target = await queueReadTarget(deps, client, hostId);
-  if ("error" in target) return unknown(`This CLI couldn't read the row back ${target.error}.`);
+  if ("error" in target) {
+    // No read-back, so nothing shows whether a retry would be matched there: the advice follows what's known about the sender
+    // the forward carried. A forward from a daemon with a readable host id, for a create naming its seat, carries it.
+    try {
+      const { session, originUnknown } = await client.senderIdentity();
+      mayDeliverAgain = originUnknown || session === undefined || (await daemonSelfHostId(client)) == null;
+    } catch {
+      mayDeliverAgain = true;
+    }
+    return unknown(`This CLI couldn't read the row back ${target.error}.`);
+  }
   try {
     // The sender that daemon recorded for this write: the daemon this CLI reached (it relays a forwarded create, and is
     // a proven local create's own host), when the create named its seat, wasn't marked origin-unknown, and that daemon's
@@ -899,7 +909,12 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
     const sessionHost = session?.trim().split("@")[2];
     const direct = !target.remote && !!sessionHost && sender !== undefined && sessionHost !== sender;
     // No sender the receiving daemon could record: a retry isn't matched to this create there, except a local caller's.
-    mayDeliverAgain = originUnknown || direct || (session === undefined && !!target.remote);
+    // #4345: a forward from a daemon with no host id (or whose id this CLI couldn't read) may carry no relay header either.
+    // A session naming a host, with no host id to compare it with, can't be shown to have reached its own daemon. Nor can a
+    // create with no seat that reached the endpoint by URL (OPENRIG_URL): only this home's own daemon matches its retry.
+    const seatlessAtOtherEndpoint = session === undefined && !target.remote && !(await client.isLocalInstance().catch(() => false));
+    mayDeliverAgain = originUnknown || direct || (session === undefined && !!target.remote) || seatlessAtOtherEndpoint
+      || (sender === undefined && (!!target.remote || !!sessionHost));
     const noRecordedSender = originUnknown ? "This create's sender is marked unknown, so the daemon that holds it recorded no sender for it."
       : session === undefined ? "This create named no sender seat, so the daemon that holds it recorded no sender for it."
       : sender === undefined ? (hostIdRead === null ? "This daemon reports no host id, so no sender was recorded for this create."
@@ -948,6 +963,11 @@ async function readBackCreate(deps: QueueDeps, client: DaemonClient, hostId: str
       return { row: null, note: `This sender's item ${qitemId} arrived${where} as ${answer.localQitemId}, which is no longer there (erased or moved); nothing was made again. Don't retry it as new work.` };
     }
     const heldBy = answer?.rowUnderId;
+    // The receiver says the row under this id has no recorded sender (a request relayed by a proxy, for one): a retry isn't
+    // matched to it there, whatever host id the daemon reported.
+    // Both of the route's answers that mean no sender was recorded: a row with the cross-host tag (a forward that arrived without
+    // its relay header, say) and any other.
+    if (heldBy === "sender-unrecorded" || heldBy === "cross-host-unrecorded") mayDeliverAgain = true;
     if (heldBy === "none") return unknown(`No row for ${qitemId} from this sender${where} yet (read back once); it may still commit.`);
     return unknown(`No row for ${qitemId} from this sender${where} can be shown: a row with this ID there is ${heldBy === "another-sender" ? "another sender's work" : "work whose sender wasn't recorded"}, not shown to be this create. Don't reuse this ID for other work.`);
   } catch (err) {
