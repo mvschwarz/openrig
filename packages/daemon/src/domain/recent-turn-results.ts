@@ -22,17 +22,26 @@ type Report = Omit<Row, "episode" | "source"> & {
   readonly source: Exclude<Source, "pi-usage">;
   readonly nodeId: string;
   readonly generation: string;
+  readonly reporterId?: string;
 };
 
 export function recordTurnResult(db: Database.Database, report: Report): void {
-  const { nodeId, generation, sequence, source, at, marker } = report;
+  const { nodeId, generation, sequence: reporterSequence, source, at, marker, reporterId = "" } = report;
   db.transaction(() => {
-    const previous = db.prepare(`SELECT sequence, episode FROM seat_turn_results WHERE node_id = ? AND generation = ?
-      ORDER BY sequence DESC LIMIT 1`).get(nodeId, generation) as Pick<Row, "sequence" | "episode"> | undefined;
+    const previous = db.prepare(`SELECT sequence, episode, reporter_id AS reporterId, reporter_sequence AS reporterSequence,
+      observed_at AS at FROM seat_turn_results WHERE node_id = ? AND generation = ?
+      ORDER BY sequence DESC LIMIT 1`).get(nodeId, generation) as
+      (Pick<Row, "sequence" | "episode" | "at"> & { reporterId: string; reporterSequence: number }) | undefined;
     const outcome = classifyStopReason(marker);
-    if (!outcome || (previous && sequence <= previous.sequence)) return;
+    if (!outcome) return;
+    if (previous?.reporterId === reporterId && reporterSequence <= previous.reporterSequence) return;
+    if (previous && previous.reporterId !== reporterId && (at < previous.at || db.prepare(`SELECT 1 FROM seat_turn_results
+      WHERE node_id = ? AND generation = ? AND reporter_id = ?`).get(nodeId, generation, reporterId))) return;
+    // Keep episode keys monotonic across reporters, including ones from before the migration.
+    const sequence = Math.max((previous?.sequence ?? 0) + 1, reporterSequence);
     const episode = outcome === "succeeded" ? null : previous?.episode ?? (outcome === "failed" ? sequence : null);
-    db.prepare(`INSERT INTO seat_turn_results VALUES (?, ?, ?, ?, ?, ?, ?)`).run(nodeId, generation, sequence, source, at, marker, episode);
+    db.prepare(`INSERT INTO seat_turn_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(nodeId, generation, sequence, source, at, marker, episode, reporterId, reporterSequence);
     db.prepare(`DELETE FROM seat_turn_results WHERE node_id = ? AND (generation <> ? OR sequence < COALESCE((
       SELECT sequence FROM seat_turn_results WHERE node_id = ? AND generation = ? ORDER BY sequence DESC LIMIT 1 OFFSET ?), 0))`)
       .run(nodeId, generation, nodeId, generation, LIMIT - 1);
@@ -45,12 +54,13 @@ export function recordTurnResult(db: Database.Database, report: Report): void {
 }
 
 export function parseTurnResult(body: Record<string, unknown>, source: Report["source"]) {
-  const { generation, sequence, occurredAt, turnMarker: marker } = body;
+  const { generation, sequence, occurredAt, turnMarker: marker, runId, reporterId } = body;
   if (typeof generation !== "string" || typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 1
     || typeof occurredAt !== "string" || !Number.isFinite(Date.parse(occurredAt))) return null;
   if (marker !== "stop" && marker !== "error" && marker !== "aborted" && marker !== "length"
     && marker !== "retry" && marker !== "process-error") return null;
-  return { generation, sequence, source, at: new Date(occurredAt).toISOString(), marker } satisfies Omit<Report, "nodeId">;
+  const reporter = typeof runId === "string" ? runId : typeof reporterId === "string" ? reporterId : undefined;
+  return { generation, sequence, source, at: new Date(occurredAt).toISOString(), marker, reporterId: reporter } satisfies Omit<Report, "nodeId">;
 }
 
 export function readTurnResults(db: Database.Database, nodeId: string, generation: string | null, piBootAt?: string) {

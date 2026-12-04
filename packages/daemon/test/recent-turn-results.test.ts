@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { turnResultsSchema } from "../src/db/migrations/209_seat_turn_results.js";
 import { seatTurnFailureNoticesPendingSchema } from "../src/db/migrations/210_seat_turn_failure_notices_pending.js";
+import { turnResultReporterSchema } from "../src/db/migrations/211_turn_result_reporter.js";
 import { piUsageEntriesSchema } from "../src/db/migrations/107_pi_usage_entries.js";
 import { PiTurnResults } from "../src/adapters/pi-turn-results.js";
 import { classifyStopReason, readTurnResults, recordTurnResult } from "../src/domain/recent-turn-results.js";
@@ -9,7 +10,7 @@ import { classifyStopReason, readTurnResults, recordTurnResult } from "../src/do
 const at = "2026-12-03T08:00:00.000Z";
 const setup = () => {
   const db = new Database(":memory:");
-  db.exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY); INSERT INTO nodes VALUES ('node'); ${piUsageEntriesSchema.sql} ${turnResultsSchema.sql} ${seatTurnFailureNoticesPendingSchema.sql}`);
+  db.exec(`CREATE TABLE nodes (id TEXT PRIMARY KEY); INSERT INTO nodes VALUES ('node'); ${piUsageEntriesSchema.sql} ${turnResultsSchema.sql} ${seatTurnFailureNoticesPendingSchema.sql} ${turnResultReporterSchema.sql}`);
   return { db, [Symbol.dispose]: () => db.close() };
 };
 

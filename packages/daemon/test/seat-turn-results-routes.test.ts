@@ -42,15 +42,30 @@ function fixture() {
   });
   app.route("/activity", activityRoutes);
   app.route("/health", healthRoutes());
-  const post = (sequence: number, turnMarker: string) => app.request("/activity/hooks", {
+  const post = (sequence: number, turnMarker: string, reporterId = "first-run") => app.request("/activity/hooks", {
     method: "POST", headers: { authorization: "Bearer hook-token", "content-type": "application/json" },
     body: JSON.stringify({ eventFamily: "turn_result", runtime: "pi", sessionName, nodeId: seat.id,
-      generation, sequence, turnMarker, occurredAt: "2026-12-03T08:00:00.000Z" }),
+      generation, sequence, reporterId, turnMarker, occurredAt: "2026-12-03T08:00:00.000Z" }),
   });
   const health = async () => (await app.request(`/health?scope_type=seat&scope_id=${seat.id}`)).json();
   const notices = () => db.prepare("SELECT destination_session FROM queue_items ORDER BY qitem_id").all();
   return { queue, owner, occupy, post, health, notices };
 }
+
+it("accepts a restarted reporter's first success without reopening on an old duplicate", async () => {
+  const { post, health, notices } = fixture();
+  await post(39, "error");
+  await post(40, "error");
+  await post(1, "stop", "new-run");
+  await post(40, "error");
+
+  expect(await health()).toMatchObject({ turnResults: { seats: [{ turnResults: {
+    state: "succeeded", episode: null, counts: { failed: 2, succeeded: 1 },
+  } }] } });
+  expect(notices()).toHaveLength(1);
+  await post(2, "error", "new-run");
+  expect(notices()).toHaveLength(2);
+});
 
 it("keeps turn results separate from activity and routes one notice per failure episode", async () => {
   const { owner, occupy, post, health, notices } = fixture();

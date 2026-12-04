@@ -1614,6 +1614,7 @@ export class RunnerCore {
   }
 
   private readonly turnResults = new PiTurnResults();
+  private readonly turnResultReporterId = randomUUID();
   private turnResultSequence = 0;
   private readonly pendingTurnResults: Record<string, unknown>[] = [];
   private postingTurnResults = false;
@@ -1628,7 +1629,7 @@ export class RunnerCore {
     this.pendingTurnResults.push({ eventFamily: "turn_result", turnMarker: marker, sequence: ++this.turnResultSequence,
       sessionName: this.identity.sessionName, nodeId: this.identity.nodeId ?? null,
       generation: this.identity.generation, runtime: this.runtime, occurredAt: this.io.now(),
-      ...(this.identity.runId ? { runId: this.identity.runId } : {}) });
+      ...(this.identity.runId ? { runId: this.identity.runId } : { reporterId: this.turnResultReporterId }) });
     void this.retryTurnResults();
   }
 

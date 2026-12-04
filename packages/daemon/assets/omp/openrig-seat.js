@@ -2,7 +2,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 /** The sidecar and post contract this file speaks. The daemon refuses nothing on it; it is recorded for diagnosis. */
 export const SEAT_PROTOCOL = 1;
@@ -94,6 +94,7 @@ export function createSeatReporter(options) {
 
   let sequence = 0;
   let turnResultSequence = 0;
+  const turnResultReporterId = randomUUID();
   let turn = 0;
   let turnOpen = false;
   /** Held from an approval request or a failed turn until the agent moves again: no idle report is sent while set. */
@@ -367,7 +368,7 @@ export function createSeatReporter(options) {
       if (["retry", "stop", "error", "aborted", "length"].includes(marker)) {
         void enqueue({ eventFamily: "turn_result", turnMarker: marker, sequence: ++turnResultSequence,
           sessionName: seat.sessionName, nodeId: seat.nodeId, generation: seat.generation,
-          runtime: "omp-tui", occurredAt: now() });
+          runtime: "omp-tui", reporterId: turnResultReporterId, occurredAt: now() });
       }
       // Not a settle: OMP continues on its own, or a background job will resume the session.
       if (event?.willContinue === true) {
