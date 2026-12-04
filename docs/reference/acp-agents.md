@@ -140,6 +140,11 @@ the run's log file, not on the row.
 - **OpenClaw:** `openclaw acp` is a bridge to a running OpenClaw Gateway, so start the Gateway first, then run, for
   example, `rig acp run <row> -- openclaw acp --url ws://127.0.0.1:18789 --token-file <file>`. Its permission requests
   come from the Gateway's exec approvals.
+- **AtomCode:** a Rust terminal coding agent that ships its own ACP server, so no adapter package is needed:
+  `rig acp run <row> --cwd <work folder> -- atomcode acp`. Its `initialize` answers `protocolVersion` 1 with
+  `loadSession`, session list/delete/resume/close, `additionalDirectories` and image prompts, and it reports no
+  `authMethods` — login is handled by `atomcode login` on its side, so nothing to forward. Credentials and skills come
+  from its own `ATOMCODE_HOME`; the run's environment does not need provider keys.
 - **Continuing a session:** `--load-session <id>` continues an earlier session when the agent advertises loading. If it
   doesn't, or the load fails, the run reports that and starts nothing new.
 
