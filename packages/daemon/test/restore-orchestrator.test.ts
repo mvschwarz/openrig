@@ -38,6 +38,7 @@ import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
 import { PeriodicSnapshotScheduler } from "../src/domain/periodic-snapshot-scheduler.js";
 import { NodeLauncher } from "../src/domain/node-launcher.js";
 import { RestoreOrchestrator, rollupRestoreRigResult, snapshotLaunchOutcome } from "../src/domain/restore-orchestrator.js";
+import { readFreshOccupantRelations } from "../src/domain/fresh-occupant-relation.js";
 import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
 import type { RuntimeAdapter } from "../src/domain/runtime-adapter.js";
 import { ClaudeResumeAdapter } from "../src/adapters/claude-resume.js";
@@ -896,6 +897,53 @@ describe("RestoreOrchestrator", () => {
       expect(claude.resume).not.toHaveBeenCalled();
       expect(db.prepare("SELECT * FROM sessions ORDER BY id").all()).toEqual(before);
     });
+
+  // A relaunch (stop, then launch) between a fresh launch and the next periodic snapshot resumed the conversation the
+  // fresh launch had replaced, because the newest snapshot still named it.
+  describe("a conversation a later fresh launch retired", () => {
+    function freshLaunchAfterSnapshot() {
+      const original = seedRigAndSnapshot({ nodes: [{ logicalId: "worker", role: "worker", runtime: "claude-code" }],
+        edges: [], resumeType: "claude_id", resumeToken: "before-fresh" });
+      const periodic = snapshotCapture.captureSnapshot(original.rigId, "auto-periodic");
+      const node = original.data.nodes[0]!;
+      db.prepare("UPDATE sessions SET status = 'superseded' WHERE node_id = ?").run(node.id);
+      const fresh = sessionRegistry.registerSession(node.id, "r99-fresh", "fresh");
+      sessionRegistry.updateResumeToken(fresh.id, "claude_id", "the-fresh-conversation");
+      sessionRegistry.updateStatus(fresh.id, "running");
+      db.prepare("INSERT INTO events (rig_id, node_id, type, payload) VALUES (?, ?, 'seat.fresh_launched', ?)").run(original.rigId, node.id,
+        JSON.stringify({ nodeId: node.id, sessionId: fresh.id, newGeneration: sessionRegistry.currentOccupantTenure(node.id)!.generationUuid }));
+      return { original, periodic, node, fresh };
+    }
+
+    it("isn't resumed from a snapshot taken before that launch: the launch parks, and the launch plan says so first", async () => {
+      const { original, periodic, node, fresh } = freshLaunchAfterSnapshot();
+      sessionRegistry.updateStatus(fresh.id, "exited"); // a Restart's stop
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(periodic.id);
+      const plan = buildRestorePlanPreview(rigRepo.getRig(original.rigId)!, periodic, [], undefined, Date.now(), readFreshOccupantRelations(db, original.rigId));
+      expect(plan.nodes.find((n) => n.logicalId === "worker")).toMatchObject({ intendedAction: "awaiting-decision", reason: expect.stringContaining("a later fresh launch of worker replaced") });
+      const before = db.prepare("SELECT * FROM sessions ORDER BY id").all();
+      const tmux = mockTmux();
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux, claude, listProcesses: nativeLineage("claude-code", "before-fresh") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]).toMatchObject({ status: "awaiting-decision", error: expect.stringContaining("a later fresh launch of worker replaced") });
+      expect(claude.resume).not.toHaveBeenCalled();
+      expect(db.prepare("SELECT * FROM sessions ORDER BY id").all()).toEqual(before);
+      expect(node.id).toBe(fresh.nodeId);
+    });
+
+    it("resumes the fresh launch's own conversation once a snapshot names it", async () => {
+      const { original, fresh } = freshLaunchAfterSnapshot();
+      const named = snapshotCapture.captureSnapshot(original.rigId, "fresh-launch");
+      sessionRegistry.updateStatus(fresh.id, "exited");
+      expect(snapshotRepo.findLatestRestoreUsable(original.rigId)?.id).toBe(named.id);
+      const claude = mockClaudeResume();
+      const result = await createOrchestrator({ tmux: mockTmux(), claude, listProcesses: nativeLineage("claude-code", "the-fresh-conversation") })
+        .launchSingleNode(original.rigId, "worker");
+      expect(result.launched?.[0]?.status).toBe("resumed");
+      expect(vi.mocked(claude.resume).mock.calls[0]).toEqual(expect.arrayContaining(["the-fresh-conversation"]));
+    });
+  });
 
   it("#1822 passes the carried source to a pod-aware runtime adapter", async () => {
     const { StubRuntimeAdapter } = await import("../src/adapters/stub-runtime-adapter.js");

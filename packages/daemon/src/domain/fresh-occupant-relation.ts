@@ -35,6 +35,18 @@ export function readFreshOccupantRelations(db: Database.Database, rigId: string)
   return relation;
 }
 
+/** Whether a snapshot's occupant is a conversation the seat's current fresh launch retired: its session started before the
+ *  session that fresh launch recorded (session ids are time-ordered). A later session of the fresh launch's own
+ *  conversation, such as a resume of it, started after it and isn't retired. No recorded fresh launch, or a contradictory
+ *  one, retires nothing. */
+export function retiredByFreshLaunch(occupantSessionId: string, freshSessionId: string | null | undefined): boolean {
+  return !!freshSessionId && occupantSessionId < freshSessionId;
+}
+
+export function retiredByFreshLaunchReason(logicalId: string): string {
+  return `The snapshot's occupant is a conversation that a later fresh launch of ${logicalId} replaced, so it isn't resumed.`;
+}
+
 /** The event seq of each node's current-generation fresh launch that reached
  * ready. A restore attempt that started before it describes the retired
  * occupant, not the current one. A launch that needed attention, failed,

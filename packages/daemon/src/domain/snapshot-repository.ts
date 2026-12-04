@@ -69,13 +69,15 @@ export class SnapshotRepository {
    * structural metadata `RestoreOrchestrator.restore`'s pre-validation requires.
    *
    * OPR.0.3.4.9 Option Y: prefers the most-recent of the crash-insurance tier
-   * {auto-pre-down, auto-periodic, runtime-switch} -- the freshest wins. A newer
+   * {auto-pre-down, auto-periodic, runtime-switch, fresh-launch, handover} -- the freshest wins. A newer
    * auto-periodic beats a stale auto-pre-down (the crash fix); a genuinely-
    * fresher auto-pre-down still wins (graceful-cycle preserved). Manual,
    * pre_restore, and auto-rehydrate remain below the tier (unchanged). Slice 16: a committed runtime switch
-   * captures `runtime-switch` in the tier, so an older automatic snapshot can't restore the seat's previous runtime.
+   * captures `runtime-switch` in the tier, so an older automatic snapshot can't restore the seat's previous runtime. A fresh
+   * launch and a handover commit capture `fresh-launch` and `handover` there for the same reason: an older automatic
+   * snapshot would resume the conversation they replaced.
    *
-   * The SQL query orders by `(kind IN ('auto-pre-down','auto-periodic','runtime-switch')) DESC,
+   * The SQL query orders by `(kind IN ('auto-pre-down','auto-periodic','runtime-switch','fresh-launch','handover')) DESC,
    * created_at DESC, rowid DESC`. The in-memory loop validates each candidate and
    * skips snapshots with corrupted JSON or missing topology metadata, returning
    * the first usable row. Returns null when no usable snapshot exists.
@@ -91,7 +93,7 @@ export class SnapshotRepository {
     // between the ranking and its read is skipped like an unusable one.
     const ids = this.db
       .prepare(
-        "SELECT id FROM snapshots WHERE rig_id = ? ORDER BY (kind IN ('auto-pre-down', 'auto-periodic', 'runtime-switch')) DESC, created_at DESC, rowid DESC"
+        "SELECT id FROM snapshots WHERE rig_id = ? ORDER BY (kind IN ('auto-pre-down', 'auto-periodic', 'runtime-switch', 'fresh-launch', 'handover')) DESC, created_at DESC, rowid DESC"
       )
       .all(rigId) as Array<{ id: string }>;
 
@@ -217,7 +219,7 @@ export class SnapshotRepository {
         mode,
         rationale: mode === "explicit"
           ? "operator selected this exact restore-usable snapshot"
-          : "automatic crash-insurance ranking prefers auto-pre-down/auto-periodic/runtime-switch, then newest usable",
+          : "automatic crash-insurance ranking prefers auto-pre-down/auto-periodic/runtime-switch/fresh-launch/handover, then newest usable",
         newerUsableAlternative: newer ? summarizeSnapshot(newer, nowMs) : null,
       },
     };

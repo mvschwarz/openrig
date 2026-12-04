@@ -16,7 +16,7 @@ import type Database from "better-sqlite3";
 import { resolveActiveSnapshotSession, deriveRehydrateOccupantsByNode, deriveRehydrateSessionIdByNode, activeOccupantAmbiguityError, absentSeatResumeHistory, absentSeatResumeHistoryError, type ActiveOccupantResolution } from "./active-occupant.js";
 import type { RigWithRelations, Snapshot } from "./types.js";
 import type { RestorePermissionPreview } from "./permission-account.js";
-import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
+import { readFreshOccupantRelations, retiredByFreshLaunch, retiredByFreshLaunchReason } from "./fresh-occupant-relation.js";
 import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { communityLaunchOnlyRestoreReason, effectiveRestorePolicy, isOrdinaryTerminalSeat, type RestoreSeatFacts } from "./restore-policy.js";
 import { communityHarnessOf } from "./built-in-runtimes.js";
@@ -382,6 +382,9 @@ export function buildRestorePlanPreview(
       ? { intendedAction: "kept-down" as const, reason: stoppedBeforeStartReason(node.logicalId, rig.rig.name) }
       : runtimeError
       ? { intendedAction: "awaiting-decision" as const, reason: runtimeError }
+      // As apply: a snapshot occupant that the seat's current fresh launch retired isn't resumed.
+      : snapshot && !freshRequested && resolution.kind === "resolved" && retiredByFreshLaunch(resolution.session.id, recorded[node.id])
+      ? { intendedAction: "awaiting-decision" as const, reason: retiredByFreshLaunchReason(node.logicalId) }
       : intendedActionFor(resolution.kind === "resolved" ? resolution.session : null,
         resolution.kind === "ambiguous" ? resolution : null, freshRequested, seat,
         { logicalId: node.logicalId, rigName: rig.rig.name, row: snapshot?.data.periodicResumeSourcesByNode?.[savedNodeId] ?? absentSeatResumeHistory(sessionRows, savedNodeId, seat.declaredRestorePolicy), stoppedCurrent });

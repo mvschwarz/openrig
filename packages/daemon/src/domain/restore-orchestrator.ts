@@ -31,7 +31,7 @@ import { noticeLine, type TmuxAdapter } from "../adapters/tmux.js";
 import type { ClaudeResumeAdapter } from "../adapters/claude-resume.js";
 import type { CodexResumeAdapter } from "../adapters/codex-resume.js";
 import { seatRuntimeHome } from "./seat-runtime-home.js";
-import { readFreshOccupantRelations } from "./fresh-occupant-relation.js";
+import { readFreshOccupantRelations, retiredByFreshLaunch, retiredByFreshLaunchReason } from "./fresh-occupant-relation.js";
 import type { PiResumeAdapter } from "../adapters/pi-resume.js";
 import type { OmpTuiResumeAdapter } from "../adapters/omp-tui-resume.js";
 import type { OmpResumeAdapter } from "../adapters/omp-resume.js";
@@ -1581,6 +1581,15 @@ export class RestoreOrchestrator {
           error: `The snapshot's occupant is no longer ${node.logicalId}'s current session. No session was started. Restore the original session manually, or deliberately start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
           ...notStarted };
       }
+    }
+    // A conversation a later fresh launch retired is never resumed, as a periodic carry already holds: a snapshot taken
+    // before that launch still names it as the occupant. Park for a decision; an explicit history selection or --fresh
+    // deliberately overrides this.
+    if (occupantResolution.kind === "resolved" && !selectedHistory && !freshRequested
+      && retiredByFreshLaunch(occupantResolution.session.id, readFreshOccupantRelations(this.db, rigId)[seatNodeId])) {
+      return { nodeId, logicalId: node.logicalId, status: "awaiting-decision",
+        error: `${retiredByFreshLaunchReason(node.logicalId)} No session was started. Restore the original session manually, or deliberately start only this seat fresh: ${this.freshSeatCommand(rigId, data, node.logicalId)}.`,
+        ...notStarted };
     }
     const carried = opts?.resumePeriodicCarry && !selectedHistory && !freshRequested
       && (declaredRestorePolicy ?? "resume_if_possible") === "resume_if_possible"
