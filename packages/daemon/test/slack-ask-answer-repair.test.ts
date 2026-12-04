@@ -14,7 +14,7 @@ import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { archiveAgedTerminalTransitions } from "../src/domain/queue-retention.js";
 import { EventBus } from "../src/domain/event-bus.js";
-import { QueueRepository } from "../src/domain/queue-repository.js";
+import { ANSWER_NOT_RETURNED_PREFIX, QueueRepository } from "../src/domain/queue-repository.js";
 import { buildSlackGatewayWire, makeHumanReplyResolver } from "../src/domain/gateway/slack/slack-subsystem.js";
 import { MissionControlWriteContract } from "../src/domain/mission-control/mission-control-write-contract.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
@@ -491,6 +491,47 @@ describe("asks and answers on Slack (#4400, #4401; simulated Slack boundary)", (
       await vi.waitFor(() => expect(updates.length).toBeGreaterThan(0));
       expect(messages[0]!.text).toMatch(/^Done/);
       expect(messages[0]!.text).toContain("Resolution: Friday-current-resolution");
+    });
+
+    it("counts an answer kept on the ask: the re-park asks in full, and the earlier card isn't Asked again", async () => {
+      const ask = await parkedDecision();
+      // The daemon's own note when a person's answer is kept on the ask because its asker's rig isn't known here.
+      repo.transitionLog.append({ qitemId: ask.qitemId, state: "blocked", actorSession: "daemon@system",
+        transitionNote: `${ANSWER_NOT_RETURNED_PREFIX} lead@elsewhere references an unknown rig, so the answer is kept on ${ask.qitemId}`
+          + `\nanswered by: ${human}\nFriday works.` });
+      timerFires(ask.qitemId);
+      resumeAndPark(ask.qitemId, "author@rig");
+      expect(await sweep()).toBe(1);
+      expect(messages[2]!.text).not.toContain("Reminder:");
+      nextPass();
+      await vi.waitFor(() => expect(updates.some((u) => u.ts === messages[1]!.ts)).toBe(true));
+      const card = updates.filter((u) => u.ts === messages[1]!.ts).at(-1)!;
+      expect(String(card.text).split("\n")[0]).not.toMatch(/^Asked again/);
+    });
+
+    it("asks in full, as a new message, when the seat was remapped to another channel since its earlier question", async () => {
+      const work = await parkedWork();
+      // The seat's channel map now names another channel: the earlier root there can't carry this post (#192).
+      saveConfig({ ...DEFAULT_CONFIG, enabled: true, channel: "C-ASKS", secretsEnvFile: join(home, "fake.env"),
+        channelMap: [{ match: "worker@rig", channel: "C-MOVED" }] }, home);
+      nextPass();
+      timerFires(work.qitemId);
+      resumeAndPark(work.qitemId, "worker@rig");
+      expect(await sweep()).toBe(1);
+      expect(messages[1]!.channel).toBe("C-MOVED");
+      expect(messages[1]!.thread_ts).toBeUndefined();
+      expect(messages[1]!.text).toContain("Need the person's pick of the release day");
+      expect(messages[1]!.text).not.toContain("Reminder:");
+    });
+
+    it("posts a closed notice whose resolution passes the status limit once escaped, shortened rather than refused", async () => {
+      const row = await repo.create({ sourceSession: "worker@rig", destinationSession: human, summary: "Answer",
+        body: "Friday.", humanIntent: "update", nudge: false });
+      repo.update({ qitemId: row.qitemId, actorSession: "worker@rig", state: "done", closureReason: "no-follow-on",
+        resolution: "&".repeat(800) });
+      expect(await sweep()).toBe(1);
+      expect(messages[0]!.text).toContain("Resolution: &amp;&amp;");
+      expect(messages[0]!.text).toContain("… · No answer is needed.");
     });
   });
 });

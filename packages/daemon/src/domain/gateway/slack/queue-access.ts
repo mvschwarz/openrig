@@ -6,7 +6,7 @@
 //   - reads are unbounded (the B5 lesson: a default limit silently truncates a large backlog).
 
 import { createHash } from "node:crypto";
-import { humanAnswerId, isTerminalState, type QueueRepository, type QueueItem as RepoQueueItem } from "../../queue-repository.js";
+import { ANSWER_NOT_RETURNED_PREFIX, humanAnswerId, isTerminalState, type QueueRepository, type QueueItem as RepoQueueItem } from "../../queue-repository.js";
 import { loadHumanRegistry, registeredPeople, resolveRegisteredHumanAddress, type LoadResult, type HumanFragment } from "../human-registry.js";
 import { sharedChannelAddresses } from "../participants.js";
 import { SLACK_ATTACHMENTS_HEADINGS, SLACK_ATTACHMENTS_TAG_PREFIX } from "./inbound.js";
@@ -58,15 +58,19 @@ export function askContentKey(q: Pick<QueueItem, "summary" | "body" | "humanQues
 
 /** #4400: whether a later park asks the same person again what an earlier episode (`from`) asked, unanswered. Between the
  *  two (`to` is the later park): nothing closed the row or resolved its decision, no registered person acted on it, and the
- *  park's own timer fired. And no typed answer was written for the earlier episode: a typed answer is its own row (one per
- *  ask, or per parked episode) and leaves no mark on the ask. The reminder and the "Asked again" label both decide with this,
+ *  park's own timer fired, and no answer was kept on the ask (the daemon's note when the asker's rig isn't known here; the
+ *  same trust rule as QueueRepository.answerNotReturned). And no typed answer was written for the earlier episode: a typed
+ *  answer is its own row (one per ask, or per parked episode) and leaves no mark on the ask. The reminder and the "Asked again" label both decide with this,
  *  and each checks the person itself. */
 export function askedAgainUnanswered(qitemId: string, history: readonly QueueTransition[], from: number, to: number,
   facts: { isPerson: (actor: string) => boolean; hasAnswerRow: (answerId: string) => boolean }): boolean {
   const prior = history[from];
   if (!prior || from < 0 || to <= from) return false;
   const between = history.slice(from + 1, to);
-  if (between.some((t) => isTerminalState(t.state) || t.ownerNotificationKind === "human-decision-resolved" || facts.isPerson(t.actorSession))) return false;
+  const keptAnswer = (t: QueueTransition) => t.actorSession === "daemon@system" && t.identityProvenance === null
+    && (t.transitionNote ?? "").startsWith(ANSWER_NOT_RETURNED_PREFIX);
+  if (between.some((t) => isTerminalState(t.state) || t.ownerNotificationKind === "human-decision-resolved" || facts.isPerson(t.actorSession)
+    || keptAnswer(t))) return false;
   if (!between.some((t) => (t.transitionNote ?? "").startsWith("park wake fired: watchdog "))) return false;
   return !facts.hasAnswerRow(prior.state === "blocked" ? humanAnswerId(qitemId, `${qitemId}:${prior.transitionId}`) : humanAnswerId(qitemId));
 }

@@ -787,7 +787,8 @@ export class QueueTransitionLog {
   /**
    * #4401 — rows a sender closed `done` (no-follow-on, or no reason) since `sinceIso` whose create-time notice to a person
    * (still their latest owner notification, an ALERT or NOTICE ask or update) never reached a connector: no post, mark,
-   * acceptance or transport failure is recorded for it, and no person resolved it. Their content is still owed to that
+   * acceptance or transport failure is recorded for that notice (per notice: an earlier episode's delivery doesn't cover this
+   * notice's content), and no person resolved it. Their content is still owed to that
    * person, as a closed notice. The read ranges over recently updated rows only (`+state` keeps the planner on the
    * ts_updated index), so retained closed rows aren't scanned and nothing older than the window is offered.
    */

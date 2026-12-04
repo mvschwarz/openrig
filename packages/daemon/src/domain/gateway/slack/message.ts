@@ -607,10 +607,20 @@ export function buildOutboundMessage(q: QitemLike, opts: OutboundMessageOpts): S
     || (opts.mediaRefs ?? []).some((m) => m.imageUrl === gateEvidence);
   const closed = q.closedNotice ?? null;
   const reminder = closed ? null : q.reminder ?? null;
-  // A closed notice names who closed it and the recorded resolution; a reminder says it's the same question again.
+  // A closed notice names who closed it and the recorded resolution; a reminder says it's the same question again. The
+  // sender's resolution isn't written for Slack, so it's shown within what the status line has left once escaped (at most
+  // 1,000 units), cut at a word where it can and never inside an entity or a surrogate pair: a long or `&`-heavy one is
+  // shortened, never a reason the notice can't post.
+  const closedStatus = (c: NonNullable<QitemLike["closedNotice"]>) => {
+    const head = `Closed by ${inert(c.by)} at ${inert(c.at)}`, tail = " · No answer is needed.";
+    const said = c.resolution?.replace(/\s+/g, " ").trim();
+    if (!said) return bounded(head + tail, SLACK_SECTION_CAP, "status");
+    const room = Math.min(1000, SLACK_SECTION_CAP - head.length - tail.length - " · Resolution: …".length);
+    const [shown, ...cut] = splitForSlack(said, () => room);
+    return bounded(`${head} · Resolution: ${escapeSlackText(shown!)}${cut.length ? "…" : ""}${tail}`, SLACK_SECTION_CAP, "status");
+  };
   const statusNote = closed
-    ? bounded(`Closed by ${inert(closed.by)} at ${inert(closed.at)}${closed.resolution?.trim()
-      ? ` · Resolution: ${inert(redactSecrets(closed.resolution.replace(/\s+/g, " ").trim()).slice(0, 1000))}` : ""} · No answer is needed.`, SLACK_SECTION_CAP, "status")
+    ? closedStatus(closed)
     : reminder
       ? bounded(`Reminder: still waiting on this question, asked again at ${inert(reminder.askedAt)}. Answer below or reply in this thread.`, SLACK_SECTION_CAP, "status")
       : null;

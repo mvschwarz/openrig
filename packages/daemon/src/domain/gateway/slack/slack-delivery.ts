@@ -344,7 +344,9 @@ function deliverSinglePart(opts: SubsystemSlackDeliveryOpts, markEpisode = true)
           evidenceRef: q.evidenceRef,
           bodyOpenFence: q.bodyOpenFence,
           closedNotice: q.closedNotice,
-          reminder: q.reminder,
+          // The short reminder belongs in the earlier question's thread. Where that thread can't be used (the seat's
+          // channel changed), the post is a new top-level message and carries the whole question.
+          reminder: threadTs !== undefined ? q.reminder : null,
         },
         {
           sourceLabel: opts.sourceLabel,
