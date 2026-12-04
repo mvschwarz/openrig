@@ -66,6 +66,8 @@ export const READ_THROUGH_ALLOWLIST = [
   // must stay REFUSED — pinned by named negatives.
   "/api/rigs/:rigId/nodes/:logicalId",
   "/api/ps",
+  // A paired machine's CPU, memory and storage: the measurements `rig ps --resources --host` already reads.
+  "/api/ps/resources",
   "/api/slices",
   "/api/slices/:name",
   "/api/slices/:name/doc/*",
